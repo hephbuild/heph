@@ -153,6 +153,7 @@ pub fn dummy_materials(material: &Material) -> [Material; 2] {
         files: material.files.clone(),
         expires_at,
         env_digest: None,
+        expiry_note: None,
     };
     let at = material.expires_at;
     [

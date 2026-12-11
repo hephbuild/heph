@@ -11,11 +11,11 @@
 
 use super::source::{env_fields, reads_raw, text_raw_field};
 use anyhow::Context as _;
-use hplugin::credential::Material;
 use hplugin::credential::source::{
     Acquired, CommandRequest, CredentialSource, FieldMap, FieldRef, MaterialKind, ProbeOutcome,
     SourceContext, Yield,
 };
+use hplugin::credential::{ExpiryNote, Material};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -114,6 +114,7 @@ pub(super) fn fill_in_ttl(mut material: Material, ttl_secs: Option<u64>) -> Mate
         && let Some(ttl) = ttl_secs
     {
         material.expires_at = Some(now_secs().saturating_add(ttl));
+        material.expiry_note = Some(ExpiryNote::Ttl);
     }
     material
 }
@@ -524,6 +525,7 @@ pub fn material_from_text(text: &str, shape: TextShape<'_>) -> anyhow::Result<Ma
         };
         out.insert(field.clone(), s);
     }
+    let mut expiry_note = None;
     let expires_at = match expires {
         None => None,
         Some(ExpiryAt::Path(key)) => json_path(&doc, key).map(parse_expiry).transpose()?,
@@ -533,7 +535,10 @@ pub fn material_from_text(text: &str, shape: TextShape<'_>) -> anyhow::Result<Ma
                 .ok_or(NoJwtExp::NotAString)
                 .and_then(|t| jwt_exp(t, now_secs()))
             {
-                Ok(at) => Some(at),
+                Ok(at) => {
+                    expiry_note = Some(ExpiryNote::JwtExp);
+                    Some(at)
+                }
                 // A snapshot rather than a failure: the token is still the
                 // credential, it just says nothing usable about when it
                 // ends (R-D11). The reason names no byte of the token.
@@ -543,6 +548,7 @@ pub fn material_from_text(text: &str, shape: TextShape<'_>) -> anyhow::Result<Ma
                         %reason,
                         "the source's JWT gives no usable `exp`, so its material has no expiry"
                     );
+                    expiry_note = Some(ExpiryNote::NoJwtExp(reason));
                     None
                 }
             }
@@ -551,6 +557,7 @@ pub fn material_from_text(text: &str, shape: TextShape<'_>) -> anyhow::Result<Ma
     Ok(Material {
         fields: out,
         expires_at,
+        expiry_note,
         ..Material::default()
     })
 }
@@ -625,44 +632,10 @@ pub const MAX_JWT_PAYLOAD: usize = 16 * 1024;
 /// forever.
 pub const MAX_JWT_LIFETIME: u64 = 365 * 24 * 60 * 60;
 
-/// Why a JWT gave no expiry (R-D11). Carries no byte of the token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoJwtExp {
-    /// The named field is absent, or not a string.
-    NotAString,
-    /// Not three `.`-separated segments: opaque, or encrypted (JWE).
-    NotAJwt,
-    /// The payload is over [`MAX_JWT_PAYLOAD`].
-    TooLarge,
-    /// The payload is not base64url.
-    NotBase64,
-    /// The payload is not a JSON object.
-    NotJson,
-    /// The claims have no `exp`.
-    NoExp,
-    /// `exp` is not a non-negative whole number of seconds.
-    NotAnInteger,
-    /// `exp` is not after now.
-    Past,
-    /// `exp` is more than [`MAX_JWT_LIFETIME`] from now.
-    TooFar,
-}
-
-impl std::fmt::Display for NoJwtExp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::NotAString => "the field is missing or not a string",
-            Self::NotAJwt => "it is not a JWT (three dot-separated segments)",
-            Self::TooLarge => "its payload is over 16 KiB",
-            Self::NotBase64 => "its payload is not base64url",
-            Self::NotJson => "its payload is not a JSON object",
-            Self::NoExp => "its claims have no `exp`",
-            Self::NotAnInteger => "its `exp` is not a whole number of seconds",
-            Self::Past => "its `exp` has passed",
-            Self::TooFar => "its `exp` is more than a year away",
-        })
-    }
-}
+/// Why a JWT gave no expiry (R-D11): carried on the material as
+/// [`ExpiryNote::NoJwtExp`](hplugin::credential::ExpiryNote::NoJwtExp), so
+/// `heph auth explain` can name it.
+pub use hplugin::credential::NoJwtExp;
 
 /// A JWT's `exp` claim: the absolute expiry, Unix seconds (R-D11).
 ///
@@ -858,8 +831,14 @@ mod tests {
             expires_at: Some(7),
             ..Material::default()
         };
-        assert_eq!(fill_in_ttl(reported, Some(60)).expires_at, Some(7));
+        let kept = fill_in_ttl(reported, Some(60));
+        assert_eq!((kept.expires_at, kept.expiry_note), (Some(7), None));
         assert_eq!(fill_in_ttl(Material::default(), None).expires_at, None);
+        assert_eq!(
+            fill_in_ttl(Material::default(), Some(60)).expiry_note,
+            Some(ExpiryNote::Ttl),
+            "explain names where the expiry came from (R-D13)"
+        );
     }
 
     /// D21: a literal is inserted as written; with literals only, the text
@@ -1143,16 +1122,34 @@ mod tests {
         let token = jwt(&format!(r#"{{"exp":{at}}}"#));
         let m = material_from_text(&format!(r#"{{"value":"{token}"}}"#), shape).expect("jwt");
         assert_eq!(m.expires_at, Some(at));
+        assert_eq!(m.expiry_note, Some(ExpiryNote::JwtExp));
         assert_eq!(m.fields.get("id_token"), Some(&token));
 
-        for body in [
-            r#"{"value":"opaque"}"#.to_string(),
-            format!(r#"{{"value":"{}"}}"#, jwt(r#"{"sub":"x"}"#)),
+        // Why there is none rides on the material, typed (R-D13).
+        for (body, why) in [
+            (r#"{"value":"opaque"}"#.to_string(), NoJwtExp::NotAJwt),
+            (
+                format!(r#"{{"value":"{}"}}"#, jwt(r#"{"sub":"x"}"#)),
+                NoJwtExp::NoExp,
+            ),
         ] {
             let m = material_from_text(&body, shape).expect("still material");
             assert_eq!(m.expires_at, None, "{body}");
+            assert_eq!(m.expiry_note, Some(ExpiryNote::NoJwtExp(why)), "{body}");
             assert!(m.fields.contains_key("id_token"));
         }
+        // A path-named expiry is as reported: no note.
+        let reported = material_from_text(
+            r#"{"Token":"t","exp":"2099-01-01T00:00:00Z"}"#,
+            TextShape {
+                fields: &paths(&[("token", "Token")]),
+                expires: Some(ExpiryAt::Path("exp")),
+                declared: None,
+            },
+        )
+        .expect("reported");
+        assert!(reported.expires_at.is_some());
+        assert_eq!(reported.expiry_note, None);
         // The JWT under another key than the token's own.
         let other = TextShape {
             expires: Some(ExpiryAt::JwtExp("meta.jwt")),

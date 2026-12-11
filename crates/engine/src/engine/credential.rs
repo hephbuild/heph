@@ -1061,13 +1061,26 @@ impl CredentialCache {
     /// material landed in the cell first would then serve both for the rest of
     /// the process.
     pub(crate) fn cell(&self, addr: &str, parents: &[String]) -> Arc<CredentialCell> {
+        let key = Self::cell_key(addr, parents);
+        Arc::clone(self.cells.lock().entry(key).or_default())
+    }
+
+    /// The current material of [`cell`](Self::cell)`(addr, parents)`, without
+    /// creating the cell.
+    pub(crate) fn peek(&self, addr: &str, parents: &[String]) -> Option<Acquired> {
+        let key = Self::cell_key(addr, parents);
+        let cell = self.cells.lock().get(&key).map(Arc::clone)?;
+        cell.current()
+    }
+
+    fn cell_key(addr: &str, parents: &[String]) -> String {
         let mut key = String::with_capacity(addr.len() + parents.len() * 17);
         key.push_str(addr);
         for p in parents {
             key.push('\u{1f}');
             key.push_str(p);
         }
-        Arc::clone(self.cells.lock().entry(key).or_default())
+        key
     }
 
     fn clear(&self) {
@@ -1674,6 +1687,7 @@ impl Engine {
                     .map(unix_secs)
                     .unwrap_or_default(),
             );
+            material.expiry_note = Some(hplugin::credential::ExpiryNote::Ttl);
         }
 
         // The no-expiry rule covers *files* too, and it cannot be applied inside
@@ -4429,6 +4443,7 @@ fn read_producer_outputs(
         files,
         expires_at,
         env_digest: None,
+        expiry_note: None,
     })
 }
 
@@ -4472,6 +4487,7 @@ fn material_from_json_object(text: &str) -> anyhow::Result<Material> {
         files: BTreeMap::new(),
         expires_at,
         env_digest: None,
+        expiry_note: None,
     })
 }
 

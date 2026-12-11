@@ -64,6 +64,71 @@ pub struct Material {
     /// entry the host may write is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_digest: Option<String>,
+    /// Where `expires_at` came from, when it is not simply what the source
+    /// reported, or why a source that reads one found none. `heph auth
+    /// explain` names it (R-D13). It selects nothing and reaches no hash.
+    ///
+    /// Serde-defaulted and left out when unset, like `env_digest`: an entry
+    /// written before it reads as "as reported", and every entry without one
+    /// keeps its disk form byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_note: Option<ExpiryNote>,
+}
+
+/// [`Material::expiry_note`]: what heph knows about where an expiry came
+/// from. Absent means the source reported `expires_at` as it is (or reported
+/// none and nothing filled one in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryNote {
+    /// A declared `ttl` (the source's or the credential's) filled it in.
+    Ttl,
+    /// The `exp` claim of the JWT the source's `expires = {"jwt_exp": …}`
+    /// names (R-D11).
+    JwtExp,
+    /// The source names a JWT for its expiry and the JWT gave none usable, so
+    /// the material has no expiry (R-D11).
+    NoJwtExp(NoJwtExp),
+}
+
+/// Why a JWT gave no expiry (R-D11). Carries no byte of the token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoJwtExp {
+    /// The named field is absent, or not a string.
+    NotAString,
+    /// Not three `.`-separated segments: opaque, or encrypted (JWE).
+    NotAJwt,
+    /// The payload is over the size a JWT's claims may take.
+    TooLarge,
+    /// The payload is not base64url.
+    NotBase64,
+    /// The payload is not a JSON object.
+    NotJson,
+    /// The claims have no `exp`.
+    NoExp,
+    /// `exp` is not a non-negative whole number of seconds.
+    NotAnInteger,
+    /// `exp` is not after now.
+    Past,
+    /// `exp` is too far from now to be a short-lived token's expiry.
+    TooFar,
+}
+
+impl std::fmt::Display for NoJwtExp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAString => "the field is missing or not a string",
+            Self::NotAJwt => "it is not a JWT (three dot-separated segments)",
+            Self::TooLarge => "its payload is over 16 KiB",
+            Self::NotBase64 => "its payload is not base64url",
+            Self::NotJson => "its payload is not a JSON object",
+            Self::NoExp => "its claims have no `exp`",
+            Self::NotAnInteger => "its `exp` is not a whole number of seconds",
+            Self::Past => "its `exp` has passed",
+            Self::TooFar => "its `exp` is more than a year away",
+        })
+    }
 }
 
 /// Names only. A `{material:?}` in a log line, a span field or a panic message
@@ -76,6 +141,7 @@ impl std::fmt::Debug for Material {
             .field("files", &self.files.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
             .field("env_derived", &self.env_digest.is_some())
+            .field("expiry_note", &self.expiry_note)
             .finish()
     }
 }
@@ -989,6 +1055,7 @@ mod tests {
             files: BTreeMap::new(),
             expires_at: None,
             env_digest: None,
+            expiry_note: None,
         };
         let text = format!("{m:?}");
         assert!(text.contains("token") && !text.contains("s3cr3t"), "{text}");

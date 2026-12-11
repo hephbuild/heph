@@ -627,6 +627,17 @@ name):
 heph query --fields addr,doc,params -e 'label(test-entrypoint)'
 ```
 
+### `heph auth explain`
+
+One record: `{addr, sources, caches, refresh, expiry}`. `refresh` and
+`expiry` were added within contract 2 (additive); both are absent when
+nothing holds the material yet, since `explain` acquires nothing.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `refresh` | yes | a prediction, from the function a run's timer uses, of how the held material is kept current through its presentation: `{mode, reason, no_jwt_exp, lead_secs, point, from}`. `mode` is `file_rewrite` (a presented file is rewritten ahead of expiry), `on_demand` (a helper fetches on each call) or `snapshot`. `reason`, when not the plain case: `no_expiry`, `no_qualifying_file` (only an environment variable carries it) or `short_lifetime` (paced by the 15 s floor). `no_jwt_exp`, on `no_expiry` when the source names a JWT: `not_a_string`, `not_a_jwt`, `too_large`, `not_base64`, `not_json`, `no_exp`, `not_an_integer`, `past` or `too_far`. `lead_secs` and `point` (RFC 3339), on `file_rewrite`: how far ahead of expiry, and when, before a run's jitter of at most 30 s earlier. `from`: `process` or `store`, where the material was held |
+| `expiry` | yes | `{at, origin}`: the held material's expiry (RFC 3339) and where it came from, `source` (as reported), `ttl` (a declared `ttl`) or `jwt_exp` (the JWT's `exp` claim); absent when it has none |
+
 ### `heph query` on a broken source file
 
 `heph query <addr> --json`, naming one address, on a target whose source

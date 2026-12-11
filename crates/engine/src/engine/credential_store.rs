@@ -487,6 +487,7 @@ mod tests {
             files: BTreeMap::new(),
             expires_at: expires_in.map(|d| unix_secs(now) + d),
             env_digest: None,
+            expiry_note: None,
         }
     }
 
