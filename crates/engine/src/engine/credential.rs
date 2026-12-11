@@ -107,6 +107,25 @@ pub(crate) struct HeldCredentials {
 }
 
 impl HeldCredentials {
+    /// Each held credential's resolution key and the values of its
+    /// material a log scrubs: what the run is handed at spawn.
+    pub(crate) fn spawn_values(
+        &self,
+    ) -> impl Iterator<Item = (&str, impl Iterator<Item = &str> + '_)> + '_ {
+        self.held
+            .iter()
+            .map(|(_, a)| (a.key.as_str(), a.material.secrets()))
+    }
+
+    /// Hold each credential's spawn values in the plugin log set's history
+    /// (HE2): a refresh of another credential handed the same value then
+    /// leaves it scrubbed while this one still holds it.
+    pub(crate) fn seed_plugin_logs(&self) {
+        for (key, values) in self.spawn_values() {
+            hplugin_stabby::host::seed_log_redaction(key, values);
+        }
+    }
+
     /// A run with no credentials, for a test that calls `run_in_sandbox`.
     #[cfg(test)]
     pub(crate) fn empty() -> Self {

@@ -336,6 +336,29 @@ pub fn rotate_log_redaction<'a>(
         .rotate(key, held, new, MAX_LOG_REDACTIONS);
 }
 
+/// Record `values` as the material the credential resolved under `key` was
+/// handed to a run, when no refresh has recorded one for it yet: a later
+/// [`rotate_log_redaction`] of another credential handed the same value
+/// then leaves it in the set while this one still holds it. Nothing is
+/// added to the set ([`add_log_redaction`] did that at acquisition).
+pub fn seed_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a str>) {
+    let set = live_redactions();
+    // Every run of a credential after its first: a read lock.
+    if set
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .history
+        .kept(key)
+        > 0
+    {
+        return;
+    }
+    set.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .history
+        .seed(key, values);
+}
+
 /// Whether plugin log lines are scrubbed of `value` now: for a test of a
 /// caller that adds or rotates values.
 #[doc(hidden)]
@@ -866,5 +889,26 @@ mod tests {
             hdriver_support::redact::redact_str(needles, &format!("{} {}", tok(995), tok(996))),
             format!("{} [redacted]", tok(995))
         );
+    }
+
+    /// HE2: two credentials acquired with the same value and seeded at a
+    /// run's spawn; one refreshes six times. The other never refreshes, so
+    /// the value stays scrubbed.
+    #[test]
+    fn a_value_another_seeded_credential_holds_survives_six_rotations() {
+        let mut set = super::LiveRedactions::default();
+        let t0 = "shared-spawn-token-0000";
+        let tok = |i: usize| format!("file-token-{i:04}-xx");
+        assert!(set.add([t0], 1024));
+        set.history.seed("file", [t0]);
+        set.history.seed("env", [t0]);
+        let mut held = t0.to_string();
+        for i in 1..=6 {
+            let new = tok(i);
+            assert!(set.rotate("file", [held.as_str()], [new.as_str()], 1024));
+            held = new;
+        }
+        assert!(set.holds([t0]), "the env credential still holds it");
+        assert!(!set.holds([tok(1).as_str()]));
     }
 }
