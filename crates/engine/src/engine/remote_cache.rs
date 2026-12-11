@@ -58,7 +58,7 @@
 //! starve the metadata a build is actually blocked on.
 
 use crate::engine::Engine;
-use crate::engine::cache_codec::{local_entry_name_of_remote, remote_entry_name};
+use crate::engine::cache_codec::{self, local_entry_name_of_remote, remote_entry_name};
 use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState};
 use crate::engine::local_cache::{
     MANIFEST_CURRENT, MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
@@ -79,7 +79,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWrite;
 use tokio::sync::{OnceCell, Semaphore};
 use tracing::{debug, info, warn};
 
@@ -1088,50 +1087,31 @@ impl ScratchSource<'_> {
         .await
     }
 
-    /// A snapshot, streamed into `dest`: the number of bytes written, or `None`
-    /// when it is absent.
+    /// A snapshot, downloaded to the file at `dest` (absolute, created or
+    /// truncated): the number of bytes written, or `None` when it is absent.
     ///
-    /// Streamed rather than returned whole because a snapshot is a whole
+    /// To a file rather than returned whole because a snapshot is a whole
     /// compressed cache, and holding one in memory makes the peak RSS of a pull
     /// the size of the cache.
     ///
-    /// Read as a blob is: a bulk slot held for the transfer, which the backend
-    /// bounds by its own inactivity limit, which a large snapshot on a slow
-    /// link can outlast legitimately and a stalled one cannot.
+    /// Read as a blob is ([`get_to_file_checked`]): a bulk slot held for the
+    /// transfer, failed by the host's stall watchdog once `dest` stops
+    /// growing, which a large snapshot on a slow link does not do and a
+    /// stalled one does.
     ///
-    /// A failure to write `dest` is reported but not held against the cache:
-    /// only the remote side's failures feed its breaker.
-    pub async fn read_snapshot_into<W>(
-        &self,
-        key: &str,
-        dest: &mut W,
-    ) -> anyhow::Result<Option<u64>>
-    where
-        W: AsyncWrite + Unpin + ?Sized,
-    {
-        // U2a-2: the scratch pull becomes path-based (`get_to_file` straight
-        // into a temp beside the scratch dir, D31-checked). Until then the
-        // snapshot lands in a temp file here and is copied into `dest`.
-        let temp = tempfile::NamedTempFile::new()
-            .context("create a temp file for a remote scratch snapshot")?;
+    /// A local side that cannot take the file fails before the remote is
+    /// asked, and is not held against the cache.
+    pub async fn read_snapshot_into(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+        create_dest(dest)
+            .await
+            .with_context(|| format!("create the file for remote scratch snapshot {key}"))?;
         let read = async {
             let _slot = self.cache.bulk_slot(key).await?;
-            self.cache
-                .backend
-                .get_to_file(key, temp.path())
+            get_to_file_checked(self.cache.backend.as_ref(), key, dest)
                 .await
                 .with_context(|| format!("download remote scratch snapshot {key}"))
         };
-        if self.checked("scratch pull", read).await?.is_none() {
-            return Ok(None);
-        }
-        let mut file = tokio::fs::File::open(temp.path())
-            .await
-            .with_context(|| format!("open downloaded scratch snapshot {key}"))?;
-        tokio::io::copy(&mut file, dest)
-            .await
-            .map(Some)
-            .with_context(|| format!("write remote scratch snapshot {key} locally"))
+        self.checked("scratch pull", read).await
     }
 
     /// Run `fut` unless the breaker opened since this source was handed out,
@@ -1680,6 +1660,32 @@ impl RemoteCacheSet {
                 return Ok(None);
             }
         };
+        // D31: a manifest is read under its target's and hashin's key, so one
+        // naming anything else is the backend answering for another entry.
+        // Never trusted: a miss, held against the cache.
+        let refusal = if manifest.target != addr.format() {
+            Some(SeamRefusal::ManifestTarget {
+                expected: addr.format(),
+                found: manifest.target.clone(),
+            })
+        } else if manifest.hashin != hashin {
+            Some(SeamRefusal::ManifestHashin {
+                expected: hashin.to_owned(),
+                found: manifest.hashin.clone(),
+            })
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            if let Some(cache) = self.caches.get(cache_idx) {
+                cache.note_err(
+                    "manifest read",
+                    &anyhow::Error::new(refusal)
+                        .context(format!("check remote manifest {manifest_key}")),
+                );
+            }
+            return Ok(None);
+        }
         // Downloads store the remote bytes verbatim, so the local cache must be
         // able to decode every encoding the manifest names. No heph writes gzip
         // under this manifest name; refuse it rather than store bytes nothing
@@ -1696,6 +1702,13 @@ impl RemoteCacheSet {
             cache_idx,
             manifest,
         }))
+    }
+
+    /// Hold `e` against the cache `rev` was located on, as any failure of it.
+    fn note_err(&self, rev: &RemoteRevision, op: &str, e: &anyhow::Error) {
+        if let Some(cache) = self.caches.get(rev.cache_idx) {
+            cache.note_err(op, e);
+        }
     }
 
     /// The configured name of the cache `rev` was located on.
@@ -1798,21 +1811,18 @@ impl RemoteCacheSet {
         // Created here, so a temp dir that cannot take the file is the local,
         // genuinely fatal failure it is (propagated) rather than a miss held
         // against the cache. The backend truncates and fills it.
-        tokio::fs::File::create(temp.path())
+        create_dest(temp.path())
             .await
             .with_context(|| format!("create temp for remote blob {name}"))?;
         // Race the transfer against cancellation. Without this a Ctrl-C during a
         // large pull is ignored until the transfer ends — and the transfer is
         // exactly where a wedged connection sits, so the run the user just
-        // cancelled keeps hanging.
-        //
-        // U2a-2: the host-side download stall watchdog (the dest file's length
-        // not growing) goes around this call; until then a stall is bounded by
-        // the backend's own inactivity limit only.
+        // cancelled keeps hanging. A stall without a cancel is the watchdog's
+        // inside `get_to_file_checked`.
         let fetched = tokio::select! {
             biased;
             () = ctoken.cancelled() => return Ok(None),
-            r = cache.backend.get_to_file(&key, temp.path()) => r,
+            r = get_to_file_checked(cache.backend.as_ref(), &key, temp.path()) => r,
         };
         match fetched {
             Ok(Some(_)) => {}
@@ -1867,12 +1877,119 @@ fn copy_to_file(mut reader: impl std::io::Read, dest: &Path) -> anyhow::Result<(
     Ok(())
 }
 
-/// Copy the file at `src` verbatim into `writer`.
-fn copy_file_to(src: &Path, mut writer: impl std::io::Write) -> anyhow::Result<()> {
+/// Copy the file at `src` verbatim into `writer`: the bytes copied.
+fn copy_file_to(src: &Path, mut writer: impl std::io::Write) -> anyhow::Result<u64> {
     let mut file =
         std::fs::File::open(src).with_context(|| format!("open temp {}", src.display()))?;
-    std::io::copy(&mut file, &mut writer).context("copy")?;
+    std::io::copy(&mut file, &mut writer).context("copy")
+}
+
+/// How long a download may go without its file growing before the host fails
+/// it. A backend writes bytes as they arrive (the `CacheBackend` contract), so
+/// a file that stops growing is a transfer that stopped: one that never
+/// opened, or one wedged mid-stream.
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often the watchdog stats the file.
+const DOWNLOAD_STALL_POLL: Duration = Duration::from_secs(5);
+
+/// What the host refuses of a backend's answer, or of its own request, at the
+/// seam (D31). Every one is a miss, held against the cache like any backend
+/// failure: the entry is not trusted, nothing reaches the local cache.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum SeamRefusal {
+    /// A download's destination must be absolute: a backend does not share the
+    /// host's working directory.
+    #[error("the destination {0:?} is not an absolute path")]
+    RelativeDest(PathBuf),
+    /// The backend reported `reported` bytes written; the file holds `on_disk`.
+    #[error("the backend reported {reported} bytes written, the file holds {on_disk}")]
+    BytesWritten { reported: u64, on_disk: u64 },
+    /// A manifest fetched under one target's key names another target.
+    #[error("the manifest is for target {found:?}, not {expected:?}")]
+    ManifestTarget { expected: String, found: String },
+    /// A manifest fetched under one hashin names another.
+    #[error("the manifest is for hashin {found:?}, not {expected:?}")]
+    ManifestHashin { expected: String, found: String },
+    /// A blob's size differs from its manifest entry's.
+    #[error("blob {name} holds {actual} bytes, its manifest entry says {expected}")]
+    BlobSize {
+        name: String,
+        expected: u64,
+        actual: u64,
+    },
+    /// The download's file did not grow for [`DOWNLOAD_STALL_TIMEOUT`].
+    #[error("no bytes arrived for {}s", .0.as_secs())]
+    Stalled(Duration),
+}
+
+/// Create (or truncate) the file a download lands in, refusing a relative
+/// path: the host's own side, before the backend is asked.
+async fn create_dest(dest: &Path) -> anyhow::Result<()> {
+    if !dest.is_absolute() {
+        return Err(SeamRefusal::RelativeDest(dest.to_path_buf()).into());
+    }
+    tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("create {}", dest.display()))?;
     Ok(())
+}
+
+/// [`CacheBackend::get_to_file`] with the host's side of the contract (D31):
+/// `dest` must be absolute, the transfer fails once `dest` stops growing for
+/// [`DOWNLOAD_STALL_TIMEOUT`], and an `Ok(Some(n))` must match the file's
+/// length. Every refusal is a [`SeamRefusal`].
+pub(crate) async fn get_to_file_checked(
+    backend: &dyn CacheBackend,
+    key: &str,
+    dest: &Path,
+) -> anyhow::Result<Option<u64>> {
+    if !dest.is_absolute() {
+        return Err(SeamRefusal::RelativeDest(dest.to_path_buf()).into());
+    }
+    let Some(reported) = watch_growth(dest, backend.get_to_file(key, dest)).await? else {
+        return Ok(None);
+    };
+    let on_disk = tokio::fs::metadata(dest)
+        .await
+        .with_context(|| format!("stat downloaded {}", dest.display()))?
+        .len();
+    if on_disk != reported {
+        return Err(SeamRefusal::BytesWritten { reported, on_disk }.into());
+    }
+    Ok(Some(reported))
+}
+
+/// Drive `transfer`, failing it with [`SeamRefusal::Stalled`] once `dest`'s
+/// length has not changed for [`DOWNLOAD_STALL_TIMEOUT`].
+///
+/// A sync stat on purpose: it is one syscall every few seconds, and it keeps
+/// the poll deterministic under a paused test clock.
+async fn watch_growth<T>(
+    dest: &Path,
+    transfer: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let len = || std::fs::metadata(dest).map_or(0, |m| m.len());
+    let mut tick = tokio::time::interval(DOWNLOAD_STALL_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last = len();
+    let mut grew_at = tokio::time::Instant::now();
+    tokio::pin!(transfer);
+    loop {
+        tokio::select! {
+            biased;
+            r = &mut transfer => return r,
+            now = tick.tick() => {
+                let current = len();
+                if current != last {
+                    last = current;
+                    grew_at = now;
+                } else if now.duration_since(grew_at) >= DOWNLOAD_STALL_TIMEOUT {
+                    return Err(SeamRefusal::Stalled(DOWNLOAD_STALL_TIMEOUT).into());
+                }
+            }
+        }
+    }
 }
 
 /// Stable hash of the definition set (order-independent) used to invalidate the
@@ -2119,7 +2236,9 @@ impl Engine {
                     let dir = hcore::blocking::run(move || {
                         std::fs::create_dir_all(&dir)
                             .with_context(|| format!("create remote temp dir {}", dir.display()))?;
-                        anyhow::Ok(dir)
+                        // Absolute, so every download's destination is (D31).
+                        std::path::absolute(&dir)
+                            .with_context(|| format!("resolve remote temp dir {}", dir.display()))
                     })
                     .await?;
                     tokio::spawn(enclose::enclose!((dir) async move {
@@ -2409,7 +2528,9 @@ impl Engine {
         tmp_dir: &Path,
     ) -> anyhow::Result<bool> {
         // Only a blob the revision names is fetched.
-        rev.artifact(name)?;
+        let artifact = rev.artifact(name)?;
+        let expected = artifact.size;
+        let encoding = artifact.encoding.clone();
         let Some(temp) = self
             .remote_caches
             .fetch_blob(ctoken, rev, addr, hashin, name, tmp_dir)
@@ -2435,21 +2556,64 @@ impl Engine {
         let name_owned = name.to_string();
         // Stored verbatim: the remote holds the bytes in the encoding the local
         // manifest (mirrored from the remote one) records, so nothing decodes.
-        run_codec("download copy", move || -> anyhow::Result<()> {
-            // `temp` is captured by value, so it is unlinked when this closure
-            // ends — whether it ran, or was dropped un-run because the caller
-            // went away before the pool picked the job up.
-            let mut w = local_cache
-                .writer(&addr_owned, &hashin_owned, &name_owned)
-                .with_context(|| format!("open local writer for downloaded blob {name_owned}"))?;
-            copy_file_to(temp.path(), &mut w)
-                .with_context(|| format!("write downloaded blob {name_owned}"))?;
-            w.commit()
-                .with_context(|| format!("commit downloaded blob {name_owned}"))?;
-            Ok(())
-        })
-        .await
-        .map(|()| true)
+        //
+        // D31: the blob's decoded size must be the manifest entry's, checked
+        // before anything is committed. A zstd blob's from its seek table (no
+        // decode pass); a raw one's counted on the copy, its writer dropped
+        // uncommitted on a mismatch. The outer error is the local side's,
+        // fatal; the inner one a refusal, a miss held against the cache.
+        let checked = run_codec(
+            "download copy",
+            move || -> anyhow::Result<Result<(), anyhow::Error>> {
+                // `temp` is captured by value, so it is unlinked when this closure
+                // ends — whether it ran, or was dropped un-run because the caller
+                // went away before the pool picked the job up.
+                let size_refusal = |actual| SeamRefusal::BlobSize {
+                    name: name_owned.clone(),
+                    expected,
+                    actual,
+                };
+                if encoding == ManifestArtifactEncoding::Zstd {
+                    let file = std::fs::File::open(temp.path()).with_context(|| {
+                        format!("open downloaded blob {}", temp.path().display())
+                    })?;
+                    match cache_codec::SeekableDecoder::open(Box::new(file)) {
+                        Ok(d) if d.decoded_len() == expected => {}
+                        Ok(d) => return Ok(Err(size_refusal(d.decoded_len()).into())),
+                        Err(e) => {
+                            return Ok(Err(e.context(format!(
+                                "read the seek table of downloaded blob {name_owned}"
+                            ))));
+                        }
+                    }
+                }
+                let mut w = local_cache
+                    .writer(&addr_owned, &hashin_owned, &name_owned)
+                    .with_context(|| {
+                        format!("open local writer for downloaded blob {name_owned}")
+                    })?;
+                let copied = copy_file_to(temp.path(), &mut w)
+                    .with_context(|| format!("write downloaded blob {name_owned}"))?;
+                if encoding != ManifestArtifactEncoding::Zstd && copied != expected {
+                    return Ok(Err(size_refusal(copied).into()));
+                }
+                w.commit()
+                    .with_context(|| format!("commit downloaded blob {name_owned}"))?;
+                Ok(Ok(()))
+            },
+        )
+        .await?;
+        match checked {
+            Ok(()) => Ok(true),
+            Err(refusal) => {
+                self.remote_caches.note_err(
+                    rev,
+                    "blob check",
+                    &refusal.context(format!("check remote blob {name} of {addr}")),
+                );
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -2875,44 +3039,14 @@ mod tests {
         }
     }
 
-    /// A local sink that accepts `room` bytes, then fails every write.
-    struct FullDisk {
-        room: usize,
-    }
-
-    impl AsyncWrite for FullDisk {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            if self.room == 0 {
-                return std::task::Poll::Ready(Err(std::io::Error::other("no space left")));
-            }
-            let n = buf.len().min(self.room);
-            self.room -= n;
-            std::task::Poll::Ready(Ok(n))
-        }
-        fn poll_flush(
-            self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
-    /// A snapshot pull that fails on the local side — the disk filled up part
-    /// way — names the local write, and is not held against the cache: the
-    /// remote served every byte asked of it, so the breaker must not count it.
+    /// A snapshot pull whose local side cannot take the file names the local
+    /// create, and is not held against the cache: the remote was never asked,
+    /// so the breaker must not count it.
     ///
-    /// Counted, `FAILURE_THRESHOLD` full disks in a row would pause a healthy
-    /// cache for every artifact and scratch read in the run.
+    /// Counted, `FAILURE_THRESHOLD` broken temp dirs in a row would pause a
+    /// healthy cache for every artifact and scratch read in the run. (A local
+    /// write failure *during* the transfer happens inside the backend, which
+    /// the host cannot tell from a remote one: that is a miss, counted.)
     #[tokio::test]
     async fn a_local_write_failure_on_a_snapshot_pull_spares_the_breaker() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2922,19 +3056,16 @@ mod tests {
         let sources = set.scratch_sources().await;
         assert_eq!(sources.len(), 1);
 
+        let dest = dir.path().join("missing").join("k.tar.gz");
         for _ in 0..FAILURE_THRESHOLD {
-            let mut dest = FullDisk {
-                room: SNAPSHOT_STREAM_BUF + 17,
-            };
             let err = sources[0]
-                .read_snapshot_into("k.tar.gz", &mut dest)
+                .read_snapshot_into("k.tar.gz", &dest)
                 .await
-                .expect_err("the local sink fills up part way");
+                .expect_err("the local dir is missing");
             let msg = format!("{err:#}");
             assert!(
-                msg.contains("write remote scratch snapshot k.tar.gz locally")
-                    && msg.contains("no space left"),
-                "the error names the local write and its cause: {msg}",
+                msg.contains("create") && msg.contains("remote scratch snapshot k.tar.gz"),
+                "the error names the local create: {msg}",
             );
         }
 
@@ -3014,7 +3145,7 @@ mod tests {
 
         let sources = set.scratch_sources().await;
         let err = sources[0]
-            .read_snapshot_into("scratch/v1/snap", &mut tokio::io::sink())
+            .read_snapshot_into("scratch/v1/snap", &dir.path().join("snap"))
             .await
             .expect_err("a failed snapshot open is an error");
         assert!(format!("{err:#}").contains("unreachable"), "{err:#}");
@@ -4886,6 +5017,414 @@ mod tests {
                 .await
                 .expect("fetch")
                 .is_none()
+        );
+    }
+
+    // ---- D31: what the host checks of a backend at the seam ----
+
+    /// A backend over a map, path-based, its `get_to_file` scriptable: it can
+    /// report more bytes than it wrote, or fail once it has written the body.
+    #[derive(Default)]
+    struct MapBackend {
+        objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        report_extra: u64,
+        fail_after_body: bool,
+        gets: AtomicUsize,
+    }
+
+    impl MapBackend {
+        fn with(objects: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+            Self {
+                objects: std::sync::Mutex::new(objects.into_iter().collect()),
+                ..Self::default()
+            }
+        }
+        fn get(&self, key: &str) -> Option<Vec<u8>> {
+            self.objects.lock().expect("lock").get(key).cloned()
+        }
+    }
+
+    #[async_trait]
+    impl CacheBackend for MapBackend {
+        async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let Some(body) = self.get(key) else {
+                return Ok(None);
+            };
+            std::fs::write(dest, &body).context("write dest")?;
+            if self.fail_after_body {
+                anyhow::bail!("connection reset after the body");
+            }
+            Ok(Some(body.len() as u64 + self.report_extra))
+        }
+        async fn put_from_file(&self, key: &str, src: &Path) -> anyhow::Result<()> {
+            let body = std::fs::read(src).context("read src")?;
+            self.objects
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), body);
+            Ok(())
+        }
+        async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self.get(key))
+        }
+        async fn write_small(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            self.objects
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+        async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+            Ok(self.get(key).is_some())
+        }
+        async fn list_names(&self, _prefix: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A remote holding a manifest for `target` at `addr()`/`h` naming
+    /// `artifacts`, and `blobs` under their keys.
+    fn seam_backend(
+        target: &str,
+        hashin: &str,
+        artifacts: &[RemoteManifestArtifact],
+        blobs: &[(&str, Vec<u8>)],
+    ) -> MapBackend {
+        let addr = addr();
+        let manifest = RemoteManifest {
+            version: REMOTE_MANIFEST_VERSION.to_string(),
+            target: target.to_owned(),
+            hashin: hashin.to_owned(),
+            artifacts: artifacts.to_vec(),
+        };
+        let mut objects = vec![(
+            RemoteCacheSet::key(&addr, "h", REMOTE_MANIFEST),
+            borsh::to_vec(&manifest).expect("serialize manifest"),
+        )];
+        for (name, body) in blobs {
+            objects.push((RemoteCacheSet::key(&addr, "h", name), body.clone()));
+        }
+        MapBackend::with(objects)
+    }
+
+    /// Pull every blob of `backend`'s manifest through `pull_remote_blobs`:
+    /// whether every one was served, the engine, and the cache's consecutive
+    /// failures.
+    async fn pull_all(
+        dir: &Path,
+        backend: MapBackend,
+    ) -> (bool, Arc<crate::engine::Engine>, usize) {
+        let backend: Arc<dyn CacheBackend> = Arc::new(backend);
+        let engine = engine_with_set(dir, set_with(backend, dir.to_path_buf()));
+        let addr = addr();
+        let rev = engine
+            .remote_caches
+            .fetch_manifest(&never(), &addr, "h")
+            .await
+            .expect("fetch manifest")
+            .expect("the manifest is served");
+        let names: Vec<String> = rev
+            .manifest
+            .artifacts
+            .iter()
+            .map(|a| a.name.clone())
+            .collect();
+        let served = engine
+            .pull_remote_blobs(&never(), &addr, "h", &rev, &names)
+            .await
+            .expect("pull");
+        let failures = engine
+            .remote_caches
+            .caches
+            .first()
+            .expect("one cache")
+            .health
+            .consecutive_failures
+            .load(Ordering::Relaxed);
+        (served, engine, failures)
+    }
+
+    fn cached(engine: &crate::engine::Engine, name: &str) -> bool {
+        engine
+            .local_cache
+            .exists(&addr(), "h", name)
+            .expect("local exists")
+    }
+
+    fn sized_artifact(
+        name: &str,
+        size: u64,
+        encoding: ManifestArtifactEncoding,
+    ) -> RemoteManifestArtifact {
+        RemoteManifestArtifact {
+            name: name.to_owned(),
+            size,
+            encoding,
+            ..probe_artifact(0)
+        }
+    }
+
+    /// `data` as the zstd writer stores it (seekable, with a seek table).
+    fn zstd_stored(data: &[u8]) -> Vec<u8> {
+        use crate::engine::local_cache::LocalCache as _;
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = crate::engine::local_cache_fs::LocalCacheFS::new(dir.path().to_path_buf())
+            .expect("cache");
+        let a = addr();
+        let mut w = cache_codec::open_writer(&cache, &a, "h", "b", &ManifestArtifactEncoding::Zstd)
+            .expect("writer");
+        w.write_all(data).expect("write");
+        w.commit().expect("commit");
+        let mut stored = Vec::new();
+        cache
+            .reader(&a, "h", "b")
+            .expect("reader")
+            .reader
+            .read_to_end(&mut stored)
+            .expect("read");
+        stored
+    }
+
+    /// A transfer that fails after writing its whole body leaves nothing in
+    /// the local cache and no temp behind: the body is never trusted.
+    #[tokio::test]
+    async fn get_to_file_failure_leaves_nothing_cached() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut backend = seam_backend(
+            &addr().format(),
+            "h",
+            &[probe_artifact(0)],
+            &[("blob-0", b"data".to_vec())],
+        );
+        backend.fail_after_body = true;
+        let (served, engine, failures) = pull_all(dir.path(), backend).await;
+        assert!(!served, "a failed transfer is a miss");
+        assert!(
+            !cached(&engine, "blob-0"),
+            "nothing reaches the local cache"
+        );
+        assert_eq!(failures, 1, "the failure is held against the cache");
+        let tmp = engine.remote_tmp_dir().await.expect("remote tmp dir");
+        let left: Vec<_> = std::fs::read_dir(tmp)
+            .expect("ls remote-tmp")
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .collect();
+        assert!(left.is_empty(), "the partial temp is unlinked: {left:?}");
+    }
+
+    /// A raw blob shorter than its manifest entry is refused before the local
+    /// cache commits it.
+    #[tokio::test]
+    async fn a_short_blob_is_refused_before_the_local_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = seam_backend(
+            &addr().format(),
+            "h",
+            &[probe_artifact(0)],
+            &[("blob-0", b"dat".to_vec())],
+        );
+        let (served, engine, failures) = pull_all(dir.path(), backend).await;
+        assert!(!served, "a short blob is a miss");
+        assert!(
+            !cached(&engine, "blob-0"),
+            "the writer is dropped uncommitted"
+        );
+        assert_eq!(failures, 1, "the refusal is held against the cache");
+    }
+
+    /// A blob longer than its entry is refused too, raw (counted on the copy)
+    /// and zstd (read from the seek table, before the writer opens).
+    #[tokio::test]
+    async fn a_long_blob_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = seam_backend(
+            &addr().format(),
+            "h",
+            &[probe_artifact(0)],
+            &[("blob-0", b"data!".to_vec())],
+        );
+        let (served, engine, failures) = pull_all(dir.path(), backend).await;
+        assert!(!served, "a long raw blob is a miss");
+        assert!(!cached(&engine, "blob-0"));
+        assert_eq!(failures, 1);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = vec![b'z'; 10_000];
+        let lying = sized_artifact("big", 9_999, ManifestArtifactEncoding::Zstd);
+        let backend = seam_backend(
+            &addr().format(),
+            "h",
+            &[lying],
+            &[("big", zstd_stored(&body))],
+        );
+        let (served, engine, failures) = pull_all(dir.path(), backend).await;
+        assert!(!served, "a zstd blob decoding past its entry is a miss");
+        assert!(!cached(&engine, "big"));
+        assert_eq!(failures, 1);
+
+        // The same blob under an honest entry is served: the check reads the
+        // seek table right.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let honest = sized_artifact("big", 10_000, ManifestArtifactEncoding::Zstd);
+        let backend = seam_backend(
+            &addr().format(),
+            "h",
+            &[honest],
+            &[("big", zstd_stored(&body))],
+        );
+        let (served, engine, failures) = pull_all(dir.path(), backend).await;
+        assert!(served, "an honest zstd blob is served");
+        assert!(cached(&engine, "big"));
+        assert_eq!(failures, 0);
+    }
+
+    /// An empty blob under a size-0 entry is a hit, not a stall or a short
+    /// read: the file never grows, and need not.
+    #[tokio::test]
+    async fn a_zero_size_blob_and_manifest_entry_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = sized_artifact("empty", 0, ManifestArtifactEncoding::None);
+        let backend = seam_backend(&addr().format(), "h", &[empty], &[("empty", Vec::new())]);
+        let (served, engine, failures) = pull_all(dir.path(), backend).await;
+        assert!(served, "an empty blob is served");
+        assert_eq!(failures, 0);
+        let r = engine
+            .local_cache
+            .reader(&addr(), "h", "empty")
+            .expect("the empty blob is cached");
+        assert_eq!(r.size, 0);
+    }
+
+    /// A manifest read under one target's key that names another target, or
+    /// another hashin, is a miss held against the cache.
+    #[tokio::test]
+    async fn a_manifest_for_another_target_is_refused() {
+        let own = addr().format();
+        for (target, hashin) in [("//elsewhere:t", "h"), (own.as_str(), "h2")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let backend: Arc<dyn CacheBackend> = Arc::new(seam_backend(
+                target,
+                hashin,
+                &[probe_artifact(0)],
+                &[("blob-0", b"data".to_vec())],
+            ));
+            let set = set_with(backend, dir.path().to_path_buf());
+            let rev = set
+                .fetch_manifest(&never(), &addr(), "h")
+                .await
+                .expect("fetch manifest");
+            assert!(rev.is_none(), "{target} {hashin}: refused, a miss");
+            assert_eq!(
+                set.caches
+                    .first()
+                    .expect("one cache")
+                    .health
+                    .consecutive_failures
+                    .load(Ordering::Relaxed),
+                1,
+                "{target} {hashin}: held against the cache",
+            );
+        }
+    }
+
+    /// The host never hands a backend a relative destination: refused before
+    /// the backend is called, typed.
+    #[tokio::test]
+    async fn a_relative_dest_path_is_refused_by_the_host() {
+        let backend = MapBackend::with([("k".to_owned(), b"data".to_vec())]);
+        let err = get_to_file_checked(&backend, "k", Path::new("relative/blob"))
+            .await
+            .expect_err("a relative dest is refused");
+        assert_eq!(
+            err.downcast_ref::<SeamRefusal>(),
+            Some(&SeamRefusal::RelativeDest(PathBuf::from("relative/blob"))),
+            "{err:#}",
+        );
+        assert_eq!(
+            backend.gets.load(Ordering::SeqCst),
+            0,
+            "the backend is never asked"
+        );
+    }
+
+    /// An `Ok` whose byte count is not the file's length is refused: neither
+    /// figure is trusted, so the blob is a miss held against the cache.
+    #[tokio::test]
+    async fn an_ok_whose_bytes_written_differ_from_the_file_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("blob");
+        let mut backend = MapBackend::with([("k".to_owned(), b"data".to_vec())]);
+        backend.report_extra = 1;
+        let err = get_to_file_checked(&backend, "k", &dest)
+            .await
+            .expect_err("a lying count is refused");
+        assert_eq!(
+            err.downcast_ref::<SeamRefusal>(),
+            Some(&SeamRefusal::BytesWritten {
+                reported: 5,
+                on_disk: 4
+            }),
+            "{err:#}",
+        );
+
+        let mut backend = seam_backend(
+            &addr().format(),
+            "h",
+            &[probe_artifact(0)],
+            &[("blob-0", b"data".to_vec())],
+        );
+        backend.report_extra = 1;
+        let (served, engine, failures) = pull_all(dir.path(), backend).await;
+        assert!(!served, "a miss");
+        assert!(!cached(&engine, "blob-0"));
+        assert_eq!(failures, 1, "held against the cache");
+    }
+
+    /// A transfer whose file stops growing is failed by the host after
+    /// [`DOWNLOAD_STALL_TIMEOUT`], whatever the backend does: here one that
+    /// never returns.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_that_stops_growing_is_failed_by_the_host() {
+        struct Never;
+        #[async_trait]
+        impl CacheBackend for Never {
+            async fn get_to_file(&self, _: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+                std::fs::write(dest, b"partial").context("write")?;
+                std::future::pending().await
+            }
+            async fn put_from_file(&self, _: &str, _: &Path) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn read_small(&self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            async fn write_small(&self, _: &str, _: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn exists(&self, _: &str) -> anyhow::Result<bool> {
+                Ok(false)
+            }
+            async fn list_names(&self, _: &str) -> anyhow::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let started = tokio::time::Instant::now();
+        let err = get_to_file_checked(&Never, "k", &dir.path().join("blob"))
+            .await
+            .expect_err("a stalled transfer fails");
+        assert_eq!(
+            err.downcast_ref::<SeamRefusal>(),
+            Some(&SeamRefusal::Stalled(DOWNLOAD_STALL_TIMEOUT)),
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= DOWNLOAD_STALL_TIMEOUT
+                && waited <= DOWNLOAD_STALL_TIMEOUT + 2 * DOWNLOAD_STALL_POLL,
+            "{waited:?}",
         );
     }
 }

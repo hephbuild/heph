@@ -15,9 +15,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-/// The objstore backend's open bound.
-const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// A stub object store, streaming.
 #[async_trait]
 pub(crate) trait StreamStub: Send + Sync {
@@ -37,16 +34,9 @@ pub(crate) struct Streamed<T: ?Sized>(pub(crate) Arc<T>);
 #[async_trait]
 impl<T: StreamStub + ?Sized + 'static> CacheBackend for Streamed<T> {
     async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
-        // The open is bounded as the objstore backend bounds its own, so a
-        // stub that never answers fails the transfer instead of hanging it.
-        // U2a-2: drop this bound once the host's download watchdog covers a
-        // transfer that never starts writing.
-        let opened = tokio::time::timeout(OPEN_TIMEOUT, self.0.open_read(key))
-            .await
-            .with_context(|| {
-                format!("open remote object {key} timed out after {OPEN_TIMEOUT:?}")
-            })?;
-        let Some(mut r) = opened? else {
+        // Unbounded on purpose: a stub that never answers is what the host's
+        // download watchdog is for.
+        let Some(mut r) = self.0.open_read(key).await? else {
             return Ok(None);
         };
         // Created before the first byte, as a real backend does: a stalled
