@@ -1439,10 +1439,17 @@ pub enum RefreshFailReason {
     TimedOut,
     /// A presenter could not render the files from the new material.
     RenderFailed,
+    /// The new material was rendered, but writing the files failed (a full
+    /// disk, a permission). Retried after the floor.
+    WriteFailed,
     /// The file cannot be replaced (a bind-mounted single file).
     FilePinned,
     /// The declaration no longer declares the source the run read.
     DeclarationChanged,
+    /// A failure with no kind of its own (the declaration failing to
+    /// resolve, the material failing its kind check, the store refusing the
+    /// write): the log's message says which.
+    Other,
     /// A reason this build does not know, from a newer host.
     #[default]
     #[serde(other)]

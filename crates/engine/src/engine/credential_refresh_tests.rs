@@ -199,6 +199,7 @@ impl Harness {
                 ..Tally::default()
             }]),
             emitted: parking_lot::Mutex::default(),
+            stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -949,7 +950,12 @@ async fn attempts_are_never_closer_than_the_floor() {
     tokio::time::sleep(Duration::from_secs(60)).await;
     run.stop();
     let n = calls.lock().len();
-    assert!((4..=5).contains(&n), "{n} source runs in 60 s");
+    let mut h = h;
+    assert!(
+        (4..=5).contains(&n),
+        "{n} source runs in 60 s: {:?}",
+        outcomes(&h.events())
+    );
     for g in gaps(&calls) {
         assert!(g >= Timing::default().floor, "a gap of {g:?}");
     }
