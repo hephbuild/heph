@@ -77,12 +77,13 @@ concurrency:
 # `plugin-<p>-cdylib`, release asset `heph-<p>-plugin_<os>_<arch>.{so,dylib}`,
 # manifest `heph-<p>-plugin.json`. `build` and `manifests` loop over it. The
 # upload steps are YAML and cannot loop: each plugin's `plugin_<p>_name`
-# output is named there by hand.
+# output is named there by hand (`ci_gate` checks every one is).
 #   go      the Go rules
 #   gh      GitHub release assets
 #   oci     docker_build / oci_pull / oci_push / oci_load
-#   aws, gcp, k8s
-#           credential presenters
+#   aws, gcp, k8s, azure
+#           credential presenters and the `s3://`/`gs://`/`az://`
+#           remote-cache backends
 #   devenv  the devenv exec runner (`devenv_runner`)
 # The bin_e2e entrypoint fixture is a cdylib too, but never a release asset,
 # so it is not listed.
@@ -90,7 +91,7 @@ env:
   KACHE_MAX_SIZE: "10GiB"
   CARGO_INCREMENTAL: "0"
   NEXTEST_PROFILE: ci
-  CDYLIB_PLUGINS: go gh oci aws gcp k8s devenv
+  CDYLIB_PLUGINS: go gh oci aws gcp k8s azure devenv
 
 jobs:
   # Which pull requests get a build.
@@ -748,17 +749,20 @@ jobs:
             compress 19 "heph-${p}-plugin_${OS}_${ARCH}.${EXT}"
           done
 
-      # Eleven independent uploads of files already sitting on disk: none reads
+      # Nine independent uploads of files already sitting on disk: none reads
       # another's result, so they go up concurrently rather than one after the
       # other. `parallel:` rather than `background: true` on each, because it
       # waits at the end of the block — which is what keeps the drain step below
       # genuinely last (see its comment). Backgrounded uploads would be free to
       # still be running underneath it.
       #
-      # Eleven is one over the ten-concurrent-background-step cap, so one upload
-      # queues behind another. The aws/gcp/k8s presenter cdylibs are small
-      # enough that the wait is seconds; one artifact per plugin keeps every
-      # artifact named after the file it holds.
+      # GitHub runs at most ten background steps at once, so the block stays at
+      # ten or fewer: the four cloud plugins (aws, gcp, k8s, azure) share one
+      # artifact, `heph-cloud-plugins_<os>_<arch>`, rather than one each. Every
+      # other artifact is named after the file it holds. Nothing downloads an
+      # artifact by name: every consumer takes a pattern with `merge-multiple`
+      # (`heph-*-plugin*_*` in `manifests`, `heph*_<os>_<arch>*` in `bin_e2e`
+      # and perf.yml), so each plugin file lands flat beside the others.
       - parallel:
           - name: Upload artifact
             uses: actions/upload-artifact@v7
@@ -808,32 +812,25 @@ jobs:
                 ${{steps.build.outputs.plugin_oci_name}}
                 ${{steps.build.outputs.plugin_oci_name}}.zst
 
-          - name: Upload aws plugin artifact
+          # One artifact for the four cloud plugins, to stay under the cap
+          # (see above). `if-no-files-found` fires only when every path is
+          # missing. One missing file fails `Publish to the pre-release` below,
+          # which names each file, and `manifests` when it is missing on every
+          # platform (`pluginmanifest` finds no artifact for that plugin).
+          - name: Upload cloud plugin artifacts
             uses: actions/upload-artifact@v7
             with:
-              name: ${{steps.build.outputs.plugin_aws_name}}
+              name: heph-cloud-plugins_${{ matrix.os }}_${{ matrix.arch }}
               if-no-files-found: error
               path: |
                 ${{steps.build.outputs.plugin_aws_name}}
                 ${{steps.build.outputs.plugin_aws_name}}.zst
-
-          - name: Upload gcp plugin artifact
-            uses: actions/upload-artifact@v7
-            with:
-              name: ${{steps.build.outputs.plugin_gcp_name}}
-              if-no-files-found: error
-              path: |
                 ${{steps.build.outputs.plugin_gcp_name}}
                 ${{steps.build.outputs.plugin_gcp_name}}.zst
-
-          - name: Upload k8s plugin artifact
-            uses: actions/upload-artifact@v7
-            with:
-              name: ${{steps.build.outputs.plugin_k8s_name}}
-              if-no-files-found: error
-              path: |
                 ${{steps.build.outputs.plugin_k8s_name}}
                 ${{steps.build.outputs.plugin_k8s_name}}.zst
+                ${{steps.build.outputs.plugin_azure_name}}
+                ${{steps.build.outputs.plugin_azure_name}}.zst
 
           - name: Upload devenv plugin artifact
             uses: actions/upload-artifact@v7
@@ -967,11 +964,13 @@ jobs:
 
       # Every plugin cdylib (`heph-<name>-plugin_<os>_<arch>.{so,dylib}`) and
       # its `.zst`, by pattern rather than a list, so a new platform cannot be
-      # silently absent from its manifest.
+      # silently absent from its manifest. `plugin*` so the shared
+      # `heph-cloud-plugins_<os>_<arch>` artifact (aws, gcp, k8s, azure; see
+      # the build job's upload block) matches too.
       - name: Download plugin artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: "heph-*-plugin_*"
+          pattern: "heph-*-plugin*_*"
           path: dist
           merge-multiple: true
 
