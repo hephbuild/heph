@@ -462,6 +462,10 @@ mod tests {
                 let m = self.ctx.material().await?;
                 return Ok(m.fields.get("token").map(|t| t.clone().into_bytes()));
             }
+            if key == "thread" {
+                let t = std::thread::current();
+                return Ok(Some(format!("{:?} {:?}", t.name(), t.id()).into_bytes()));
+            }
             Ok(self.objects().get(key).cloned())
         }
 
@@ -619,6 +623,42 @@ mod tests {
             script(&*h.backend, dir.path()).await
         });
         assert_eq!(out.len(), 17);
+    }
+
+    /// Every cache a plugin opens runs on one small runtime, built once: N
+    /// opens and their concurrent calls land on at most
+    /// `BACKEND_WORKERS` threads, all the backend runtime's.
+    #[test]
+    fn opening_n_caches_shares_one_small_runtime() {
+        const N: usize = 8;
+        let host = loaded(MemFactory::default());
+        let threads = rt().block_on(async {
+            let mut opened = Vec::with_capacity(N);
+            for _ in 0..N {
+                opened.push(open(&host).await.backend);
+            }
+            let calls = opened
+                .iter()
+                .flat_map(|b| (0..4).map(move |_| b.read_small("thread")));
+            futures::future::try_join_all(calls).await.unwrap()
+        });
+        assert_eq!(crate::serve::backend_runtimes_built(), 1);
+        let threads: std::collections::BTreeSet<String> = threads
+            .into_iter()
+            .map(|t| String::from_utf8(t.expect("the backend answers")).unwrap())
+            .collect();
+        assert!(
+            threads
+                .iter()
+                .all(|t| t.starts_with("Some(\"heph-plugin-backend\")")),
+            "{threads:?}"
+        );
+        assert!(
+            threads.len() <= crate::serve::BACKEND_WORKERS,
+            "{} caches ran on {} threads: {threads:?}",
+            N,
+            threads.len()
+        );
     }
 
     #[test]

@@ -69,6 +69,51 @@ fn cdylib_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Worker threads of the [`backend_runtime`]. A backend's work is network IO
+/// on object_store/reqwest, which a worker per core (the [`cdylib_runtime`]
+/// sizing) only padded with idle threads. Measured on an s3 remote hit of
+/// 400 blobs (darwin/arm64, interleaved): 4 workers keep the wall time of
+/// the per-core runtime and save ~2.5% CPU; 2 workers save ~4% CPU but add
+/// ~1.3% wall.
+pub(crate) const BACKEND_WORKERS: usize = 4;
+
+/// Blocking threads of the [`backend_runtime`]: the `tokio::fs` calls that
+/// bracket a transfer (create, buffered write, open) and the resolver's
+/// `getaddrinfo`. Each is short and the host bounds the transfers in flight,
+/// so a small pool queues them briefly instead of growing a thread per call.
+/// Raising it to 64 measured no different.
+pub(crate) const BACKEND_BLOCKING_THREADS: usize = 8;
+
+/// How many backend runtimes this cdylib has built: at most one, however
+/// many caches it opens. Read by a test.
+static BACKEND_RUNTIMES_BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// The runtime every cache backend this cdylib opens runs on, built at the
+/// first `open` and shared by every instance after it. Separate from
+/// [`cdylib_runtime`] so a backend-only plugin (aws, gcp, azure) never pays
+/// for that one's per-core workers and wide blocking pool, and a plugin with
+/// both keeps its drivers' sizing. Each cdylib links its own tokio, so the
+/// three backend plugins cannot share one runtime between them.
+fn backend_runtime() -> &'static tokio::runtime::Runtime {
+    use std::sync::OnceLock;
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        BACKEND_RUNTIMES_BUILT.fetch_add(1, Ordering::Relaxed);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(BACKEND_WORKERS)
+            .max_blocking_threads(BACKEND_BLOCKING_THREADS)
+            .thread_name("heph-plugin-backend")
+            .enable_all()
+            .build()
+            .expect("build cdylib backend runtime")
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn backend_runtimes_built() -> u64 {
+    BACKEND_RUNTIMES_BUILT.load(Ordering::Relaxed)
+}
+
 /// The cdylib runtime's handle, for the plugin's own construction code: what
 /// a plugin's memoizers spawn on (`Memoizer::with_tag_task`). Handed to
 /// constructors at `create` time — the plugin never discovers a runtime, and
@@ -146,11 +191,24 @@ where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    spawn_seam_on(cdylib_runtime(), label, method, key, fut, mk_err)
+}
+
+/// [`spawn_seam`] on a chosen runtime.
+fn spawn_seam_on<T, F>(
+    rt: &tokio::runtime::Runtime,
+    label: &Arc<SeamLabel>,
+    method: &'static str,
+    key: String,
+    fut: F,
+    mk_err: fn(String) -> T,
+) -> impl Future<Output = T> + Send + 'static
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
     let task = SeamTask {
-        handle: hcore::hmemoizer::spawn_on_with_cycle_ctx(
-            cdylib_runtime().handle(),
-            seam_panic::guarded(fut),
-        ),
+        handle: hcore::hmemoizer::spawn_on_with_cycle_ctx(rt.handle(), seam_panic::guarded(fut)),
     };
     let label = Arc::clone(label);
     async move {
@@ -183,17 +241,22 @@ where
     .await
 }
 
-/// A cache backend's `open` or per-instance call on this cdylib's runtime,
-/// its panic the call's error ([`spawn_seam`]). The body's answer is already
-/// the seam reply.
+/// A cache backend's `open` or per-instance call on this cdylib's
+/// [`backend_runtime`], its panic the call's error ([`spawn_seam`]). The
+/// body's answer is already the seam reply.
 pub(crate) async fn spawn_backend_call<F>(body: F, name: String, method: &'static str) -> SVec<u8>
 where
     F: Future<Output = SVec<u8>> + Send + 'static,
 {
     let label = Arc::new(SeamLabel::new(None, "cache backend", &name));
-    spawn_seam(&label, method, String::new(), body, |m| {
-        crate::backend::failure_reply(&anyhow::anyhow!(m))
-    })
+    spawn_seam_on(
+        backend_runtime(),
+        &label,
+        method,
+        String::new(),
+        body,
+        |m| crate::backend::failure_reply(&anyhow::anyhow!(m)),
+    )
     .await
 }
 
