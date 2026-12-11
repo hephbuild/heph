@@ -1456,6 +1456,28 @@ caches:
 malformed address fails config load, like a bad `uri`. A profile can set or
 change it like any other cache field.
 
+### Who serves a cache's scheme
+
+heph serves `file://`, `memory://`, `http://` and `https://` itself; no
+plugin may claim one of them. Any other scheme is served by the plugin backend
+that declares it: a plugin listed in `plugins:` registers the URI schemes its
+cache backend serves, and each scheme belongs to one plugin (two plugins
+declaring the same scheme is an error naming both). If a plugin and heph's
+built-in object store both serve a scheme, the plugin wins. The built-in
+object store still serves `s3://`, `gs://`, `az://` and their aliases with no
+plugin, until those backends move into their plugins.
+
+The caches are built once every plugin has registered. A cache whose scheme
+no configured plugin serves stops the command when the engine starts:
+
+```
+remote cache `shared` uses the scheme `blob://`, which no configured plugin provides: add the plugin that provides `blob://` to `plugins:` in `.hephconfig` (...), or remove the cache `shared` from `caches:`
+```
+
+`heph auth login`, `status`, `explain` and `logout` and the shell helpers
+(completion, credential helpers) leave such a cache out with a warning
+instead, and keep every other cache.
+
 **The fetch is lazy.** Nothing is acquired at startup. The credential is
 fetched at the first remote lookup of a target that missed locally, before
 that target takes its write lock, so a credential whose source builds tools

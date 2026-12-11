@@ -10839,7 +10839,7 @@ mod tests {
         let home = engine.home.to_path_buf();
         Arc::get_mut(&mut engine)
             .expect("engine must not be shared yet")
-            .remote_caches = crate::engine::RemoteCacheSet::with_backend(
+            .remote_caches = crate::engine::RemoteCacheSet::backend_slot(
             Arc::new(EvictedBlobBackend {
                 root: remote.path().to_path_buf(),
             }),
@@ -11068,7 +11068,7 @@ mod tests {
         let home = engine.home.to_path_buf();
         Arc::get_mut(&mut engine)
             .expect("engine must not be shared yet")
-            .remote_caches = crate::engine::RemoteCacheSet::with_backend(backend, home);
+            .remote_caches = crate::engine::RemoteCacheSet::backend_slot(backend, home);
         engine
     }
 
@@ -14693,7 +14693,7 @@ mod tests {
             let home = engine.home.to_path_buf();
             Arc::get_mut(&mut engine)
                 .expect("engine must not be shared yet")
-                .remote_caches = crate::engine::RemoteCacheSet::with_backend(
+                .remote_caches = crate::engine::RemoteCacheSet::backend_slot(
                 Arc::new(EvictedBlobBackend {
                     root: remote.path().to_path_buf(),
                 }),
@@ -14876,7 +14876,7 @@ mod tests {
         Arc::get_mut(&mut engine)
             .expect("engine must not be shared yet")
             .remote_caches =
-            crate::engine::RemoteCacheSet::with_backend(Arc::new(ErroringRemoteBackend), home);
+            crate::engine::RemoteCacheSet::backend_slot(Arc::new(ErroringRemoteBackend), home);
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
         let (res, events) = resolve_collecting_events(&engine, &addr).await;

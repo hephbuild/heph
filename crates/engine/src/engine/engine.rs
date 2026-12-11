@@ -115,9 +115,19 @@ pub struct PluginParts {
     pub presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
     /// Credential source kinds, each reachable as `<plugin>.<local>`.
     pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
+    /// Remote cache backends, each serving the URI schemes it declares.
+    pub backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
 }
 
 impl PluginParts {
+    pub fn with_backends(
+        mut self,
+        backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    ) -> Self {
+        self.backends.extend(backends);
+        self
+    }
+
     pub fn with_sources(
         mut self,
         sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
@@ -420,8 +430,10 @@ pub struct Engine {
         hcore::hmemoizer::Memoizer<String, Result<String, Arc<anyhow::Error>>>,
 
     /// Ordered set of remote (shared) caches fronting the local cache. Empty
-    /// (a cheap no-op on every path) unless `caches:` is configured.
-    pub(crate) remote_caches: Arc<crate::engine::RemoteCacheSet>,
+    /// (a cheap no-op on every path) unless `caches:` is configured. Built
+    /// after the plugins register, since a cache's backend may be a plugin's
+    /// ([`Self::finish_remote_caches`]).
+    pub(crate) remote_caches: crate::engine::cache_backend_registry::RemoteCacheSlot,
 
     /// Every plugin's functions, keyed `(plugin, fn)`. Built
     /// incrementally while plugins register (`Arc::get_mut`, so only while the
@@ -1008,14 +1020,13 @@ impl Engine {
         let credential_lock =
             crate::engine::credential::CredentialLock::new(cfg.lock_backend, credential_lock_dir);
 
-        // Remote caches: backends are constructed synchronously here (no
-        // network); latency ordering is measured lazily on first use.
-        let remote_caches = crate::engine::RemoteCacheSet::build(
-            &cfg.remote_caches,
+        // Remote caches: built once the plugins have registered, since a
+        // cache's backend may be a plugin's (`finish_remote_caches`).
+        let remote_caches = crate::engine::cache_backend_registry::RemoteCacheSlot::pending(
+            cfg.remote_caches.clone(),
             home.to_path_buf(),
             cfg.remote_cache_allow_http(),
-        )
-        .context("configure remote caches")?;
+        );
 
         // Shared cross-run filesystem-walk cache, handed to tree-walking plugins
         // via `PluginInit`. Its own sqlite db so it can be pruned independently.
@@ -1259,6 +1270,19 @@ impl Engine {
         Arc::clone(&self.functions)
     }
 
+    /// Build the remote caches over the backends the registered plugins
+    /// provide. Called once every plugin has registered, by the command that
+    /// built the engine: `missing` is what a cache whose scheme no plugin
+    /// provides does ([`MissingCacheBackend`](crate::engine::MissingCacheBackend),
+    /// D23). Idempotent; a set already built (by this call or by a first use)
+    /// is kept. A plugin with a cache backend registered after this is refused.
+    pub fn finish_remote_caches(
+        &self,
+        missing: crate::engine::MissingBackend,
+    ) -> anyhow::Result<()> {
+        self.remote_caches.finish(missing).map(|_| ())
+    }
+
     /// Seal the function registry: from here on every plugin's slot resolves
     /// it, and registering another plugin is an error. Idempotent and cheap —
     /// called at the top of every provider dispatch, by which point
@@ -1478,7 +1502,21 @@ impl Engine {
             runners,
             presenters,
             sources,
+            backends,
         } = parts;
+        if !backends.is_empty() && self.remote_caches.is_finished() {
+            anyhow::bail!(
+                "{source} registered a cache backend after the engine built its remote caches; \
+                 every plugin must be registered before the first remote cache use"
+            );
+        }
+        let backends = self
+            .remote_caches
+            .backends
+            .prepare(name, backends, |local| {
+                resolve_component_name(name, local, "cache backend")
+            })
+            .with_context(|| format!("registering the cache backends of {source}"))?;
         let presenters = self
             .presenters
             .prepare(name, presenters, |local| {
@@ -1617,6 +1655,7 @@ impl Engine {
         }
         self.hooks.extend(hooks);
         self.presenters.insert(presenters);
+        self.remote_caches.backends.insert(backends);
         self.credential_sources.extend(credential_sources);
         self.plugins.insert(name.to_string(), info);
         Ok(())

@@ -58,6 +58,9 @@
 //! starve the metadata a build is actually blocked on.
 
 use crate::engine::Engine;
+use crate::engine::cache_backend_registry::{
+    BackendRegistry, CORE_SCHEMES, MissingBackend, MissingCacheBackend,
+};
 use crate::engine::cache_codec::{self, local_entry_name_of_remote, remote_entry_name};
 use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState};
 use crate::engine::local_cache::{
@@ -66,6 +69,7 @@ use crate::engine::local_cache::{
 };
 use crate::engine::remote_cache_latency::{UNREACHABLE, load_order, store_order};
 use crate::engine::remote_cache_objstore::{ObjStoreBackend, StoreOptions, cache_env_prefix};
+use crate::engine::remote_cache_plugin::PluginCacheBackend;
 use anyhow::Context;
 use borsh::{BorshDeserialize, BorshSerialize};
 use chrono::Utc;
@@ -628,8 +632,9 @@ struct ConfiguredCache {
     /// The command that renews the backend's credential (`az login`), shown
     /// when it is refused. Only for a credential with a known way to renew it
     /// — a CLI login — and `None` otherwise: a remedy that is a guess sends the
-    /// user the wrong way.
-    remedy: Option<String>,
+    /// user the wrong way. Shared with a plugin backend, which learns it when
+    /// it opens, on the cache's first operation.
+    remedy: Arc<std::sync::OnceLock<String>>,
     health: CacheHealth,
     /// Metadata-only permits. Nothing bulk may take one, so a manifest read can
     /// always find a slot that no blob stream is sitting on.
@@ -649,7 +654,7 @@ impl ConfiguredCache {
     #[cfg(test)]
     fn new(def: RemoteCacheDef, backend: impl stub::IntoBackend) -> Self {
         let credential = CacheCredentialCell::for_def(&def);
-        Self::with_credential(def, backend.into_backend(), None, credential)
+        Self::with_credential(def, backend.into_backend(), Arc::default(), credential)
     }
 
     /// A cache over `backend`, whose client reads `credential` (the cell made
@@ -658,7 +663,7 @@ impl ConfiguredCache {
     fn with_credential(
         def: RemoteCacheDef,
         backend: Arc<dyn CacheBackend>,
-        remedy: Option<String>,
+        remedy: Arc<std::sync::OnceLock<String>>,
         credential: Option<Arc<CacheCredentialCell>>,
     ) -> Self {
         let (reserve, shared) = split_request_budget(def.concurrency);
@@ -761,7 +766,7 @@ impl ConfiguredCache {
     fn auth_remedy(&self) -> Option<&str> {
         match &self.credential {
             Some(cell) => Some(cell.remedy()),
-            None => self.remedy.as_deref(),
+            None => self.remedy.get().map(String::as_str),
         }
     }
 
@@ -1157,16 +1162,38 @@ pub struct RemoteCacheSet {
 impl RemoteCacheSet {
     /// Build the set from definitions. Backend construction is synchronous (no
     /// network), so a bad URI fails here, at engine startup, with context.
+    /// Only core's own schemes, and those the in-engine object store still
+    /// serves: no plugin backend is registered here.
     pub fn new(defs: &[RemoteCacheDef], home: PathBuf) -> anyhow::Result<Arc<Self>> {
-        Self::build(defs, home, false)
+        Self::build(
+            defs,
+            home,
+            false,
+            &BackendRegistry::default(),
+            MissingBackend::Fail,
+        )
     }
 
-    /// [`Self::new`]; `allow_http_for_tests` lifts the plaintext-HTTP block
-    /// on `http://` caches (see [`StoreOptions::allow_http`]).
+    /// [`Self::new`] over the registered plugin `backends`;
+    /// `allow_http_for_tests` lifts the plaintext-HTTP block on `http://`
+    /// caches (see [`StoreOptions::allow_http`]).
+    ///
+    /// Which backend serves a cache, by its URI's scheme:
+    /// 1. core's own ([`CORE_SCHEMES`]: `file`, `memory`, `http`, `https`),
+    ///    on the in-engine object store; no plugin may claim one;
+    /// 2. a registered plugin backend that declares the scheme, opened on the
+    ///    cache's first operation. A plugin wins over step 3 for a scheme both
+    ///    serve;
+    /// 3. any other scheme the in-engine object store still knows, until it
+    ///    leaves core;
+    /// 4. otherwise [`MissingCacheBackend`]: fatal, or the cache left out with
+    ///    a warning, as `missing` says.
     pub(crate) fn build(
         defs: &[RemoteCacheDef],
         home: PathBuf,
         allow_http_for_tests: bool,
+        backends: &BackendRegistry,
+        missing: MissingBackend,
     ) -> anyhow::Result<Arc<Self>> {
         // Each cache reads credentials from a namespace derived from its name.
         // The derivation is not injective — `a-b` and `a_b` both flatten to
@@ -1188,10 +1215,68 @@ impl RemoteCacheSet {
         }
 
         let mut caches = Vec::with_capacity(defs.len());
+        let mut kept = Vec::with_capacity(defs.len());
         for def in defs {
             let cache_env_prefix = cache_env_prefix(&def.name);
             // One cell, read by the backend's client and settled by the engine.
             let credential = CacheCredentialCell::for_def(def);
+            // A URI with no scheme falls to the object store, which refuses it
+            // with its own message.
+            let scheme = def
+                .uri
+                .split_once("://")
+                .map(|(s, _)| s.to_ascii_lowercase());
+            let plugin = scheme
+                .as_deref()
+                .filter(|s| !CORE_SCHEMES.contains(s))
+                .map(|s| (s, backends.get(s)));
+            match plugin {
+                Some((_, Some(registered))) => {
+                    let remedy: Arc<std::sync::OnceLock<String>> = Arc::default();
+                    let backend = PluginCacheBackend::new(
+                        Arc::clone(registered),
+                        hplugin::cache_backend::OpenRequest {
+                            uri: def.uri.clone(),
+                            concurrency: def.concurrency,
+                            endpoint: def.endpoint.clone(),
+                            region: def.region.clone(),
+                            cache_env_prefix,
+                            // A plugin reads no process environment of its
+                            // own: the host hands it the whole of it, so a
+                            // backend's ambient variables keep working without
+                            // core knowing their names.
+                            env: std::env::vars().collect(),
+                            credentialed: def.credential.is_some(),
+                        },
+                        credential.clone(),
+                        Arc::clone(&remedy),
+                    );
+                    caches.push(ConfiguredCache::with_credential(
+                        def.clone(),
+                        Arc::new(backend),
+                        remedy,
+                        credential,
+                    ));
+                    kept.push(def.clone());
+                    continue;
+                }
+                // `other` is the object store's own answer for a scheme it
+                // does not serve.
+                Some((scheme, None)) if def.backend_kind() == "other" => {
+                    let err = MissingCacheBackend {
+                        cache: def.name.clone(),
+                        scheme: scheme.to_owned(),
+                    };
+                    match missing {
+                        MissingBackend::Fail => return Err(err.into()),
+                        MissingBackend::Skip => {
+                            warn!(cache = %def.name, scheme, "{err}; left out of this command");
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
             let backend = ObjStoreBackend::from_uri(
                 &def.uri,
                 def.concurrency,
@@ -1204,15 +1289,23 @@ impl RemoteCacheSet {
                 },
             )
             .with_context(|| format!("configure remote cache `{}`", def.name))?;
-            let remedy = backend.auth_remedy().map(str::to_owned);
+            let remedy = Arc::new(
+                backend
+                    .auth_remedy()
+                    .map(|r| std::sync::OnceLock::from(r.to_owned()))
+                    .unwrap_or_default(),
+            );
             caches.push(ConfiguredCache::with_credential(
                 def.clone(),
                 Arc::new(backend),
                 remedy,
                 credential,
             ));
+            kept.push(def.clone());
         }
-        let config_hash = config_hash(defs);
+        // Over the caches kept: a cache left out does not move the measured
+        // latency order of the others.
+        let config_hash = config_hash(&kept);
         Ok(Arc::new(Self {
             caches,
             home,
@@ -1245,13 +1338,27 @@ impl RemoteCacheSet {
         })
     }
 
+    /// [`Self::with_backend`], as the engine holds it.
+    #[cfg(test)]
+    pub(crate) fn backend_slot(
+        backend: impl stub::IntoBackend,
+        home: PathBuf,
+    ) -> crate::engine::cache_backend_registry::RemoteCacheSlot {
+        Self::with_backend(backend, home).into()
+    }
+
     /// An empty set with no home. Test-only: production builds every set through
     /// [`Self::new`] with the resolved home, even when no cache is configured.
     #[cfg(any(test, feature = "test-support"))]
     pub fn empty() -> Arc<Self> {
+        Self::none(PathBuf::new())
+    }
+
+    /// No cache, over `home`.
+    pub(crate) fn none(home: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             caches: Vec::new(),
-            home: PathBuf::new(),
+            home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
         })
@@ -3178,7 +3285,7 @@ mod tests {
                 ..def("x", "memory:///x", true, true)
             },
             stub::IntoBackend::into_backend(Arc::new(FailBackend)),
-            None,
+            Arc::default(),
             Some(Arc::clone(&cell)),
         );
         for reason in CacheSkipReason::ALL {
@@ -4270,7 +4377,7 @@ mod tests {
         );
         Arc::get_mut(&mut engine)
             .expect("engine must not be shared yet")
-            .remote_caches = remote;
+            .remote_caches = remote.into();
         engine
     }
 
@@ -5426,5 +5533,94 @@ mod tests {
                 && waited <= DOWNLOAD_STALL_TIMEOUT + 2 * DOWNLOAD_STALL_POLL,
             "{waited:?}",
         );
+    }
+
+    /// A registry with one plugin, `alpha`, declaring `schemes` through a
+    /// backend that cannot open.
+    fn registry_of(schemes: &[&str]) -> BackendRegistry {
+        use crate::engine::cache_backend_registry::tests::DeclOnly;
+        let mut reg = BackendRegistry::default();
+        let prepared = reg
+            .prepare(
+                "alpha",
+                vec![Arc::new(DeclOnly {
+                    name: "store",
+                    schemes: schemes.iter().map(|s| (*s).to_owned()).collect(),
+                })],
+                |local| Ok(format!("alpha.{local}")),
+            )
+            .expect("prepare");
+        reg.insert(prepared);
+        reg
+    }
+
+    /// D23: a scheme no registered plugin provides fails the build, typed,
+    /// naming the cache and the scheme.
+    #[test]
+    fn a_scheme_without_its_plugin_fails_at_startup_naming_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = RemoteCacheSet::build(
+            &[def("ci", "Blob://bucket/x", true, true)],
+            dir.path().to_path_buf(),
+            false,
+            &BackendRegistry::default(),
+            MissingBackend::Fail,
+        )
+        .err()
+        .expect("a missing backend is fatal");
+        assert_eq!(
+            err.downcast_ref::<MissingCacheBackend>(),
+            Some(&MissingCacheBackend {
+                cache: "ci".into(),
+                scheme: "blob".into(),
+            }),
+            "{err:#}"
+        );
+    }
+
+    /// D23, lenient: the cache is left out; the others are kept.
+    #[test]
+    fn a_skipped_missing_backend_keeps_the_other_caches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let set = RemoteCacheSet::build(
+            &[
+                def("ci", "blob://bucket/x", true, true),
+                def("local", "memory:///y", true, true),
+            ],
+            dir.path().to_path_buf(),
+            false,
+            &BackendRegistry::default(),
+            MissingBackend::Skip,
+        )
+        .expect("skipped");
+        let names: Vec<&str> = set.caches.iter().map(|c| c.def.name.as_str()).collect();
+        assert_eq!(names, ["local"]);
+    }
+
+    /// A registered plugin serves its scheme, opened on the first operation,
+    /// and wins over the in-engine object store for a scheme both serve.
+    #[tokio::test]
+    async fn a_plugin_backend_serves_its_scheme_over_the_built_in_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let set = RemoteCacheSet::build(
+            &[
+                def("custom", "blob://bucket/x", true, true),
+                def("both", "s3://bucket/y", true, true),
+            ],
+            dir.path().to_path_buf(),
+            false,
+            &registry_of(&["blob", "s3"]),
+            MissingBackend::Fail,
+        )
+        .expect("built with no call into the plugin");
+        for cache in &set.caches {
+            let err = cache.backend.exists("k").await.expect_err("cannot open");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("`alpha.store`") && msg.contains("not openable"),
+                "{}: {msg}",
+                cache.def.name
+            );
+        }
     }
 }
