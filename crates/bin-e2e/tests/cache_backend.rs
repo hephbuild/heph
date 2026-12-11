@@ -782,3 +782,55 @@ fn a_missing_backend_plugin_does_not_block_commands_that_use_no_cache() -> anyho
     );
     Ok(())
 }
+
+/// D23 across the seam, for each shipped cloud plugin: a strict command that
+/// makes no remote call (`heph validate`) passes with the plugin's entry in
+/// `plugins:` and is refused, naming the scheme, without it. It passes only if
+/// the `dlopen`ed cdylib exports its backend and the host registers the
+/// scheme it declares; opening the store waits for the first remote call, so
+/// no credential or network is needed.
+#[test]
+fn each_cloud_plugin_serves_its_scheme_to_a_strict_command() -> anyhow::Result<()> {
+    let dist = Dist::locate();
+    for (plugin, uri) in [
+        ("aws", format!("s3://{BUCKET}/heph")),
+        ("gcp", "gs://bucket/heph".to_owned()),
+        ("azure", "az://container/heph".to_owned()),
+    ] {
+        let scheme = uri.split_once("://").map_or("", |(s, _)| s);
+        let caches = format!("caches:\n  remote:\n    uri: {uri}\n    read: true\n");
+
+        let ws = Workspace::new()?;
+        ws.write(
+            "p/BUILD",
+            r#"target(name = "t", driver = "bash", out = "t", run = ": > $OUT")"#,
+        )?;
+
+        ws.config(&format!(
+            "{BASE_CONFIG}{}{caches}",
+            dist.plugin_entry(ws.root(), plugin)?
+        ))?;
+        let out = run(&ws, &dist, &["validate"])?;
+        assert!(
+            out.status.success(),
+            "{plugin}: validate with the plugin\n{}",
+            describe(&out)
+        );
+
+        ws.config(&format!("{BASE_CONFIG}{caches}"))?;
+        let out = run(&ws, &dist, &["validate"])?;
+        assert!(
+            !out.status.success(),
+            "{plugin}: validate without the plugin\n{}",
+            describe(&out)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("`{scheme}://`"))
+                && stderr.contains("no configured plugin provides"),
+            "{plugin}: the refusal is not D23's\n{}",
+            describe(&out)
+        );
+    }
+    Ok(())
+}
