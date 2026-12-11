@@ -262,6 +262,11 @@ pub(crate) fn compact_as(
     if let Some(h) = downcast_chain_ref::<hplugin::error::RunHints>(e) {
         diagnostic.hints.extend(h.hints.iter().cloned());
     }
+    // What the engine saw beside the run (a credential's refresh ahead
+    // failed, R-I8).
+    if let Some(h) = downcast_chain_ref::<hplugin::diagnostic::HintFrame>(e) {
+        diagnostic.hints.extend(h.0.iter().cloned());
+    }
     // A credential that needs a sign-in: the command is a hint of its own,
     // never glued to the sentence.
     if let Some(a) = downcast_chain_ref::<crate::engine::credential::AuthRequiredError>(e) {

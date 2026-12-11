@@ -588,6 +588,17 @@ impl LiveCredential {
         &self.addr
     }
 
+    /// The clock this hold reads "now" on.
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    /// The stamp of the store entry a refresh reads and writes: what re-arms
+    /// a remembered failure when it moves (R-I7).
+    pub fn entry_stamp(&self) -> Option<SystemTime> {
+        self.store.entry_stamp(&self.key)
+    }
+
     /// The material the run holds now.
     pub fn held(&self) -> Acquired {
         self.held.lock().clone()
