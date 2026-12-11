@@ -1029,36 +1029,42 @@ fn record(
     go_on
 }
 
-/// R-I9: report each credential whose material an environment variable of
-/// the run holds and which expires within `max(SNAPSHOT_WARN, timeout)`: one
-/// `snapshot_only{env}` event and one `warn!` each, at first present.
+/// The moment before which an expiry makes an environment variable holding
+/// the material a snapshot to report (R-I9): `max(SNAPSHOT_WARN, timeout)`
+/// from `now`.
+pub(crate) fn snapshot_by(now: SystemTime, timeout: Option<Duration>) -> SystemTime {
+    now + timeout.map_or(SNAPSHOT_WARN, |t| t.max(SNAPSHOT_WARN))
+}
+
+/// One credential an environment variable of the run holds a snapshot of
+/// (R-I9): its material expires before [`snapshot_by`], and the values of
+/// `vars` moved between the two dummy renders R-I2 qualifies files with.
+#[derive(Debug)]
+pub(crate) struct EnvSnapshot<'a> {
+    pub(crate) addr: &'a Addr,
+    pub(crate) material: &'a Material,
+    /// Never empty.
+    pub(crate) vars: &'a std::collections::BTreeSet<String>,
+}
+
+/// R-I9: report each credential in `snapshots`: one `snapshot_only{env}`
+/// event and one `warn!` each, at first present. The presentation found
+/// them ([`Engine::present_credentials`](crate::engine::Engine)).
 pub(crate) fn warn_env_snapshots<'a>(
     rs: &RequestState,
     consumer: &Addr,
-    held: impl Iterator<Item = (&'a Addr, &'a Material)>,
-    mounts: &[hplugin::driver::CredentialMount],
-    timeout: Option<Duration>,
-    now: SystemTime,
+    snapshots: impl Iterator<Item = EnvSnapshot<'a>>,
 ) {
-    let window = timeout.map_or(SNAPSHOT_WARN, |t| t.max(SNAPSHOT_WARN));
-    for (addr, material) in held {
-        let Some(expiry) = material.expiry() else {
-            continue;
-        };
-        if expiry.duration_since(now).is_ok_and(|left| left >= window) {
-            continue;
-        }
-        let in_env = mounts.iter().filter(|m| &m.addr == addr).any(|m| {
-            m.env
-                .values()
-                .any(|v| material.secrets().any(|s| !s.is_empty() && v.contains(s)))
-        });
-        if !in_env {
-            continue;
-        }
+    for EnvSnapshot {
+        addr,
+        material,
+        vars,
+    } in snapshots
+    {
         tracing::warn!(
             credential = %addr,
             consumer = %consumer,
+            vars = ?vars,
             "an environment variable holds credential material that expires within the run; \
              it is a snapshot and is not refreshed (present it as a file to have it rewritten)"
         );
@@ -1066,7 +1072,7 @@ pub(crate) fn warn_env_snapshots<'a>(
             CredentialRefreshData {
                 credential: addr.format(),
                 consumer: consumer.format(),
-                via: RefreshVia::File,
+                via: RefreshVia::Env,
                 new_expires_at: material.expires_at,
                 outcome: RefreshOutcome::SnapshotOnly {
                     reason: SnapshotOnlyReason::Env,
@@ -1128,7 +1134,9 @@ impl crate::engine::Engine {
                     helper: callback.clone(),
                 };
                 let rendered = presenter.render(&req)?;
-                qualifying_files |= !presenter.qualify(&req, &rendered, &dummies).is_empty();
+                qualifying_files |= !presenter
+                    .qualify(&req, &rendered, &dummies, false)
+                    .is_empty();
                 let files_dir = presenter.files_dir(&dir);
                 for name in rendered.files.keys() {
                     files.insert(name.clone(), files_dir.join(name));

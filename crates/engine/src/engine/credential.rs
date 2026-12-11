@@ -59,7 +59,7 @@ use hplugin::credential::{
     UnknownPresentRef,
 };
 use hplugin::driver::CredentialMount;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -107,14 +107,6 @@ pub(crate) struct HeldCredentials {
 }
 
 impl HeldCredentials {
-    /// Each held credential with an expiry, and its material.
-    pub(crate) fn expiring(&self) -> impl Iterator<Item = (&Addr, &Material)> {
-        self.held
-            .iter()
-            .filter(|(_, a)| a.material.expires_at.is_some())
-            .map(|(rc, a)| (&rc.addr, &a.material))
-    }
-
     /// A run with no credentials, for a test that calls `run_in_sandbox`.
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
@@ -2592,6 +2584,7 @@ impl Engine {
                 def: &cred_def,
                 log: None,
                 rewritable: false,
+                snapshot_by: None,
             };
             source_mounts.push(
                 self.present_material(&cred_addr, present, &acquired, &dir, &values, slot)
@@ -2780,6 +2773,10 @@ impl Engine {
     /// presented files. Acquires nothing: whatever builds happened before the
     /// run took its pools. `log` is the run's live log, which refreshed
     /// material is scrubbed from (`None` without log capture, R-E6).
+    ///
+    /// `timeout` is the target's: an environment variable holding material
+    /// that expires within `max(SNAPSHOT_WARN, timeout)` is reported once
+    /// per credential as a snapshot (R-I9).
     pub(crate) async fn present_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -2787,10 +2784,15 @@ impl Engine {
         sandbox_dir: &Path,
         credentials: &HeldCredentials,
         log: Option<&Arc<crate::engine::run_log::RunLog>>,
+        timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<(Vec<CredentialMount>, CredentialTeardown)> {
         if credentials.held.is_empty() {
             return Ok((Vec::new(), CredentialTeardown::none()));
         }
+        let snapshot_by = Some(crate::engine::credential_refresh::snapshot_by(
+            self.wall_clock.now(),
+            timeout,
+        ));
         let root = credential_dir(sandbox_dir);
         // Armed before the first file is written: a presentation failing
         // half-way (the second credential's template) returns by `?`, and the
@@ -2819,6 +2821,7 @@ impl Engine {
                 def: &rc.def,
                 log,
                 rewritable: true,
+                snapshot_by,
             };
             match self.present_material(&rc.addr, present, acquired, &dir, &values, slot) {
                 Ok(p) => presented.push(p),
@@ -2835,6 +2838,15 @@ impl Engine {
                 }
             }
         }
+        // R-I9: taken out before the merge consumes the rest, and reported
+        // once it succeeded. Empty, and allocating nothing, unless an
+        // environment variable holds a snapshot.
+        let snapshots: Vec<(usize, BTreeSet<String>)> = presented
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, p)| !p.snapshot_env.is_empty())
+            .map(|(i, p)| (i, std::mem::take(&mut p.snapshot_env)))
+            .collect();
         // Taken out before the merge consumes the rest; collected only when
         // something qualified, so a run with nothing to rewrite allocates
         // nothing for it (R-I14).
@@ -2848,6 +2860,19 @@ impl Engine {
         let finished =
             finish_presented_keeping(&self.presenters, presented, || Ok(root.clone()))
                 .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
+        // Once per credential, at first present.
+        crate::engine::credential_refresh::warn_env_snapshots(
+            rs,
+            consumer,
+            snapshots.iter().filter_map(|(i, vars)| {
+                let (rc, a) = credentials.held.get(*i)?;
+                Some(crate::engine::credential_refresh::EnvSnapshot {
+                    addr: &rc.addr,
+                    material: &a.material,
+                    vars,
+                })
+            }),
+        );
         if let Some(qualifying) = qualifying {
             let kept = qualifying
                 .into_iter()
@@ -2921,6 +2946,15 @@ impl Engine {
         // keeps nothing.
         let dummies = (qualify && material.expiry().is_some())
             .then(|| crate::engine::credential_presenter::dummy_materials(material));
+        // R-I9: an environment variable whose value moves with material
+        // expiring before `snapshot_by` is a snapshot the run reports. Found
+        // by the same dummy renders, so a value derived from the material (a
+        // `Basic` header, an escaped JSON blob) counts as well.
+        let env_snapshot = slot
+            .snapshot_by
+            .zip(material.expiry())
+            .is_some_and(|(by, expiry)| expiry < by);
+        let mut snapshot_env: BTreeSet<String> = BTreeSet::new();
         let mut kept: Vec<RenderCall> = Vec::new();
         let mut first_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         // Files earlier presenters of this presentation wrote, for a kept
@@ -2999,7 +3033,8 @@ impl Engine {
             let presenter = self.presenter(component)?;
             let rendered = presenter.render(&req)?;
             if let Some(dummies) = &dummies {
-                let q = presenter.qualify(&req, &rendered, dummies);
+                let mut q = presenter.qualify(&req, &rendered, dummies, env_snapshot);
+                snapshot_env.append(&mut q.env);
                 if !q.is_empty() {
                     let files_dir = presenter.files_dir(dir);
                     let mut files = Vec::with_capacity(q.files.len());
@@ -3102,6 +3137,7 @@ impl Engine {
             mount,
             sections,
             qualifying,
+            snapshot_env,
         })
     }
 
@@ -3199,6 +3235,9 @@ pub(crate) struct HelperSlot<'a> {
     /// command's presentation lives only as long as the command: it keeps
     /// nothing and renders no dummy.
     pub(crate) rewritable: bool,
+    /// A target's run only: material expiring before this is checked for
+    /// environment variables holding it (R-I9). `None` checks nothing.
+    pub(crate) snapshot_by: Option<SystemTime>,
 }
 
 /// The engine, as the helper socket sees it.
@@ -4080,6 +4119,9 @@ pub(crate) struct Presented {
     /// What re-rendering it needs, when it qualifies (R-I2). Only a
     /// target's presentation asks.
     qualifying: Option<Qualifying>,
+    /// The environment variables whose values move with material expiring
+    /// within the run's snapshot window (R-I9); empty outside it.
+    snapshot_env: BTreeSet<String>,
 }
 
 /// What [`finish_presented`] did: the mounts, and what a rewrite of the
@@ -5074,6 +5116,7 @@ mod tests {
                 }],
             )],
             qualifying: None,
+            snapshot_env: Default::default(),
         }
     }
 
@@ -5097,6 +5140,7 @@ mod tests {
             },
             sections: vec![],
             qualifying: None,
+            snapshot_env: Default::default(),
         };
         let mounts = finish(
             vec![
@@ -5210,6 +5254,7 @@ mod tests {
                     mount,
                     sections: vec![],
                     qualifying: None,
+                    snapshot_env: Default::default(),
                 })
                 .collect(),
             || anyhow::bail!("must not be asked"),
@@ -5245,6 +5290,7 @@ mod tests {
                     .collect(),
             )],
             qualifying: None,
+            snapshot_env: Default::default(),
         }
     }
 

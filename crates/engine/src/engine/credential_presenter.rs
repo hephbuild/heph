@@ -123,10 +123,15 @@ pub struct Qualified {
     pub files: std::collections::BTreeSet<String>,
     /// Whether its sections of the consumer's merged documents do.
     pub sections: bool,
+    /// The environment variables, by name, whose values do: a snapshot
+    /// nothing rewrites (R-I9). Only filled when the caller asks.
+    pub env: std::collections::BTreeSet<String>,
 }
 
 impl Qualified {
-    /// Nothing of the call moves with its material.
+    /// Nothing the run's files hold moves with its material: nothing to
+    /// keep for a rewrite. The environment is not counted, since nothing
+    /// rewrites it.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && !self.sections
     }
@@ -287,14 +292,24 @@ impl RegisteredPresenter {
     /// Which of one call's outputs move with its material (R-I2): `req`
     /// rendered again with each of `dummies` in place of its material. A
     /// file qualifies when its bytes differ between the two, the sections
-    /// when they differ. A dummy render that fails qualifies everything the
-    /// real render (`rendered`) produced. No IO.
+    /// when they differ; with `env`, an environment variable when its values
+    /// differ. A dummy render that fails qualifies everything the real
+    /// render (`rendered`) produced. No IO.
+    ///
+    /// Renders nothing when there is nothing to compare: a call that
+    /// rendered no file and no section, and whose environment is not asked
+    /// for (an env-only presentation, the common case).
     pub fn qualify(
         &self,
         req: &PresentRequest,
         rendered: &Rendered,
         dummies: &[Material; 2],
+        env: bool,
     ) -> Qualified {
+        let env = env && !rendered.env.is_empty();
+        if !env && rendered.files.is_empty() && rendered.sections.is_empty() {
+            return Qualified::default();
+        }
         let render_with = |m: &Material| {
             #[cfg(test)]
             DUMMY_RENDERS.with(|n| n.set(n.get() + 1));
@@ -313,10 +328,25 @@ impl RegisteredPresenter {
                     .cloned()
                     .collect(),
                 sections: !rendered.sections.is_empty() && a.sections != b.sections,
+                env: if env {
+                    rendered
+                        .env
+                        .keys()
+                        .filter(|name| a.env.get(*name) != b.env.get(*name))
+                        .cloned()
+                        .collect()
+                } else {
+                    std::collections::BTreeSet::new()
+                },
             },
             _ => Qualified {
                 files: rendered.files.keys().cloned().collect(),
                 sections: !rendered.sections.is_empty(),
+                env: if env {
+                    rendered.env.keys().cloned().collect()
+                } else {
+                    std::collections::BTreeSet::new()
+                },
             },
         }
     }
