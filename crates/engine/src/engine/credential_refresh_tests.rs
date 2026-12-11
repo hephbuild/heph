@@ -488,6 +488,7 @@ async fn each_outcome_emits_its_typed_event() {
             material: &material,
             vars: &["TOKEN".to_string()].into(),
         }),
+        h.clock.wall(),
     );
     let env = h.events();
     assert_eq!(
@@ -696,6 +697,7 @@ async fn the_refresh_event_and_warn_carry_no_material() {
             material: &material,
             vars: &["TOKEN".to_string()].into(),
         }),
+        h.clock.wall(),
     );
 
     let events = h.events();
