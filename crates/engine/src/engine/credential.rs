@@ -117,6 +117,12 @@ impl HeldCredentials {
         Self { held: Vec::new() }
     }
 
+    /// Credentials already acquired, for a test that presents them.
+    #[cfg(test)]
+    pub(crate) fn for_tests(held: Vec<(ResolvedCredential, Acquired)>) -> Self {
+        Self { held }
+    }
+
     /// The first credential whose material is no longer usable at `now` —
     /// expired, or inside its skew margin — when any is. Material can lapse
     /// while its consumer waits for its pools.
@@ -740,6 +746,27 @@ impl std::fmt::Display for CredentialLockBusy {
 
 impl std::error::Error for CredentialLockBusy {}
 
+/// A refresh through a source with credentials of its own found the
+/// declaration no longer declaring that source as the run's first fetch read
+/// it (R-I5): the run keeps the material it has.
+#[derive(Debug)]
+pub struct DeclarationChanged {
+    pub addr: Addr,
+}
+
+impl std::fmt::Display for DeclarationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "credential {}'s declaration changed while a target used it: its source is not \
+             refreshed from a declaration other than the one the run started with",
+            self.addr
+        )
+    }
+}
+
+impl std::error::Error for DeclarationChanged {}
+
 impl AcquireFailed {
     /// What to run about it, when a sign-in may repair it.
     pub fn hint(&self) -> Option<hcore::diagnostic::Hint> {
@@ -1108,14 +1135,41 @@ pub struct CredentialCache {
 /// edges, and only the source run is shared. A flight in the air leaves the
 /// previous material readable until it publishes the new.
 ///
+///
+/// It is also the identity a refresh mid-run is remembered on (R-I7,
+/// R-I13): `live` holds the failure memory and the source the first fetch
+/// chose, shared by every run and helper holding this credential.
+///
 /// [`credential_flight`]: crate::engine::credential_flight
 #[derive(Default)]
 pub(crate) struct CredentialCell {
     pub(crate) flights: crate::engine::credential_flight::FlightMap,
     current: parking_lot::RwLock<Option<Acquired>>,
+    pub(crate) live: crate::engine::live_credential::CellLive,
+}
+
+/// Whether material expiring at `new` expires later than material expiring
+/// at `old`. No expiry counts as the latest (R-D6).
+pub(crate) fn expires_later(new: Option<u64>, old: Option<u64>) -> bool {
+    match (new, old) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(new), Some(old)) => new > old,
+    }
 }
 
 impl CredentialCell {
+    /// The current material, usable or not. Never waits on a fetch.
+    pub(crate) fn current(&self) -> Option<Acquired> {
+        self.current.read().clone()
+    }
+
+    /// Publish `acquired` as [`set`](Self::set) does: only a later expiry
+    /// replaces the current material.
+    pub(crate) fn publish(&self, acquired: Acquired) -> bool {
+        self.set(acquired)
+    }
+
     /// The current material, when it is usable at `now`. Never waits on a
     /// fetch.
     pub(crate) fn usable(&self, now: SystemTime) -> Option<Acquired> {
@@ -1133,13 +1187,9 @@ impl CredentialCell {
     /// Returns whether it replaced the current material.
     fn set(&self, acquired: Acquired) -> bool {
         let mut current = self.current.write();
-        let later = current.as_ref().is_none_or(|c| {
-            match (acquired.material.expires_at, c.material.expires_at) {
-                (_, None) => false,
-                (None, Some(_)) => true,
-                (Some(new), Some(old)) => new > old,
-            }
-        });
+        let later = current
+            .as_ref()
+            .is_none_or(|c| expires_later(acquired.material.expires_at, c.material.expires_at));
         if later {
             *current = Some(acquired);
         }
@@ -4399,6 +4449,11 @@ impl std::fmt::Debug for RunFiles {
 }
 
 impl RunFiles {
+    /// Whether teardown has closed the files: nothing is written after.
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
     /// Keep a credential's part, and return its index for later writes.
     pub fn add(&self, files: CredentialFiles) -> usize {
         let mut state = self.state.lock();
@@ -5254,6 +5309,16 @@ impl std::fmt::Debug for Resolution {
 }
 
 impl Resolution {
+    /// The declaration the resolution was made from.
+    pub(crate) fn def(&self) -> &CredentialDef {
+        &self.def
+    }
+
+    /// The index of the source it chose in [`Self::def`].
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
     fn source(&self, addr: &Addr) -> anyhow::Result<&SourceDecl> {
         self.def.sources.get(self.index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
