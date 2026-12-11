@@ -1898,15 +1898,48 @@ struct ExecuteOptions<'a> {
 pub(crate) enum Probe {
     /// No manifest.
     Absent,
-    /// A manifest whose declared host paths all exist: a local hit.
+    /// A manifest whose declared host paths all exist, within its target's
+    /// `max_age_local` if it has one: a local hit.
     Live(Arc<Manifest>),
-    /// A manifest with a declared host path gone (I3, I5): a miss with a
-    /// reason. The manifest rides along so a re-run can tell whether its
-    /// outputs differ from the entry it replaces.
+    /// A manifest that may not be served: a miss with a reason. The manifest
+    /// rides along so a re-run can tell whether its outputs differ from the
+    /// entry it replaces.
     Stale {
-        path: String,
+        reason: StaleReason,
         manifest: Arc<Manifest>,
     },
+}
+
+/// Why a local entry is [`Probe::Stale`].
+#[derive(Debug, Clone)]
+pub(crate) enum StaleReason {
+    /// A host path the entry declares is gone (I3, I5).
+    HostPathGone { path: String },
+    /// The entry is too old for its target's `max_age_local` (D17, D27).
+    MaxAgeLocal {
+        expired: crate::engine::max_age_local::Expired,
+        max_age: hplugin::driver::MaxAgeLocal,
+    },
+}
+
+impl StaleReason {
+    /// The `CacheOutcome` miss's reason (D28).
+    fn message(&self) -> String {
+        match self {
+            Self::HostPathGone { path } => crate::engine::host_paths::stale_reason(path),
+            Self::MaxAgeLocal { expired, max_age } => {
+                crate::engine::max_age_local::reason(expired, *max_age)
+            }
+        }
+    }
+
+    /// The gone host path, for `CacheOutcome.stale_host_path`.
+    fn host_path(&self) -> Option<&str> {
+        match self {
+            Self::HostPathGone { path } => Some(path),
+            Self::MaxAgeLocal { .. } => None,
+        }
+    }
 }
 
 /// I5, Decision 12: a stale entry's re-run whose outputs differ from those of
@@ -5535,7 +5568,7 @@ impl Engine {
         def: &LinkedTargetDef,
         hashin: &str,
     ) -> anyhow::Result<Option<Arc<RemoteRevision>>> {
-        if !def.target.cache.remote_enabled || !self.remote_caches.has_readable() {
+        if !def.target.cache.remote() || !self.remote_caches.has_readable() {
             return Ok(None);
         }
         Ok(self
@@ -5867,7 +5900,11 @@ impl Engine {
         // A stale entry falls through as a miss: a hash-only request answers
         // "unknown" below, running nothing and leaving the entry alone (I3),
         // and anything else re-probes under the write lock and rebuilds.
-        if let Probe::Live(manifest) = self.probe_cache_manifest(&rs, addr, hashin).await? {
+        let max_age = def.target.cache.max_age_local;
+        if let Probe::Live(manifest) = self
+            .probe_cache_manifest(&rs, addr, hashin, max_age)
+            .await?
+        {
             // A. Hit — share this read; each caller reads its own outputs under
             // it and offers the codegen write-back / fixpoint in
             // `execute_and_cache` (once per addr, under this riding read). The
@@ -5931,7 +5968,7 @@ impl Engine {
                         let read = engine.result_lock().read(addr, hashin, ctoken).await?;
                         Ok(
                             match engine
-                                .probe_cache_manifest(rs_ref, addr, hashin)
+                                .probe_cache_manifest(rs_ref, addr, hashin, max_age)
                                 .await
                                 .with_context(|| format!("probing the local cache for {addr}"))
                             {
@@ -5964,154 +6001,164 @@ impl Engine {
         // write lock excludes all others, so one re-check suffices. On the rare
         // race-win we share without executing; otherwise we execute + cache the
         // full set, which `build_eresult` filters per caller.
-        let (executed, manifest, remote, hit) =
-            match self.probe_cache_manifest(&rs, addr, hashin).await? {
-                // Same as branch A: where the blobs live stays unresolved until a
-                // caller needs them.
-                Probe::Live(manifest) => (
-                    None,
-                    Some(manifest),
-                    RemoteCell::new(),
-                    (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Local),
-                ),
-                probe @ (Probe::Absent | Probe::Stale { .. }) => {
-                    // A stale entry (I5) is a miss with a reason. Its manifest
-                    // is deleted here, under this write lock and before the
-                    // re-run: a re-run cut short (cancelled, or a write error)
-                    // after committing some of its blobs would otherwise
-                    // leave the old manifest naming the new bytes under the
-                    // old `hashout`s, and live again once the path is back.
-                    // Deleted, the entry is absent until a re-run commits a
-                    // whole one. The manifest stays in memory for
-                    // `report_stale_rebuild`.
-                    let stale = match probe {
-                        Probe::Stale { path, manifest } => {
-                            self.delete_stale_manifest(addr, hashin).await?;
-                            Some((path, manifest))
-                        }
-                        _ => None,
-                    };
-                    // The settled local miss: both probes came back empty under the
-                    // write lock, so this fires exactly once per cold target — the
-                    // probe itself stays silent on a miss (see
-                    // `probe_cache_manifest`). Uncacheable targets never reach this
-                    // path (early return above), so the hit/miss stats cover only
-                    // targets that could have hit. A hash-only request returned
-                    // before the write lock, so none of the events below is one.
-                    //
-                    // Formatted once for every event this branch emits.
-                    let addr_s = addr.format();
-                    rs.emit(crate::engine::event::BuildEventKind::LocalCacheMiss {
-                        addr: addr_s.clone(),
-                    });
-                    // Local miss under the write lock: ask the remote caches whether
-                    // this revision exists. Manifest only — no output blob is
-                    // downloaded here, and none may be: a dependent that just needs
-                    // this target's `hashout` must not pay for its outputs. The
-                    // manifest is mirrored into the local cache (safe under the write
-                    // lock, which excludes GC and other writers) and each caller pulls
-                    // the groups it reads in `execute_and_cache`.
-                    //
-                    // Bracket the pull with one `RemoteCacheRead` span per target
-                    // (only when a readable cache exists) so a slow download shows as
-                    // a single `↓` op in the per-target timeline — never one per
-                    // blob/cache.
-                    // Honor the target's `remote_enabled`: drivers whose output
-                    // embeds host-local paths (e.g. the nix driver bakes absolute
-                    // `/nix/store/...` wrapper paths) set it false so a wrapper built
-                    // on one machine is never pulled onto another that lacks that
-                    // store path — which would `exec` a missing path (status 127).
-                    //
-                    // After a stale miss the remote is skipped for this run
-                    // (I6): what it holds names no host path, so it is either
-                    // a revision built on another machine or the same stale
-                    // output, and neither is checked here.
-                    let remote_attempted = stale.is_none()
-                        && def.target.cache.remote_enabled
-                        && self.remote_caches.has_readable();
-                    let located = if remote_attempted {
-                        let span_addr = addr_s.clone();
-                        // Every blob a caller of this addr could read must still be on
-                        // the remote for the hit to stand — checked by presence, not by
-                        // transfer (see `RemoteCacheSet::blobs_exist`).
-                        let needed: Vec<String> = def.target.output_names();
-                        // A backend read error is not an error here: the remote
-                        // set reports it as absence (breaker), so the target is a
-                        // plain `Miss`. Only a local error the probe propagates
-                        // (mirroring the manifest) returns here, before any
-                        // outcome: the resolution failed, nothing was settled.
-                        crate::engine::event::emit_scope(
-                            &rs,
-                            crate::engine::event::BuildEventKind::RemoteCacheReadStart {
-                                addr: addr_s.clone(),
-                            },
-                            move |error| crate::engine::event::BuildEventKind::RemoteCacheReadEnd {
-                                addr: span_addr,
-                                error: error.map(crate::engine::event::ErrorDetail::into_message),
-                            },
-                            self.probe_remote_revision(ctoken, addr, opts.hashin.as_str(), &needed),
+        let (executed, manifest, remote, hit) = match self
+            .probe_cache_manifest(&rs, addr, hashin, max_age)
+            .await?
+        {
+            // Same as branch A: where the blobs live stays unresolved until a
+            // caller needs them.
+            Probe::Live(manifest) => (
+                None,
+                Some(manifest),
+                RemoteCell::new(),
+                (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Local),
+            ),
+            probe @ (Probe::Absent | Probe::Stale { .. }) => {
+                // A stale entry (I5) is a miss with a reason. Its manifest
+                // is deleted here, under this write lock and before the
+                // re-run: a re-run cut short (cancelled, or a write error)
+                // after committing some of its blobs would otherwise
+                // leave the old manifest naming the new bytes under the
+                // old `hashout`s, and live again once the path is back.
+                // Deleted, the entry is absent until a re-run commits a
+                // whole one. The manifest stays in memory for
+                // `report_stale_rebuild`. An expired one (D27) goes the
+                // same way, so a re-run cut short leaves nothing that
+                // names its bytes under the old `hashout`s.
+                let stale = match probe {
+                    Probe::Stale { reason, manifest } => {
+                        self.delete_stale_manifest(addr, hashin, &reason).await?;
+                        Some((reason, manifest))
+                    }
+                    _ => None,
+                };
+                // The settled local miss: both probes came back empty under the
+                // write lock, so this fires exactly once per cold target — the
+                // probe itself stays silent on a miss (see
+                // `probe_cache_manifest`). Uncacheable targets never reach this
+                // path (early return above), so the hit/miss stats cover only
+                // targets that could have hit. A hash-only request returned
+                // before the write lock, so none of the events below is one.
+                //
+                // Formatted once for every event this branch emits.
+                let addr_s = addr.format();
+                rs.emit(crate::engine::event::BuildEventKind::LocalCacheMiss {
+                    addr: addr_s.clone(),
+                });
+                // Local miss under the write lock: ask the remote caches whether
+                // this revision exists. Manifest only — no output blob is
+                // downloaded here, and none may be: a dependent that just needs
+                // this target's `hashout` must not pay for its outputs. The
+                // manifest is mirrored into the local cache (safe under the write
+                // lock, which excludes GC and other writers) and each caller pulls
+                // the groups it reads in `execute_and_cache`.
+                //
+                // Bracket the pull with one `RemoteCacheRead` span per target
+                // (only when a readable cache exists) so a slow download shows as
+                // a single `↓` op in the per-target timeline — never one per
+                // blob/cache.
+                // Honor the target's `remote_enabled`: drivers whose output
+                // embeds host-local paths (e.g. the nix driver bakes absolute
+                // `/nix/store/...` wrapper paths) set it false so a wrapper built
+                // on one machine is never pulled onto another that lacks that
+                // store path — which would `exec` a missing path (status 127).
+                // `remote()` is also false for a `max_age_local` target
+                // (D17): the remote keeps no write time.
+                //
+                // After a stale miss the remote is skipped for this run
+                // (I6): what it holds names no host path, so it is either
+                // a revision built on another machine or the same stale
+                // output, and neither is checked here.
+                let remote_attempted = stale.is_none()
+                    && def.target.cache.remote()
+                    && self.remote_caches.has_readable();
+                let located = if remote_attempted {
+                    let span_addr = addr_s.clone();
+                    // Every blob a caller of this addr could read must still be on
+                    // the remote for the hit to stand — checked by presence, not by
+                    // transfer (see `RemoteCacheSet::blobs_exist`).
+                    let needed: Vec<String> = def.target.output_names();
+                    // A backend read error is not an error here: the remote
+                    // set reports it as absence (breaker), so the target is a
+                    // plain `Miss`. Only a local error the probe propagates
+                    // (mirroring the manifest) returns here, before any
+                    // outcome: the resolution failed, nothing was settled.
+                    crate::engine::event::emit_scope(
+                        &rs,
+                        crate::engine::event::BuildEventKind::RemoteCacheReadStart {
+                            addr: addr_s.clone(),
+                        },
+                        move |error| crate::engine::event::BuildEventKind::RemoteCacheReadEnd {
+                            addr: span_addr,
+                            error: error.map(crate::engine::event::ErrorDetail::into_message),
+                        },
+                        self.probe_remote_revision(ctoken, addr, opts.hashin.as_str(), &needed),
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                match located {
+                    Some((manifest, rev)) => {
+                        // A revision located on the remote is a cache hit —
+                        // "already built elsewhere", execution skipped. Emit it so
+                        // the cached count (TUI, GHA, telemetry) reflects remote
+                        // hits, not just local ones.
+                        rs.emit(crate::engine::event::BuildEventKind::RemoteCacheHit {
+                            addr: addr_s.clone(),
+                            cache: self.remote_caches.cache_name(&rev).map(str::to_owned),
+                        });
+                        rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
+                            addr: addr_s,
+                            outcome: hcore::events::CacheOutcomeKind::RemoteHit,
+                            reason: None,
+                            stale_host_path: None,
+                        });
+                        // The one place the answer is already in hand: this cell
+                        // just located the revision, so the lazy cell starts
+                        // resolved and no caller re-fetches the manifest.
+                        (
+                            None,
+                            Some(Arc::new(manifest)),
+                            known_remote(Some(Arc::new(rev))),
+                            (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Remote),
                         )
-                        .await?
-                    } else {
-                        None
-                    };
-                    match located {
-                        Some((manifest, rev)) => {
-                            // A revision located on the remote is a cache hit —
-                            // "already built elsewhere", execution skipped. Emit it so
-                            // the cached count (TUI, GHA, telemetry) reflects remote
-                            // hits, not just local ones.
-                            rs.emit(crate::engine::event::BuildEventKind::RemoteCacheHit {
+                    }
+                    None => {
+                        // Only a real remote lookup that came back empty is a
+                        // remote miss; skip the event when no readable remote was
+                        // consulted at all.
+                        if remote_attempted {
+                            rs.emit(crate::engine::event::BuildEventKind::RemoteCacheMiss {
                                 addr: addr_s.clone(),
-                                cache: self.remote_caches.cache_name(&rev).map(str::to_owned),
                             });
-                            rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
-                                addr: addr_s,
-                                outcome: hcore::events::CacheOutcomeKind::RemoteHit,
-                                reason: None,
-                                stale_host_path: None,
-                            });
-                            // The one place the answer is already in hand: this cell
-                            // just located the revision, so the lazy cell starts
-                            // resolved and no caller re-fetches the manifest.
-                            (
-                                None,
-                                Some(Arc::new(manifest)),
-                                known_remote(Some(Arc::new(rev))),
-                                (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Remote),
-                            )
                         }
-                        None => {
-                            // Only a real remote lookup that came back empty is a
-                            // remote miss; skip the event when no readable remote was
-                            // consulted at all.
-                            if remote_attempted {
-                                rs.emit(crate::engine::event::BuildEventKind::RemoteCacheMiss {
-                                    addr: addr_s.clone(),
-                                });
-                            }
-                            // The target's outcome, remote or not, and before the
-                            // build: a build that then fails still had to build.
-                            rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
-                                addr: addr_s.clone(),
-                                outcome: hcore::events::CacheOutcomeKind::Miss,
-                                reason: stale
-                                    .as_ref()
-                                    .map(|(path, _)| crate::engine::host_paths::stale_reason(path)),
-                                stale_host_path: stale.as_ref().map(|(path, _)| path.clone()),
-                            });
-                            let executed = self
-                                .clone()
-                                .execute_and_cache_inner(rs.clone(), opts)
-                                .await?;
-                            if let Some((path, old)) = &stale {
-                                report_stale_rebuild(&rs, addr_s, path, old, &executed.meta);
-                            }
-                            (Some(Arc::new(executed)), None, known_remote(None), None)
+                        // The target's outcome, remote or not, and before the
+                        // build: a build that then fails still had to build.
+                        rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
+                            addr: addr_s.clone(),
+                            outcome: hcore::events::CacheOutcomeKind::Miss,
+                            reason: stale.as_ref().map(|(reason, _)| reason.message()),
+                            stale_host_path: stale
+                                .as_ref()
+                                .and_then(|(reason, _)| reason.host_path())
+                                .map(str::to_owned),
+                        });
+                        let executed = self
+                            .clone()
+                            .execute_and_cache_inner(rs.clone(), opts)
+                            .await?;
+                        // An expired entry's re-run is expected to differ
+                        // now and then (live state); only a gone host
+                        // path's is reported (I5).
+                        if let Some((StaleReason::HostPathGone { path }, old)) = &stale {
+                            report_stale_rebuild(&rs, addr_s, path, old, &executed.meta);
                         }
+                        (Some(Arc::new(executed)), None, known_remote(None), None)
                     }
                 }
-            };
+            }
+        };
 
         // A hit after all (the re-check, or the remote): the last failure is
         // stale. Under the write lock. An execute cleared it itself.
@@ -7029,7 +7076,7 @@ impl Engine {
                         // list leaves no manifest behind.
                         Ok(metas) => crate::engine::host_paths::checked_for_entry(
                             &addr,
-                            def.target.cache.remote_enabled,
+                            def.target.cache.remote(),
                             host_paths,
                         )
                         .await
@@ -7157,7 +7204,7 @@ impl Engine {
                     // host-local paths (nix wrappers) must never be uploaded, or
                     // another machine pulls a wrapper pointing at a store path it
                     // doesn't have.
-                    if out.is_ok() && !use_tmp_cache && def.target.cache.remote_enabled {
+                    if out.is_ok() && !use_tmp_cache && def.target.cache.remote() {
                         engine.spawn_remote_upload(&rs, addr.clone(), hashin.clone());
                     }
 
@@ -7298,7 +7345,7 @@ impl Engine {
         // snapshot: `cached_glob_walk` is keyed by `request_id`, and
         // `CachedWalker::file_hash` revalidates. Nothing else is resolved under
         // it, which is the entire difference from what this used to cost.
-        let fresh = self.new_hash_only_state(addr.clone(), rs.listed_facts_trust());
+        let fresh = self.new_nested_hash_only_state(rs, addr.clone());
         for input_addr in watched {
             let before = Arc::clone(&self)
                 .input_hashout(rs.clone(), &input_addr)
@@ -7579,7 +7626,7 @@ impl Engine {
         let addr = def.target.addr.clone();
         // Fresh request → fs inputs re-stat the post-write-back tree, yielding the
         // exact hashin the NEXT run will compute.
-        let fresh = self.new_hash_only_state(addr.clone(), rs.listed_facts_trust());
+        let fresh = self.new_nested_hash_only_state(rs, addr.clone());
         let fixpoint = match Arc::clone(&self).meta(fresh.clone(), &addr).await {
             Ok(m) => m.hashin,
             Err(e) => {
@@ -7705,20 +7752,28 @@ impl Engine {
     /// [`Probe::Stale`], never a hit — before `LocalCacheHit` and before any
     /// dependent folds its `hashout`. A stat error other than "gone" fails the
     /// target.
+    ///
+    /// **Max age (D27).** Likewise for a target with `max_age_local`: an entry
+    /// older than it, measured from its `written_at` to the root request's
+    /// start, is [`Probe::Stale`]. Only such a target reads `written_at`.
     async fn probe_cache_manifest(
         &self,
         rs: &Arc<RequestState>,
         addr: &Addr,
         hashin: &str,
+        max_age: Option<hplugin::driver::MaxAgeLocal>,
     ) -> anyhow::Result<Probe> {
-        use crate::engine::host_paths::Liveness;
-        let probe = match self.probe_manifest_blocking(addr, hashin).await? {
+        let max_age = max_age.map(|max_age| crate::engine::local_cache::MaxAgeProbe {
+            max_age,
+            request_start_ms: rs.data.started_at_ms,
+        });
+        let probe = match self.probe_manifest_blocking(addr, hashin, max_age).await? {
             None => Probe::Absent,
-            Some((manifest, Liveness::Live)) => Probe::Live(Arc::new(manifest)),
-            Some((manifest, Liveness::Stale { path })) => {
-                tracing::debug!(%addr, hashin, path, "local cache entry is stale: a host path it declares is gone");
+            Some((manifest, None)) => Probe::Live(Arc::new(manifest)),
+            Some((manifest, Some(reason))) => {
+                tracing::debug!(%addr, hashin, ?reason, "local cache entry is stale");
                 Probe::Stale {
-                    path,
+                    reason,
                     manifest: Arc::new(manifest),
                 }
             }
@@ -7742,14 +7797,26 @@ impl Engine {
         Ok(probe)
     }
 
-    /// Delete the manifest of a [`Probe::Stale`] entry. Only a
+    /// Delete the manifest(s) of a [`Probe::Stale`] entry. Only a
     /// [`MANIFEST_V3`](crate::engine::local_cache::MANIFEST_V3) declares host
-    /// paths, so it is the only manifest an entry can be stale by. The caller
-    /// holds the entry's write lock (I5): no reader is riding it and no other
-    /// writer is replacing it. Its blobs are left to GC.
-    async fn delete_stale_manifest(&self, addr: &Addr, hashin: &str) -> anyhow::Result<()> {
+    /// paths, so it is the only manifest an entry can be stale by a gone path;
+    /// an expired entry loses every manifest it has, since an older one left
+    /// behind would be read next. The caller holds the entry's write lock (I5):
+    /// no reader is riding it and no other writer is replacing it. Its blobs
+    /// are left to GC, or overwritten by the re-run under the same names.
+    async fn delete_stale_manifest(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        reason: &StaleReason,
+    ) -> anyhow::Result<()> {
+        use crate::engine::local_cache::{MANIFEST_V3, MANIFESTS};
+        let names: &'static [&'static str] = match reason {
+            StaleReason::HostPathGone { .. } => &[MANIFEST_V3],
+            StaleReason::MaxAgeLocal { .. } => &MANIFESTS,
+        };
         let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
-        hcore::blocking::run(move || cache.delete(&a, &h, crate::engine::local_cache::MANIFEST_V3))
+        hcore::blocking::run(move || cache.delete_all(&a, &h, names))
             .await
             .with_context(|| format!("deleting the stale cache entry of {addr}"))
     }

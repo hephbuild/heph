@@ -32,6 +32,15 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.25.1 (additive, a patch): `CacheConfig.max_age_local_ms` (4, `uint64`) —
+/// how old a target's local cache entry may be and still hit (D17); absent is
+/// no max age, a present 0 is refused. Never hashed. The skew, both ways: a
+/// 0.25.0 plugin sends none, so its targets have no max age, as before. A
+/// 0.25.1 plugin on a 0.25.0 host has it dropped at decode, so the target's
+/// local entry hits forever; its `remote_enabled` is already false (the SDK
+/// lowers a max age to remote off), so no remote hit brings back a stale
+/// entry on either host. No plugin must be rebuilt.
+///
 /// 0.25.0 (a break): credential presenters and source kinds cross the seam.
 /// `PluginComponents` gains `presenters` and `sources` (named handles to
 /// `StableCredentialPresenter` / `StableCredentialSource`), a layout change,
@@ -465,7 +474,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.25.0";
+pub const ABI_SEMVER: &str = "0.25.1";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
@@ -482,7 +491,7 @@ pub const MIN_PLUGIN_ABI: &str = "0.25.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.25.0";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.25.1";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with

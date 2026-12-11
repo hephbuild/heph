@@ -120,6 +120,8 @@ pub mod failure_slot;
 mod host_paths;
 pub mod invoke;
 pub mod log_api;
+pub(crate) mod max_age_local;
+pub mod wall_clock;
 pub use log_api::{
     FollowStep, LogFollower, LogInfo, LogNotStreamed, LogOptions, LogSource, LogUnavailable,
     NoOutputYet, OpenLog,

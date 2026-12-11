@@ -241,6 +241,15 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.25.1** (additive patch) — a local cache max age.
+  `CacheConfig.max_age_local_ms` (4, `uint64`, optional) is how old a
+  target's local cache entry may be and still hit; absent is no max age, a
+  present 0 is refused at decode. Never hashed. A 0.25.0 plugin sends none,
+  so its targets have no max age, as before. A 0.25.1 plugin on a 0.25.0
+  host has it dropped at decode, so the target's local entry hits forever;
+  its `remote_enabled` is already false (the SDK lowers a max age to remote
+  off), so no remote hit brings back a stale entry on either host. No
+  plugin must be rebuilt.
 - **0.25.0** (break, layout) — credential presenters and source kinds.
   `PluginComponents` gains `presenters` (`NamedPresenter`: a
   `StableCredentialPresenter` under its local name) and `sources`

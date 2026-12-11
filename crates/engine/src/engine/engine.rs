@@ -247,6 +247,9 @@ pub struct Engine {
     /// concrete type so [`Engine::invoke`] can drain its write-behind queue
     /// before an entrypoint's tool starts (D43).
     pub(crate) sqlite_writes: Arc<LocalCacheSQLite>,
+    /// The clock a root request's start and a local entry's `written_at` are
+    /// both read off (D27); shared with the sqlite tier.
+    pub(crate) wall_clock: Arc<crate::engine::wall_clock::WallClock>,
     /// The brake on the durable sqlite tier's writer thread, for
     /// [`hold_local_cache_writes`](Self::hold_local_cache_writes).
     #[cfg(any(test, feature = "test-support"))]
@@ -615,6 +618,13 @@ impl Engine {
         LocalCacheWriteHold(Arc::clone(&self.sqlite_writer_gate))
     }
 
+    /// Move this engine's wall clock `by` forward: requests started after the
+    /// call, and entries written after it, read the later time. What ages a
+    /// local entry past its target's `max_age_local` without waiting.
+    pub fn advance_wall_clock(&self, by: std::time::Duration) {
+        self.wall_clock.advance(by);
+    }
+
     /// Override `cache.db`'s maintenance knobs: the end-of-request reclaim
     /// policy (interval, floor, cap, chunk size) and the free space the
     /// `heph tool gc` conversion check sees, so a test neither waits an hour
@@ -923,11 +933,13 @@ impl Engine {
         // host's number is `host_cpus`, which `heph.core.resource("cpu")` reports.
         let parallelism = cfg.parallelism.unwrap_or_else(hcore::sysres::host_cpus);
 
+        let wall_clock = Arc::new(crate::engine::wall_clock::WallClock::default());
         let sqlite = LocalCacheSQLite::with_pipe_limit(
             crate::engine::local_cache::cache_db_path(&home),
             cfg.mem_cache.per_entry_bytes,
             2 * parallelism,
-        )?;
+        )?
+        .with_clock(wall_clock.clone());
         #[cfg(any(test, feature = "test-support"))]
         let sqlite_writer_gate = sqlite.writer_gate();
         let sqlite_writes = Arc::new(sqlite);
@@ -1034,6 +1046,7 @@ impl Engine {
             local_cache,
             local_cache_tmp,
             sqlite_writes,
+            wall_clock,
             #[cfg(any(test, feature = "test-support"))]
             sqlite_writer_gate,
             #[cfg(any(test, feature = "test-support"))]

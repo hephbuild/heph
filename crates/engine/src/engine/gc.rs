@@ -2884,14 +2884,15 @@ mod tests {
              PRAGMA auto_vacuum = {mode};
              PRAGMA journal_mode = WAL;
              CREATE TABLE artifacts (
-                 addr   TEXT NOT NULL,
-                 hashin TEXT NOT NULL,
-                 name   TEXT NOT NULL,
-                 data   BLOB NOT NULL,
+                 addr       TEXT NOT NULL,
+                 hashin     TEXT NOT NULL,
+                 name       TEXT NOT NULL,
+                 data       BLOB NOT NULL,
+                 written_at INTEGER,
                  PRIMARY KEY (addr, hashin, name)
              );
              CREATE INDEX idx_artifacts_addr_hashin ON artifacts (addr, hashin);
-             PRAGMA user_version = 1;"
+             PRAGMA user_version = 2;"
         ))
         .expect("schema");
         let blob = vec![0x5a_u8; 32 * 1024];

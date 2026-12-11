@@ -4,6 +4,7 @@ use crate::engine::cache_db_space::{
 use crate::engine::local_cache::{
     EntryWriter, Existence, LocalCache, NotFoundError, PendingWrite, SizedReader, TargetStream,
 };
+use crate::engine::wall_clock::WallClock;
 use anyhow::{Context, Result};
 use hcore::hartifactcontent;
 use hmodel::htaddr::Addr;
@@ -345,6 +346,9 @@ struct WriteJob {
     key: Key,
     buf: SpooledTempFile,
     size: i64,
+    /// `artifacts.written_at`: the cache clock at commit, or `None` for a
+    /// remote fill ([`LocalCacheSQLite::entry_writer_unstamped`]).
+    written_at_ms: Option<i64>,
     slot: Arc<PendingSlot>,
 }
 
@@ -429,7 +433,12 @@ impl WriterGate {
 /// Bump it, and extend [`migrate_schema`], with any schema change. An older heph
 /// opening a newer database re-runs its own `IF NOT EXISTS` DDL unconditionally
 /// and never reads this value, so a bump does not lock older binaries out.
-const SCHEMA_VERSION: i64 = 1;
+///
+/// - 1: `artifacts (addr, hashin, name, data)`.
+/// - 2: `artifacts.written_at`, nullable unix milliseconds: when this heph
+///   wrote the entry, what `max_age_local` measures (D27). An older heph's
+///   inserts name their columns and leave it NULL; so does a remote fill.
+const SCHEMA_VERSION: i64 = 2;
 
 /// The writer thread and the channel that feeds it, spawned on the first write.
 struct Writer {
@@ -464,6 +473,9 @@ pub struct LocalCacheSQLite {
     inline_threshold: usize,
     /// Set by [`Self::open_read_only`]: no schema migration, no writer.
     read_only: bool,
+    /// What stamps `written_at`: the engine's clock ([`Self::with_clock`]), so
+    /// an entry's age and the request's start are read off one clock.
+    clock: Arc<WallClock>,
     #[cfg(any(test, feature = "test-support"))]
     gate: Arc<WriterGate>,
     /// Test overrides of the maintenance knobs, so a test neither waits out
@@ -733,6 +745,7 @@ impl LocalCacheSQLite {
             pipe_sem: PipeSemaphore::new(pipe_limit),
             inline_threshold,
             read_only: false,
+            clock: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             gate: Arc::new(WriterGate::default()),
             #[cfg(any(test, feature = "test-support"))]
@@ -757,6 +770,12 @@ impl LocalCacheSQLite {
         )?;
         cache.read_only = true;
         Ok(cache)
+    }
+
+    /// Stamp `written_at` from `clock` rather than a clock of its own.
+    pub(crate) fn with_clock(mut self, clock: Arc<WallClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The brake on this cache's writer thread. See [`WriterGate`]. It lives on
@@ -838,6 +857,28 @@ impl LocalCacheSQLite {
         hashin: &str,
         name: &str,
     ) -> Result<Box<SqliteCacheWriter>> {
+        self.open_entry_writer(addr, hashin, name, Some(self.clock.clone()))
+    }
+
+    /// [`Self::entry_writer`] for an entry this heph did not build — a remote
+    /// fill: it leaves `written_at` NULL, which `max_age_local` reads as
+    /// expired (D27).
+    pub(crate) fn entry_writer_unstamped(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+    ) -> Result<Box<SqliteCacheWriter>> {
+        self.open_entry_writer(addr, hashin, name, None)
+    }
+
+    fn open_entry_writer(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        stamp: Option<Arc<WallClock>>,
+    ) -> Result<Box<SqliteCacheWriter>> {
         // No pending registration here: the key becomes pending when the finished
         // spool is *queued*, in `SqliteCacheWriter::commit`. Registering at open
         // would make every reader of the key wait out the caller's whole
@@ -850,7 +891,31 @@ impl LocalCacheSQLite {
             key: Some((Self::key(addr), hashin.to_string(), name.to_string())),
             buf: Some(SpooledTempFile::new(SPOOL_MEM_THRESHOLD)),
             size: 0,
+            stamp,
         }))
+    }
+
+    /// `written_at` of the committed entry, once any queued write of it has
+    /// landed: unix milliseconds, `None` when the entry has none or is absent.
+    fn written_at_committed(
+        &self,
+        addr_key: &str,
+        hashin: &str,
+        name: &str,
+    ) -> Result<Option<i64>> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT written_at FROM artifacts WHERE addr=?1 AND hashin=?2 AND name=?3",
+            )
+            .context("preparing written_at lookup")?;
+        match stmt.query_row(rusqlite::params![addr_key, hashin, name], |row| {
+            row.get::<_, Option<i64>>(0)
+        }) {
+            Ok(at) => Ok(at),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("looking up when {name} was written")),
+        }
     }
 
     /// The writer channel, spawning the writer thread (and opening the
@@ -1004,7 +1069,7 @@ fn migrate_schema(db_path: &std::path::Path) -> Result<()> {
         hwalk::migrate_lock::lock_migration(db_path, hwalk::migrate_lock::MIGRATE_LOCK_TIMEOUT)
             .context("serializing the sqlite cache schema migration")?;
 
-    let conn = Connection::open(db_path)
+    let mut conn = Connection::open(db_path)
         .with_context(|| format!("opening sqlite cache at {db_path:?}"))?;
     conn.busy_timeout(Duration::from_secs(10))
         .context("setting sqlite cache busy timeout")?;
@@ -1046,21 +1111,53 @@ fn migrate_schema(db_path: &std::path::Path) -> Result<()> {
          PRAGMA journal_mode = WAL;"
     })
     .context("setting sqlite cache persistent pragmas")?;
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         CREATE TABLE IF NOT EXISTS artifacts (
-             addr   TEXT NOT NULL,
-             hashin TEXT NOT NULL,
-             name   TEXT NOT NULL,
-             data   BLOB NOT NULL,
+    // One `BEGIN IMMEDIATE` for the DDL and the version stamp. `ALTER TABLE ADD
+    // COLUMN` has no `IF NOT EXISTS`, so v1 → v2 asks `table_info` inside the
+    // transaction: an older heph (which takes no migration lock) may have
+    // created the table, and a migrator that lost a race finds the column.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("starting the sqlite cache schema migration")?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS artifacts (
+             addr       TEXT NOT NULL,
+             hashin     TEXT NOT NULL,
+             name       TEXT NOT NULL,
+             data       BLOB NOT NULL,
+             written_at INTEGER,
              PRIMARY KEY (addr, hashin, name)
          );
-         CREATE INDEX IF NOT EXISTS idx_artifacts_addr_hashin ON artifacts (addr, hashin);
-         PRAGMA user_version = {SCHEMA_VERSION};
-         COMMIT;"
-    ))
+         CREATE INDEX IF NOT EXISTS idx_artifacts_addr_hashin ON artifacts (addr, hashin);",
+    )
     .context("initialising sqlite cache schema")?;
+    if !has_column(&tx, "artifacts", "written_at")? {
+        tx.execute_batch("ALTER TABLE artifacts ADD COLUMN written_at INTEGER;")
+            .context("adding written_at to the sqlite cache")?;
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+        .context("stamping the sqlite cache schema version")?;
+    tx.commit()
+        .context("committing the sqlite cache schema migration")?;
     Ok(())
+}
+
+/// Whether `table` has a column named `column`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .with_context(|| format!("reading the columns of {table}"))?;
+    let mut rows = stmt
+        .query([])
+        .with_context(|| format!("reading the columns of {table}"))?;
+    while let Some(row) = rows
+        .next()
+        .with_context(|| format!("reading the columns of {table}"))?
+    {
+        if row.get_ref(1)?.as_str()? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Releases every slot still registered when the writer thread goes away, so that
@@ -1342,11 +1439,17 @@ fn process_batch(conn: &mut Connection, batch: &mut [WriterCmd]) -> Result<()> {
         match cmd {
             WriterCmd::Write(job) => {
                 tx.prepare_cached(
-                    "INSERT OR REPLACE INTO artifacts (addr, hashin, name, data) \
-                     VALUES (?1, ?2, ?3, zeroblob(?4))",
+                    "INSERT OR REPLACE INTO artifacts (addr, hashin, name, data, written_at) \
+                     VALUES (?1, ?2, ?3, zeroblob(?4), ?5)",
                 )
                 .and_then(|mut stmt| {
-                    stmt.execute(rusqlite::params![job.key.0, job.key.1, job.key.2, job.size])
+                    stmt.execute(rusqlite::params![
+                        job.key.0,
+                        job.key.1,
+                        job.key.2,
+                        job.size,
+                        job.written_at_ms
+                    ])
                 })
                 .with_context(|| {
                     format!(
@@ -1438,6 +1541,16 @@ impl LocalCache for LocalCacheSQLite {
 
     fn writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
         Ok(self.entry_writer(addr, hashin, name)?)
+    }
+
+    fn mirror_writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
+        Ok(self.entry_writer_unstamped(addr, hashin, name)?)
+    }
+
+    fn written_at(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<i64>> {
+        let addr_key = Self::key(addr);
+        self.pending.wait_if_pending(&addr_key, hashin, name);
+        self.written_at_committed(&addr_key, hashin, name)
     }
 
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
@@ -1766,6 +1879,8 @@ pub(crate) struct SqliteCacheWriter {
     key: Option<Key>,
     buf: Option<SpooledTempFile>,
     size: usize,
+    /// The clock `written_at` is read off at commit; `None` leaves it NULL.
+    stamp: Option<Arc<WallClock>>,
 }
 
 impl io::Write for SqliteCacheWriter {
@@ -1799,6 +1914,10 @@ impl EntryWriter for SqliteCacheWriter {
             )
         })?;
 
+        // Stamped at enqueue, not at the batch commit: the entry was complete
+        // now, and a batch held back by another process's lock must not make
+        // it read younger.
+        let written_at_ms = self.stamp.as_ref().map(|clock| clock.now_ms());
         // The key becomes pending here, at enqueue — see `writer` for why not at
         // open. From this point `exists`/`reader` wait for the writer thread's
         // batch commit rather than answering from stale committed state.
@@ -1808,6 +1927,7 @@ impl EntryWriter for SqliteCacheWriter {
                     key,
                     buf,
                     size,
+                    written_at_ms,
                     slot,
                 })
             })
@@ -2222,6 +2342,7 @@ mod tests {
             key: ("//pkg:t".to_string(), "h".to_string(), name.to_string()),
             buf: SpooledTempFile::new(SPOOL_MEM_THRESHOLD),
             size,
+            written_at_ms: None,
             slot: PendingSlot::new(),
         })
     }
@@ -2607,6 +2728,7 @@ mod tests {
                     key,
                     buf: SpooledTempFile::new(SPOOL_MEM_THRESHOLD),
                     size: 1,
+                    written_at_ms: None,
                     slot,
                 })
             })
@@ -2617,6 +2739,7 @@ mod tests {
                     key,
                     buf: SpooledTempFile::new(SPOOL_MEM_THRESHOLD),
                     size: 2,
+                    written_at_ms: None,
                     slot,
                 })
             })
@@ -3906,6 +4029,150 @@ mod tests {
             "INSERT INTO artifacts (addr, hashin, name, data) VALUES (?1, 'h', 'keep', ?2)",
             rusqlite::params![LocalCacheSQLite::key(addr), b"kept bytes".as_slice()],
         )?;
+        Ok(())
+    }
+
+    fn has_written_at(path: &std::path::Path) -> Result<bool> {
+        has_column(&Connection::open(path)?, "artifacts", "written_at")
+    }
+
+    /// v1 → v2 adds `written_at` and keeps every row; a row from before the
+    /// migration has no write time, which `max_age_local` reads as expired.
+    #[test]
+    fn written_at_migrates_and_keeps_entries() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "old");
+        none_db(&path, &addr)?;
+        assert!(!has_written_at(&path)?, "a v1 database has no written_at");
+
+        let cache = open(&path)?;
+        assert_kept(&cache, &addr)?;
+        assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+        assert!(has_written_at(&path)?);
+        assert_eq!(cache.written_at(&addr, "h", "keep")?, None);
+
+        put(&cache, &addr, "new", b"y")?;
+        assert!(
+            cache.written_at(&addr, "h", "new")?.is_some(),
+            "a write after the migration is stamped"
+        );
+        Ok(())
+    }
+
+    /// N-1 heph's write — `INSERT OR REPLACE` naming four columns — still
+    /// works on a v2 database, and leaves `written_at` NULL (even over a row
+    /// this heph stamped).
+    #[test]
+    fn an_older_heph_can_still_insert() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "t");
+        let cache = open(&path)?;
+        put(&cache, &addr, "a", b"x")?;
+        assert!(cache.written_at(&addr, "h", "a")?.is_some());
+
+        let older = Connection::open(&path)?;
+        for name in ["a", "b"] {
+            older.execute(
+                "INSERT OR REPLACE INTO artifacts (addr, hashin, name, data) \
+                 VALUES (?1, 'h', ?2, ?3)",
+                rusqlite::params![LocalCacheSQLite::key(&addr), name, b"older".as_slice()],
+            )?;
+        }
+        drop(older);
+
+        for name in ["a", "b"] {
+            let mut data = Vec::new();
+            cache
+                .reader(&addr, "h", name)?
+                .reader
+                .read_to_end(&mut data)?;
+            assert_eq!(data, b"older", "{name}");
+            assert_eq!(cache.written_at(&addr, "h", name)?, None, "{name}");
+        }
+        Ok(())
+    }
+
+    /// Compaction — the `VACUUM` of a `heph tool gc` conversion, and the
+    /// end-of-request `incremental_vacuum` — keeps the column and its values.
+    #[test]
+    fn compaction_keeps_written_at() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let old = make_addr("pkg", "old");
+        none_db(&path, &old)?;
+        let cache = open(&path)?;
+        cache.set_maintenance_overrides(MaintenanceOverrides {
+            policy: Some(small_policy()),
+            free_space: Some(u64::MAX),
+            ..MaintenanceOverrides::default()
+        });
+        let fresh = make_addr("pkg", "fresh");
+        put(&cache, &fresh, "a", b"x")?;
+        let stamped = cache.written_at(&fresh, "h", "a")?;
+        assert!(stamped.is_some());
+
+        let report = cache.compact_for_gc(Box::new(|| true))?;
+        assert!(
+            matches!(report.action, CompactAction::Converted { .. }),
+            "{report:?}"
+        );
+        assert!(has_written_at(&path)?, "VACUUM kept the column");
+        assert_eq!(cache.written_at(&fresh, "h", "a")?, stamped);
+        assert_eq!(cache.written_at(&old, "h", "keep")?, None);
+
+        let reclaim = fill_and_free(&cache, &path)?;
+        let kept = cache.written_at(&reclaim, "h", "keep")?;
+        assert!(kept.is_some());
+        write_sidecar(&path, SystemTime::now() - Duration::from_secs(2 * 60 * 60))?;
+        let report = cache.reclaim_after_trim()?;
+        assert!(
+            matches!(report.action, CompactAction::Vacuumed { .. }),
+            "{report:?}"
+        );
+        assert!(has_written_at(&path)?, "incremental_vacuum kept the column");
+        assert_eq!(cache.written_at(&reclaim, "h", "keep")?, kept);
+        assert_eq!(cache.written_at(&fresh, "h", "a")?, stamped);
+        assert_eq!(cache.written_at(&old, "h", "keep")?, None);
+        Ok(())
+    }
+
+    /// Two processes migrating one v1 database at once — two threads, each on
+    /// its own connection — both succeed: the loser of the race finds the
+    /// column already added instead of failing the `ALTER TABLE`.
+    #[test]
+    fn concurrent_migration_from_two_processes() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "old");
+        none_db(&path, &addr)?;
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), Arc::clone(&barrier));
+                std::thread::spawn(move || -> Result<()> {
+                    barrier.wait();
+                    migrate_schema(&path)
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("thread")?;
+        }
+        assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+        assert!(has_written_at(&path)?);
+
+        // A migrator that skips the lock (an older heph takes none) and finds
+        // the version behind runs the guarded DDL again: it must not fail.
+        Connection::open(&path)?.execute_batch("PRAGMA user_version = 1;")?;
+        migrate_schema(&path)?;
+        assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+
+        let cache = open(&path)?;
+        assert_kept(&cache, &addr)?;
+        assert_eq!(cache.written_at(&addr, "h", "keep")?, None);
         Ok(())
     }
 

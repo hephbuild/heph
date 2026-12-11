@@ -113,6 +113,17 @@ impl LocalCache for LocalCacheMem {
         self.inner.writer(addr, hashin, name)
     }
 
+    /// [`writer`](Self::writer)'s invalidation, then the inner tier's mirror.
+    fn mirror_writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
+        self.cache.remove(&KeyRef(addr, hashin, name));
+        self.inner.mirror_writer(addr, hashin, name)
+    }
+
+    /// Never answered from memory: the write time lives with the inner tier.
+    fn written_at(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<i64>> {
+        self.inner.written_at(addr, hashin, name)
+    }
+
     /// Forwarded, so the tier below can still take the file — but only after the
     /// same invalidation `writer` does, and at the same point: before the new
     /// bytes land, so a reader arriving mid-adopt misses here and falls through

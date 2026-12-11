@@ -149,12 +149,18 @@ message Output {
   repeated Path paths = 2;
 }
 
-// Every field is required: no zero is a safe stand-in (`history = 0` keeps no
+// Fields 1-3 are required: no zero is a safe stand-in (`history = 0` keeps no
 // revision at all).
 message CacheConfig {
   bool enabled = 1;
   bool remote_enabled = 2;
   uint32 history = 3;
+  // How old a local entry may be and still hit, in milliseconds (since
+  // 0.25.1). Absent is no limit — what every older plugin sends. A present
+  // value is never 0. A plugin that sets it also sends `remote_enabled` false,
+  // so an older host that drops it still keeps the target off the remote
+  // cache. Never hashed.
+  uint64 max_age_local_ms = 4;
 }
 
 // Driver parsed form. Mirrors driver::targetdef::TargetDef. `addr`, `raw_def`,
