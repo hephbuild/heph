@@ -492,6 +492,68 @@ async fn a_cache_naming_a_credential_reads_with_its_material() -> anyhow::Result
     Ok(())
 }
 
+/// The disk tier's entries.
+fn stored(ws: &Workspace) -> anyhow::Result<Vec<PathBuf>> {
+    let dir = ws.engine.home.join("auth");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).context("read the credential store")? {
+        let path = entry.context("credential store entry")?.path();
+        if path.extension().is_some_and(|x| x == "json") {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// D22 on the cache path: a cache credential read from the host environment
+/// authenticates the cache, but its material is never written to the disk
+/// tier, though the credential has a `ttl`. The next invocation acquires it
+/// again rather than reading it back. `$HOME` is the variable, so no test sets
+/// one; the cache requires it as the bearer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_env_derived_cache_credential_is_never_persisted() -> anyhow::Result<()> {
+    let home = std::env::var("HOME").context("HOME is set in every test process")?;
+    let bearer = format!("Bearer {home}");
+    let server = KvServer::open()?;
+    *server.state.require.lock().expect("require lock") = Some((bearer.clone(), 401));
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "cache", driver = "auth.credential",
+       sources = [heph.auth.env(["HOME"], kind = "bearer")], ttl = "1h",
+       present = {"env": {"T": "${token}"}})
+"#,
+    );
+    write_targets(&ws, &["t"]);
+
+    let cold = run(&ws.engine, "//pkg:t").await?;
+    assert_eq!(state(&ws.engine), Some(CacheCredentialState::Enabled));
+    assert!(
+        server.objects() > 0,
+        "the cold run uploads: {:?}",
+        server.seen()
+    );
+    assert!(stored(&ws)?.is_empty(), "the cold run persisted it");
+
+    forget_local(&ws)?;
+    let warm_engine = ws.reopen()?;
+    let warm = run(&warm_engine, "//pkg:t").await?;
+    assert_eq!(warm, cold, "the warm run is served by the remote cache");
+    assert_eq!(state(&warm_engine), Some(CacheCredentialState::Enabled));
+    assert!(stored(&ws)?.is_empty(), "the warm run persisted it");
+
+    let seen = server.seen();
+    assert!(
+        seen.iter()
+            .all(|s| s.auth.as_deref() == Some(bearer.as_str())),
+        "every request carries the environment's bearer: {seen:?}"
+    );
+    Ok(())
+}
+
 /// I12: a credential that cannot be acquired disables the cache, not the
 /// build; the warning names the sign-in command.
 #[tokio::test]
