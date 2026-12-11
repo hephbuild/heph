@@ -40,10 +40,7 @@ const PAST_THE_POINT: Duration = Duration::from_secs(8);
 
 /// A workspace whose timers run with a 1 s floor and slice.
 fn workspace() -> Workspace {
-    Workspace::with_refresh_timing(Timing {
-        floor: Duration::from_secs(1),
-        slice: Duration::from_secs(1),
-    })
+    Workspace::with_refresh_timing(timing())
 }
 
 /// A source command printing `{"token": "t<n>"}`, `n` how many times it has
@@ -585,6 +582,60 @@ async fn inspect_failure_json_carries_the_refresh_events() -> anyhow::Result<()>
         !kinds.contains(&"stopped"),
         "teardown reports `stopped` after the failure is made: {json}"
     );
+    Ok(())
+}
+
+// -- through a runner (O-R3, R-E3) ---------------------------------------------
+
+/// The refresh-ahead timing every runner check runs with.
+fn timing() -> Timing {
+    Timing {
+        floor: Duration::from_secs(1),
+        slice: Duration::from_secs(1),
+    }
+}
+
+/// O-R3: `//app:use`, run through `runner` (none: locally), sees its
+/// presented file rewritten in place: the runner reaches
+/// `.heph/auth/<addr>/` as a directory at the same path, not a copy and not
+/// a bind mount of the one file.
+async fn assert_rename_seen(ws: &Workspace, runner: Option<&str>) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    write_credential(ws, &counting_source(&counter, None), Some("20s"), FILE);
+    let extra = runner.map_or_else(
+        || "cache = False,".to_string(),
+        |r| format!("cache = False, runner = {r:?},"),
+    );
+    write_consumer(ws, WAIT_FOR_A_NEW_TOKEN, &extra);
+    let rs = ws.engine.new_state();
+    let out = output_in(&ws.engine, rs, USE).await?;
+    assert_eq!(
+        out, "t1 t2",
+        "through {runner:?}, the target sees the file rewritten"
+    );
+    Ok(())
+}
+
+/// O-R3: the rename is seen locally and through a `wrap` runner (an argv
+/// prefix and env over a local process). The `oci` and devenv runners are
+/// not checked here: the `oci` runner needs a daemon and its own plugin
+/// parts (which clash with the harness's `oci` presenter plugin), devenv
+/// an opt-in environment.
+#[tokio::test]
+async fn a_rename_is_seen_through_each_runner() -> anyhow::Result<()> {
+    assert_rename_seen(&workspace(), None).await?;
+
+    let ws = workspace();
+    ws.write_build_file(
+        "xr",
+        r#"target(name = "runner", driver = "bash", out = "runner.json", run = """cat > $OUT <<'JSON'
+{"version": 1, "fingerprint": "fp-1", "runner": "wrap",
+ "config": {"prefix": ["/usr/bin/env", "XR_PREFIX=yes"], "env": {"XR_MARK": "wrapped"}}}
+JSON""")
+"#,
+    );
+    assert_rename_seen(&ws, Some("//xr:runner")).await?;
     Ok(())
 }
 
