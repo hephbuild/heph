@@ -44,6 +44,34 @@ fn env_def() -> CredentialDef {
     }
 }
 
+/// A source that declares a sign-in: a failure of its command is what a
+/// lapsed sign-in looks like.
+fn login_def() -> CredentialDef {
+    CredentialDef {
+        sources: vec![SourceDecl {
+            kind: SourceKind::Passthrough {
+                paths: std::collections::BTreeMap::new(),
+                login: vec![vec!["vendor".to_string(), "login".to_string()]],
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        }],
+        present: None,
+        ttl: None,
+    }
+}
+
+/// `heph auth login //auth:<name>`, as argv.
+fn login_argv(name: &str) -> Vec<String> {
+    ["heph", "auth", "login"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([addr(name).format()])
+        .collect()
+}
+
 /// `{token: value}`, expiring `life` after the clock's now.
 fn token(clock: &Clock, value: &str, life: Duration) -> Material {
     Material {
@@ -152,7 +180,18 @@ impl Harness {
     /// A live hold on credential `name` for the consumer's run, on its own
     /// cell, refreshed by `run`.
     fn live(&self, name: &str, run: FakeRun, held: Acquired) -> Arc<LiveCredential> {
-        let mut refresher = Refresher::fake(env_def(), 0, run);
+        self.live_of(env_def(), name, run, held)
+    }
+
+    /// [`Harness::live`], refreshed through the source `def` declares.
+    fn live_of(
+        &self,
+        def: CredentialDef,
+        name: &str,
+        run: FakeRun,
+        held: Acquired,
+    ) -> Arc<LiveCredential> {
+        let mut refresher = Refresher::fake(def, 0, run);
         refresher.permits = Some(Arc::clone(&self.permits));
         LiveCredential::with_parts(
             &addr(name),
@@ -303,7 +342,15 @@ async fn each_outcome_emits_its_typed_event() {
             (FailReason::Other, RefreshFailReason::Other),
         ]
         .into_iter()
-        .map(|(r, want)| (failed(r), vec![RefreshOutcome::Failed { reason: want }])),
+        .map(|(r, want)| {
+            (
+                failed(r),
+                vec![RefreshOutcome::Failed {
+                    reason: want,
+                    remedy: Vec::new(),
+                }],
+            )
+        }),
     )
     .chain(
         [
@@ -347,6 +394,20 @@ async fn each_outcome_emits_its_typed_event() {
         let row = format!("{outcome:?}");
         record(&shared, 0, &mut t, 7, outcome, &Timing::default());
         let events = h.events();
+        // A sign-in is the remedy of a source that needs one, as argv.
+        let want: Vec<RefreshOutcome> = want
+            .into_iter()
+            .map(|o| match o {
+                RefreshOutcome::Failed {
+                    reason: reason @ RefreshFailReason::LoginRequired { .. },
+                    ..
+                } => RefreshOutcome::Failed {
+                    reason,
+                    remedy: login_argv(&name),
+                },
+                o => o,
+            })
+            .collect();
         assert_eq!(outcomes(&events), want.iter().collect::<Vec<_>>(), "{row}");
         let first = events.first().expect("an event");
         assert_eq!(first.credential, addr(&name).format(), "{row}");
@@ -537,10 +598,12 @@ async fn repeated_identical_outcomes_collapse_into_one_event() {
             [
                 RefreshOutcome::Busy,
                 RefreshOutcome::Failed {
-                    reason: RefreshFailReason::SourceExit { code: Some(1) }
+                    reason: RefreshFailReason::SourceExit { code: Some(1) },
+                    ..
                 },
                 RefreshOutcome::Failed {
-                    reason: RefreshFailReason::SourceExit { code: Some(2) }
+                    reason: RefreshFailReason::SourceExit { code: Some(2) },
+                    ..
                 },
                 RefreshOutcome::Refreshed,
                 RefreshOutcome::Refreshed,
@@ -1099,5 +1162,153 @@ async fn a_write_failure_or_a_nested_timeout_is_retried_after_the_floor() {
             Some(unix(h.clock.wall() + Timing::default().floor)),
             "{row}: retried after the floor"
         );
+    }
+}
+
+/// PV1/PV2: a failed refresh's hint gives each reason its own next action,
+/// with the exit code and the old expiry in RFC 3339. The sign-in is
+/// offered, and carried as argv on the event's `remedy`, only for a source
+/// that needs a sign-in or whose command failed and declares a `login`.
+#[tokio::test]
+async fn a_failure_hint_gives_each_reason_its_own_next_action() {
+    const LOGIN: &str = "`heph auth login";
+    let mut h = harness();
+    // (source declares a login, reason, wanted remedy, words the hint has)
+    let rows: Vec<(bool, FailReason, bool, &[&str])> = vec![
+        (
+            true,
+            FailReason::SourceExit { code: Some(3) },
+            true,
+            &["(source_exit, code 3)", LOGIN],
+        ),
+        (
+            false,
+            FailReason::SourceExit { code: Some(3) },
+            false,
+            &["(source_exit, code 3)", "Fix the source"],
+        ),
+        (
+            false,
+            FailReason::LoginRequired {
+                command: "heph auth login x".to_string(),
+            },
+            true,
+            &["(login_required)", LOGIN],
+        ),
+        (
+            true,
+            FailReason::TimedOut,
+            false,
+            &["(timed_out)", "without input"],
+        ),
+        (
+            true,
+            FailReason::RenderFailed,
+            false,
+            &["(render_failed)", "presentation"],
+        ),
+        (
+            true,
+            FailReason::DeclarationChanged,
+            false,
+            &["(declaration_changed)", "Run again"],
+        ),
+        (
+            true,
+            FailReason::Cancelled,
+            false,
+            &["(cancelled)", "Nothing to do"],
+        ),
+        (
+            true,
+            FailReason::StoreStampUnchanged,
+            false,
+            &["(store_stamp_unchanged)", "Fix the source"],
+        ),
+        // No sign-in for any of these three, even from a source with a
+        // `login`: a sign-in repairs none of them.
+        (
+            true,
+            FailReason::WriteFailed,
+            false,
+            &["(write_failed)", "Check the file system"],
+        ),
+        (
+            true,
+            FailReason::RefreshTimedOut,
+            false,
+            &["(timed_out)", "without input"],
+        ),
+        (true, FailReason::Other, false, &["(other)", "Read the log"]),
+    ];
+    let expiry_secs = unix(h.clock.wall() + Duration::from_secs(600));
+    let rfc3339 =
+        chrono::DateTime::from_timestamp(i64::try_from(expiry_secs).expect("in range"), 0)
+            .expect("a time")
+            .to_rfc3339();
+    for (i, (signs_in, reason, wants_remedy, words)) in rows.into_iter().enumerate() {
+        let name = format!("h{i}");
+        let calls = Calls::default();
+        let live = h.live_of(
+            if signs_in { login_def() } else { env_def() },
+            &name,
+            minting(
+                &h.clock,
+                &calls,
+                &name,
+                Duration::from_secs(3600),
+                Duration::ZERO,
+            ),
+            acquired(
+                &h.clock,
+                token(&h.clock, "held", Duration::from_secs(3600)),
+                &name,
+                Duration::ZERO,
+            ),
+        );
+        let shared = h.shared(&name);
+        shared.tallies.lock()[0].expires_at = Some(expiry_secs);
+        let mut t = timed(live);
+        let row = format!("{reason:?} (login declared: {signs_in})");
+        record(
+            &shared,
+            0,
+            &mut t,
+            1,
+            Outcome::Failed {
+                reason,
+                message: "no".to_string(),
+            },
+            &Timing::default(),
+        );
+        let events = h.events();
+        let remedy = match &events.first().expect("an event").outcome {
+            RefreshOutcome::Failed { remedy, .. } => remedy.clone(),
+            other => panic!("{row}: {other:?}"),
+        };
+        let want = if wants_remedy {
+            login_argv(&name)
+        } else {
+            Vec::new()
+        };
+        assert_eq!(remedy, want, "{row}");
+        let hints = failure_hints(&shared.tallies.lock(), h.clock.wall());
+        let [hint] = hints.as_slice() else {
+            panic!("{row}: {hints:?}");
+        };
+        let text = &hint.text;
+        assert!(
+            text.len() <= hcore::diagnostic::HINT_CAP,
+            "{row}: a box would cut it: {text}"
+        );
+        assert!(text.contains(&rfc3339), "{row}: {text}");
+        assert!(text.contains("before it expired"), "{row}: {text}");
+        assert!(!text.contains("Unix time"), "{row}: {text}");
+        for w in words {
+            assert!(text.contains(w), "{row}: {w:?} not in {text}");
+        }
+        if !wants_remedy {
+            assert!(!text.contains("auth login"), "{row}: {text}");
+        }
     }
 }

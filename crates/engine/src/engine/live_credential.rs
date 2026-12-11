@@ -708,6 +708,15 @@ impl LiveCredential {
         &self.clock
     }
 
+    /// The source a refresh re-runs declares a `login`: a failure of its
+    /// command is what a lapsed sign-in looks like, and `heph auth login`
+    /// may repair it.
+    pub fn source_signs_in(&self) -> bool {
+        self.refresher
+            .source()
+            .is_some_and(|s| !s.login().is_empty())
+    }
+
     /// The stamp of the store entry a refresh reads and writes: what re-arms
     /// a remembered failure when it moves (R-I7).
     pub fn entry_stamp(&self) -> Option<SystemTime> {

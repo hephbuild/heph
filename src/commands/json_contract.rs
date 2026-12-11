@@ -551,7 +551,12 @@ mod tests {
             "CredentialRefreshEntry" => {
                 Derived(crate::commands::run_json::CredentialRefreshEntry::__OUTPUT_SHAPE)
             }
-            "RefreshVia" => Hand(&[("", "\"file\""), ("", "\"helper\""), ("", "\"unknown\"")]),
+            "RefreshVia" => Hand(&[
+                ("", "\"env\""),
+                ("", "\"file\""),
+                ("", "\"helper\""),
+                ("", "\"unknown\""),
+            ]),
             "RefreshFrom" => Hand(&[("", "\"source\""), ("", "\"store\""), ("", "\"unknown\"")]),
             "RefreshOutcome" => Hand(&[
                 (".kind", "\"armed\""),
@@ -562,6 +567,7 @@ mod tests {
                 (".kind", "\"still_current\""),
                 (".kind", "\"failed\""),
                 ("{kind=failed}.reason", "@RefreshFailReason"),
+                ("{kind=failed}.remedy", "[string]"),
                 (".kind", "\"busy\""),
                 (".kind", "\"cannot_refresh\""),
                 ("{kind=cannot_refresh}.reason", "@CannotRefreshReason"),

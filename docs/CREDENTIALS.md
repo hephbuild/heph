@@ -969,15 +969,22 @@ another process's refresh). A cancelled refresh is never remembered. Nor
 is a failure that is not the source's answer: a `render_failed` is retried
 with the next material at its own point, and a `write_failed`, or a nested
 refresh past its 120 s bound (`timed_out`), after the floor; the files of
-material already held are written again without running the source. If the target then fails, its failure report
-names the credential, its files, the old expiry, whether the target ended
-before or after it, and `heph auth login <addr>`.
+material already held are written again without running the source. If the
+target then fails, its failure report names the credential, its files, the
+reason (with the source's exit code), the old expiry (RFC 3339), whether the
+target ended before or after it, and that reason's own next action. It
+offers `heph auth login <addr>` only where a sign-in can help: a source that
+needs one (`login_required`), or a source that declares a `login` whose
+command failed (`source_exit`). The `failed` event then carries that command
+as argv in `outcome.remedy`; it is empty for every other reason, a
+`write_failed`, a `timed_out` and an `other` included.
 
 **The event.** Each step is a `credential_refresh` build event, recorded in the
 session and carried on the target's `heph run --json` entry as
 `credential_refresh` (see `docs/JSON_OUTPUT.md`). It names the credential, the
 consumer, the files, `via` (`file`: the run's task; `helper`: a tool that
-called back), `from` (`source` or `store`, when it refreshed), the old and new
+called back; `env`: an environment variable holding a snapshot, on its
+`snapshot_only` event), `from` (`source` or `store`, when it refreshed), the old and new
 expiry, the attempt and the next one planned. Its `outcome.kind` is one of:
 
 | `kind` | Meaning |
@@ -1033,11 +1040,16 @@ pins the file (R-E3) or a tool that reads it once is not visible to it.
   terminal and the session recording: a refreshed token the target itself
   prints there is not scrubbed. Its failure scrub still learns every
   refreshed token.
-- **R-E7. A token more than four refreshes old leaves every redaction set.**
-  Each set keeps, per credential, the current token and the previous four. A
-  target that prints an older one later, or writes it into a `failure_out`
-  file, has it recorded in clear. Lines already written were scrubbed when
-  they were written.
+- **R-E7. A token more than four refreshes old leaves the live redaction
+  sets.** Each set keeps, per credential, the current token and the previous
+  four. A value the target was handed when it started stays scrubbed for as
+  long as any credential of the run still holds it: an environment variable's
+  snapshot keeps its token scrubbed even after another credential handed the
+  same token refreshes past it. Otherwise a target that prints a token older
+  than four refreshes later, or writes it into a `failure_out` file, has it
+  recorded in clear. A log the run hands back at its end is scrubbed of the
+  tokens refreshes retired as well, the last 64 of them. Lines already
+  written were scrubbed when they were written.
 
 ### Where the files go, and why the path is load-bearing
 

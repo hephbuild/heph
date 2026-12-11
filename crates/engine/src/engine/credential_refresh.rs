@@ -484,7 +484,9 @@ struct Tally {
     refreshed: u32,
     failed: u32,
     last: Option<Repeat>,
-    failure: Option<RefreshFailReason>,
+    /// The last refresh's failure, until one mends it, and its sign-in
+    /// remedy (argv, empty when signing in would not help).
+    failure: Option<(RefreshFailReason, Vec<String>)>,
     /// The held material's expiry, Unix seconds.
     expires_at: Option<u64>,
 }
@@ -655,41 +657,7 @@ impl RunRefresher {
     /// The failure-report hints for a run that failed (R-I8): one per
     /// credential whose last refresh failed and was not mended since.
     pub(crate) fn failure_hints(&self, now: SystemTime) -> Vec<Hint> {
-        let now = unix(now);
-        self.shared
-            .tallies
-            .lock()
-            .iter()
-            .filter_map(|t| {
-                let reason = t.failure.as_ref()?;
-                let files = if t.files.is_empty() {
-                    "its files".to_string()
-                } else {
-                    t.files.join(", ")
-                };
-                let (expiry, when) = match t.expires_at {
-                    Some(at) if now >= at => (
-                        format!("the material expiring at {at} (Unix time)"),
-                        "after it expired",
-                    ),
-                    Some(at) => (
-                        format!("the material expiring at {at} (Unix time)"),
-                        "before it expired",
-                    ),
-                    None => ("the material it started with".to_string(), "with it"),
-                };
-                Some(Hint::new(
-                    HintKind::Other,
-                    format!(
-                        "credential {c}: refreshing its presented file ahead of expiry failed \
-                         ({why}), so {files} kept {expiry}; the target ended {when}. To refresh \
-                         it: heph auth login {c}",
-                        c = t.credential,
-                        why = fail_reason_name(reason),
-                    ),
-                ))
-            })
-            .collect()
+        failure_hints(&self.shared.tallies.lock(), now)
     }
 
     /// The events emitted so far, oldest first: what the failure's record
@@ -745,6 +713,110 @@ fn fail_reason_name(r: &RefreshFailReason) -> &'static str {
         RefreshFailReason::Other => "other",
         RefreshFailReason::Unknown => "unknown",
     }
+}
+
+/// [`RunRefresher::failure_hints`] over `tallies`: the credential, its
+/// files, the old expiry (RFC 3339), before or after it the target ended,
+/// what failed (an exit code included) and the reason's own next action.
+fn failure_hints(tallies: &[Tally], now: SystemTime) -> Vec<Hint> {
+    let now = unix(now);
+    tallies
+        .iter()
+        .filter_map(|t| {
+            let (reason, remedy) = t.failure.as_ref()?;
+            let files = if t.files.is_empty() {
+                "its files".to_string()
+            } else {
+                t.files.join(", ")
+            };
+            let at = |secs: u64| {
+                i64::try_from(secs)
+                    .ok()
+                    .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+                    .map_or_else(|| format!("{secs} (Unix time)"), |d| d.to_rfc3339())
+            };
+            let (expiry, when) = match t.expires_at {
+                Some(secs) if now >= secs => (
+                    format!("the material expiring at {}", at(secs)),
+                    "after it expired",
+                ),
+                Some(secs) => (
+                    format!("the material expiring at {}", at(secs)),
+                    "before it expired",
+                ),
+                None => ("the material it started with".to_string(), "with it"),
+            };
+            Some(Hint::new(
+                HintKind::Other,
+                format!(
+                    "credential {c}: refreshing {files} ahead of expiry failed ({why}); it kept \
+                     {expiry}, and the target ended {when}. {next}",
+                    c = t.credential,
+                    why = fail_reason_text(reason),
+                    next = failure_next_action(reason, remedy),
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// What a failure reason says happened, as its JSON names it, the exit code
+/// included. Short: the whole hint fits [`hcore::diagnostic::HINT_CAP`].
+fn fail_reason_text(r: &RefreshFailReason) -> String {
+    match r {
+        RefreshFailReason::SourceExit { code: Some(code) } => format!("source_exit, code {code}"),
+        RefreshFailReason::SourceExit { code: None } => "source_exit, no code".to_owned(),
+        other => fail_reason_name(other).to_owned(),
+    }
+}
+
+/// What to do about a failed refresh: its own next action per reason. The
+/// sign-in is offered only when `remedy` holds it ([`sign_in_remedy`]).
+/// Short: the whole hint fits [`hcore::diagnostic::HINT_CAP`].
+fn failure_next_action(r: &RefreshFailReason, remedy: &[String]) -> String {
+    if !remedy.is_empty() {
+        return format!("Sign in again: `{}`.", remedy.join(" "));
+    }
+    match r {
+        RefreshFailReason::SourceExit { .. } | RefreshFailReason::StoreStampUnchanged => {
+            "Fix the source; its warning has the error."
+        }
+        // The source's own bound, or the whole refresh's (a nested
+        // credential's lock wait included).
+        RefreshFailReason::TimedOut => "Check the source finishes promptly and without input.",
+        RefreshFailReason::RenderFailed => "Check the presentation fits the source's output.",
+        RefreshFailReason::WriteFailed => {
+            "Check the file system (space, permissions); it is retried after the floor."
+        }
+        RefreshFailReason::Other => "Read the log: its warning says what failed.",
+        RefreshFailReason::FilePinned => "Mount its directory, not the single file.",
+        RefreshFailReason::DeclarationChanged => "Run again: the declaration changed mid-run.",
+        RefreshFailReason::Cancelled => "Nothing to do: the build was stopped.",
+        RefreshFailReason::LoginRequired { .. } | RefreshFailReason::Unknown => {
+            "See the record's `credential_refresh`."
+        }
+    }
+    .to_owned()
+}
+
+/// `heph auth login <credential>`, as argv, when signing in may repair the
+/// failure: the source needs a sign-in, or its command failed and the source
+/// declares a `login` (`signs_in`). Empty otherwise: a sign-in does nothing
+/// for a timeout, a render, a pinned file or a changed declaration.
+fn sign_in_remedy(r: &RefreshFailReason, signs_in: bool, addr: &Addr) -> Vec<String> {
+    let helps = match r {
+        RefreshFailReason::LoginRequired { .. } => true,
+        RefreshFailReason::SourceExit { .. } => signs_in,
+        _ => false,
+    };
+    if !helps {
+        return Vec::new();
+    }
+    ["heph", "auth", "login"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([addr.format()])
+        .collect()
 }
 
 fn fail_reason(r: FailReason) -> RefreshFailReason {
@@ -895,7 +967,7 @@ fn record(
         attempt,
         ..CredentialRefreshData::default()
     };
-    let mut pinned = false;
+    let mut pinned: Vec<String> = Vec::new();
     let mut go_on = true;
     match outcome {
         Outcome::Refreshed {
@@ -907,10 +979,12 @@ fn record(
             if matches!(written, Some(FilesWritten::Closed)) {
                 return false;
             }
-            pinned = matches!(
-                &written,
-                Some(FilesWritten::Written { snapshot_only, .. }) if !snapshot_only.is_empty()
-            );
+            if let Some(FilesWritten::Written { snapshot_only, .. }) = &written {
+                pinned = snapshot_only
+                    .iter()
+                    .map(|(path, _)| path.display().to_string())
+                    .collect();
+            }
             if let Some(s) = Schedule::new(
                 &held.material,
                 held.acquired_at,
@@ -979,13 +1053,14 @@ fn record(
                 "refreshing a presented credential file ahead of expiry failed; the target keeps \
                  the old file until it expires"
             );
+            let remedy = sign_in_remedy(&reason, t.live.source_signs_in(), t.live.addr());
             let mut tallies = shared.tallies.lock();
             if let Some(tally) = tallies.get_mut(i) {
                 tally.failed = tally.failed.saturating_add(1);
-                tally.failure = Some(reason.clone());
+                tally.failure = Some((reason.clone(), remedy.clone()));
             }
             drop(tallies);
-            data.outcome = RefreshOutcome::Failed { reason };
+            data.outcome = RefreshOutcome::Failed { reason, remedy };
         }
         Outcome::Busy => {
             t.memory = Memory::Busy;
@@ -1006,10 +1081,11 @@ fn record(
     }
     data.next_attempt_at = planned(t, now, timing).map(unix);
     shared.emit(i, data, true);
-    if pinned {
+    if !pinned.is_empty() {
         tracing::warn!(
             credential = %t.live.addr(),
             consumer = %shared.consumer,
+            file = %pinned.join(", "),
             "a presented credential file is bind-mounted and cannot be replaced: it stays the \
              snapshot the run started with"
         );
@@ -1049,11 +1125,13 @@ pub(crate) struct EnvSnapshot<'a> {
 
 /// R-I9: report each credential in `snapshots`: one `snapshot_only{env}`
 /// event and one `warn!` each, at first present. The presentation found
-/// them ([`Engine::present_credentials`](crate::engine::Engine)).
+/// them ([`Engine::present_credentials`](crate::engine::Engine)); `now` is
+/// the moment it read to find them, for the time left in the warning.
 pub(crate) fn warn_env_snapshots<'a>(
     rs: &RequestState,
     consumer: &Addr,
     snapshots: impl Iterator<Item = EnvSnapshot<'a>>,
+    now: SystemTime,
 ) {
     for EnvSnapshot {
         addr,
@@ -1061,18 +1139,29 @@ pub(crate) fn warn_env_snapshots<'a>(
         vars,
     } in snapshots
     {
+        // Names, never values: a variable's name is not material. `vars` is a
+        // `BTreeSet`, so already sorted and without duplicates.
+        let names = vars.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+        let left = material
+            .expiry()
+            .and_then(|e| e.duration_since(now).ok())
+            .map_or(Duration::ZERO, |l| Duration::from_secs(l.as_secs()));
         tracing::warn!(
             credential = %addr,
             consumer = %consumer,
-            vars = ?vars,
-            "an environment variable holds credential material that expires within the run; \
-             it is a snapshot and is not refreshed (present it as a file to have it rewritten)"
+            vars = %names,
+            expires_in = %hcore::units::format_duration(left),
+            "credential {addr} is presented in {names} and expires in {} (within the run): an \
+             environment variable holds it, a snapshot that is never rewritten. Present it as a file \
+             (`files` in its presentation) to have it refreshed ahead of expiry",
+            hcore::units::format_duration(left),
         );
         rs.emit(BuildEventKind::CredentialRefresh(Box::new(
             CredentialRefreshData {
                 credential: addr.format(),
                 consumer: consumer.format(),
                 via: RefreshVia::Env,
+                old_expires_at: material.expires_at,
                 new_expires_at: material.expires_at,
                 outcome: RefreshOutcome::SnapshotOnly {
                     reason: SnapshotOnlyReason::Env,
