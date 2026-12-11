@@ -97,6 +97,11 @@ impl Needles {
         )
     }
 
+    /// The values it scrubs, longest first.
+    pub fn values(&self) -> impl Iterator<Item = &[u8]> {
+        self.needles.iter().map(|(v, _)| v.as_slice())
+    }
+
     /// How many values it scrubs.
     pub fn len(&self) -> usize {
         self.needles.len()
@@ -142,11 +147,19 @@ pub const KEPT_MATERIALS: usize = 5;
 /// The set itself (a run log's [`Needles`], a failure scrub, the plugin log
 /// set) is the caller's; this only says what to add and what to remove. Its
 /// `Debug` shows counts, never a value.
+///
+/// A value leaves only once nothing holds it: no kept material of any
+/// credential, and no value [`pin`](Self::pin)ned. The caller
+/// [`seed`](Self::seed)s each credential its run was handed at spawn, so a
+/// credential that never refreshes still holds its value when another one,
+/// handed the same value, refreshes past it.
 #[derive(Default)]
 pub struct MaterialHistory {
     /// Keyed by the credential's resolution key; each material is its values
     /// at or over [`REDACT_MIN_LEN`], sorted and deduplicated.
     by_key: HashMap<Box<str>, VecDeque<Material>>,
+    /// Values held by no credential named here, for the history's life.
+    pinned: std::collections::HashSet<Arc<str>>,
 }
 
 /// One material's values that can be scrubbed, sorted, without duplicates.
@@ -218,12 +231,36 @@ impl MaterialHistory {
         }
     }
 
-    /// Whether a kept material of any credential has `value`.
-    fn holds(&self, value: &str) -> bool {
-        self.by_key
-            .values()
-            .flatten()
-            .any(|m| m.iter().any(|v| **v == *value))
+    /// Record `values` as the material the credential resolved under `key`
+    /// holds, when it has no history here yet: what a run was handed at
+    /// spawn. A credential that never refreshes keeps it for the history's
+    /// life; one that does lets it go in its turn, as [`rotate`](Self::rotate)'s
+    /// `held`.
+    pub fn seed<'a>(&mut self, key: &str, values: impl IntoIterator<Item = &'a str>) {
+        if self.by_key.contains_key(key) {
+            return;
+        }
+        let values = material(values);
+        if !values.is_empty() {
+            self.by_key.insert(key.into(), VecDeque::from([values]));
+        }
+    }
+
+    /// Hold `values` for the history's life, whichever credential's they
+    /// are: spawn-time values no [`seed`](Self::seed)ed credential names.
+    pub fn pin<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
+        self.pinned.extend(material(values).into_vec());
+    }
+
+    /// Whether a kept material of any credential, or a pinned value, has
+    /// `value`.
+    pub fn holds(&self, value: &str) -> bool {
+        self.pinned.contains(value)
+            || self
+                .by_key
+                .values()
+                .flatten()
+                .any(|m| m.iter().any(|v| **v == *value))
     }
 
     /// How many materials are kept for the credential resolved under `key`.
@@ -234,8 +271,16 @@ impl MaterialHistory {
 
 impl std::fmt::Debug for MaterialHistory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_map()
-            .entries(self.by_key.iter().map(|(k, v)| (k, v.len())))
+        f.debug_struct("MaterialHistory")
+            .field(
+                "kept",
+                &self
+                    .by_key
+                    .iter()
+                    .map(|(k, v)| (k, v.len()))
+                    .collect::<Vec<_>>(),
+            )
+            .field("pinned", &self.pinned.len())
             .finish()
     }
 }
@@ -633,5 +678,42 @@ mod tests {
         }
         assert_eq!(strs(&removed), ["a-value-0001-xx"]);
         assert!(format!("{h:?}").find("value").is_none());
+    }
+
+    /// HE2: two credentials handed the same value at spawn, one refreshing
+    /// six times: the value outlives the refreshing one's history, because
+    /// the other still holds it. A pinned value is never removed.
+    #[test]
+    fn a_spawn_value_another_holder_holds_outlives_six_rotations() {
+        let t0 = "shared-spawn-token-0000";
+        let tok = |i: usize| format!("file-token-{i:04}-xx");
+        let rotate_six = |h: &mut MaterialHistory| {
+            let mut removed = Vec::new();
+            let mut held = t0.to_string();
+            for i in 1..=6 {
+                let new = tok(i);
+                removed.extend(h.rotate("file", [held.as_str()], [new.as_str()]).removed);
+                held = new;
+            }
+            removed
+        };
+
+        let mut h = MaterialHistory::default();
+        h.seed("file", [t0]);
+        h.seed("env", [t0]);
+        assert_eq!(strs(&rotate_six(&mut h)), [tok(1)]);
+        assert!(h.holds(t0));
+        // A second seed of a credential with a history changes nothing.
+        h.seed("env", ["another-value-0123"]);
+        assert!(!h.holds("another-value-0123"));
+
+        // Alone, the refreshing credential lets it go at the fifth.
+        let mut h = MaterialHistory::default();
+        h.seed("file", [t0]);
+        assert_eq!(strs(&rotate_six(&mut h)), [t0, tok(1).as_str()]);
+
+        let mut h = MaterialHistory::default();
+        h.pin([t0]);
+        assert_eq!(strs(&rotate_six(&mut h)), [tok(1)]);
     }
 }

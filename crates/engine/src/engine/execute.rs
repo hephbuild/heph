@@ -827,6 +827,8 @@ impl Engine {
         // presented value can be minted from and the run can print a part
         // of; the presented values are joined in as well, should one ever be
         // presented without being registered.
+        // Which of them are which credential's: a refresh takes a value out
+        // only once nothing the run was handed holds it (R-E7).
         if let Some(log) = &log {
             let scrub = rs.scrub_for(&[addr]);
             log.set_needles(hdriver_support::redact::Needles::new(
@@ -835,7 +837,9 @@ impl Engine {
                     .flat_map(|m| m.redact.iter().map(String::as_str))
                     .chain(scrub.values()),
             ));
+            log.hold_spawn(credentials.spawn_values());
         }
+        credentials.seed_plugin_logs();
         let exec_wrapper: InteractiveWrapper = wrapper.unwrap_or_else(|| {
             Arc::new(|inner: InteractiveInner| {
                 Box::pin(async move {
