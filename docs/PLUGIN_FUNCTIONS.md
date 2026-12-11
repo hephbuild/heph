@@ -1,7 +1,7 @@
 # Plugin functions
 
 A BUILD file calls `heph.<plugin>.<fn>(…)`: `heph.fs.glob("*.go")`,
-`heph.go.build_addr("./lib")`, `heph.auth.oidc("github_actions", …)`. Each one is
+`heph.go.build_addr("./lib")`, `heph.gh.actions_id_token(…)`. Each one is
 a **function of a plugin** — a component next to the plugin's provider, drivers,
 hooks and runners, not a method on a provider. `<plugin>` is the plugin's name: a
 builtin's registration key, or a cdylib's manifest `name`. A plugin can ship

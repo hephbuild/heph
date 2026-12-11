@@ -20,9 +20,9 @@ target(
 target(
     name    = "aws",
     driver  = "auth.credential",
-    sources = [heph.auth.oidc("github_actions", audience = WIF,
-                              present = heph.auth.aws_web_identity(
-                                  role = "${read://infra/aws:role-arn}"))],
+    sources = [heph.gh.actions_id_token(audience = WIF,
+                                        present = heph.auth.aws_web_identity(
+                                            role = "${read://infra/aws:role-arn}"))],
 )
 ```
 
@@ -111,7 +111,7 @@ the exact bug class this exists to remove, reintroduced one layer down.
 | **driver** | one field type changes: `role: String` → `role: Deferred<String>`. Reading it requires a `&RunRequest`, so forgetting to resolve is a compile error. |
 
 The walk is over the raw `Value` tree, which is what makes it work where a flat
-per-field schema could not: a credential's `sources = [heph.auth.oidc(…)]` is a
+per-field schema could not: a credential's `sources = [heph.gh.actions_id_token(…)]` is a
 list of maps of maps, and the reference sits three levels inside it.
 
 **The entire diff to make a field deferrable:**
