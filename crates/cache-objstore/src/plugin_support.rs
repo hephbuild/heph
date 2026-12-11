@@ -187,5 +187,16 @@ mod tests {
         assert!(crate::is_auth_chain(&anyhow::Error::new(refused)));
         let lapsed = material_error("GCS", anyhow::anyhow!("lapsed"));
         assert!(!crate::is_auth_chain(&anyhow::Error::new(lapsed)));
+        // A host skip, as the SDK hands it over (its marker under a link of
+        // its own), is boxed without losing the marker and is not an auth
+        // failure.
+        let skip = anyhow::Error::new(BackendFailure::new(
+            FailureKind::Skip,
+            anyhow::anyhow!("skipped"),
+        ))
+        .context("the host's answer to material");
+        let skipped = anyhow::Error::new(material_error("GCS", skip));
+        assert!(!crate::is_auth_chain(&skipped));
+        assert_eq!(BackendFailure::kind_of(&skipped), FailureKind::Skip);
     }
 }

@@ -612,6 +612,42 @@ async fn a_refused_material_is_an_auth_failure() {
     assert_eq!(served.load(Ordering::Relaxed), 0, "sent unsigned");
 }
 
+/// The host's material failure keeps its kind through the store: a refusal
+/// stays an auth failure, a skip stays a skip (D33), and anything else becomes
+/// neither.
+#[tokio::test]
+async fn the_hosts_material_failure_keeps_its_kind() {
+    struct Failing(FailureKind);
+    #[async_trait]
+    impl BackendContext for Failing {
+        async fn material(&self) -> anyhow::Result<Material> {
+            let e = anyhow::anyhow!("token expired");
+            Err(match self.0 {
+                FailureKind::Other => e,
+                // As the SDK hands a typed failure over: its marker under a
+                // link of its own.
+                kind => anyhow::Error::new(BackendFailure::new(kind, e))
+                    .context("the host's answer to material"),
+            })
+        }
+    }
+    let (endpoint, served, _) = canned_http_server("200 OK", "").await;
+    for kind in [FailureKind::Auth, FailureKind::Other, FailureKind::Skip] {
+        let req = OpenRequest {
+            credentialed: true,
+            ..local_azure(&endpoint)
+        };
+        let e = open_backend(&req, Arc::new(Failing(kind)))
+            .expect("open")
+            .read_small("k")
+            .await
+            .expect_err("no material");
+        assert_eq!(BackendFailure::kind_of(&e), kind, "{kind:?}: {e:#}");
+        assert!(format!("{e:#}").contains("token expired"), "{e:#}");
+    }
+    assert_eq!(served.load(Ordering::Relaxed), 0, "sent unsigned");
+}
+
 /// Material of another kind is not a refusal: it names what it yielded, and
 /// no request is sent.
 #[tokio::test]
