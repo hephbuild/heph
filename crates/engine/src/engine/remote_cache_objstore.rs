@@ -285,24 +285,17 @@ impl CloudHostUri {
             }
         };
         let (scheme, rewrite, endpoint) = match scheme {
-            ObjectStoreScheme::MicrosoftAzure => {
-                // `az://<container>@<account host>/…` keeps the account, which
-                // object_store reads from the user part's host.
-                let rewrite =
-                    (!first.is_empty()).then(|| on("az", &format!("{first}@{host}"), rest));
-                ("az", rewrite, None)
-            }
-            _ if host.ends_with("r2.cloudflarestorage.com") => {
+            ObjectStoreScheme::AmazonS3 if host.ends_with("r2.cloudflarestorage.com") => {
                 let rewrite = (!first.is_empty()).then(|| on("s3", first, rest));
                 ("s3", rewrite, Some(format!("https://{host}")))
             }
             // Path style: `s3.<region>.amazonaws.com/<bucket>/…`.
-            _ if host.starts_with("s3") => {
+            ObjectStoreScheme::AmazonS3 if host.starts_with("s3") => {
                 let rewrite = (!first.is_empty()).then(|| on("s3", first, rest));
                 ("s3", rewrite, None)
             }
             // Virtual-hosted style: `<bucket>.s3[.-]<region>.amazonaws.com/…`.
-            _ => {
+            ObjectStoreScheme::AmazonS3 => {
                 let bucket = host
                     .rmatch_indices(".s3")
                     .map(|(i, _)| i)
@@ -310,6 +303,15 @@ impl CloudHostUri {
                     .and_then(|i| host.get(..i))
                     .filter(|b| !b.is_empty());
                 ("s3", bucket.map(|b| on("s3", b, path)), None)
+            }
+            // The other store object_store recognizes behind `https://`: the
+            // Azure blob, dfs and Fabric hosts. `az://<container>@<account
+            // host>/…` keeps the account, which object_store reads from the
+            // user part's host.
+            _ => {
+                let rewrite =
+                    (!first.is_empty()).then(|| on("az", &format!("{first}@{host}"), rest));
+                ("az", rewrite, None)
             }
         };
         Self {
