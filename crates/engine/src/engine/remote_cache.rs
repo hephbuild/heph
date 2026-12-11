@@ -5609,7 +5609,8 @@ mod tests {
     }
 
     /// A registered plugin serves its scheme, opened on the first operation,
-    /// and wins over the in-engine object store for a scheme both serve.
+    /// `s3://` included: core no longer builds one itself, so the scheme is a
+    /// plugin's like any other.
     #[tokio::test]
     async fn a_plugin_backend_serves_its_scheme_over_the_built_in_one() {
         let dir = tempfile::tempdir().expect("tempdir");
