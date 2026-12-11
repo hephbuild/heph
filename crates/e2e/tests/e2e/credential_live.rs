@@ -661,7 +661,7 @@ fn runs_lines(path: &Path) -> usize {
 /// resolve a target under the run's result lock). Each refresh reports
 /// `cannot_refresh{target_source}`, nothing is remembered as a failure, and
 /// the target ran only for the first fetch. The timer reporting it once and
-/// stopping is U7's half.
+/// stopping is [`the_timer_reports_a_target_sources_cannot_refresh_once`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_source_reports_cannot_refresh_once() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -698,6 +698,53 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl =
         );
     }
     assert_eq!(runs_lines(&ran), 1, "the target never re-ran");
+    Ok(())
+}
+
+/// R-I5, O-R8, the timer's half: a run's timer reports
+/// `cannot_refresh{target_source}` once and stops trying: one event, and
+/// the producer ran once.
+#[tokio::test]
+async fn the_timer_reports_a_target_sources_cannot_refresh_once() -> anyhow::Result<()> {
+    use crate::credential_refresh_ahead::{
+        FILE, USE, assert_stopped_last, refreshes, run, starts, workspace, write_consumer,
+    };
+    use hcore::events::{CannotRefreshReason, RefreshOutcome};
+    let ws = workspace();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "fetch", driver = "bash", out = {{"credential": "cred.json"}}, cache = False,
+       run = "printf '{{\"token\":\"t\"}}' > cred.json")
+target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl = "20s",
+       present = {FILE})
+"#
+        ),
+    );
+    // Long enough for several floors past the refresh point.
+    write_consumer(&ws, &["sleep 9", "echo hi > o.txt"], "cache = False,");
+    let run = run(&ws.engine, USE).await?;
+    run.res?;
+    let events = refreshes(&run.events);
+    let cannot: Vec<_> = events
+        .iter()
+        .filter(|d| matches!(d.outcome, RefreshOutcome::CannotRefresh { .. }))
+        .collect();
+    assert_eq!(cannot.len(), 1, "reported once: {events:?}");
+    assert_eq!(
+        cannot.first().map(|d| &d.outcome),
+        Some(&RefreshOutcome::CannotRefresh {
+            reason: CannotRefreshReason::TargetSource
+        })
+    );
+    let (attempts, refreshed, _) = assert_stopped_last(&events)?;
+    assert_eq!((attempts, refreshed), (1, 0), "{events:?}");
+    assert_eq!(
+        starts(&run.events, "//auth:fetch"),
+        1,
+        "the producer ran once"
+    );
     Ok(())
 }
 
