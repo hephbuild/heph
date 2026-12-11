@@ -1492,12 +1492,16 @@ no configured plugin serves stops the command when the engine starts, with no
 flag to skip it; remove the cache from `caches:` to build without it:
 
 ```
-remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:`
+remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides)
 ```
 
 `heph auth login`, `status`, `explain` and `logout` and the shell helpers
 (completion, credential helpers) leave such a cache out with a warning
-instead, and keep every other cache.
+instead, and keep every other cache:
+
+```
+remote cache `shared` (s3://) skipped: no configured plugin provides s3://
+```
 
 **The environment a backend reads.** The plugin reads the store's settings
 and its ambient credential, not heph's core: `AWS_*` for `aws`, Application

@@ -27,8 +27,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// What a backend serves, reported once at load. Static: the same answer on
-/// every call.
+/// every call. A field one end does not send reads as its default, so a field
+/// added in a patch release reaches neither end as a decode failure.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BackendDecl {
     /// The URI schemes it serves (`s3`, `s3a`), without `://`.
     pub schemes: Vec<String>,
@@ -41,8 +43,10 @@ pub struct BackendDecl {
     pub kind_label: String,
 }
 
-/// One configured cache, as the host opens it.
+/// One configured cache, as the host opens it. A missing field reads as its
+/// default, as [`BackendDecl`]'s do.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OpenRequest {
     /// The cache's URI, scheme included.
     pub uri: String,
@@ -54,7 +58,8 @@ pub struct OpenRequest {
     /// This cache's own environment namespace (`HEPH_CACHE_<NAME>_`).
     pub cache_env_prefix: String,
     /// The environment the backend reads, handed by the host: a plugin reads
-    /// no process environment of its own.
+    /// no process environment of its own. The host's whole environment, its
+    /// non-UTF-8 pairs left out, so it may hold secrets of anything.
     pub env: Vec<(String, String)>,
     /// Whether the cache names a credential. When it does, the backend gets
     /// its material from the context and nowhere else.

@@ -267,7 +267,7 @@ async fn auth_and_query_engines_keep_uncredentialed_caches_and_skip_a_missing_ba
     .await;
     let (engine, _shutdown) = built.expect("the lenient engine starts");
     assert!(
-        warnings.contains("missing") && warnings.contains("left out of this command"),
+        warnings.contains("remote cache `missing` (blob://) skipped"),
         "no warning names the left-out cache: {warnings}"
     );
     let caches: Vec<String> = engine

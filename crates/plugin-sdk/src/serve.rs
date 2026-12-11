@@ -94,19 +94,30 @@ static BACKEND_RUNTIMES_BUILT: AtomicU64 = AtomicU64::new(0);
 /// for that one's per-core workers and wide blocking pool, and a plugin with
 /// both keeps its drivers' sizing. Each cdylib links its own tokio, so the
 /// three backend plugins cannot share one runtime between them.
-fn backend_runtime() -> &'static tokio::runtime::Runtime {
-    use std::sync::OnceLock;
+///
+/// A runtime that cannot be built (no thread to spawn) is the call's error,
+/// and a later call tries again.
+fn backend_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
+    use std::sync::{Mutex, OnceLock, PoisonError};
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        BACKEND_RUNTIMES_BUILT.fetch_add(1, Ordering::Relaxed);
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(BACKEND_WORKERS)
-            .max_blocking_threads(BACKEND_BLOCKING_THREADS)
-            .thread_name("heph-plugin-backend")
-            .enable_all()
-            .build()
-            .expect("build cdylib backend runtime")
-    })
+    // `OnceLock` has no fallible init: two first calls must not build two.
+    static BUILDING: Mutex<()> = Mutex::new(());
+    if let Some(rt) = RT.get() {
+        return Ok(rt);
+    }
+    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(rt) = RT.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(BACKEND_WORKERS)
+        .max_blocking_threads(BACKEND_BLOCKING_THREADS)
+        .thread_name("heph-plugin-backend")
+        .enable_all()
+        .build()
+        .context("build the cache backends' runtime")?;
+    BACKEND_RUNTIMES_BUILT.fetch_add(1, Ordering::Relaxed);
+    Ok(RT.get_or_init(|| rt))
 }
 
 #[cfg(test)]
@@ -248,15 +259,32 @@ pub(crate) async fn spawn_backend_call<F>(body: F, name: String, method: &'stati
 where
     F: Future<Output = SVec<u8>> + Send + 'static,
 {
+    backend_call_on(backend_runtime(), body, name, method).await
+}
+
+/// [`spawn_backend_call`] on `rt`: a runtime that could not be built is the
+/// call's failure reply.
+async fn backend_call_on<F>(
+    rt: anyhow::Result<&tokio::runtime::Runtime>,
+    body: F,
+    name: String,
+    method: &'static str,
+) -> SVec<u8>
+where
+    F: Future<Output = SVec<u8>> + Send + 'static,
+{
+    let rt = match rt {
+        Ok(rt) => rt,
+        Err(e) => {
+            return crate::backend::failure_reply(
+                &e.context(format!("cache backend `{name}` during {method}")),
+            );
+        }
+    };
     let label = Arc::new(SeamLabel::new(None, "cache backend", &name));
-    spawn_seam_on(
-        backend_runtime(),
-        &label,
-        method,
-        String::new(),
-        body,
-        |m| crate::backend::failure_reply(&anyhow::anyhow!(m)),
-    )
+    spawn_seam_on(rt, &label, method, String::new(), body, |m| {
+        crate::backend::failure_reply(&anyhow::anyhow!(m))
+    })
     .await
 }
 
@@ -7406,5 +7434,42 @@ mod tests {
             Err(GetError::NotFound) => panic!("top get must run the nested body"),
             Ok(_) => panic!("top get returns the marker error"),
         }
+    }
+
+    /// A backend runtime that could not be built is the call's failure
+    /// reply, naming why: never a panic at the seam, which would abort the
+    /// host.
+    #[test]
+    fn a_backend_runtime_that_cannot_be_built_is_the_calls_failure() {
+        use hplugin_stabby::backend_wire::{self, KIND_OTHER, Reply};
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body = {
+            let ran = Arc::clone(&ran);
+            async move {
+                ran.store(true, Ordering::SeqCst);
+                backend_wire::ok(b"{}")
+            }
+        };
+        let out = futures::executor::block_on(backend_call_on(
+            Err(anyhow::anyhow!("no thread to spawn")),
+            body,
+            "store".to_owned(),
+            "open",
+        ));
+        match backend_wire::decode(&out) {
+            Some(Reply::Err { kind, error }) => {
+                assert_eq!(kind, KIND_OTHER);
+                let msg = format!(
+                    "{:#}",
+                    convert::error_from_bytes(error, hplugin::diagnostic::Stage::Run, None, None)
+                );
+                assert!(
+                    msg.contains("no thread to spawn") && msg.contains("`store`"),
+                    "{msg}"
+                );
+            }
+            other => panic!("not a failure: {other:?}"),
+        }
+        assert!(!ran.load(Ordering::SeqCst), "the body never runs");
     }
 }

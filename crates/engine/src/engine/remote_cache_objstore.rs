@@ -16,10 +16,10 @@
 use crate::engine::cache_credential::CacheCredentialCell;
 use crate::engine::remote_cache_credential::CellHttpConnector;
 use anyhow::Context;
-use cache_objstore::{ObjStoreBackend, SchemeEnv, build_with_opts, retry_config};
+use cache_objstore::{ObjStoreBackend, SchemeEnv, retry_config};
 use object_store::http::HttpBuilder;
 use object_store::{
-    ClientConfigKey, ObjectStore, ObjectStoreScheme, parse_url_opts, path::Path as ObjPath,
+    ClientConfigKey, ClientOptions, ObjectStore, ObjectStoreScheme, RetryConfig, parse_url_opts,
 };
 use std::sync::Arc;
 use url::Url;
@@ -130,7 +130,21 @@ pub fn from_uri(
     max_concurrency: usize,
     opts_override: &StoreOptions<'_>,
 ) -> anyhow::Result<ObjStoreBackend> {
-    from_uri_with_env(uri, max_concurrency, opts_override, std::env::vars())
+    from_uri_with_env(
+        uri,
+        max_concurrency,
+        opts_override,
+        utf8_env(std::env::vars_os()),
+    )
+}
+
+/// The pairs of `vars` that are UTF-8, the rest dropped: no setting a store
+/// reads is spelled outside UTF-8, and `std::env::vars` would panic on one.
+pub(crate) fn utf8_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> impl Iterator<Item = (String, String)> {
+    vars.into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
 }
 
 /// [`from_uri`] with the environment passed in, so the namespace rules of
@@ -150,16 +164,15 @@ pub(super) fn from_uri_with_env(
         .with_context(|| format!("recognize remote cache uri scheme {uri}"))?;
     let store: Box<dyn ObjectStore> = match scheme {
         ObjectStoreScheme::Http => {
-            // The kit's transfer settings, and the scoped namespace over the
-            // ambient environment ([`SchemeEnv::opts`]).
-            let mut opts =
-                SchemeEnv::split::<ClientConfigKey>(&opts_override.prefixes(HTTP_ENV_PREFIX), env)?
-                    .opts(url.scheme());
-            if opts_override.allow_http {
-                opts.push(("allow_http".to_owned(), "true".to_owned()));
-            }
-            let base = &url[..url::Position::BeforePath];
-            let builder = build_with_opts!(HttpBuilder, base, opts).with_retry(retry_config());
+            let HttpPlan {
+                base,
+                client,
+                retry,
+            } = HttpPlan::of(&url, opts_override, env)?;
+            let builder = HttpBuilder::new()
+                .with_url(base)
+                .with_client_options(client)
+                .with_retry(retry);
             // object_store's HTTP store signs nothing: with a credential
             // the client sets `Authorization` on each request itself.
             let builder = match opts_override.credential {
@@ -188,22 +201,51 @@ pub(super) fn from_uri_with_env(
              that provides it to `plugins:` in `.hephconfig`"
         ),
     };
-    Ok(assemble(store, path, max_concurrency))
+    // Read bytes are counted by the host for every backend (`watch_growth`),
+    // so this one counts none of its own.
+    Ok(ObjStoreBackend::new(store, path, None, max_concurrency))
 }
 
-/// The kit's backend over `store`, with what this engine adds to it: read
-/// bytes counted in the diag table.
-fn assemble(
-    store: Box<dyn ObjectStore>,
-    prefix: ObjPath,
-    max_concurrency: usize,
-) -> ObjStoreBackend {
-    ObjStoreBackend::new(store, prefix, None, max_concurrency).with_read_counter(Arc::new(
-        |bytes| {
-            crate::engine::diag::global()
-                .add_bytes(crate::engine::diag::Op::RemoteCacheRead, bytes);
-        },
-    ))
+/// What an `http(s)://` cache's store is built from, typed so a test reads
+/// what reaches the builder.
+#[derive(Debug)]
+struct HttpPlan {
+    /// The URI up to its path.
+    base: String,
+    /// The kit's transfer settings, and the scoped namespace over the ambient
+    /// environment ([`SchemeEnv::opts`]), folded as the builder folds them.
+    client: ClientOptions,
+    retry: RetryConfig,
+}
+
+impl HttpPlan {
+    fn of(
+        url: &Url,
+        opts_override: &StoreOptions<'_>,
+        env: impl IntoIterator<Item = (String, String)>,
+    ) -> anyhow::Result<Self> {
+        let mut opts =
+            SchemeEnv::split::<ClientConfigKey>(&opts_override.prefixes(HTTP_ENV_PREFIX), env)?
+                .opts(url.scheme());
+        if opts_override.allow_http {
+            opts.push(("allow_http".to_owned(), "true".to_owned()));
+        }
+        // Order is precedence: a later key overwrites an earlier one. A key
+        // the client does not know was already refused, or is ambient noise.
+        let client = opts
+            .into_iter()
+            .fold(ClientOptions::new(), |client, (key, value)| {
+                match key.to_ascii_lowercase().parse() {
+                    Ok(k) => client.with_config(k, value),
+                    Err(_) => client,
+                }
+            });
+        Ok(Self {
+            base: url[..url::Position::BeforePath].to_owned(),
+            client,
+            retry: retry_config(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -246,23 +288,28 @@ mod tests {
         assert_eq!(get(&backend, "a/b/c").await.expect("present"), b"payload");
     }
 
-    /// Wiring check via `Debug`, which prints the full `RetryConfig`. Only the
-    /// expected-number substring is asserted on, never the whole string: the
-    /// store carries the live process environment's settings.
+    /// The plan an `http(s)://` store is built from, over `env` alone.
+    fn http_plan(uri: &str, opts: &StoreOptions<'_>, vars: &[(&str, &str)]) -> HttpPlan {
+        HttpPlan::of(&Url::parse(uri).expect("url"), opts, env(vars)).expect("plan")
+    }
+
+    /// What `key` is set to once the plan's settings are folded.
+    fn setting(plan: &HttpPlan, key: ClientConfigKey) -> Option<String> {
+        plan.client.get_config_value(&key)
+    }
+
     #[test]
     fn http_scheme_wires_retry_config_not_object_store_default() {
-        let backend =
-            from_uri("http://example.com/prefix", 10, &StoreOptions::default()).expect("backend");
-        let debug = format!("{:?}", backend.store());
+        let plan = http_plan("http://example.com/prefix", &StoreOptions::default(), &[]);
         let want = retry_config();
-        assert!(
-            debug.contains(&format!("max_retries: {}", want.max_retries)),
-            "HTTP store missing retry_config()'s max_retries wiring"
+        assert_eq!(plan.retry.max_retries, want.max_retries);
+        assert_eq!(plan.retry.retry_timeout, want.retry_timeout);
+        assert_ne!(
+            plan.retry.max_retries,
+            RetryConfig::default().max_retries,
+            "object_store's default retry policy"
         );
-        assert!(
-            !debug.contains("max_retries: 10"),
-            "HTTP store still carries object_store's RetryConfig::default() (max_retries: 10)"
-        );
+        assert_eq!(plan.base, "http://example.com");
     }
 
     /// endpoint/region on a scheme with no notion of them — silently pointing
@@ -314,22 +361,44 @@ mod tests {
 
     #[test]
     fn http_scoped_env_reaches_the_built_store() {
-        let backend = from_uri_with_env(
+        let plan = http_plan(
             "https://example.com/prefix",
-            10,
             &StoreOptions::default(),
-            env(&[
+            &[
                 ("PROXY_URL", "http://ambient.invalid:3128"),
                 ("HEPH_HTTP_PROXY_URL", "http://scoped.invalid:3128"),
-            ]),
-        )
-        .expect("backend");
-        let debug = format!("{:?}", backend.store());
-        assert!(
-            debug.contains("scoped.invalid:3128"),
-            "the HEPH_HTTP_ proxy never reached the HTTP client"
+            ],
         );
-        assert!(!debug.contains("ambient.invalid"));
+        assert_eq!(
+            setting(&plan, ClientConfigKey::ProxyUrl).as_deref(),
+            Some("http://scoped.invalid:3128"),
+            "the HEPH_HTTP_ proxy, over the ambient one"
+        );
+    }
+
+    /// The process environment reaches a store with its non-UTF-8 pairs
+    /// dropped, where `std::env::vars` would have panicked.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_variable_is_dropped_not_a_panic() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let vars = [
+            (
+                OsString::from("HEPH_HTTP_PROXY_URL"),
+                OsString::from("http://kept.invalid:3128"),
+            ),
+            (OsString::from_vec(b"BAD\xff".to_vec()), OsString::from("x")),
+            (OsString::from("ALSO_BAD"), OsString::from_vec(vec![0xfe])),
+        ];
+        let kept: Vec<(String, String)> = utf8_env(vars).collect();
+        assert_eq!(
+            kept,
+            [(
+                "HEPH_HTTP_PROXY_URL".to_owned(),
+                "http://kept.invalid:3128".to_owned()
+            )]
+        );
     }
 
     /// `HEPH_HTTP_` is heph's own namespace, so a name the client does not
@@ -368,22 +437,19 @@ mod tests {
             cache_env_prefix: Some(&prefix),
             ..Default::default()
         };
-        let backend = from_uri_with_env(
+        let plan = http_plan(
             "https://example.com/prefix",
-            10,
             &opts,
-            env(&[
+            &[
                 ("HEPH_HTTP_PROXY_URL", "http://kind.invalid:3128"),
                 ("HEPH_CACHE_CORP_PROXY_URL", "http://cache.invalid:3128"),
-            ]),
-        )
-        .expect("backend");
-        let debug = format!("{:?}", backend.store());
-        assert!(
-            debug.contains("cache.invalid:3128"),
+            ],
+        );
+        assert_eq!(
+            setting(&plan, ClientConfigKey::ProxyUrl).as_deref(),
+            Some("http://cache.invalid:3128"),
             "the cache's own proxy"
         );
-        assert!(!debug.contains("kind.invalid"));
 
         let err = from_uri_with_env(
             "https://example.com/prefix",

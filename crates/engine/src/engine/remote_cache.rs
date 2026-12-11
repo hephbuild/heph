@@ -387,6 +387,16 @@ impl RemoteCacheDef {
             .map(|(s, _)| s.to_ascii_lowercase())
             .unwrap_or_default()
     }
+
+    /// The URI's scheme when a plugin must serve it: not one of core's
+    /// ([`CORE_SCHEMES`]). `None` for a URI with no scheme, which the object
+    /// store refuses with its own message.
+    pub(crate) fn plugin_scheme(&self) -> Option<String> {
+        self.uri
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .filter(|s| !CORE_SCHEMES.contains(&s.as_str()))
+    }
 }
 
 /// Requests reserved for *metadata* — manifest reads and blob presence checks —
@@ -1164,8 +1174,8 @@ pub struct RemoteCacheSet {
 impl RemoteCacheSet {
     /// Build the set from definitions. Backend construction is synchronous (no
     /// network), so a bad URI fails here, at engine startup, with context.
-    /// Only core's own schemes, and those the in-engine object store still
-    /// serves: no plugin backend is registered here.
+    /// Only core's own schemes: no plugin backend is registered here, so any
+    /// other scheme is [`MissingCacheBackend`].
     pub fn new(defs: &[RemoteCacheDef], home: PathBuf) -> anyhow::Result<Arc<Self>> {
         Self::build(
             defs,
@@ -1184,11 +1194,8 @@ impl RemoteCacheSet {
     /// 1. core's own ([`CORE_SCHEMES`]: `file`, `memory`, `http`, `https`),
     ///    on the in-engine object store; no plugin may claim one;
     /// 2. a registered plugin backend that declares the scheme, opened on the
-    ///    cache's first operation. A plugin wins over step 3 for a scheme both
-    ///    serve;
-    /// 3. any other scheme the in-engine object store still knows, until it
-    ///    leaves core;
-    /// 4. otherwise [`MissingCacheBackend`]: fatal, or the cache left out with
+    ///    cache's first operation;
+    /// 3. otherwise [`MissingCacheBackend`]: fatal, or the cache left out with
     ///    a warning, as `missing` says.
     pub(crate) fn build(
         defs: &[RemoteCacheDef],
@@ -1220,16 +1227,10 @@ impl RemoteCacheSet {
         let mut kept = Vec::with_capacity(defs.len());
         for def in defs {
             let cache_env_prefix = cache_env_prefix(&def.name);
-            // A URI with no scheme falls to the object store, which refuses it
-            // with its own message.
-            let scheme = def
-                .uri
-                .split_once("://")
-                .map(|(s, _)| s.to_ascii_lowercase());
-            let plugin = scheme
-                .as_deref()
-                .filter(|s| !CORE_SCHEMES.contains(s))
-                .map(|s| (s, backends.get(s)));
+            let plugin = def.plugin_scheme().map(|s| {
+                let registered = backends.get(&s);
+                (s, registered)
+            });
             match plugin {
                 Some((_, Some(registered))) => {
                     // One cell, read by the backend through its context and
@@ -1248,7 +1249,7 @@ impl RemoteCacheSet {
                             // own: the host hands it the whole of it, so a
                             // backend's ambient variables keep working without
                             // core knowing their names.
-                            env: std::env::vars().collect(),
+                            env: remote_cache_objstore::utf8_env(std::env::vars_os()).collect(),
                             credentialed: def.credential.is_some(),
                         },
                         credential.clone(),
@@ -1268,12 +1269,12 @@ impl RemoteCacheSet {
                 Some((scheme, None)) => {
                     let err = MissingCacheBackend {
                         cache: def.name.clone(),
-                        scheme: scheme.to_owned(),
+                        scheme,
                     };
                     match missing {
                         MissingBackend::Fail => return Err(err.into()),
                         MissingBackend::Skip => {
-                            warn!(cache = %def.name, scheme, "{err}; left out of this command");
+                            warn!(cache = %def.name, scheme = %err.scheme, "{}", err.skipped());
                             continue;
                         }
                     }
@@ -1977,13 +1978,21 @@ fn observe_transfer_slots(cache: &ConfiguredCache) {
 
 /// The unbounded body of [`RemoteCacheSet::read_small`] and
 /// [`ScratchSource::read_small`], split out so the timeout can wrap it as a
-/// single future.
+/// single future. Its bytes are counted here, as a download's are in
+/// [`watch_growth`], whatever the backend.
 async fn read_small_inner(cache: &ConfiguredCache, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    cache
+    let got = cache
         .backend
         .read_small(key)
         .await
-        .with_context(|| format!("read remote object {key}"))
+        .with_context(|| format!("read remote object {key}"))?;
+    if let Some(bytes) = &got {
+        crate::engine::diag::global().add_bytes(
+            crate::engine::diag::Op::RemoteCacheRead,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        );
+    }
+    Ok(got)
 }
 
 /// Copy `reader` verbatim into a new file at `dest`.
@@ -2064,7 +2073,10 @@ pub(crate) async fn get_to_file_checked(
     if !dest.is_absolute() {
         return Err(SeamRefusal::RelativeDest(dest.to_path_buf()).into());
     }
-    let Some(reported) = watch_growth(dest, backend.get_to_file(key, dest)).await? else {
+    let counted = |bytes| {
+        crate::engine::diag::global().add_bytes(crate::engine::diag::Op::RemoteCacheRead, bytes);
+    };
+    let Some(reported) = watch_growth(dest, backend.get_to_file(key, dest), counted).await? else {
         return Ok(None);
     };
     let on_disk = tokio::fs::metadata(dest)
@@ -2080,11 +2092,16 @@ pub(crate) async fn get_to_file_checked(
 /// Drive `transfer`, failing it with [`SeamRefusal::Stalled`] once `dest`'s
 /// length has not changed for [`DOWNLOAD_STALL_TIMEOUT`].
 ///
+/// Each growth it sees goes to `counted`, the rest at the end, so a download's
+/// bytes are counted here for every backend: a plugin's transfer happens where
+/// no host counter reaches.
+///
 /// A sync stat on purpose: it is one syscall every few seconds, and it keeps
 /// the poll deterministic under a paused test clock.
 async fn watch_growth<T>(
     dest: &Path,
     transfer: impl Future<Output = anyhow::Result<T>>,
+    counted: impl Fn(u64),
 ) -> anyhow::Result<T> {
     let len = || std::fs::metadata(dest).map_or(0, |m| m.len());
     let mut tick = tokio::time::interval(DOWNLOAD_STALL_POLL);
@@ -2095,10 +2112,16 @@ async fn watch_growth<T>(
     loop {
         tokio::select! {
             biased;
-            r = &mut transfer => return r,
+            r = &mut transfer => {
+                if r.is_ok() {
+                    counted(len().saturating_sub(last));
+                }
+                return r;
+            }
             now = tick.tick() => {
                 let current = len();
                 if current != last {
+                    counted(current.saturating_sub(last));
                     last = current;
                     grew_at = now;
                 } else if now.duration_since(grew_at) >= DOWNLOAD_STALL_TIMEOUT {
@@ -5658,6 +5681,67 @@ mod tests {
                 && waited <= DOWNLOAD_STALL_TIMEOUT + 2 * DOWNLOAD_STALL_POLL,
             "{waited:?}",
         );
+    }
+
+    /// A download's bytes are counted by the host as the file grows, and the
+    /// rest when it ends: a plugin's transfer has no counter of the host's.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_is_counted_as_its_file_grows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("blob");
+        let total = Arc::new(AtomicU64::new(0));
+        let mid_flight = Arc::new(AtomicU64::new(0));
+        let transfer = async {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&dest).context("create")?;
+            f.write_all(&[0; 100]).context("write")?;
+            tokio::time::sleep(DOWNLOAD_STALL_POLL * 2).await;
+            mid_flight.store(total.load(Ordering::SeqCst), Ordering::SeqCst);
+            f.write_all(&[0; 250]).context("write")?;
+            Ok(Some(350_u64))
+        };
+        let got = watch_growth(&dest, transfer, |n| {
+            total.fetch_add(n, Ordering::SeqCst);
+        })
+        .await
+        .expect("transfer");
+        assert_eq!(got, Some(350));
+        assert_eq!(mid_flight.load(Ordering::SeqCst), 100, "counted mid-flight");
+        assert_eq!(total.load(Ordering::SeqCst), 350, "the rest at the end");
+    }
+
+    /// Every backend's reads reach the diag table: a plugin backend's (a
+    /// bare `CacheBackend` here) through the host's own count, blobs and
+    /// small objects alike.
+    #[tokio::test]
+    async fn reads_through_any_backend_are_counted_in_the_diag_table() {
+        const BLOB: usize = 3 * 1024 * 1024 + 7;
+        let d = crate::engine::diag::global();
+        let read_total = || {
+            d.bytes(crate::engine::diag::Op::RemoteCacheRead, d.now_ms())
+                .1
+        };
+        let backend = MapBackend::with([
+            ("blob".to_owned(), vec![0; BLOB]),
+            ("small".to_owned(), vec![0; 11]),
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = read_total();
+        get_to_file_checked(&backend, "blob", &dir.path().join("blob"))
+            .await
+            .expect("download");
+        let after_blob = read_total();
+        assert!(
+            after_blob - before >= BLOB as u64,
+            "{} counted",
+            after_blob - before
+        );
+        let cache = ConfiguredCache::new(
+            def("map", "memory:///map", true, true),
+            Arc::new(backend) as Arc<dyn CacheBackend>,
+        );
+        read_small_inner(&cache, "small").await.expect("read");
+        assert!(read_total() - after_blob >= 11, "a small read is counted");
     }
 
     /// A registry with one plugin, `alpha`, declaring `schemes` through a

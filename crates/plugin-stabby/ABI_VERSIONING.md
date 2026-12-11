@@ -254,6 +254,12 @@ skipped in silence.
   `BACKEND_LIST_NAMES` (3–8). The context answers one call,
   `CONTEXT_MATERIAL` (the cache credential's material as JSON, fetched on
   the host's runtime), and every call errors once its instance is closed.
+  `open`'s request (`OpenRequest`) carries the host's whole process
+  environment in `env`, its non-UTF-8 pairs left out: a backend reads no
+  environment of its own, so whatever secrets the host's environment holds
+  reach every backend plugin it opens. Every request and reply struct
+  (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
+  as its default, so a field added in a patch decodes at both ends.
   Requests are serde-JSON of `hplugin::cache_backend::wire`; replies a
   `backend_wire` envelope: tag 0 and the answer, or tag 1, a 4-byte
   little-endian failure kind (0 other, 1 refused credential, 2 an operation

@@ -83,8 +83,11 @@ fn host_reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
     }
 }
 
-/// A call into the plugin, a panic in it caught. The SDK already catches one
-/// on its side; this one is for a plugin built some other way.
+/// A call into the plugin, a panic on the host's side of it caught. It
+/// cannot catch one in the plugin: a panic does not unwind out of an
+/// `extern "C"` frame, it aborts the process there. The SDK catches a
+/// plugin's panic on its own side, before that frame; a plugin built some
+/// other way must do the same.
 fn guarded<R>(component: &str, what: &str, f: impl FnOnce() -> R) -> anyhow::Result<R> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
         anyhow::anyhow!(
@@ -167,6 +170,11 @@ impl CacheBackendFactory for PluginBackend {
         let body = request(&req)?;
         let fut = guarded(&component, "open", || self.shared.handle.open(body, handle))?;
         let reply = fut.await;
+        // An `Ok` reply the host cannot decode leaves the plugin's instance
+        // open, unnamed: without its id the host cannot close it. Its context
+        // is closed below (`unopened`), so it reaches nothing of the host's;
+        // it lives until the plugin unloads. `OpenReply` reads a missing
+        // field as its default, so only a malformed reply gets here.
         let OpenReply { id, remedy } = answer(&reply, &self.shared.plugin, &component)
             .with_context(|| format!("cache backend `{component}` opening {}", req.uri))?;
         unopened.0 = None;

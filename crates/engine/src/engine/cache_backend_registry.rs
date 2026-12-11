@@ -83,7 +83,8 @@ impl std::fmt::Display for MissingCacheBackend {
             "remote cache `{cache}` uses the scheme `{scheme}://`, which no configured plugin \
              provides: add the plugin that provides `{scheme}://` to `plugins:` in \
              `.hephconfig` (its environment variables are read by that plugin once it is \
-             configured), or remove the cache `{cache}` from `caches:`",
+             configured), or remove the cache `{cache}` from `caches:` (`heph tool plugins` \
+             lists what each configured plugin provides)",
             cache = self.cache,
             scheme = self.scheme,
         )
@@ -91,6 +92,20 @@ impl std::fmt::Display for MissingCacheBackend {
 }
 
 impl std::error::Error for MissingCacheBackend {}
+
+impl MissingCacheBackend {
+    /// The short warning for a cache a lenient command leaves out: the
+    /// remedy is the fatal message's, which the commands that need the
+    /// cache print.
+    pub(crate) fn skipped(&self) -> String {
+        format!(
+            "remote cache `{cache}` ({scheme}://) skipped: no configured plugin provides \
+             {scheme}://",
+            cache = self.cache,
+            scheme = self.scheme,
+        )
+    }
+}
 
 /// What building the remote caches does with a [`MissingCacheBackend`]. The
 /// command that builds the engine chooses (D23).
@@ -195,6 +210,9 @@ impl BackendRegistry {
 /// can serve.
 pub(crate) struct RemoteCacheSlot {
     set: OnceLock<Arc<RemoteCacheSet>>,
+    /// Held while the set is built, so two first uses build it once: a
+    /// build logs each cache it leaves out.
+    building: parking_lot::Mutex<()>,
     defs: Vec<RemoteCacheDef>,
     home: PathBuf,
     allow_http: bool,
@@ -206,6 +224,7 @@ impl RemoteCacheSlot {
     pub(crate) fn pending(defs: Vec<RemoteCacheDef>, home: PathBuf, allow_http: bool) -> Self {
         Self {
             set: OnceLock::new(),
+            building: parking_lot::Mutex::new(()),
             defs,
             home,
             allow_http,
@@ -213,9 +232,20 @@ impl RemoteCacheSlot {
         }
     }
 
-    /// Build the set over the registered backends, once. A second call
-    /// returns the first's set.
+    /// Build the set over the registered backends, once: concurrent calls
+    /// wait for one build. A later call returns the first's set, except that
+    /// [`MissingBackend::Fail`] still refuses a cache no backend serves, even
+    /// when a lenient build (a first use) already left it out.
     pub(crate) fn finish(&self, missing: MissingBackend) -> anyhow::Result<&Arc<RemoteCacheSet>> {
+        if missing == MissingBackend::Fail
+            && let Some(err) = self.first_missing()
+        {
+            return Err(anyhow::Error::new(err).context("configure remote caches"));
+        }
+        if let Some(set) = self.set.get() {
+            return Ok(set);
+        }
+        let _building = self.building.lock();
         if let Some(set) = self.set.get() {
             return Ok(set);
         }
@@ -232,6 +262,19 @@ impl RemoteCacheSlot {
 
     pub(crate) fn is_finished(&self) -> bool {
         self.set.get().is_some()
+    }
+
+    /// The first configured cache whose scheme no registered backend
+    /// serves, as the build would find it.
+    fn first_missing(&self) -> Option<MissingCacheBackend> {
+        self.defs.iter().find_map(|def| {
+            def.plugin_scheme()
+                .filter(|s| self.backends.get(s).is_none())
+                .map(|scheme| MissingCacheBackend {
+                    cache: def.name.clone(),
+                    scheme,
+                })
+        })
     }
 
     /// Each configured cache's backend kind, for telemetry: the registered
@@ -274,6 +317,7 @@ impl From<Arc<RemoteCacheSet>> for RemoteCacheSlot {
     fn from(set: Arc<RemoteCacheSet>) -> Self {
         Self {
             set: OnceLock::from(set),
+            building: parking_lot::Mutex::new(()),
             defs: Vec::new(),
             home: PathBuf::new(),
             allow_http: false,
@@ -399,5 +443,50 @@ pub(crate) mod tests {
             "{msg}"
         );
         assert!(msg.contains("remove the cache `ci`"), "{msg}");
+        assert!(
+            msg.ends_with("(`heph tool plugins` lists what each configured plugin provides)"),
+            "{msg}"
+        );
+        assert_eq!(
+            e.skipped(),
+            "remote cache `ci` (blob://) skipped: no configured plugin provides blob://"
+        );
+    }
+
+    /// A strict finish after a lenient build (a first use left the cache
+    /// out) still refuses the cache no backend serves: it never returns the
+    /// lenient set as if the config were whole.
+    #[test]
+    fn a_strict_finish_after_a_lenient_build_still_refuses_a_missing_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let slot = RemoteCacheSlot::pending(
+            vec![RemoteCacheDef {
+                name: "ci".into(),
+                uri: "blob://bucket/repo".into(),
+                read: true,
+                write: true,
+                concurrency: hconfig::DEFAULT_CACHE_CONCURRENCY,
+                endpoint: None,
+                region: None,
+                credential: None,
+            }],
+            dir.path().to_path_buf(),
+            false,
+        );
+        let lenient: &Arc<RemoteCacheSet> = &slot;
+        assert!(lenient.is_empty(), "the first use left the cache out");
+        let err = slot
+            .finish(MissingBackend::Fail)
+            .err()
+            .expect("a strict finish refuses the missing backend");
+        assert_eq!(
+            err.downcast_ref::<MissingCacheBackend>(),
+            Some(&MissingCacheBackend {
+                cache: "ci".into(),
+                scheme: "blob".into(),
+            }),
+            "{err:#}"
+        );
+        assert!(slot.finish(MissingBackend::Skip).is_ok());
     }
 }
