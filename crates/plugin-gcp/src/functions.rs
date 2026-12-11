@@ -65,6 +65,12 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
 /// variable Terraform reads. A template presentation, so the `auth` plugin
 /// renders it and the kind check reads `${token}` off it: a bearer passes, an
 /// `id_token` or an `aws` key does not (I14).
+///
+/// The file is rewritten before the token expires, for as long as the run
+/// lasts (refresh ahead, `docs/CREDENTIALS.md`): gcloud re-reads it, so a
+/// rollout that outlives the hour-long token keeps working. The variable is
+/// a snapshot, handed over once: Terraform's google provider keeps the token
+/// it started with.
 fn token_env() -> Value {
     let s = |v: String| Value::String(v);
     Value::Map(HashMap::from([
