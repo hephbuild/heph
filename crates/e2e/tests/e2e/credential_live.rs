@@ -20,7 +20,7 @@ use crate::credential_refresh::never_acquired;
 use anyhow::Context as _;
 use heph::engine::Engine;
 use heph::engine::credential::{Acquired, Chain};
-use heph::engine::credential_refresh::Clock;
+use heph::engine::credential_refresh::{Clock, Timing};
 use heph::engine::live_credential::{CannotRefresh, FailReason, LiveCredential, LiveRun, Outcome};
 use heph::engine::wall_clock::WallClock;
 use heph::htaddr::{Addr, parse_addr};
@@ -37,6 +37,13 @@ const HOST: &str = "git.example";
 /// How long any wait here may take before it is a failure with a name.
 const BOUND: Duration = Duration::from_secs(60);
 
+/// The life of a [`HelperRun`]'s tokens until `fresh` exists, in seconds.
+/// The refresh point is `L - min(60 s, L/2) - min(5 min, L/4)` = 3 s in,
+/// less up to `L/20` of jitter: over 2.4 s for the consumer to start and
+/// record the first token before the timer rewrites its file. The timer's
+/// token then expires after the first one (it is fresher, and adopted).
+const HELPER_TTL: u32 = 12;
+
 /// The number a counter file holds, 0 when it was never written.
 fn runs(counter: &Path) -> usize {
     std::fs::read_to_string(counter)
@@ -46,10 +53,10 @@ fn runs(counter: &Path) -> usize {
 }
 
 /// A source script that counts its runs in `counter` and yields
-/// `{"token": "t<n>", "exp": …}`: a 3-second expiry until `fresh` exists,
-/// then an hour after a 1-second pause, so concurrent askers overlap the
-/// run they share.
-fn counting_source(ws: &Workspace, name: &str, counter: &Path, fresh: &Path) -> PathBuf {
+/// `{"token": "t<n>", "exp": …}`: a `ttl`-second expiry until `fresh`
+/// exists, then an hour after a 1-second pause, so concurrent askers overlap
+/// the run they share.
+fn counting_source(ws: &Workspace, name: &str, counter: &Path, fresh: &Path, ttl: u32) -> PathBuf {
     let rel = format!("scripts/{name}.sh");
     ws.write_file(
         &rel,
@@ -62,7 +69,7 @@ if [ -e '{fresh}' ]; then
   sleep 1
   printf '{{"token":"t%s","exp":3600}}' "$n"
 else
-  printf '{{"token":"t%s","exp":3}}' "$n"
+  printf '{{"token":"t%s","exp":{ttl}}}' "$n"
 fi
 "#,
             counter = counter.display(),
@@ -238,12 +245,17 @@ struct HelperRun {
 
 impl HelperRun {
     async fn start() -> anyhow::Result<Self> {
-        let ws = Workspace::new();
+        // The timer's second attempt is a floor after its first: past any
+        // wait here, so the timer runs the source exactly once.
+        let ws = Workspace::with_refresh_timing(Timing {
+            floor: Duration::from_secs(600),
+            slice: Duration::from_secs(30),
+        });
         let root = ws.dir.path().to_path_buf();
         let (counter, fresh, go) = (root.join("runs"), root.join("fresh"), root.join("go"));
         let (helper, before, after) =
             (root.join("helper"), root.join("before"), root.join("after"));
-        let script = counting_source(&ws, "c", &counter, &fresh);
+        let script = counting_source(&ws, "c", &counter, &fresh, HELPER_TTL);
         ws.write_build_file(
             "auth",
             &format!(
@@ -312,11 +324,11 @@ echo done > o.txt""")
     }
 
     /// The store entry once the run's own refresh-ahead timer has refreshed
-    /// the first fetch's 3-second token: its first attempt comes at the
-    /// token's refresh point (under a second in), and a lifetime under four
-    /// floors is then paced by the floor (R-D8, 15 s), so for the rest of the
-    /// test the timer runs no source. `fresh` does not exist yet, so its
-    /// token, `t2`, lives 3 seconds too.
+    /// the first fetch's token: its first attempt comes at the token's
+    /// refresh point (2.4 to 3 s in), and its next one a floor later, past
+    /// the test (R-D8), so for the rest of the test the timer runs no source.
+    /// `fresh` does not exist yet, so its token, `t2`, lives [`HELPER_TTL`]
+    /// seconds too.
     async fn after_timer_refresh(&self) -> anyhow::Result<(String, String, u64)> {
         let deadline = tokio::time::Instant::now() + BOUND;
         loop {
@@ -348,7 +360,7 @@ echo done > o.txt""")
 /// its file again sees the refreshed token, not the lapsed one.
 ///
 /// The token the helper meets lapsed is the run timer's `t2`: the timer
-/// refreshes the first fetch's 3-second token at its point, then waits a
+/// refreshes the first fetch's token at its point, then waits a
 /// floor, so the lapse is the helper's to refresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_rewrites_the_files() -> anyhow::Result<()> {
@@ -441,7 +453,7 @@ async fn refresh_ahead_neither_resolves_a_spec_nor_probes() -> anyhow::Result<()
     let ws = Workspace::new();
     let root = ws.dir.path().to_path_buf();
     let (counter, fresh) = (root.join("runs"), root.join("fresh"));
-    let script = counting_source(&ws, "c", &counter, &fresh);
+    let script = counting_source(&ws, "c", &counter, &fresh, 3);
     let elsewhere = if cfg!(target_os = "macos") {
         "linux"
     } else {
@@ -499,7 +511,7 @@ async fn a_refresh_before_the_held_entrys_point_runs_the_source() -> anyhow::Res
     let ws = Workspace::new();
     let root = ws.dir.path().to_path_buf();
     let (counter, fresh) = (root.join("runs"), root.join("fresh"));
-    let script = counting_source(&ws, "c", &counter, &fresh);
+    let script = counting_source(&ws, "c", &counter, &fresh, 3);
     ws.write_build_file(
         "auth",
         &format!(
@@ -841,7 +853,7 @@ async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() -> anyhow
         root.join("go"),
         root.join("helper"),
     );
-    let inner = counting_source(&ws, "c", &counter, &fresh);
+    let inner = counting_source(&ws, "c", &counter, &fresh, 3);
     ws.write_file(
         "scripts/o.sh",
         &format!(

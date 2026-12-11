@@ -209,6 +209,7 @@ impl Refresher {
                         "credential {addr}: the refresh did not finish within {}",
                         hcore::units::format_duration(R_MAX)
                     ),
+                    error: None,
                 },
             },
         }
@@ -230,6 +231,7 @@ impl Refresher {
             return Fetched::Failed {
                 reason: FailReason::Cancelled,
                 message: format!("credential {addr}: the engine is shutting down"),
+                error: None,
             };
         };
         let rerun = match path {
@@ -410,7 +412,14 @@ pub enum Outcome {
 #[derive(Clone)]
 enum Fetched {
     Acquired(Acquired),
-    Failed { reason: FailReason, message: String },
+    Failed {
+        reason: FailReason,
+        message: String,
+        /// The error as it was raised, typed: what a consumer's first fetch
+        /// answers with while it is remembered (D37). `None` for a failure
+        /// the refresh itself raised (its bound, a shutdown).
+        error: Option<Arc<anyhow::Error>>,
+    },
     Busy,
     Cannot(CannotRefresh),
 }
@@ -425,9 +434,17 @@ impl Fetched {
             Err(e) => Self::Failed {
                 reason: fail_reason(addr, &e),
                 message: format!("{e:#}"),
+                error: Some(Arc::new(e)),
             },
         }
     }
+}
+
+/// Whether `e` is `addr`'s own source failing: its outermost
+/// [`AcquireFailed`] names `addr`. Not a credential the source needed, not
+/// the declaration or the material's kind.
+fn source_failed(addr: &Addr, e: &anyhow::Error) -> bool {
+    hcore::hmemoizer::find::<AcquireFailed>(e).is_some_and(|a| a.addr == *addr)
 }
 
 /// The typed reason of a source's failure, from the error's own types.
@@ -480,12 +497,33 @@ struct CellLiveState {
     /// The last refresh's failure per key, until that key's entry's stamp
     /// moves (R-I7).
     failures: Vec<Failure>,
+    /// How many failures were ever recorded: what a [`Seen`] counts.
+    recorded: u64,
 }
 
 struct Failure {
     key: String,
     remembered: Remembered,
     message: String,
+    /// The error as it was raised ([`Fetched::Failed`]'s).
+    error: Option<Arc<anyhow::Error>>,
+    /// The value of `recorded` that counts this failure.
+    at: u64,
+}
+
+/// The failure memory as a reader found it before reading an entry's stamp.
+/// A failure recorded since ended a refresh the reader arrived during, so
+/// it is the reader's answer whatever its stamp says: that stamp may predate
+/// the refresh, which can drop a lapsed entry as it reads it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Seen(u64);
+
+/// What [`CellLive::join`] found for a refresh.
+enum Joined {
+    /// A failure is remembered (R-I7): no source runs.
+    Remembered(String),
+    /// The refresh in flight, the caller's own or one it joined.
+    Flight(Shared<RefreshFuture>),
 }
 
 impl CellLive {
@@ -501,23 +539,86 @@ impl CellLive {
         }
     }
 
-    /// The failure remembered for `key`, while `stamp` is the stamp of its
-    /// entry it was remembered against. A moved stamp forgets it.
-    fn remembered(&self, key: &str, stamp: Option<SystemTime>) -> Option<String> {
-        let mut st = self.state.lock();
+    /// Note the memory as it stands, before reading the stamp `join` is
+    /// given.
+    pub(crate) fn seen(&self) -> Seen {
+        Seen(self.state.lock().recorded)
+    }
+
+    /// The failure remembered for `key`: one recorded since `seen`, or one
+    /// remembered against `stamp`, the stamp of `key`'s entry read after
+    /// `seen`. A moved stamp forgets it.
+    fn remembered_in<'a>(
+        st: &'a mut CellLiveState,
+        key: &str,
+        seen: Seen,
+        stamp: Option<SystemTime>,
+    ) -> Option<&'a Failure> {
         let i = st.failures.iter().position(|f| f.key == key)?;
         let f = st.failures.get(i)?;
-        if f.remembered.store != stamp {
+        if f.at <= seen.0 && f.remembered.store != stamp {
             st.failures.swap_remove(i);
             return None;
         }
-        Some(f.message.clone())
+        st.failures.get(i)
     }
 
-    /// The refresh in flight for holders under `key`, or `start`'s, now in
-    /// flight.
-    fn join(&self, key: &str, start: impl FnOnce() -> RefreshFuture) -> Shared<RefreshFuture> {
+    /// The failure remembered for `key` against `stamp`, as a reader that
+    /// noted the memory just now finds it.
+    #[cfg(test)]
+    pub(crate) fn remembered(&self, key: &str, stamp: Option<SystemTime>) -> Option<String> {
         let mut st = self.state.lock();
+        let seen = Seen(st.recorded);
+        Self::remembered_in(&mut st, key, seen, stamp).map(|f| f.message.clone())
+    }
+
+    /// The memory as it stands ([`seen`](Self::seen)), when it holds a
+    /// failure of `addr`'s own source for `key`: what a consumer's first
+    /// fetch checks before reading the entry's stamp, so a cell that
+    /// remembers none costs no stat.
+    pub(crate) fn seen_source_failure(&self, addr: &Addr, key: &str) -> Option<Seen> {
+        let st = self.state.lock();
+        st.failures
+            .iter()
+            .any(|f| f.key == key && f.error.as_deref().is_some_and(|e| source_failed(addr, e)))
+            .then_some(Seen(st.recorded))
+    }
+
+    /// The failure of `addr`'s own source remembered for `key`
+    /// ([`remembered_in`](Self::remembered_in)): a consumer's first fetch
+    /// takes it as its answer, until the entry's stamp moves (D37).
+    pub(crate) fn source_failure(
+        &self,
+        addr: &Addr,
+        key: &str,
+        seen: Seen,
+        stamp: Option<SystemTime>,
+    ) -> Option<Arc<anyhow::Error>> {
+        let mut st = self.state.lock();
+        Self::remembered_in(&mut st, key, seen, stamp)?
+            .error
+            .as_ref()
+            .filter(|e| source_failed(addr, e))
+            .map(Arc::clone)
+    }
+
+    /// The failure remembered for `key` ([`remembered_in`]), else the
+    /// refresh in flight for holders under `key`, else `start`'s, now in
+    /// flight. One look under one lock: a refresh that fails between a
+    /// separate check and the join would be started again.
+    ///
+    /// [`remembered_in`]: Self::remembered_in
+    fn join(
+        &self,
+        key: &str,
+        seen: Seen,
+        stamp: Option<SystemTime>,
+        start: impl FnOnce() -> RefreshFuture,
+    ) -> Joined {
+        let mut st = self.state.lock();
+        if let Some(f) = Self::remembered_in(&mut st, key, seen, stamp) {
+            return Joined::Remembered(f.message.clone());
+        }
         st.inflight.retain(|(_, w)| w.upgrade().is_some());
         if let Some(shared) = st
             .inflight
@@ -525,30 +626,38 @@ impl CellLive {
             .find(|(k, _)| k == key)
             .and_then(|(_, w)| w.upgrade())
         {
-            return shared;
+            return Joined::Flight(shared);
         }
         let shared = start().shared();
         if let Some(weak) = shared.downgrade() {
             st.inflight.push((key.to_string(), weak));
         }
-        shared
+        Joined::Flight(shared)
     }
 
     /// The refresh in flight for `key` ended with `fetched`, the entry's
-    /// stamp now `stamp`: remember a failure, forget one on success.
-    fn finish(&self, key: &str, fetched: &Fetched, stamp: impl FnOnce() -> Option<SystemTime>) {
+    /// stamp now `stamp` (read for a remembered failure only): remember a
+    /// failure, forget one on success.
+    fn finish(&self, key: &str, fetched: &Fetched, stamp: Option<SystemTime>) {
         let mut st = self.state.lock();
         st.inflight.retain(|(k, _)| k != key);
         match fetched {
             Fetched::Acquired(_) => st.failures.retain(|f| f.key != key),
-            Fetched::Failed { reason, message } if reason.remembered() => {
+            Fetched::Failed {
+                reason,
+                message,
+                error,
+            } if reason.remembered() => {
+                st.recorded += 1;
                 let failure = Failure {
                     key: key.to_string(),
                     remembered: Remembered {
                         request: None,
-                        store: stamp(),
+                        store: stamp,
                     },
                     message: message.clone(),
+                    error: error.clone(),
+                    at: st.recorded,
                 };
                 match st.failures.iter_mut().find(|f| f.key == key) {
                     Some(f) => *f = failure,
@@ -837,7 +946,8 @@ impl LiveCredential {
 
     /// Refresh the run's material (R-I13): adopt the cell's when it is
     /// fresher; else, unless a failure is remembered against the entry as
-    /// it stands (R-I7), join the cell's refresh in flight or start one —
+    /// it stands (R-I7) or was recorded since this call began, join the
+    /// cell's refresh in flight or start one, both decided under one lock —
     /// the cell's material again, a fresher store entry (R-D5), then the
     /// source under a permit of [`REFRESH_CLI_MAX`] — and adopt what it
     /// brings.
@@ -861,21 +971,27 @@ impl LiveCredential {
         {
             return outcome;
         }
-        if let Some(message) = self
+        let seen = self.cell.live.seen();
+        let stamp = entry_stamp(&self.store, &self.key).await;
+        let baseline = self.held.lock().material.expires_at;
+        let shared = match self
             .cell
             .live
-            .remembered(&self.key, self.store.entry_stamp(&self.key))
+            .join(&self.key, seen, stamp, || self.start(baseline))
         {
-            return Outcome::Failed {
-                reason: FailReason::StoreStampUnchanged,
-                message,
-            };
-        }
-        let baseline = self.held.lock().material.expires_at;
-        let shared = self.cell.live.join(&self.key, || self.start(baseline));
+            Joined::Remembered(message) => {
+                return Outcome::Failed {
+                    reason: FailReason::StoreStampUnchanged,
+                    message,
+                };
+            }
+            Joined::Flight(shared) => shared,
+        };
         match shared.await {
             Fetched::Acquired(a) => self.adopted(a).await,
-            Fetched::Failed { reason, message } => Outcome::Failed { reason, message },
+            Fetched::Failed {
+                reason, message, ..
+            } => Outcome::Failed { reason, message },
             Fetched::Busy => Outcome::Busy,
             Fetched::Cannot(c) => Outcome::CannotRefresh(c),
         }
@@ -892,7 +1008,14 @@ impl LiveCredential {
         let addr = self.addr.clone();
         async move {
             let fetched = fetch(&cell, &refresher, &store, &clock, &key, &addr, baseline).await;
-            cell.live.finish(&key, &fetched, || store.entry_stamp(&key));
+            // The stamp a failure is remembered against; read only for one.
+            let stamp = match &fetched {
+                Fetched::Failed { reason, .. } if reason.remembered() => {
+                    entry_stamp(&store, &key).await
+                }
+                _ => None,
+            };
+            cell.live.finish(&key, &fetched, stamp);
             fetched
         }
         .boxed()
@@ -974,7 +1097,7 @@ impl LiveCredential {
 async fn fetch(
     cell: &CredentialCell,
     refresher: &Refresher,
-    store: &CredentialStore,
+    store: &Arc<CredentialStore>,
     clock: &Clock,
     key: &str,
     addr: &Addr,
@@ -986,10 +1109,12 @@ async fn fetch(
     {
         return Fetched::Acquired(a);
     }
-    if let Some(hit) = store
-        .get_fresher(key, clock.wall())
-        .filter(|h| expires_later(h.material.expires_at, baseline))
-    {
+    // A file read: on the blocking pool, not a runtime worker.
+    let fresher = {
+        let (store, key, now) = (Arc::clone(store), key.to_string(), clock.wall());
+        hcore::blocking::run(move || store.get_fresher(&key, now)).await
+    };
+    if let Some(hit) = fresher.filter(|h| expires_later(h.material.expires_at, baseline)) {
         let a = Acquired {
             material: hit.material,
             source: hit.source,
@@ -1006,6 +1131,12 @@ async fn fetch(
         cell.publish(a.clone());
     }
     fetched
+}
+
+/// The stamp of `key`'s store entry (a stat), read on the blocking pool.
+async fn entry_stamp(store: &Arc<CredentialStore>, key: &str) -> Option<SystemTime> {
+    let (store, key) = (Arc::clone(store), key.to_string());
+    hcore::blocking::run(move || store.entry_stamp(&key)).await
 }
 
 #[cfg(test)]

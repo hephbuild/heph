@@ -886,10 +886,14 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
         }
         tokio::select! {
             biased;
-            Some((i, attempt, outcome)) = in_flight.next(), if !in_flight.is_empty() => {
-                let Some(t) = timed.get_mut(i) else {
+            Some((i, attempt, outcome, stamp)) = in_flight.next(), if !in_flight.is_empty() => {
+                let Some(t): Option<&mut Timed> = timed.get_mut(i) else {
                     continue;
                 };
+                // Read only once the memory `record` sets is remembered or
+                // still current; set on every outcome, it is the stamp the
+                // memory is held against.
+                t.stamp = stamp;
                 if record(&shared, i, t, attempt, outcome, &timing) {
                     heap.push(Reverse((t.live.clock().mono(), i)));
                 }
@@ -904,12 +908,15 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
                 if t.live.is_closed() {
                     continue;
                 }
-                match &mut t.memory {
-                    Memory::Remembered { stamp_moved }
-                    | Memory::StillCurrent { stamp_moved, .. } => {
-                        *stamp_moved = t.live.entry_stamp() != t.stamp;
+                if matches!(t.memory, Memory::Remembered { .. } | Memory::StillCurrent { .. }) {
+                    // A stat: on the blocking pool, not a runtime worker.
+                    let live = Arc::clone(&t.live);
+                    let now = hcore::blocking::run(move || live.entry_stamp()).await;
+                    if let Memory::Remembered { stamp_moved }
+                    | Memory::StillCurrent { stamp_moved, .. } = &mut t.memory
+                    {
+                        *stamp_moved = now != t.stamp;
                     }
-                    _ => {}
                 }
                 let clock = t.live.clock().clone();
                 match next_action(
@@ -933,7 +940,13 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
                             tally.attempts
                         };
                         let live = Arc::clone(&t.live);
-                        in_flight.push(async move { (i, attempt, live.refresh().await) });
+                        in_flight.push(async move {
+                            let outcome = live.refresh().await;
+                            // The entry's stamp as the attempt left it (a
+                            // stat, on the blocking pool).
+                            let stamp = hcore::blocking::run(move || live.entry_stamp()).await;
+                            (i, attempt, outcome, stamp)
+                        });
                     }
                 }
             }
@@ -942,7 +955,8 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
 }
 
 /// Fold one attempt's `outcome` into `t` and the tally, and emit its event.
-/// Whether the timer goes on timing `t`.
+/// Whether the timer goes on timing `t`. `t.stamp` is the caller's: the
+/// entry's stamp after the attempt, read off the runtime's workers.
 fn record(
     shared: &Shared,
     i: usize,
@@ -1013,7 +1027,6 @@ fn record(
                 at: now,
                 stamp_moved: false,
             };
-            t.stamp = t.live.entry_stamp();
             data.outcome = RefreshOutcome::StillCurrent;
         }
         Outcome::Failed { reason, message } => {
@@ -1044,7 +1057,6 @@ fn record(
             {
                 t.schedule = s;
             }
-            t.stamp = t.live.entry_stamp();
             tracing::warn!(
                 credential = %t.live.addr(),
                 consumer = %shared.consumer,

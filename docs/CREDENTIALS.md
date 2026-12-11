@@ -965,7 +965,11 @@ it and stops for that credential.
 **When it fails.** The target keeps the old file until it expires; heph does
 not fail the target for it. The failure is remembered against the store entry,
 and the task tries again only once the entry changes (a `heph auth login`, or
-another process's refresh). A cancelled refresh is never remembered. Nor
+another process's refresh). A target that starts later and needs the credential
+once its material is no longer usable takes that failure as its own: it fails
+with the same error a fetch of its own would, without running the source, until
+the entry changes. So a source that recovers mid-run is not tried again by the
+targets that start after it failed. A cancelled refresh is never remembered. Nor
 is a failure that is not the source's answer: a `render_failed` is retried
 with the next material at its own point, and a `write_failed`, or a nested
 refresh past its 120 s bound (`timed_out`), after the floor; the files of

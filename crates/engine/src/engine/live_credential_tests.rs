@@ -490,6 +490,82 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// The interleavings of two refreshes of one cell, one failing while the
+/// other is between reading the memory and joining: the failure is the
+/// other's answer, and no second source run starts. Without the stamp
+/// (`stamp`), as when no entry exists; with an entry the failing refresh
+/// dropped as lapsed, so the other read a stamp the failure is not
+/// remembered against.
+async fn a_failure_recorded_since_a_refresh_began_is_its_answer(entry: bool) {
+    let home = tempfile::tempdir().expect("home");
+    let key = "interleaved-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let store = CredentialStore::new(home.path());
+    if entry {
+        let lapsed = Material {
+            expires_at: Some(now_secs() - 3600),
+            ..token("interleaved-lapsed", 0)
+        };
+        store
+            .put(
+                key,
+                "//auth:c",
+                "env(X)",
+                &lapsed,
+                SystemTime::now() - Duration::from_secs(7200),
+            )
+            .expect("put");
+    }
+    // The second refresh notes the memory and reads the stamp...
+    let seen = cell.live.seen();
+    let stamp = store.entry_stamp(key);
+    assert_eq!(stamp.is_some(), entry);
+    // ...while the first fails, dropping the lapsed entry as it reads it.
+    let live = live_on(
+        &cell,
+        failing(&calls),
+        home.path(),
+        token("interleaved-old", 3600),
+        key,
+        LiveRun::detached(),
+    );
+    let first = live.refresh().await;
+    assert!(
+        matches!(
+            first,
+            Outcome::Failed {
+                reason: FailReason::Other,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
+    assert_eq!(store.entry_stamp(key), None, "the lapsed entry is dropped");
+    // ...then joins: the failure, not a second run.
+    let started = AtomicBool::new(false);
+    let joined = cell.live.join(key, seen, stamp, || {
+        started.store(true, Ordering::SeqCst);
+        async { Fetched::Busy }.boxed()
+    });
+    assert!(
+        matches!(&joined, Joined::Remembered(m) if m.contains("says no")),
+        "the failure is the answer"
+    );
+    assert!(!started.load(Ordering::SeqCst), "no refresh started");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failure_recorded_since_a_refresh_began_is_its_answer_without_an_entry() {
+    a_failure_recorded_since_a_refresh_began_is_its_answer(false).await;
+}
+
+#[tokio::test]
+async fn a_failure_recorded_since_a_refresh_began_is_its_answer_over_a_dropped_entry() {
+    a_failure_recorded_since_a_refresh_began_is_its_answer(true).await;
+}
+
 /// R-I7: another credential's entry moving is not this entry moving.
 #[tokio::test]
 async fn an_unrelated_credential_write_does_not_rearm_a_failed_refresh() {
@@ -1156,5 +1232,76 @@ fn a_failure_is_typed_from_its_errors_never_guessed() {
     ];
     for (e, want) in rows {
         assert_eq!(fail_reason(&c, &e), want, "{e:#}");
+    }
+}
+
+/// D37: a consumer's first fetch takes a remembered refresh failure as its
+/// answer only when it is the credential's own source failing, typed, and
+/// only while the entry's stamp is the one it was remembered against. A
+/// credential the source needed failing, the declaration changing, or a
+/// failure the refresh itself raised (no error) are walked again.
+#[test]
+fn a_first_fetch_reuses_only_its_own_sources_failure() {
+    let c = addr("c");
+    let stamp = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(7));
+    let own = || {
+        anyhow::anyhow!("exit 3").context(AcquireFailed {
+            addr: addr("c"),
+            source: "exec(sh)".to_string(),
+            sign_in: true,
+        })
+    };
+    let failed = |e: Option<anyhow::Error>| Fetched::Failed {
+        reason: FailReason::Other,
+        message: "failed".to_string(),
+        error: e.map(Arc::new),
+    };
+    let rows: Vec<(&str, Fetched, bool)> = vec![
+        ("own source", failed(Some(own())), true),
+        (
+            "a credential the source needs",
+            failed(Some(
+                anyhow::anyhow!("exit 3")
+                    .context(AcquireFailed {
+                        addr: addr("root"),
+                        source: "exec(sh)".to_string(),
+                        sign_in: false,
+                    })
+                    .context("//auth:c source exec(sh) needs //auth:root"),
+            )),
+            false,
+        ),
+        (
+            "declaration changed",
+            failed(Some(DeclarationChanged { addr: addr("c") }.into())),
+            false,
+        ),
+        ("raised by the refresh", failed(None), false),
+    ];
+    for (name, fetched, reused) in rows {
+        let live = CellLive::default();
+        live.finish("k", &fetched, stamp);
+        let seen = live.seen_source_failure(&c, "k");
+        assert_eq!(seen.is_some(), reused, "{name}");
+        let Some(seen) = seen else { continue };
+        let e = live
+            .source_failure(&c, "k", seen, stamp)
+            .expect("reused while the stamp stands");
+        assert!(
+            hcore::hmemoizer::downcast_chain_ref::<AcquireFailed>(&e).is_some_and(|a| a.sign_in),
+            "{name}: typed"
+        );
+        assert!(live.seen_source_failure(&c, "other").is_none(), "{name}");
+        assert!(
+            live.seen_source_failure(&addr("d"), "k").is_none(),
+            "{name}: another credential's"
+        );
+        // The entry was written since: forgotten.
+        let moved = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(8));
+        assert!(
+            live.source_failure(&c, "k", seen, moved).is_none(),
+            "{name}"
+        );
+        assert!(live.seen_source_failure(&c, "k").is_none(), "{name}");
     }
 }

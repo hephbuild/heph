@@ -997,6 +997,30 @@ impl CredentialCell {
         self.current.read().clone()
     }
 
+    /// The resolution key of the current material, usable or not.
+    fn current_key(&self) -> Option<String> {
+        self.current.read().as_ref().map(|a| a.key.clone())
+    }
+
+    /// D37: the failure of `addr`'s own source this cell remembers for its
+    /// current material's key (a refresh's), while that key's store entry
+    /// is as the failure left it. A consumer's first fetch takes it as its
+    /// answer, typed and worded as a fetch of its own would fail, rather
+    /// than running the source again. Costs no stat when none is remembered.
+    async fn remembered_source_failure(
+        &self,
+        addr: &Addr,
+        store: CredentialStore,
+    ) -> Option<anyhow::Error> {
+        let key = self.current_key()?;
+        // Noted before the stamp is read (see `Seen`).
+        let seen = self.live.seen_source_failure(addr, &key)?;
+        let (stamp, key) = hcore::blocking::run(move || (store.entry_stamp(&key), key)).await;
+        self.live
+            .source_failure(addr, &key, seen, stamp)
+            .map(hcore::hmemoizer::unwrap_arc_err)
+    }
+
     /// Publish `acquired` as [`set`](Self::set) does: only a later expiry
     /// replaces the current material.
     pub(crate) fn publish(&self, acquired: Acquired) -> bool {
@@ -1284,6 +1308,14 @@ impl Engine {
             if let Some(a) = cell.usable(self.wall_clock.now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
+            }
+            // D37: a refresh of the lapsed material failed, and the store
+            // entry has not changed since: that failure is this fetch's.
+            if let Some(e) = cell
+                .remembered_source_failure(addr, self.credential_store())
+                .await
+            {
+                return Err(e);
             }
 
             // No context naming `addr` here: every error `walk_and_acquire`

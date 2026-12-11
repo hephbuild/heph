@@ -554,6 +554,114 @@ target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"
     Ok(())
 }
 
+/// R-I12: a run cancelled while the cell's refresh runs does not cancel it
+/// for another run waiting on the same flight. Run A's refresh runs the
+/// source a second time (20 s); run B starts during it, holding the first
+/// token past its point, so B's refresh joins A's flight; A is cancelled
+/// while both wait. B's file is still rewritten with that one run's token.
+///
+/// No signal says B joined, so the margins are wide: the token lives 60 s
+/// (points 12 to 15 s in, jitter under 3 s; usable until 30 s), B starts
+/// 3 s after A's refresh did, so past its own point, and A is cancelled 3 s
+/// after B's consumer started, with 14 s of the source's run still to go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_sibling_does_not_cancel_the_shared_refresh() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (counter, refreshing, b_started, cancel_a, b_out) = (
+        dir.path().join("runs"),
+        dir.path().join("refreshing"),
+        dir.path().join("b_started"),
+        dir.path().join("cancel_a"),
+        dir.path().join("b_out"),
+    );
+    let ws = workspace();
+    // The second run (A's refresh) says so, then takes 20 s and yields an
+    // hour-long token: its point is not passed when it lands (a 60 s one,
+    // stamped from the run's start, would be refreshed again at once).
+    let source = format!(
+        r#"heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; e=60; if [ $n -eq 2 ]; then : > '{m}'; sleep 20; e=3600; fi; printf '{{\"token\":\"t%s\",\"exp\":%s}}' $n $e"], fields = {{"token": "token"}}, expires = "exp")"#,
+        c = counter.display(),
+        m = refreshing.display(),
+    );
+    write_credential(&ws, &source, None, FILE);
+    let wait = std::iter::once(format!(": > '{}'", b_started.display()))
+        .chain(WAIT_FOR_A_NEW_TOKEN.iter().map(|l| (*l).to_string()))
+        .chain(std::iter::once(format!("cp o.txt '{}'", b_out.display())))
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = ["sleep 60"])
+target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = [{wait}])
+"#
+        ),
+    );
+    let m = Matcher::Addr(parse_addr(USE)?);
+    let a = tokio::time::timeout(
+        BOUND,
+        run_json_cancel_on_file(&ws.engine, &m, &["--json"], &cancel_a),
+    );
+    let b = async {
+        wait_until_exists(&refreshing).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let out = run(&ws.engine, "//app:again");
+        let cancel = async {
+            wait_until_exists(&b_started).await?;
+            // B's point had passed when it armed: by now its refresh has
+            // joined A's flight.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            std::fs::write(&cancel_a, "")?;
+            anyhow::Ok(())
+        };
+        let (out, cancelled) = tokio::join!(out, cancel);
+        cancelled?;
+        out
+    };
+    let (a, b) = tokio::join!(a, b);
+    let a = a.context("run A hung")?;
+    assert!(a.res.is_err(), "run A was cancelled");
+    let b = b?;
+    if let Err(e) = &b.res {
+        anyhow::bail!("run B: {e:#}");
+    }
+    let events = refreshes(&b.events);
+    assert_eq!(
+        std::fs::read_to_string(&b_out)?,
+        "t1 t2",
+        "run B's file was rewritten by the flight A stopped waiting on: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|d| d.outcome == RefreshOutcome::Refreshed)
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "the first fetch, then the one shared refresh"
+    );
+    Ok(())
+}
+
+/// Until `path` exists, bounded.
+async fn wait_until_exists(path: &Path) -> anyhow::Result<()> {
+    tokio::time::timeout(BOUND, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("{} never appeared", path.display()))
+}
+
 /// R-I3: a timer that wakes past the held token's expiry (a host that
 /// slept) still refreshes and rewrites the file; past the token's usable
 /// end it does not wait on the store entry's stamp alone. The sleep is the
@@ -999,12 +1107,16 @@ async fn run_storm(engine: &Arc<Engine>) -> anyhow::Result<JsonRun> {
 /// R-I13: fifty consumers of one token reach its refresh point together and
 /// run its source once between them; the first fetch is one run too. Their
 /// attempts are spread by the per-consumer jitter, not in lockstep (R-D7).
+///
+/// The token lives 60 s: its point is 12 to 15 s in (jitter under 3 s), and
+/// the refreshed token's another 12 s or more after that, so a consumer
+/// that arms late still holds no token whose point passes while it runs.
 #[tokio::test]
 async fn n_consumers_one_cli_at_the_refresh_point() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let counter = dir.path().join("runs");
     let ws = storm_workspace();
-    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    write_credential(&ws, &counting_source(&counter, None), Some("60s"), FILE);
     // Until the file holds anything but the first token; a consumer that
     // starts after the refresh is done at once.
     write_storm(
