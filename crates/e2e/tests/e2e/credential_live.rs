@@ -311,6 +311,30 @@ echo done > o.txt""")
         all.pop().ok_or_else(|| anyhow::anyhow!("no store entry"))
     }
 
+    /// The store entry once the run's own refresh-ahead timer has refreshed
+    /// the first fetch's 3-second token: its first attempt comes at the
+    /// token's refresh point (under a second in), and a lifetime under four
+    /// floors is then paced by the floor (R-D8, 15 s), so for the rest of the
+    /// test the timer runs no source. `fresh` does not exist yet, so its
+    /// token, `t2`, lives 3 seconds too.
+    async fn after_timer_refresh(&self) -> anyhow::Result<(String, String, u64)> {
+        let deadline = tokio::time::Instant::now() + BOUND;
+        loop {
+            let entry = self.entry()?;
+            if entry.1 != "t1" {
+                anyhow::ensure!(entry.1 == "t2", "the timer's token: {entry:?}");
+                anyhow::ensure!(runs(&self.counter) == 2, "one timer run");
+                return Ok(entry);
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the run's timer never refreshed: {entry:?}, {} source runs",
+                runs(&self.counter)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Let the consumer finish, and wait for it.
     async fn finish(self) -> anyhow::Result<Workspace> {
         std::fs::write(&self.go, "")?;
@@ -322,18 +346,22 @@ echo done > o.txt""")
 /// R-D10: a helper call's refresh is adopted like any other, so the run's
 /// files are rewritten with what the helper served; the consumer reading
 /// its file again sees the refreshed token, not the lapsed one.
+///
+/// The token the helper meets lapsed is the run timer's `t2`: the timer
+/// refreshes the first fetch's 3-second token at its point, then waits a
+/// floor, so the lapse is the helper's to refresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_rewrites_the_files() -> anyhow::Result<()> {
     let run = HelperRun::start().await?;
-    assert_eq!(runs(&run.counter), 1);
-    let (_, first, exp) = run.entry()?;
+    let (_, first, _) = run.entry()?;
     assert_eq!(first, "t1");
+    let (_, _, exp) = run.after_timer_refresh().await?;
     until_lapsed(exp).await?;
     std::fs::write(&run.fresh, "")?;
 
     let served = tokio::time::timeout(BOUND, run.ask()).await??;
-    assert_eq!(served, "t2", "the helper serves the refreshed token");
-    assert_eq!(runs(&run.counter), 2, "one source run for the lapse");
+    assert_eq!(served, "t3", "the helper serves the refreshed token");
+    assert_eq!(runs(&run.counter), 3, "one source run for the lapse");
 
     let (before, after) = (run.before.clone(), run.after.clone());
     // Held: the files live in its directory.
@@ -341,7 +369,7 @@ async fn a_helper_refresh_rewrites_the_files() -> anyhow::Result<()> {
     assert_eq!(std::fs::read_to_string(before)?, "t1");
     assert_eq!(
         std::fs::read_to_string(after)?,
-        "t2",
+        "t3",
         "the helper's refresh rewrote the run's file"
     );
     Ok(())
@@ -350,16 +378,16 @@ async fn a_helper_refresh_rewrites_the_files() -> anyhow::Result<()> {
 /// R-I13, R-D2: a refresh-ahead and helper calls of the same credential,
 /// lapsing together, share the cell's one CLI run and all get its token.
 /// The refresh-ahead here is a live credential of the same cell, as the
-/// timer's is.
+/// timer's is. The run's own timer has already refreshed once (`t2`) and
+/// waits a floor before it would again, so the lapse is `t2`'s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Result<()> {
     let run = HelperRun::start().await?;
-    assert_eq!(runs(&run.counter), 1);
-    let (key, _, exp) = run.entry()?;
-    // What the run holds: the first fetch's material, under its key.
+    let (key, _, exp) = run.after_timer_refresh().await?;
+    // What the run holds: the timer's material, under its key.
     let held = Acquired {
         material: hplugin::credential::Material {
-            fields: [("token".to_string(), "t1".to_string())].into(),
+            fields: [("token".to_string(), "t2".to_string())].into(),
             expires_at: Some(exp),
             ..Default::default()
         },
@@ -389,17 +417,17 @@ async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Resu
     )?;
     let outcome = tokio::time::timeout(BOUND, refresh).await??;
 
-    assert_eq!((a?, b?), ("t2".to_string(), "t2".to_string()));
+    assert_eq!((a?, b?), ("t3".to_string(), "t3".to_string()));
     assert!(
         matches!(outcome, Outcome::Refreshed { .. }),
         "the refresh-ahead adopted it too: {outcome:?}"
     );
-    assert_eq!(token(&ahead.held().material), "t2");
-    assert_eq!(runs(&run.counter), 2, "one CLI run for every caller");
+    assert_eq!(token(&ahead.held().material), "t3");
+    assert_eq!(runs(&run.counter), 3, "one CLI run for every caller");
 
     let after = run.after.clone();
     let _ws = run.finish().await?;
-    assert_eq!(std::fs::read_to_string(after)?, "t2");
+    assert_eq!(std::fs::read_to_string(after)?, "t3");
     Ok(())
 }
 
