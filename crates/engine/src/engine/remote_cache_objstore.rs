@@ -454,7 +454,7 @@ impl ObjStoreBackend {
     /// object_store's own `from_env`, which reads the process environment
     /// directly (and reads it more narrowly than folding everything would — see
     /// there). `env` still decides whether that path is taken at all.
-    fn from_uri_with_env(
+    pub(super) fn from_uri_with_env(
         uri: &str,
         max_concurrency: usize,
         opts_override: &StoreOptions<'_>,
@@ -703,7 +703,7 @@ impl ObjStoreBackend {
     /// Join a logical cache key under the configured prefix. `Path::from`
     /// normalizes the segments, so a leading slash from an empty prefix (the
     /// `memory://` / bucket-root case) is dropped.
-    fn object_path(&self, key: &str) -> ObjPath {
+    pub(super) fn object_path(&self, key: &str) -> ObjPath {
         ObjPath::from(format!("{}/{}", self.prefix, key))
     }
 }
