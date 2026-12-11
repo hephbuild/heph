@@ -1472,20 +1472,36 @@ cdylib of its own.
 | `gs://` | `gcp` | `heph-gcp-plugin` |
 | `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | `azure` | `heph-azure-plugin` |
 
-A workspace with such a cache adds that plugin's entry to `plugins:`:
+Each asset is built for every supported target (linux/amd64, linux/arm64,
+darwin/arm64) and published with each heph release, with a manifest naming
+all three, `heph-<plugin>-plugin.json`. A workspace with such a cache adds
+that manifest's entry to `plugins:`:
 
 ```yaml
 plugins:
-  - url: https://…/heph-aws-plugin.json
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-aws-plugin.json
 caches:
   shared:
     uri: s3://bucket/prefix
 ```
 
-An `https://` URI on a cloud store's own host (an S3, GCS or Azure Blob
-endpoint) is refused when the engine starts, rather than read as a plain HTTP
-cache that would stop signing: write the cache with the store's scheme and
-add its plugin.
+`heph tool plugins` lists the configured plugins and the schemes each one's
+backends serve (`--json`: `cache_backends[].schemes`).
+
+**A cloud store's own host over `https://` is refused.** These hosts were
+built as the vendor's store before the backends moved into plugins; read as a
+plain HTTP cache they would stop signing, so they are refused when the engine
+starts, with the URI rewritten onto the store's scheme:
+
+| Host | Write it as |
+|---|---|
+| `*.amazonaws.com` (S3, path or virtual-hosted style) | `s3://<bucket>/<path>` |
+| `<account>.r2.cloudflarestorage.com` (Cloudflare R2) | `s3://<bucket>/<path>` with `endpoint: https://<account>.r2.cloudflarestorage.com` |
+| `<account>.blob.core.windows.net`, `<account>.dfs.core.windows.net` | `az://<container>@<host>/<path>` |
+| the Microsoft Fabric hosts (`*.dfs.fabric.microsoft.com`, …) | `az://<workspace>@<host>/<path>` |
+
+and add the scheme's plugin. `https://storage.googleapis.com/…` is not on the
+list: it was a plain HTTP cache before, and still is.
 
 The caches are built once every plugin has registered. A cache whose scheme
 no configured plugin serves stops the command when the engine starts, with no
@@ -1495,13 +1511,26 @@ flag to skip it; remove the cache from `caches:` to build without it:
 remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides)
 ```
 
-`heph auth login`, `status`, `explain` and `logout` and the shell helpers
-(completion, credential helpers) leave such a cache out with a warning
-instead, and keep every other cache:
+The commands that use no remote cache leave such a cache out with a warning
+instead, and keep every other cache: `heph query`, every `heph auth` command,
+`heph inspect labels`, `path`, `revdeps`, `file` and `failure`, `heph log`,
+`heph tool plugins` and `heph tool build-lsp`. Every other command that builds
+an engine refuses to start (`heph validate` included). This leniency covers a
+missing plugin only: a cache URI that does not parse, or a cloud host over
+`https://` (above), stops every one of them. The warning:
 
 ```
 remote cache `shared` (s3://) skipped: no configured plugin provides s3://
 ```
+
+**The plugin opens its store at the cache's first use.** Startup only maps
+each cache to its plugin. The backend reads the cache's URI, `endpoint`,
+`region` and environment when the first remote lookup or write reaches the
+cache, so a configuration the plugin rejects (a malformed bucket, a bad
+region, an `external_account` file on a `gs://` cache) disables that cache
+with a warning at that point, and the build goes on without it, as a failed
+credential does (below). The command does not fail, and a command that never
+touches the cache never sees the problem.
 
 **The environment a backend reads.** The plugin reads the store's settings
 and its ambient credential, not heph's core: `AWS_*` for `aws`, Application
