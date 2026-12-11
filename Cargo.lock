@@ -795,6 +795,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cache-objstore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "enclose",
+ "futures",
+ "object_store",
+ "plugin",
+ "reqwest",
+ "rustls",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "calendrical_calculations"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1902,6 +1919,7 @@ dependencies = [
  "base64 0.22.1",
  "borsh",
  "builtins",
+ "cache-objstore",
  "chrono",
  "config",
  "core",

@@ -17,7 +17,7 @@
 //! client opens no connection.
 
 use super::*;
-use crate::engine::remote_cache_objstore::{ObjStoreBackend, StoreOptions};
+use crate::engine::remote_cache_objstore::{self, StoreOptions};
 use hconfig::DEFAULT_CACHE_CONCURRENCY;
 
 fn mk_addr(pkg: &str, name: &str, args: &[(&str, &str)]) -> Addr {
@@ -319,7 +319,7 @@ fn object_paths_per_scheme_are_byte_identical_across_versions() {
     .collect();
     for (uri, want) in SCHEME_PATHS {
         let backend =
-            ObjStoreBackend::from_uri_with_env(uri, 4, &StoreOptions::default(), env.clone())
+            remote_cache_objstore::from_uri_with_env(uri, 4, &StoreOptions::default(), env.clone())
                 .unwrap_or_else(|e| panic!("build backend for {uri}: {e:#}"));
         assert_eq!(
             backend.object_path("p/t/abc/manifest-v2.borsh").as_ref(),

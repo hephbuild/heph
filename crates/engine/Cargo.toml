@@ -56,7 +56,11 @@ glob = "0.3"
 # ring rustls provider ourselves (see `ensure_rustls_provider_installed`).
 google-cloud-auth = { version = "1.19", default-features = false }
 indexmap = "2"
-object_store = { version = "0.14.2", features = ["aws", "gcp", "azure", "http", "tokio"] }
+object_store = { version = "0.14.2", features = ["http", "tokio"] }
+# The object-store backend kit. Its vendor features are the in-engine fallback
+# for `s3://`/`gs://`/`az://` caches until their backend plugins replace it;
+# core's own schemes need none of them.
+cache-objstore = { path = "../cache-objstore", features = ["aws", "gcp", "azure"] }
 parking_lot = "0.13"
 quick_cache = "0.7"
 r2d2 = "0.8"
@@ -115,6 +119,8 @@ xattr = "1"
 tempfile = "3.27"
 
 [dev-dependencies]
+# `ObjStoreBackend::open_read`, for the objstore module's auth tests.
+cache-objstore = { path = "../cache-objstore", features = ["aws", "gcp", "azure", "test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
 # The vendor presenters (D7), which the credential tests register beside auth's.
 hplugin-aws = { package = "plugin-aws", path = "../plugin-aws" }
