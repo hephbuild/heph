@@ -1,0 +1,711 @@
+use super::*;
+use cache_objstore::object_store::memory::InMemory;
+use hplugin::cache_backend::CacheBackend;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+// ---------------------------------------------------------------- helpers
+
+/// Env pairs, spelled the way a shell would.
+fn env(vars: &[(&str, &str)]) -> Vec<(String, String)> {
+    vars.iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// A cache on `uri`, read from `vars`, as the host opens it.
+fn request(uri: &str, vars: &[(&str, &str)]) -> OpenRequest {
+    OpenRequest {
+        uri: uri.to_owned(),
+        concurrency: 10,
+        env: env(vars),
+        ..OpenRequest::default()
+    }
+}
+
+const ABFSS: &str = "abfss://some-container@some-account.dfs.core.windows.net/prefix";
+
+/// A host context holding `material`, or refusing as `refusal` says.
+struct FakeCtx {
+    material: Option<Material>,
+    asked: AtomicUsize,
+}
+
+impl FakeCtx {
+    fn token(token: &str) -> Arc<Self> {
+        Self::with(&[("token", token)])
+    }
+
+    fn with(fields: &[(&str, &str)]) -> Arc<Self> {
+        Arc::new(Self {
+            material: Some(material(fields)),
+            asked: AtomicUsize::new(0),
+        })
+    }
+
+    fn refusing() -> Arc<Self> {
+        Arc::new(Self {
+            material: None,
+            asked: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl BackendContext for FakeCtx {
+    async fn material(&self) -> anyhow::Result<Material> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        match &self.material {
+            Some(m) => Ok(m.clone()),
+            None => Err(BackendFailure::auth(anyhow::anyhow!(
+                "the token was revoked"
+            ))),
+        }
+    }
+}
+
+fn material(fields: &[(&str, &str)]) -> Material {
+    Material {
+        fields: fields
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        ..Material::default()
+    }
+}
+
+fn no_ctx() -> Arc<dyn BackendContext> {
+    FakeCtx::refusing()
+}
+
+/// Build a backend as [`Azure::open`] does, failing the test if it cannot.
+fn open(req: &OpenRequest) -> ObjStoreBackend {
+    open_backend(req, no_ctx()).expect("build Azure backend")
+}
+
+/// The Debug of a backend's store. Never embedded in an assertion message:
+/// it carries whatever credentials the environment configured.
+fn store_debug(backend: &ObjStoreBackend) -> String {
+    format!("{:?}", backend.store())
+}
+
+/// An HTTP server on loopback that answers every request with `status` and
+/// `body`, standing in for Azure. Returns its base URL, how many requests it
+/// has answered, and each request's head.
+async fn canned_http_server(
+    status: &'static str,
+    body: &'static str,
+) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let served = Arc::new(AtomicUsize::new(0));
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let (counter, seen) = (Arc::clone(&served), Arc::clone(&heads));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (counter, seen) = (Arc::clone(&counter), Arc::clone(&seen));
+            tokio::spawn(async move {
+                // Read up to the end of the request head; no request here
+                // carries a body.
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                    }
+                }
+                counter.fetch_add(1, Ordering::Relaxed);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _closed = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), served, heads)
+}
+
+/// Azure's refusal of a request it could not authenticate.
+const AZURE_AUTH_FAILED: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error>\
+    <Code>AuthenticationFailed</Code>\
+    <Message>Server failed to authenticate the request.</Message></Error>";
+
+/// An `az://` cache pointed at `endpoint` with a static account key, from
+/// the `HEPH_AZURE_` namespace, as a user would configure it.
+fn local_azure(endpoint: &str) -> OpenRequest {
+    request(
+        "az://container/repo",
+        &[
+            ("HEPH_AZURE_ACCOUNT_NAME", "account"),
+            ("HEPH_AZURE_ACCESS_KEY", "a2V5"),
+            ("HEPH_AZURE_ENDPOINT", endpoint),
+            ("HEPH_AZURE_ALLOW_HTTP", "true"),
+        ],
+    )
+}
+
+// ------------------------------------------------- declaration and kinds
+
+/// I14, a row per scheme this plugin serves: each is declared, and a cache on
+/// it accepts bearer material and nothing else.
+#[test]
+fn a_cache_kind_must_fit_its_scheme() {
+    let decl = declaration();
+    assert_eq!(decl.env_namespace, "HEPH_AZURE_");
+    assert_eq!(decl.kind_label, "azure");
+    let bearer = material(&[("token", "T")]);
+    let aws = material(&[("access_key_id", "AK"), ("secret_access_key", "SK")]);
+    let basic = material(&[("username", "u"), ("password", "p")]);
+    let kind_of = |m: &Material| MaterialKind::infer(&m.fields.keys().cloned().collect());
+    for scheme in ["az", "adl", "azure", "abfs", "abfss"] {
+        assert!(
+            decl.schemes.iter().any(|s| s == scheme),
+            "{scheme} is not declared"
+        );
+        assert_eq!(decl.accepts, vec![MaterialKind::Bearer], "{scheme}");
+        let accepts = |m: &Material| kind_of(m).is_some_and(|k| decl.accepts.contains(&k));
+        assert!(accepts(&bearer), "{scheme} refuses bearer");
+        assert!(!accepts(&aws), "{scheme} accepts aws");
+        assert!(!accepts(&basic), "{scheme} accepts basic");
+    }
+    assert_eq!(decl.schemes.len(), 5, "{:?}", decl.schemes);
+
+    assert_eq!(bearer_token(&bearer).expect("bearer"), "T");
+    let refused = bearer_token(&aws).expect_err("aws to an Azure cache");
+    let msg = format!("{refused:#}");
+    assert!(
+        msg.contains("access_key_id, secret_access_key") && msg.contains("bearer"),
+        "{msg}"
+    );
+    assert!(!msg.contains("AK") && !msg.contains("SK"), "{msg}");
+    let empty = format!("{:#}", bearer_token(&Material::default()).unwrap_err());
+    assert!(empty.contains("no fields"), "{empty}");
+}
+
+/// Every scheme the plugin declares opens: object_store's Azure store
+/// recognizes each spelling.
+#[test]
+fn every_declared_scheme_opens() {
+    for scheme in SCHEMES {
+        // The one form every spelling takes: the container as the host, the
+        // account from the environment.
+        let uri = format!("{scheme}://container/prefix");
+        let backend = open_backend(
+            &request(&uri, &[("AZURE_STORAGE_ACCOUNT_NAME", "account")]),
+            no_ctx(),
+        );
+        assert!(backend.is_ok(), "{uri}: {:#}", backend.err().unwrap());
+    }
+    let err = open_backend(&request("s3://bucket/prefix", &[]), no_ctx())
+        .err()
+        .expect("an S3 uri is not this backend's");
+    assert!(format!("{err:#}").contains("s3://bucket/prefix"), "{err:#}");
+}
+
+// ---------------------------------------------------------------- remedy
+
+/// `az login` renews only the Azure CLI's credential, which object_store
+/// uses when told to, or when asked to and nothing it prefers is configured.
+#[test]
+fn azure_cli_login_remedy_needs_the_cli_to_be_the_credential() {
+    let base = || MicrosoftAzureBuilder::new().with_account("a");
+    let cli = || base().with_config(AzureConfigKey::UseAzureCli, "yes");
+    assert_eq!(azure_cli_login_remedy(&cli()), Some("az login"));
+    assert_eq!(azure_cli_login_remedy(&base()), None, "managed identity");
+    let typed = |kind| base().with_config(AzureConfigKey::CredentialType, kind);
+    assert_eq!(
+        azure_cli_login_remedy(&typed("azure_cli")),
+        Some("az login")
+    );
+    assert_eq!(
+        azure_cli_login_remedy(&typed("auto").with_config(AzureConfigKey::UseAzureCli, "1")),
+        Some("az login")
+    );
+    assert_eq!(
+        azure_cli_login_remedy(
+            &typed("managed_identity").with_config(AzureConfigKey::UseAzureCli, "true")
+        ),
+        None,
+        "an explicit credential type wins over the CLI flag"
+    );
+    for (key, value) in [
+        (AzureConfigKey::AccessKey, "a2V5"),
+        // Present but empty is still taken, as object_store does.
+        (AzureConfigKey::AccessKey, ""),
+        (AzureConfigKey::Token, "bearer"),
+        (AzureConfigKey::ClientId, "id"),
+        (AzureConfigKey::SasKey, "sv=1"),
+        (AzureConfigKey::FabricSessionToken, "t"),
+        (AzureConfigKey::UseEmulator, "true"),
+        (AzureConfigKey::SkipSignature, "1"),
+    ] {
+        assert_eq!(
+            azure_cli_login_remedy(&cli().with_config(key, value)),
+            None,
+            "{key:?}={value:?} is taken before the CLI"
+        );
+    }
+}
+
+/// The remedy reaches the backend and the open reply, from the environment
+/// the host hands the plugin; a credentialed cache has none of its own.
+#[tokio::test]
+async fn open_carries_the_azure_cli_remedy() {
+    let req = |extra: &[(&str, &str)]| {
+        let mut vars = vec![("AZURE_STORAGE_ACCOUNT_NAME", "a")];
+        vars.extend_from_slice(extra);
+        request("az://c/repo", &vars)
+    };
+    let cli = req(&[("AZURE_USE_AZURE_CLI", "true")]);
+    assert_eq!(open(&cli).auth_remedy(), Some("az login"));
+    assert_eq!(open(&req(&[])).auth_remedy(), None);
+
+    let opened = Azure::default()
+        .open(no_ctx(), cli.clone())
+        .await
+        .expect("open");
+    assert_eq!(opened.remedy.as_deref(), Some("az login"));
+
+    let credentialed = OpenRequest {
+        credentialed: true,
+        ..cli
+    };
+    assert_eq!(open(&credentialed).auth_remedy(), None);
+}
+
+// ------------------------------------------------- store configuration
+
+/// object_store's `RetryConfig::default()` (10 retries / 180s) is not what an
+/// Azure cache runs with: [`retry_config`] is. Debug-formatting the built
+/// store surfaces the value without a public getter; the string is never
+/// printed, since the environment's credentials end up inside the store.
+#[test]
+fn azure_scheme_wires_retry_config_not_object_store_default() {
+    let debug = store_debug(&open(&request(ABFSS, &[])));
+    let want = retry_config();
+    assert!(
+        debug.contains(&format!("max_retries: {}", want.max_retries)),
+        "Azure store missing retry_config()'s max_retries wiring"
+    );
+    assert!(
+        !debug.contains("max_retries: 10"),
+        "Azure store still carries object_store's RetryConfig::default() (max_retries: 10)"
+    );
+}
+
+/// `endpoint` and `region` belong to S3 caches: on an Azure one they would
+/// point the cache somewhere the config does not say, so the open fails,
+/// naming the field and the uri.
+#[test]
+fn endpoint_or_region_on_an_azure_scheme_is_rejected() {
+    for scheme in SCHEMES {
+        let uri = format!("{scheme}://container@account.dfs.core.windows.net/prefix");
+        let err = open_backend(
+            &OpenRequest {
+                endpoint: Some("https://example.invalid".to_owned()),
+                ..request(&uri, &[])
+            },
+            no_ctx(),
+        )
+        .err()
+        .expect("endpoint on an Azure cache must not be accepted");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("endpoint") && msg.contains(&uri), "{msg}");
+
+        let err = open_backend(
+            &OpenRequest {
+                region: Some("auto".to_owned()),
+                ..request(&uri, &[])
+            },
+            no_ctx(),
+        )
+        .err()
+        .expect("region on an Azure cache must not be accepted");
+        assert!(format!("{err:#}").contains("region"), "{err:#}");
+    }
+}
+
+// ------------------------------------------------- HEPH_AZURE_ namespace
+
+/// One `HEPH_AZURE_*` variable takes the environment, it does not merge into
+/// it: merging per key is what leaks an ambient key into a cache that named
+/// its own.
+#[test]
+fn one_scoped_var_replaces_the_whole_ambient_environment() {
+    let split = SchemeEnv::split::<AzureConfigKey>(
+        &[AZURE_ENV_PREFIX],
+        env(&[
+            ("AZURE_STORAGE_ACCOUNT_NAME", "ambient"),
+            ("AZURE_STORAGE_ACCOUNT_KEY", "ambient-key"),
+            ("PATH", "/usr/bin"),
+            ("HEPH_AZURE_ACCOUNT_NAME", "scoped"),
+        ]),
+    )
+    .expect("split");
+    assert_eq!(
+        split.scoped,
+        env(&[("account_name", "scoped")]),
+        "prefix must be stripped and the name lowercased"
+    );
+    assert!(
+        split.ambient.is_empty(),
+        "a scoped variable must drop the ambient environment, not merge with it"
+    );
+}
+
+/// With nothing scoped, the ambient environment passes through untouched:
+/// ambient `AZURE_*` variables keep configuring the cache.
+#[test]
+fn without_a_scoped_var_the_ambient_environment_passes_through() {
+    let split = SchemeEnv::split::<AzureConfigKey>(
+        &[AZURE_ENV_PREFIX],
+        env(&[
+            ("AZURE_STORAGE_ACCOUNT_NAME", "ambient"),
+            ("PATH", "/usr/bin"),
+        ]),
+    )
+    .expect("split");
+    assert!(split.scoped.is_empty());
+    assert_eq!(
+        split.ambient,
+        env(&[
+            ("AZURE_STORAGE_ACCOUNT_NAME", "ambient"),
+            ("PATH", "/usr/bin")
+        ])
+    );
+}
+
+/// `HEPH_AZURE_` is heph's own namespace, so a name the store does not know
+/// is a typo, and an S3 setting is not an Azure one.
+#[test]
+fn an_unknown_scoped_setting_is_rejected_by_name() {
+    let err = open_backend(
+        &request(ABFSS, &[("HEPH_AZURE_ACOUNT_NAME", "typo")]),
+        no_ctx(),
+    )
+    .err()
+    .expect("an unknown scoped setting must not be ignored");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("HEPH_AZURE_ACOUNT_NAME") && msg.contains("acount_name"),
+        "{msg}"
+    );
+    for name in ["HEPH_AZURE_NOPE", "HEPH_AZURE_SECRET_ACCESS_KEY"] {
+        assert!(
+            SchemeEnv::split::<AzureConfigKey>(&[AZURE_ENV_PREFIX], env(&[(name, "x")])).is_err(),
+            "{name} must be rejected"
+        );
+    }
+}
+
+/// A bare `HEPH_AZURE_` with nothing after it names no setting at all.
+#[test]
+fn a_bare_prefix_is_rejected() {
+    let split =
+        SchemeEnv::split::<AzureConfigKey>(&[AZURE_ENV_PREFIX], env(&[("HEPH_AZURE_", "x")]));
+    assert!(split.is_err(), "a bare prefix was accepted");
+}
+
+/// A lowercase spelling must not fall through to the ambient side, where it
+/// would be silently ignored and leave the ambient credentials in play.
+#[test]
+fn the_prefix_matches_case_insensitively() {
+    let split = SchemeEnv::split::<AzureConfigKey>(
+        &[AZURE_ENV_PREFIX],
+        env(&[("heph_azure_account_name", "scoped")]),
+    )
+    .expect("split");
+    assert_eq!(split.scoped, env(&[("account_name", "scoped")]));
+}
+
+#[test]
+fn azure_scoped_env_replaces_the_ambient_endpoint() {
+    let debug = store_debug(&open(&request(
+        ABFSS,
+        &[
+            ("AZURE_STORAGE_ENDPOINT", "https://ambient.invalid"),
+            ("HEPH_AZURE_ENDPOINT", "https://scoped.invalid"),
+        ],
+    )));
+    assert!(
+        debug.contains("scoped.invalid"),
+        "the HEPH_AZURE_ endpoint never reached the Azure client"
+    );
+    assert!(!debug.contains("ambient.invalid"));
+}
+
+// ------------------------------------------- the cache's own namespace
+
+/// Two Azure caches in two accounts, each with its own endpoint, from one
+/// shell: each reads the `HEPH_CACHE_<NAME>_` prefix the host hands it.
+#[test]
+fn each_cache_reads_its_own_namespace() {
+    let shell = [
+        ("AZURE_STORAGE_ENDPOINT", "https://ambient.invalid"),
+        ("HEPH_CACHE_EU_ENDPOINT", "https://eu.invalid"),
+        ("HEPH_CACHE_US_ENDPOINT", "https://us.invalid"),
+    ];
+    for (prefix, want, other) in [
+        ("HEPH_CACHE_EU_", "eu.invalid", "us.invalid"),
+        ("HEPH_CACHE_US_", "us.invalid", "eu.invalid"),
+    ] {
+        let debug = store_debug(&open(&OpenRequest {
+            cache_env_prefix: prefix.to_owned(),
+            ..request(ABFSS, &shell)
+        }));
+        assert!(debug.contains(want), "{prefix} did not read its namespace");
+        assert!(!debug.contains(other), "{prefix} read another cache's");
+        assert!(!debug.contains("ambient.invalid"));
+    }
+}
+
+/// Naming this cache beats naming its kind, which beats the ambient
+/// environment, and the loser contributes nothing.
+#[test]
+fn the_most_specific_namespace_takes_the_store_alone() {
+    let debug = store_debug(&open(&OpenRequest {
+        cache_env_prefix: "HEPH_CACHE_EU_".to_owned(),
+        ..request(
+            ABFSS,
+            &[
+                ("AZURE_STORAGE_ENDPOINT", "https://ambient.invalid"),
+                ("HEPH_AZURE_ENDPOINT", "https://kind.invalid"),
+                ("HEPH_AZURE_CONTAINER_NAME", "kind-container"),
+                ("HEPH_CACHE_EU_ENDPOINT", "https://cache.invalid"),
+            ],
+        )
+    }));
+    assert!(debug.contains("cache.invalid"));
+    assert!(
+        !debug.contains("kind.invalid"),
+        "the per-kind namespace must not outrank the cache's own"
+    );
+    assert!(
+        !debug.contains("kind-container"),
+        "a setting from a namespace that lost must not survive"
+    );
+    assert!(!debug.contains("ambient.invalid"));
+}
+
+/// The per-cache namespace is opt-in: a cache that says nothing about itself
+/// falls back to its kind's.
+#[test]
+fn a_cache_without_its_own_namespace_falls_back_to_the_kind() {
+    let debug = store_debug(&open(&OpenRequest {
+        cache_env_prefix: "HEPH_CACHE_US_".to_owned(),
+        ..request(
+            ABFSS,
+            &[
+                ("AZURE_STORAGE_ENDPOINT", "https://ambient.invalid"),
+                ("HEPH_AZURE_ENDPOINT", "https://kind.invalid"),
+                ("HEPH_CACHE_EU_ENDPOINT", "https://other-cache.invalid"),
+            ],
+        )
+    }));
+    assert!(debug.contains("kind.invalid"));
+    assert!(!debug.contains("other-cache.invalid"));
+    assert!(!debug.contains("ambient.invalid"));
+}
+
+/// A typo in the cache's own namespace is caught as one in the kind's is.
+#[test]
+fn an_unknown_setting_in_a_cache_namespace_is_rejected() {
+    let err = open_backend(
+        &OpenRequest {
+            cache_env_prefix: "HEPH_CACHE_EU_".to_owned(),
+            ..request(ABFSS, &[("HEPH_CACHE_EU_ENDPOIN", "typo")])
+        },
+        no_ctx(),
+    )
+    .err()
+    .expect("a typo in the cache namespace must not be ignored");
+    assert!(
+        format!("{err:#}").contains("HEPH_CACHE_EU_ENDPOIN"),
+        "{err:#}"
+    );
+}
+
+// ------------------------------------------------------------ refusals
+
+/// Azure refuses with an XML document: the failure is typed as a refused
+/// credential and keeps the server's code and message for the warning.
+#[tokio::test]
+async fn an_azure_refusal_is_an_auth_failure_with_the_servers_reason() {
+    let (endpoint, _, _) = canned_http_server("403 Forbidden", AZURE_AUTH_FAILED).await;
+    let e = open(&local_azure(&endpoint))
+        .read_small("k")
+        .await
+        .expect_err("403");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
+    let chain = format!("{e:#}");
+    assert!(
+        chain.contains("AuthenticationFailed")
+            && chain.contains("Server failed to authenticate the request."),
+        "{chain}"
+    );
+}
+
+/// A refused credential is asked once: retrying cannot change the answer.
+#[tokio::test]
+async fn an_auth_refusal_is_sent_once() {
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let (endpoint, served, _) = canned_http_server(status, AZURE_AUTH_FAILED).await;
+        let e = open(&local_azure(&endpoint))
+            .exists("k")
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            BackendFailure::kind_of(&e),
+            FailureKind::Auth,
+            "{status}: {e:#}"
+        );
+        assert_eq!(served.load(Ordering::Relaxed), 1, "{status} retried");
+    }
+}
+
+// ---------------------------------------------------- credentialed caches
+
+/// A credentialed cache signs with the host's bearer token and nothing else:
+/// an account key in the namespace does not sign it.
+#[tokio::test]
+async fn a_credentialed_cache_signs_with_the_hosts_token() {
+    let (endpoint, _, heads) = canned_http_server("404 Not Found", "").await;
+    let ctx = FakeCtx::token("t0k3n");
+    let req = OpenRequest {
+        credentialed: true,
+        ..local_azure(&endpoint)
+    };
+    let backend = open_backend(&req, ctx.clone()).expect("open");
+    assert!(!backend.exists("k").await.expect("a 404 is absent"));
+    let heads = heads.lock().unwrap();
+    let head = heads.first().expect("one request").to_ascii_lowercase();
+    assert!(head.contains("authorization: bearer t0k3n"), "{head}");
+    assert!(!head.contains("sharedkey"), "{head}");
+    assert!(ctx.asked.load(Ordering::Relaxed) >= 1);
+}
+
+/// A refusal the host typed stays a refusal across the plugin's client, so
+/// the cache is turned off with the remedy, not retried.
+#[tokio::test]
+async fn a_refused_material_is_an_auth_failure() {
+    let (endpoint, served, _) = canned_http_server("200 OK", "").await;
+    let req = OpenRequest {
+        credentialed: true,
+        ..local_azure(&endpoint)
+    };
+    let e = open_backend(&req, FakeCtx::refusing())
+        .expect("open")
+        .read_small("k")
+        .await
+        .expect_err("no material");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
+    assert!(format!("{e:#}").contains("the token was revoked"), "{e:#}");
+    assert_eq!(served.load(Ordering::Relaxed), 0, "sent unsigned");
+}
+
+/// Material of another kind is not a refusal: it names what it yielded, and
+/// no request is sent.
+#[tokio::test]
+async fn material_of_another_kind_is_refused_naming_its_fields() {
+    let (endpoint, served, _) = canned_http_server("200 OK", "").await;
+    let req = OpenRequest {
+        credentialed: true,
+        ..local_azure(&endpoint)
+    };
+    let ctx = FakeCtx::with(&[("access_key_id", "AK"), ("secret_access_key", "SK")]);
+    let e = open_backend(&req, ctx)
+        .expect("open")
+        .read_small("k")
+        .await
+        .expect_err("aws material");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Other, "{e:#}");
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("access_key_id") && msg.contains("bearer"),
+        "{msg}"
+    );
+    assert!(!msg.contains("SK"), "{msg}");
+    assert_eq!(served.load(Ordering::Relaxed), 0, "sent unsigned");
+}
+
+// ------------------------------------------------------------ round trip
+
+/// Larger than object_store's `BufWriter` capacity (10 MiB), so the upload is
+/// a multipart one of three parts.
+const MULTI_PART: usize = 25 * 1024 * 1024;
+
+/// The support for `a_dlopened_backend_round_trips`, in-process: this
+/// plugin's backend, through the guest wrapper its cdylib exports and the
+/// host wrapper that loads it, over an in-memory store in place of Azure.
+/// Read, write, exists, list; a 0-byte and a multi-part object.
+#[test]
+fn a_backend_round_trips_through_the_seam() {
+    let factory = Azure {
+        source: StoreSource::Fixed(Arc::new(InMemory::new())),
+    };
+    let handle = plugin_sdk::stabby::make_dyn_backend(Arc::new(factory));
+    let host =
+        hplugin_stabby::backend::PluginBackend::new(PLUGIN, String::new(), handle).expect("load");
+    assert_eq!(host.declaration(), declaration());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let opened = host
+            .open(FakeCtx::token("t"), request(ABFSS, &[]))
+            .await
+            .expect("open");
+        assert_eq!(opened.remedy, None);
+        let b = &*opened.backend;
+
+        let big: Vec<u8> = (0..MULTI_PART).map(|i| (i % 251) as u8).collect();
+        let objects: [(&str, &[u8]); 3] = [
+            ("rev/a/blob", b"blob bytes"),
+            ("rev/a/zero", b""),
+            ("rev/a/big", &big),
+        ];
+        for (key, bytes) in objects {
+            let src = dir.path().join("src");
+            std::fs::write(&src, bytes).expect("write src");
+            b.put_from_file(key, &src).await.expect("put_from_file");
+            let dest = dir.path().join("dest");
+            let got = b.get_to_file(key, &dest).await.expect("get_to_file");
+            assert_eq!(got, Some(bytes.len() as u64), "{key}");
+            assert!(std::fs::read(&dest).expect("read dest") == bytes, "{key}");
+            assert!(b.exists(key).await.expect("exists"), "{key}");
+        }
+        let dest = dir.path().join("absent");
+        assert_eq!(b.get_to_file("rev/a/none", &dest).await.expect("get"), None);
+        assert!(!b.exists("rev/a/none").await.expect("exists"));
+
+        b.write_small("rev/m", b"\x00manifest\xff")
+            .await
+            .expect("write_small");
+        b.write_small("rev/e", b"")
+            .await
+            .expect("write_small empty");
+        assert_eq!(
+            b.read_small("rev/m").await.expect("read_small"),
+            Some(b"\x00manifest\xff".to_vec())
+        );
+        assert_eq!(b.read_small("rev/e").await.expect("read"), Some(Vec::new()));
+        assert_eq!(b.read_small("rev/none").await.expect("read"), None);
+
+        let mut names = b.list_names("rev/a/").await.expect("list_names");
+        names.sort();
+        assert_eq!(names, ["big", "blob", "zero"]);
+        assert!(b.list_names("nothing/").await.expect("list").is_empty());
+    });
+}
