@@ -252,9 +252,13 @@ impl Chain {
     /// the store entry and the cell the first fetch did. The visited path
     /// and the consumer belong to the walk that acquired it, not to a
     /// refresh.
+    /// `own_from` is kept as `with_key` keeps it; the refresh's
+    /// `acquire_source` descends before reading it, so its value is never
+    /// what a re-run keys under.
     pub(crate) fn keys_only(&self) -> Self {
         Self {
             keys: self.keys.clone(),
+            own_from: self.own_from,
             ..Self::default()
         }
     }
