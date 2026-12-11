@@ -22,7 +22,9 @@ One event per command (`cli_command`), and nothing else. It carries:
 - **The environment**: OS and version, CPU architecture, heph version, whether
   it looks like CI, how many config profiles are layered, the enabled plugin
   *type* names, and how many remote caches are configured and of which kind
-  (`s3`, `gcs`, …, never the URI).
+  (`s3`, `gcs`, …, never the URI). The kind of a cache a plugin serves is the
+  label that plugin's backend declares (`s3` from `aws`, `gcs` from `gcp`,
+  `azure` from `azure`); heph's own are `http`, `file`, `memory` and `other`.
 - **Two identifiers, neither personal**: a random per-install UUID
   (`~/.config/heph/telemetry-id`, derived from nothing; the constant `ci` on CI
   runners), and a repo fingerprint — a one-way hash of the git root commit, so
