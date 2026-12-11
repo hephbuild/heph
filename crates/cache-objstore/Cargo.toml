@@ -1,0 +1,40 @@
+[package]
+name = "cache-objstore"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[features]
+# The vendor stores. None is on by default: core links this crate for its own
+# `http(s)://`, `file://` and `memory://` caches only, and each cache backend
+# plugin turns on the one store it serves.
+aws = ["object_store/aws"]
+gcp = ["object_store/gcp"]
+azure = ["object_store/azure"]
+# `ObjStoreBackend::open_read`, for a caller's unit tests of what a store's
+# failure looks like before the host reads it.
+test-support = []
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+enclose = "1"
+futures = "0.3.34"
+hplugin = { package = "plugin", path = "../plugin" }
+# `http` (the store and the client seam every networked store shares) and no
+# vendor store: see `[features]`.
+object_store = { version = "0.14.2", features = ["http", "tokio"] }
+# The HTTP/2-negotiating client `NegotiatingConnector` hands object_store: the
+# same reqwest major object_store itself uses, so one HTTP+TLS stack is built.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
+# The process-wide crypto provider reqwest's rustls backend needs, installed
+# once per binary (a cdylib has its own statics, so its own install).
+rustls = { version = "0.23", features = ["ring"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "time"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+tokio = { version = "1.54.1", features = ["fs", "io-util", "time", "rt", "macros"] }

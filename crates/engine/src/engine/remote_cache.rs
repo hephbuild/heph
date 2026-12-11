@@ -68,7 +68,7 @@ use crate::engine::local_cache::{
     ManifestArtifactEncoding, ManifestArtifactType,
 };
 use crate::engine::remote_cache_latency::{UNREACHABLE, load_order, store_order};
-use crate::engine::remote_cache_objstore::{ObjStoreBackend, StoreOptions, cache_env_prefix};
+use crate::engine::remote_cache_objstore::{self, StoreOptions, cache_env_prefix};
 use crate::engine::remote_cache_plugin::PluginCacheBackend;
 use anyhow::Context;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -1277,7 +1277,7 @@ impl RemoteCacheSet {
                 }
                 _ => {}
             }
-            let backend = ObjStoreBackend::from_uri(
+            let backend = remote_cache_objstore::from_uri(
                 &def.uri,
                 def.concurrency,
                 &StoreOptions {
