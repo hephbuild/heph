@@ -514,6 +514,11 @@ pub struct FailureSlots {
     /// file into `file_slots`: a test holds the registration there.
     #[cfg(test)]
     after_file_insert: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run by the next [`write_claim`] right after it stops counting on
+    /// [`writes`](Self::writes): a test sees what the write still holds once
+    /// it counts as drained.
+    #[cfg(test)]
+    on_write_done: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The next [`clear`](Self::clear)'s removal of a slot directory, in
     /// place of `std::fs::remove_dir_all`: a test holds it there.
     #[cfg(test)]
@@ -576,12 +581,15 @@ impl FailureSlots {
             #[cfg(test)]
             after_file_insert: std::sync::Mutex::default(),
             #[cfg(test)]
+            on_write_done: std::sync::Mutex::default(),
+            #[cfg(test)]
             remove_dir_all: std::sync::Mutex::default(),
         }
     }
 
-    /// Resolve once every claim write registered so far is done. For tests:
-    /// a claim's `diagnostic.json` lands in the background.
+    /// Resolve once every claim write registered so far is done: landed, and
+    /// its slot's exclusion released, with no reference to it left. For
+    /// tests: a claim's `diagnostic.json` lands in the background.
     pub async fn writes_drained(&self) {
         self.writes.wait_drained().await;
     }
@@ -1148,22 +1156,44 @@ impl ClaimWrite {
 }
 
 /// Counts a claim write on its counters until dropped, however its task
-/// ends.
-struct Registered([PendingCounter; 2]);
+/// ends. Dropped last: once it stops counting, the write is drained, so
+/// everything else the write holds, every `Arc` of the slot's exclusion
+/// included, has gone before it.
+struct Registered {
+    counters: [PendingCounter; 2],
+    /// Run right after the counters are lowered
+    /// ([`FailureSlots::on_write_done`]).
+    #[cfg(test)]
+    done: Option<Box<dyn FnOnce() + Send>>,
+}
 
 impl Registered {
     fn new(counters: [PendingCounter; 2]) -> Self {
         for c in &counters {
             c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        Self(counters)
+        Self {
+            counters,
+            #[cfg(test)]
+            done: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_done(mut self, done: Option<Box<dyn FnOnce() + Send>>) -> Self {
+        self.done = done;
+        self
     }
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        for c in &self.0 {
+        for c in &self.counters {
             c.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        #[cfg(test)]
+        if let Some(done) = self.done.take() {
+            done();
         }
     }
 }
@@ -1255,6 +1285,14 @@ pub(crate) fn write_claim(
     // file there finds it busy too, and a clear that comes after the insert
     // sees a write pending, so its empty fast path does not skip it.
     let registered = Registered::new([bg_pending, Arc::clone(&slots.writes)]);
+    #[cfg(test)]
+    let registered = registered.with_done(
+        slots
+            .on_write_done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
     let claimed = Claimed::new(Arc::clone(&slots.claims), key.clone(), file_slot.clone());
     // A file's slot is clearable from now, not from when it lands: a clear
     // that comes first finds it, and waits for it (CQ-4).
@@ -1276,8 +1314,15 @@ pub(crate) fn write_claim(
         Ok(handle) => {
             handle.spawn(async move {
                 let _registered = registered;
+                // `lock` goes in both arms. Left captured, it would drop with
+                // the future, after `_registered`: a wait for the writes to
+                // drain could return with the exclusion still referenced,
+                // and a prune would keep it.
                 let _excl = match held {
-                    Some(g) => g,
+                    Some(g) => {
+                        drop(lock);
+                        g
+                    }
                     None => lock.lock_owned().await,
                 };
                 // Lowered first, while the exclusion is still held.
@@ -1304,6 +1349,7 @@ pub(crate) fn write_claim(
         }
         Err(_) => {
             let _registered = registered;
+            // The closure owns `lock`, so it goes here in both cases.
             let _excl = held.unwrap_or_else(|| lock.blocking_lock_owned());
             let _claimed = claimed;
             let (new_slot, on_disk) = write_claim_landed(&slots.root, &key, &claim, file_slot);
@@ -2828,6 +2874,70 @@ mod tests {
         );
         // Generous: the quadratic walk took seconds at this size.
         assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+    }
+
+    /// A claim write counts as drained only once nothing of it references
+    /// its slot's exclusion, spawned or inline. Before the fix, a spawned
+    /// write that took the exclusion as it registered left its `Arc`
+    /// captured in the future, dropped after the count was lowered: a wait
+    /// for the writes to drain could return with the exclusion still
+    /// referenced, and a prune kept it (darwin CI:
+    /// `slot_locks_prune_amortized_over_many_claims` was left 2 entries).
+    #[tokio::test]
+    async fn a_drained_claim_write_references_no_exclusion() {
+        let (engine, _dir) = crate::engine::cache_test_support::test_engine();
+        for (name, inline) in [("//p:spawned", false), ("//p:inline", true)] {
+            let mut rec = hcore::failure::FailureRecord::new(hplugin::diagnostic::Diagnostic::new(
+                hplugin::diagnostic::Stage::Run,
+                "boom",
+            ));
+            rec.addr = Some(name.to_owned());
+            let claim = ClaimWrite {
+                culprit: hplugin::error::Culprit::Target(addr(name)),
+                record: Arc::new(rec),
+                fill_id: None,
+                packages: Vec::new(),
+                provider: None,
+            };
+            let key = claim.key();
+            let refs = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            *engine
+                .failure_slots
+                .on_write_done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new({
+                let engine = Arc::downgrade(&engine);
+                let refs = Arc::clone(&refs);
+                move || {
+                    if let Some(engine) = engine.upgrade() {
+                        let n = engine
+                            .failure_slots
+                            .slot_locks
+                            .lock()
+                            .expect("locks")
+                            .map
+                            .get(&key)
+                            .map_or(0, Arc::strong_count);
+                        refs.store(n, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }));
+            if inline {
+                // No runtime on this thread: written inline.
+                let engine = Arc::clone(&engine);
+                std::thread::spawn(move || write_claim(engine, PendingCounter::default(), claim))
+                    .join()
+                    .expect("inline write");
+            } else {
+                write_claim(Arc::clone(&engine), PendingCounter::default(), claim);
+            }
+            engine.failure_slots.writes_drained().await;
+            assert_eq!(
+                refs.load(std::sync::atomic::Ordering::Acquire),
+                1,
+                "{name}: once the write counts as drained, only the map references its exclusion"
+            );
+        }
     }
 
     /// H-M1: a material run's memory tail is scrubbed before it is cut to
