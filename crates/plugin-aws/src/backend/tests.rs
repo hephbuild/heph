@@ -833,12 +833,19 @@ async fn a_refused_material_request_keeps_its_kind() {
         async fn material(&self) -> anyhow::Result<hplugin::credential::Material> {
             let e = anyhow::anyhow!("token expired");
             Err(match self.0 {
-                FailureKind::Auth => BackendFailure::auth(e),
                 FailureKind::Other => e,
+                // As the SDK hands a typed failure over: its marker under a
+                // link of its own.
+                kind => anyhow::Error::new(BackendFailure::new(kind, e))
+                    .context("the host's answer to material"),
             })
         }
     }
-    for (kind, auth) in [(FailureKind::Auth, true), (FailureKind::Other, false)] {
+    for (kind, auth) in [
+        (FailureKind::Auth, true),
+        (FailureKind::Other, false),
+        (FailureKind::Skip, false),
+    ] {
         let req = OpenRequest {
             endpoint: Some("http://127.0.0.1:9".to_owned()),
             region: Some("us-east-1".to_owned()),
@@ -851,6 +858,9 @@ async fn a_refused_material_request_keeps_its_kind() {
             .expect("open");
         let e = opened.backend.exists("k").await.expect_err("refused");
         assert_eq!(is_auth(&e), auth, "{kind:?}: {e:#}");
+        // D33: the host's skip comes back a skip, through the store.
+        let skip = BackendFailure::kind_of(&e) == FailureKind::Skip;
+        assert_eq!(skip, kind == FailureKind::Skip, "{kind:?}: {e:#}");
         assert!(format!("{e:#}").contains("token expired"), "{e:#}");
     }
 }

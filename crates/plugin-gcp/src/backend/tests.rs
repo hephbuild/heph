@@ -216,13 +216,16 @@ async fn the_hosts_material_failure_keeps_its_kind() {
         async fn material(&self) -> anyhow::Result<Material> {
             let e = anyhow::anyhow!("acquire failed");
             Err(match self.0 {
-                FailureKind::Auth => BackendFailure::auth(e),
                 FailureKind::Other => e,
+                // As the SDK hands a typed failure over: its marker under a
+                // link of its own.
+                kind => anyhow::Error::new(BackendFailure::new(kind, e))
+                    .context("the host's answer to material"),
             })
         }
     }
     let fake = FakeGcs::start(BUCKET).await;
-    for kind in [FailureKind::Auth, FailureKind::Other] {
+    for kind in [FailureKind::Auth, FailureKind::Other, FailureKind::Skip] {
         let mut req = request(
             "gs://bucket/repo",
             "",
