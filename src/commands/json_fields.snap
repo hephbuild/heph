@@ -255,7 +255,6 @@ run	credential_refresh[].outcome{kind=failed}.reason	object	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"cancelled"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"declaration_changed"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"file_pinned"	free	default
-run	credential_refresh[].outcome{kind=failed}.reason.kind	"lock_busy"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"login_required"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"render_failed"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"source_exit"	free	default

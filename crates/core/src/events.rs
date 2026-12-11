@@ -1426,8 +1426,6 @@ pub enum RefreshFailReason {
         #[serde(default)]
         code: Option<i32>,
     },
-    /// The credential lock stayed busy.
-    LockBusy,
     /// A failure is remembered and the store entry has not changed since.
     StoreStampUnchanged,
     /// The refresh was stopped.

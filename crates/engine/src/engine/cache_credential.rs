@@ -447,6 +447,7 @@ impl CacheCredentialCell {
                 refresher.source_index,
                 &refresher.chain,
                 LAPSE_LOCK_WAIT,
+                crate::engine::credential::StoreHit::Usable,
             )
             .await;
         match rerun {

@@ -480,7 +480,9 @@ async fn repeated_identical_outcomes_collapse_into_one_event() {
     };
     assert_eq!(usize::try_from(*counted).ok(), Some(attempts));
 
-    // Consecutive only: busy, busy, failed, failed, busy emits three.
+    // Consecutive and identical only: a repeat collapses when its outcome,
+    // reason and payload match; a different exit code is another event, and
+    // `refreshed` never collapses (each carries its new expiry).
     let live = h.live(
         "mixed",
         minting(
@@ -494,13 +496,28 @@ async fn repeated_identical_outcomes_collapse_into_one_event() {
     );
     let shared = h.shared("mixed");
     let mut t = timed(live);
-    let exit = || Outcome::Failed {
-        reason: FailReason::SourceExit { code: Some(1) },
+    let exit = |code| Outcome::Failed {
+        reason: FailReason::SourceExit { code: Some(code) },
         message: "no".to_string(),
     };
-    for (n, outcome) in [Outcome::Busy, Outcome::Busy, exit(), exit(), Outcome::Busy]
-        .into_iter()
-        .enumerate()
+    let refreshed = |new| Outcome::Refreshed {
+        from: Origin::Source,
+        old_expires_at: Some(1),
+        new_expires_at: Some(new),
+        written: None,
+    };
+    for (n, outcome) in [
+        Outcome::Busy,
+        Outcome::Busy,
+        exit(1),
+        exit(1),
+        exit(2),
+        refreshed(2),
+        refreshed(3),
+        Outcome::Busy,
+    ]
+    .into_iter()
+    .enumerate()
     {
         record(
             &shared,
@@ -517,7 +534,14 @@ async fn repeated_identical_outcomes_collapse_into_one_event() {
             outcomes(&events)[..],
             [
                 RefreshOutcome::Busy,
-                RefreshOutcome::Failed { .. },
+                RefreshOutcome::Failed {
+                    reason: RefreshFailReason::SourceExit { code: Some(1) }
+                },
+                RefreshOutcome::Failed {
+                    reason: RefreshFailReason::SourceExit { code: Some(2) }
+                },
+                RefreshOutcome::Refreshed,
+                RefreshOutcome::Refreshed,
                 RefreshOutcome::Busy
             ]
         ),
@@ -525,7 +549,7 @@ async fn repeated_identical_outcomes_collapse_into_one_event() {
     );
     assert_eq!(
         shared.tallies.lock()[0].failed,
-        2,
+        3,
         "every failure is counted"
     );
 }
