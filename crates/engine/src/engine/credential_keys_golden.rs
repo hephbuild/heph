@@ -550,7 +550,7 @@ fn resolution_key_adversarial() {
 
 /// `heph.<plugin>.<name>(...)` of a vendor plugin, as a BUILD file calls it:
 /// the arguments checked against its signature, defaults filled in.
-fn vendor_call(
+pub(super) fn vendor_call(
     defs: Vec<hplugin::function::PluginFnDef>,
     name: &str,
     named: &[(&str, Value)],
@@ -693,6 +693,49 @@ fn vendor_functions_key_as_the_hand_written_exec() {
         assert_eq!(key_of(&vendor), key_of(&by_hand), "{name}: the key");
     }
 }
+
+/// D3: `heph.gcp.token_env()` is the template presentation
+/// docs/CREDENTIALS.md writes out, and a source presenting it keys as one
+/// presenting the template by hand. The key is pinned: moving it re-acquires
+/// every credential that presents it.
+#[test]
+fn gcp_token_env_keys_as_the_hand_written_template() {
+    let vendor = vendor_call(hplugin_gcp::functions::functions("gcp"), "token_env", &[]);
+    let by_hand = map(&[
+        ("files", map(&[("access-token", s("${token}"))])),
+        (
+            "env",
+            map(&[
+                ("GOOGLE_OAUTH_ACCESS_TOKEN", s("${token}")),
+                ("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", s("${file:access-token}")),
+            ]),
+        ),
+    ]);
+    assert_eq!(vendor, by_hand, "the expansion");
+    let access_token = || {
+        vendor_call(
+            hplugin_gcp::functions::functions("gcp"),
+            "access_token",
+            &[("tool", s("//tools:gcloud"))],
+        )
+    };
+    check(
+        vec![
+            ("gcp_token_env", with_present(access_token(), vendor)),
+            (
+                "gcp_token_env_by_hand",
+                with_present(access_token(), by_hand),
+            ),
+        ],
+        GOLDEN_VENDOR_PRESENTATIONS,
+    );
+}
+
+// Captured when `heph.gcp.token_env` was added (stage 4, U6).
+const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
+    ("gcp_token_env", "383780d271338e6a"),
+    ("gcp_token_env_by_hand", "383780d271338e6a"),
+];
 
 // Captured at 432ef87b4, before the presenter seam.
 const GOLDEN_SOURCES: &[(&str, &str)] = &[

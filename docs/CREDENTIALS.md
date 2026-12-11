@@ -608,6 +608,43 @@ heph.auth.exec(
 )
 ```
 
+**`heph.gcp.token_env()`** is a presentation, not a source: put it in
+`present`. It hands an OAuth access token (kind `bearer`, what
+`heph.gcp.access_token` yields) to the tools that read one as such:
+
+```python
+{
+    "files": {"access-token": "${token}"},
+    "env":   {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:access-token}",
+              "GOOGLE_OAUTH_ACCESS_TOKEN":       "${token}"},
+}
+```
+
+- `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` is gcloud's `auth/access_token_file`
+  property (every property `<section>/<name>` is also
+  `CLOUDSDK_<SECTION>_<NAME>`): gcloud uses the token in that file and
+  ignores the active account. So `gcloud` itself, and every tool that asks
+  gcloud for its token (`gke-gcloud-auth-plugin` by default, see "GKE and
+  EKS use no function" below), runs as the credential.
+- `GOOGLE_OAUTH_ACCESS_TOKEN` is the Terraform (and OpenTofu) google
+  provider's `access_token`, which it prefers to `credentials`. The Google
+  client libraries' Application Default Credentials do not read it.
+
+It reads `${token}` and nothing else, so a source that yields an `id_token`
+or an `aws` key pair is refused by kind (I14).
+
+**It is a snapshot.** The file and the variable are written once, when the
+target starts, from material at least the skew margin (`min(60s,
+lifetime/2)`) from its end, and nothing rewrites them: gcloud reads a file
+and calls nothing back, and heph has no timer that rewrites a presented file
+before it lapses. A gcloud token lives an hour and `config-helper` can hand
+back one minted up to an hour ago, so a target can get anywhere from about a
+minute to an hour. A command that ends before then works, which covers most
+`gcloud` calls and short deploys. A longer one, or a Terraform apply that
+runs past the hour (Terraform says it cannot renew these tokens), fails with
+an expired token. For those, use a presentation that calls back (see "GKE and
+EKS use no function"), or the CI path.
+
 **`heph.k8s.exec_credential(user, env = "KUBECONFIG")`** is a presentation,
 not a source: put it in a credential's `present`. It is for clusters with no
 vendor exec plugin (generic OIDC, Rancher, on-prem), and the credential must
@@ -657,13 +694,33 @@ The `gcp` presentations carry a *subject token* for workload identity
 federation, so their source must yield `id_token` (the CI source,
 `heph.gh.actions_id_token`, does). `heph.gcp.access_token` yields `bearer`,
 and a credential that pairs it with a `gcp` presentation is refused by kind.
-On a laptop, present the access token as gcloud reads one, a snapshot that
-does not refresh mid-run:
+On a laptop, present the access token with `heph.gcp.token_env()`, and give
+the consumer `gcloud` as a tool beside `gke-gcloud-auth-plugin`: the plugin
+asks gcloud, and gcloud reads the presented token file.
 
 ```python
-present = {"files": {"token": "${token}"},
-           "env":   {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:token}"}}
+gcp = target(
+    name    = "gcp",
+    driver  = "auth.credential",
+    sources = [
+        heph.gh.actions_id_token(present = heph.auth.gcp(audience = …, impersonate = …)),
+        heph.gcp.access_token(tool = "//tools:gcloud", present = heph.gcp.token_env()),
+    ],
+)
+# the deploy: tools = ["//tools:kubectl", "//tools:gcloud", "//tools:gke-gcloud-auth-plugin"]
 ```
+
+The laptop half is a **snapshot**: the token the target starts with is the
+one it has (see `heph.gcp.token_env` above for how long that is). A rollout
+that outlives it fails with an expired token, where the CI half, a helper,
+refreshes. A laptop deploy that must outlast the token can skip
+`gke-gcloud-auth-plugin`: present the same `heph.gcp.access_token` through
+`heph.k8s.exec_credential(user)`, named after the user in the cluster
+kubeconfig, and list the presented kubeconfig first in `KUBECONFIG`. kubectl
+then calls the heph helper, and the host re-runs gcloud in the kept sandbox
+when the token lapses. That path relies on GKE accepting the access token as
+a bearer, which is what `gke-gcloud-auth-plugin` itself hands kubectl; no
+test here runs it against GKE.
 
 What the real plugins need, as far as their sources say (O12; the tests run
 fakes, not the vendors' binaries):
@@ -685,7 +742,10 @@ fakes, not the vendors' binaries):
 `crates/bin-e2e/tests/credential_vendor.rs` runs both end to end, with fake
 CLIs and the shipped `gcp` and `aws` plugins: the plugin's second call, made
 after the first material lapsed, gets the material of the CLI's second run, in
-the kept sandbox.
+the kept sandbox. It also runs the laptop GKE path, `heph.gcp.access_token`
+with `heph.gcp.token_env()`, where a fake gcloud honours
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one's `auth/access_token_file`
+does.
 
 **GitHub's functions** are the `gh` plugin's. Each returns the same dict as
 the `heph.auth.*` source it stands for:
@@ -1011,7 +1071,7 @@ entry. Everything else does, and the entry is the plugin's cdylib manifest
 | `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present` | `gh` |
 | `heph.aws.sso_profile`, `heph.aws.ecr_login` | `aws` |
 | `heph.auth.aws_process`, `heph.auth.aws_web_identity`, a `helper` with `dialect = "aws"` (and so `sso_profile`'s default presentation) | `aws` |
-| `heph.gcp.access_token` | `gcp` |
+| `heph.gcp.access_token`, `heph.gcp.token_env` | `gcp` |
 | `heph.auth.gcp`, a `helper` with `dialect = "gcp"` | `gcp` |
 | `heph.k8s.exec_credential`, a `helper` with `dialect = "kubernetes"` | `k8s` |
 | `heph.auth.docker`, a `helper` with `dialect = "docker"` | `oci` |

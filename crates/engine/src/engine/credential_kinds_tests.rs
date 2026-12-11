@@ -49,6 +49,11 @@ fn exec_fields(fields: &[&str]) -> Value {
     call("exec", vec![list(&["sh"])], &[("fields", map(&fields))])
 }
 
+/// `heph.gcp.<name>(...)`, as a BUILD file calls it.
+fn gcp(name: &str, named: &[(&str, Value)]) -> Value {
+    super::keys_golden::vendor_call(hplugin_gcp::functions::functions("gcp"), name, named)
+}
+
 fn env_present(tmpl: &str) -> Value {
     map(&[("env", map(&[("T", s(tmpl))]))])
 }
@@ -234,6 +239,24 @@ fn kind_matching() {
             vec![call("exec", vec![list(&["sh"])], &[("kind", s("bearer"))])],
             aws(),
             Refused(1, "exec(sh)", vec!["access_key_id", "secret_access_key"]),
+        ),
+        (
+            "heph.gcp.access_token to heph.gcp.token_env",
+            vec![gcp("access_token", &[("tool", s("//tools:gcloud"))])],
+            gcp("token_env", &[]),
+            Accepted,
+        ),
+        (
+            "an id_token to heph.gcp.token_env",
+            vec![oidc()],
+            gcp("token_env", &[]),
+            Refused(1, "oidc(generic)", vec!["token"]),
+        ),
+        (
+            "a key pair to heph.gcp.token_env",
+            vec![exec_fields(&["access_key_id", "secret_access_key"])],
+            gcp("token_env", &[]),
+            Refused(1, "exec(sh)", vec!["token"]),
         ),
     ];
     for (row, sources, present, want) in rows {
