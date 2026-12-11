@@ -815,7 +815,6 @@ impl Provider for StableRemoteProvider {
                     // an invalid meta fails the `get`, naming the target.
                     meta: convert::target_meta_from_pb(gr.meta.into_option(), &req.addr)
                         .map_err(GetError::Other)?,
-                    address_args: convert::address_args_from_pb(gr.address_args.into_option()),
                     target_spec: required_msg(gr.target_spec, "GetResponse.target_spec")
                         .and_then(convert::target_spec_from_pb)
                         .map_err(GetError::Other)?,

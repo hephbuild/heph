@@ -397,7 +397,6 @@ impl EProvider for Provider {
 
             Ok(GetResponse {
                 meta: None,
-                address_args: None,
                 target_spec: TargetSpec {
                     addr: req.addr,
                     driver: DRIVER_NAME.to_string(),

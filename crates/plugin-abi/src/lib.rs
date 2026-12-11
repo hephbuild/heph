@@ -32,9 +32,13 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
-/// 0.25.0 (a break): per-target address args. `GetResponse.address_args` (3,
+/// 0.25.0 (a break): per-target address args. `TargetMeta.address_args` (7,
 /// a `StringSet`: the args the target takes in place of its provider's;
-/// absent = the provider's, empty = none) and `GetError.arg_refused` (8,
+/// absent = the provider's, empty = none; a param may not share a name with
+/// one; `GetResponse` field 3 carried them during development, never
+/// shipped, and is reserved; `TargetMeta.listed_args` (5) is removed and
+/// reserved, folded into `address_args`: it only ever added accepted args,
+/// which a target now names in full) and `GetError.arg_refused` (8,
 /// `ArgRefused`: the plugin has a target by this name that does not take
 /// `arg`, with the address args and params it does take and which of those
 /// params are required), which the host reports as

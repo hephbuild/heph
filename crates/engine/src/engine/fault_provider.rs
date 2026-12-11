@@ -113,8 +113,9 @@ pub struct Faults {
     /// refuse an arg its target declares no param for: a target listed
     /// under args nobody accepts.
     pub address_args: Option<Vec<String>>,
-    /// The address args `get` names for the target at each of these addrs
-    /// ([`GetResponse::address_args`]), in place of the provider's.
+    /// The address args `get` names for the target at each of these addrs,
+    /// in its meta (`TargetMeta::address_args`, merged into the one `meta`
+    /// sets for that addr), in place of the provider's.
     pub target_address_args: Vec<(Addr, Vec<String>)>,
     /// `get` refuses each of these addrs, typed ([`GetError::ArgRefused`]):
     /// a target by that name that does not take one of its args.
@@ -510,7 +511,10 @@ impl Provider for FaultProvider {
                 .iter()
                 .find(|(a, _)| *a == addr)
             {
-                res.address_args = Some(args.clone());
+                // Into the target's own meta, kept if `meta` set one.
+                let mut meta = res.meta.as_deref().cloned().unwrap_or_default();
+                meta.address_args = Some(args.iter().map(|a| Arc::from(a.as_str())).collect());
+                res.meta = Some(Arc::new(meta));
             }
             Ok(res)
         })

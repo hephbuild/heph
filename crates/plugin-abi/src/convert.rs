@@ -996,7 +996,13 @@ pub fn target_meta_to_pb(m: &TargetMeta) -> pb::TargetMeta {
         params: meta_params_to_pb(&decl.params),
         attach: decl.attach.iter().map(attach_decl_to_pb).collect(),
         endpoints: decl.endpoints.iter().map(endpoint_decl_to_pb).collect(),
-        listed_args: decl.listed_args,
+        address_args: decl
+            .address_args
+            .map(|values| pb::StringSet {
+                values,
+                ..Default::default()
+            })
+            .into(),
         ..Default::default()
     }
 }
@@ -1020,7 +1026,7 @@ pub fn target_meta_from_pb(
             params: meta_params_from_pb(m.params)?,
             attach: m.attach.into_iter().map(attach_decl_from_pb).collect(),
             endpoints: endpoint_decls_from_pb(m.endpoints)?,
-            listed_args: m.listed_args,
+            address_args: m.address_args.into_option().map(|s| s.values),
         })
     })()
     .with_context(|| format!("decoding the metadata of {addr}"))?;
@@ -2786,20 +2792,6 @@ fn arg_refused_from_pb(
     })
 }
 
-/// The wire form of [`GetResponse::address_args`](hplugin::provider::GetResponse::address_args):
-/// absent keeps the provider's.
-pub fn address_args_to_pb(args: Option<&[String]>) -> Option<pb::StringSet> {
-    args.map(|a| pb::StringSet {
-        values: a.to_vec(),
-        ..Default::default()
-    })
-}
-
-/// [`address_args_to_pb`], read back.
-pub fn address_args_from_pb(args: Option<pb::StringSet>) -> Option<Vec<String>> {
-    args.map(|s| s.values)
-}
-
 /// The host's error for a plugin's `GetError` reply to a `get` of `addr`: a
 /// not-found, an arg its target refuses, or the plugin's error
 /// ([`error_from_pb_of`] at the spec stage, for `plugin`), where a cycle that
@@ -4563,7 +4555,7 @@ mod tests {
                 },
             ],
             endpoints: rich_endpoints(),
-            listed_args: vec!["v".into()],
+            address_args: Some(vec!["v".into()]),
         };
         TargetMeta::check(&decl)
             .expect("valid")
@@ -4592,23 +4584,67 @@ mod tests {
         assert_eq!(empty, None);
     }
 
-    /// A target's own address args cross with their presence: absent is the
-    /// provider's, present and empty is none, which must not read as absent.
+    /// A target's own address args cross in its meta with their presence:
+    /// absent is the provider's, present and empty is none, which must not
+    /// read as absent (nor as a meta that declares nothing).
     #[test]
-    fn target_address_args_cross_with_presence() {
+    fn meta_address_args_cross_with_presence() {
+        let addr = hmodel::htaddr::parse_addr("//p:t").expect("addr");
         for args in [
             None,
             Some(vec![]),
             Some(vec!["tool".to_owned(), "runner".to_owned()]),
         ] {
+            // Beside a param, so the meta exists in every case.
+            let meta = TargetMeta::check(&MetaDecl {
+                params: vec![("test".into(), None)],
+                address_args: args.clone(),
+                ..MetaDecl::default()
+            })
+            .expect("valid")
+            .meta
+            .expect("declares something");
             let wire = pb::GetResponse {
-                address_args: address_args_to_pb(args.as_deref()).into(),
+                meta: Some(target_meta_to_pb(&meta)).into(),
                 ..Default::default()
             }
             .encode_to_vec();
             let gr = pb::GetResponse::decode_from_slice(&wire).expect("decode");
-            assert_eq!(address_args_from_pb(gr.address_args.into_option()), args);
+            let back = target_meta_from_pb(gr.meta.into_option(), &addr)
+                .expect("valid")
+                .expect("a meta");
+            assert_eq!(*back, meta, "{args:?}");
+            let mut sorted = args.clone();
+            if let Some(a) = sorted.as_mut() {
+                a.sort();
+            }
+            assert_eq!(back.to_decl().address_args, sorted);
         }
+        // Only address args, and none of them: still a meta.
+        let none = TargetMeta::with_address_args(Vec::<String>::new()).expect("valid");
+        let back = target_meta_from_pb(Some(target_meta_to_pb(&none)), &addr)
+            .expect("valid")
+            .expect("a meta");
+        assert_eq!(back.address_args, Some(Default::default()));
+        // A param named like an address arg is refused at decode, typed.
+        let bad = pb::TargetMeta {
+            params: meta_params_to_pb(&[("tool".into(), None)]),
+            address_args: Some(pb::StringSet {
+                values: vec!["tool".into()],
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        let err = target_meta_from_pb(Some(bad), &addr).expect_err("refused");
+        assert_eq!(
+            err.chain()
+                .find_map(|c| c.downcast_ref::<hplugin::provider::MetaError>())
+                .cloned(),
+            Some(hplugin::provider::MetaError::ParamIsAddressArg(
+                "tool".into()
+            ))
+        );
     }
 
     /// A refused arg crosses as itself, never as a not-found or an error;

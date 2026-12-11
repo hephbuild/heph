@@ -95,12 +95,12 @@ target(name = "test_run", driver = "bash", entrypoint = True, labels = ["dev"],
   registered; a cdylib answers it across the ABI): plugin-go's `debug`,
   `race`, `v`, `vp` (a package target's variant); fs's `f`, `p`, `e`;
   query's `expr`, `_base`, `exclude_provider`, `_origin`; oci's `builder`.
-  A provider may also list one target with an arg of its own
-  (`TargetMeta::listed_args`), which that target takes too.
-- A target can name its own address args instead
-  (`GetResponse::address_args`), when a provider's targets read different
+- A target can name its own address args instead, in its meta
+  (`TargetMeta::address_args`), when a provider's targets read different
   ones: the list then replaces the provider's for that target alone, so one
-  target's args are never accepted on another. plugin-go's package targets
+  target's args are never accepted on another. It names them in full: one
+  place says what a target takes. A param may not share a name with one, and
+  a bind may not set one; `TargetMeta::check` refuses both. plugin-go's package targets
   take the provider's list; its other targets name their own: the toolchain
   download's `os`, `arch`; the build cache's `go`, `goos`, `goarch`, `mod`,
   `var`; the toolchain probe's `tool`, `runner`; none on the rest.

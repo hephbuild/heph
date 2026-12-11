@@ -179,7 +179,6 @@ impl EProvider for Provider {
 
             Ok(GetResponse {
                 meta: None,
-                address_args: None,
                 target_spec: TargetSpec {
                     addr: req.addr,
                     driver: hbuiltins::plugingroup::DRIVER_NAME.to_string(),

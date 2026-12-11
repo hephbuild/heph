@@ -729,7 +729,6 @@ async fn provider_get(
         Ok(gr) => Body::from(pb::GetResponse {
             target_spec: convert::target_spec_to_pb(&gr.target_spec).into(),
             meta: gr.meta.as_deref().map(convert::target_meta_to_pb).into(),
-            address_args: convert::address_args_to_pb(gr.address_args.as_deref()).into(),
             ..Default::default()
         }),
         Err(GetError::NotFound) => Body::from(convert::get_not_found_pb()),
@@ -3388,7 +3387,7 @@ mod tests {
                 port: 2345,
                 program: None,
             }],
-            listed_args: vec!["v".into()],
+            ..MetaDecl::default()
         })
         .expect("valid")
         .meta
@@ -3441,8 +3440,8 @@ mod tests {
             Box::pin(async move {
                 let mut meta = meta_fixture();
                 if req.addr.name == "bad" {
-                    // A param that shares a listed arg's name (I3).
-                    meta.listed_args.insert("test".into());
+                    // A param that shares an address arg's name (I3).
+                    meta.address_args = Some(["test".into()].into());
                 }
                 if req.addr.name == "refuse" {
                     return Err(GetError::ArgRefused(hplugin::provider::ArgRefused {
@@ -3457,12 +3456,19 @@ mod tests {
                     driver: "exec".into(),
                     ..Default::default()
                 };
-                let resp = GetResponse::with_meta(spec, Some(Arc::new(meta)));
-                Ok(match req.addr.name.as_str() {
-                    "own" => resp.with_address_args(["tool", "runner"]),
-                    "none" => resp.with_address_args(Vec::<String>::new()),
-                    _ => resp,
-                })
+                let meta = match req.addr.name.as_str() {
+                    "own" => {
+                        meta.address_args = Some(["tool".into(), "runner".into()].into());
+                        Arc::new(meta)
+                    }
+                    // A meta that names no address arg and nothing else.
+                    "none" => {
+                        hplugin::provider::TargetMeta::with_address_args(Vec::<String>::new())
+                            .expect("valid")
+                    }
+                    _ => Arc::new(meta),
+                };
+                Ok(GetResponse::with_meta(spec, Some(meta)))
             })
         }
         fn probe<'a>(
@@ -3490,9 +3496,10 @@ mod tests {
         ))
     }
 
-    /// A cdylib target's own address args reach the host with their presence
-    /// (absent = the provider's, empty = none), and a refused arg crosses as
-    /// itself, not as a not-found or a failed `get` (0.25.0, #772).
+    /// A cdylib target's own address args reach the host in its meta with
+    /// their presence (absent = the provider's, empty = none, even in a meta
+    /// that declares nothing else), and a refused arg crosses as itself, not
+    /// as a not-found or a failed `get` (0.25.0, #772).
     #[test]
     fn target_address_args_and_refusals_cross_the_seam() {
         let host = hplugin_stabby::load_stable::StableRemoteProvider::new(
@@ -3501,12 +3508,17 @@ mod tests {
         )
         .expect("load");
         let args = |name: &str| match meta_get(&host, name) {
-            Ok(r) => r.address_args,
+            Ok(r) => r
+                .meta
+                .unwrap_or_else(|| panic!("{name}: no meta"))
+                .address_args
+                .clone()
+                .map(|a| a.iter().map(|a| a.to_string()).collect::<Vec<_>>()),
             Err(e) => panic!("{name}: {e:?}"),
         };
         assert_eq!(
             args("own"),
-            Some(vec!["tool".to_owned(), "runner".to_owned()])
+            Some(vec!["runner".to_owned(), "tool".to_owned()])
         );
         assert_eq!(args("none"), Some(vec![]));
         assert_eq!(args("t"), None);

@@ -450,15 +450,11 @@ pub struct GetRequest {
 }
 pub struct GetResponse {
     pub target_spec: TargetSpec,
-    /// The target's `doc`/`params`/`attach`/`debug`, beside the spec so no
-    /// driver ever receives it (I1). `None` for a target that declares none
-    /// of them, which costs no allocation.
+    /// The target's `doc`/`params`/`attach`/`debug` and the address args it
+    /// takes ([`TargetMeta::address_args`]), beside the spec so no driver
+    /// ever receives it (I1). `None` for a target that declares none of
+    /// them, which costs no allocation.
     pub meta: Option<Arc<TargetMeta>>,
-    /// The address args this target takes, in place of the provider's
-    /// ([`Provider::address_args`]): `Some(vec![])` takes none. `None` keeps
-    /// the provider's. Beside the spec like `meta`: it only decides which
-    /// args the engine accepts on the address, and reaches no hash.
-    pub address_args: Option<Vec<String>>,
 }
 
 impl GetResponse {
@@ -467,29 +463,12 @@ impl GetResponse {
         Self {
             target_spec,
             meta: None,
-            address_args: None,
         }
     }
 
     /// A response carrying `meta` beside the spec.
     pub fn with_meta(target_spec: TargetSpec, meta: Option<Arc<TargetMeta>>) -> Self {
-        Self {
-            target_spec,
-            meta,
-            address_args: None,
-        }
-    }
-
-    /// This response, its target taking exactly `args` as address args
-    /// rather than its provider's.
-    #[must_use]
-    pub fn with_address_args<I, S>(mut self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.address_args = Some(args.into_iter().map(Into::into).collect());
-        self
+        Self { target_spec, meta }
     }
 }
 
@@ -656,14 +635,14 @@ pub trait Provider: Send + Sync {
     /// the provider is registered.
     ///
     /// The engine checks every address against it at `get`, for every
-    /// provider: an arg is accepted only when it is one of these, an arg the
-    /// target is listed with ([`TargetMeta::listed_args`]), or a param the
-    /// target declares. Anything else is refused, typed, naming what is
+    /// provider: an arg is accepted only when it is one of these (or of the
+    /// target's own, below) or a param the target declares. Anything else
+    /// is refused, typed, naming what is
     /// accepted. Default: none, so a provider's targets take only their
     /// params.
     ///
     /// It is the default for the provider's targets: one whose
-    /// [`GetResponse::address_args`] is set takes those instead, so a
+    /// [`TargetMeta::address_args`] is set takes those instead, so a
     /// provider whose targets read different args names each target's own
     /// rather than the union of all of them.
     fn address_args(&self) -> Vec<String> {

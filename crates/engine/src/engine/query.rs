@@ -3329,11 +3329,10 @@ mod tests {
 
     /// #772: a target's own address args are sorted and deduplicated, and
     /// replace its provider's whole: each of its own is accepted, the
-    /// provider's refused; an empty list refuses even the provider's; an
-    /// arg the target is listed with is accepted beside its own list.
+    /// provider's refused; an empty list refuses even the provider's; a
+    /// meta that also declares params keeps them beside its own list.
     #[tokio::test]
-    async fn a_targets_own_list_replaces_the_providers_and_keeps_listed_args() -> anyhow::Result<()>
-    {
+    async fn a_targets_own_list_replaces_the_providers() -> anyhow::Result<()> {
         use crate::engine::fault_provider::{FaultProvider, Faults};
         use crate::engine::params::ParamError;
         use anyhow::Context as _;
@@ -3345,7 +3344,7 @@ mod tests {
             "t@debug=1",
             "t@zz=1",
             "none@zz=1",
-            "lst@lst=1,v=1",
+            "prm@port=2,v=1",
         ];
         let addr = |n: &str| hmodel::htaddr::parse_addr(&format!("//p:{n}"));
         let mut target_address_args = Vec::new();
@@ -3354,22 +3353,24 @@ mod tests {
         }
         target_address_args.push((addr(names[4])?, own(&[])));
         target_address_args.push((addr(names[5])?, own(&["v"])));
-        let listed = Arc::new(hplugin::provider::TargetMeta {
-            listed_args: std::collections::BTreeSet::from([Arc::<str>::from("lst")]),
+        let params = hplugin::provider::TargetMeta::check(&hplugin::provider::MetaDecl {
+            params: vec![("port".to_owned(), Some("1".to_owned()))],
             ..Default::default()
-        });
+        })?
+        .meta
+        .context("a meta that declares a param")?;
         let provider = FaultProvider::new(
             names.iter().map(|n| target("p", n, &[])).collect(),
             Faults {
                 address_args: Some(own(&["zz"])),
                 target_address_args,
-                meta: vec![(addr(names[5])?, listed)],
+                meta: vec![(addr(names[5])?, Arc::new(params))],
                 ..Default::default()
             },
         )?;
         let (engine, _root) = engine_over(vec![provider])?;
 
-        for ok in ["t@v=1", "t@vp=1", "t@debug=1", "lst@lst=1,v=1"] {
+        for ok in ["t@v=1", "t@vp=1", "t@debug=1", "prm@port=2,v=1"] {
             Arc::clone(&engine)
                 .get_spec(engine.new_state(), &addr(ok)?)
                 .await

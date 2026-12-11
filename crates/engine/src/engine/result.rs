@@ -8296,7 +8296,7 @@ impl Engine {
                 Arc::clone(provider),
             ));
 
-            let (spec, meta, own_args) = match provider
+            let (spec, meta) = match provider
                 .provider
                 .get(
                     GetRequest {
@@ -8313,11 +8313,7 @@ impl Engine {
                 )
                 .await
             {
-                Ok(GetResponse {
-                    target_spec,
-                    meta,
-                    address_args,
-                }) => (target_spec, meta, address_args),
+                Ok(GetResponse { target_spec, meta }) => (target_spec, meta),
                 Err(GetError::NotFound) => continue,
                 Err(GetError::ArgRefused(r)) => {
                     // A refusal of an arg the address does not carry, or of
@@ -8386,25 +8382,18 @@ impl Engine {
                 }));
             }
             // Every target's args checked against its params and its
-            // address args (its own when `get` named them, else its
+            // address args (its own when its meta names them, else its
             // provider's); for one that declares params, `${param:…}`
             // substituted (I4). One without is moved through untouched.
             // The schema lookup is the deferred walk's (`deferred_refs`).
             // With no driver by that name no option is deferrable, so any
             // refusal past the lookup is the unknown driver's, said as such.
-            let own_args: Option<Vec<Box<str>>> = own_args.map(|args| {
-                let mut args: Vec<Box<str>> =
-                    args.into_iter().map(String::into_boxed_str).collect();
-                args.sort_unstable();
-                args.dedup();
-                args
-            });
             let mut no_driver = None;
             let spec = crate::engine::params::apply(
                 spec,
                 meta.as_deref(),
                 &provider.name,
-                own_args.as_deref().unwrap_or(&provider.address_args),
+                &provider.address_args,
                 |driver| {
                     let schema = self.drivers_by_name.get(driver).map(|d| d.driver.schema());
                     if schema.is_none() {
@@ -12811,7 +12800,6 @@ mod tests {
                     .map_err(|e| GetError::Other(anyhow::Error::new(e)))?;
                 Ok(GetResponse {
                     meta: None,
-                    address_args: None,
                     target_spec: TargetSpec {
                         addr,
                         driver: "exec".to_string(),

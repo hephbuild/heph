@@ -102,11 +102,10 @@ message GetResponse {
   // none. The host checks it at decode with the check BUILD evaluation runs,
   // and refuses the target when it is invalid.
   TargetMeta meta = 2;
-  // The address args this target takes (since 0.25.0), in place of the
-  // provider's (`PROVIDER_METHOD_ADDRESS_ARGS`). Absent = the provider's;
-  // present and empty = none. Like `meta`, beside the spec: it only decides
-  // which args the host accepts on the address, and reaches no hash.
-  StringSet address_args = 3;
+  // A target's own address args, during 0.25.0's development; they are
+  // `TargetMeta.address_args`. Never in a release, and never reused.
+  reserved 3;
+  reserved address_args;
 }
 
 // A target's metadata as declared, before any check: the host rebuilds the
@@ -118,10 +117,18 @@ message TargetMeta {
   // In declaration order.
   repeated MetaParam params = 2;
   repeated AttachDecl attach = 3;
-  // The address args the provider lists the target with (plugin-go's `v`).
-  repeated string listed_args = 5;
+  // 0.25.0 folded the args the provider listed the target with into
+  // `address_args`, which names every arg the target takes.
+  reserved 5;
+  reserved listed_args;
   // In declaration order; empty = none.
   repeated EndpointDecl endpoints = 6;
+  // The address args this target takes (since 0.25.0), in place of the
+  // provider's (`PROVIDER_METHOD_ADDRESS_ARGS`). Absent = the provider's;
+  // present and empty = none. A param may not share a name with one, nor an
+  // attach bind set one. Like the rest of the meta it only decides which args
+  // the host accepts on the address, and reaches no hash.
+  StringSet address_args = 7;
 }
 
 // One declared param. `name` is required; an absent `default` makes the

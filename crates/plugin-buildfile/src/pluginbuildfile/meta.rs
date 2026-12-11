@@ -314,8 +314,9 @@ pub(crate) fn check(
         params,
         attach,
         endpoints,
-        // A BUILD target is listed with no args.
-        listed_args: Vec::new(),
+        // A BUILD target, or a target a plugin function declares, takes its
+        // provider's address args: neither can name its own.
+        address_args: None,
     };
     let checked = TargetMeta::check(&decl).with_context(|| format!("target {name:?}"))?;
     for warning in &checked.warnings {

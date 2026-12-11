@@ -242,9 +242,10 @@ skipped in silence.
 ## History of breaks
 
 - **0.25.0** (break, wire) — per-target address args.
-  `GetResponse.address_args` (3, a `StringSet`: the args the target takes,
+  `TargetMeta.address_args` (7, a `StringSet`: the args the target takes,
   in place of its provider's `PROVIDER_METHOD_ADDRESS_ARGS`; absent = the
-  provider's, present and empty = none) and the `GetError` outcome
+  provider's, present and empty = none; the host's meta check refuses a
+  param named like one) and the `GetError` outcome
   `arg_refused` (8, `ArgRefused`: the plugin has a target by this name and it
   does not take `arg`; `address_args` and `params` are what it takes,
   `required` the params among them with no default). A refusal of an arg
@@ -252,7 +253,11 @@ skipped in silence.
   plugin's failure, not a refusal. The host
   reports a refusal as its own arg check does (`ParamError::UndeclaredArg`),
   after asking the remaining providers, and gc reclaims an address refused
-  that way as it does a not-found. A break rather than a patch: a 0.24 host
+  that way as it does a not-found. `GetResponse` field 3 carried the
+  address args while 0.25.0 was developed and never shipped; it is
+  reserved. `TargetMeta.listed_args` (5) is removed and reserved, folded
+  into `address_args`: it only ever added accepted args, which a target now
+  names in full. A break rather than a patch: a 0.24 host
   would read the new outcome as a missing one and fail the `get`.
   `MIN_PLUGIN_ABI` rises to 0.25.0 and every plugin is rebuilt — BREAKING
   for third-party plugins.

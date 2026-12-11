@@ -42,14 +42,14 @@ use hmodel::htpkg::{PkgBuf, join_rel_checked_pkg};
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use hplugin::provider::{
     ConfigRequest, ConfigResponse, GetError, GetRequest, GetResponse, ListPackageResponse,
-    ListPackagesRequest, ListRequest, ListResponse, ListedFacts, Provider as ProviderTrait,
-    ProviderExecutor, State,
+    ListPackagesRequest, ListRequest, ListResponse, ListedFacts, MetaError,
+    Provider as ProviderTrait, ProviderExecutor, State, TargetMeta, TargetSpec,
 };
 use hwalk::{CachedWalker, EntryKind, Ignore};
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub struct Config {
     /// Toolchain spec every build/test/list target resolves against. Either a
@@ -612,7 +612,7 @@ impl ProviderTrait for Provider {
     /// The package targets' args, read once at registration: the default
     /// of every target `get` answers without naming its own. Every other
     /// target (the toolchain, its probe, the caches, …) names its own
-    /// (`GetResponse::address_args`), so one target's args are never
+    /// (`TargetMeta::address_args`), so one target's args are never
     /// accepted on another.
     fn address_args(&self) -> Vec<String> {
         VARIANT_ARGS.iter().map(|a| (*a).to_owned()).collect()
@@ -622,7 +622,7 @@ impl ProviderTrait for Provider {
 /// A package target's address args, sorted: its variant
 /// ([`VariantRef::to_args`]). The provider's (`address_args`), so the
 /// default of every target `get` answers without naming its own.
-const VARIANT_ARGS: &[&str] = &[factors::DEBUG_ARG, factors::RACE_ARG, "v", "vp"];
+pub(crate) const VARIANT_ARGS: &[&str] = &[factors::DEBUG_ARG, factors::RACE_ARG, "v", "vp"];
 
 /// The toolchain download's address args ([`toolchain`]).
 const TOOLCHAIN_ARGS: &[&str] = &["os", "arch"];
@@ -632,6 +632,30 @@ const GOCACHE_ARGS: &[&str] = &["go", "goos", "goarch", "mod", "var"];
 
 /// The toolchain probe's address args ([`toolchain_probe`]).
 const PROBE_ARGS: &[&str] = &["tool", "runner"];
+
+/// A meta naming only a target's own address args
+/// ([`TargetMeta::with_address_args`]), built once so a `get` shares the
+/// `Arc` rather than allocating one.
+type ArgsMeta = LazyLock<Result<Arc<TargetMeta>, MetaError>>;
+
+/// Takes no address arg.
+static NO_ARGS_META: ArgsMeta =
+    LazyLock::new(|| TargetMeta::with_address_args(std::iter::empty::<&str>()));
+static PROBE_ARGS_META: ArgsMeta =
+    LazyLock::new(|| TargetMeta::with_address_args(PROBE_ARGS.iter().copied()));
+static TOOLCHAIN_ARGS_META: ArgsMeta =
+    LazyLock::new(|| TargetMeta::with_address_args(TOOLCHAIN_ARGS.iter().copied()));
+static GOCACHE_ARGS_META: ArgsMeta =
+    LazyLock::new(|| TargetMeta::with_address_args(GOCACHE_ARGS.iter().copied()));
+
+/// `spec`, its target taking exactly the address args `meta` names.
+fn with_args(spec: TargetSpec, meta: &'static ArgsMeta) -> Result<GetResponse, GetError> {
+    let meta = (**meta)
+        .clone()
+        .context("go provider: a target's address args")
+        .map_err(GetError::Other)?;
+    Ok(GetResponse::with_meta(spec, Some(meta)))
+}
 
 /// The refusal of `arg` by a target of this provider that takes
 /// `address_args` and declares `params`, of which `required` have no
@@ -2212,7 +2236,7 @@ impl ProviderInner {
                 return Err(refuse_arg(bad, &[], &[], &[]));
             }
             let spec = host_toolchain::build_spec(addr.clone(), &current_goos(), &current_goarch());
-            return Ok(GetResponse::new(spec).with_address_args(Vec::<String>::new()));
+            return with_args(spec, &NO_ARGS_META);
         }
 
         // A launcher toolchain's GOROOT probe (D23, D29), matched before a
@@ -2222,7 +2246,7 @@ impl ProviderInner {
                 return Err(refuse_arg(bad, PROBE_ARGS, &[], &[]));
             }
             let spec = toolchain_probe::build_spec(addr).map_err(GetError::Other)?;
-            return Ok(GetResponse::new(spec).with_address_args(PROBE_ARGS.iter().copied()));
+            return with_args(spec, &PROBE_ARGS_META);
         }
 
         if addr.name == toolchain::TOOLCHAIN_NAME
@@ -2239,7 +2263,7 @@ impl ProviderInner {
                 .map(String::as_str)
                 .unwrap_or("");
             let spec = toolchain::build_spec(addr.clone(), version, &goos, &goarch, sha256);
-            return Ok(GetResponse::new(spec).with_address_args(TOOLCHAIN_ARGS.iter().copied()));
+            return with_args(spec, &TOOLCHAIN_ARGS_META);
         }
 
         // The shared Go build cache: `//@heph/go/gocache:cache@<factors>` is a
@@ -2249,12 +2273,10 @@ impl ProviderInner {
         // produce a confusing "not found".
         if gocache::is_gocache_pkg(addr.package.as_str()) {
             if addr.name == gocache::GOCACHE_NAME {
-                return Ok(GetResponse::new(gocache::build_spec(addr.clone()))
-                    .with_address_args(GOCACHE_ARGS.iter().copied()));
+                return with_args(gocache::build_spec(addr.clone()), &GOCACHE_ARGS_META);
             }
             if addr.name == gocache::GOMODCACHE_NAME {
-                return Ok(GetResponse::new(gocache::build_modcache_spec(addr.clone()))
-                    .with_address_args(Vec::<String>::new()));
+                return with_args(gocache::build_modcache_spec(addr.clone()), &NO_ARGS_META);
             }
         }
 
@@ -2286,11 +2308,12 @@ impl ProviderInner {
             let (goos, goarch) = (current_goos(), current_goarch());
             let sha256 = govet::expected_sha256(&self.sdk_checksums, tag, &goos, &goarch);
             let spec = govet::build_spec(addr.clone(), tag, &sha256);
-            // `goos`/`goarch` are params of its own (in its meta).
-            return Ok(
-                GetResponse::with_meta(spec, govet::meta().map_err(GetError::Other)?)
-                    .with_address_args(Vec::<String>::new()),
-            );
+            // `goos`/`goarch` are params of its own, and it takes no address
+            // arg (both in its meta).
+            return Ok(GetResponse::with_meta(
+                spec,
+                govet::meta().map_err(GetError::Other)?,
+            ));
         }
 
         // Standard library install: `@heph/go/std:install` builds all of std from
@@ -2356,7 +2379,7 @@ impl ProviderInner {
                 return Err(GetError::NotFound);
             }
             let spec = target_modfiles::build_spec(addr.clone(), &mod_files);
-            return Ok(GetResponse::new(spec).with_address_args(Vec::<String>::new()));
+            return with_args(spec, &NO_ARGS_META);
         }
 
         // download — module-root only, variant-independent (module bytes don't
@@ -2381,7 +2404,7 @@ impl ProviderInner {
                     version,
                     &self.go_version,
                 );
-                return Ok(GetResponse::new(spec).with_address_args(Vec::<String>::new()));
+                return with_args(spec, &NO_ARGS_META);
             }
             return Err(GetError::NotFound);
         }
@@ -2420,7 +2443,7 @@ impl ProviderInner {
             return match self.get_format(addr, &kind).map_err(GetError::Other)? {
                 Some(resp) => match addr.args.keys().next() {
                     Some(bad) => Err(refuse_arg(bad, &[], &[], &[])),
-                    None => Ok(resp.with_address_args(Vec::<String>::new())),
+                    None => with_args(resp.target_spec, &NO_ARGS_META),
                 },
                 None => Err(GetError::NotFound),
             };
@@ -2494,10 +2517,7 @@ impl ProviderInner {
                 BTreeMap::from([("v".to_string(), vref.name.clone())]),
             );
             // Served only bare; with args the address is the real `build`.
-            return Ok(
-                GetResponse::new(magic_build_group_spec(addr.clone(), &target))
-                    .with_address_args(Vec::<String>::new()),
-            );
+            return with_args(magic_build_group_spec(addr.clone(), &target), &NO_ARGS_META);
         }
 
         // Strict addr args: every variant-parameterized go target accepts only `v`
@@ -2855,7 +2875,6 @@ impl ProviderInner {
                     .map_err(GetError::Other)?;
                 Ok(GetResponse {
                     meta: None,
-                    address_args: None,
                     target_spec: build_testmain_spec(
                         addr.clone(),
                         &golist_addr,
@@ -2876,7 +2895,6 @@ impl ProviderInner {
                     .map_err(GetError::Other)?;
                 Ok(GetResponse {
                     meta: None,
-                    address_args: None,
                     target_spec: build_testmain_spec(
                         addr.clone(),
                         &golist_addr,
@@ -3763,7 +3781,7 @@ impl ProviderInner {
                 &analyze_addrs,
                 Some(&config_addr),
             );
-            return Ok(GetResponse::new(spec).with_address_args(Vec::<String>::new()));
+            return with_args(spec, &NO_ARGS_META);
         }
 
         // The fixer additionally stages the sources it rewrites. Union them
@@ -3798,7 +3816,7 @@ impl ProviderInner {
             &go_files,
             Some(&config_addr),
         );
-        Ok(GetResponse::new(spec).with_address_args(Vec::<String>::new()))
+        with_args(spec, &NO_ARGS_META)
     }
 
     /// The addr of the module's golangci-lint config, if the module root (the
@@ -6691,7 +6709,16 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Err(e) => panic!("{e:?}"),
         }
         let bare = provider_get(&p, host).await.expect("bare resolves");
-        assert_eq!(bare.address_args, Some(vec![]));
+        assert_eq!(own_address_args(&bare), Some(vec![]));
+    }
+
+    /// The address args a response's meta names, sorted: `None` when it
+    /// takes its provider's.
+    fn own_address_args(resp: &GetResponse) -> Option<Vec<String>> {
+        resp.meta
+            .as_ref()
+            .and_then(|m| m.address_args.as_ref())
+            .map(|a| a.iter().map(|a| a.to_string()).collect())
     }
 
     /// Each kind of target names the address args it takes (#772), so one
@@ -6728,9 +6755,16 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             let resp = provider_get(&p, addr.clone())
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e:?}", addr.format()));
-            let want: Vec<String> = want.iter().map(|a| (*a).to_owned()).collect();
-            assert_eq!(resp.address_args, Some(want), "{}", addr.format());
+            let mut want: Vec<String> = want.iter().map(|a| (*a).to_owned()).collect();
+            want.sort();
+            assert_eq!(own_address_args(&resp), Some(want), "{}", addr.format());
         }
+
+        // The meta is built once: two gets share it, allocating none.
+        let meta = |r: GetResponse| r.meta.expect("a meta");
+        let first = meta(provider_get(&p, probe.clone()).await.expect("probe"));
+        let second = meta(provider_get(&p, probe.clone()).await.expect("probe"));
+        assert!(Arc::ptr_eq(&first, &second));
 
         let mut args = probe.args.clone();
         args.insert("v".to_owned(), "linux".to_owned());
@@ -6760,7 +6794,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let resp = provider_get(&p, go_mod)
             .await
             .unwrap_or_else(|e| panic!("_go_mod: {e:?}"));
-        assert_eq!(resp.address_args, Some(vec![]));
+        assert_eq!(own_address_args(&resp), Some(vec![]));
     }
 
     /// Every param a family declares crosses as a param name: `refuse_arg`
