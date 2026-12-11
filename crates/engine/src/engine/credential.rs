@@ -625,7 +625,9 @@ impl std::error::Error for AcquireFailed {}
 
 /// A bounded re-acquire (a refresh under a target's lock, D33) gave up
 /// waiting for the cross-process credential lock: another process held it,
-/// likely a sign-in waiting on a browser.
+/// likely a sign-in waiting on a browser. A nested refresh's wait on a
+/// credential its source needs ends the same way, that credential's cell
+/// fetch lock included.
 #[derive(Debug)]
 pub struct CredentialLockBusy {
     pub addr: Addr,
@@ -1184,12 +1186,29 @@ impl Engine {
     /// the disk tier. `parents` carries the store keys of the credentials that
     /// *led* here, so a derived credential minted under one root identity is never
     /// served to a run holding another; it is also the recursion guard.
+    pub async fn acquire_credential(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        chain: &Chain,
+    ) -> anyhow::Result<Acquired> {
+        self.acquire_credential_within(rs, addr, chain, None).await
+    }
+
+    /// [`acquire_credential`](Self::acquire_credential), each wait on
+    /// another holder bounded by `lock_wait`: the cell's fetch lock and the
+    /// cross-process lock, this credential's and its sources' own
+    /// credentials'. Past it, a typed [`CredentialLockBusy`]. `None` waits
+    /// as long as it takes (a first fetch); a nested refresh passes its
+    /// bound, so a sign-in holding a credential it needs ends the refresh
+    /// as `busy`, never remembered (R-I5, R-I6).
     #[async_recursion::async_recursion]
-    pub async fn acquire_credential<'a>(
+    async fn acquire_credential_within<'a>(
         self: &'a Arc<Self>,
         rs: &'a Arc<RequestState>,
         addr: &'a Addr,
         chain: &'a Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Acquired> {
         // Before anything takes a lock. A credential that names itself would
         // otherwise park on its own cell forever — a one-line BUILD typo turning
@@ -1211,15 +1230,19 @@ impl Engine {
         // A nested or delegated credential, or a sign-in, reaches here without
         // a consumer's `resolve_credentials`: the same check, before any lock.
         self.check_declared_kinds(addr, &def)?;
-        self.acquire_declared(rs, addr, &def, chain).await
+        self.acquire_declared(rs, addr, &def, chain, lock_wait)
+            .await
     }
 
+    /// `lock_wait` as in
+    /// [`acquire_credential_within`](Self::acquire_credential_within).
     async fn acquire_declared(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         def: &CredentialDef,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Acquired> {
         /// Rounds of "prepare the sandbox, then fetch": one is enough, since
         /// an installed sandbox is never removed before engine exit; the bound
@@ -1228,14 +1251,26 @@ impl Engine {
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
         for _ in 0..MAX_SANDBOX_ROUNDS {
-            if let Some(a) = cell.usable(SystemTime::now()) {
+            // Aged on the engine's wall clock, the one a refresh's timer
+            // reads: one clock decides whether material is still good.
+            if let Some(a) = cell.usable(self.wall_clock.now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
             }
             // Single-flighted; re-checked under the fetch lock, since the fetch
-            // this waited on may have stored usable material.
-            let fetch = cell.fetch.lock().await;
-            if let Some(a) = cell.usable(SystemTime::now()) {
+            // this waited on may have stored usable material. A bounded wait
+            // on another request's fetch is a busy lock like the
+            // cross-process one.
+            let fetch = match lock_wait {
+                None => cell.fetch.lock().await,
+                Some(waited) => tokio::time::timeout(waited, cell.fetch.lock())
+                    .await
+                    .map_err(|_elapsed| CredentialLockBusy {
+                        addr: addr.clone(),
+                        waited,
+                    })?,
+            };
+            if let Some(a) = cell.usable(self.wall_clock.now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
             }
@@ -1243,7 +1278,10 @@ impl Engine {
             // No context naming `addr` here: every error `walk_and_acquire`
             // returns names it already, and a consumer's failure names the
             // credential once.
-            match self.walk_and_acquire(rs, addr, def, chain).await? {
+            match self
+                .walk_and_acquire(rs, addr, def, chain, lock_wait)
+                .await?
+            {
                 Walked::Acquired(acquired) => {
                     scrub_for_consumer(rs, chain, &acquired);
                     cell.set(acquired.clone());
@@ -1449,6 +1487,7 @@ impl Engine {
         addr: &Addr,
         def: &CredentialDef,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Walked> {
         let walk = self.walk_chain(rs, addr, def).await;
         let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
@@ -1493,7 +1532,7 @@ impl Engine {
             step.index,
             &step.label,
             chain,
-            None,
+            lock_wait,
             StoreHit::Usable,
         )
         .await
@@ -1512,11 +1551,17 @@ impl Engine {
     /// the cross-process lock: preparing the sandbox builds targets, which the
     /// caller does outside every lock (D19), or refuses (a refresh, D29).
     ///
-    /// `lock_wait` bounds the wait for the cross-process lock; past it, a
-    /// typed [`CredentialLockBusy`]. `None` waits as long as it takes (a
-    /// first fetch, outside every result lock). `stand_in` says which store
-    /// entry is taken instead of running the source, before the lock and
-    /// again under it.
+    /// `lock_wait` bounds each wait on another holder; past it, a typed
+    /// [`CredentialLockBusy`]. This source's cross-process lock is waited
+    /// on for at most `lock_wait`, or the source's own `timeout` when
+    /// shorter (R-I6); the source's own credentials are acquired under
+    /// `lock_wait` itself, each bounded by its own source's `timeout` the
+    /// same way. `None` waits as long as it takes (a first fetch, outside
+    /// every result lock). `stand_in` says which store entry is taken
+    /// instead of running the source, before the lock and again under it.
+    ///
+    /// Material is aged, and stamped, on the engine's wall clock: the one a
+    /// refresh's timer reads.
     #[expect(
         clippy::too_many_arguments,
         reason = "one source of one chain, as walked"
@@ -1543,7 +1588,7 @@ impl Engine {
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let got = self
-                .acquire_credential(rs, &cred_addr, &inner)
+                .acquire_credential_within(rs, &cred_addr, &inner, lock_wait)
                 .await
                 .map_err(|e| {
                     // A loop is the closing credential's failure, and its
@@ -1567,7 +1612,7 @@ impl Engine {
         );
 
         let store = self.credential_store();
-        let now = SystemTime::now();
+        let now = self.wall_clock.now();
         // The entry's own acquisition time rides back with it. Substituting `now`
         // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
         // exactly the entries that have been sitting longest, so a one-hour token
@@ -1607,7 +1652,7 @@ impl Engine {
         // Cross-process lock, so two concurrent `heph` invocations do not both
         // drive an interactive vendor CLI for the same credential.
         let guard = self.credential_lock_guard(&key);
-        let guard = match lock_wait {
+        let guard = match lock_wait.map(|w| source.timeout().map_or(w, |t| w.min(t))) {
             None => guard.await,
             Some(waited) => tokio::time::timeout(waited, guard)
                 .await
@@ -1619,7 +1664,7 @@ impl Engine {
         let _guard = guard.with_context(|| format!("lock credential {addr}"))?;
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
-        if let Some(hit) = stand_in.get(&store, &key, SystemTime::now()) {
+        if let Some(hit) = stand_in.get(&store, &key, self.wall_clock.now()) {
             redact_plugin_logs(&hit.material);
             return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
@@ -1637,9 +1682,9 @@ impl Engine {
             StoreHit::FresherThan(_) => crate::engine::live_credential::refresh_cli_permit().await,
             StoreHit::Usable => None,
         };
-        let acquired_at = SystemTime::now();
+        let acquired_at = self.wall_clock.now();
         let mut material = self
-            .acquire_from(rs, addr, source, &key, &inner)
+            .acquire_from(rs, addr, source, &key, &inner, lock_wait)
             .await
             .map_err(|e| {
                 // A delegation that closes a loop: the loop's failure, as
@@ -1782,7 +1827,6 @@ impl Engine {
         {
             return Ok(Rerun::NoSandbox);
         }
-        let lock_wait = source.timeout().map_or(lock_wait, |t| lock_wait.min(t));
         // A request of its own: the operation that found the lapse belongs to
         // no request this code can see, and this one resolves nothing. The
         // first fetch's acquire, under the keys of the chain it walked
@@ -1820,10 +1864,11 @@ impl Engine {
     /// are then acquired as a first fetch would, and the source re-run.
     ///
     /// Not bounded here: the caller bounds the whole of it
-    /// ([`R_MAX`](crate::engine::live_credential::R_MAX)). The cross-process
-    /// lock wait is bounded as in
-    /// [`rerun_without_engine`](Self::rerun_without_engine): past it,
-    /// [`Rerun::Busy`].
+    /// ([`R_MAX`](crate::engine::live_credential::R_MAX)). Each lock wait
+    /// is bounded as in [`rerun_without_engine`](Self::rerun_without_engine),
+    /// the source's credentials' too (their cell's fetch lock and their
+    /// cross-process lock): past it, [`Rerun::Busy`], which the refresh
+    /// never remembers (R-I6).
     pub(crate) async fn rerun_nested(
         self: &Arc<Self>,
         addr: &Addr,
@@ -1845,7 +1890,6 @@ impl Engine {
                 return Err(DeclarationChanged { addr: addr.clone() }.into());
             }
         };
-        let lock_wait = source.timeout().map_or(lock_wait, |t| lock_wait.min(t));
         let label = source.label();
         match self
             .acquire_source(
@@ -2040,6 +2084,7 @@ impl Engine {
             addr,
             source,
             chain: None,
+            lock_wait: None,
         };
         let probe = kind.probe(&ctx, &config);
         Ok(match bounded_probe(component, probe, PROBE_BOUND).await? {
@@ -2306,6 +2351,7 @@ impl Engine {
         source: &SourceDecl,
         key: &str,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Material> {
         let Some((_, kind)) = self.source_component(source)? else {
             let target = source.target().unwrap_or_default();
@@ -2321,6 +2367,7 @@ impl Engine {
             addr,
             source,
             chain: Some(chain),
+            lock_wait,
         };
         match kind.acquire(&ctx, &config).await? {
             SourceAcquired::Material(m) => Ok(m),
@@ -2480,6 +2527,7 @@ impl Engine {
         source: &SourceDecl,
         req: CommandRequest,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Vec<u8>> {
         let CommandRequest {
             argv,
@@ -2520,7 +2568,9 @@ impl Engine {
             // credential apart from the fetch `acquire_source` just made, and
             // run its source a second time. Present the first fetch.
             let under = chain.for_source_credential(i);
-            let acquired = self.acquire_credential(rs, &cred_addr, &under).await?;
+            let acquired = self
+                .acquire_credential_within(rs, &cred_addr, &under, lock_wait)
+                .await?;
             let source_decl = cred_def.sources.get(acquired.source_index);
             let present = match source_decl {
                 Some(sd) => cred_def.presentation_for(sd)?,
@@ -2702,7 +2752,7 @@ impl Engine {
             // U20). No context naming either: the failure is the consumer's,
             // which its record names, and the error names the credential.
             let acquired = self
-                .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
+                .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer), None)
                 .await
                 .map_err(|e| {
                     // A stop while a source ran reaches here as that source's
@@ -4327,6 +4377,9 @@ struct EngineSourceCtx<'a> {
     source: &'a SourceDecl,
     /// `None` on a probe, which runs no command of the source's own.
     chain: Option<&'a Chain>,
+    /// The bound on each wait for a lock of a credential the command is
+    /// presented (`acquire_credential_within`). `None` on a first fetch.
+    lock_wait: Option<std::time::Duration>,
 }
 
 #[async_trait::async_trait]
@@ -4364,7 +4417,7 @@ impl SourceContext for EngineSourceCtx<'_> {
         };
         let stdout = self
             .engine
-            .run_acquire_command(self.rs, self.addr, self.source, req, chain)
+            .run_acquire_command(self.rs, self.addr, self.source, req, chain, self.lock_wait)
             .await?;
         Ok(CommandOutput { stdout })
     }

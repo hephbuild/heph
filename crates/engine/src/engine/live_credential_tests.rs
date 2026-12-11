@@ -565,6 +565,68 @@ async fn a_busy_credential_lock_is_retried_and_not_remembered() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// R-I5: a nested refresh still running at [`R_MAX`] fails `timed_out`
+/// (`RefreshTimedOut`), and is not remembered: what it waited on may have
+/// been another holder, so the next attempt runs the source again rather
+/// than reporting `store_stamp_unchanged`.
+#[tokio::test(start_paused = true)]
+async fn a_nested_refresh_past_r_max_times_out_and_is_not_remembered() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "r-max-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake: FakeRun = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let a = acquired(token("r-max-new", 7200), "r-max-key");
+            async move {
+                if n == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Rerun::Acquired(a))
+            }
+            .boxed()
+        })
+    };
+    // A source with credentials of its own: the nested path, under R_MAX.
+    let mut def = env_def();
+    if let Some(source) = def.sources.first_mut() {
+        source.credentials = vec!["//auth:p".to_string()];
+    }
+    let mut refresher = Refresher::fake(def, 0, fake);
+    // Its own permits: a paused clock must not wait on another test's.
+    refresher.permits = Some(Arc::new(tokio::sync::Semaphore::new(REFRESH_CLI_MAX)));
+    let live = LiveCredential::with_parts(
+        &addr("c"),
+        acquired(token("r-max-old", 3600), key),
+        Arc::new(CredentialCell::default()),
+        Arc::new(refresher),
+        CredentialStore::new(home.path()),
+        clock(),
+        LiveRun::detached(),
+    );
+
+    let started = tokio::time::Instant::now();
+    let first = live.refresh().await;
+    assert_eq!(started.elapsed(), R_MAX);
+    assert!(
+        matches!(
+            &first,
+            Outcome::Failed {
+                reason: FailReason::RefreshTimedOut,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
+    let again = live.refresh().await;
+    assert!(
+        matches!(again, Outcome::Refreshed { .. }),
+        "not remembered: {again:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 /// R-I13: however many credentials lapse together, at most
 /// [`REFRESH_CLI_MAX`] source runs are in flight in the process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

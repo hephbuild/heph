@@ -319,3 +319,47 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
     assert_eq!(lines(&ran), 1, "the source never ran under the held lock");
     Ok(())
 }
+
+/// One clock (RA-F1, FQ9): an acquire reads material's age off the
+/// engine's wall clock, the one a refresh's timer reads, both in the cell
+/// and in the store. Material whose `ttl` lapsed on that clock is fetched
+/// again, though the system clock says it is still good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acquire_ages_material_on_the_engines_wall_clock() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("cred-ran");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo x >> {}; printf '{{\"token\":\"t\"}}'"],
+                                 fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            ran.display()
+        ),
+    );
+    let addr = parse_addr(CRED)?;
+    let acquire = async || {
+        ws.engine
+            .acquire_credential(&ws.engine.new_state(), &addr, &Chain::root())
+            .await
+    };
+    let first = acquire().await?;
+    let again = acquire().await?;
+    assert_eq!(again.key, first.key);
+    assert_eq!(lines(&ran), 1, "held, the cell serves it");
+
+    ws.engine.advance_wall_clock(Duration::from_secs(11 * 60));
+    let lapsed = acquire().await?;
+    assert_eq!(lines(&ran), 2, "lapsed on the wall clock: the source ran");
+    assert!(!lapsed.from_disk, "not the lapsed store entry");
+    assert!(
+        lapsed.acquired_at >= first.acquired_at + Duration::from_secs(11 * 60),
+        "stamped on the wall clock: {:?} after {:?}",
+        lapsed.acquired_at,
+        first.acquired_at
+    );
+    Ok(())
+}
