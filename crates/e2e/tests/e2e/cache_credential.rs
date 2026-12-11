@@ -902,8 +902,6 @@ async fn a_disabled_cache_is_a_typed_event_and_in_the_summary() -> anyhow::Resul
     Ok(())
 }
 
-#[path = "cache_credential_refresh.rs"]
 mod refresh;
 
-#[path = "cache_credential_fetch.rs"]
 mod fetch;
