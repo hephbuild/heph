@@ -588,6 +588,150 @@ async fn inspect_failure_json_carries_the_refresh_events() -> anyhow::Result<()>
     Ok(())
 }
 
+// -- redaction (R-I11, R-I16, R-I10) -------------------------------------------
+
+/// A source like [`counting_source`] whose tokens are long enough to be
+/// scrubbed: `rfa-s3cr3t-gen<n>-q7z`.
+fn secret_source(counter: &Path) -> String {
+    format!(
+        r#"heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; printf '{{\"token\":\"rfa-s3cr3t-gen%s-q7z\"}}' $n"], fields = {{"token": "token"}})"#,
+        c = counter.display(),
+    )
+}
+
+/// Every token [`secret_source`] has handed out.
+fn secret_tokens(counter: &Path) -> Vec<String> {
+    (1..=source_runs(counter))
+        .map(|n| format!("rfa-s3cr3t-gen{n}-q7z"))
+        .collect()
+}
+
+/// `//app:use`, presenting `//auth:c` as a file and printing the token in it
+/// before and after a refresh rewrites it; its outputs are its whole tree,
+/// `extra` the rest of the call.
+fn write_printing_consumer(ws: &Workspace, last: &str, extra: &str) {
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "**/*", credentials = ["//auth:c"], {extra}
+       run = [
+    'first=$(cat "$TOK_FILE"); echo "before $first"; i=0',
+    'while [ "$(cat "$TOK_FILE")" = "$first" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done',
+    'echo "after $(cat "$TOK_FILE")"',
+    'mkdir -p sub && echo done > sub/o.txt',
+    '{last}',
+])
+"#
+        ),
+    );
+}
+
+/// `text` holds none of `tokens`, and says what it scrubbed.
+fn assert_scrubbed(what: &str, text: &str, tokens: &[String]) {
+    for t in tokens {
+        assert!(!text.contains(t.as_str()), "{t} in the {what}:\n{text}");
+    }
+    assert!(
+        text.contains("before [redacted]") && text.contains("after [redacted]"),
+        "both lines, scrubbed, in the {what}:\n{text}"
+    );
+}
+
+/// R-I11, R-I16: a token the timer refreshed mid-run is scrubbed from what
+/// the target prints of it, like the one it started with, in the **packed**
+/// log of the cache entry and in any live log left; and the stored
+/// artifacts hold no presentation (`.heph/auth`) or temporary file (R-I10).
+/// A failing run's slot log and `inspect failure --json` hold neither token
+/// either.
+#[tokio::test]
+async fn a_refreshed_token_printed_by_the_target_is_scrubbed_from_log_and_failure()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &secret_source(&counter), Some("20s"), FILE);
+    write_printing_consumer(&ws, "true", "");
+    let ok = run(&ws.engine, USE).await?;
+    ok.res?;
+    let tokens = secret_tokens(&counter);
+    assert!(tokens.len() >= 2, "the run refreshed: {tokens:?}");
+
+    let log = crate::run_log::cached_log(&ws.engine, USE)
+        .await?
+        .context("a packed log in the cache entry")?;
+    assert_scrubbed("packed log", &log, &tokens);
+    for (i, live) in std::fs::read_dir(ws.engine.home.join("runs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .enumerate()
+    {
+        let text = std::fs::read_to_string(live.path()).unwrap_or_default();
+        for t in &tokens {
+            assert!(!text.contains(t.as_str()), "{t} in live log {i}:\n{text}");
+        }
+    }
+    let boxes = format!("{}{}", ok.boxes, ok.report);
+    for t in &tokens {
+        assert!(!boxes.contains(t.as_str()), "{t} in what the run printed");
+    }
+
+    let rs = ws.engine.new_state();
+    let addr = parse_addr(USE)?;
+    let stored = tokio::time::timeout(
+        BOUND,
+        Arc::clone(&ws.engine).result_addr(
+            rs,
+            &addr,
+            OutputMatcher::All,
+            &ResultOptions::default(),
+        ),
+    )
+    .await
+    .context("the run hung")??;
+    let paths = common::artifact_paths(&stored);
+    assert!(
+        paths.iter().any(|p| p.ends_with("sub/o.txt")),
+        "the tree was packed: {paths:?}"
+    );
+    for p in &paths {
+        let s = p.to_string_lossy();
+        assert!(
+            !s.contains(".heph") && !s.contains("auth/") && !s.ends_with(".tmp"),
+            "no presentation or temporary file is stored: {p:?}"
+        );
+    }
+    drop(stored);
+
+    // The same run, failing: the slot's log and its JSON view.
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &secret_source(&counter), Some("20s"), FILE);
+    write_printing_consumer(&ws, "exit 1", "cache = False,");
+    let failed = run(&ws.engine, USE).await?;
+    assert!(failed.res.is_err(), "the target fails on its own");
+    let tokens = secret_tokens(&counter);
+    assert!(tokens.len() >= 2, "the run refreshed: {tokens:?}");
+    ws.engine.failure_slots().writes_drained().await;
+    let slots = ws.engine.failure_slots();
+    slots.read(&addr).context("a recorded failure")?;
+    let slot_log = std::fs::read_to_string(slots.slot_dir(&addr).join("log.txt"))?;
+    assert_scrubbed("failure slot log", &slot_log, &tokens);
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &addr)?
+        .context("a recorded failure")?;
+    let json = serde_json::to_string(&view)?;
+    for t in &tokens {
+        assert!(!json.contains(t.as_str()), "{t} in inspect failure --json");
+    }
+    for t in &tokens {
+        assert!(!failed.boxes.contains(t.as_str()), "{t} in the failure box");
+    }
+    Ok(())
+}
+
 /// R-I5, O-R8: a target source cannot be re-run mid-run. The timer reports
 /// `cannot_refresh{target_source}` once and stops trying: one event, and
 /// the producer ran once.
