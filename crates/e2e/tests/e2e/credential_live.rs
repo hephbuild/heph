@@ -1,7 +1,7 @@
 //! A run's live credential end to end (refresh-ahead R-I5, R-I13, R-D10):
 //! the refresh re-runs the source the host chose from the def kept at the
 //! first fetch, a source with credentials of its own through the bounded
-//! nested path under the chain keys it was acquired with, a target source
+//! nested path under its first fetch's chain keys, a target source
 //! never; and a helper call shares the one CLI run of the refresh in flight,
 //! rewriting the run's files as any refresh does.
 //!
@@ -699,9 +699,9 @@ target(name = "c", driver = "auth.credential",
         "a busy is not remembered: {outcome:?}"
     );
     assert_eq!(token(&live.held().material), "c");
-    // `p` ran again (twice, today: the command's presentation acquires it
-    // a second time under `c`'s chain keys), `c` once.
-    assert!(runs_lines(&ran_p) > 1, "{}", runs_lines(&ran_p));
+    // `p` ran once more, for the refresh's nested acquire (the command's
+    // presentation is that same fetch), `c` once.
+    assert_eq!(runs_lines(&ran_p), 2);
     assert_eq!(runs_lines(&ran_c), 1);
     Ok(())
 }
@@ -840,11 +840,12 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl =
 
 /// R-I5 with the chain keys (`a_nested_helper_presentation_refreshes_under_its_chain_keys`,
 /// end to end): a credential presented through a helper to another
-/// credential's command was acquired under that command's chain keys, and
-/// its refresh re-runs under the same keys, so it replaces the entry it
-/// was served from rather than writing one under the root chain's key.
+/// credential's command is the one its first fetch acquired, under the keys
+/// of the command's credentials before it (`b0`'s), and its refresh re-runs
+/// under those same keys, so it replaces the one entry it was served from
+/// rather than writing one under the root chain's key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() -> anyhow::Result<()> {
+async fn a_nested_helper_presentation_refreshes_under_its_first_fetch_key() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let root = ws.dir.path().to_path_buf();
     let (counter, fresh, go, helper) = (
@@ -865,13 +866,18 @@ async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() -> anyhow
     ws.write_build_file(
         "auth",
         &format!(
-            r#"target(name = "c", driver = "auth.credential",
+            r#"target(name = "b0", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"b0\"}}'"],
+                                 fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"B0": "${{token}}"}}}})
+target(name = "c", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "{inner}"], fields = {{"token": "token"}},
                                  expires = "exp")],
        present = heph.auth.git(["{HOST}"]))
 target(name = "o", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "{outer}"], fields = {{"token": "token"}},
-                                 credentials = ["{CRED}"])],
+                                 credentials = ["//auth:b0", "{CRED}"])],
        ttl = "10m",
        present = {{"env": {{"O": "${{token}}"}}}})
 "#,
@@ -887,9 +893,9 @@ target(name = "o", driver = "auth.credential",
             .await
     });
     let (socket, token_arg) = helper_args(&wait_for(&helper).await?)?;
-    // `c` was acquired twice: under the root chain for `o`'s key (`t1`), then
-    // for the presentation to `o`'s command, under `o`'s chain keys (`t2`).
-    // The helper serves the second.
+    // `c` was acquired once, under `b0`'s key, for `o`'s key (`t1`); the
+    // presentation to `o`'s command is that same fetch, and the helper
+    // serves it.
     let before = entries_of(&ws, CRED)?;
     let key_of = |entries: &[(String, String, u64)], t: &str| {
         entries
@@ -897,10 +903,11 @@ target(name = "o", driver = "auth.credential",
             .find(|(_, tok, _)| tok == t)
             .map(|(k, _, _)| k.clone())
     };
-    let (Some(root_key), Some(nested_key)) = (key_of(&before, "t1"), key_of(&before, "t2")) else {
-        panic!("one entry per chain: {before:?}");
+    let Some(first_fetch_key) = key_of(&before, "t1") else {
+        panic!("the first fetch's entry: {before:?}");
     };
-    assert_eq!(before.len(), 2, "{before:?}");
+    assert_eq!(before.len(), 1, "one fetch, one entry: {before:?}");
+    assert_eq!(runs(&counter), 1, "the presentation ran no second fetch");
     let lapse = before
         .iter()
         .map(|(_, _, exp)| *exp)
@@ -910,14 +917,14 @@ target(name = "o", driver = "auth.credential",
     std::fs::write(&fresh, "")?;
 
     let served = tokio::time::timeout(BOUND, ask_git(socket, token_arg)).await??;
-    assert_eq!(served, "t3", "the helper serves a refresh");
-    assert_eq!(runs(&counter), 3, "one source run for the refresh");
+    assert_eq!(served, "t2", "the helper serves a refresh");
+    assert_eq!(runs(&counter), 2, "one source run for the refresh");
     let after = entries_of(&ws, CRED)?;
     assert_eq!(
-        (key_of(&after, "t1"), key_of(&after, "t3"), after.len()),
-        (Some(root_key), Some(nested_key), 2),
-        "the refresh replaced the entry under the chain keys it was served from, and left the \
-         root chain's alone: {after:?}"
+        (key_of(&after, "t2"), after.len()),
+        (Some(first_fetch_key), 1),
+        "the refresh replaced the entry under the first-fetch key it was served from, and \
+         wrote none under the root chain's: {after:?}"
     );
 
     std::fs::write(&go, "")?;
