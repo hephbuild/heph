@@ -2669,6 +2669,10 @@ pub(crate) fn local_manifest_from_remote(remote: &RemoteManifest, hashin: &str) 
 }
 
 #[cfg(test)]
+#[path = "remote_cache_golden.rs"]
+mod golden;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use hconfig::DEFAULT_CACHE_CONCURRENCY;
