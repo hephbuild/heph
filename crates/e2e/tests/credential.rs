@@ -1313,7 +1313,6 @@ async fn an_id_token_without_exp_is_a_snapshot_and_says_so() -> anyhow::Result<(
 /// endpoint mints a JWT living 90s, numbered, per request; the target waits
 /// for the file to change, bounded, and writes both tokens out.
 #[tokio::test]
-#[ignore = "needs the refresh-ahead run task (refresh-ahead U7); U7 un-ignores it"]
 async fn id_token_with_exp_refreshes_the_web_identity_file() -> anyhow::Result<()> {
     let _job_env = ACTIONS_JOB.lock().await;
     let minted = Arc::new(std::sync::atomic::AtomicU64::new(0));
