@@ -984,8 +984,8 @@ session and carried on the target's `heph run --json` entry as
 `credential_refresh` (see `docs/JSON_OUTPUT.md`). It names the credential, the
 consumer, the files, `via` (`file`: the run's task; `helper`: a tool that
 called back; `env`: an environment variable holding a snapshot, on its
-`snapshot_only` event), `from` (`source` or `store`, when it refreshed), the old and new
-expiry, the attempt and the next one planned. Its `outcome.kind` is one of:
+`snapshot_only` event), `from` (`source` or `store`, when it refreshed), the
+old and new expiry, the attempt and the next one planned. Its `outcome.kind` is one of:
 
 | `kind` | Meaning |
 |---|---|
@@ -1045,8 +1045,8 @@ reads it once is not visible to it.
   terminal and the session recording: a refreshed token the target itself
   prints there is not scrubbed. Its failure scrub still learns every
   refreshed token.
-- **R-E7. A token more than four refreshes old leaves the live redaction
-  sets.** Each set keeps, per credential, the current token and the previous
+- **A token more than four refreshes old leaves the live redaction sets.**
+  Each set keeps, per credential, the current token and the previous
   four. A value the target was handed when it started stays scrubbed for as
   long as any credential of the run still holds it: an environment variable's
   snapshot keeps its token scrubbed even after another credential handed the
