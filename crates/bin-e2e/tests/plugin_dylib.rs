@@ -1147,6 +1147,33 @@ fn shipped_devenv_cdylib_loads_and_registers_its_driver() {
     );
 }
 
+/// The cloud cdylibs (credential presenters, and the `s3://`/`gs://`/`az://`
+/// cache backends) export no driver, so nothing above reaches them. Each
+/// shipped one maps, passes its ABI check and builds its components when a
+/// workspace configures it, and a target still runs beside it. The backends
+/// themselves are driven across the seam by the cache tests.
+#[test]
+fn shipped_cloud_cdylibs_load() {
+    let dist = Dist::locate();
+    for plugin in ["aws", "gcp", "k8s", "azure"] {
+        let ws = Workspace::new().expect("workspace");
+        let entry = dist.plugin_entry(ws.root(), plugin).expect("plugin entry");
+        ws.config(&format!("{BASE_CONFIG}{entry}"))
+            .expect("write config");
+        ws.write(
+            "pkg/BUILD",
+            "target(name = \"t\", driver = \"bash\", run = \"printf ok > $OUT\", out = \"o\")\n",
+        )
+        .expect("write BUILD");
+        let out = ws.run(&dist, &["run", "//pkg:t"]).expect("run");
+        assert!(
+            out.status.success(),
+            "a workspace configuring the shipped `{plugin}` cdylib must run: {}",
+            describe(&out)
+        );
+    }
+}
+
 /// Load a shipped cdylib under manifest name `name`, with `options` (YAML
 /// lines under `options:`, already indented, or empty).
 fn load_as(ws: &Workspace, dist: &Dist, plugin: &str, name: &str, options: &str) {

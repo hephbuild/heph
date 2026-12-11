@@ -511,6 +511,7 @@ jobs:
           PLUGIN_AWS_NAME="heph-aws-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
           PLUGIN_GCP_NAME="heph-gcp-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
           PLUGIN_K8S_NAME="heph-k8s-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
+          PLUGIN_AZURE_NAME="heph-azure-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
           PLUGIN_DEVENV_NAME="heph-devenv-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
           # A test fixture for `bin_e2e` (an entrypoint driver behind a real
           # dlopen), NEVER a release asset. Named `test-*`, not `heph-*`, so
@@ -537,6 +538,7 @@ jobs:
           echo "plugin_aws_name=$PLUGIN_AWS_NAME" >> $GITHUB_OUTPUT
           echo "plugin_gcp_name=$PLUGIN_GCP_NAME" >> $GITHUB_OUTPUT
           echo "plugin_k8s_name=$PLUGIN_K8S_NAME" >> $GITHUB_OUTPUT
+          echo "plugin_azure_name=$PLUGIN_AZURE_NAME" >> $GITHUB_OUTPUT
           echo "plugin_devenv_name=$PLUGIN_DEVENV_NAME" >> $GITHUB_OUTPUT
           echo "test_entrypoint_name=$TEST_ENTRYPOINT_NAME" >> $GITHUB_OUTPUT
           echo "bench_bin_name=$BENCH_BIN_NAME" >> $GITHUB_OUTPUT
@@ -571,7 +573,7 @@ jobs:
           # already being compiled for `heph` itself — but its thin-LTO link is
           # not, so it is built only when something will use it (BUILD_BENCH,
           # set on the job).
-          TARGETS="--bin heph --lib -p heph -p plugin-go-cdylib -p plugin-gh-cdylib -p plugin-oci-cdylib -p plugin-aws-cdylib -p plugin-gcp-cdylib -p plugin-k8s-cdylib -p plugin-devenv-cdylib -p plugin-entrypoint-test-cdylib"
+          TARGETS="--bin heph --lib -p heph -p plugin-go-cdylib -p plugin-gh-cdylib -p plugin-oci-cdylib -p plugin-aws-cdylib -p plugin-gcp-cdylib -p plugin-k8s-cdylib -p plugin-azure-cdylib -p plugin-devenv-cdylib -p plugin-entrypoint-test-cdylib"
           if [ "$BUILD_BENCH" = "true" ]; then
             TARGETS="$TARGETS --bin heph-bench -p bench"
           fi
@@ -583,6 +585,7 @@ jobs:
             aws_lib="$OUT/libplugin_aws_cdylib.dylib"
             gcp_lib="$OUT/libplugin_gcp_cdylib.dylib"
             k8s_lib="$OUT/libplugin_k8s_cdylib.dylib"
+            azure_lib="$OUT/libplugin_azure_cdylib.dylib"
             devenv_lib="$OUT/libplugin_devenv_cdylib.dylib"
             test_entrypoint_lib="$OUT/libplugin_entrypoint_test_cdylib.dylib"
             # The nix toolchain hard-links libiconv against its /nix/store path,
@@ -596,6 +599,7 @@ jobs:
             bash scripts/macos-portable.sh "$aws_lib"
             bash scripts/macos-portable.sh "$gcp_lib"
             bash scripts/macos-portable.sh "$k8s_lib"
+            bash scripts/macos-portable.sh "$azure_lib"
             bash scripts/macos-portable.sh "$devenv_lib"
             bash scripts/macos-portable.sh "$test_entrypoint_lib"
           else
@@ -606,10 +610,11 @@ jobs:
             aws_lib="$OUT/libplugin_aws_cdylib.so"
             gcp_lib="$OUT/libplugin_gcp_cdylib.so"
             k8s_lib="$OUT/libplugin_k8s_cdylib.so"
+            azure_lib="$OUT/libplugin_azure_cdylib.so"
             devenv_lib="$OUT/libplugin_devenv_cdylib.so"
             test_entrypoint_lib="$OUT/libplugin_entrypoint_test_cdylib.so"
           fi
-          stamped="$PLUGIN_GO_NAME $PLUGIN_GH_NAME $PLUGIN_OCI_NAME $PLUGIN_AWS_NAME $PLUGIN_GCP_NAME $PLUGIN_K8S_NAME $PLUGIN_DEVENV_NAME $TEST_ENTRYPOINT_NAME"
+          stamped="$PLUGIN_GO_NAME $PLUGIN_GH_NAME $PLUGIN_OCI_NAME $PLUGIN_AWS_NAME $PLUGIN_GCP_NAME $PLUGIN_K8S_NAME $PLUGIN_AZURE_NAME $PLUGIN_DEVENV_NAME $TEST_ENTRYPOINT_NAME"
           if [ "$BUILD_BENCH" = "true" ]; then
             cp "$OUT/heph-bench" $BENCH_BIN_NAME
             stamped="$BENCH_BIN_NAME $stamped"
@@ -620,6 +625,7 @@ jobs:
           cp "$aws_lib" $PLUGIN_AWS_NAME
           cp "$gcp_lib" $PLUGIN_GCP_NAME
           cp "$k8s_lib" $PLUGIN_K8S_NAME
+          cp "$azure_lib" $PLUGIN_AZURE_NAME
           cp "$devenv_lib" $PLUGIN_DEVENV_NAME
           cp "$test_entrypoint_lib" $TEST_ENTRYPOINT_NAME
 
@@ -756,21 +762,24 @@ jobs:
           }
           compress 19 "heph_${OS}_${ARCH}"
           compress 15 "heph_debug_${OS}_${ARCH}"
-          for p in go gh oci aws gcp k8s devenv; do
+          for p in go gh oci aws gcp k8s azure devenv; do
             compress 19 "heph-${p}-plugin_${OS}_${ARCH}.${EXT}"
           done
 
-      # Eleven independent uploads of files already sitting on disk: none reads
+      # Nine independent uploads of files already sitting on disk: none reads
       # another's result, so they go up concurrently rather than one after the
       # other. `parallel:` rather than `background: true` on each, because it
       # waits at the end of the block — which is what keeps the drain step below
       # genuinely last (see its comment). Backgrounded uploads would be free to
       # still be running underneath it.
       #
-      # Eleven is one over the ten-concurrent-background-step cap, so one upload
-      # queues behind another. The aws/gcp/k8s presenter cdylibs are small
-      # enough that the wait is seconds; one artifact per plugin keeps every
-      # artifact named after the file it holds.
+      # GitHub runs at most ten background steps at once, so the block stays at
+      # ten or fewer: the four cloud plugins (aws, gcp, k8s, azure) share one
+      # artifact, `heph-cloud-plugins_<os>_<arch>`, rather than one each. Every
+      # other artifact is named after the file it holds. Nothing downloads an
+      # artifact by name: every consumer takes a pattern with `merge-multiple`
+      # (`heph-*-plugin*_*` in `manifests`, `heph*_<os>_<arch>*` in `bin_e2e`
+      # and perf.yml), so each plugin file lands flat beside the others.
       - parallel:
           - name: Upload artifact
             uses: actions/upload-artifact@v7
@@ -820,32 +829,25 @@ jobs:
                 ${{steps.build.outputs.plugin_oci_name}}
                 ${{steps.build.outputs.plugin_oci_name}}.zst
 
-          - name: Upload aws plugin artifact
+          # One artifact for the four cloud plugins, to stay under the cap
+          # (see above). `if-no-files-found` fires only when every path is
+          # missing. One missing file fails `Publish to the pre-release` below,
+          # which names each file, and `manifests` when it is missing on every
+          # platform (`pluginmanifest` finds no artifact for that plugin).
+          - name: Upload cloud plugin artifacts
             uses: actions/upload-artifact@v7
             with:
-              name: ${{steps.build.outputs.plugin_aws_name}}
+              name: heph-cloud-plugins_${{ matrix.os }}_${{ matrix.arch }}
               if-no-files-found: error
               path: |
                 ${{steps.build.outputs.plugin_aws_name}}
                 ${{steps.build.outputs.plugin_aws_name}}.zst
-
-          - name: Upload gcp plugin artifact
-            uses: actions/upload-artifact@v7
-            with:
-              name: ${{steps.build.outputs.plugin_gcp_name}}
-              if-no-files-found: error
-              path: |
                 ${{steps.build.outputs.plugin_gcp_name}}
                 ${{steps.build.outputs.plugin_gcp_name}}.zst
-
-          - name: Upload k8s plugin artifact
-            uses: actions/upload-artifact@v7
-            with:
-              name: ${{steps.build.outputs.plugin_k8s_name}}
-              if-no-files-found: error
-              path: |
                 ${{steps.build.outputs.plugin_k8s_name}}
                 ${{steps.build.outputs.plugin_k8s_name}}.zst
+                ${{steps.build.outputs.plugin_azure_name}}
+                ${{steps.build.outputs.plugin_azure_name}}.zst
 
           - name: Upload devenv plugin artifact
             uses: actions/upload-artifact@v7
@@ -893,6 +895,7 @@ jobs:
             "heph-aws-plugin_${OS}_${ARCH}.${EXT}" \
             "heph-gcp-plugin_${OS}_${ARCH}.${EXT}" \
             "heph-k8s-plugin_${OS}_${ARCH}.${EXT}" \
+            "heph-azure-plugin_${OS}_${ARCH}.${EXT}" \
             "heph-devenv-plugin_${OS}_${ARCH}.${EXT}"
           do
             files+=("$f" "$f.zst")
@@ -985,11 +988,13 @@ jobs:
 
       # Every plugin cdylib (`heph-<name>-plugin_<os>_<arch>.{so,dylib}`) and
       # its `.zst`, by pattern rather than a list, so a new platform cannot be
-      # silently absent from its manifest.
+      # silently absent from its manifest. `plugin*` so the shared
+      # `heph-cloud-plugins_<os>_<arch>` artifact (aws, gcp, k8s, azure; see
+      # the build job's upload block) matches too.
       - name: Download plugin artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: "heph-*-plugin_*"
+          pattern: "heph-*-plugin*_*"
           path: dist
           merge-multiple: true
 
@@ -1032,9 +1037,10 @@ jobs:
               -out "$GITHUB_WORKSPACE/dist/heph-oci-plugin.json" )
           cat dist/heph-oci-plugin.json
           echo "manifest checksum: $(cat dist/heph-oci-plugin.json.sha256)"
-          # The credential presenter plugins (`aws`, `gcp`, `k8s`): presenters
-          # only, each its own cdylib, same flow.
-          for p in aws gcp k8s; do
+          # The cloud plugins (`aws`, `gcp`, `k8s`, `azure`): credential
+          # presenters and the `s3://`/`gs://`/`az://` remote-cache backends,
+          # each its own cdylib, same flow.
+          for p in aws gcp k8s azure; do
             ( cd tools/pluginmanifest && go run . -name "$p" -version "$VERSION" \
                 -prefix "heph-$p-plugin" -from-dir "$GITHUB_WORKSPACE/dist" -url-base "$BASE" \
                 -out "$GITHUB_WORKSPACE/dist/heph-$p-plugin.json" )
@@ -1074,6 +1080,7 @@ jobs:
             dist/heph-aws-plugin.json dist/heph-aws-plugin.json.sha256 \
             dist/heph-gcp-plugin.json dist/heph-gcp-plugin.json.sha256 \
             dist/heph-k8s-plugin.json dist/heph-k8s-plugin.json.sha256 \
+            dist/heph-azure-plugin.json dist/heph-azure-plugin.json.sha256 \
             dist/heph-devenv-plugin.json dist/heph-devenv-plugin.json.sha256 \
             dist/heph-govet_*
           gh release edit "$VERSION" -R "$REPO" \
