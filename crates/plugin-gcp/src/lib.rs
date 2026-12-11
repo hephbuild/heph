@@ -1,9 +1,14 @@
-//! The gcp plugin's credential presenter: GCP executable-sourced
-//! external-account credentials.
+//! The gcp plugin: a credential presenter for GCP executable-sourced
+//! external-account credentials, and the `gs://` remote cache backend
+//! ([`backends`]).
 //!
 //! `heph.auth.gcp(...)` and a `helper` with `dialect = "gcp"` keep their names
 //! (D7): the auth plugin maps the dialect to this presenter, and a workspace
 //! that does not configure the `gcp` plugin is refused at parse, naming it.
+
+mod backend;
+
+pub use backend::{ExternalAccountAdc, GCS_ENV_PREFIX, GcsBackend, backends};
 
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_call, json_line, path_string, require, shell_join,

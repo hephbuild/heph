@@ -5481,10 +5481,15 @@ name = "plugin-gcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "cache-objstore",
  "core",
  "plugin",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]
