@@ -419,18 +419,14 @@ async fn each_outcome_emits_its_typed_event() {
 
     // An environment variable holding expiring material.
     let material = token(&h.clock, "env-secret", Duration::from_secs(60));
-    let mount = hplugin::driver::CredentialMount {
-        addr: addr("env"),
-        env: [("TOKEN".to_string(), "env-secret".to_string())].into(),
-        ..Default::default()
-    };
     warn_env_snapshots(
         &h.rs,
         &addr("consumer"),
-        std::iter::once((&addr("env"), &material)),
-        &[mount],
-        None,
-        h.clock.wall(),
+        std::iter::once(EnvSnapshot {
+            addr: &addr("env"),
+            material: &material,
+            vars: &["TOKEN".to_string()].into(),
+        }),
     );
     let env = h.events();
     assert_eq!(
@@ -439,6 +435,7 @@ async fn each_outcome_emits_its_typed_event() {
             reason: SnapshotOnlyReason::Env
         }]
     );
+    assert_eq!(env[0].via, RefreshVia::Env);
 }
 
 /// R-D12: an attempt's outcome equal to the last one emitted for the
@@ -628,18 +625,14 @@ async fn the_refresh_event_and_warn_carry_no_material() {
     assert!(runs.load(Ordering::SeqCst) >= 2, "refreshed, then failed");
     run.stop();
     let material = token(&h.clock, "sek-env-value", Duration::from_secs(60));
-    let mount = hplugin::driver::CredentialMount {
-        addr: addr("env"),
-        env: [("TOKEN".to_string(), "Bearer sek-env-value".to_string())].into(),
-        ..Default::default()
-    };
     warn_env_snapshots(
         &h.rs,
         &addr("consumer"),
-        std::iter::once((&addr("env"), &material)),
-        &[mount],
-        None,
-        h.clock.wall(),
+        std::iter::once(EnvSnapshot {
+            addr: &addr("env"),
+            material: &material,
+            vars: &["TOKEN".to_string()].into(),
+        }),
     );
 
     let events = h.events();

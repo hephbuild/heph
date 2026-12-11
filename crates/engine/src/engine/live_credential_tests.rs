@@ -159,6 +159,7 @@ async fn present(engine: &Arc<Engine>, logs_dir: &std::path::Path, held: &Acquir
             sandbox.path(),
             &HeldCredentials::for_tests(vec![(rc, held.clone())]),
             None,
+            None,
         )
         .await
         .expect("present");

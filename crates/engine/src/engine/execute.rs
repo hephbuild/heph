@@ -806,20 +806,19 @@ impl Engine {
         // `--keep-failed-sandboxes`. The log is what makes that useful, not
         // the token. Only presented: the material was
         // acquired before the run took any pool (`acquire_credentials`).
+        // An environment variable holding material that expires within the
+        // run is a snapshot, and says so once (R-I9): hence the timeout.
         let (credential_mounts, credential_teardown) = self
-            .present_credentials(rs, addr, &sandbox_dir, &credentials, log.as_ref())
+            .present_credentials(
+                rs,
+                addr,
+                &sandbox_dir,
+                &credentials,
+                log.as_ref(),
+                target.timeout.map(hplugin::driver::Timeout::duration),
+            )
             .await
             .stage(Boundary::Credentials, addr)?;
-        // R-I9: an environment variable holding material that expires
-        // within the run is a snapshot, and says so once.
-        crate::engine::credential_refresh::warn_env_snapshots(
-            rs,
-            addr,
-            credentials.expiring(),
-            &credential_mounts,
-            target.timeout.map(hplugin::driver::Timeout::duration),
-            self.wall_clock.now(),
-        );
         // The log's needles, set before the run so its first byte is
         // scrubbed: the target's whole scrub set, which its recorded failure
         // is scrubbed of too, registered when the material was acquired (I7,

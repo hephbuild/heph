@@ -1348,6 +1348,9 @@ pub enum RefreshVia {
     File,
     /// The run's helper socket, for a tool that called back.
     Helper,
+    /// An environment variable of the run: reported, never refreshed
+    /// (`snapshot_only{env}`).
+    Env,
     /// A value this build does not know, from a newer host.
     #[default]
     #[serde(other)]

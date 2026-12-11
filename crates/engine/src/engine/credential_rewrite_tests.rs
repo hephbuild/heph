@@ -143,7 +143,7 @@ async fn present(
     let rs = engine.new_state();
     let consumer = crate::engine::cache_test_support::addr("consumer");
     let (_mounts, teardown) = engine
-        .present_credentials(&rs, &consumer, sandbox.path(), &held(creds), None)
+        .present_credentials(&rs, &consumer, sandbox.path(), &held(creds), None, None)
         .await
         .expect("present");
     let root = credential_dir(sandbox.path());
@@ -519,4 +519,155 @@ async fn a_rerender_after_teardown_writes_nothing() {
         FilesWritten::Closed
     );
     assert!(!root.exists());
+}
+
+/// A presentation setting `env` (and `files`, when given), each a template.
+fn with_env(env: &[(&str, &str)], files: &[(&str, &str)]) -> Presentation {
+    Presentation {
+        env: env
+            .iter()
+            .map(|(n, t)| (n.to_string(), Deferred::new(*t)))
+            .collect(),
+        ..templated(files)
+    }
+}
+
+/// `{token}`, expiring `secs` from now.
+fn token_for(value: &str, secs: u64) -> Material {
+    Material {
+        expires_at: Some(unix_secs(SystemTime::now()) + secs),
+        ..token(value, false)
+    }
+}
+
+/// Present `creds` to `//pkg:consumer` with the target's `timeout`, and
+/// return the `snapshot_only` events it emitted (R-I9); a qualifying file's
+/// timer emits others.
+async fn snapshot_events(
+    creds: Vec<(ResolvedCredential, Material)>,
+    timeout: Option<std::time::Duration>,
+) -> Vec<hcore::events::CredentialRefreshData> {
+    let (engine, _home) = engine();
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = engine.new_state_with_events(false, Some(tx));
+    let consumer = crate::engine::cache_test_support::addr("consumer");
+    let (_mounts, _teardown) = engine
+        .present_credentials(&rs, &consumer, sandbox.path(), &held(creds), None, timeout)
+        .await
+        .expect("present");
+    let mut out = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if let hcore::events::BuildEventKind::CredentialRefresh(d) = e.kind
+            && matches!(
+                d.outcome,
+                hcore::events::RefreshOutcome::SnapshotOnly { .. }
+            )
+        {
+            out.push(*d);
+        }
+    }
+    out
+}
+
+/// FQ1: an env-only presentation of expiring material keeps nothing and
+/// renders no dummy: there is no file or section to compare, and the
+/// material outlives the snapshot window.
+#[tokio::test(flavor = "current_thread")]
+async fn an_env_only_expiring_credential_renders_no_dummy() {
+    DUMMY_RENDERS.with(|n| n.set(0));
+    let (teardown, _root, _sandbox, _engine, _home) = present(vec![(
+        cred("e", with_env(&[("TOKEN", "${token}")], &[])),
+        token("s3cret-value", true),
+    )])
+    .await;
+    assert!(teardown.files().is_none());
+    assert_eq!(DUMMY_RENDERS.with(std::cell::Cell::get), 0);
+}
+
+/// R-I9: one `snapshot_only{env}` per credential whose environment holds
+/// expiring material, however many of its variables hold it, `via: env`,
+/// and no material in the event.
+#[tokio::test]
+async fn snapshot_only_warns_once_per_credential() {
+    let events = snapshot_events(
+        vec![
+            (
+                cred(
+                    "a",
+                    with_env(&[("TOKEN", "${token}"), ("AUTH", "Bearer ${token}")], &[]),
+                ),
+                token_for("s3cret-value-a", 300),
+            ),
+            (
+                cred("b", with_env(&[("B_TOKEN", "${token}")], &[])),
+                token_for("s3cret-value-b", 300),
+            ),
+        ],
+        None,
+    )
+    .await;
+    let mut credentials: Vec<&str> = events.iter().map(|e| e.credential.as_str()).collect();
+    credentials.sort_unstable();
+    assert_eq!(credentials, ["//auth:a", "//auth:b"], "{events:?}");
+    for e in &events {
+        assert_eq!(
+            e.outcome,
+            hcore::events::RefreshOutcome::SnapshotOnly {
+                reason: hcore::events::SnapshotOnlyReason::Env
+            }
+        );
+        assert_eq!(e.via, hcore::events::RefreshVia::Env);
+        let json = serde_json::to_string(e).expect("serialize");
+        assert!(!json.contains("s3cret"), "material in an event: {json}");
+    }
+}
+
+/// R-I9: silent when the material outlives `max(15 min, timeout)`, and when
+/// no variable's value moves with the material: a literal, even one that
+/// contains the secret's text, is no snapshot.
+#[tokio::test]
+async fn snapshot_only_is_silent_for_long_lived_env_material() {
+    let env = || cred("e", with_env(&[("TOKEN", "${token}")], &[]));
+    // 20 minutes left: outside the 15 minute floor.
+    assert!(
+        snapshot_events(vec![(env(), token_for("s3cret-value", 1200))], None)
+            .await
+            .is_empty()
+    );
+    // The same, with a 30 minute timeout: inside the window.
+    assert_eq!(
+        snapshot_events(
+            vec![(env(), token_for("s3cret-value", 1200))],
+            Some(std::time::Duration::from_secs(1800)),
+        )
+        .await
+        .len(),
+        1
+    );
+    // A timeout under the floor keeps the floor.
+    assert!(
+        snapshot_events(
+            vec![(env(), token_for("s3cret-value", 1200))],
+            Some(std::time::Duration::from_secs(60)),
+        )
+        .await
+        .is_empty()
+    );
+    // Expiring in 5 minutes, but the environment holds no material: the
+    // token is a file, and `REGION` a literal that happens to contain it.
+    assert!(
+        snapshot_events(
+            vec![(
+                cred(
+                    "e",
+                    with_env(&[("REGION", "eu-west-1")], &[("token", "${token}")]),
+                ),
+                token_for("west-1", 300),
+            )],
+            None,
+        )
+        .await
+        .is_empty()
+    );
 }
