@@ -11,7 +11,8 @@
 //! The fixture revision is consistent the way a real one is (each blob's
 //! decoded size is the manifest's, the manifest names the target and `hashin`
 //! it is stored under, one blob is empty), so the checks core adds on what a
-//! backend returns must still accept what N-1 wrote.
+//! backend returns must still accept what N-1 wrote:
+//! [`n_minus_1_objects_read_back`] pulls it through them into a local cache.
 //!
 //! The per-scheme object paths are computed with no network: building a store
 //! client opens no connection.
@@ -195,8 +196,11 @@ fn object_names_are_byte_identical_across_versions() {
     }
 }
 
-/// `zstd` of `hello`, as N-1 stored it: the remote keeps blobs verbatim.
-const OUT_ZST: &str = "28b52ffd200529000068656c6c6f";
+/// `hello` as N-1's zstd writer stored it (`cache_codec` at 04424474a, its
+/// test `encode`): one checksummed frame, then the seek table's skippable
+/// frame. The remote keeps blobs verbatim, so this is the object's bytes.
+const OUT_ZST: &str =
+    "28b52ffd240529000068656c6c6fa36d9f885e2a4d181100000012000000050000000100000000b1ea928f";
 
 /// The fixture revision's manifest, borsh, as N-1 wrote it.
 const MANIFEST: &str = "05000000322e302e30050000002f2f703a74060000006162633132330300000002000000683100000000070000006f75742e7a73740500000000000000000002020000006832040000006c6f6773070000006c6f672e726177000000000000000001010002000000683301000000670600000073662e7261770700000000000000020000";
@@ -277,8 +281,15 @@ fn manifest_bytes_are_byte_identical_across_versions() {
     let decoded: RemoteManifest =
         borsh::from_slice(&hex::decode(MANIFEST).expect("hex")).expect("decode N-1 manifest");
     assert_eq!(borsh::to_vec(&decoded).expect("re-encode"), bytes);
-    // The blob really decodes to the size the manifest records.
-    let out = zstd::decode_all(&hex::decode(OUT_ZST).expect("hex")[..]).expect("decode zstd");
+    // The blob is in the seekable format and really decodes to the size the
+    // manifest records.
+    let stored = hex::decode(OUT_ZST).expect("hex");
+    let decoder = crate::engine::cache_codec::SeekableDecoder::open(Box::new(
+        std::io::Cursor::new(stored.clone()),
+    ))
+    .expect("N-1's blob ends with a seek table");
+    assert_eq!(decoder.decoded_len(), 5);
+    let out = zstd::decode_all(&stored[..]).expect("decode zstd");
     assert_eq!(out, b"hello");
 }
 
@@ -293,6 +304,12 @@ const SCHEME_PATHS: &[(&str, &str)] = &[
     ("gs://bucket", "p/t/abc/manifest-v2.borsh"),
     ("gs://bucket/repo", "repo/p/t/abc/manifest-v2.borsh"),
     ("az://container/repo", "repo/p/t/abc/manifest-v2.borsh"),
+    ("adl://container/repo", "repo/p/t/abc/manifest-v2.borsh"),
+    ("azure://container/repo", "repo/p/t/abc/manifest-v2.borsh"),
+    (
+        "abfs://fs@acct.dfs.core.windows.net/repo",
+        "repo/p/t/abc/manifest-v2.borsh",
+    ),
     (
         "abfss://fs@acct.dfs.core.windows.net/repo",
         "repo/p/t/abc/manifest-v2.borsh",
@@ -336,7 +353,9 @@ fn object_path_under(uri: &str, env: &[(String, String)], key: &str) -> anyhow::
     let path = match scheme {
         "s3" | "s3a" => hplugin_aws::backend::build(&req, None)?.object_path(key),
         "gs" => hplugin_gcp::build(&req, ctx())?.object_path(key),
-        "az" | "abfss" => hplugin_azure::open_backend(&req, ctx())?.object_path(key),
+        "az" | "adl" | "azure" | "abfs" | "abfss" => {
+            hplugin_azure::open_backend(&req, ctx())?.object_path(key)
+        }
         _ => remote_cache_objstore::from_uri_with_env(
             uri,
             4,
@@ -462,26 +481,36 @@ async fn a_put_to_a_memory_cache_writes_n_minus_1_objects() {
     assert_eq!(got, want_objects());
 }
 
-/// N-1's objects, placed in a `file://` cache as N-1 wrote them, are a hit:
-/// the manifest decodes, every blob is present, and each blob reads back
-/// byte for byte, the empty one included.
-#[tokio::test]
-async fn n_minus_1_objects_read_back() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let remote = dir.path().join("remote");
-    for (key, bytes) in fixture_objects() {
+/// `objects`, placed in a `file://` cache as N-1 laid them out, pulled
+/// through [`Engine::pull_remote_blobs`] into a fresh local cache: the path a
+/// remote hit takes, D31's size checks included. Returns whether every blob
+/// was served, the engine, and the local names of the revision's blobs.
+async fn pull_n_minus_1_revision(
+    dir: &Path,
+    objects: &[(&str, Vec<u8>)],
+) -> (bool, Arc<crate::engine::Engine>, Vec<String>) {
+    let remote = dir.join("remote");
+    for (key, bytes) in objects {
         let path = remote.join(key);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(&path, bytes).expect("write object");
     }
     let set = RemoteCacheSet::new(
         &[def("golden", &format!("file://{}", remote.display()))],
-        dir.path().join("home"),
+        dir.join("home"),
     )
     .expect("build set");
+    let mut engine = Arc::new(
+        crate::engine::Engine::new(crate::engine::Config::for_tests(dir.join("engine")))
+            .expect("engine"),
+    );
+    Arc::get_mut(&mut engine)
+        .expect("engine must not be shared yet")
+        .remote_caches = set.into();
     let addr = mk_addr("p", "t", &[]);
     let ctoken = never();
-    let rev = set
+    let rev = engine
+        .remote_caches
         .fetch_manifest(&ctoken, &addr, "abc123")
         .await
         .expect("fetch manifest")
@@ -497,28 +526,55 @@ async fn n_minus_1_objects_read_back() {
         .map(|a| local_entry_name_of_remote(&a.name))
         .collect();
     assert!(
-        set.blobs_exist(&ctoken, &rev, &addr, "abc123", &local)
+        engine
+            .remote_caches
+            .blobs_exist(&ctoken, &rev, &addr, "abc123", &local)
             .await,
         "every blob N-1 wrote is present"
     );
-    let scratch = dir.path().join("scratch");
-    std::fs::create_dir_all(&scratch).expect("mkdir scratch");
+    let served = engine
+        .pull_remote_blobs(&ctoken, &addr, "abc123", &rev, &local)
+        .await
+        .expect("pull N-1's blobs");
+    (served, engine, local)
+}
+
+/// N-1's objects, placed in a `file://` cache as N-1 wrote them, are a hit:
+/// the manifest decodes, every blob is present, passes the checks a pull
+/// makes (D31: the zstd blob's seek table, each blob's decoded size against
+/// the manifest) and is committed to the local cache byte for byte, the empty
+/// one included.
+#[tokio::test]
+async fn n_minus_1_objects_read_back() {
+    use std::io::Read;
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let objects = fixture_objects();
-    for (name, remote) in local.iter().zip(&rev.manifest.artifacts) {
-        let key = format!("p/t/abc123/{}", remote.name);
+    let (served, engine, local) = pull_n_minus_1_revision(dir.path(), &objects).await;
+    assert!(served, "every blob N-1 wrote passes the pull's checks");
+    let addr = mk_addr("p", "t", &[]);
+    for name in &local {
+        // `exists`, not `exists_committed`: the local cache writes behind, and
+        // this waits for the pull's commit to land.
+        assert!(
+            engine
+                .local_cache
+                .exists(&addr, "abc123", name)
+                .expect("local exists"),
+            "{name} is committed to the local cache"
+        );
+        let key = format!("p/t/abc123/{}", remote_entry_name(name));
         let (_, want) = objects
             .iter()
             .find(|(k, _)| *k == key)
             .unwrap_or_else(|| panic!("{key} is a fixture object"));
-        let temp = set
-            .fetch_blob(&ctoken, &rev, &addr, "abc123", name, &scratch)
-            .await
-            .expect("fetch blob")
-            .unwrap_or_else(|| panic!("blob {name} served"));
-        assert_eq!(
-            &std::fs::read(temp.path()).expect("read temp"),
-            want,
-            "{key}"
-        );
+        let mut got = Vec::new();
+        engine
+            .local_cache
+            .reader(&addr, "abc123", name)
+            .expect("local reader")
+            .reader
+            .read_to_end(&mut got)
+            .expect("read local blob");
+        assert_eq!(&got, want, "{key} is stored verbatim");
     }
 }
