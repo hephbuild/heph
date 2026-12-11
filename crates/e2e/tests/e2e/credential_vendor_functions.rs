@@ -155,6 +155,27 @@ async fn gcp_access_token_reads_the_token_and_its_reported_expiry() -> anyhow::R
     Ok(())
 }
 
+/// `heph.gcp.token_env()` presents the access token as a file named by
+/// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` and as `GOOGLE_OAUTH_ACCESS_TOKEN`, both
+/// the token `heph.gcp.access_token` acquired.
+#[tokio::test]
+async fn gcp_token_env_presents_the_token_file_and_the_variable() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_fake_cli(
+        &ws,
+        "gcloud",
+        "config config-helper --format=json",
+        r#"{"credential":{"access_token":"ya29.fake","token_expiry":"2099-01-01T00:00:00Z"}}"#,
+    );
+    write_credential(
+        &ws,
+        r#"heph.gcp.access_token(tool = "//tools:gcloud", present = heph.gcp.token_env())"#,
+        r#"\"$(cat \"$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE\"):$GOOGLE_OAUTH_ACCESS_TOKEN\""#,
+    );
+    assert_eq!(consumer_output(&ws).await?, "ya29.fake:ya29.fake");
+    Ok(())
+}
+
 /// D3: a vendor function exists only once its plugin is configured, and the
 /// refusal says where the entry goes.
 #[tokio::test]
