@@ -363,20 +363,25 @@ impl PoolValue {
 
 /// One resolved named remote cache: `caches: { name: { uri, read, write } }`.
 ///
-/// `uri` selects the backend by scheme — `s3://bucket/prefix`,
-/// `gs://bucket/prefix` (credentials come from the environment, e.g.
-/// `AWS_ACCESS_KEY_ID` / `GOOGLE_SERVICE_ACCOUNT`), plus `memory://` and
-/// `file://` for tests/local use. `read`/`write` gate whether the cache is
+/// `uri` selects the backend by scheme. The core serves `http(s)://`, plus
+/// `memory://` and `file://` for tests/local use; every other scheme is served
+/// by the plugin backend that declares it (`s3://bucket/prefix` by `aws`,
+/// `gs://` by `gcp`, `az://` and its aliases by `azure`), which must be listed
+/// under `plugins:`. Parsing never checks that: a scheme no plugin declares
+/// fails when the engine starts. `read`/`write` gate whether the cache is
 /// consulted on lookups and pushed to on writes; both default to `true`.
 ///
+/// A cloud backend reads its credentials from the environment (e.g.
+/// `AWS_ACCESS_KEY_ID` / `GOOGLE_SERVICE_ACCOUNT`), in the plugin, not here.
 /// When the ambient cloud environment belongs to something other than the cache
 /// — an `s3://` cache in Cloudflare R2 on a machine whose `AWS_ACCESS_KEY_ID` is
 /// a real AWS key the build itself needs — the credentials can come from heph's
-/// own namespaces instead: `HEPH_S3_*` / `HEPH_GCS_*` / `HEPH_AZURE_*` /
-/// `HEPH_HTTP_*` for every cache of that kind, or `HEPH_CACHE_<NAME>_*` for this
-/// one cache alone, where `<NAME>` is its key here uppercased with everything a
-/// shell cannot spell flattened to `_`. Two caches of the same kind in two
-/// different accounts is what the second form is for.
+/// own namespaces instead: `HEPH_S3_*` / `HEPH_GCS_*` / `HEPH_AZURE_*` (read by
+/// that scheme's plugin) / `HEPH_HTTP_*` for every cache of that kind, or
+/// `HEPH_CACHE_<NAME>_*` for this one cache alone, where `<NAME>` is its key
+/// here uppercased with everything a shell cannot spell flattened to `_`. Two
+/// caches of the same kind in two different accounts is what the second form is
+/// for.
 ///
 /// The most specific namespace that says anything configures the store, alone:
 /// the sources never merge, so a leftover `AWS_SESSION_TOKEN` cannot ride along
