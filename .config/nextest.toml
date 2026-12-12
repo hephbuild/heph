@@ -23,7 +23,11 @@ failure-output = "immediate-final"
 # sandbox roots: 525s when it passed, killed at 600s on a slower runner (the
 # same code). Sharing a cache between the homes would make the second std a hit,
 # so the test would no longer prove the compile outputs are root-independent.
-# It gets 20 minutes; its `go_e2e` shard job allows 30.
+# It now builds the two homes side by side and only the runtime's std closure
+# (75s -> 42s locally), which should bring it well under 10 minutes; the
+# override stays as margin for a slow runner, since the whole `go_e2e` shard
+# swings 1.3-1.6x between runs of the same code. It gets 20 minutes; its
+# `go_e2e` shard job allows 30.
 [[profile.ci.overrides]]
 filter = 'package(plugingo-e2e) & binary(build) & test(=link_is_byte_identical_across_sandbox_roots)'
 slow-timeout = { period = "120s", terminate-after = 10 }

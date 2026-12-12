@@ -284,16 +284,36 @@ async fn link_stamps_runtime_read_version_without_relinking() -> anyhow::Result<
 /// `runtime.defaultGOROOT`, and on macOS the Mach-O UUID and code signature
 /// followed from it. The link now runs the linker with `GOROOT=`, as
 /// `go build -trimpath` does.
+///
+/// Each home compiles the hermetic std from source, and has to: a cache shared
+/// between them would make the second std a hit and stop proving the compile
+/// outputs are root-independent. So `main` imports only `runtime`, and the std
+/// it compiles is the runtime's closure (~30 packages) rather than `fmt`'s
+/// (~60). Everything the original failure involved is in that closure:
+/// `runtime.defaultGOROOT`, the `$GOROOT/` file names of the std's compile,
+/// and on macOS the Mach-O UUID and signature over the whole binary. The binary
+/// is compared, never run, so it does not need `fmt` to print its stamp.
+///
+/// The import is explicit because the link's closure follows import edges
+/// only: `go build` adds `runtime` to every link itself, this provider does
+/// not, so a `main` importing nothing fails with "cannot find runtime".
 #[tokio::test]
 async fn link_is_byte_identical_across_sandbox_roots() -> anyhow::Result<()> {
     require_go!();
-    let mut bins = Vec::new();
-    for _ in 0..2 {
+    let workspace = || -> anyhow::Result<Workspace> {
         let dir = hcore::fsutil::tempdir()?;
         write_stamp_fixture(dir.path(), "1.0.0", "${read://infra:version}")?;
-        let ws = make_workspace_hermetic(dir)?;
-        bins.push(artifact_bytes(&*ws.run(BUILD).await?));
-    }
+        std::fs::write(
+            dir.path().join("app/main.go"),
+            "package main\n\nimport _ \"runtime\"\n\nvar version string\n\nfunc main() { println(version) }\n",
+        )?;
+        make_workspace_hermetic(dir)
+    };
+    let (a, b) = (workspace()?, workspace()?);
+    // Side by side: each home's std is a chain of compiles that leaves cores
+    // idle, and on a CI shard this test runs last, after its neighbours are done.
+    let (ra, rb) = tokio::try_join!(a.run(BUILD), b.run(BUILD))?;
+    let bins = [artifact_bytes(&ra), artifact_bytes(&rb)];
     assert!(!bins[0].is_empty(), "the link produced a binary");
     assert!(
         bins[0] == bins[1],
