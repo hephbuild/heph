@@ -14,7 +14,7 @@ You own the boundaries that outlive a single binary: data written to disk, bytes
 
 1. **Plugin ABI** (`crates/plugin-abi`, cdylib/shm/wasm transports) — struct layout, function signatures, `ABI_SEMVER`, callback contracts. Loaded at runtime by a separately-compiled artifact. A mismatch is UB or an abort, not an error message.
 2. **On-disk cache format** (`<home>/cache/`, `.heph/cache/` by default) — manifests, artifact layout, revision keys, index files. Read by binaries older and newer than the writer.
-3. **Remote cache wire format** — object layout, key scheme, manifest schema. Shared across a whole team running mixed versions, and across CI.
+3. **Remote cache wire format** — object layout, key scheme, manifest schema. Shared across a whole team running mixed versions, and across CI. The layout and manifest bytes stay in core even where a plugin backend (`aws`, `gcp`, `azure`) moves them; `remote_cache_golden.rs` holds every scheme to bytes an older heph wrote. A backend's declaration (schemes, accepted material kinds, telemetry `kind_label`) crosses the plugin ABI.
 4. **Protobuf** (`proto/`) — field numbers, types, required-ness, enum values, message nesting.
 5. **BUILD-file API** — Starlark builtins, target rule names, argument names and positions, defaults. Users' files are already written against these.
 6. **CLI surface** — command names, flag names, exit codes, `--json` output schema. Scripts and autonomous agents depend on all four.

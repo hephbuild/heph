@@ -18,8 +18,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::commands::{GlobalOptions, bootstrap};
-use crate::engine::Engine;
 use crate::engine::request_state::RequestState;
+use crate::engine::{Engine, MissingBackend};
 use crate::tui::{self, App, AppContext, LogSink};
 
 /// `-D` / `--dashboard`, flattened into the args of every command that shows
@@ -156,8 +156,75 @@ where
     F: FnOnce(Arc<Engine>, Arc<RequestState>, AppContext) -> Fut + Send + 'static,
     Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    run_engine_command_out_with(
+        MissingBackend::Fail,
+        label,
+        sink,
+        session,
+        global,
+        out,
+        dashboard,
+        body,
+    )
+    .await
+}
+
+/// [`run_engine_command_out`] for a command that uses no remote cache
+/// (`heph query`, the graph `inspect`s): a cache whose backend plugin is
+/// missing is left out with a warning instead of refusing to start (D23),
+/// as `heph auth` does through [`bootstrap::new_lenient_engine`].
+pub(crate) async fn run_lenient_engine_command_out<F, Fut>(
+    label: impl Into<String>,
+    sink: LogSink,
+    session: &Arc<SessionSlot>,
+    global: &GlobalOptions,
+    out: &impl output::OutputFlags,
+    dashboard: bool,
+    body: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(Arc<Engine>, Arc<RequestState>, AppContext) -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    run_engine_command_out_with(
+        MissingBackend::Skip,
+        label,
+        sink,
+        session,
+        global,
+        out,
+        dashboard,
+        body,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run_engine_command_out's arguments plus the missing-backend mode"
+)]
+async fn run_engine_command_out_with<F, Fut>(
+    missing: MissingBackend,
+    label: impl Into<String>,
+    sink: LogSink,
+    session: &Arc<SessionSlot>,
+    global: &GlobalOptions,
+    out: &impl output::OutputFlags,
+    dashboard: bool,
+    body: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(Arc<Engine>, Arc<RequestState>, AppContext) -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
     let (no_tui, json) = (global.no_tui, out.enabled());
-    engine_command(
+    let engine = match missing {
+        MissingBackend::Fail => bootstrap::new_engine(global, session)?,
+        MissingBackend::Skip => bootstrap::new_lenient_engine(global, session)?,
+    };
+    bootstrap::cancel_on_term_and_hup(&engine.1);
+    engine_command_on(
+        engine,
         label,
         sink,
         session,
@@ -175,42 +242,14 @@ fn unless_json(decide: impl FnOnce() -> bool, json: bool) -> impl FnOnce() -> bo
     move || decide() && !json
 }
 
-/// The engine, then the TUI decision (`interactive`, made once the engine is
-/// up), then `body` under [`run_progress_app`].
-async fn engine_command<F, Fut>(
-    label: impl Into<String>,
-    sink: LogSink,
-    session: &Arc<SessionSlot>,
-    global: &GlobalOptions,
-    dashboard: bool,
-    interactive: impl FnOnce() -> bool,
-    body: F,
-) -> anyhow::Result<()>
-where
-    F: FnOnce(Arc<Engine>, Arc<RequestState>, AppContext) -> Fut + Send + 'static,
-    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
-{
-    let engine = bootstrap::new_engine(global, session)?;
-    bootstrap::cancel_on_term_and_hup(&engine.1);
-    engine_command_on(
-        engine,
-        label,
-        sink,
-        session,
-        global,
-        dashboard,
-        interactive,
-        body,
-    )
-    .await
-}
-
-/// [`engine_command`] past building the engine: the seam a test drives with an
-/// engine of its own, since `bootstrap::new_engine` reads the workspace the
-/// process's cwd is in.
+/// An engine command past building the engine (strict or lenient about a
+/// missing cache backend, as the command chose): the TUI decision
+/// (`interactive`, made once the engine is up), then `body` under
+/// [`run_progress_app`]. The seam a test drives with an engine of its own,
+/// since `bootstrap::new_engine` reads the workspace the process's cwd is in.
 #[expect(
     clippy::too_many_arguments,
-    reason = "engine_command's arguments plus the engine it built"
+    reason = "a command's arguments plus the engine it built"
 )]
 async fn engine_command_on<F, Fut>(
     (engine, shutdown): (Arc<Engine>, hcore::shutdown::ShutdownTrigger),

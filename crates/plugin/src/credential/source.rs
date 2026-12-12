@@ -62,6 +62,52 @@ impl MaterialKind {
         }
     }
 
+    /// `aws` material's access key id, under each spelling it is accepted
+    /// under, canonical first: `AccessKeyId` is the AWS CLI's. A plugin that
+    /// reads `aws` material reads these, so it accepts exactly what
+    /// [`check`](Self::check) let through.
+    pub const AWS_ACCESS_KEY_ID: &'static [&'static str] = &["access_key_id", "AccessKeyId"];
+    /// `aws` material's secret access key; see [`Self::AWS_ACCESS_KEY_ID`].
+    pub const AWS_SECRET_ACCESS_KEY: &'static [&'static str] =
+        &["secret_access_key", "SecretAccessKey"];
+    /// `aws` material's optional session token; see
+    /// [`Self::AWS_ACCESS_KEY_ID`].
+    pub const AWS_SESSION_TOKEN: &'static [&'static str] = &["session_token", "SessionToken"];
+
+    /// The fields material of this kind must hold, each with the spellings
+    /// it is accepted under, canonical first. `Files` names files instead.
+    pub fn required(self) -> &'static [&'static [&'static str]] {
+        match self {
+            Self::Aws => &[Self::AWS_ACCESS_KEY_ID, Self::AWS_SECRET_ACCESS_KEY],
+            Self::Bearer => &[&["token"]],
+            Self::IdToken => &[&["id_token"]],
+            Self::Basic => &[&["username"], &["password"]],
+            Self::Files => &[],
+        }
+    }
+
+    /// Whether `material` is of this kind: it holds every
+    /// [`required`](Self::required) field under one of its spellings, or, for
+    /// `Files`, at least one file. `Err` names the first field it lacks, by
+    /// its canonical spelling (`files` for `Files`).
+    pub fn check(self, material: &crate::credential::Material) -> Result<(), &'static str> {
+        if self == Self::Files {
+            return if material.files.is_empty() {
+                Err("files")
+            } else {
+                Ok(())
+            };
+        }
+        match self
+            .required()
+            .iter()
+            .find(|spellings| material.field(spellings).is_none())
+        {
+            Some(spellings) => Err(spellings.first().copied().unwrap_or_default()),
+            None => Ok(()),
+        }
+    }
+
     /// The kind a set of field names is structurally, when exactly one fits
     /// (D4: a legacy undeclared source is typed from its fields).
     pub fn infer(fields: &BTreeSet<String>) -> Option<MaterialKind> {
@@ -374,6 +420,34 @@ mod tests {
         );
         assert_eq!(MaterialKind::infer(&set(&["token", "id_token"])), None);
         assert_eq!(MaterialKind::infer(&set(&["value"])), None);
+    }
+
+    /// Each kind's check: every required field under one of its spellings,
+    /// and the first missing one named canonically.
+    #[test]
+    fn a_kind_check_names_the_first_missing_field() {
+        let m = |pairs: &[(&str, &str)]| crate::credential::Material {
+            fields: pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        let pair = m(&[("access_key_id", "a"), ("secret_access_key", "s")]);
+        let pascal = m(&[("AccessKeyId", "a"), ("SecretAccessKey", "s")]);
+        assert_eq!(MaterialKind::Aws.check(&pair), Ok(()));
+        assert_eq!(MaterialKind::Aws.check(&pascal), Ok(()));
+        assert_eq!(
+            MaterialKind::Aws.check(&m(&[("access_key_id", "a")])),
+            Err("secret_access_key")
+        );
+        assert_eq!(MaterialKind::Bearer.check(&pair), Err("token"));
+        assert_eq!(MaterialKind::Bearer.check(&m(&[("token", "t")])), Ok(()));
+        assert_eq!(
+            MaterialKind::Basic.check(&m(&[("username", "u")])),
+            Err("password")
+        );
+        assert_eq!(MaterialKind::Files.check(&pair), Err("files"));
     }
 
     #[test]

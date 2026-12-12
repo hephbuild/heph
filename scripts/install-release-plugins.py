@@ -82,7 +82,8 @@ def check_version(version: str, binary: str) -> None:
             f"`{binary}` is a local build ({version}), not a release",
             "its plugins must come from the same tree: run install-go-plugin / "
             "install-devenv-plugin / install-oci-plugin / install-gh-plugin / "
-            "install-aws-plugin / install-gcp-plugin / install-k8s-plugin",
+            "install-aws-plugin / install-gcp-plugin / install-k8s-plugin / "
+            "install-azure-plugin",
             "or install a released binary first, then re-run this",
         )
 

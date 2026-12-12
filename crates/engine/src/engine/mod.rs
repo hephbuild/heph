@@ -7,7 +7,9 @@ pub use engine::Engine;
 pub use engine::EngineFuse;
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::LocalCacheWriteHold;
-pub use engine::{PluginDriver, PluginFactory, PluginInfo, PluginInit, PluginParts};
+pub use engine::{
+    CacheBackendInfo, PluginDriver, PluginFactory, PluginInfo, PluginInit, PluginParts,
+};
 pub mod config;
 pub use config::Config;
 pub use config::ConfigYamlExt;
@@ -28,6 +30,8 @@ pub mod approval;
 pub mod diag;
 pub mod execrunner_host;
 pub use approval::{ApprovalHandler, ApprovalNotice, ApprovalRequest, read_notice_from_store};
+pub(crate) mod cache_backend_registry;
+pub use cache_backend_registry::{DuplicateBackendScheme, MissingBackend, MissingCacheBackend};
 pub mod cache_credential;
 pub mod codegen_lock;
 pub mod credential;
@@ -93,6 +97,7 @@ mod states;
 pub use states::{PackageStates, StatesOptions};
 mod remote_cache_latency;
 mod remote_cache_objstore;
+mod remote_cache_plugin;
 pub use hplugin::provider;
 pub use remote_cache::{CacheLatency, RemoteCacheDef, RemoteCacheSet};
 mod deppath;

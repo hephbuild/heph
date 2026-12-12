@@ -1147,6 +1147,33 @@ fn shipped_devenv_cdylib_loads_and_registers_its_driver() {
     );
 }
 
+/// The cloud cdylibs (credential presenters, and the `s3://`/`gs://`/`az://`
+/// cache backends) export no driver, so nothing above reaches them. Each
+/// shipped one maps, passes its ABI check and builds its components when a
+/// workspace configures it, and a target still runs beside it. The backends
+/// themselves are driven across the seam by the cache tests.
+#[test]
+fn shipped_cloud_cdylibs_load() {
+    let dist = Dist::locate();
+    for plugin in ["aws", "gcp", "k8s", "azure"] {
+        let ws = Workspace::new().expect("workspace");
+        let entry = dist.plugin_entry(ws.root(), plugin).expect("plugin entry");
+        ws.config(&format!("{BASE_CONFIG}{entry}"))
+            .expect("write config");
+        ws.write(
+            "pkg/BUILD",
+            "target(name = \"t\", driver = \"bash\", run = \"printf ok > $OUT\", out = \"o\")\n",
+        )
+        .expect("write BUILD");
+        let out = ws.run(&dist, &["run", "//pkg:t"]).expect("run");
+        assert!(
+            out.status.success(),
+            "a workspace configuring the shipped `{plugin}` cdylib must run: {}",
+            describe(&out)
+        );
+    }
+}
+
 /// Load a shipped cdylib under manifest name `name`, with `options` (YAML
 /// lines under `options:`, already indented, or empty).
 fn load_as(ws: &Workspace, dist: &Dist, plugin: &str, name: &str, options: &str) {
@@ -1620,7 +1647,7 @@ fn cdylib_host_paths_reach_the_manifest() {
 /// ABI before create errors: a create that failed there left `meta` empty,
 /// which this host would read as success, so the minimum (0.22 then, 0.23
 /// since `${runtime_read://}`, 0.24 since attached targets, 0.25 since
-/// credential presenters) refuses it,
+/// credential presenters, 0.26 since cache backends) refuses it,
 /// naming both versions, before calling anything in it.
 #[test]
 fn an_old_cdylib_is_refused_by_the_minimum() {
@@ -1640,24 +1667,24 @@ fn an_old_cdylib_is_refused_by_the_minimum() {
         &String::from_utf8_lossy(&out.stderr),
         &[
             "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.25.0)",
+            ", which loads ^0.26.0)",
         ],
     );
 }
 
-/// **D24: a plugin from the 0.24 lane is refused at load**, naming both
-/// versions. 0.25.0 is the floor since presenters and sources joined
-/// `PluginComponents`, a layout a 0.24 plugin does not have: loaded, its
+/// **D24: a plugin from the 0.25 lane is refused at load**, naming both
+/// versions. 0.26.0 is the floor since cache backends joined
+/// `PluginComponents`, a layout a 0.25 plugin does not have: loaded, its
 /// create's return would be read with the wrong layout.
 #[test]
 fn a_plugin_below_the_abi_floor_is_refused() {
     let dist = Dist::locate();
-    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.24.0")));
+    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.25.1")));
     assert_contains_all(
         &stderr,
         &[
-            "was built against a different heph ABI (plugin 0.24.0; host ",
-            ", which loads ^0.25.0)",
+            "was built against a different heph ABI (plugin 0.25.1; host ",
+            ", which loads ^0.26.0)",
             "rebuild it against this heph",
             &format!("plugin {} was built against", in_message(&ws, &dylib)),
         ],

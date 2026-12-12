@@ -321,6 +321,37 @@ pub fn new_engine(
         BadEnv::Refuse,
         Some(session),
         pluginbuildfile::ShadowedChecks::default(),
+        engine::MissingBackend::Fail,
+    )
+}
+
+/// [`new_engine`] for a command that must work while a remote cache's
+/// backend plugin is missing: one that uses no cache (`heph auth`, `heph
+/// query`, the graph `inspect`s, `heph log`, `heph tool plugins`, the LSP).
+/// Such a cache is left out with a warning instead of refusing to start
+/// (D23). Every other cache is kept, so signing in still fetches tools
+/// through them (D13).
+pub fn new_lenient_engine(
+    global: &super::GlobalOptions,
+    session: &Arc<SessionSlot>,
+) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
+    new_lenient_engine_at(&workspace_root()?, global, Some(session))
+}
+
+/// [`new_lenient_engine`] over the workspace at `root` instead of the one the
+/// cwd resolves to, so a test can build that engine through the same path.
+pub fn new_lenient_engine_at(
+    root: &std::path::Path,
+    global: &super::GlobalOptions,
+    session: Option<&Arc<SessionSlot>>,
+) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
+    new_engine_at(
+        root,
+        global,
+        BadEnv::Refuse,
+        session,
+        pluginbuildfile::ShadowedChecks::default(),
+        engine::MissingBackend::Skip,
     )
 }
 
@@ -351,7 +382,14 @@ pub fn new_validate_engine_at(
     pluginbuildfile::ShadowedChecks,
 )> {
     let shadowed = pluginbuildfile::ShadowedChecks::default();
-    let (engine, trigger) = new_engine_at(root, global, BadEnv::Refuse, session, shadowed.clone())?;
+    let (engine, trigger) = new_engine_at(
+        root,
+        global,
+        BadEnv::Refuse,
+        session,
+        shadowed.clone(),
+        engine::MissingBackend::Fail,
+    )?;
     Ok((engine, trigger, shadowed))
 }
 
@@ -374,6 +412,7 @@ pub fn new_helper_engine() -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigg
         BadEnv::Ignore,
         None,
         pluginbuildfile::ShadowedChecks::default(),
+        engine::MissingBackend::Skip,
     )
 }
 
@@ -481,8 +520,16 @@ fn new_engine_with(
     bad_env: BadEnv,
     session: Option<&Arc<SessionSlot>>,
     shadowed: pluginbuildfile::ShadowedChecks,
+    missing: engine::MissingBackend,
 ) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
-    new_engine_at(&workspace_root()?, global, bad_env, session, shadowed)
+    new_engine_at(
+        &workspace_root()?,
+        global,
+        bad_env,
+        session,
+        shadowed,
+        missing,
+    )
 }
 
 fn new_engine_at(
@@ -491,6 +538,7 @@ fn new_engine_at(
     bad_env: BadEnv,
     session: Option<&Arc<SessionSlot>>,
     shadowed: pluginbuildfile::ShadowedChecks,
+    missing: engine::MissingBackend,
 ) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
     let (file, config) = engine_config(root, global, bad_env, std::env::vars_os())?;
 
@@ -508,14 +556,8 @@ fn new_engine_at(
     }
 
     // Captured before `config` is moved into the engine: the nix driver's state
-    // dir hangs off `home_dir`, and telemetry reports the remote-cache backend
-    // kinds (scheme only — never the URIs).
+    // dir hangs off `home_dir`.
     let home_dir = config.home_dir.clone();
-    let remote_cache_backends: Vec<String> = config
-        .remote_caches
-        .iter()
-        .map(|d| d.backend_kind().to_string())
-        .collect();
 
     let mut e = engine::Engine::new(config)?;
     // Each run's live log becomes a `RunLog` record of the session, so
@@ -549,6 +591,12 @@ fn new_engine_at(
         );
     }
     e.register_plugins(&file.plugins)?;
+    // Every plugin is registered: a remote cache's backend is now known, or
+    // it is missing (D23), fatal or left out as the command chose.
+    e.finish_remote_caches(missing)?;
+    // Telemetry reports the remote-cache backend kinds (a plugin backend's
+    // declared label, never the URIs), known now that every plugin is in.
+    let remote_cache_backends = e.remote_cache_kinds();
 
     // Usage telemetry is a built-in, auto-enabled hook: it folds the build-event
     // stream into the process-global counters the exit reporter flushes to

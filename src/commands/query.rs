@@ -8,7 +8,7 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::meta_json::{self, AttachView, DocView, EndpointView, ParamView};
-use crate::commands::progress_app::run_engine_command_out;
+use crate::commands::progress_app::run_lenient_engine_command_out;
 use crate::commands::run::QUERY_LANG_HELP;
 use crate::commands::utils::{require_named_targets, resolve_matcher};
 use crate::engine::driver::TargetAddr;
@@ -259,7 +259,7 @@ async fn execute_async(
     let m = resolve_matcher(&args.expr, &args.arg1, &args.arg2, &cwp, true)?;
     let candidates = args.candidates;
     let json = args.out.clone();
-    run_engine_command_out(
+    run_lenient_engine_command_out(
         format!("Querying {}", crate::htquery::format(&m)),
         sink,
         session,

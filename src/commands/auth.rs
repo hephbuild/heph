@@ -229,7 +229,7 @@ async fn status(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     let m = credential_matcher(args.matcher.as_deref())?;
-    let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
+    let (engine, shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     let label = format!(
         "Checking credentials in {}",
         args.matcher.as_deref().unwrap_or("//...")
@@ -944,7 +944,7 @@ async fn explain(
 ) -> anyhow::Result<()> {
     let cwp = get_cwp()?;
     let addr = hmodel::htaddr::parse_addr_with_base(&args.addr, &cwp)?;
-    let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
+    let (engine, shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     let label = format!("Explaining {addr}");
     let dashboard = args.dashboard.dashboard;
     run_with_progress_out(
@@ -1168,7 +1168,7 @@ async fn login(
     session: &Arc<SessionSlot>,
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
-    let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
+    let (engine, shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     let label = match &args.addr {
         Some(a) => format!("Signing in to {a}"),
         None => "Signing in".to_string(),
@@ -1386,7 +1386,7 @@ async fn logout(
     session: &Arc<SessionSlot>,
     global: &GlobalOptions,
 ) -> anyhow::Result<()> {
-    let (engine, _shutdown) = bootstrap::new_engine(global, session)?;
+    let (engine, _shutdown) = bootstrap::new_lenient_engine(global, session)?;
     // Both tiers. The process one is empty in a fresh `heph auth logout`, but
     // clearing only the disk would make this command mean something different
     // depending on who called it.

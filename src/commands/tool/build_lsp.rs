@@ -84,7 +84,9 @@ pub fn execute(
         .build()
         .context("building tokio runtime for build-lsp")?;
     let _guard = runtime.enter();
-    let (engine, _shutdown) = bootstrap::new_engine(global, session)?;
+    // An editor's server: a missing cache backend leaves that cache out with
+    // a warning rather than leaving the editor with no server (D23).
+    let (engine, _shutdown) = bootstrap::new_lenient_engine(global, session)?;
     // This workspace's sessions, as editor progress and `heph/sessions`. The
     // LSP's own engine work records none (it does not run under `run_app`).
     let sessions: Option<Arc<dyn crate::pluginbuildfile::LspSessions>> =

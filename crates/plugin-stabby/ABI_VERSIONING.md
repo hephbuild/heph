@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.25.0` = `>=0.25.0, <0.26.0`), compared as semver. A plugin
+   pre-1.0, `^0.26.0` = `>=0.26.0, <0.27.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -241,6 +241,37 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.26.0** (break, layout) — remote cache backends.
+  `PluginComponents` gains `backends` (`NamedBackend`: a
+  `StableCacheBackend` under its local name). Three frozen methods, each a
+  dispatch on a method id: `call`, synchronous, for `BACKEND_DECLARATION`
+  (1, read once at load) and `BACKEND_CLOSE` (2, so the host drops an
+  instance without an executor); `open`, a future taking a
+  `StableBackendContext` that the plugin owns for the instance's life and
+  answering `{id, remedy}`; and `invoke`, a future for the per-instance
+  operations `BACKEND_GET_TO_FILE`, `BACKEND_PUT_FROM_FILE`,
+  `BACKEND_READ_SMALL`, `BACKEND_WRITE_SMALL`, `BACKEND_EXISTS`,
+  `BACKEND_LIST_NAMES` (3–8). The context answers one call,
+  `CONTEXT_MATERIAL` (the cache credential's material as JSON, fetched on
+  the host's runtime), and every call errors once its instance is closed.
+  `open`'s request (`OpenRequest`) carries the host's whole process
+  environment in `env`, its non-UTF-8 pairs left out: a backend reads no
+  environment of its own, so whatever secrets the host's environment holds
+  reach every backend plugin it opens. Every request and reply struct
+  (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
+  as its default, so a field added in a patch decodes at both ends.
+  Requests are serde-JSON of `hplugin::cache_backend::wire`; replies a
+  `backend_wire` envelope: tag 0 and the answer, or tag 1, a 4-byte
+  little-endian failure kind (0 other, 1 refused credential, 2 an operation
+  the host's credential skipped; zero, unknown or missing reads as other)
+  and a `plugin.v1.Error`. A skip goes out as `CONTEXT_MATERIAL`'s failure
+  and comes back on the op's: the host keeps it out of the cache's breaker
+  by that kind alone. A small object
+  crosses as raw bytes: `READ_SMALL`'s answer is a present byte and the
+  bytes, `WRITE_SMALL`'s request a 4-byte header length, the JSON header and
+  the bytes. A layout change to the component bundle, so `MIN_PLUGIN_ABI`
+  rises to 0.26.0 and every plugin is rebuilt — BREAKING for third-party
+  plugins.
 - **0.25.1** (additive patch) — a local cache max age.
   `CacheConfig.max_age_local_ms` (4, `uint64`, optional) is how old a
   target's local cache entry may be and still hit; absent is no max age, a

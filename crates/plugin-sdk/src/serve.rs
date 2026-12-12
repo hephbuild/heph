@@ -69,6 +69,62 @@ fn cdylib_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Worker threads of the [`backend_runtime`]. A backend's work is network IO
+/// on object_store/reqwest, which a worker per core (the [`cdylib_runtime`]
+/// sizing) only padded with idle threads. Measured on an s3 remote hit of
+/// 400 blobs (darwin/arm64, interleaved): 4 workers keep the wall time of
+/// the per-core runtime and save ~2.5% CPU; 2 workers save ~4% CPU but add
+/// ~1.3% wall.
+pub(crate) const BACKEND_WORKERS: usize = 4;
+
+/// Blocking threads of the [`backend_runtime`]: the `tokio::fs` calls that
+/// bracket a transfer (create, buffered write, open) and the resolver's
+/// `getaddrinfo`. Each is short and the host bounds the transfers in flight,
+/// so a small pool queues them briefly instead of growing a thread per call.
+/// Raising it to 64 measured no different.
+pub(crate) const BACKEND_BLOCKING_THREADS: usize = 8;
+
+/// How many backend runtimes this cdylib has built: at most one, however
+/// many caches it opens. Read by a test.
+static BACKEND_RUNTIMES_BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// The runtime every cache backend this cdylib opens runs on, built at the
+/// first `open` and shared by every instance after it. Separate from
+/// [`cdylib_runtime`] so a backend-only plugin (aws, gcp, azure) never pays
+/// for that one's per-core workers and wide blocking pool, and a plugin with
+/// both keeps its drivers' sizing. Each cdylib links its own tokio, so the
+/// three backend plugins cannot share one runtime between them.
+///
+/// A runtime that cannot be built (no thread to spawn) is the call's error,
+/// and a later call tries again.
+fn backend_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    // `OnceLock` has no fallible init: two first calls must not build two.
+    static BUILDING: Mutex<()> = Mutex::new(());
+    if let Some(rt) = RT.get() {
+        return Ok(rt);
+    }
+    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(rt) = RT.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(BACKEND_WORKERS)
+        .max_blocking_threads(BACKEND_BLOCKING_THREADS)
+        .thread_name("heph-plugin-backend")
+        .enable_all()
+        .build()
+        .context("build the cache backends' runtime")?;
+    BACKEND_RUNTIMES_BUILT.fetch_add(1, Ordering::Relaxed);
+    Ok(RT.get_or_init(|| rt))
+}
+
+#[cfg(test)]
+pub(crate) fn backend_runtimes_built() -> u64 {
+    BACKEND_RUNTIMES_BUILT.load(Ordering::Relaxed)
+}
+
 /// The cdylib runtime's handle, for the plugin's own construction code: what
 /// a plugin's memoizers spawn on (`Memoizer::with_tag_task`). Handed to
 /// constructors at `create` time — the plugin never discovers a runtime, and
@@ -146,11 +202,24 @@ where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    spawn_seam_on(cdylib_runtime(), label, method, key, fut, mk_err)
+}
+
+/// [`spawn_seam`] on a chosen runtime.
+fn spawn_seam_on<T, F>(
+    rt: &tokio::runtime::Runtime,
+    label: &Arc<SeamLabel>,
+    method: &'static str,
+    key: String,
+    fut: F,
+    mk_err: fn(String) -> T,
+) -> impl Future<Output = T> + Send + 'static
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
     let task = SeamTask {
-        handle: hcore::hmemoizer::spawn_on_with_cycle_ctx(
-            cdylib_runtime().handle(),
-            seam_panic::guarded(fut),
-        ),
+        handle: hcore::hmemoizer::spawn_on_with_cycle_ctx(rt.handle(), seam_panic::guarded(fut)),
     };
     let label = Arc::clone(label);
     async move {
@@ -180,6 +249,42 @@ where
         async move { crate::credential::source_reply(body.await) },
         |m| crate::credential::source_reply(Err(anyhow::anyhow!(m))),
     )
+    .await
+}
+
+/// A cache backend's `open` or per-instance call on this cdylib's
+/// [`backend_runtime`], its panic the call's error ([`spawn_seam`]). The
+/// body's answer is already the seam reply.
+pub(crate) async fn spawn_backend_call<F>(body: F, name: String, method: &'static str) -> SVec<u8>
+where
+    F: Future<Output = SVec<u8>> + Send + 'static,
+{
+    backend_call_on(backend_runtime(), body, name, method).await
+}
+
+/// [`spawn_backend_call`] on `rt`: a runtime that could not be built is the
+/// call's failure reply.
+async fn backend_call_on<F>(
+    rt: anyhow::Result<&tokio::runtime::Runtime>,
+    body: F,
+    name: String,
+    method: &'static str,
+) -> SVec<u8>
+where
+    F: Future<Output = SVec<u8>> + Send + 'static,
+{
+    let rt = match rt {
+        Ok(rt) => rt,
+        Err(e) => {
+            return crate::backend::failure_reply(
+                &e.context(format!("cache backend `{name}` during {method}")),
+            );
+        }
+    };
+    let label = Arc::new(SeamLabel::new(None, "cache backend", &name));
+    spawn_seam_on(rt, &label, method, String::new(), body, |m| {
+        crate::backend::failure_reply(&anyhow::anyhow!(m))
+    })
     .await
 }
 
@@ -5134,6 +5239,7 @@ mod tests {
             runners: SVec::new(),
             presenters: SVec::new(),
             sources: SVec::new(),
+            backends: SVec::new(),
             meta: SVec::new(),
         };
         let provider: Option<hplugin_stabby::abi::DynProvider> = comps.provider.into();
@@ -7328,5 +7434,42 @@ mod tests {
             Err(GetError::NotFound) => panic!("top get must run the nested body"),
             Ok(_) => panic!("top get returns the marker error"),
         }
+    }
+
+    /// A backend runtime that could not be built is the call's failure
+    /// reply, naming why: never a panic at the seam, which would abort the
+    /// host.
+    #[test]
+    fn a_backend_runtime_that_cannot_be_built_is_the_calls_failure() {
+        use hplugin_stabby::backend_wire::{self, KIND_OTHER, Reply};
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body = {
+            let ran = Arc::clone(&ran);
+            async move {
+                ran.store(true, Ordering::SeqCst);
+                backend_wire::ok(b"{}")
+            }
+        };
+        let out = futures::executor::block_on(backend_call_on(
+            Err(anyhow::anyhow!("no thread to spawn")),
+            body,
+            "store".to_owned(),
+            "open",
+        ));
+        match backend_wire::decode(&out) {
+            Some(Reply::Err { kind, error }) => {
+                assert_eq!(kind, KIND_OTHER);
+                let msg = format!(
+                    "{:#}",
+                    convert::error_from_bytes(error, hplugin::diagnostic::Stage::Run, None, None)
+                );
+                assert!(
+                    msg.contains("no thread to spawn") && msg.contains("`store`"),
+                    "{msg}"
+                );
+            }
+            other => panic!("not a failure: {other:?}"),
+        }
+        assert!(!ran.load(Ordering::SeqCst), "the body never runs");
     }
 }

@@ -46,6 +46,8 @@ pub mod foreground {
 }
 
 #[cfg(feature = "stabby")]
+mod backend;
+#[cfg(feature = "stabby")]
 mod capabilities;
 #[cfg(feature = "stabby")]
 mod create;
@@ -75,6 +77,7 @@ pub mod stabby {
     /// The shared stable-ABI contract (types crossing the cdylib boundary).
     pub use hplugin_stabby::abi;
 
+    pub use crate::backend::{make_dyn_backend, named_backends};
     pub use crate::credential::{
         make_dyn_presenter, make_dyn_source, named_presenters, named_sources,
     };

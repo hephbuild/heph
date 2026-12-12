@@ -2,17 +2,20 @@
 //!
 //! Exports a single stabby `create` entry that hands back the plugin's
 //! credential presenter (`gcp`, executable-sourced external-account
-//! credentials) as an ABI-stable handle, and its BUILD function
-//! (`heph.gcp.access_token`). No provider, no driver, no hook. The host
-//! registers the presenter exactly as a builtin's, under the same declaration
-//! and render checks.
+//! credentials) and its `gs://` remote cache backend (`gcs`) as ABI-stable
+//! handles, and its BUILD function (`heph.gcp.access_token`). No provider, no
+//! driver, no hook. The host registers them exactly as a builtin's, under the
+//! same declaration and render checks.
 //!
-//! The presenter and the function are pure: they read nothing from
-//! [`CreateConfig`] but the plugin's name, spawn nothing and read no
-//! environment.
+//! None of them reads [`CreateConfig`] but the plugin's name, or the
+//! environment at create: the presenter and the function are pure, and the
+//! backend reads the environment the host hands each cache's open. So this
+//! create cannot fail on the host.
 
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{CreateConfig, create_entry, make_plugin_functions, named_presenters};
+use plugin_sdk::stabby::{
+    CreateConfig, create_entry, make_plugin_functions, named_backends, named_presenters,
+};
 
 /// Stable ABI create entry. `#[stabby::export]` emits the type-report symbols the
 /// host's `get_stabbied` checks for ABI compatibility. The plugin's function
@@ -36,6 +39,7 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         presenters: named_presenters(hplugin_gcp::presenters()),
         functions,
         function_handle: function_handle.into(),
+        backends: named_backends(hplugin_gcp::backends()),
         ..PluginComponents::empty()
     })
 }

@@ -151,6 +151,7 @@ fn load_dylib_plugins(
                 runners,
                 presenters,
                 sources,
+                backends,
             } = hplugin_stabby::load_stable::load(
                 dylib,
                 &hplugin_abi::convert::CreateConfig::new(
@@ -178,6 +179,9 @@ fn load_dylib_plugins(
                 // declaration, and every render against it.
                 presenters,
                 sources,
+                // Each behind the host wrapper; dispatched by scheme exactly
+                // as a builtin's.
+                backends,
                 ..Default::default()
             };
             for (_local, drv) in drivers {

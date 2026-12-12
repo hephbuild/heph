@@ -1243,7 +1243,7 @@ fn only_release_promotes_to_mainline() {
 }
 
 /// Every asset family the old single `Pre-release` job published still has an
-/// upload step: the CLI in both flavours, heph-bench, the seven plugin cdylibs,
+/// upload step: the CLI in both flavours, heph-bench, the eight plugin cdylibs,
 /// their manifests and checksums, and heph-govet — which the go plugin
 /// downloads from `releases/download/<version>/heph-govet_<os>_<arch>`.
 #[test]
@@ -1263,7 +1263,7 @@ fn every_release_asset_has_an_uploader() {
         "\"heph-bench_${OS}_${ARCH}\"".to_string(),
         "dist/heph-govet_*".to_string(),
     ];
-    for plugin in ["go", "gh", "oci", "aws", "gcp", "k8s", "devenv"] {
+    for plugin in ["go", "gh", "oci", "aws", "gcp", "k8s", "azure", "devenv"] {
         families.push(format!(
             "\"heph-{plugin}-plugin_${{OS}}_${{ARCH}}.${{EXT}}\""
         ));
@@ -1277,6 +1277,62 @@ fn every_release_asset_has_an_uploader() {
     assert!(
         missing.is_empty(),
         "no `gh release upload` publishes {missing:?}"
+    );
+}
+
+/// GitHub runs at most ten steps of a `parallel:` block at once. An eleventh
+/// queues behind the others, silently. Adding a plugin cdylib is what pushes
+/// the build job's upload block past it, so group uploads instead.
+#[test]
+fn no_parallel_block_exceeds_the_concurrency_cap() {
+    const CAP: usize = 10;
+    let wf = parsed();
+    let mut over = Vec::new();
+    for id in job_ids(&wf) {
+        let Some(seq) = job(&wf, &id)
+            .and_then(|j| j.get("steps"))
+            .and_then(Value::as_sequence)
+        else {
+            continue;
+        };
+        for group in seq
+            .iter()
+            .filter_map(|s| s.get("parallel").and_then(Value::as_sequence))
+        {
+            if group.len() > CAP {
+                over.push(format!("{id}: {} steps", group.len()));
+            }
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "a `parallel:` block runs more than {CAP} steps: {over:?}"
+    );
+}
+
+/// Every plugin cdylib and its `.zst` reaches a workflow artifact, so
+/// `manifests` and `bin_e2e` (which download by pattern) see it.
+#[test]
+fn every_plugin_cdylib_is_uploaded_as_an_artifact() {
+    let wf = parsed();
+    let build = job(&wf, "build").expect("a `build` job");
+    let paths: String = steps(build)
+        .into_iter()
+        .filter(|s| field(s, "uses").starts_with("actions/upload-artifact"))
+        .filter_map(|s| s.get("with").map(|w| field(w, "path")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let missing: Vec<String> = ["go", "gh", "oci", "aws", "gcp", "k8s", "azure", "devenv"]
+        .iter()
+        .flat_map(|p| {
+            let out = format!("${{{{steps.build.outputs.plugin_{p}_name}}}}");
+            [format!("{out}\n"), format!("{out}.zst")]
+        })
+        .filter(|needle| !paths.contains(needle.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no `upload-artifact` step uploads {missing:?}"
     );
 }
 

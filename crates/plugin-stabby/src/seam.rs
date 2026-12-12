@@ -102,6 +102,7 @@ impl PluginComponents {
             runners: SVec::new(),
             presenters: SVec::new(),
             sources: SVec::new(),
+            backends: SVec::new(),
             meta: SVec::new(),
         }
     }

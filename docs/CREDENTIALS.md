@@ -1456,6 +1456,100 @@ caches:
 malformed address fails config load, like a bad `uri`. A profile can set or
 change it like any other cache field.
 
+### Who serves a cache's scheme
+
+heph serves `file://`, `memory://`, `http://` and `https://` itself; no
+plugin may claim one of them. Any other scheme is served by the plugin backend
+that declares it: a plugin listed in `plugins:` registers the URI schemes its
+cache backend serves, and each scheme belongs to one plugin (two plugins
+declaring the same scheme is an error naming both). heph links no cloud
+object store: the cloud schemes are served by the vendor plugins, each a
+cdylib of its own.
+
+| `uri` scheme | Plugin | Release asset |
+|---|---|---|
+| `s3://`, `s3a://` | `aws` | `heph-aws-plugin` |
+| `gs://` | `gcp` | `heph-gcp-plugin` |
+| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | `azure` | `heph-azure-plugin` |
+
+Each asset is built for every supported target (linux/amd64, linux/arm64,
+darwin/arm64) and published with each heph release, with a manifest naming
+all three, `heph-<plugin>-plugin.json`. A workspace with such a cache adds
+that manifest's entry to `plugins:`:
+
+```yaml
+plugins:
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-aws-plugin.json
+caches:
+  shared:
+    uri: s3://bucket/prefix
+```
+
+`heph tool plugins` lists the configured plugins and the schemes each one's
+backends serve (`--json`: `cache_backends[].schemes`).
+
+**A cloud store's own host over `https://` is refused.** These hosts were
+built as the vendor's store before the backends moved into plugins; read as a
+plain HTTP cache they would stop signing, so they are refused when the engine
+starts, with the URI rewritten onto the store's scheme:
+
+| Host | Write it as |
+|---|---|
+| `*.amazonaws.com` (S3, path or virtual-hosted style) | `s3://<bucket>/<path>` |
+| `<account>.r2.cloudflarestorage.com` (Cloudflare R2) | `s3://<bucket>/<path>` with `endpoint: https://<account>.r2.cloudflarestorage.com` |
+| `<account>.blob.core.windows.net`, `<account>.dfs.core.windows.net` | `az://<container>@<host>/<path>` |
+| the Microsoft Fabric hosts (`*.dfs.fabric.microsoft.com`, …) | `az://<workspace>@<host>/<path>` |
+
+and add the scheme's plugin. `https://storage.googleapis.com/…` is not on the
+list: it was a plain HTTP cache before, and still is.
+
+The caches are built once every plugin has registered. A cache whose scheme
+no configured plugin serves stops the command when the engine starts, with no
+flag to skip it; remove the cache from `caches:` to build without it:
+
+```
+remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides)
+```
+
+The commands that use no remote cache leave such a cache out with a warning
+instead, and keep every other cache: `heph query`, every `heph auth` command,
+`heph inspect labels`, `path`, `revdeps`, `file` and `failure`, `heph log`,
+`heph tool plugins` and `heph tool build-lsp`. Every other command that builds
+an engine refuses to start (`heph validate` included). This leniency covers a
+missing plugin only: a cache URI that does not parse, or a cloud host over
+`https://` (above), stops every one of them. The warning:
+
+```
+remote cache `shared` (s3://) skipped: no configured plugin provides s3://
+```
+
+**The plugin opens its store at the cache's first use.** Startup only maps
+each cache to its plugin. The backend reads the cache's URI, `endpoint`,
+`region` and environment when the first remote lookup or write reaches the
+cache, so a configuration the plugin rejects (a malformed bucket, a bad
+region, an `external_account` file on a `gs://` cache) disables that cache
+with a warning at that point, and the build goes on without it, as a failed
+credential does (below). The command does not fail, and a command that never
+touches the cache never sees the problem.
+
+**The environment a backend reads.** The plugin reads the store's settings
+and its ambient credential, not heph's core: `AWS_*` for `aws`, Application
+Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`,
+`GOOGLE_SERVICE_ACCOUNT`) for `gcp`, `AZURE_*` for `azure`, as before. heph's
+own namespaces for a cache whose ambient environment belongs to something
+else are read by the plugin too: `HEPH_S3_*`, `HEPH_GCS_*` and `HEPH_AZURE_*`
+for every cache of that scheme, and `HEPH_CACHE_<NAME>_*` (whose prefix the
+host hands the plugin) for one cache alone. Without the plugin configured,
+none of them is read. The core caches read `HEPH_HTTP_*` and
+`HEPH_CACHE_<NAME>_*` themselves.
+
+A `gs://` cache does not exchange an `external_account` credential file
+(workload identity federation): the `gcp` backend refuses one at its first
+use, pointing here. Name a `credential:` on the cache instead: an
+`auth.credential` whose source yields a GCS access token as bearer material
+(`token`), such as a `heph.auth.oidc(...)` source, or a `heph.auth.exec` of
+`gcloud auth print-access-token`.
+
 **The fetch is lazy.** Nothing is acquired at startup. The credential is
 fetched at the first remote lookup of a target that missed locally, before
 that target takes its write lock, so a credential whose source builds tools
@@ -1490,21 +1584,27 @@ edges, and a second fetch finds the material the first one stored, so the
 credential's command still runs once. A cancelled walk or fetch is not
 remembered, and the next lookup walks or fetches again.
 
-**Which material fits which cache.** The cache's scheme decides which
+**Which material fits which cache.** The backend that serves the cache's
+scheme declares which
 [material kinds](#material-kinds-what-a-source-yields-meets-what-a-presenter-reads)
-its client takes, the same kinds a presenter accepts. A presenter is checked
-against its sources when the declaration is parsed. A cache's scheme lives in
-the config, not in the declaration, so a cache is checked at its first fetch,
-against the material the credential acquired, and on every refresh. The
-fields are read by name, a kind's canonical spelling first:
+it takes, the same kinds a presenter accepts: a plugin backend in its
+declaration, beside its schemes, and heph for the schemes it serves itself.
+A presenter is checked against its sources when the declaration is parsed. A
+cache's scheme lives in the config, not in the declaration, so a cache is
+checked at its first fetch, against the material the credential acquired, and
+on every refresh. The fields are read by name, a kind's canonical spelling
+first. What the shipped backends declare:
 
-| `uri` scheme | Takes | Fields |
-|---|---|---|
-| `s3://`, `s3a://` | aws | `access_key_id` and `secret_access_key` (or `AccessKeyId`, `SecretAccessKey`), optional `session_token` (`SessionToken`) |
-| `gs://` | bearer | `token` |
-| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | bearer | `token` |
-| `http://`, `https://` | bearer or basic | `token`, else `username` and `password` |
-| `file://`, `memory://`, any other | nothing | refused: this kind of cache takes no credential |
+| `uri` scheme | Declared by | Takes | Fields |
+|---|---|---|---|
+| `s3://`, `s3a://` | `aws` plugin | aws | `access_key_id` and `secret_access_key` (or `AccessKeyId`, `SecretAccessKey`), optional `session_token` (`SessionToken`) |
+| `gs://` | `gcp` plugin | bearer | `token` |
+| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | `azure` plugin | bearer | `token` |
+| `http://`, `https://` | heph | bearer or basic | `token`, else `username` and `password` |
+| `file://`, `memory://` | heph | nothing | refused: this kind of cache takes no credential |
+
+A plugin backend that declares no kind takes no credential either, and a
+credential on its cache is refused the same way.
 
 With `credential:` set, the client reads no credential from the environment:
 neither the ambient one (`AWS_ACCESS_KEY_ID`, Application Default

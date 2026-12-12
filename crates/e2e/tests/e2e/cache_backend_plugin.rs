@@ -1,0 +1,321 @@
+//! A remote cache served by a plugin's backend (D16), registered in-process:
+//! the engine dispatches a scheme it does not serve itself to the plugin that
+//! declares it, builds its caches only once every plugin has registered, and
+//! refuses a scheme no plugin provides when it starts (D23).
+
+use crate::common::{buildfile_provider, run_drain};
+use heph::engine::{Config, Engine, HomeDir, PluginParts, RemoteCacheDef};
+use heph::pluginexec;
+use hplugin::cache_backend::{
+    BackendContext, BackendDecl, CacheBackend, CacheBackendFactory, OpenRequest, Opened,
+};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Objects by key, shared by every engine of a test: the remote.
+type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+/// A backend kind serving `blob://` from memory, counting its opens.
+struct BlobFactory {
+    objects: Objects,
+    opened: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl CacheBackendFactory for BlobFactory {
+    fn name(&self) -> &str {
+        "store"
+    }
+
+    fn declaration(&self) -> BackendDecl {
+        BackendDecl {
+            schemes: vec!["blob".into()],
+            kind_label: "blob".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn open(&self, _: Arc<dyn BackendContext>, req: OpenRequest) -> anyhow::Result<Opened> {
+        self.opened.lock().expect("opened").push(req.uri);
+        Ok(Opened {
+            backend: Arc::new(BlobBackend(Arc::clone(&self.objects))),
+            remedy: None,
+        })
+    }
+}
+
+struct BlobBackend(Objects);
+
+impl BlobBackend {
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.0.lock().expect("objects").get(key).cloned()
+    }
+
+    fn put(&self, key: &str, bytes: Vec<u8>) {
+        self.0
+            .lock()
+            .expect("objects")
+            .insert(key.to_owned(), bytes);
+    }
+}
+
+#[async_trait::async_trait]
+impl CacheBackend for BlobBackend {
+    async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+        let Some(bytes) = self.get(key) else {
+            return Ok(None);
+        };
+        tokio::fs::write(dest, &bytes).await?;
+        Ok(Some(bytes.len() as u64))
+    }
+
+    async fn put_from_file(&self, key: &str, src: &Path) -> anyhow::Result<()> {
+        self.put(key, tokio::fs::read(src).await?);
+        Ok(())
+    }
+
+    async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self.get(key))
+    }
+
+    async fn write_small(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.put(key, bytes.to_vec());
+        Ok(())
+    }
+
+    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        Ok(self.get(key).is_some())
+    }
+
+    async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .0
+            .lock()
+            .expect("objects")
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            // An object's name is its key's last segment.
+            .filter_map(|k| k.rsplit('/').next())
+            .map(str::to_owned)
+            .collect())
+    }
+}
+
+const URI: &str = "blob://bucket/heph";
+
+/// An engine over `root` with one read-write cache at [`URI`]. Nothing is
+/// registered yet: the cache's plugin comes after `Engine::new`.
+fn engine_with_blob_cache(root: &Path) -> Engine {
+    let mut e = Engine::new(Config {
+        remote_caches: vec![RemoteCacheDef {
+            name: "shared".into(),
+            uri: URI.into(),
+            read: true,
+            write: true,
+            concurrency: 10,
+            endpoint: None,
+            region: None,
+            credential: None,
+        }],
+        ..Config::for_tests(root)
+    })
+    .expect("engine: the cache's plugin is not needed yet");
+    e.register_provider(|init| buildfile_provider(init.root.to_path_buf(), init))
+        .expect("register buildfile provider");
+    e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))
+        .expect("register bash driver");
+    e
+}
+
+fn register_blob(e: &mut Engine, plugin: &str, objects: &Objects) -> Arc<Mutex<Vec<String>>> {
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let factory = BlobFactory {
+        objects: Arc::clone(objects),
+        opened: Arc::clone(&opened),
+    };
+    e.register_plugin(plugin, |_| {
+        Ok(PluginParts::default().with_backends(vec![Arc::new(factory)]))
+    })
+    .expect("register the backend plugin");
+    opened
+}
+
+fn write_random_target(root: &Path) {
+    std::fs::create_dir_all(root.join("pkg")).expect("mkdir pkg");
+    std::fs::write(
+        root.join("pkg").join("BUILD"),
+        r#"target(name = "t", driver = "bash", run = "echo $RANDOM$RANDOM$RANDOM > $OUT", out = "out.txt")"#,
+    )
+    .expect("write BUILD");
+}
+
+/// The target prints a random value: an unchanged output proves a cache hit.
+/// The cold engine finishes its caches explicitly, as a command does; the warm
+/// one never does, and is built on first use. Both register the cache's
+/// plugin after `Engine::new`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_backend_serves_a_custom_scheme_end_to_end() {
+    let root = tempfile::tempdir().expect("root");
+    write_random_target(root.path());
+    let objects = Objects::default();
+
+    let mut cold = engine_with_blob_cache(root.path());
+    let cold_opens = register_blob(&mut cold, "blobstore", &objects);
+    cold.finish_remote_caches(heph::engine::MissingBackend::Fail)
+        .expect("the plugin provides blob://");
+    let cold = Arc::new(cold);
+    let out_cold = run_drain(&cold, "//pkg:t").await;
+    drop(cold);
+    assert!(
+        !objects.lock().expect("objects").is_empty(),
+        "the cold run wrote nothing to the plugin's backend"
+    );
+    assert_eq!(*cold_opens.lock().expect("opened"), [URI]);
+
+    std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache")).expect("rm local cache");
+
+    let mut warm = engine_with_blob_cache(root.path());
+    let warm_opens = register_blob(&mut warm, "blobstore", &objects);
+    let warm = Arc::new(warm);
+    let out_warm = run_drain(&warm, "//pkg:t").await;
+    assert_eq!(
+        out_warm, out_cold,
+        "the warm run re-executed instead of reading the plugin's backend"
+    );
+    assert_eq!(*warm_opens.lock().expect("opened"), [URI]);
+}
+
+/// D23: the engine starts (`Engine::new` needs no plugin), and finishing its
+/// caches with no plugin for the scheme is a typed error naming it; lenient,
+/// the cache is left out and the engine still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheme_without_its_plugin_is_refused_when_the_engine_starts() {
+    let root = tempfile::tempdir().expect("root");
+    write_random_target(root.path());
+
+    let strict = engine_with_blob_cache(root.path());
+    let err = strict
+        .finish_remote_caches(heph::engine::MissingBackend::Fail)
+        .expect_err("no plugin provides blob://");
+    let missing = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<heph::engine::MissingCacheBackend>())
+        .expect("typed MissingCacheBackend");
+    assert_eq!(
+        (missing.cache.as_str(), missing.scheme.as_str()),
+        ("shared", "blob")
+    );
+    assert!(format!("{err:#}").contains("`plugins:`"), "{err:#}");
+
+    let lenient = engine_with_blob_cache(root.path());
+    lenient
+        .finish_remote_caches(heph::engine::MissingBackend::Skip)
+        .expect("left out");
+    let lenient = Arc::new(lenient);
+    assert!(lenient.remote_caches().is_empty());
+    assert!(!run_drain(&lenient, "//pkg:t").await.trim().is_empty());
+}
+
+/// A workspace whose `.hephconfig` names two caches: `kept`, a `file://` one
+/// at `remote` that needs no credential, and `missing`, at a scheme no plugin
+/// provides.
+fn workspace_with_a_missing_backend(remote: &Path) -> hcore::fsutil::TempDir {
+    let ws = hcore::fsutil::tempdir().expect("workspace");
+    std::fs::write(
+        ws.path().join(".hephconfig"),
+        format!(
+            "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n\
+             telemetry:\n  enabled: false\n\
+             caches:\n  kept:\n    uri: file://{}\n    read: true\n    write: true\n  \
+             missing:\n    uri: {URI}\n    read: true\n    write: true\n",
+            remote.display()
+        ),
+    )
+    .expect("write .hephconfig");
+    write_random_target(ws.path());
+    ws
+}
+
+/// D23, D13: the engine `heph auth` and `heph query` build (and the graph
+/// `inspect`s, `heph log`, `heph tool plugins`) leaves the cache whose plugin
+/// is missing out with a warning naming it, and keeps the uncredentialed one,
+/// which still serves: a second workspace, with an empty local cache, reads
+/// the first's output from it, as login's step 1 fetches its tools. The strict
+/// engine every building command uses refuses the same config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_and_query_engines_keep_uncredentialed_caches_and_skip_a_missing_backend() {
+    use heph::commands::{GlobalOptions, bootstrap};
+
+    let remote = hcore::fsutil::tempdir().expect("remote");
+    let first = workspace_with_a_missing_backend(remote.path());
+    let global = GlobalOptions::default();
+
+    let Err(err) = bootstrap::new_validate_engine_at(first.path(), &global, None) else {
+        panic!("the strict engine starts with no plugin for blob://");
+    };
+    assert!(
+        err.chain().any(|e| e
+            .downcast_ref::<heph::engine::MissingCacheBackend>()
+            .is_some()),
+        "{err:#}"
+    );
+
+    let (built, warnings) = crate::cache_credential::capture_warnings(async {
+        bootstrap::new_lenient_engine_at(first.path(), &global, None)
+    })
+    .await;
+    let (engine, _shutdown) = built.expect("the lenient engine starts");
+    assert!(
+        warnings.contains("remote cache `missing` (blob://) skipped"),
+        "no warning names the left-out cache: {warnings}"
+    );
+    let caches: Vec<String> = engine
+        .remote_caches()
+        .writable_backends()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(caches, ["kept"]);
+    let out_first = run_drain(&engine, "//pkg:t").await;
+    drop(engine);
+
+    let second = workspace_with_a_missing_backend(remote.path());
+    let (engine, _shutdown) =
+        bootstrap::new_lenient_engine_at(second.path(), &global, None).expect("second engine");
+    assert_eq!(
+        run_drain(&engine, "//pkg:t").await,
+        out_first,
+        "the second workspace re-executed instead of reading the kept cache"
+    );
+}
+
+/// Two plugins declaring one scheme: the second is refused, naming both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheme_two_plugins_provide_is_refused_naming_both() {
+    let root = tempfile::tempdir().expect("root");
+    let mut e = engine_with_blob_cache(root.path());
+    let objects = Objects::default();
+    register_blob(&mut e, "first", &objects);
+    let factory = BlobFactory {
+        objects,
+        opened: Arc::default(),
+    };
+    let err = e
+        .register_plugin("second", |_| {
+            Ok(PluginParts::default().with_backends(vec![Arc::new(factory)]))
+        })
+        .expect_err("blob:// is taken");
+    let dup = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<heph::engine::DuplicateBackendScheme>())
+        .expect("typed DuplicateBackendScheme");
+    assert_eq!(
+        (
+            dup.scheme.as_str(),
+            dup.registered.as_str(),
+            dup.refused.as_str()
+        ),
+        ("blob", "first", "second")
+    );
+}

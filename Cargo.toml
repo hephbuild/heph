@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["gen/proto", "crates/e2e", "crates/bin-e2e", "crates/testkit", "crates/plugingo-e2e", "crates/htspec-derive", "crates/core", "crates/config", "crates/coreutils", "crates/template", "crates/sqlite", "crates/walk", "crates/proc", "crates/execrunner", "crates/model", "crates/attach","crates/sandboxfuse", "crates/plugin", "crates/plugin-abi", "crates/plugin-stabby", "crates/plugin-sdk", "crates/plugin-go-cdylib", "crates/builtins", "crates/plugin-buildfile", "crates/vendored-starlark-lsp", "crates/driver-support", "crates/driver-bridge", "crates/plugin-exec", "crates/plugin-nix", "crates/plugin-devenv", "crates/plugin-devenv-cdylib", "crates/plugin-http", "crates/plugin-oci", "crates/plugin-query", "crates/plugin-go", "crates/plugin-gh", "crates/plugin-gh-cdylib", "crates/plugin-aws", "crates/plugin-aws-cdylib", "crates/plugin-gcp", "crates/plugin-gcp-cdylib", "crates/plugin-k8s", "crates/plugin-k8s-cdylib", "crates/archive", "crates/plugin-archive", "crates/plugin-oci-cdylib", "crates/plugin-entrypoint-test-cdylib","crates/telemetry", "crates/tui", "crates/lock", "crates/fetch", "crates/selfupdate", "crates/engine", "crates/xstarlark-fmt", "crates/bench-corpus", "crates/bench", "crates/output", "crates/output-derive"]
+members = ["gen/proto", "crates/e2e", "crates/bin-e2e", "crates/testkit", "crates/plugingo-e2e", "crates/htspec-derive", "crates/core", "crates/config", "crates/coreutils", "crates/template", "crates/sqlite", "crates/walk", "crates/proc", "crates/execrunner", "crates/model", "crates/attach","crates/sandboxfuse", "crates/plugin", "crates/plugin-abi", "crates/plugin-stabby", "crates/plugin-sdk", "crates/plugin-go-cdylib", "crates/builtins", "crates/plugin-buildfile", "crates/vendored-starlark-lsp", "crates/driver-support", "crates/driver-bridge", "crates/plugin-exec", "crates/plugin-nix", "crates/plugin-devenv", "crates/plugin-devenv-cdylib", "crates/plugin-http", "crates/plugin-oci", "crates/plugin-query", "crates/plugin-go", "crates/plugin-gh", "crates/plugin-gh-cdylib", "crates/plugin-aws", "crates/plugin-aws-cdylib", "crates/plugin-gcp", "crates/plugin-gcp-cdylib", "crates/plugin-azure", "crates/plugin-azure-cdylib","crates/plugin-k8s", "crates/plugin-k8s-cdylib", "crates/archive", "crates/plugin-archive", "crates/plugin-oci-cdylib", "crates/plugin-entrypoint-test-cdylib","crates/telemetry", "crates/tui", "crates/lock", "crates/fetch", "crates/selfupdate", "crates/cache-objstore", "crates/engine", "crates/xstarlark-fmt", "crates/bench-corpus", "crates/bench", "crates/output", "crates/output-derive"]
 
 [workspace.dependencies]
 # Pinned exactly: the generated code in `gen/proto` reaches into
@@ -183,7 +183,7 @@ libc = "0.2"
 # it too): an entrypoint's relayed Ctrl-C recorded as a cancel, `bootstrap.rs`.
 signal-hook-registry = "1.4"
 mimalloc = { version = "0.1", default-features = false }
-object_store = { version = "0.14.2", features = ["aws", "gcp", "azure", "http", "tokio"] }
+object_store = { version = "0.14.2", features = ["http", "tokio"] }
 url = "2.5.8"
 
 [features]
