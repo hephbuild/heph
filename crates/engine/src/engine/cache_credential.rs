@@ -17,19 +17,20 @@
 //! [`super::remote_cache_credential`].
 
 use crate::engine::Engine;
-use crate::engine::credential::{Acquired, Chain, Material, Rerun};
+use crate::engine::credential::{Acquired, Chain, Rerun};
 use crate::engine::credential_store::store_stamp;
 use crate::engine::driver::targetdef::InputOrigin;
+use crate::engine::live_credential::{Held, Refresher, Remembered};
 use crate::engine::remote_cache_credential::{ClientMaterial, client_material};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
-use hbuiltins::plugincredential::{CredentialDef, DRIVER_NAME, parse_declaration};
+use hbuiltins::plugincredential::{DRIVER_NAME, parse_declaration};
 use hcore::events::BuildEventKind;
 pub use hcore::events::CacheDisablePhase;
 use hmodel::htaddr::Addr;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 /// Where a credentialed cache stands for this engine.
@@ -190,54 +191,9 @@ pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
 /// a target's lock: well under the cache's 60s metadata timeout, so a sign-in
 /// waiting on a browser in another terminal costs one skipped operation, not
 /// a timed-out one (D33). A source's shorter `timeout` bounds it further.
-/// The helper socket's refresh (`Engine::refresh_credential_source`) waits
+/// A live credential's refresh (the helper socket's) waits
 /// under the same bound, for the same reason: a target holds its lock.
 pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
-
-/// Material the client signs with, and when it lapses.
-struct Held {
-    client: Arc<ClientMaterial>,
-    expires_at: Option<u64>,
-    acquired_at: SystemTime,
-}
-
-impl Held {
-    fn of(client: ClientMaterial, acquired: &Acquired) -> Self {
-        Self {
-            client: Arc::new(client),
-            expires_at: acquired.material.expires_at,
-            acquired_at: acquired.acquired_at,
-        }
-    }
-
-    fn usable_at(&self, now: SystemTime) -> bool {
-        // The store's rule, margin included: no copy of it here.
-        Material {
-            expires_at: self.expires_at,
-            ..Material::default()
-        }
-        .usable_at(now, self.acquired_at)
-    }
-}
-
-/// What re-runs the source the first fetch chose, with no engine call (D11,
-/// D29). Weak: the engine owns the cache set that owns the cell.
-struct Refresher {
-    engine: Weak<Engine>,
-    /// The declaration as the first fetch read it.
-    def: CredentialDef,
-    source_index: usize,
-}
-
-/// A failed fetch or refresh, remembered (D37).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Remembered {
-    /// The root request it failed in, when known: a refresh under a lock
-    /// belongs to none.
-    request: Option<String>,
-    /// The material store as it stood after the failure.
-    store: Option<SystemTime>,
-}
 
 /// One credentialed cache's credential: its state and its current material.
 /// Shared by the engine, which fetches, and the cache's client, which only
@@ -487,7 +443,9 @@ impl CacheCredentialCell {
                 &self.credential,
                 &refresher.def,
                 refresher.source_index,
+                &refresher.chain,
                 LAPSE_LOCK_WAIT,
+                crate::engine::credential::StoreHit::Usable,
             )
             .await;
         match rerun {
@@ -1248,11 +1206,13 @@ impl Engine {
             .ok()?;
         let def = parse_declaration(&spec).ok()?;
         def.sources.get(acquired.source_index)?;
-        Some(Refresher {
-            engine: Arc::downgrade(self),
+        // A cache credential is acquired under the root chain (above).
+        Some(Refresher::new(
+            self,
             def,
-            source_index: acquired.source_index,
-        })
+            acquired.source_index,
+            &Chain::root(),
+        ))
     }
 }
 
@@ -1283,6 +1243,7 @@ fn emit_closure_disabled(rs: &RequestState, caches: &[&str], credential: &Addr, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::credential::Material;
     use object_store::client::{HttpError, HttpErrorKind};
 
     fn material(fields: &[(&str, &str)]) -> Material {

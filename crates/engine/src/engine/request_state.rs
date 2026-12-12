@@ -759,6 +759,9 @@ type SourceIndexes = FxHashMap<(String, Arc<str>), SourceIndexCell>;
 #[derive(Default)]
 struct Scrubs {
     by_addr: FxHashMap<Addr, crate::engine::failure_record::Scrub>,
+    /// Which of `by_addr`'s values are which refreshed credential's
+    /// ([`RequestState::rotate_scrub`]); empty until a refresh.
+    history: FxHashMap<Addr, hdriver_support::redact::MaterialHistory>,
     /// Every value of `by_addr` together, with its scrubber: built by the
     /// first failure event after a change, dropped by the next change
     /// (FQ-15).
@@ -1635,6 +1638,50 @@ impl RequestState {
             .or_default()
             .extend(values);
         scrubs.all = None;
+    }
+
+    /// Scrub `new`, the material that replaced `held` mid-run for the
+    /// credential resolved under `key`, out of `addr`'s recorded failure as
+    /// [`Self::add_scrub`] does, and stop scrubbing the values of that
+    /// credential's material [`KEPT_MATERIALS`] refreshes old (R-I11, R-E7).
+    /// `held` counts as kept from the first refresh on, so the value
+    /// registered when the credential was acquired leaves in its turn.
+    ///
+    /// [`KEPT_MATERIALS`]: hdriver_support::redact::KEPT_MATERIALS
+    pub(crate) fn rotate_scrub<'a>(
+        &self,
+        addr: &Addr,
+        key: &str,
+        held: impl IntoIterator<Item = &'a str>,
+        new: impl IntoIterator<Item = &'a str>,
+    ) {
+        let mut scrubs = self.data.scrubs.lock();
+        let scrubs = &mut *scrubs;
+        let history = match scrubs.history.get_mut(addr) {
+            Some(h) => h,
+            None => scrubs.history.entry(addr.clone()).or_default(),
+        };
+        let rotated = history.rotate(key, held, new);
+        if rotated.is_empty() {
+            return;
+        }
+        scrubs
+            .by_addr
+            .entry(addr.clone())
+            .or_default()
+            .rotate(&rotated.added, &rotated.removed);
+        scrubs.all = None;
+    }
+
+    /// How many values `addr`'s failure is scrubbed of.
+    #[cfg(test)]
+    pub(crate) fn scrub_count(&self, addr: &Addr) -> usize {
+        self.data
+            .scrubs
+            .lock()
+            .by_addr
+            .get(addr)
+            .map_or(0, |s| s.len())
     }
 
     /// Every value any target of this request was handed to scrub

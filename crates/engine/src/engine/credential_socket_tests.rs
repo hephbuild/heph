@@ -2,13 +2,26 @@
 //! answers with, and that it is gone when its run is.
 
 use super::*;
+use crate::engine::credential::{Acquired, CredentialCell, Rerun};
+use crate::engine::credential_refresh::Clock;
+use crate::engine::credential_store::CredentialStore;
+use crate::engine::live_credential::{FakeRun, LiveRun, Refresher};
+use futures::FutureExt as _;
+use hbuiltins::plugincredential::{CredentialDef, SourceDecl, SourceKind};
+use hplugin::credential::Material;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
-/// Answers `answer:<token field>`; a refresh mints `fresh`, optionally waiting
-/// for the test to let it finish.
+/// Answers `answer:<token field>`.
 #[derive(Default)]
 struct FakeHost {
     responded: AtomicUsize,
+}
+
+/// The chosen source, as a refresh re-runs it: mints `fresh`, optionally
+/// waiting for the test to let it finish.
+#[derive(Default)]
+struct Source {
     refreshes: AtomicUsize,
     /// Notified when a refresh starts.
     refreshing: tokio::sync::Notify,
@@ -16,11 +29,9 @@ struct FakeHost {
     gate: Option<Arc<tokio::sync::Semaphore>>,
     /// What a refresh fails with, when set.
     fail: parking_lot::Mutex<Option<Failure>>,
-    /// What `store_stamp` answers.
-    stamp: parking_lot::Mutex<Option<SystemTime>>,
 }
 
-/// How a [`FakeHost`] refresh fails.
+/// How a [`Source`] refresh fails.
 #[derive(Clone, Copy, Debug)]
 enum Failure {
     /// The source failed: a lapsed sign-in.
@@ -31,7 +42,6 @@ enum Failure {
     Busy,
 }
 
-#[async_trait::async_trait]
 impl HelperHost for FakeHost {
     fn reads_request(&self, component: &str) -> anyhow::Result<bool> {
         Ok(component == "reads")
@@ -47,37 +57,55 @@ impl HelperHost for FakeHost {
             .unwrap_or_default();
         Ok(format!("answer:{token}:{}", req.stdin).into_bytes())
     }
+}
 
-    async fn refresh(
-        &self,
-        credential: &Addr,
-        _source_index: usize,
-        _chain: &Chain,
-    ) -> anyhow::Result<Material> {
-        self.refreshes.fetch_add(1, Ordering::SeqCst);
-        self.refreshing.notify_one();
-        if let Some(gate) = &self.gate {
-            drop(gate.acquire().await?);
-        }
-        // Copied out: the guard is not held across the return.
-        let fail = *self.fail.lock();
-        match fail {
-            None => Ok(material("fresh", None)),
-            Some(Failure::Source) => Err(anyhow::anyhow!("the CLI exited 1: session expired")
-                .context(format!("refresh credential {credential} via exec(cli)"))),
-            Some(Failure::Cancelled) => Err(hplugin::error::CancelledError.into()),
-            Some(Failure::Busy) => Err(anyhow::Error::new(
-                crate::engine::credential::CredentialLockBusy {
-                    addr: credential.clone(),
-                    waited: Duration::from_secs(2),
-                },
-            )
-            .context(format!("refresh credential {credential} via exec(cli)"))),
-        }
-    }
+fn cred_addr() -> Addr {
+    hmodel::htaddr::parse_addr("//auth:cred").expect("addr")
+}
 
-    fn store_stamp(&self) -> Option<SystemTime> {
-        *self.stamp.lock()
+/// The source's run, as the refresher drives it.
+fn run_of(source: &Arc<Source>) -> FakeRun {
+    let source = Arc::clone(source);
+    Arc::new(move || {
+        let source = Arc::clone(&source);
+        async move {
+            source.refreshes.fetch_add(1, Ordering::SeqCst);
+            source.refreshing.notify_one();
+            if let Some(gate) = &source.gate {
+                drop(gate.acquire().await?);
+            }
+            // Copied out: the guard is not held across the return.
+            let fail = *source.fail.lock();
+            let credential = cred_addr();
+            match fail {
+                None => Ok(Rerun::Acquired(Acquired {
+                    acquired_at: SystemTime::now(),
+                    ..acquired(material("fresh", None))
+                })),
+                Some(Failure::Source) => Err(anyhow::anyhow!("the CLI exited 1: session expired")
+                    .context(format!("refresh credential {credential} via exec(cli)"))),
+                Some(Failure::Cancelled) => Err(hplugin::error::CancelledError.into()),
+                Some(Failure::Busy) => Ok(Rerun::Busy),
+            }
+        }
+        .boxed()
+    })
+}
+
+fn env_def() -> CredentialDef {
+    CredentialDef {
+        sources: vec![SourceDecl {
+            kind: SourceKind::Env {
+                names: vec!["X".to_string()],
+                yields: None,
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        }],
+        present: None,
+        ttl: None,
     }
 }
 
@@ -110,15 +138,42 @@ fn acquired(material: Material) -> Acquired {
     }
 }
 
+/// An entry holding `held` on `cell`, whose source is never re-run here.
 fn entry(component: &str, cell: Arc<CredentialCell>, held: Material) -> NewEntry {
+    entry_with(
+        component,
+        cell,
+        held,
+        &Arc::default(),
+        Path::new("/nonexistent/heph-socket-tests"),
+    )
+}
+
+/// An entry holding `held` on `cell`, refreshed from `source`, with its
+/// material store under `home`.
+fn entry_with(
+    component: &str,
+    cell: Arc<CredentialCell>,
+    held: Material,
+    source: &Arc<Source>,
+    home: &Path,
+) -> NewEntry {
+    let addr = cred_addr();
+    let live = LiveCredential::with_parts(
+        &addr,
+        acquired(held),
+        cell,
+        Arc::new(Refresher::fake(env_def(), 0, run_of(source))),
+        CredentialStore::new(home),
+        Clock::fake(SystemTime::now()).0,
+        LiveRun::detached(),
+    );
     NewEntry {
-        addr: hmodel::htaddr::parse_addr("//auth:cred").expect("addr"),
+        addr,
         dialect: "git".to_string(),
         component: component.to_string(),
         config: serde_json::Value::Null,
-        cell,
-        chain: Chain::root(),
-        acquired: acquired(held),
+        live,
     }
 }
 
@@ -381,15 +436,28 @@ async fn socket_fds_are_bounded_by_credentialed_consumers() {
 async fn valid_material_is_served_while_a_fetch_runs() {
     let root = short_root();
     let host = Arc::new(FakeHost::default());
+    let source = Arc::new(Source::default());
     let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
 
     // What was presented is still valid.
     let cell = Arc::new(CredentialCell::default());
-    let presented = socket.add(entry("git", Arc::clone(&cell), material("presented", None)));
+    let presented = socket.add(entry_with(
+        "git",
+        Arc::clone(&cell),
+        material("presented", None),
+        &source,
+        root.path(),
+    ));
     // What was presented lapsed, but another frame stored fresh material.
     let stored_cell = Arc::new(CredentialCell::default());
     stored_cell.store(acquired(material("stored", None)));
-    let stored = socket.add(entry("git", Arc::clone(&stored_cell), lapsed("old")));
+    let stored = socket.add(entry_with(
+        "git",
+        Arc::clone(&stored_cell),
+        lapsed("old"),
+        &source,
+        root.path(),
+    ));
 
     let _fetching = cell.lock_fetch().await;
     let _fetching_too = stored_cell.lock_fetch().await;
@@ -403,7 +471,7 @@ async fn valid_material_is_served_while_a_fetch_runs() {
     .expect("served without waiting on the fetch");
     assert_eq!(answers.0.expect("presented"), "answer:presented:");
     assert_eq!(answers.1.expect("stored"), "answer:stored:");
-    assert_eq!(host.refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(source.refreshes.load(Ordering::SeqCst), 0);
 }
 
 /// The presenter that reads a request gets the calling tool's stdin.
@@ -425,9 +493,15 @@ async fn the_request_body_reaches_the_presenter() {
 #[tokio::test]
 async fn lapsed_material_is_refreshed_once() {
     let root = short_root();
-    let host = Arc::new(FakeHost::default());
-    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
-    let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+    let source = Arc::new(Source::default());
+    let socket = HelperSocket::bind(root.path(), Arc::new(FakeHost::default())).expect("bind");
+    let token = socket.add(entry_with(
+        "git",
+        Arc::default(),
+        lapsed("old"),
+        &source,
+        root.path(),
+    ));
     for _ in 0..2 {
         assert_eq!(
             ask_off_thread(socket.path(), &token, "git")
@@ -436,7 +510,7 @@ async fn lapsed_material_is_refreshed_once() {
             "answer:fresh:"
         );
     }
-    assert_eq!(host.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
 }
 
 /// D37, the helper half of `a_failed_refresh_is_not_rerun_per_call`: after
@@ -447,13 +521,19 @@ async fn lapsed_material_is_refreshed_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_refresh_is_not_rerun_per_call() {
     let root = short_root();
-    let host = Arc::new(FakeHost {
+    let host = Arc::new(FakeHost::default());
+    let source = Arc::new(Source {
         fail: parking_lot::Mutex::new(Some(Failure::Source)),
-        stamp: parking_lot::Mutex::new(Some(SystemTime::UNIX_EPOCH)),
-        ..FakeHost::default()
+        ..Source::default()
     });
     let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
-    let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+    let token = socket.add(entry_with(
+        "git",
+        Arc::default(),
+        lapsed("old"),
+        &source,
+        root.path(),
+    ));
     let check = |err: anyhow::Error| {
         let msg = format!("{err:#}");
         assert!(msg.contains("//auth:cred"), "names the credential: {msg}");
@@ -476,7 +556,11 @@ async fn a_failed_refresh_is_not_rerun_per_call() {
                 .expect_err("the refresh failed"),
         );
     }
-    assert_eq!(host.refreshes.load(Ordering::SeqCst), 1, "concurrent calls");
+    assert_eq!(
+        source.refreshes.load(Ordering::SeqCst),
+        1,
+        "concurrent calls"
+    );
 
     for _ in 0..100 {
         let err = ask_off_thread(&path, &token, "git")
@@ -488,17 +572,32 @@ async fn a_failed_refresh_is_not_rerun_per_call() {
         );
         check(err);
     }
-    assert_eq!(host.refreshes.load(Ordering::SeqCst), 1, "serial calls");
+    assert_eq!(source.refreshes.load(Ordering::SeqCst), 1, "serial calls");
     assert_eq!(host.responded.load(Ordering::SeqCst), 0);
 
-    // A sign-in wrote the store: the next call refreshes, and is served.
-    *host.fail.lock() = None;
-    *host.stamp.lock() = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+    // A sign-in wrote the entry (material already past its point, so it is
+    // not adopted from the store): the next call refreshes, and is served.
+    *source.fail.lock() = None;
+    sign_in(root.path());
     assert_eq!(
         ask_off_thread(&path, &token, "git").await.expect("served"),
         "answer:fresh:"
     );
-    assert_eq!(host.refreshes.load(Ordering::SeqCst), 2);
+    assert_eq!(source.refreshes.load(Ordering::SeqCst), 2);
+}
+
+/// Write the entry's store file (moving its stamp) with lapsed material,
+/// which a refresh does not adopt.
+fn sign_in(home: &Path) {
+    CredentialStore::new(home)
+        .put(
+            "k",
+            "//auth:cred",
+            "exec(test)",
+            &lapsed("signed-in"),
+            SystemTime::now() - Duration::from_secs(7200),
+        )
+        .expect("put");
 }
 
 /// D37 re-arms on any store change, a failure included: a store that
@@ -507,21 +606,35 @@ async fn a_failed_refresh_is_not_rerun_per_call() {
 #[tokio::test]
 async fn a_store_change_rearms_a_remembered_failure() {
     let root = short_root();
-    let host = Arc::new(FakeHost {
+    let source = Arc::new(Source {
         fail: parking_lot::Mutex::new(Some(Failure::Source)),
-        ..FakeHost::default()
+        ..Source::default()
     });
-    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
-    let token = socket.add(entry("git", Arc::default(), lapsed("old")));
-    for (stamp, refreshes) in [(None, 1), (None, 1), (Some(5), 2), (Some(5), 2), (None, 3)] {
-        *host.stamp.lock() = stamp.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+    let socket = HelperSocket::bind(root.path(), Arc::new(FakeHost::default())).expect("bind");
+    let token = socket.add(entry_with(
+        "git",
+        Arc::default(),
+        lapsed("old"),
+        &source,
+        root.path(),
+    ));
+    // Each sign-in moves the entry's stamp and runs the source once more.
+    // The store drops the lapsed entry when the refresh reads it, so the
+    // failure after it is remembered against no entry again.
+    for (step, (signs_in, refreshes)) in [(false, 1), (false, 1), (true, 2), (false, 2), (true, 3)]
+        .into_iter()
+        .enumerate()
+    {
+        if signs_in {
+            sign_in(root.path());
+        }
         ask_off_thread(socket.path(), &token, "git")
             .await
             .expect_err("the source fails");
         assert_eq!(
-            host.refreshes.load(Ordering::SeqCst),
+            source.refreshes.load(Ordering::SeqCst),
             refreshes,
-            "store stamp {stamp:?}"
+            "step {step}"
         );
     }
 }
@@ -533,12 +646,18 @@ async fn a_store_change_rearms_a_remembered_failure() {
 async fn a_cancelled_or_busy_refresh_is_not_remembered() {
     for failure in [Failure::Cancelled, Failure::Busy] {
         let root = short_root();
-        let host = Arc::new(FakeHost {
+        let source = Arc::new(Source {
             fail: parking_lot::Mutex::new(Some(failure)),
-            ..FakeHost::default()
+            ..Source::default()
         });
-        let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
-        let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+        let socket = HelperSocket::bind(root.path(), Arc::new(FakeHost::default())).expect("bind");
+        let token = socket.add(entry_with(
+            "git",
+            Arc::default(),
+            lapsed("old"),
+            &source,
+            root.path(),
+        ));
         for _ in 0..2 {
             let err = ask_off_thread(socket.path(), &token, "git")
                 .await
@@ -548,7 +667,7 @@ async fn a_cancelled_or_busy_refresh_is_not_remembered() {
                 "{failure:?} replayed: {err:#}"
             );
         }
-        assert_eq!(host.refreshes.load(Ordering::SeqCst), 2, "{failure:?}");
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 2, "{failure:?}");
     }
 }
 
@@ -557,17 +676,25 @@ async fn a_cancelled_or_busy_refresh_is_not_remembered() {
 #[tokio::test]
 async fn a_helper_whose_socket_closes_mid_request_fails_loudly() {
     let root = short_root();
-    let host = Arc::new(FakeHost {
+    let host = Arc::new(FakeHost::default());
+    let source = Arc::new(Source {
         gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
-        ..FakeHost::default()
+        ..Source::default()
     });
     let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
-    let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+    let new = entry_with("git", Arc::default(), lapsed("old"), &source, root.path());
+    let live = Arc::clone(&new.live);
+    let token = socket.add(new);
     let path = socket.path().to_path_buf();
     let waiting = tokio::spawn(async move { ask_off_thread(&path, &token, "git").await });
-    host.refreshing.notified().await;
+    source.refreshing.notified().await;
 
+    assert!(!live.is_closed());
     drop(socket);
+    assert!(
+        live.is_closed(),
+        "dropping the socket closes its live holds"
+    );
     let err = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .expect("the helper returns once its socket closes")

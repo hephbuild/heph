@@ -32,6 +32,9 @@ which = "8.0.6"
 # version and features as the engine's, so nothing new resolves.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "http2", "stream"] }
 tracing = "0.1"
+# A JWT's payload segment, for an `http` source's `expires = {"jwt_exp": …}`;
+# the engine's version, so nothing new resolves.
+base64 = "0.22"
 htemplate = { package = "template", path = "../template" }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "io-util", "macros", "sync", "fs", "process"] }
 enclose = "1"
@@ -41,3 +44,6 @@ enclose = "1"
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
 tokio = { version = "1.54.1", features = ["time"] }
 tempfile = "3"
+# Captures every log line a credential request writes, to show none quotes
+# a header (`requests.rs` tests).
+tracing-subscriber = "0.3"

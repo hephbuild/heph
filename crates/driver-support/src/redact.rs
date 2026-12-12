@@ -37,6 +37,7 @@
 //! by the tool that printed it all pass through.
 
 use hplugin::driver::REDACT_MIN_LEN;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// What a redacted run of bytes is replaced with.
@@ -68,14 +69,54 @@ impl Needles {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut raw: Vec<Vec<u8>> = values
+        Self::from_raw(
+            values
+                .into_iter()
+                .map(|v| v.as_ref().as_bytes().to_vec())
+                .collect(),
+        )
+    }
+
+    /// `current`'s values (none for `None`) with `added` and without
+    /// `removed`: the set a credential refresh swaps in ([`Redactor::set_needles`]).
+    /// `None` when nothing is left to scrub.
+    pub fn rebuilt<'a>(
+        current: Option<&Self>,
+        added: impl IntoIterator<Item = &'a str>,
+        removed: &[impl AsRef<str>],
+    ) -> Option<Arc<Self>> {
+        let kept = current
             .into_iter()
-            // The floor, applied here as well as at the host so a driver that is
-            // handed a short value by an older host still refuses to corrupt
-            // ordinary output with it.
-            .filter(|v| v.as_ref().len() >= REDACT_MIN_LEN)
-            .map(|v| v.as_ref().as_bytes().to_vec())
-            .collect();
+            .flat_map(|n| n.needles.iter())
+            .map(|(v, _)| v.as_slice())
+            .filter(|v| !removed.iter().any(|r| r.as_ref().as_bytes() == *v))
+            .map(<[u8]>::to_vec);
+        Self::from_raw(
+            kept.chain(added.into_iter().map(|v| v.as_bytes().to_vec()))
+                .collect(),
+        )
+    }
+
+    /// The values it scrubs, longest first.
+    pub fn values(&self) -> impl Iterator<Item = &[u8]> {
+        self.needles.iter().map(|(v, _)| v.as_slice())
+    }
+
+    /// How many values it scrubs.
+    pub fn len(&self) -> usize {
+        self.needles.len()
+    }
+
+    /// Never: a set with nothing to scrub is `None` instead.
+    pub fn is_empty(&self) -> bool {
+        self.needles.is_empty()
+    }
+
+    fn from_raw(mut raw: Vec<Vec<u8>>) -> Option<Arc<Self>> {
+        // The floor, applied here as well as at the host so a driver that is
+        // handed a short value by an older host still refuses to corrupt
+        // ordinary output with it.
+        raw.retain(|v| v.len() >= REDACT_MIN_LEN);
         if raw.is_empty() {
             return None;
         }
@@ -90,6 +131,170 @@ impl Needles {
             .collect();
         Some(Arc::new(Self { needles }))
     }
+}
+
+/// How many of one credential's materials a redaction set keeps: the current
+/// one and the 4 it replaced. The value of a material older than that leaves
+/// the set, so a run refreshing a token every few minutes for a day does not
+/// grow its scrubber without bound; if the target prints that value later, it
+/// is not scrubbed (R-E7 in `docs/CREDENTIALS.md`, "Redaction").
+pub const KEPT_MATERIALS: usize = 5;
+
+/// Which values of a redaction set are which credential's, one entry per
+/// material, oldest first: what a refresh needs to add its material's values
+/// and drop the values of the material [`KEPT_MATERIALS`] refreshes old.
+///
+/// The set itself (a run log's [`Needles`], a failure scrub, the plugin log
+/// set) is the caller's; this only says what to add and what to remove. Its
+/// `Debug` shows counts, never a value.
+///
+/// A value leaves only once nothing holds it: no kept material of any
+/// credential, and no value [`pin`](Self::pin)ned. The caller
+/// [`seed`](Self::seed)s each credential its run was handed at spawn, so a
+/// credential that never refreshes still holds its value when another one,
+/// handed the same value, refreshes past it.
+#[derive(Default)]
+pub struct MaterialHistory {
+    /// Keyed by the credential's resolution key; each material is its values
+    /// at or over [`REDACT_MIN_LEN`], sorted and deduplicated.
+    by_key: HashMap<Box<str>, VecDeque<Material>>,
+    /// Values held by no credential named here, for the history's life.
+    pinned: std::collections::HashSet<Arc<str>>,
+}
+
+/// One material's values that can be scrubbed, sorted, without duplicates.
+type Material = Box<[Arc<str>]>;
+
+/// What [`MaterialHistory::rotate`] says to change in the set.
+#[derive(Default)]
+pub struct Rotated {
+    /// The new material's values: empty when it is not new.
+    pub added: Vec<Arc<str>>,
+    /// The values of the material that left that no kept material, of any
+    /// credential, still holds.
+    pub removed: Vec<Arc<str>>,
+}
+
+impl Rotated {
+    /// Whether the set stays as it is.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+impl MaterialHistory {
+    /// Record `new` as the current material of the credential resolved under
+    /// `key`, and say what the set must add and remove.
+    ///
+    /// `held` is the material `new` replaces. It is recorded first when `key`
+    /// has no history here yet, so the material the set was seeded with
+    /// before the first refresh counts as one of the kept ones and leaves in
+    /// its turn. A material already kept (another run of the same credential
+    /// adopted it first) changes nothing, and does not move.
+    pub fn rotate<'a>(
+        &mut self,
+        key: &str,
+        held: impl IntoIterator<Item = &'a str>,
+        new: impl IntoIterator<Item = &'a str>,
+    ) -> Rotated {
+        let new = material(new);
+        if new.is_empty() {
+            return Rotated::default();
+        }
+        let kept = match self.by_key.get_mut(key) {
+            Some(kept) => kept,
+            None => self.by_key.entry(key.into()).or_default(),
+        };
+        if kept.is_empty() {
+            let held = material(held);
+            if !held.is_empty() {
+                kept.push_back(held);
+            }
+        }
+        if kept.contains(&new) {
+            return Rotated::default();
+        }
+        let added = new.to_vec();
+        kept.push_back(new);
+        let mut gone: Vec<Arc<str>> = Vec::new();
+        while kept.len() > KEPT_MATERIALS {
+            if let Some(old) = kept.pop_front() {
+                gone.extend(old.into_vec());
+            }
+        }
+        gone.sort_unstable();
+        gone.dedup();
+        gone.retain(|v| !self.holds(v));
+        Rotated {
+            added,
+            removed: gone,
+        }
+    }
+
+    /// Record `values` as the material the credential resolved under `key`
+    /// holds, when it has no history here yet: what a run was handed at
+    /// spawn. A credential that never refreshes keeps it for the history's
+    /// life; one that does lets it go in its turn, as [`rotate`](Self::rotate)'s
+    /// `held`.
+    pub fn seed<'a>(&mut self, key: &str, values: impl IntoIterator<Item = &'a str>) {
+        if self.by_key.contains_key(key) {
+            return;
+        }
+        let values = material(values);
+        if !values.is_empty() {
+            self.by_key.insert(key.into(), VecDeque::from([values]));
+        }
+    }
+
+    /// Hold `values` for the history's life, whichever credential's they
+    /// are: spawn-time values no [`seed`](Self::seed)ed credential names.
+    pub fn pin<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
+        self.pinned.extend(material(values).into_vec());
+    }
+
+    /// Whether a kept material of any credential, or a pinned value, has
+    /// `value`.
+    pub fn holds(&self, value: &str) -> bool {
+        self.pinned.contains(value)
+            || self
+                .by_key
+                .values()
+                .flatten()
+                .any(|m| m.iter().any(|v| **v == *value))
+    }
+
+    /// How many materials are kept for the credential resolved under `key`.
+    pub fn kept(&self, key: &str) -> usize {
+        self.by_key.get(key).map_or(0, VecDeque::len)
+    }
+}
+
+impl std::fmt::Debug for MaterialHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaterialHistory")
+            .field(
+                "kept",
+                &self
+                    .by_key
+                    .iter()
+                    .map(|(k, v)| (k, v.len()))
+                    .collect::<Vec<_>>(),
+            )
+            .field("pinned", &self.pinned.len())
+            .finish()
+    }
+}
+
+/// `values` as a [`Material`]: those at or over [`REDACT_MIN_LEN`].
+fn material<'a>(values: impl IntoIterator<Item = &'a str>) -> Material {
+    let mut out: Vec<Arc<str>> = values
+        .into_iter()
+        .filter(|v| v.len() >= REDACT_MIN_LEN)
+        .map(Arc::from)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out.into_boxed_slice()
 }
 
 /// Per-stream redaction state.
@@ -123,6 +328,14 @@ impl Redactor {
         let emit_len = self.buf.len() - keep;
         let rest = self.buf.split_off(emit_len);
         std::mem::replace(&mut self.buf, rest)
+    }
+
+    /// Scrub with `needles` from now on: a credential refreshed mid-run. The
+    /// bytes held back as a possible start of a secret stay held, and the
+    /// next [`Self::push`] or [`Self::finish`] scans them with the new set, so
+    /// a secret the target was printing across the swap is still caught.
+    pub fn set_needles(&mut self, needles: Arc<Needles>) {
+        self.needles = needles;
     }
 
     /// Flush at end of stream. Nothing is held back after this.
@@ -390,5 +603,117 @@ mod tests {
         let mut out = r.push(b"tail");
         out.extend(r.finish());
         assert_eq!(out, b"tail");
+    }
+
+    /// A swap keeps the held-back tail and scans it with the new set: the old
+    /// secret split across the swap is caught, and so is the new one.
+    #[test]
+    fn set_needles_keeps_the_held_back_tail() {
+        let old = needles(&["old-s3cr3t-value"]);
+        let mut r = Redactor::new(Arc::clone(&old));
+        let mut out = r.push(b"a old-s3cr");
+        let new = Needles::rebuilt(Some(&old), ["new-s3cr3t-value"], &[] as &[&str]).expect("set");
+        r.set_needles(new);
+        out.extend(r.push(b"3t-value b new-s3cr3t-value c"));
+        out.extend(r.finish());
+        assert_eq!(out, b"a [redacted] b [redacted] c");
+    }
+
+    #[test]
+    fn rebuilt_adds_and_removes_values() {
+        let n = needles(&["value-one-0123", "value-two-0123"]);
+        let n = Needles::rebuilt(Some(&n), ["value-three-0123", "short"], &["value-one-0123"])
+            .expect("set");
+        assert_eq!(n.len(), 2);
+        assert_eq!(
+            redact_str(&n, "value-one-0123 value-two-0123 value-three-0123"),
+            "value-one-0123 [redacted] [redacted]"
+        );
+        assert!(Needles::rebuilt(Some(&n), [], &["value-two-0123", "value-three-0123"]).is_none());
+        assert!(Needles::rebuilt(None, ["value-four-0123"], &[] as &[&str]).is_some());
+    }
+
+    fn strs(v: &[Arc<str>]) -> Vec<&str> {
+        v.iter().map(|s| &**s).collect()
+    }
+
+    /// The material held before the first refresh counts as one of the kept
+    /// ones; past [`KEPT_MATERIALS`] the oldest leaves, and a material
+    /// already kept changes nothing.
+    #[test]
+    fn a_history_keeps_the_current_material_and_the_four_before_it() {
+        let mut h = MaterialHistory::default();
+        let tok = |i: usize| format!("token-number-{i:04}");
+        let r = h.rotate("k", [tok(0).as_str()], [tok(1).as_str()]);
+        assert_eq!(strs(&r.added), [tok(1)]);
+        assert!(r.removed.is_empty());
+        for i in 2..=4 {
+            let r = h.rotate("k", [tok(i - 1).as_str()], [tok(i).as_str()]);
+            assert!(r.removed.is_empty(), "{i}");
+        }
+        assert_eq!(h.kept("k"), KEPT_MATERIALS);
+        let r = h.rotate("k", [tok(4).as_str()], [tok(5).as_str()]);
+        assert_eq!(strs(&r.added), [tok(5)]);
+        assert_eq!(strs(&r.removed), [tok(0)]);
+        assert_eq!(h.kept("k"), KEPT_MATERIALS);
+        // Another run adopting a kept material: nothing to do.
+        assert!(
+            h.rotate("k", [tok(2).as_str()], [tok(4).as_str()])
+                .is_empty()
+        );
+        // Under the floor: nothing to scrub, nothing recorded.
+        assert!(h.rotate("k", [], ["short"]).is_empty());
+    }
+
+    /// A value another credential still keeps does not leave the set.
+    #[test]
+    fn a_value_another_credential_keeps_is_not_removed() {
+        let mut h = MaterialHistory::default();
+        h.rotate("b", [], ["shared-value-0123"]);
+        h.rotate("a", ["shared-value-0123"], ["a-value-0001-xx"]);
+        let mut removed = Vec::new();
+        for i in 2..=6 {
+            let r = h.rotate("a", [], [format!("a-value-{i:04}-xx").as_str()]);
+            removed.extend(r.removed);
+        }
+        assert_eq!(strs(&removed), ["a-value-0001-xx"]);
+        assert!(format!("{h:?}").find("value").is_none());
+    }
+
+    /// HE2: two credentials handed the same value at spawn, one refreshing
+    /// six times: the value outlives the refreshing one's history, because
+    /// the other still holds it. A pinned value is never removed.
+    #[test]
+    fn a_spawn_value_another_holder_holds_outlives_six_rotations() {
+        let t0 = "shared-spawn-token-0000";
+        let tok = |i: usize| format!("file-token-{i:04}-xx");
+        let rotate_six = |h: &mut MaterialHistory| {
+            let mut removed = Vec::new();
+            let mut held = t0.to_string();
+            for i in 1..=6 {
+                let new = tok(i);
+                removed.extend(h.rotate("file", [held.as_str()], [new.as_str()]).removed);
+                held = new;
+            }
+            removed
+        };
+
+        let mut h = MaterialHistory::default();
+        h.seed("file", [t0]);
+        h.seed("env", [t0]);
+        assert_eq!(strs(&rotate_six(&mut h)), [tok(1)]);
+        assert!(h.holds(t0));
+        // A second seed of a credential with a history changes nothing.
+        h.seed("env", ["another-value-0123"]);
+        assert!(!h.holds("another-value-0123"));
+
+        // Alone, the refreshing credential lets it go at the fifth.
+        let mut h = MaterialHistory::default();
+        h.seed("file", [t0]);
+        assert_eq!(strs(&rotate_six(&mut h)), [t0, tok(1).as_str()]);
+
+        let mut h = MaterialHistory::default();
+        h.pin([t0]);
+        assert_eq!(strs(&rotate_six(&mut h)), [tok(1)]);
     }
 }

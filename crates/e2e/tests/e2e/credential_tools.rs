@@ -141,18 +141,12 @@ async fn run_on(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Resul
 
 /// Re-run `//auth:t`'s first source as a helper callback's host side does.
 async fn refresh(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
-    let addr = heph::htaddr::parse_addr("//auth:t")?;
-    let m = tokio::time::timeout(
-        BOUND,
-        engine.refresh_credential_source(
-            &engine.new_state(),
-            &addr,
-            0,
-            &heph::engine::credential::Chain::root(),
-        ),
+    let m = crate::credential_refresh::refresh_held(
+        engine,
+        "//auth:t",
+        crate::credential_refresh::never_acquired(),
     )
-    .await
-    .context("the refresh hung")??;
+    .await?;
     m.fields.get("t").cloned().context("no `t` field")
 }
 

@@ -15,12 +15,182 @@
 
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
-use hplugin::credential::source::{FieldMap, FieldRef};
+use hplugin::credential::source::{FieldMap, FieldRef, MaterialKind};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// The key `heph.auth.literal(v)` returns its value under, and the one a
-/// literal serializes under in the resolution key (D21).
-pub const LITERAL_KEY: &str = "literal";
+/// literal serializes under in the resolution key (D21). The SDK's, because
+/// a vendor plugin's functions write it too.
+pub use hplugin::credential::declare::LITERAL_KEY;
+
+/// The field a text read raw lands in when its source declares no kind.
+pub const RAW_FIELD: &str = "value";
+
+/// Whether a text source reads its text raw: no field map names a JSON path
+/// and nothing names an expiry. Literals alone leave it raw (D21), so
+/// `fields = {"username": heph.auth.literal("AWS")}` over a command printing
+/// a bare token yields the token and `username`.
+pub fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
+    expires.is_none() && !fields.values().any(|r| matches!(r, FieldRef::Path(_)))
+}
+
+/// The fields material of a declared kind must hold: its canonical fields,
+/// less AWS's optional `session_token`.
+fn required_fields(kind: MaterialKind) -> impl Iterator<Item = &'static str> {
+    kind.fields()
+        .iter()
+        .copied()
+        .filter(move |f| !(kind == MaterialKind::Aws && *f == "session_token"))
+}
+
+/// `kind` against the field names a source declares, by name (D4, I14):
+/// `files` is not a text source's kind, and a field that belongs to another
+/// kind would make the material two kinds at once. Returns the required
+/// fields `named` lacks.
+fn declared_kind_missing(kind: MaterialKind, named: &[&str]) -> anyhow::Result<Vec<&'static str>> {
+    if kind == MaterialKind::Files {
+        anyhow::bail!(
+            "`kind = \"files\"` is what a target or a passthrough yields; a source that reads \
+             text yields fields — declare one of {}",
+            text_kinds()
+        );
+    }
+    if let Some((field, other)) = named.iter().find_map(|f| {
+        MaterialKind::ALL
+            .into_iter()
+            .find(|k| *k != kind && k.fields().contains(f))
+            .map(|k| (*f, k))
+    }) {
+        anyhow::bail!(
+            "the source declares `kind = \"{kind}\"`, but its field `{field}` is {other}'s; \
+             material of kind {kind} holds {}",
+            kind.fields().join(", ")
+        );
+    }
+    Ok(required_fields(kind)
+        .filter(|f| !named.contains(f))
+        .collect())
+}
+
+/// The field a raw text lands in for a source that declares `kind` and names
+/// `named` itself (its literals): the one field of the kind nothing else
+/// supplies. `kind = "bearer"` puts a bare token in `token`; `kind =
+/// "basic"` with a literal `username` puts it in `password`.
+pub fn declared_raw_field(kind: MaterialKind, named: &[&str]) -> anyhow::Result<&'static str> {
+    match declared_kind_missing(kind, named)?.as_slice() {
+        [one] => Ok(one),
+        [] => anyhow::bail!(
+            "the source declares `kind = \"{kind}\"` and already names each of its fields ({}), \
+             so nothing would read its output",
+            required_fields(kind).collect::<Vec<_>>().join(", ")
+        ),
+        many => anyhow::bail!(
+            "the source declares `kind = \"{kind}\"`, which needs {}, but its output is read \
+             raw and fills only one: map the fields out of JSON with `fields`, or give all but \
+             one as `heph.auth.literal(\"…\")`",
+            many.join(", ")
+        ),
+    }
+}
+
+/// A source that declares `kind` and names its fields: each field the kind
+/// requires must be among them, by name (D4, I14).
+pub fn declared_fields_cover(kind: MaterialKind, named: &[&str]) -> anyhow::Result<()> {
+    let missing = declared_kind_missing(kind, named)?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "the source declares `kind = \"{kind}\"`, but names no {}: material of kind {kind} \
+         holds {}",
+        missing.join(", "),
+        kind.fields().join(", ")
+    )
+}
+
+/// The field a text source's raw text lands in, or `None` when it reads JSON
+/// (`raw` false). Undeclared: `value`, as always. Declared: the kind's field
+/// ([`declared_raw_field`]), and a JSON source must name every required
+/// field ([`declared_fields_cover`]).
+pub fn text_raw_field(
+    declared: Option<MaterialKind>,
+    fields: &FieldMap,
+    raw: bool,
+) -> anyhow::Result<Option<&'static str>> {
+    let Some(kind) = declared else {
+        return Ok(raw.then_some(RAW_FIELD));
+    };
+    let named: Vec<&str> = fields.keys().map(String::as_str).collect();
+    if raw {
+        declared_raw_field(kind, &named).map(Some)
+    } else {
+        declared_fields_cover(kind, &named).map(|()| None)
+    }
+}
+
+/// The material field each of an env source's variables lands in, in
+/// `names`' order. Undeclared: the name, lowercased. Declared: the same when
+/// the lowercased names already are the kind's fields (`AWS_ACCESS_KEY_ID`,
+/// …); otherwise one variable is the kind's one field, so
+/// `env(["GITHUB_TOKEN"], kind = "bearer")` yields `token`.
+pub fn env_fields(names: &[String], declared: Option<MaterialKind>) -> anyhow::Result<Vec<String>> {
+    let lowered: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let Some(kind) = declared else {
+        return Ok(lowered);
+    };
+    let named: Vec<&str> = lowered.iter().map(String::as_str).collect();
+    let missing = declared_kind_missing(kind, &named)?;
+    match (missing.is_empty(), lowered.len()) {
+        (true, _) => Ok(lowered),
+        (false, 1) => declared_raw_field(kind, &[]).map(|f| vec![f.to_string()]),
+        (false, _) => declared_fields_cover(kind, &named).map(|()| lowered),
+    }
+}
+
+/// A declared material kind, by its name.
+fn parse_material_kind(v: &Value) -> anyhow::Result<MaterialKind> {
+    let name = string(v, "kind")?;
+    MaterialKind::ALL
+        .into_iter()
+        .find(|k| k.as_str() == name)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown material kind {name:?} — a source's `kind` is one of {}",
+                text_kinds()
+            )
+        })
+}
+
+/// The kinds a text source may declare, for a message.
+fn text_kinds() -> String {
+    MaterialKind::ALL
+        .into_iter()
+        .filter(|k| *k != MaterialKind::Files)
+        .map(MaterialKind::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A source's `ttl`: a duration (whole seconds, as the grammar is), at
+/// least one second.
+fn parse_source_ttl(v: &Value) -> anyhow::Result<Duration> {
+    use anyhow::Context as _;
+    let raw = string(v, "ttl")?;
+    let d = hcore::units::parse_duration(&raw).context("a source's `ttl`")?;
+    if d.is_zero() {
+        anyhow::bail!("a source's `ttl` must be at least 1s; leave it out for none");
+    }
+    Ok(d)
+}
+
+/// A source `ttl`, in the resolution key, as whole seconds.
+fn ser_ttl_secs<S: serde::Serializer>(v: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(d) => s.serialize_some(&d.as_secs()),
+        None => s.serialize_none(),
+    }
+}
 
 /// A `fields` map: each value a JSON path (a string) or a literal
 /// (`heph.auth.literal(v)`, the dict `{"literal": v}`).
@@ -60,7 +230,7 @@ fn field_map(v: &Value, what: &str) -> anyhow::Result<FieldMap> {
 pub enum When {
     /// Any CI provider heph can detect.
     Ci,
-    /// One named CI provider (`ci:github_actions`).
+    /// One named CI provider (`ci:gitlab_ci`).
     CiProvider(String),
     /// A terminal is attached, so a human could answer a prompt.
     Interactive,
@@ -157,7 +327,13 @@ pub fn detected_ci_provider(env: &dyn Fn(&str) -> Option<String>) -> Option<&'st
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum SourceKind {
     /// Host environment variables. Probes that each is set.
-    Env { names: Vec<String> },
+    Env {
+        names: Vec<String>,
+        /// The material kind it declares (D4), as [`SourceKind::Exec`]'s;
+        /// one variable then lands in the kind's field ([`env_fields`]).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+    },
     /// A file on the host, read raw or picked apart as JSON.
     File {
         path: String,
@@ -166,6 +342,15 @@ pub enum SourceKind {
         /// maps keep their resolution keys.
         fields: FieldMap,
         expires: Option<String>,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "ser_ttl_secs"
+        )]
+        ttl: Option<Duration>,
     },
     /// One command whose **stdout** is the credential.
     ///
@@ -216,6 +401,21 @@ pub enum SourceKind {
         /// resolution key, and a source that sets it keeps its cached material.
         #[serde(skip)]
         timeout: std::time::Duration,
+        /// The material kind it declares (D4): the kind is then checked by
+        /// name, and a raw stdout lands in the kind's one field instead of
+        /// `value` ([`text_raw_field`]). Left out of the serialization when
+        /// unset, so an undeclared source keeps its resolution key (D8).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+        /// How long material that reports no expiry lives, set when it is
+        /// acquired, before the credential's own `ttl`, which then fills in
+        /// only for sources that set none. Whole seconds in the key, and left
+        /// out of it when unset.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "ser_ttl_secs"
+        )]
+        ttl: Option<Duration>,
     },
     /// Host paths and variables exposed in place — `~/.aws`, `~/.config/gcloud`.
     /// Nothing is copied into the credential store.
@@ -225,6 +425,64 @@ pub enum SourceKind {
     },
     /// A CI provider's OIDC endpoint. Yields `${id_token}`.
     Oidc { provider: String, audience: String },
+    /// One `GET` whose response is the credential, read as [`SourceKind::Exec`]
+    /// reads stdout: a cloud metadata server, a local token endpoint.
+    ///
+    /// `$NAME` in `url` and in a header value is a host variable, read at
+    /// acquire ([`super::requests`]); material fetched with one is never
+    /// persisted (D22). The declaration, templates unexpanded, is the key:
+    /// with no `$NAME`, it is the request.
+    Http {
+        url: String,
+        /// Header name → value template. Sorted, so a map's iteration order
+        /// never reaches the key; left out of it when empty.
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        /// As [`SourceKind::File`]'s.
+        fields: FieldMap,
+        /// As [`SourceKind::File`]'s, or a JWT's `exp` ([`Expires::JwtExp`]).
+        expires: Option<Expires>,
+        /// What the probe does beyond checking each `$NAME` is set. It does
+        /// not decide which material the request yields: never in the key.
+        #[serde(skip)]
+        probe: HttpProbe,
+        /// How long the request may take: [`REQUEST_DEFAULT_TIMEOUT`] unless
+        /// set. Never in the key, as [`SourceKind::Exec`]'s.
+        #[serde(skip)]
+        timeout: Duration,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "ser_ttl_secs"
+        )]
+        ttl: Option<Duration>,
+    },
+    /// One HTTP request over a Unix socket, whose response is the credential:
+    /// a SPIFFE Workload API sidecar, a local broker. No network.
+    Socket {
+        /// The socket file; `~/` is the home directory, a relative path is
+        /// from the workspace root. Under [`SUN_PATH_MAX`] bytes.
+        path: String,
+        request: SocketRequest,
+        /// As [`SourceKind::File`]'s.
+        fields: FieldMap,
+        expires: Option<String>,
+        /// As [`SourceKind::Http`]'s.
+        #[serde(skip)]
+        timeout: Duration,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "ser_ttl_secs"
+        )]
+        ttl: Option<Duration>,
+    },
     /// A target address.
     ///
     /// The driver of the referenced target decides what this means, so it needs
@@ -232,6 +490,125 @@ pub enum SourceKind {
     /// is a producer whose outputs become material.
     Target { addr: String },
 }
+
+/// Where an `http` source reads its material's expiry (R-D11).
+///
+/// Untagged, so a path serializes as the bare string every `expires` always
+/// was: an existing source keeps its resolution key. Only `http` takes the
+/// JWT form; every other text source's `expires` is a path, and an `exec`
+/// printing an id_token gains no expiry from it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Expires {
+    /// A JSON path to a duration or a timestamp
+    /// ([`super::sources::parse_expiry`]).
+    Path(String),
+    /// A JSON path to a JWT whose `exp` claim, parsed and never verified, is
+    /// the absolute expiry ([`super::sources::jwt_exp`]). Written
+    /// `expires = {"jwt_exp": "value"}`.
+    JwtExp { jwt_exp: String },
+}
+
+impl Expires {
+    /// The JSON path the expiry is read from, whichever form.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Path(p) | Self::JwtExp { jwt_exp: p } => p,
+        }
+    }
+
+    /// The form a source's reader takes.
+    pub fn at(&self) -> super::sources::ExpiryAt<'_> {
+        match self {
+            Self::Path(p) => super::sources::ExpiryAt::Path(p),
+            Self::JwtExp { jwt_exp } => super::sources::ExpiryAt::JwtExp(jwt_exp),
+        }
+    }
+
+    /// `expires` as written: a path, or `{"jwt_exp": <path>}`.
+    fn parse(v: &Value) -> anyhow::Result<Self> {
+        let Value::Map(m) = v else {
+            return Ok(Self::Path(string(v, "expires")?));
+        };
+        match m.get(JWT_EXP_KEY) {
+            Some(p) if m.len() == 1 => {
+                let jwt_exp = string(p, "expires.jwt_exp")?;
+                if jwt_exp.is_empty() {
+                    anyhow::bail!("`expires = {{\"jwt_exp\": …}}` names an empty JSON path");
+                }
+                Ok(Self::JwtExp { jwt_exp })
+            }
+            _ => {
+                let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                anyhow::bail!(
+                    "a credential source's `expires` is a JSON path, or \
+                     `{{\"jwt_exp\": <path>}}` naming a JWT whose `exp` is the expiry; \
+                     got a dict with keys {keys:?}"
+                )
+            }
+        }
+    }
+
+    /// The path of a source kind that reads no JWT: every text source but
+    /// `http` (R-D11).
+    fn path_only(e: Option<Self>, kind: &str) -> anyhow::Result<Option<String>> {
+        match e {
+            None => Ok(None),
+            Some(Self::Path(p)) => Ok(Some(p)),
+            Some(Self::JwtExp { .. }) => anyhow::bail!(
+                "`expires = {{\"jwt_exp\": …}}` is the `http` source's alone; a `{kind}` \
+                 source's `expires` is a JSON path to a duration or a timestamp"
+            ),
+        }
+    }
+}
+
+/// The key of [`Expires::JwtExp`]'s dict.
+const JWT_EXP_KEY: &str = "jwt_exp";
+
+/// What an `http` source's probe does beyond checking that each `$NAME` it
+/// reads is set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpProbe {
+    /// Nothing: no request, no connection. The source applies where its
+    /// `when` and its variables say it does.
+    #[default]
+    None,
+    /// A TCP connect to the URL's host and port, bounded
+    /// ([`super::requests::CONNECT_PROBE_BOUND`]): for a metadata server that
+    /// exists on one host and not another.
+    Connect,
+}
+
+/// The request a `socket` source sends.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SocketRequest {
+    /// `GET` or `POST`.
+    pub method: String,
+    /// The request path, from `/`.
+    pub path: String,
+    /// As [`SourceKind::Http`]'s.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// A `POST` body; `$NAME` is a host variable here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// The methods a `socket` source's request may use.
+pub(crate) const SOCKET_METHODS: &[&str] = &["GET", "POST"];
+
+/// The longest Unix socket path a `socket` source may name: `sun_path` is 104
+/// bytes on macOS (with its terminating NUL) and 108 on Linux, and the
+/// smaller is the budget, so a declaration that works on one works on both.
+pub const SUN_PATH_MAX: usize = 104;
+
+/// How long an `http` or `socket` source's request may take when the source
+/// sets no `timeout`: a token endpoint answers in milliseconds, and a hung
+/// one must fail the source rather than the build's patience.
+pub const REQUEST_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `kind` of an inline source. [`SourceDecl::parse_inline`] matches on this,
 /// exhaustively, and a spelling becomes one only through [`InlineKind::ALL`] —
@@ -244,16 +621,20 @@ pub(crate) enum InlineKind {
     Exec,
     Passthrough,
     Oidc,
+    Http,
+    Socket,
 }
 
 impl InlineKind {
     /// Every kind, in the order the schema lists them.
-    pub(crate) const ALL: [InlineKind; 5] = [
+    pub(crate) const ALL: [InlineKind; 7] = [
         InlineKind::Env,
         InlineKind::File,
         InlineKind::Exec,
         InlineKind::Passthrough,
         InlineKind::Oidc,
+        InlineKind::Http,
+        InlineKind::Socket,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -263,6 +644,8 @@ impl InlineKind {
             InlineKind::Exec => "exec",
             InlineKind::Passthrough => "passthrough",
             InlineKind::Oidc => "oidc",
+            InlineKind::Http => "http",
+            InlineKind::Socket => "socket",
         }
     }
 
@@ -278,8 +661,8 @@ impl InlineKind {
 pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The `provider` spellings an `oidc` source accepts; the parser checks against
-/// this list.
-pub(crate) const OIDC_PROVIDERS: &[&str] = &["github_actions", "generic"];
+/// this list. GitHub Actions' minting is the `gh` plugin's (D7, I16).
+pub(crate) const OIDC_PROVIDERS: &[&str] = &["generic"];
 
 impl SourceKind {
     pub fn kind_name(&self) -> &'static str {
@@ -289,6 +672,8 @@ impl SourceKind {
             Self::Exec { .. } => "exec",
             Self::Passthrough { .. } => "passthrough",
             Self::Oidc { .. } => "oidc",
+            Self::Http { .. } => "http",
+            Self::Socket { .. } => "socket",
             Self::Target { .. } => "target",
         }
     }
@@ -323,13 +708,16 @@ impl SourceDecl {
             SourceKind::Exec { .. } => Some("auth.exec"),
             SourceKind::Passthrough { .. } => Some("auth.passthrough"),
             SourceKind::Oidc { .. } => Some("auth.oidc"),
+            SourceKind::Http { .. } => Some("auth.http"),
+            SourceKind::Socket { .. } => Some("auth.socket"),
             SourceKind::Target { .. } => None,
         }
     }
 
     /// The source's slice of the declaration, as its component reads it:
-    /// the kind's fields, plus what the resolution key leaves out (an exec
-    /// source's `timeout`, in milliseconds).
+    /// the kind's fields, plus what the resolution key leaves out (an exec,
+    /// http or socket source's `timeout`, in milliseconds; an http source's
+    /// `probe`).
     pub fn config(&self) -> anyhow::Result<serde_json::Value> {
         use anyhow::Context as _;
         let tagged = serde_json::to_value(&self.kind).context("serialize the source")?;
@@ -341,13 +729,25 @@ impl SourceDecl {
                 .unwrap_or(serde_json::Value::Null),
             other => other,
         };
-        if let (SourceKind::Exec { timeout, .. }, serde_json::Value::Object(m)) =
-            (&self.kind, &mut inner)
-        {
-            m.insert(
-                "timeout_ms".to_string(),
-                serde_json::Value::from(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
-            );
+        let timeout = match &self.kind {
+            SourceKind::Exec { timeout, .. }
+            | SourceKind::Http { timeout, .. }
+            | SourceKind::Socket { timeout, .. } => Some(*timeout),
+            _ => None,
+        };
+        if let serde_json::Value::Object(m) = &mut inner {
+            if let Some(timeout) = timeout {
+                m.insert(
+                    "timeout_ms".to_string(),
+                    serde_json::Value::from(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+                );
+            }
+            if let SourceKind::Http { probe, .. } = &self.kind {
+                m.insert(
+                    "probe".to_string(),
+                    serde_json::to_value(probe).context("serialize the `http` probe")?,
+                );
+            }
         }
         Ok(inner)
     }
@@ -405,7 +805,7 @@ impl SourceDecl {
     /// A one-line label for `heph auth status` / `heph auth explain`.
     pub fn label(&self) -> String {
         match &self.kind {
-            SourceKind::Env { names } => format!("env({})", names.join(",")),
+            SourceKind::Env { names, .. } => format!("env({})", names.join(",")),
             SourceKind::File { path, .. } => format!("file({path})"),
             SourceKind::Exec { run, tools, .. } => {
                 let program = run.first().map(String::as_str).unwrap_or("");
@@ -424,6 +824,15 @@ impl SourceDecl {
                 format!("passthrough({})", names.join(","))
             }
             SourceKind::Oidc { provider, .. } => format!("oidc({provider})"),
+            // No query: a label is printed by status, explain and every
+            // failure, and a query is where a URL carries a key.
+            SourceKind::Http { url, .. } => {
+                format!(
+                    "http({})",
+                    url.split_once('?').map_or(url.as_str(), |(u, _)| u)
+                )
+            }
+            SourceKind::Socket { path, .. } => format!("socket({path})"),
             SourceKind::Target { addr } => format!("target({addr})"),
         }
     }
@@ -439,7 +848,7 @@ impl SourceDecl {
     /// `login` only then, never for a program that is not there.
     pub fn default_hint(&self, sign_in_repairs: bool) -> String {
         match &self.kind {
-            SourceKind::Env { names } => format!(
+            SourceKind::Env { names, .. } => format!(
                 "set {} in this environment, or add it to the job's secrets",
                 names.join(", ")
             ),
@@ -480,11 +889,29 @@ impl SourceDecl {
                 ps.sort_unstable();
                 format!("sign in with the tool that writes {}", ps.join(", "))
             }
-            SourceKind::Oidc { provider, .. } if provider == "github_actions" => {
-                "add `permissions: { id-token: write }` to the job".to_string()
-            }
             SourceKind::Oidc { provider, .. } => {
                 format!("no {provider} OIDC endpoint is present in this environment")
+            }
+            SourceKind::Http { .. } | SourceKind::Socket { .. } => {
+                let vars = super::requests::template_vars(self);
+                if vars.is_empty() {
+                    let what = match &self.kind {
+                        SourceKind::Socket { path, .. } => {
+                            format!("start the service that listens on {path}")
+                        }
+                        _ => "check that the endpoint is reachable from this host".to_string(),
+                    };
+                    format!(
+                        "{what}, or give the source a `when` that selects the hosts where it \
+                         applies"
+                    )
+                } else {
+                    format!(
+                        "set {} in this environment, or give the source a `when` that selects \
+                         the hosts where it applies",
+                        vars.into_iter().collect::<Vec<_>>().join(", ")
+                    )
+                }
             }
             SourceKind::Target { .. } => {
                 "this source is selected by `when`, and no `when` matched here".to_string()
@@ -524,7 +951,7 @@ impl SourceDecl {
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "an inline credential source needs a `kind` — one of env, file, exec, \
-                     passthrough, oidc. Normally you write `heph.auth.exec([...])` rather than \
+                     passthrough, oidc, http, socket. Normally you write `heph.auth.exec([...])` rather than \
                      the dict"
                 )
             })
@@ -546,17 +973,24 @@ impl SourceDecl {
             .map(|v| field_map(v, "fields"))
             .transpose()?
             .unwrap_or_default();
-        let expires = m.get("expires").map(|v| string(v, "expires")).transpose()?;
+        // A path for every text source; `http` alone may name a JWT (R-D11),
+        // so each other kind takes the path back out with `path_only`.
+        let expires = m.get("expires").map(Expires::parse).transpose()?;
         let login = m
             .get("login")
             .map(parse_login)
             .transpose()?
             .unwrap_or_default();
+        // `kind` names the source kind in the dict, so the material kind a
+        // source declares (D4) travels as `yields`; the constructors take it
+        // as `kind`.
+        let yields = m.get("yields").map(parse_material_kind).transpose()?;
+        let ttl = m.get("ttl").map(parse_source_ttl).transpose()?;
 
         let Some(inline_kind) = InlineKind::parse(&kind_name) else {
             anyhow::bail!(
                 "unknown credential source kind {kind_name:?} — core knows env, file, exec, \
-                 passthrough and oidc, and nothing else. There is deliberately no per-product \
+                 passthrough, oidc, http and socket, and nothing else. There is deliberately no per-product \
                  source: a secret manager is `exec` with a field map, or a target when its tool \
                  lives in an environment"
             );
@@ -574,10 +1008,19 @@ impl SourceDecl {
                 }
                 reject(
                     m,
-                    &["kind", "when", "credentials", "present", "hint", "names"],
+                    &[
+                        "kind",
+                        "when",
+                        "credentials",
+                        "present",
+                        "hint",
+                        "names",
+                        "yields",
+                    ],
                     "env",
                 )?;
-                SourceKind::Env { names }
+                env_fields(&names, yields)?;
+                SourceKind::Env { names, yields }
             }
             InlineKind::File => {
                 let path = string(
@@ -597,13 +1040,19 @@ impl SourceDecl {
                         "path",
                         "fields",
                         "expires",
+                        "yields",
+                        "ttl",
                     ],
                     "file",
                 )?;
+                let expires = Expires::path_only(expires, "file")?;
+                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::File {
                     path,
                     fields,
                     expires,
+                    yields,
+                    ttl,
                 }
             }
             InlineKind::Exec => {
@@ -662,9 +1111,13 @@ impl SourceDecl {
                         "tools",
                         "env",
                         "timeout",
+                        "yields",
+                        "ttl",
                     ],
                     "exec",
                 )?;
+                let expires = Expires::path_only(expires, "exec")?;
+                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::Exec {
                     run,
                     fields,
@@ -677,6 +1130,8 @@ impl SourceDecl {
                     tools,
                     env,
                     timeout,
+                    yields,
+                    ttl,
                 }
             }
             InlineKind::Passthrough => {
@@ -707,15 +1162,30 @@ impl SourceDecl {
                 SourceKind::Passthrough { paths, login }
             }
             InlineKind::Oidc => {
+                use super::functions::{LEGACY_FN, LEGACY_PLUGIN, LEGACY_PROVIDER};
                 let provider = m
                     .get("provider")
                     .map(|v| string(v, "provider"))
                     .transpose()?
-                    .unwrap_or_else(|| "github_actions".to_string());
+                    .unwrap_or_default();
+                // D7: GitHub's minting is the `gh` plugin's now. The function
+                // `heph.auth.oidc` maps the legacy name onto it; a hand-written
+                // dict cannot, so it is pointed at the function.
+                if provider.is_empty() || provider == LEGACY_PROVIDER {
+                    anyhow::bail!(
+                        "an inline `oidc` source with provider {LEGACY_PROVIDER:?} (the old \
+                         default) is the `{LEGACY_PLUGIN}` plugin's \
+                         `heph.{LEGACY_PLUGIN}.{LEGACY_FN}`: write \
+                         `heph.auth.oidc({LEGACY_PROVIDER:?})` or \
+                         `heph.{LEGACY_PLUGIN}.{LEGACY_FN}(…)` instead, with the \
+                         `{LEGACY_PLUGIN}` plugin's entry in `plugins:` in `.hephconfig`; an \
+                         inline `oidc` source names `provider = \"generic\"`"
+                    );
+                }
                 if !OIDC_PROVIDERS.contains(&provider.as_str()) {
                     anyhow::bail!(
-                        "unknown oidc `provider` {provider:?} — heph knows `github_actions` and \
-                         `generic` (a token named by variable or file)"
+                        "unknown oidc `provider` {provider:?} — the builtin knows `generic` (a \
+                         token named by variable or file)"
                     );
                 }
                 let audience = m
@@ -737,6 +1207,111 @@ impl SourceDecl {
                     "oidc",
                 )?;
                 SourceKind::Oidc { provider, audience }
+            }
+            InlineKind::Http => {
+                let url = string(
+                    m.get("url").ok_or_else(|| {
+                        anyhow::anyhow!("an `http` credential source needs a `url`")
+                    })?,
+                    "url",
+                )?;
+                let headers = m
+                    .get("headers")
+                    .map(|v| str_map(v, "headers"))
+                    .transpose()?
+                    .unwrap_or_default();
+                let probe = match m.get("probe").map(|v| string(v, "probe")).transpose()? {
+                    None => HttpProbe::None,
+                    Some(p) if p == "connect" => HttpProbe::Connect,
+                    Some(p) => anyhow::bail!(
+                        "an `http` source's `probe` is `connect` or left out, not {p:?}: \
+                         left out, the probe makes no request"
+                    ),
+                };
+                let timeout = parse_request_timeout(m, "http")?;
+                reject(
+                    m,
+                    &[
+                        "kind",
+                        "when",
+                        "credentials",
+                        "present",
+                        "hint",
+                        "url",
+                        "headers",
+                        "fields",
+                        "expires",
+                        "probe",
+                        "timeout",
+                        "yields",
+                        "ttl",
+                    ],
+                    "http",
+                )?;
+                super::requests::check_http(&url, &headers)?;
+                text_raw_field(
+                    yields,
+                    &fields,
+                    reads_raw(&fields, expires.as_ref().map(Expires::key)),
+                )?;
+                SourceKind::Http {
+                    url,
+                    headers,
+                    fields,
+                    expires,
+                    probe,
+                    timeout,
+                    yields,
+                    ttl,
+                }
+            }
+            InlineKind::Socket => {
+                let path = string(
+                    m.get("path").ok_or_else(|| {
+                        anyhow::anyhow!("a `socket` credential source needs a `path`")
+                    })?,
+                    "path",
+                )?;
+                let request = match m.get("request") {
+                    None => SocketRequest {
+                        method: "GET".to_string(),
+                        path: "/".to_string(),
+                        headers: BTreeMap::new(),
+                        body: None,
+                    },
+                    Some(v) => parse_socket_request(v)?,
+                };
+                let timeout = parse_request_timeout(m, "socket")?;
+                reject(
+                    m,
+                    &[
+                        "kind",
+                        "when",
+                        "credentials",
+                        "present",
+                        "hint",
+                        "path",
+                        "request",
+                        "fields",
+                        "expires",
+                        "timeout",
+                        "yields",
+                        "ttl",
+                    ],
+                    "socket",
+                )?;
+                super::requests::check_socket(&path, &request)?;
+                let expires = Expires::path_only(expires, "socket")?;
+                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
+                SourceKind::Socket {
+                    path,
+                    request,
+                    fields,
+                    expires,
+                    timeout,
+                    yields,
+                    ttl,
+                }
             }
         };
 
@@ -875,6 +1450,71 @@ fn parse_login(v: &Value) -> anyhow::Result<Vec<Vec<String>>> {
 /// A silently-ignored `login` on an `oidc` source is a workflow the author
 /// believes exists and does not, which surfaces much later as an expiry nobody
 /// can repair.
+/// An `http` or `socket` source's `timeout`, [`REQUEST_DEFAULT_TIMEOUT`]
+/// when unset.
+fn parse_request_timeout(
+    m: &std::collections::HashMap<String, Value>,
+    kind: &str,
+) -> anyhow::Result<Duration> {
+    use anyhow::Context as _;
+    let Some(v) = m.get("timeout") else {
+        return Ok(REQUEST_DEFAULT_TIMEOUT);
+    };
+    let d = hcore::units::parse_duration(&string(v, "timeout")?)
+        .with_context(|| format!("a `{kind}` source's `timeout`"))?;
+    if d.is_zero() {
+        anyhow::bail!(
+            "a `{kind}` source's `timeout` must be longer than zero; leave it out for the \
+             default ({})",
+            hcore::units::format_duration(REQUEST_DEFAULT_TIMEOUT)
+        );
+    }
+    Ok(d)
+}
+
+/// A `socket` source's `request`: a path (`"/token"`), or a dict of
+/// `method`, `path`, `headers` and `body`.
+fn parse_socket_request(v: &Value) -> anyhow::Result<SocketRequest> {
+    let m = match v {
+        Value::String(path) => {
+            return Ok(SocketRequest {
+                method: "GET".to_string(),
+                path: path.clone(),
+                headers: BTreeMap::new(),
+                body: None,
+            });
+        }
+        Value::Map(m) => m,
+        _ => anyhow::bail!(
+            "a `socket` source's `request` is a path or a dict of method, path, headers and body"
+        ),
+    };
+    let mut unknown: Vec<&str> = m
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !["method", "path", "headers", "body"].contains(k))
+        .collect();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "a `socket` source's `request` does not take {}: it accepts `method`, `path`, \
+             `headers` and `body`",
+            unknown.join(", ")
+        );
+    }
+    let opt = |k: &str| m.get(k).map(|v| string(v, k)).transpose();
+    Ok(SocketRequest {
+        method: opt("method")?.unwrap_or_else(|| "GET".to_string()),
+        path: opt("path")?.unwrap_or_else(|| "/".to_string()),
+        headers: m
+            .get("headers")
+            .map(|v| str_map(v, "headers"))
+            .transpose()?
+            .unwrap_or_default(),
+        body: opt("body")?,
+    })
+}
+
 fn reject(
     m: &std::collections::HashMap<String, Value>,
     allowed: &[&str],
@@ -1066,6 +1706,299 @@ mod tests {
         );
     }
 
+    /// R-D11: an `http` source's `expires` path keeps the bare-string key it
+    /// always had; the JWT form is a dict in the key, so a source that
+    /// switches between the two never shares material.
+    #[test]
+    fn an_http_expires_path_keeps_its_key_and_jwt_exp_is_a_dict() {
+        let http = |expires: Value| {
+            let d = SourceDecl::parse(&map(&[
+                ("kind", s("http")),
+                ("url", s("http://127.0.0.1:1/t")),
+                ("fields", map(&[("token", s("value"))])),
+                ("expires", expires),
+            ]))
+            .expect("parse");
+            serde_json::to_string(&d.kind).expect("serialize")
+        };
+        assert_eq!(
+            http(s("expires_in")),
+            r#"{"Http":{"url":"http://127.0.0.1:1/t","fields":{"token":"value"},"expires":"expires_in"}}"#
+        );
+        assert_eq!(
+            http(map(&[("jwt_exp", s("value"))])),
+            r#"{"Http":{"url":"http://127.0.0.1:1/t","fields":{"token":"value"},"expires":{"jwt_exp":"value"}}}"#
+        );
+        for (bad, says) in [
+            (
+                map(&[("jwt", s("value"))]),
+                "got a dict with keys [\"jwt\"]",
+            ),
+            (
+                map(&[("jwt_exp", s("value")), ("x", s("y"))]),
+                "got a dict with keys [\"jwt_exp\", \"x\"]",
+            ),
+            (map(&[("jwt_exp", s(""))]), "names an empty JSON path"),
+        ] {
+            let err = SourceDecl::parse(&map(&[
+                ("kind", s("http")),
+                ("url", s("http://127.0.0.1:1/t")),
+                ("fields", map(&[("token", s("value"))])),
+                ("expires", bad),
+            ]))
+            .expect_err(says);
+            assert!(format!("{err:#}").contains(says), "{err:#}");
+        }
+    }
+
+    /// D8: a declared `kind` and a source `ttl` reach the resolution key
+    /// (`yields`, and the ttl in whole seconds), each only when set: the
+    /// declaration above, with neither, keeps its bytes.
+    #[test]
+    fn a_declared_kind_and_ttl_reach_the_key_only_when_set() {
+        let d = SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", list(&["gh", "auth", "token"])),
+            ("yields", s("bearer")),
+            ("ttl", s("45m")),
+        ]))
+        .expect("parse");
+        assert_eq!(
+            serde_json::to_string(&d.kind).expect("serialize"),
+            r#"{"Exec":{"run":["gh","auth","token"],"fields":{},"expires":null,"login":[],"runner":null,"yields":"bearer","ttl":2700}}"#
+        );
+        let e = SourceDecl::parse(&map(&[
+            ("kind", s("env")),
+            ("names", list(&["GITHUB_TOKEN"])),
+            ("yields", s("bearer")),
+        ]))
+        .expect("parse");
+        assert_eq!(
+            serde_json::to_string(&e.kind).expect("serialize"),
+            r#"{"Env":{"names":["GITHUB_TOKEN"],"yields":"bearer"}}"#
+        );
+    }
+
+    fn parse_err(pairs: &[(&str, Value)]) -> String {
+        format!("{:#}", SourceDecl::parse(&map(pairs)).expect_err("refused"))
+    }
+
+    /// D4, I14: a declared kind is checked by name when the declaration is
+    /// parsed. A raw text fills the kind's one field nothing else supplies;
+    /// a JSON field map must name each field the kind holds; a field of
+    /// another kind, `files`, and an unknown kind are refused.
+    #[test]
+    fn a_declared_kind_checks_by_name_not_structure() {
+        let raw = FieldMap::new();
+        let lit = |f: &str| {
+            FieldMap::from([(
+                f.to_string(),
+                FieldRef::Literal {
+                    literal: "x".to_string(),
+                },
+            )])
+        };
+        let path = |fs: &[&str]| -> FieldMap {
+            fs.iter()
+                .map(|f| ((*f).to_string(), FieldRef::Path((*f).to_string())))
+                .collect()
+        };
+        use MaterialKind::{Aws, Basic, Bearer, IdToken};
+        // Accepted, and where a raw text lands.
+        for (kind, fields, is_raw, want) in [
+            (Bearer, raw.clone(), true, Some("token")),
+            (IdToken, raw.clone(), true, Some("id_token")),
+            (Basic, lit("username"), true, Some("password")),
+            (Basic, lit("password"), true, Some("username")),
+            (Bearer, path(&["token"]), false, None),
+            (
+                Aws,
+                path(&["access_key_id", "secret_access_key"]),
+                false,
+                None,
+            ),
+            (
+                Aws,
+                path(&["access_key_id", "secret_access_key", "session_token"]),
+                false,
+                None,
+            ),
+            // A field no kind owns rides along.
+            (Bearer, lit("registry"), true, Some("token")),
+        ] {
+            assert_eq!(
+                text_raw_field(Some(kind), &fields, is_raw).expect("accepted"),
+                want,
+                "{kind} {fields:?}"
+            );
+        }
+        // Refused, each naming what is wrong.
+        for (kind, fields, is_raw, wants) in [
+            (Basic, raw.clone(), true, "needs username, password"),
+            (Aws, raw.clone(), true, "access_key_id, secret_access_key"),
+            (Bearer, lit("token"), true, "nothing would read its output"),
+            (
+                Bearer,
+                path(&["id_token"]),
+                false,
+                "`id_token` is id_token's",
+            ),
+            (Bearer, lit("password"), true, "`password` is basic's"),
+            (
+                Aws,
+                path(&["access_key_id"]),
+                false,
+                "names no secret_access_key",
+            ),
+            // By name: the PascalCase spellings an undeclared source may use
+            // are not the kind's fields.
+            (
+                Aws,
+                path(&["AccessKeyId", "SecretAccessKey"]),
+                false,
+                "names no access_key_id",
+            ),
+            (
+                MaterialKind::Files,
+                raw.clone(),
+                true,
+                "a source that reads text yields fields",
+            ),
+        ] {
+            let err = format!(
+                "{:#}",
+                text_raw_field(Some(kind), &fields, is_raw).expect_err("refused")
+            );
+            assert!(err.contains(wants), "{kind} {fields:?}: {err}");
+        }
+
+        // Through the parser: an unknown kind, `files`, and a mismatch.
+        let exec = |yields: &str, fields: Option<Value>| {
+            let mut pairs = vec![
+                ("kind", s("exec")),
+                ("run", list(&["sh"])),
+                ("yields", s(yields)),
+            ];
+            if let Some(f) = fields {
+                pairs.push(("fields", f));
+            }
+            parse_err(&pairs)
+        };
+        assert!(
+            exec("Bearer", None).contains("unknown material kind \"Bearer\""),
+            "case-sensitive"
+        );
+        assert!(exec("files", None).contains("yields fields"));
+        assert!(
+            exec("aws", Some(map(&[("token", s("t"))]))).contains("`token` is bearer's"),
+            "a JSON field of another kind"
+        );
+        // A kind on a source that reads no text is not a key it takes.
+        assert!(
+            parse_err(&[
+                ("kind", s("passthrough")),
+                ("paths", map(&[("c", s("~/.aws"))])),
+                ("yields", s("bearer")),
+            ])
+            .contains("does not take `yields`")
+        );
+    }
+
+    /// D4: an env source with a declared kind puts one variable in the
+    /// kind's field; variables that already are the kind's fields stay as
+    /// they are; anything else is refused at parse.
+    #[test]
+    fn a_declared_env_kind_maps_one_variable() {
+        let names = |ns: &[&str]| ns.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            env_fields(&names(&["GITHUB_TOKEN"]), Some(MaterialKind::Bearer)).expect("one"),
+            ["token"]
+        );
+        assert_eq!(
+            env_fields(
+                &names(&["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"]),
+                Some(MaterialKind::Aws)
+            )
+            .expect("the kind's own names"),
+            ["access_key_id", "secret_access_key", "session_token"]
+        );
+        for (ns, kind, wants) in [
+            // By name: `aws_access_key_id` is not the kind's field.
+            (
+                &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"][..],
+                MaterialKind::Aws,
+                "names no access_key_id, secret_access_key",
+            ),
+            (&["A", "B"][..], MaterialKind::Bearer, "names no token"),
+            (
+                &["PASS"][..],
+                MaterialKind::Basic,
+                "needs username, password",
+            ),
+            (
+                &["ID_TOKEN"][..],
+                MaterialKind::Bearer,
+                "`id_token` is id_token's",
+            ),
+        ] {
+            let err = format!(
+                "{:#}",
+                env_fields(&names(ns), Some(kind)).expect_err("refused")
+            );
+            assert!(err.contains(wants), "{ns:?} {kind}: {err}");
+        }
+    }
+
+    /// D4: a source with no declared kind is typed from its fields as
+    /// before: a raw text is `value`, a JSON map its keys, an env variable
+    /// its name lowercased — none of them refused for being no kind.
+    #[test]
+    fn an_undeclared_source_is_still_typed_from_its_fields() {
+        assert_eq!(
+            text_raw_field(None, &FieldMap::new(), true).expect("raw"),
+            Some(RAW_FIELD)
+        );
+        let fields = FieldMap::from([("tokén".to_string(), FieldRef::Path("t".to_string()))]);
+        assert_eq!(text_raw_field(None, &fields, false).expect("json"), None);
+        assert_eq!(
+            env_fields(&["ID_TOKEN".to_string(), "X".to_string()], None).expect("env"),
+            ["id_token", "x"]
+        );
+    }
+
+    /// A source's `ttl` is a duration of at least a second, on `exec` and
+    /// `file` only; it parses into whole seconds.
+    #[test]
+    fn a_source_ttl_parses_on_exec_and_file() {
+        for kind in ["exec", "file"] {
+            let mut pairs = vec![
+                ("kind", s(kind)),
+                ("run", list(&["sh"])),
+                ("path", s("~/t")),
+            ];
+            pairs.retain(|(k, _)| !matches!((kind, *k), ("exec", "path") | ("file", "run")));
+            pairs.push(("ttl", s("1h")));
+            let d = SourceDecl::parse(&map(&pairs)).expect("parse");
+            let ttl = match d.kind {
+                SourceKind::Exec { ttl, .. } | SourceKind::File { ttl, .. } => ttl,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(ttl, Some(Duration::from_secs(3600)), "{kind}");
+        }
+        let exec_ttl =
+            |t: &str| parse_err(&[("kind", s("exec")), ("run", list(&["sh"])), ("ttl", s(t))]);
+        assert!(exec_ttl("0s").contains("at least 1s"));
+        assert!(exec_ttl("soon").contains("a source's `ttl`"));
+        assert!(
+            parse_err(&[
+                ("kind", s("env")),
+                ("names", list(&["T"])),
+                ("ttl", s("1h"))
+            ])
+            .contains("does not take `ttl`")
+        );
+    }
+
     /// `tools` parses as a list of addresses (`|output` allowed), labels the
     /// source by where its program comes from, and is refused with a `runner`
     /// (which owns PATH) or when an entry is not an address.
@@ -1221,6 +2154,54 @@ mod tests {
         }
     }
 
+    /// D7: an inline `oidc` dict cannot reach the `gh` plugin, so the legacy
+    /// provider (and the old default, no provider) is refused, pointing at
+    /// the function and the plugin entry.
+    #[test]
+    fn an_inline_github_actions_oidc_points_at_the_gh_function() {
+        for pairs in [
+            vec![("kind", s("oidc")), ("provider", s("github_actions"))],
+            vec![("kind", s("oidc"))],
+            vec![("kind", s("oidc")), ("audience", s("a"))],
+        ] {
+            let msg = parse_err(&pairs);
+            for want in [
+                "heph.gh.actions_id_token",
+                "heph.auth.oidc(\"github_actions\")",
+                "plugins:",
+                "provider = \"generic\"",
+            ] {
+                assert!(msg.contains(want), "{want:?} missing from: {msg}");
+            }
+        }
+    }
+
+    /// An `http` URL that starts with a host variable is the whole endpoint
+    /// from the host (`heph.gh.actions_id_token`'s): its scheme is checked
+    /// once expanded. A literal start must still be http or https, and a
+    /// `$$` is a literal `$`, not a variable.
+    #[test]
+    fn an_http_url_may_start_with_a_host_variable() {
+        let http = |url: &str| SourceDecl::parse(&map(&[("kind", s("http")), ("url", s(url))]));
+        for ok in [
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=a",
+            "$URL",
+            "https://example.test/$PATH",
+            "http://127.0.0.1:1/t",
+        ] {
+            http(ok).unwrap_or_else(|e| panic!("{ok:?} must parse: {e:#}"));
+        }
+        for bad in [
+            "ftp://example.test/",
+            "$$URL",
+            "example.test/$URL",
+            "",
+            "${URL}",
+        ] {
+            http(bad).expect_err(bad);
+        }
+    }
+
     #[test]
     fn a_product_named_source_kind_is_refused_with_the_reason() {
         let err = SourceDecl::parse(&map(&[("kind", s("vault"))])).expect_err("must fail");
@@ -1263,11 +2244,14 @@ mod tests {
         let kinds = [
             SourceKind::Env {
                 names: vec!["A".to_string()],
+                yields: None,
             },
             SourceKind::File {
                 path: "~/x".to_string(),
                 fields: BTreeMap::new(),
                 expires: None,
+                yields: None,
+                ttl: None,
             },
             SourceKind::Exec {
                 run: vec!["aws".to_string()],
@@ -1278,13 +2262,15 @@ mod tests {
                 tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             SourceKind::Passthrough {
                 paths: BTreeMap::from([("c".to_string(), "~/.aws".to_string())]),
                 login: vec![],
             },
             SourceKind::Oidc {
-                provider: "github_actions".to_string(),
+                provider: "generic".to_string(),
                 audience: "a".to_string(),
             },
             SourceKind::Target {
@@ -1322,6 +2308,8 @@ mod tests {
                 tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             when: None,
             credentials: vec![],
@@ -1360,6 +2348,8 @@ mod tests {
                 tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             when: None,
             credentials: vec![],
@@ -1377,5 +2367,167 @@ mod tests {
     fn an_inline_source_needs_a_kind() {
         let err = SourceDecl::parse(&Value::Map(HashMap::new())).expect_err("must fail");
         assert!(format!("{err:#}").contains("needs a `kind`"), "{err:#}");
+    }
+
+    fn http(url: &str, extra: &[(&str, Value)]) -> anyhow::Result<SourceDecl> {
+        let mut pairs = vec![("kind", s("http")), ("url", s(url))];
+        pairs.extend(extra.iter().cloned());
+        SourceDecl::parse(&map(&pairs))
+    }
+
+    /// `$NAME` is a host variable and `$$` a literal `$`, in the URL and in
+    /// a header value; any other `$`, `${…}` included, is refused when the
+    /// declaration is parsed, never at acquire.
+    #[test]
+    fn a_request_template_takes_dollar_name_and_dollar_dollar_only() {
+        let vars = |url: &str, header: &str| {
+            let d = http(url, &[("headers", map(&[("X-A", s(header))]))])
+                .unwrap_or_else(|e| panic!("{url} {header}: {e:#}"));
+            super::super::requests::template_vars(&d)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vars("https://h/t?k=$KEY", "Bearer $TOK"), ["KEY", "TOK"]);
+        assert_eq!(vars("https://h/$$x", "a$$b"), Vec::<String>::new());
+        assert_eq!(vars("https://h/$_A1.b", "$A$B"), ["A", "B", "_A1"]);
+        // `$$NAME` is a literal `$` and the text `NAME`, not a variable.
+        assert_eq!(vars("https://h/$$KEY", "x"), Vec::<String>::new());
+        for bad in ["${KEY}", "$", "$1", "$-", "a $ b", "$é"] {
+            for (url, header) in [
+                (format!("https://h/{bad}"), "x".to_string()),
+                ("https://h/".to_string(), bad.to_string()),
+            ] {
+                let err = http(&url, &[("headers", map(&[("X-A", s(&header))]))])
+                    .expect_err(&format!("{url} {header}"));
+                assert!(format!("{err:#}").contains("`$$`"), "{bad:?}: {err:#}");
+            }
+        }
+        // The URL is http or https; a header name is a header name. A URL
+        // that starts with a `$NAME` is checked once expanded, at acquire
+        // (`an_http_url_may_start_with_a_host_variable`).
+        for url in ["ftp://h/t", "h/t"] {
+            http(url, &[]).expect_err(url);
+        }
+        http("https://h/", &[("headers", map(&[("bad name", s("v"))]))])
+            .expect_err("a space in a header name");
+    }
+
+    #[test]
+    fn an_http_probe_is_connect_or_left_out() {
+        let probe = |v: Option<&str>| {
+            let extra: Vec<(&str, Value)> = v.map(|p| ("probe", s(p))).into_iter().collect();
+            http("https://h/", &extra).map(|d| match d.kind {
+                SourceKind::Http { probe, .. } => probe,
+                _ => panic!("expected http"),
+            })
+        };
+        assert_eq!(probe(None).expect("default"), HttpProbe::None);
+        assert_eq!(probe(Some("connect")).expect("connect"), HttpProbe::Connect);
+        for bad in ["tcp", "Connect", "", "none"] {
+            let err = probe(Some(bad)).expect_err(bad);
+            assert!(format!("{err:#}").contains("`connect`"), "{bad}: {err:#}");
+        }
+        // And reaches the component's config, not the key.
+        let d = http("https://h/", &[("probe", s("connect"))]).expect("parse");
+        assert_eq!(d.config().expect("config")["probe"], "connect");
+    }
+
+    #[test]
+    fn a_request_timeout_defaults_and_refuses_zero() {
+        for kind in ["http", "socket"] {
+            let base = |t: Option<&str>| {
+                let mut pairs = vec![("kind", s(kind))];
+                pairs.push(if kind == "http" {
+                    ("url", s("https://h/"))
+                } else {
+                    ("path", s("/run/s.sock"))
+                });
+                if let Some(t) = t {
+                    pairs.push(("timeout", s(t)));
+                }
+                SourceDecl::parse(&map(&pairs))
+            };
+            let timeout_ms = |d: SourceDecl| d.config().expect("config")["timeout_ms"].clone();
+            assert_eq!(timeout_ms(base(None).expect("default")), 30_000);
+            assert_eq!(timeout_ms(base(Some("5s")).expect("5s")), 5_000);
+            for bad in ["0s", "soon"] {
+                base(Some(bad)).expect_err(bad);
+            }
+        }
+    }
+
+    fn socket(request: Option<Value>) -> anyhow::Result<SourceDecl> {
+        let mut pairs = vec![("kind", s("socket")), ("path", s("/run/s.sock"))];
+        pairs.extend(request.map(|r| ("request", r)));
+        SourceDecl::parse(&map(&pairs))
+    }
+
+    fn request_of(d: &SourceDecl) -> &SocketRequest {
+        match &d.kind {
+            SourceKind::Socket { request, .. } => request,
+            _ => panic!("expected socket"),
+        }
+    }
+
+    /// A socket request is a path (a GET), or a dict: GET or POST, a body
+    /// only on a POST, a path from `/`, nothing else.
+    #[test]
+    fn a_socket_request_is_a_path_or_a_get_or_post() {
+        let d = socket(None).expect("default");
+        assert_eq!(
+            (request_of(&d).method.as_str(), request_of(&d).path.as_str()),
+            ("GET", "/")
+        );
+        let d = socket(Some(s("/v1/token"))).expect("a path");
+        assert_eq!(
+            (request_of(&d).method.as_str(), request_of(&d).path.as_str()),
+            ("GET", "/v1/token")
+        );
+        let d = socket(Some(map(&[
+            ("method", s("POST")),
+            ("path", s("/t/$ID")),
+            ("headers", map(&[("X-A", s("$TOK"))])),
+            ("body", s(r#"{"a":"$$x $B"}"#)),
+        ])))
+        .expect("a full request");
+        assert_eq!(request_of(&d).body.as_deref(), Some(r#"{"a":"$$x $B"}"#));
+        assert_eq!(
+            super::super::requests::template_vars(&d)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["B", "ID", "TOK"]
+        );
+        for (what, request, wants) in [
+            (
+                "a body on a GET",
+                map(&[("body", s("{}"))]),
+                "so its `method` is POST",
+            ),
+            ("PUT", map(&[("method", s("PUT"))]), "GET or POST"),
+            (
+                "lowercase post",
+                map(&[("method", s("post"))]),
+                "GET or POST",
+            ),
+            ("a relative path", s("token"), "starts with `/`"),
+            (
+                "an unknown key",
+                map(&[("query", s("x"))]),
+                "does not take query",
+            ),
+            (
+                "`${…}` in the body",
+                map(&[("method", s("POST")), ("body", s("${A}"))]),
+                "`$$`",
+            ),
+            ("a list", Value::List(vec![]), "a path or a dict"),
+        ] {
+            let err = socket(Some(request)).expect_err(what);
+            assert!(format!("{err:#}").contains(wants), "{what}: {err:#}");
+        }
+        // `$NAME` in the socket file's path is not a template.
+        let d = SourceDecl::parse(&map(&[("kind", s("socket")), ("path", s("/run/$X.sock"))]))
+            .expect("a literal path");
+        assert!(super::super::requests::template_vars(&d).is_empty());
     }
 }

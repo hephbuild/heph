@@ -41,7 +41,7 @@ const TEST_IMAGE: &str = "heph-e2e-oci-runner:v1";
 const OTHER_IMAGE: &str = "heph-e2e-oci-runner:v2";
 /// An image with a shell and a file that exists nowhere else, so "did this run
 /// inside?" has an unambiguous answer.
-const MARKER_IMAGE: &str = "heph-e2e-oci-runner:marker";
+pub(super) const MARKER_IMAGE: &str = "heph-e2e-oci-runner:marker";
 
 /// A daemon that answers, not merely a `docker` on PATH.
 ///
@@ -54,7 +54,7 @@ const MARKER_IMAGE: &str = "heph-e2e-oci-runner:marker";
 ///
 /// Deliberately not `docker info` either: it walks every configured builder, so
 /// one stale context makes it hang — the reason the sibling suite avoids it.
-fn docker_ready() -> bool {
+pub(super) fn docker_ready() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         let Ok(out) = Command::new("docker")
@@ -100,7 +100,7 @@ fn build_image(tag: &str, marker: &str) -> bool {
 
 /// Build the marker image: a real base (the runner needs a shell to hold the
 /// container open) plus a file that only exists inside it.
-fn build_marker_image() -> bool {
+pub(super) fn build_marker_image() -> bool {
     let Ok(dir) = tempfile::tempdir() else {
         return false;
     };

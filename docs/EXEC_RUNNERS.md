@@ -648,6 +648,19 @@ environment that applies everywhere else here.
   writes both to one stream (`2>&1`).
 - **FUSE.** Runners are untested under `fuse.enabled`; bind-mounting a FUSE
   mount into a container, in particular, is not something to assume works.
+  Presented credential files are not under the overlay: they live at the
+  plain `.heph/auth` path beside the workspace directory, so a refresh-ahead
+  rename is seen there and nothing enters the upper layer.
+- **R-E3. A runner that copies the auth directory, or bind-mounts one file,
+  pins the old credential file.** heph rewrites a presented credential file
+  ahead of its expiry by renaming a new file over it (`docs/CREDENTIALS.md`,
+  "Refresh ahead"). A runner that reaches `.heph/auth/<addr>/` as a
+  directory at the same path sees the rename. One that copies the directory
+  in, or bind-mounts a single file, keeps the inode the run started with: the
+  target keeps a snapshot until the token expires. A rename that fails with
+  `EBUSY` marks the file `snapshot_only{file_pinned}` (a `credential_refresh`
+  event and a warning) and stops rewriting it. The `oci` runner bind-mounts
+  heph's home, which holds the sandbox, as a directory at the same path.
 - **`docker exec` line discipline.** Under `--shell`, and a `--raw` run on a
   terminal, the oci runner enters with `docker exec -it`, so the tool has a
   terminal and a live resize of heph's PTY reaches it: the docker client owns

@@ -717,6 +717,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "core",
  "enclose",
@@ -733,6 +734,7 @@ dependencies = [
  "template",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "walk",
  "wax",
  "which",
@@ -1789,6 +1791,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "attach",
+ "base64 0.22.1",
  "buffa",
  "builtins",
  "core",
@@ -1926,6 +1929,7 @@ dependencies = [
  "plugin-buildfile",
  "plugin-exec",
  "plugin-gcp",
+ "plugin-gh",
  "plugin-k8s",
  "plugin-oci",
  "plugin-query",
@@ -5316,6 +5320,7 @@ name = "plugin-aws"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
  "model",
  "plugin",
  "serde",
@@ -5451,6 +5456,7 @@ name = "plugin-gcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
  "plugin",
  "serde",
  "serde_json",
@@ -5581,8 +5587,11 @@ name = "plugin-k8s"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
+ "model",
  "plugin",
  "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]

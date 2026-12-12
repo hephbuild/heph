@@ -66,6 +66,25 @@ impl Scrub {
         self.needles = OnceLock::new();
     }
 
+    /// Also scrub `added` (those not scrubbed already), and stop scrubbing
+    /// `removed`: a refreshed credential's swap
+    /// ([`RequestState::rotate_scrub`](crate::engine::request_state::RequestState::rotate_scrub)).
+    pub(crate) fn rotate(&mut self, added: &[Arc<str>], removed: &[Arc<str>]) {
+        self.values.retain(|v| !removed.iter().any(|r| **r == **v));
+        for v in added {
+            if !self.values.iter().any(|x| **x == **v) {
+                self.values.push(v.to_string());
+            }
+        }
+        self.needles = OnceLock::new();
+    }
+
+    /// How many values it scrubs.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
     /// Also scrub what `other` scrubs.
     pub fn extend_from(&mut self, other: &Self) {
         self.extend(other.values.iter().cloned());
@@ -243,6 +262,11 @@ pub(crate) fn compact_as(
     if let Some(h) = downcast_chain_ref::<hplugin::error::RunHints>(e) {
         diagnostic.hints.extend(h.hints.iter().cloned());
     }
+    // What the engine saw beside the run (a credential's refresh ahead
+    // failed, R-I8).
+    if let Some(h) = downcast_chain_ref::<hplugin::diagnostic::HintFrame>(e) {
+        diagnostic.hints.extend(h.0.iter().cloned());
+    }
     // A credential that needs a sign-in: the command is a hint of its own,
     // never glued to the sentence.
     if let Some(a) = downcast_chain_ref::<crate::engine::credential::AuthRequiredError>(e) {
@@ -274,6 +298,11 @@ pub(crate) fn compact_as(
     );
     rec.entry = entry.map(Addr::format).unwrap_or_default();
     rec.causes = causes;
+    // What the run's refresh-ahead timer did before it failed (R-D12).
+    if let Some(r) = downcast_chain_ref::<hplugin::diagnostic::RefreshEventsFrame>(e) {
+        let skip = r.0.len().saturating_sub(hcore::failure::REFRESH_EVENTS_CAP);
+        rec.credential_refresh = r.0.iter().skip(skip).cloned().collect();
+    }
     rec.more_causes = more_causes;
     match end_in {
         EndIn::Absent => {}
@@ -628,6 +657,9 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         cancelled: _,
         surface_top: _,
         streamed: _,
+        // Addresses, file names, typed outcomes and times (R-D12): the
+        // timer's events carry no material.
+        credential_refresh: _,
         left_behind,
         diagnostic,
         causes,
@@ -841,7 +873,8 @@ pub(crate) fn suggested(
 /// [`CAUSE_CAP`]), the frozen diff as a snippet, the in-memory log tail (its
 /// end kept), each identity field within [`FILE_CAP`] and the exit status
 /// within [`HINT_CAP`], and then the whole within [`RECORD_CAP`] — dropping
-/// causes from the end, then the snippet, the frozen diff and the hints,
+/// the refresh timer's events from the oldest, then causes from the end,
+/// then the snippet, the frozen diff and the hints,
 /// then a credential walk's sources from the end, then cutting the message, then its words without the end
 /// ([`FailureRecord::message_without_end`], within the message's cap
 /// already), and last cutting the identity fields, least telling first.
@@ -896,6 +929,13 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
         }
     }
 
+    // The refresh timer's events first, oldest first: the failure's own
+    // hint already says what the last failed refresh means.
+    // At most `REFRESH_EVENTS_CAP` of them, so the shifts are cheap.
+    while rec.text_len() > RECORD_CAP && !rec.credential_refresh.is_empty() {
+        rec.credential_refresh.remove(0);
+        cut = true;
+    }
     while rec.text_len() > RECORD_CAP && rec.causes.pop().is_some() {
         rec.more_causes = rec.more_causes.saturating_add(1);
         cut = true;
@@ -1352,6 +1392,49 @@ mod tests {
         assert_eq!(rec.file, Some("f".repeat(FILE_CAP)));
         let dep = rec.missing_dep.as_ref().expect("missing_dep");
         assert_eq!(dep.dep, "d".repeat(FILE_CAP));
+    }
+
+    /// The refresh timer's events count toward `RECORD_CAP`: past it, the
+    /// oldest are shed first (before any cause), the latest kept, and the
+    /// record says it was cut.
+    #[test]
+    fn record_cap_sheds_the_oldest_refresh_events_first() {
+        use hcore::events::{CredentialRefreshData, RefreshFailReason, RefreshOutcome};
+        let event = |i: usize| CredentialRefreshData {
+            credential: format!("//auth:c{i}"),
+            consumer: "//p:t".into(),
+            files: vec!["f".repeat(200)],
+            attempt: u32::try_from(i).expect("small"),
+            outcome: RefreshOutcome::Failed {
+                reason: RefreshFailReason::LoginRequired {
+                    command: format!("heph auth login {}", "x".repeat(200)),
+                },
+                remedy: vec!["heph".into(), "x".repeat(100)],
+            },
+            ..CredentialRefreshData::default()
+        };
+        let mut inner = FailureRecord::new(Diagnostic::new(Stage::Run, "boom"));
+        inner.causes = vec!["a cause".into()];
+        inner.credential_refresh = (0..hcore::failure::REFRESH_EVENTS_CAP).map(event).collect();
+        assert!(inner.text_len() > RECORD_CAP, "the fixture is over the cap");
+        let tf = TargetFailure::new(addr("//p:t")).with_record(Arc::new(inner));
+        let rec = of(&anyhow::Error::new(tf));
+        assert!(rec.text_len() <= RECORD_CAP, "{} bytes", rec.text_len());
+        assert!(rec.diagnostic.truncated);
+        assert_eq!(rec.causes, ["a cause"], "events go before causes");
+        assert!(!rec.credential_refresh.is_empty(), "some are kept");
+        let kept = rec.credential_refresh.len();
+        let last = hcore::failure::REFRESH_EVENTS_CAP - 1;
+        assert_eq!(
+            rec.credential_refresh.last().map(|e| e.attempt),
+            Some(u32::try_from(last).expect("small")),
+            "the latest is kept"
+        );
+        assert_eq!(
+            rec.credential_refresh.first().map(|e| e.attempt),
+            Some(u32::try_from(last + 1 - kept).expect("small")),
+            "the oldest went first"
+        );
     }
 
     /// CQ NIT: identity fields no per-field cap holds together are cut

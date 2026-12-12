@@ -203,12 +203,9 @@ impl CredentialStore {
     /// file got truncated would be a poor trade.
     pub fn get(&self, key: &str, now: SystemTime) -> Option<Hit> {
         let path = self.entry_path(key);
-        let raw = std::fs::read(&path).ok()?;
-        let entry: Entry = serde_json::from_slice(&raw).ok()?;
-        if entry.format != STORE_FORMAT {
-            return None;
-        }
-        let acquired_at = UNIX_EPOCH + Duration::from_secs(entry.acquired_at);
+        let entry = read_entry(&path)?;
+        // Past what a `SystemTime` holds is a malformed entry (R-I15).
+        let acquired_at = UNIX_EPOCH.checked_add(Duration::from_secs(entry.acquired_at))?;
         // An entry with no expiry should not be here at all (see `put`), but if
         // one is — an older heph, a hand-written file — do not honour it: the rule
         // is that unbounded material is not trusted across processes.
@@ -231,11 +228,39 @@ impl CredentialStore {
         })
     }
 
+    /// Read an entry only while it is before its **own** refresh point (R-D5):
+    /// what a refresher takes instead of running the source, when another
+    /// process or run already refreshed. An entry past its point is a miss
+    /// here, though [`get`](Self::get) may still serve it to a first fetch:
+    /// taking it would only re-arm the timer at once.
+    pub fn get_fresher(&self, key: &str, now: SystemTime) -> Option<Hit> {
+        let hit = self.get(key, now)?;
+        let point =
+            crate::engine::credential_refresh::refresh_point(&hit.material, hit.acquired_at)?;
+        (now < point).then_some(hit)
+    }
+
+    /// The stamp of one key's entry: its file's modification time, which a
+    /// `put` or a removal of **that** entry moves and no other entry's write
+    /// does. `None` when there is no entry. A failed refresh remembered on a
+    /// credential is held until this moves (R-I7).
+    pub fn entry_stamp(&self, key: &str) -> Option<SystemTime> {
+        std::fs::metadata(self.entry_path(key))
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
     /// Write an entry, if it may be written at all.
     ///
     /// Returns whether it was persisted, so a caller can say so in
     /// `heph auth explain` rather than leaving "why is this re-acquired every
     /// time?" unanswerable.
+    ///
+    /// An entry already holding identical material from the same source keeps
+    /// the earlier of the two acquisition times, and is not rewritten when that
+    /// is its own (R-D5): the same token re-published must neither look newer
+    /// than it is, which would move its refresh point later, nor move the
+    /// entry's stamp.
     pub fn put(
         &self,
         key: &str,
@@ -248,15 +273,26 @@ impl CredentialStore {
             return Ok(false);
         }
         self.ensure_root()?;
+        let path = self.entry_path(key);
+        let acquired_at = unix_secs(acquired_at);
+        // Identical and at least as old: already what would be written.
+        if read_entry(&path).is_some_and(|old| {
+            old.acquired_at <= acquired_at
+                && old.addr == addr
+                && old.source == source
+                && same_material(&old.material, material)
+        }) {
+            return Ok(true);
+        }
         let entry = Entry {
             format: STORE_FORMAT,
             addr: addr.to_string(),
             source: source.to_string(),
-            acquired_at: unix_secs(acquired_at),
+            acquired_at,
             material: material.clone(),
         };
         let body = serde_json::to_vec(&entry).context("serialize credential entry")?;
-        write_private_file(&self.entry_path(key), &body)?;
+        write_private_file(&path, &body)?;
         Ok(true)
     }
 
@@ -314,6 +350,21 @@ impl CredentialStore {
     }
 }
 
+/// The entry at `path`, when it is readable and of this format.
+fn read_entry(path: &Path) -> Option<Entry> {
+    let raw = std::fs::read(path).ok()?;
+    let entry: Entry = serde_json::from_slice(&raw).ok()?;
+    (entry.format == STORE_FORMAT).then_some(entry)
+}
+
+/// Whether two materials are the same token: every field, file and the expiry.
+fn same_material(a: &Material, b: &Material) -> bool {
+    a.expires_at == b.expires_at
+        && a.fields == b.fields
+        && a.files == b.files
+        && a.env_digest == b.env_digest
+}
+
 /// `t` in whole seconds since the epoch; `0` for a time before it.
 pub(crate) fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
@@ -362,6 +413,69 @@ pub fn write_private_file(path: &Path, body: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What [`replace_private_file`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replaced {
+    /// The new bytes are in place under the same name.
+    Written,
+    /// The rename was refused with `EBUSY`: the path is a mount point, as when
+    /// a runner bind-mounts this one file into its environment. Nothing
+    /// changed, and the reader keeps the inode it was given (R-E3).
+    Pinned,
+}
+
+/// Replace a presented file's bytes so that a reader sees either the old file
+/// or the new one, never a partial or a missing one (R-I4).
+///
+/// The new bytes go to a temporary sibling (`.<random>.tmp`, created at
+/// `0600` by `open(2)` itself), which is then renamed over `path`. Same
+/// directory, so the rename is atomic. Unlike [`write_private_file`], this
+/// never removes `path` first and never creates a directory: once the
+/// directory is gone (the run's teardown removed it), the write fails rather
+/// than bring it back.
+///
+/// A symlink at `path` is replaced, not written through. Any failure leaves
+/// the old file as it was and no temporary file behind.
+pub fn replace_private_file(path: &Path, body: &[u8]) -> anyhow::Result<Replaced> {
+    replace_private_file_with(path, body, |_| Ok(()))
+}
+
+/// [`replace_private_file`], with `before_rename` called between the write and
+/// the rename. A test pauses there, or answers with the rename's error.
+pub(crate) fn replace_private_file_with(
+    path: &Path,
+    body: &[u8],
+    before_rename: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> anyhow::Result<Replaced> {
+    use std::io::Write as _;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .with_context(|| format!("{} names no directory", path.display()))?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    // Dropped on every early return below, which removes the temporary file.
+    let mut tmp = builder
+        .tempfile_in(dir)
+        .with_context(|| format!("create a temporary file beside {}", path.display()))?;
+    tmp.write_all(body)
+        .with_context(|| format!("write the replacement for {}", path.display()))?;
+    let renamed = match before_rename(path) {
+        Ok(()) => tmp.persist(path).map(drop).map_err(|e| e.error),
+        Err(e) => Err(e),
+    };
+    match renamed {
+        Ok(()) => Ok(Replaced::Written),
+        Err(e) if e.raw_os_error() == Some(libc::EBUSY) => Ok(Replaced::Pinned),
+        Err(e) => Err(e).with_context(|| format!("rename the replacement over {}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +486,8 @@ mod tests {
             fields: BTreeMap::from([("token".to_string(), "s3cr3t".to_string())]),
             files: BTreeMap::new(),
             expires_at: expires_in.map(|d| unix_secs(now) + d),
+            env_digest: None,
+            expiry_note: None,
         }
     }
 
@@ -454,6 +570,115 @@ mod tests {
         // Past its expiry, the entry is both a miss and gone.
         assert!(store.get("k", now + Duration::from_secs(3601)).is_none());
         assert!(store.get("k", now).is_none(), "an expired entry is removed");
+    }
+
+    /// R-D5: the same token published again, later, must not look newer than
+    /// it is, or its refresh point would move past where the token needs it.
+    #[test]
+    fn put_of_identical_material_keeps_the_earliest_acquired_at() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
+        let m = material(Some(3600), t0);
+        let later = t0 + Duration::from_secs(600);
+        assert!(store.put("k", "//auth:a", "exec(x)", &m, t0).expect("put"));
+        let stamp = store.entry_stamp("k");
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &m, later)
+                .expect("put")
+        );
+        assert_eq!(store.get("k", t0).expect("hit").acquired_at, t0);
+        assert_eq!(
+            store.entry_stamp("k"),
+            stamp,
+            "an identical re-put is not a write"
+        );
+
+        // An earlier time for the same token wins.
+        let earlier = t0 - Duration::from_secs(60);
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &m, earlier)
+                .expect("put")
+        );
+        assert_eq!(store.get("k", t0).expect("hit").acquired_at, earlier);
+
+        // A different token is a new acquisition: its own time.
+        let other = Material {
+            fields: BTreeMap::from([("token".to_string(), "n3w".to_string())]),
+            ..material(Some(3600), later)
+        };
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &other, later)
+                .expect("put")
+        );
+        let hit = store.get("k", later).expect("hit");
+        assert_eq!(hit.acquired_at, later);
+        assert_eq!(
+            hit.material.fields.get("token").map(String::as_str),
+            Some("n3w")
+        );
+    }
+
+    /// R-D5, R-I13: an entry another process refreshed is taken while it is
+    /// before its own refresh point, so the refresher runs no source; one past
+    /// its point is not, though a first fetch may still use it.
+    #[test]
+    fn a_fresher_store_entry_is_taken_without_a_cli_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
+        // A one-hour token: point at 54 minutes, usable until 59.
+        let m = material(Some(3600), t0);
+        assert!(store.put("k", "//auth:a", "exec(x)", &m, t0).expect("put"));
+
+        let hit = store
+            .get_fresher("k", t0 + Duration::from_secs(60))
+            .expect("fresher");
+        assert_eq!(hit.material.expires_at, m.expires_at);
+        assert_eq!(hit.acquired_at, t0);
+        assert!(
+            store
+                .get_fresher("k", t0 + Duration::from_secs(3239))
+                .is_some()
+        );
+
+        let past_point = t0 + Duration::from_secs(3240);
+        assert!(store.get_fresher("k", past_point).is_none());
+        assert!(
+            store.get("k", past_point).is_some(),
+            "still usable for a first fetch, and not removed"
+        );
+
+        // Nothing stored, or material that cannot expire: no hit.
+        assert!(store.get_fresher("absent", t0).is_none());
+    }
+
+    /// R-I7: a remembered failure re-arms on its own entry's stamp, which an
+    /// unrelated credential's write does not move.
+    #[test]
+    fn an_entry_stamp_moves_only_with_its_own_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        assert_eq!(store.entry_stamp("a"), None);
+        assert!(
+            store
+                .put("a", "//auth:a", "exec(x)", &material(Some(3600), now), now)
+                .expect("put")
+        );
+        let stamp = store.entry_stamp("a");
+        assert!(stamp.is_some());
+        assert!(
+            store
+                .put("b", "//auth:b", "exec(x)", &material(Some(3600), now), now)
+                .expect("put")
+        );
+        assert_eq!(store.entry_stamp("a"), stamp, "another entry's write");
+        store.forget("//auth:a").expect("forget");
+        assert_eq!(store.entry_stamp("a"), None, "a removal moves it");
     }
 
     /// `login --force` forgets one credential under every key it was stored
@@ -541,5 +766,197 @@ mod tests {
             .expect("ensure");
         let mode = std::fs::metadata(&root).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    /// The `.<random>.tmp` siblings in `dir`, other than `keep`.
+    fn temps(dir: &Path, keep: &[&str]) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.') && n.ends_with(".tmp") && !keep.contains(&n.as_str()))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(path)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn replace_private_file_never_shows_a_reader_a_partial_or_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("token");
+        // A long and a short body: a truncate-then-write would show a reader
+        // an empty file, and a write in place a long body's tail.
+        let long = vec![b'a'; 64 * 1024];
+        let short = b"bbbbbbbbbbbbbbbbb".to_vec();
+        write_private_file(&path, &long).expect("seed");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let reads = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut reads = 0u64;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let got = std::fs::read(&path).expect("a reader never sees the file missing");
+                    assert!(
+                        got == long || got == short,
+                        "a reader saw a partial file of {} bytes",
+                        got.len()
+                    );
+                    reads += 1;
+                }
+                reads
+            });
+            for i in 0..2000 {
+                let body = if i % 2 == 0 { &short } else { &long };
+                assert_eq!(
+                    replace_private_file(&path, body).expect("replace"),
+                    Replaced::Written
+                );
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            reader.join().expect("reader")
+        });
+        assert!(reads > 0, "the reader never ran");
+        assert_eq!(std::fs::read(&path).expect("read"), long);
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn replace_private_file_never_creates_a_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("auth").join("cred");
+        let err = replace_private_file(&gone.join("token"), b"new")
+            .expect_err("a removed directory is not brought back");
+        assert!(
+            err.chain().any(|c| c
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)),
+            "{err:#}"
+        );
+        assert!(!dir.path().join("auth").exists());
+    }
+
+    #[test]
+    fn replace_private_file_adversarial_table() {
+        // The temporary file cannot be created (the directory went
+        // read-only): the old file is kept as it was.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("token");
+            write_private_file(&path, b"old").expect("seed");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500))
+                .expect("chmod");
+            let res = replace_private_file(&path, b"new");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod back");
+            assert!(res.is_err(), "a read-only directory must refuse the write");
+            assert_eq!(std::fs::read(&path).expect("read"), b"old");
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
+
+        // The target is a directory: refused, the directory kept, no
+        // temporary file left behind.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("token");
+            std::fs::create_dir(&path).expect("mkdir");
+            std::fs::write(path.join("inside"), b"x").expect("write");
+            let res = replace_private_file(&path, b"new");
+            assert!(res.is_err(), "a directory is not replaced by a file");
+            assert!(path.join("inside").is_file());
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
+
+        // The target is a symlink: the link is replaced, never written
+        // through to what it points at.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::write(&elsewhere, b"not yours").expect("write");
+            let path = dir.path().join("token");
+            std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+            assert_eq!(
+                replace_private_file(&path, b"new").expect("replace"),
+                Replaced::Written
+            );
+            assert!(!std::fs::symlink_metadata(&path).expect("stat").is_symlink());
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(std::fs::read(&elsewhere).expect("read"), b"not yours");
+        }
+
+        // A name at NAME_MAX (255 bytes): the temporary name does not derive
+        // from it, so it cannot overflow.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("n".repeat(255));
+            write_private_file(&path, b"old").expect("seed");
+            assert_eq!(
+                replace_private_file(&path, b"new").expect("replace"),
+                Replaced::Written
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
+
+        // A stale temporary file from a crashed writer is neither reused nor
+        // removed: it is not this write's.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("token");
+            write_private_file(&path, b"old").expect("seed");
+            let stale = dir.path().join(".stale1.tmp");
+            std::fs::write(&stale, b"stale").expect("write");
+            assert_eq!(
+                replace_private_file(&path, b"new").expect("replace"),
+                Replaced::Written
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+            assert_eq!(std::fs::read(&stale).expect("read"), b"stale");
+            assert_eq!(temps(dir.path(), &[".stale1.tmp"]), Vec::<String>::new());
+        }
+
+        // A non-ASCII name.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("jéton-ключ-🔑.json");
+            write_private_file(&path, b"old").expect("seed");
+            assert_eq!(
+                replace_private_file(&path, b"new").expect("replace"),
+                Replaced::Written
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
+
+        // A rename refused with EBUSY (a bind-mounted file) is `Pinned`, not
+        // an error; the old file is kept and the temporary file removed.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("token");
+            write_private_file(&path, b"old").expect("seed");
+            let got = replace_private_file_with(&path, b"new", |_| {
+                Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+            })
+            .expect("EBUSY is an outcome");
+            assert_eq!(got, Replaced::Pinned);
+            assert_eq!(std::fs::read(&path).expect("read"), b"old");
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
     }
 }

@@ -9,21 +9,19 @@
 //!
 //! [`SourceDecl::config`]: super::SourceDecl::config
 
-use super::presenters::urlencode;
+use super::source::{env_fields, reads_raw, text_raw_field};
 use anyhow::Context as _;
-use hplugin::credential::Material;
 use hplugin::credential::source::{
-    Acquired, CommandRequest, CredentialSource, FieldMap, FieldRef, ProbeOutcome, SourceContext,
-    Yield,
+    Acquired, CommandRequest, CredentialSource, FieldMap, FieldRef, MaterialKind, ProbeOutcome,
+    SourceContext, Yield,
 };
+use hplugin::credential::{ExpiryNote, Material};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const GHA_OIDC_URL: &str = "ACTIONS_ID_TOKEN_REQUEST_URL";
-const GHA_OIDC_TOKEN: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
 const GENERIC_OIDC_TOKEN: &str = "HEPH_OIDC_TOKEN";
 const GENERIC_OIDC_TOKEN_FILE: &str = "HEPH_OIDC_TOKEN_FILE";
 
@@ -35,6 +33,8 @@ pub fn sources() -> Vec<Arc<dyn CredentialSource>> {
         Arc::new(Exec),
         Arc::new(Passthrough),
         Arc::new(Oidc),
+        Arc::new(super::requests::Http),
+        Arc::new(super::requests::Socket),
     ]
 }
 
@@ -50,7 +50,7 @@ pub fn env_field_name(name: &str) -> String {
 /// `~` expansion, because every vendor CLI writes under it and a declaration
 /// that had to spell out `/Users/x` would not be portable between a laptop
 /// and CI.
-fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
+pub(super) fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Some(home) = ctx.env("HOME")
     {
@@ -59,32 +59,83 @@ fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Whether the text is read raw, as `${value}`: no field map names a JSON
-/// path and nothing names an expiry. Literals alone leave it raw (D21), so
-/// `fields = {"username": heph.auth.literal("AWS")}` over a command printing
-/// a bare token yields `value` and `username`.
-fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
-    expires.is_none() && !fields.values().any(|r| matches!(r, FieldRef::Path(_)))
+/// How a text source reads what it got: its field map, where its expiry is,
+/// and the material kind it declares (D4).
+#[derive(Clone, Copy)]
+pub struct TextShape<'a> {
+    pub fields: &'a FieldMap,
+    pub expires: Option<ExpiryAt<'a>>,
+    pub declared: Option<MaterialKind>,
 }
 
-/// What a raw text or a field map yields: its keys, plus `value` when the
-/// text is read raw.
-fn text_yield(fields: &FieldMap, expires: Option<&String>) -> Yield {
-    let mut out: BTreeSet<String> = fields.keys().cloned().collect();
-    if reads_raw(fields, expires.map(String::as_str)) {
-        out.insert(RAW_FIELD.to_string());
+/// Where a text source's expiry is: a JSON path to a duration or a timestamp
+/// ([`parse_expiry`]), or, for an `http` source only, to a JWT whose `exp` is
+/// the expiry ([`jwt_exp`], R-D11).
+#[derive(Clone, Copy, Debug)]
+pub enum ExpiryAt<'a> {
+    Path(&'a str),
+    JwtExp(&'a str),
+}
+
+impl<'a> ExpiryAt<'a> {
+    /// The JSON path, whichever form.
+    fn key(self) -> &'a str {
+        match self {
+            Self::Path(k) | Self::JwtExp(k) => k,
+        }
     }
-    Yield::Fields(out)
 }
 
-/// The field a raw text lands in.
-const RAW_FIELD: &str = "value";
+impl TextShape<'_> {
+    /// The field a raw text lands in, `None` when the text is JSON.
+    fn raw_field(&self) -> anyhow::Result<Option<&'static str>> {
+        text_raw_field(
+            self.declared,
+            self.fields,
+            reads_raw(self.fields, self.expires.map(ExpiryAt::key)),
+        )
+    }
+
+    /// What it yields: the field map's keys, plus the field a raw text
+    /// lands in.
+    pub(super) fn yields(&self) -> anyhow::Result<Yield> {
+        let mut out: BTreeSet<String> = self.fields.keys().cloned().collect();
+        if let Some(raw) = self.raw_field()? {
+            out.insert(raw.to_string());
+        }
+        Ok(Yield::Fields(out))
+    }
+}
+
+/// A source's `ttl` (whole seconds) for material that reports no expiry,
+/// counted from now.
+pub(super) fn fill_in_ttl(mut material: Material, ttl_secs: Option<u64>) -> Material {
+    if material.expires_at.is_none()
+        && let Some(ttl) = ttl_secs
+    {
+        material.expires_at = Some(now_secs().saturating_add(ttl));
+        material.expiry_note = Some(ExpiryNote::Ttl);
+    }
+    material
+}
+
+/// A digest of host environment values a source's material derives from
+/// ([`Material::env_digest`], D22).
+pub(super) fn env_digest<'a>(values: impl IntoIterator<Item = &'a String>) -> String {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    for v in values {
+        h.update(&u64::try_from(v.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(v.as_bytes());
+    }
+    format!("{:032x}", h.digest128())
+}
 
 struct Env;
 
 #[derive(Deserialize)]
 struct EnvConfig {
     names: Vec<String>,
+    yields: Option<MaterialKind>,
 }
 
 #[async_trait::async_trait]
@@ -96,7 +147,7 @@ impl CredentialSource for Env {
     fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
         let cfg: EnvConfig = self::config("env", config)?;
         Ok(Yield::Fields(
-            cfg.names.iter().map(|n| env_field_name(n)).collect(),
+            env_fields(&cfg.names, cfg.yields)?.into_iter().collect(),
         ))
     }
 
@@ -122,14 +173,17 @@ impl CredentialSource for Env {
     ) -> anyhow::Result<Acquired> {
         let cfg: EnvConfig = self::config("env", config)?;
         let mut fields = BTreeMap::new();
-        for n in &cfg.names {
+        for (n, field) in cfg.names.iter().zip(env_fields(&cfg.names, cfg.yields)?) {
             let v = ctx
                 .env(n)
                 .ok_or_else(|| anyhow::anyhow!("{n} is unset — the probe said it was set"))?;
-            fields.insert(env_field_name(n), v);
+            fields.insert(field, v);
         }
+        // Read from the host environment, so never persisted (D22).
+        let env_digest = Some(env_digest(fields.values()));
         Ok(Acquired::Material(Material {
             fields,
+            env_digest,
             ..Material::default()
         }))
     }
@@ -143,6 +197,18 @@ struct FileConfig {
     #[serde(default)]
     fields: FieldMap,
     expires: Option<String>,
+    yields: Option<MaterialKind>,
+    ttl: Option<u64>,
+}
+
+impl FileConfig {
+    fn shape(&self) -> TextShape<'_> {
+        TextShape {
+            fields: &self.fields,
+            expires: self.expires.as_deref().map(ExpiryAt::Path),
+            declared: self.yields,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -153,7 +219,7 @@ impl CredentialSource for File {
 
     fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
         let cfg: FileConfig = self::config("file", config)?;
-        Ok(text_yield(&cfg.fields, cfg.expires.as_ref()))
+        cfg.shape().yields()
     }
 
     async fn probe(
@@ -178,7 +244,8 @@ impl CredentialSource for File {
         let cfg: FileConfig = self::config("file", config)?;
         let p = expand_home(ctx, &cfg.path);
         let body = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-        material_from_text(&body, &cfg.fields, cfg.expires.as_deref()).map(Acquired::Material)
+        let material = material_from_text(&body, cfg.shape())?;
+        Ok(Acquired::Material(fill_in_ttl(material, cfg.ttl)))
     }
 }
 
@@ -194,6 +261,18 @@ struct ExecConfig {
     #[serde(default)]
     env: BTreeMap<String, String>,
     timeout_ms: u64,
+    yields: Option<MaterialKind>,
+    ttl: Option<u64>,
+}
+
+impl ExecConfig {
+    fn shape(&self) -> TextShape<'_> {
+        TextShape {
+            fields: &self.fields,
+            expires: self.expires.as_deref().map(ExpiryAt::Path),
+            declared: self.yields,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -204,7 +283,7 @@ impl CredentialSource for Exec {
 
     fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
         let cfg: ExecConfig = self::config("exec", config)?;
-        Ok(text_yield(&cfg.fields, cfg.expires.as_ref()))
+        cfg.shape().yields()
     }
 
     async fn probe(
@@ -236,8 +315,8 @@ impl CredentialSource for Exec {
                 timeout: Duration::from_millis(cfg.timeout_ms),
             })
             .await?;
-        material_from_stdout(&program, out.stdout, &cfg.fields, cfg.expires.as_deref())
-            .map(Acquired::Material)
+        let material = material_from_stdout(&program, out.stdout, cfg.shape())?;
+        Ok(Acquired::Material(fill_in_ttl(material, cfg.ttl)))
     }
 }
 
@@ -249,8 +328,7 @@ impl CredentialSource for Exec {
 fn material_from_stdout(
     program: &str,
     stdout: Vec<u8>,
-    fields: &FieldMap,
-    expires: Option<&str>,
+    shape: TextShape<'_>,
 ) -> anyhow::Result<Material> {
     let stdout = String::from_utf8(stdout).map_err(|e| {
         anyhow::anyhow!(
@@ -264,7 +342,7 @@ fn material_from_stdout(
     if stdout.trim().is_empty() {
         anyhow::bail!("`{program}` printed nothing");
     }
-    material_from_text(&stdout, fields, expires)
+    material_from_text(&stdout, shape)
 }
 
 struct Passthrough;
@@ -334,7 +412,6 @@ struct Oidc;
 #[derive(Deserialize)]
 struct OidcConfig {
     provider: String,
-    audience: String,
 }
 
 #[async_trait::async_trait]
@@ -355,7 +432,6 @@ impl CredentialSource for Oidc {
         let cfg: OidcConfig = self::config("oidc", config)?;
         let unset = |n: &str| ctx.env(n).is_none();
         let reason = match cfg.provider.as_str() {
-            "github_actions" => unset(GHA_OIDC_URL).then(|| format!("{GHA_OIDC_URL} unset")),
             "generic" => (unset(GENERIC_OIDC_TOKEN) && unset(GENERIC_OIDC_TOKEN_FILE)).then(|| {
                 format!("neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set")
             }),
@@ -370,60 +446,22 @@ impl CredentialSource for Oidc {
         config: &serde_json::Value,
     ) -> anyhow::Result<Acquired> {
         let cfg: OidcConfig = self::config("oidc", config)?;
-        let token = mint_oidc_token(ctx, &cfg.provider, &cfg.audience).await?;
+        let token = mint_oidc_token(ctx, &cfg.provider)?;
+        // Minted from the job's environment, so never persisted (D22).
+        let env_digest = Some(env_digest([&token]));
         Ok(Acquired::Material(Material {
             fields: BTreeMap::from([("id_token".to_string(), token)]),
+            env_digest,
             ..Material::default()
         }))
     }
 }
 
-/// Mint a workload-identity token from the CI provider's own endpoint.
-async fn mint_oidc_token(
-    ctx: &dyn SourceContext,
-    provider: &str,
-    audience: &str,
-) -> anyhow::Result<String> {
+/// The workload-identity token the CI provider left for heph. GitHub
+/// Actions' minting is the `gh` plugin's `actions_id_token`, an `http`
+/// source (D7, I16).
+fn mint_oidc_token(ctx: &dyn SourceContext, provider: &str) -> anyhow::Result<String> {
     match provider {
-        "github_actions" => {
-            let url = ctx.env(GHA_OIDC_URL).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{GHA_OIDC_URL} is unset — add `permissions: {{ id-token: write }}` to the job"
-                )
-            })?;
-            let token = ctx.env(GHA_OIDC_TOKEN).ok_or_else(|| {
-                anyhow::anyhow!("{GHA_OIDC_TOKEN} is unset — the OIDC endpoint needs it")
-            })?;
-            let url = if audience.is_empty() {
-                url
-            } else {
-                format!(
-                    "{url}{}audience={}",
-                    if url.contains('?') { "&" } else { "?" },
-                    urlencode(audience)
-                )
-            };
-            let body: String = hcore::blocking::run(move || {
-                let resp = reqwest::blocking::Client::new()
-                    .get(&url)
-                    .bearer_auth(&token)
-                    .send()
-                    .context("call the OIDC endpoint")?;
-                let status = resp.status();
-                let text = resp.text().context("read the OIDC response")?;
-                if !status.is_success() {
-                    anyhow::bail!("the OIDC endpoint answered {status}");
-                }
-                anyhow::Ok(text)
-            })
-            .await?;
-            let doc: serde_json::Value = serde_json::from_str(&body)
-                .context("the OIDC endpoint did not answer with JSON")?;
-            doc.get("value")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("the OIDC response carried no `value`"))
-        }
         // A token some other CI provider already put where heph can find it.
         // Deliberately generic: the alternative is a provider list with no end.
         "generic" => {
@@ -446,20 +484,19 @@ async fn mint_oidc_token(
 /// With no field map the whole text is `${value}` — which is what a command
 /// printing a bare token means. With one, the text is JSON and each field is
 /// a dotted path into it.
-pub fn material_from_text(
-    text: &str,
-    fields: &FieldMap,
-    expires: Option<&str>,
-) -> anyhow::Result<Material> {
+pub fn material_from_text(text: &str, shape: TextShape<'_>) -> anyhow::Result<Material> {
+    let TextShape {
+        fields, expires, ..
+    } = shape;
     // A literal is inserted as written: it is the declaration's, not the
     // source's output.
     let literals = fields.iter().filter_map(|(field, r)| match r {
         FieldRef::Literal { literal } => Some((field.clone(), literal.clone())),
         FieldRef::Path(_) => None,
     });
-    if reads_raw(fields, expires) {
+    if let Some(raw) = shape.raw_field()? {
         let mut out: BTreeMap<String, String> = literals.collect();
-        out.insert(RAW_FIELD.to_string(), text.trim().to_string());
+        out.insert(raw.to_string(), text.trim().to_string());
         return Ok(Material {
             fields: out,
             ..Material::default()
@@ -488,14 +525,40 @@ pub fn material_from_text(
         };
         out.insert(field.clone(), s);
     }
-    let expires_at = expires
-        .and_then(|key| json_path(&doc, key))
-        .map(parse_expiry)
-        .transpose()?;
+    let mut expiry_note = None;
+    let expires_at = match expires {
+        None => None,
+        Some(ExpiryAt::Path(key)) => json_path(&doc, key).map(parse_expiry).transpose()?,
+        Some(ExpiryAt::JwtExp(key)) => {
+            let token = json_path(&doc, key).and_then(serde_json::Value::as_str);
+            match token
+                .ok_or(NoJwtExp::NotAString)
+                .and_then(|t| jwt_exp(t, now_secs()))
+            {
+                Ok(at) => {
+                    expiry_note = Some(ExpiryNote::JwtExp);
+                    Some(at)
+                }
+                // A snapshot rather than a failure: the token is still the
+                // credential, it just says nothing usable about when it
+                // ends (R-D11). The reason names no byte of the token.
+                Err(reason) => {
+                    tracing::warn!(
+                        field = key,
+                        %reason,
+                        "the source's JWT gives no usable `exp`, so its material has no expiry"
+                    );
+                    expiry_note = Some(ExpiryNote::NoJwtExp(reason));
+                    None
+                }
+            }
+        }
+    };
     Ok(Material {
         fields: out,
-        files: BTreeMap::new(),
         expires_at,
+        expiry_note,
+        ..Material::default()
     })
 }
 
@@ -527,9 +590,7 @@ fn json_path<'a>(doc: &'a serde_json::Value, key: &str) -> Option<&'a serde_json
 /// (AWS's `Credentials` rather than `Credentials.Expiration`) holds the
 /// source's material (I7). It names the JSON type instead.
 pub fn parse_expiry(v: &serde_json::Value) -> anyhow::Result<u64> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = now_secs();
     match v {
         serde_json::Value::Number(n) => {
             let secs = n.as_u64().ok_or_else(|| {
@@ -555,6 +616,84 @@ pub fn parse_expiry(v: &serde_json::Value) -> anyhow::Result<u64> {
     }
 }
 
+/// Seconds since the Unix epoch, 0 for a clock before it.
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The largest JWT payload [`jwt_exp`] decodes, in bytes: an id_token's
+/// claims are well under a kilobyte.
+pub const MAX_JWT_PAYLOAD: usize = 16 * 1024;
+
+/// How far ahead a JWT's `exp` may be, in seconds: a year. Anything later is
+/// not a short-lived token's expiry, and believing it would keep material
+/// forever.
+pub const MAX_JWT_LIFETIME: u64 = 365 * 24 * 60 * 60;
+
+/// Why a JWT gave no expiry (R-D11): carried on the material as
+/// [`ExpiryNote::NoJwtExp`](hplugin::credential::ExpiryNote::NoJwtExp), so
+/// `heph auth explain` can name it.
+pub use hplugin::credential::NoJwtExp;
+
+/// A JWT's `exp` claim: the absolute expiry, Unix seconds (R-D11).
+///
+/// Parsed and **never verified**: the signature is not checked, because the
+/// claim only says when to fetch again, never whom to trust. A token that
+/// lied about its `exp` would only make heph ask its issuer sooner or later.
+/// Anything unusable is an `Err`, which leaves the material without an
+/// expiry, never fails the acquire.
+pub fn jwt_exp(token: &str, now: u64) -> Result<u64, NoJwtExp> {
+    use base64::Engine as _;
+    /// base64url, padded or not: RFC 7515 says unpadded, and a lenient
+    /// reader costs nothing.
+    const B64URL: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+    let mut segments = token.split('.');
+    let (Some(_header), Some(payload), Some(_signature), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return Err(NoJwtExp::NotAJwt);
+    };
+    // Before decoding, so an oversized segment is never allocated for.
+    if payload.len() > MAX_JWT_PAYLOAD.div_ceil(3).saturating_mul(4) {
+        return Err(NoJwtExp::TooLarge);
+    }
+    // Each decoder's own error is dropped: base64's names the offending
+    // byte, which is the token's.
+    let bytes = B64URL
+        .decode(payload)
+        .map_err(|_quotes_the_token| NoJwtExp::NotBase64)?;
+    if bytes.len() > MAX_JWT_PAYLOAD {
+        return Err(NoJwtExp::TooLarge);
+    }
+    // An object, not a derived struct: serde would read `[exp]` as one.
+    let claims: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_quotes_the_token| NoJwtExp::NotJson)?;
+    let exp = claims
+        .as_object()
+        .ok_or(NoJwtExp::NotJson)?
+        .get("exp")
+        .filter(|v| !v.is_null())
+        .ok_or(NoJwtExp::NoExp)?
+        .as_u64()
+        .ok_or(NoJwtExp::NotAnInteger)?;
+    if exp <= now {
+        return Err(NoJwtExp::Past);
+    }
+    match now.checked_add(MAX_JWT_LIFETIME) {
+        Some(limit) if exp <= limit => Ok(exp),
+        _ => Err(NoJwtExp::TooFar),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,6 +709,23 @@ mod tests {
     fn literal(v: &str) -> FieldRef {
         FieldRef::Literal {
             literal: v.to_string(),
+        }
+    }
+
+    /// An undeclared source's shape.
+    fn shape<'a>(fields: &'a FieldMap, expires: Option<&'a str>) -> TextShape<'a> {
+        TextShape {
+            fields,
+            expires: expires.map(ExpiryAt::Path),
+            declared: None,
+        }
+    }
+
+    fn declared(fields: &FieldMap, kind: MaterialKind) -> TextShape<'_> {
+        TextShape {
+            fields,
+            expires: None,
+            declared: Some(kind),
         }
     }
 
@@ -608,13 +764,14 @@ mod tests {
             ),
             ("not UTF-8", non_utf8.clone(), None),
         ] {
-            let err = material_from_stdout("cli", stdout, &fields, expires).expect_err(what);
+            let err = material_from_stdout("cli", stdout, shape(&fields, expires)).expect_err(what);
             for text in [format!("{err:#}"), format!("{err:?}")] {
                 assert!(!text.contains(CANARY), "{what}: {text}");
             }
         }
         // The non-UTF-8 case names the offset, not the bytes.
-        let err = material_from_stdout("cli", non_utf8, &fields, None).expect_err("not UTF-8");
+        let err =
+            material_from_stdout("cli", non_utf8, shape(&fields, None)).expect_err("not UTF-8");
         assert!(
             format!("{err:#}").contains(&format!("from byte {}", CANARY.len())),
             "{err:#}"
@@ -623,8 +780,65 @@ mod tests {
 
     #[test]
     fn no_field_map_means_the_whole_text_is_one_field() {
-        let m = material_from_text("  tok-123\n", &FieldMap::new(), None).expect("parse");
+        let m = material_from_text("  tok-123\n", shape(&FieldMap::new(), None)).expect("parse");
         assert_eq!(m.fields.get("value").map(String::as_str), Some("tok-123"));
+    }
+
+    /// D4: a declared kind puts a raw text in the kind's one field, not in
+    /// `value`, and yields that field, so the kind is the one checked.
+    #[test]
+    fn a_declared_kind_reads_raw_text_into_its_field() {
+        let none = FieldMap::new();
+        for (kind, field) in [
+            (MaterialKind::Bearer, "token"),
+            (MaterialKind::IdToken, "id_token"),
+        ] {
+            let m = material_from_text("  tok-123\n", declared(&none, kind)).expect("parse");
+            assert_eq!(
+                m.fields,
+                BTreeMap::from([(field.to_string(), "tok-123".to_string())]),
+                "{kind}"
+            );
+            let y = declared(&none, kind).yields().expect("yields");
+            assert_eq!(y.kind(), Some(kind), "{kind}");
+        }
+        // basic with a literal username: the text is the password.
+        let fields = FieldMap::from([("username".to_string(), literal("AWS"))]);
+        let m = material_from_text("pw\n", declared(&fields, MaterialKind::Basic)).expect("parse");
+        assert_eq!(m.fields.get("password").map(String::as_str), Some("pw"));
+        assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
+        assert!(!m.fields.contains_key("value"));
+        // JSON paths that name the kind's field are read as JSON, as always.
+        let fields = paths(&[("token", "t")]);
+        let m = material_from_text(r#"{"t":"x"}"#, declared(&fields, MaterialKind::Bearer))
+            .expect("parse");
+        assert_eq!(m.fields.get("token").map(String::as_str), Some("x"));
+    }
+
+    /// A source's `ttl` fills in only for material that reports no expiry.
+    #[test]
+    fn a_source_ttl_fills_in_only_a_missing_expiry() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("epoch")
+            .as_secs();
+        let filled = fill_in_ttl(Material::default(), Some(60)).expires_at;
+        assert!(
+            filled.is_some_and(|at| (now + 60..=now + 61).contains(&at)),
+            "{filled:?}"
+        );
+        let reported = Material {
+            expires_at: Some(7),
+            ..Material::default()
+        };
+        let kept = fill_in_ttl(reported, Some(60));
+        assert_eq!((kept.expires_at, kept.expiry_note), (Some(7), None));
+        assert_eq!(fill_in_ttl(Material::default(), None).expires_at, None);
+        assert_eq!(
+            fill_in_ttl(Material::default(), Some(60)).expiry_note,
+            Some(ExpiryNote::Ttl),
+            "explain names where the expiry came from (R-D13)"
+        );
     }
 
     /// D21: a literal is inserted as written; with literals only, the text
@@ -632,17 +846,17 @@ mod tests {
     #[test]
     fn a_literal_is_inserted_as_written() {
         let fields = FieldMap::from([("username".to_string(), literal("AWS"))]);
-        let m = material_from_text("  tok-123\n", &fields, None).expect("parse");
+        let m = material_from_text("  tok-123\n", shape(&fields, None)).expect("parse");
         assert_eq!(m.fields.get("value").map(String::as_str), Some("tok-123"));
         assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
         assert_eq!(
-            text_yield(&fields, None),
+            shape(&fields, None).yields().expect("yields"),
             Yield::Fields(BTreeSet::from(["username".into(), "value".into()]))
         );
 
         let mut fields = paths(&[("token", "Token")]);
         fields.insert("username".to_string(), literal("AWS"));
-        let m = material_from_text(r#"{"Token":"t"}"#, &fields, None).expect("parse");
+        let m = material_from_text(r#"{"Token":"t"}"#, shape(&fields, None)).expect("parse");
         assert_eq!(m.fields.get("token").map(String::as_str), Some("t"));
         assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
         assert!(!m.fields.contains_key("value"), "{:?}", m.fields.keys());
@@ -652,8 +866,7 @@ mod tests {
     fn a_field_map_picks_dotted_json_paths() {
         let m = material_from_text(
             r#"{"data":{"token":"t"},"lease_duration":3600}"#,
-            &paths(&[("token", "data.token")]),
-            Some("lease_duration"),
+            shape(&paths(&[("token", "data.token")]), Some("lease_duration")),
         )
         .expect("parse");
         assert_eq!(m.fields.get("token").map(String::as_str), Some("t"));
@@ -689,7 +902,7 @@ mod tests {
             ("n", "a number that is not a whole number"),
             ("s", "a string that is neither Unix seconds nor an RFC 3339"),
         ] {
-            let err = material_from_text(doc, &paths(&[("token", "s")]), Some(expires))
+            let err = material_from_text(doc, shape(&paths(&[("token", "s")]), Some(expires)))
                 .expect_err("not an expiry");
             let err = format!("{err:#}");
             assert!(err.contains(wants), "{expires}: {err}");
@@ -701,8 +914,7 @@ mod tests {
     fn a_missing_field_names_what_the_source_did_yield() {
         let err = material_from_text(
             r#"{"AccessKeyId":"a"}"#,
-            &paths(&[("secret", "SecretAccessKey")]),
-            None,
+            shape(&paths(&[("secret", "SecretAccessKey")]), None),
         )
         .expect_err("must fail");
         assert!(format!("{err:#}").contains("SecretAccessKey"), "{err:#}");
@@ -717,7 +929,7 @@ mod tests {
             (r#"{"creds":["s3cr3t-arr"]}"#, "an array"),
             (r#"{"creds":null}"#, "null"),
         ] {
-            let err = material_from_text(doc, &paths(&[("token", "creds")]), None)
+            let err = material_from_text(doc, shape(&paths(&[("token", "creds")]), None))
                 .expect_err("a subtree is not a field");
             let err = format!("{err:#}");
             assert!(
@@ -725,6 +937,295 @@ mod tests {
                 "{err}"
             );
             assert!(!err.contains("s3cr3t"), "the error quoted material: {err}");
+        }
+    }
+
+    fn b64(s: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s)
+    }
+
+    /// A JWT carrying `claims`, its header and signature arbitrary: neither
+    /// is read.
+    fn jwt(claims: &str) -> String {
+        format!(
+            "{}.{}.sig",
+            b64(r#"{"alg":"RS256","typ":"JWT"}"#),
+            b64(claims)
+        )
+    }
+
+    /// R-D11: every token shape the `exp` reader meets, and what it makes of
+    /// each. Anything but a usable `exp` is "no expiry", never an error that
+    /// fails the acquire, and the reason names no byte of the token.
+    #[test]
+    fn actions_id_token_exp_table() {
+        use base64::Engine as _;
+        const NOW: u64 = 1_700_000_000;
+        let exp = |e: &str| jwt(&format!(r#"{{"sub":"repo:o/r","exp":{e}}}"#));
+        let in_an_hour = NOW + 3600;
+        let padded = format!(
+            "{}.{}.sig",
+            b64("{}"),
+            // 19 bytes, so the encoding ends in `==`.
+            base64::engine::general_purpose::URL_SAFE.encode(format!(r#"{{"exp": {in_an_hour}}}"#))
+        );
+        assert!(padded.contains('='), "the case must carry padding");
+        let over = format!(
+            r#"{{"exp":{in_an_hour},"pad":"{}"}}"#,
+            "x".repeat(MAX_JWT_PAYLOAD)
+        );
+        let table: Vec<(&str, String, Result<u64, NoJwtExp>)> = vec![
+            (
+                "an exp in an hour",
+                exp(&in_an_hour.to_string()),
+                Ok(in_an_hour),
+            ),
+            (
+                "an unverified signature is accepted",
+                format!(
+                    "{}.{}.AAAA-forged",
+                    b64("{}"),
+                    b64(&format!(r#"{{"exp":{in_an_hour}}}"#))
+                ),
+                Ok(in_an_hour),
+            ),
+            (
+                "an empty signature is accepted",
+                format!(
+                    "{}.{}.",
+                    b64("{}"),
+                    b64(&format!(r#"{{"exp":{in_an_hour}}}"#))
+                ),
+                Ok(in_an_hour),
+            ),
+            ("padded base64url", padded, Ok(in_an_hour)),
+            (
+                "exactly a year away",
+                exp(&(NOW + MAX_JWT_LIFETIME).to_string()),
+                Ok(NOW + MAX_JWT_LIFETIME),
+            ),
+            (
+                "opaque, not a JWT",
+                "ghs_0paqueT0ken".to_string(),
+                Err(NoJwtExp::NotAJwt),
+            ),
+            ("empty", String::new(), Err(NoJwtExp::NotAJwt)),
+            (
+                "two segments",
+                format!("{}.{}", b64("{}"), b64(r#"{"exp":1}"#)),
+                Err(NoJwtExp::NotAJwt),
+            ),
+            (
+                "five segments (an encrypted JWE)",
+                "a.b.c.d.e".to_string(),
+                Err(NoJwtExp::NotAJwt),
+            ),
+            (
+                "a non-base64 payload",
+                "h.!!not*base64!!.s".to_string(),
+                Err(NoJwtExp::NotBase64),
+            ),
+            (
+                "standard, not url-safe, base64",
+                "h.+/+/.s".to_string(),
+                Err(NoJwtExp::NotBase64),
+            ),
+            (
+                "a payload that is not JSON",
+                format!("h.{}.s", b64("not json")),
+                Err(NoJwtExp::NotJson),
+            ),
+            (
+                "a payload that is an array",
+                format!("h.{}.s", b64(&format!("[{in_an_hour}]"))),
+                Err(NoJwtExp::NotJson),
+            ),
+            (
+                "missing exp",
+                jwt(r#"{"sub":"repo:o/r"}"#),
+                Err(NoJwtExp::NoExp),
+            ),
+            ("a null exp", exp("null"), Err(NoJwtExp::NoExp)),
+            (
+                "a float exp",
+                exp(&format!("{in_an_hour}.5")),
+                Err(NoJwtExp::NotAnInteger),
+            ),
+            (
+                "a float exp with no fraction",
+                exp(&format!("{in_an_hour}.0")),
+                Err(NoJwtExp::NotAnInteger),
+            ),
+            (
+                "a string exp",
+                exp(&format!("\"{in_an_hour}\"")),
+                Err(NoJwtExp::NotAnInteger),
+            ),
+            ("a negative exp", exp("-1"), Err(NoJwtExp::NotAnInteger)),
+            (
+                "an exp past u64",
+                exp("18446744073709551616"),
+                Err(NoJwtExp::NotAnInteger),
+            ),
+            (
+                "an exp in the past",
+                exp(&(NOW - 1).to_string()),
+                Err(NoJwtExp::Past),
+            ),
+            (
+                "an exp of exactly now",
+                exp(&NOW.to_string()),
+                Err(NoJwtExp::Past),
+            ),
+            ("an exp of zero", exp("0"), Err(NoJwtExp::Past)),
+            (
+                "a year and a second away",
+                exp(&(NOW + MAX_JWT_LIFETIME + 1).to_string()),
+                Err(NoJwtExp::TooFar),
+            ),
+            (
+                "an exp of ~u64::MAX",
+                exp(&u64::MAX.to_string()),
+                Err(NoJwtExp::TooFar),
+            ),
+            ("a payload over 16 KiB", jwt(&over), Err(NoJwtExp::TooLarge)),
+            (
+                "an oversized segment, refused before decoding",
+                format!("h.{}.s", "!".repeat(MAX_JWT_PAYLOAD * 2)),
+                Err(NoJwtExp::TooLarge),
+            ),
+        ];
+        for (what, token, want) in table {
+            assert_eq!(jwt_exp(&token, NOW), want, "{what}");
+        }
+        // A clock so late that `now + a year` overflows: `checked_add`, and
+        // no expiry rather than a wrapped one.
+        assert_eq!(
+            jwt_exp(&exp(&u64::MAX.to_string()), u64::MAX - 1),
+            Err(NoJwtExp::TooFar)
+        );
+    }
+
+    /// The JWT form read off a source's JSON: a usable `exp` is the expiry;
+    /// anything else, a missing field included, is material with no expiry,
+    /// never a failed acquire.
+    #[test]
+    fn a_jwt_exp_field_is_the_expiry_or_none() {
+        let fields = paths(&[("id_token", "value")]);
+        let shape = TextShape {
+            fields: &fields,
+            expires: Some(ExpiryAt::JwtExp("value")),
+            declared: Some(MaterialKind::IdToken),
+        };
+        let at = now_secs() + 600;
+        let token = jwt(&format!(r#"{{"exp":{at}}}"#));
+        let m = material_from_text(&format!(r#"{{"value":"{token}"}}"#), shape).expect("jwt");
+        assert_eq!(m.expires_at, Some(at));
+        assert_eq!(m.expiry_note, Some(ExpiryNote::JwtExp));
+        assert_eq!(m.fields.get("id_token"), Some(&token));
+
+        // Why there is none rides on the material, typed (R-D13).
+        for (body, why) in [
+            (r#"{"value":"opaque"}"#.to_string(), NoJwtExp::NotAJwt),
+            (
+                format!(r#"{{"value":"{}"}}"#, jwt(r#"{"sub":"x"}"#)),
+                NoJwtExp::NoExp,
+            ),
+        ] {
+            let m = material_from_text(&body, shape).expect("still material");
+            assert_eq!(m.expires_at, None, "{body}");
+            assert_eq!(m.expiry_note, Some(ExpiryNote::NoJwtExp(why)), "{body}");
+            assert!(m.fields.contains_key("id_token"));
+        }
+        // A path-named expiry is as reported: no note.
+        let reported = material_from_text(
+            r#"{"Token":"t","exp":"2099-01-01T00:00:00Z"}"#,
+            TextShape {
+                fields: &paths(&[("token", "Token")]),
+                expires: Some(ExpiryAt::Path("exp")),
+                declared: None,
+            },
+        )
+        .expect("reported");
+        assert!(reported.expires_at.is_some());
+        assert_eq!(reported.expiry_note, None);
+        // The JWT under another key than the token's own.
+        let other = TextShape {
+            expires: Some(ExpiryAt::JwtExp("meta.jwt")),
+            ..shape
+        };
+        let m = material_from_text(
+            &format!(r#"{{"value":"t","meta":{{"jwt":"{token}"}}}}"#),
+            other,
+        )
+        .expect("nested");
+        assert_eq!(m.expires_at, Some(at));
+        let m = material_from_text(r#"{"value":"t","meta":{"jwt":7}}"#, other).expect("not a str");
+        assert_eq!(m.expires_at, None);
+    }
+
+    /// R-D11's scope: only the `http` source reads a JWT's `exp`. An `exec`
+    /// printing an id_token with a perfectly good `exp` gains no expiry from
+    /// it, and `{"jwt_exp": …}` on any other text source is refused at the
+    /// declaration rather than quietly ignored.
+    #[test]
+    fn an_exec_id_token_is_not_parsed_for_exp() {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let map = |pairs: &[(&str, Value)]| {
+            Value::Map(
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), v.clone()))
+                    .collect(),
+            )
+        };
+        let token = jwt(&format!(r#"{{"exp":{}}}"#, now_secs() + 600));
+
+        // Raw stdout, declared an id_token.
+        let decl = super::super::source::SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", Value::List(vec![s("mint")])),
+            ("yields", s("id_token")),
+        ]))
+        .expect("parse");
+        let cfg: ExecConfig = config("exec", &decl.config().expect("config")).expect("cfg");
+        let m = material_from_text(&token, cfg.shape()).expect("raw");
+        assert_eq!(m.fields.get("id_token"), Some(&token));
+        assert_eq!(m.expires_at, None, "an exec id_token gained an expiry");
+
+        // JSON stdout with a field map: still no implicit expiry.
+        let decl = super::super::source::SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", Value::List(vec![s("mint")])),
+            ("fields", map(&[("id_token", s("value"))])),
+            ("yields", s("id_token")),
+        ]))
+        .expect("parse");
+        let cfg: ExecConfig = config("exec", &decl.config().expect("config")).expect("cfg");
+        let m =
+            material_from_text(&format!(r#"{{"value":"{token}"}}"#), cfg.shape()).expect("json");
+        assert_eq!(m.expires_at, None, "an exec id_token gained an expiry");
+
+        // The JWT form is refused on every text source but `http`.
+        let jwt_exp = map(&[("jwt_exp", s("value"))]);
+        for (kind, own) in [
+            ("exec", ("run", Value::List(vec![s("mint")]))),
+            ("file", ("path", s("/tok.json"))),
+            ("socket", ("path", s("/run/tok.sock"))),
+        ] {
+            let err = super::super::source::SourceDecl::parse(&map(&[
+                ("kind", s(kind)),
+                own,
+                ("fields", map(&[("id_token", s("value"))])),
+                ("expires", jwt_exp.clone()),
+            ]))
+            .expect_err(kind);
+            assert!(
+                format!("{err:#}").contains("is the `http` source's alone"),
+                "{kind}: {err:#}"
+            );
         }
     }
 }

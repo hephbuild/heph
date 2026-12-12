@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use hplugin::hook::Hook;
-use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, asset_url, release};
+use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, asset_url, credential, release};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedHook, PluginComponents};
 use plugin_sdk::stabby::{
     CreateConfig, create_entry, make_dyn_hook, make_plugin_functions, named_managed_driver,
@@ -59,7 +59,9 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
 
     // `heph.<name>.release_asset`, declaring drivers under this plugin's
     // manifest name.
-    let defs = release::functions(&cfg.name);
+    let mut defs = release::functions(&cfg.name);
+    // `heph.<name>.cli_token`, `job_token`, `actions_id_token`, `present`.
+    defs.extend(credential::functions(&cfg.name));
     let (functions, function_handle) = make_plugin_functions(&cfg.name, defs)?;
 
     let mut drivers = stabby::vec::Vec::new();

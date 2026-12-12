@@ -1,7 +1,7 @@
 # Plugin functions
 
 A BUILD file calls `heph.<plugin>.<fn>(…)`: `heph.fs.glob("*.go")`,
-`heph.go.build_addr("./lib")`, `heph.auth.oidc("github_actions", …)`. Each one is
+`heph.go.build_addr("./lib")`, `heph.gh.actions_id_token(…)`. Each one is
 a **function of a plugin** — a component next to the plugin's provider, drivers,
 hooks and runners, not a method on a provider. `<plugin>` is the plugin's name: a
 builtin's registration key, or a cdylib's manifest `name`. A plugin can ship
@@ -73,6 +73,14 @@ engine the value is whatever the first call saw. If a target needs a user name
 or a timestamp, it reads it at run time, as a declared input — not at BUILD
 evaluation.
 
+A vendor plugin's credential functions (`heph.aws.sso_profile`,
+`heph.gcp.access_token`, `heph.k8s.exec_credential`) are built with
+`hplugin::credential::declare`: `ExecSource` writes the dict
+`heph.auth.exec(...)` returns, `pure_fn` wraps a body that reads only its
+arguments, and `testing::assert_pure_across_environments` re-runs a unit test
+in a child with the environment, `$HOME` and the cwd changed, and compares the
+two outcomes. See docs/CREDENTIALS.md, "Vendor functions".
+
 ## Calling another plugin's function
 
 A plugin reaches another plugin's function through the engine's registry, by
@@ -105,7 +113,7 @@ A reference to a plugin or function that does not exist fails before the BUILD
 file is evaluated, with its file and line:
 
 ```
-p/BUILD:2:57-70: heph.fss.glob: no plugin named "fss" (did you mean "fs"?); plugins with functions: auth, fs, go. See `heph inspect functions`
+p/BUILD:2:57-70: heph.fss.glob: no plugin named "fss" (did you mean "fs"?); plugins with functions: auth, fs, go. A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in `.hephconfig`. See `heph inspect functions`
 p/BUILD:1:8-19: heph.fs.glb: plugin "fs" has no function "glb"; available: base, dir, glob, join, parent. Did you mean "glob"?
 ```
 

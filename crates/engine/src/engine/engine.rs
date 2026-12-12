@@ -349,6 +349,10 @@ pub struct Engine {
     /// ([`set_fake_fuse_dirs`](Self::set_fake_fuse_dirs)).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fake_fuse_dirs: Option<(PathBuf, PathBuf)>,
+    /// The refresh-ahead timer's floor and slice: the default in a binary,
+    /// shrunk by a test ([`set_refresh_timing`](Self::set_refresh_timing)).
+    /// Never hashed (R-I10).
+    pub(crate) refresh_timing: crate::engine::credential_refresh::Timing,
     /// How wide the engine's own fan-outs run (top-level spawns, the gc and
     /// clean loops): `2 × parallelism`, independent of the `cpu` capacity, so
     /// `-j 1` does not serialise them.
@@ -906,6 +910,13 @@ impl Engine {
         self.fake_fuse_dirs = Some((lower, upper));
     }
 
+    /// Run refresh-ahead timers with `timing` (a shorter floor and slice),
+    /// so a test of a short-lived token finishes in seconds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_refresh_timing(&mut self, timing: crate::engine::credential_refresh::Timing) {
+        self.refresh_timing = timing;
+    }
+
     /// Announce each run's live log to `announcer` (the process's session)
     /// when the run's first byte creates it: addr, hashin and the file
     /// relative to the home. Diagnostics only: nothing announced reaches a
@@ -1105,6 +1116,7 @@ impl Engine {
             invocation_teardown_hold: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             fake_fuse_dirs: None,
+            refresh_timing: crate::engine::credential_refresh::Timing::default(),
             fan_out,
             admission_notice: crate::engine::result::RESULT_LOCK_NOTICE,
             timeout_grace: crate::engine::run_timeout::GRACE,
@@ -1142,10 +1154,14 @@ impl Engine {
         })?;
         // `auth.credential` plus the `heph.auth.*` functions — no provider: the
         // functions are the plugin's, so nothing has to stand in for one.
-        engine.register_plugin("auth", |_| {
+        // `heph.auth.oidc("github_actions")` calls `heph.gh.actions_id_token`
+        // through the slot (D7).
+        engine.register_plugin("auth", |init| {
             Ok(PluginParts::default()
                 .with_driver(Box::new(hbuiltins::plugincredential::Driver))
-                .with_functions(hbuiltins::plugincredential::functions::definitions())
+                .with_functions(hbuiltins::plugincredential::functions::definitions(
+                    Arc::clone(&init.functions),
+                ))
                 .with_presenters(hbuiltins::plugincredential::presenters::presenters())
                 .with_sources(hbuiltins::plugincredential::sources::sources()))
         })?;

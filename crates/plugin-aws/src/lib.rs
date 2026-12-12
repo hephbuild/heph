@@ -19,6 +19,8 @@ use hplugin::credential::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub mod functions;
+
 /// This plugin's name: its presenter is the component `aws`.
 pub const PLUGIN: &str = "aws";
 

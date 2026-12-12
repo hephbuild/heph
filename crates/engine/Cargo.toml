@@ -121,6 +121,9 @@ hplugin-aws = { package = "plugin-aws", path = "../plugin-aws" }
 hplugin-gcp = { package = "plugin-gcp", path = "../plugin-gcp" }
 hplugin-k8s = { package = "plugin-k8s", path = "../plugin-k8s" }
 hplugin-oci = { package = "plugin-oci", path = "../plugin-oci" }
+# `heph.gh.actions_id_token`, which `heph.auth.oidc("github_actions")` calls
+# (D7), for the golden keys.
+hplugin-gh = { package = "plugin-gh", path = "../plugin-gh" }
 tempfile = "3"
 # The paused clock (`start_paused`, `time::advance`), for tests only.
 tokio = { version = "1.54.1", features = ["test-util"] }

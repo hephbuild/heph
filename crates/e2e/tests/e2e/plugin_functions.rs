@@ -45,7 +45,15 @@ async fn unknown_plugin_in_build_file_is_actionable() -> anyhow::Result<()> {
         msg.contains("heph.fss.glob: no plugin named \"fss\" (did you mean \"fs\"?)"),
         "{msg}"
     );
-    assert!(msg.contains("plugins with functions: auth, fs."), "{msg}");
+    // The harness configures the vendor plugins, whose functions are listed.
+    assert!(
+        msg.contains("plugins with functions: auth, aws, fs, gcp, gh, k8s."),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("add its entry to `plugins:` in `.hephconfig`"),
+        "{msg}"
+    );
     assert!(msg.contains("See `heph inspect functions`"), "{msg}");
 
     // No plausible match: no guess, still the list.

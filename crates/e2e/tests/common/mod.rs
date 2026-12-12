@@ -17,21 +17,63 @@ use heph::pluginexec;
 use heph::pluginhttp;
 use heph::pluginstatictarget;
 use hplugin::credential::CredentialPresenter;
+use hplugin::function::PluginFnDef;
 use htestkit::WorkspaceBuilder;
 use std::sync::Arc;
 
 pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
 
-/// The plugins whose presenters a [`Workspace`] configures beside auth's (D7):
-/// a workspace presenting through aws, gcp, kubernetes or docker names these
-/// plugin entries, so the harness does too. `oci` here is its presenters only.
-pub type PresenterPlugin = (&'static str, fn() -> Vec<Arc<dyn CredentialPresenter>>);
-pub const PRESENTER_PLUGINS: [PresenterPlugin; 4] = [
-    (hplugin_aws::PLUGIN, hplugin_aws::presenters),
-    (hplugin_gcp::PLUGIN, hplugin_gcp::presenters),
-    (hplugin_k8s::PLUGIN, hplugin_k8s::presenters),
-    ("oci", hplugin_oci::pluginoci::credential::presenters),
+/// The plugins whose presenters and BUILD functions a [`Workspace`] configures
+/// beside auth's (D7, D3): a workspace presenting through aws, gcp, kubernetes
+/// or docker, or calling `heph.aws.*` or `heph.gh.*`, names these plugin
+/// entries, so the harness does too. `oci` here is its presenters only, `gh`
+/// its credential functions only: `heph.auth.oidc("github_actions")` is
+/// `heph.gh.actions_id_token` (D7).
+pub type PresenterPlugin = (
+    &'static str,
+    fn() -> Vec<Arc<dyn CredentialPresenter>>,
+    fn(&str) -> Vec<PluginFnDef>,
+);
+pub const PRESENTER_PLUGINS: [PresenterPlugin; 5] = [
+    (
+        hplugin_aws::PLUGIN,
+        hplugin_aws::presenters,
+        hplugin_aws::functions::functions,
+    ),
+    (
+        hplugin_gcp::PLUGIN,
+        hplugin_gcp::presenters,
+        hplugin_gcp::functions::functions,
+    ),
+    (
+        hplugin_k8s::PLUGIN,
+        hplugin_k8s::presenters,
+        hplugin_k8s::functions::functions,
+    ),
+    (
+        "oci",
+        hplugin_oci::pluginoci::credential::presenters,
+        |_| vec![],
+    ),
+    ("gh", Vec::new, hplugin_gh::credential::functions),
 ];
+
+/// A [`PresenterPlugin`]'s parts. Its functions go through the stable ABI and
+/// back, as the plugin's cdylib hands them to the host, so a call crosses the
+/// seam a real workspace's does.
+fn presenter_plugin_parts(
+    name: &str,
+    presenters: fn() -> Vec<Arc<dyn CredentialPresenter>>,
+    functions: fn(&str) -> Vec<PluginFnDef>,
+) -> Result<PluginParts> {
+    let (named, handle) = hplugin_sdk::stabby::make_plugin_functions(name, functions(name))?;
+    let functions =
+        hplugin_stabby::load_stable::decode_functions(name, named.into_iter().collect(), handle)
+            .with_context(|| format!("the {name} plugin's functions across the ABI"))?;
+    Ok(PluginParts::default()
+        .with_presenters(presenters())
+        .with_functions(functions))
+}
 
 /// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
 /// to a single read+write remote cache at `remote_uri`. Each call gets its own
@@ -211,6 +253,29 @@ pub async fn run_drain_events(
     (res, events)
 }
 
+/// What a [`Workspace::with_refresh_timing_and`] adds to the usual engine.
+#[derive(Debug, Default)]
+pub struct Extras {
+    /// The `oci.runner` driver and the `oci` exec runner, in the `oci`
+    /// plugin beside its presenters.
+    pub oci_runner: bool,
+    /// Build sandbox paths mapped through these FUSE lower and upper roots
+    /// (`Engine::set_fake_fuse_dirs`): path arithmetic only, nothing mounted.
+    pub fake_fuse_dirs: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// The engine's parallelism instead of the host's CPUs: what sizes the
+    /// `cpu` pool, and through it the `sandbox` pool, so a test that needs
+    /// a number of targets running at once gets it on any runner.
+    pub parallelism: Option<usize>,
+}
+
+impl Extras {
+    /// Whether these add nothing [`reopen`](Workspace::reopen) could not
+    /// rebuild: it keeps the parallelism.
+    fn is_empty(&self) -> bool {
+        !self.oci_runner && self.fake_fuse_dirs.is_none()
+    }
+}
+
 pub struct Workspace {
     inner: htestkit::Workspace,
     /// The configuration [`reopen`](Workspace::reopen) must reproduce. `None`
@@ -231,6 +296,7 @@ struct ReopenConfig {
     fs_skip: Vec<String>,
     keep_failed_sandboxes: bool,
     remote_caches: Vec<heph::engine::RemoteCacheDef>,
+    refresh_timing: Option<heph::engine::credential_refresh::Timing>,
 }
 
 impl std::ops::Deref for Workspace {
@@ -271,11 +337,49 @@ impl Workspace {
         Self::build(Some(parallelism), false, caches)
     }
 
+    /// [`new`](Self::new) whose refresh-ahead timers run with `timing` (a
+    /// shorter floor and slice); [`reopen`](Self::reopen) keeps it.
+    pub fn with_refresh_timing(timing: heph::engine::credential_refresh::Timing) -> Self {
+        Self::build_with(None, false, Vec::new(), Some(timing), Extras::default())
+    }
+
+    /// [`with_refresh_timing`](Self::with_refresh_timing) plus `extras`. Such
+    /// a workspace cannot be [`reopen`](Self::reopen)ed.
+    pub fn with_refresh_timing_and(
+        timing: heph::engine::credential_refresh::Timing,
+        extras: Extras,
+    ) -> Self {
+        Self::build_with(None, false, Vec::new(), Some(timing), extras)
+    }
+
     fn build(
         p: Option<usize>,
         keep_failed_sandboxes: bool,
         remote_caches: Vec<heph::engine::RemoteCacheDef>,
     ) -> Self {
+        Self::build_with(
+            p,
+            keep_failed_sandboxes,
+            remote_caches,
+            None,
+            Extras::default(),
+        )
+    }
+
+    fn build_with(
+        p: Option<usize>,
+        keep_failed_sandboxes: bool,
+        remote_caches: Vec<heph::engine::RemoteCacheDef>,
+        refresh_timing: Option<heph::engine::credential_refresh::Timing>,
+        extras: Extras,
+    ) -> Self {
+        let reopenable = extras.is_empty();
+        let Extras {
+            oci_runner,
+            fake_fuse_dirs,
+            parallelism,
+        } = extras;
+        let p = p.or(parallelism);
         let builder = WorkspaceBuilder::new()
             .expect("workspace tempdir")
             .with_remote_caches(remote_caches.clone())
@@ -284,13 +388,33 @@ impl Workspace {
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .with_managed_driver(Box::new(pluginhttp::Driver))
             .with_driver(Box::new(heph::plugintemplate::Driver));
-        let builder = PRESENTER_PLUGINS
-            .into_iter()
-            .fold(builder, |b, (name, presenters)| {
-                b.with_plugin(name, move |_| {
-                    Ok(PluginParts::default().with_presenters(presenters()))
-                })
-            });
+        let builder =
+            PRESENTER_PLUGINS
+                .into_iter()
+                .fold(builder, |b, (name, presenters, functions)| {
+                    b.with_plugin(name, move |init| {
+                        let mut parts = presenter_plugin_parts(name, presenters, functions)?;
+                        // The runner is what the oci cdylib hands the host
+                        // through `NamedRunner`; in process it joins the
+                        // plugin's presenters, one plugin named `oci`.
+                        if oci_runner && name == "oci" {
+                            parts = parts.with_managed_driver(Box::new(
+                                hplugin_oci::pluginoci::runner::Driver::new(
+                                    init.home.to_path_buf(),
+                                ),
+                            ));
+                            parts.runners.push(Arc::new(
+                                hplugin_oci::pluginoci::exec_runner::OciRunner::new(),
+                            ));
+                        }
+                        Ok(parts)
+                    })
+                });
+        let builder = if let Some((lower, upper)) = fake_fuse_dirs {
+            builder.with_engine(move |e| e.set_fake_fuse_dirs(lower, upper))
+        } else {
+            builder
+        };
         let builder = if let Some(p) = p {
             builder.with_parallelism(p)
         } else {
@@ -301,13 +425,19 @@ impl Workspace {
         } else {
             builder
         };
+        let builder = if let Some(t) = refresh_timing {
+            builder.with_engine(move |e| e.set_refresh_timing(t))
+        } else {
+            builder
+        };
         Self {
             inner: builder.build().expect("build workspace"),
-            reopen_with: Some(ReopenConfig {
+            reopen_with: reopenable.then_some(ReopenConfig {
                 parallelism: p,
                 fs_skip: Vec::new(),
                 keep_failed_sandboxes,
                 remote_caches,
+                refresh_timing,
             }),
         }
     }
@@ -367,6 +497,9 @@ impl Workspace {
             ..Config::for_tests(root.clone())
         })
         .context("reopen: build engine over the existing workspace root")?;
+        if let Some(t) = cfg.refresh_timing {
+            engine.set_refresh_timing(t);
+        }
         engine
             .register_provider(move |init| buildfile_provider(root, init))
             .context("reopen: register buildfile provider")?;
@@ -382,12 +515,12 @@ impl Workspace {
         engine
             .register_driver(|_| Box::new(heph::plugintemplate::Driver))
             .context("reopen: register template driver")?;
-        for (name, presenters) in PRESENTER_PLUGINS {
+        for (name, presenters, functions) in PRESENTER_PLUGINS {
             engine
                 .register_plugin(name, |_| {
-                    Ok(PluginParts::default().with_presenters(presenters()))
+                    presenter_plugin_parts(name, presenters, functions)
                 })
-                .with_context(|| format!("reopen: register the {name} presenters"))?;
+                .with_context(|| format!("reopen: register the {name} plugin"))?;
         }
         let engine = Arc::new(engine);
         engine.install_exec_runner_host();

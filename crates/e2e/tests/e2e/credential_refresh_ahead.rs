@@ -1,0 +1,1595 @@
+//! Refresh ahead, end to end (RA-U7): a run's presented credential file is
+//! rewritten before the material in it expires, by one task the run's
+//! teardown stops, and every step is a typed `credential_refresh` event.
+//!
+//! The harness: a source printing a new token on each run (`t<n>`, `n` its
+//! run count), `ttl = "20s"`, presented as a file the consumer finds through
+//! `$TOK_FILE`. The engine's timer runs with a 1 s floor and slice, so the
+//! first refresh comes about 5 s into the run (R-I3: 20 s − (10 s + 5 s),
+//! less up to 1 s of jitter).
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use crate::common::{self, Workspace};
+use crate::run_json::{JsonRun, run_json, run_json_cancel_on_file};
+use anyhow::Context as _;
+use hcore::events::{
+    CredentialRefreshData, RefreshFailReason, RefreshFrom, RefreshOutcome, RefreshVia,
+};
+use heph::engine::credential_refresh::Timing;
+use heph::engine::event::{BuildEvent, BuildEventKind};
+use heph::engine::{Engine, OutputMatcher, ResultOptions};
+use heph::htaddr::parse_addr;
+use heph::htmatcher::Matcher;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The consumer.
+pub(super) const USE: &str = "//app:use";
+/// The credential.
+const CRED: &str = "//auth:c";
+/// Long enough for any run here, short enough that a hang fails the test.
+const BOUND: Duration = Duration::from_secs(90);
+/// Past the first refresh point of a 20 s token, with the jitter and a
+/// margin: by then an armed timer has tried.
+const PAST_THE_POINT: Duration = Duration::from_secs(8);
+
+/// A workspace whose timers run with a 1 s floor and slice.
+pub(super) fn workspace() -> Workspace {
+    Workspace::with_refresh_timing(timing())
+}
+
+/// A source command printing `{"token": "t<n>"}`, `n` how many times it has
+/// run (counted in `counter`); with `fail_from`, the run numbered that or
+/// later touches `marker` and exits 3 instead.
+fn counting_source(counter: &Path, fail_from: Option<(u32, &Path)>) -> String {
+    let fail = fail_from.map_or_else(String::new, |(n, marker)| {
+        format!(
+            "if [ $n -ge {n} ]; then : > '{}'; exit 3; fi; ",
+            marker.display()
+        )
+    });
+    format!(
+        r#"heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; {fail}printf '{{\"token\":\"t%s\"}}' $n"], fields = {{"token": "token"}})"#,
+        c = counter.display(),
+    )
+}
+
+/// `//auth:c` over `source`, with `ttl` and the presentation `present`.
+fn write_credential(ws: &Workspace, source: &str, ttl: Option<&str>, present: &str) {
+    let ttl = ttl.map_or_else(String::new, |t| format!("ttl = \"{t}\", "));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "c", driver = "auth.credential", sources = [{source}], {ttl}
+       present = {present})
+"#
+        ),
+    );
+}
+
+/// The file presentation every test but the zero-cost ones uses.
+pub(super) const FILE: &str =
+    r#"{"files": {"tok": "${token}"}, "env": {"TOK_FILE": "${file:tok}"}}"#;
+
+/// `//app:use` running `lines` (bash), holding `//auth:c`.
+pub(super) fn write_consumer(ws: &Workspace, lines: &[&str], extra: &str) {
+    let run = lines
+        .iter()
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       {extra} run = [{run}])
+"#
+        ),
+    );
+}
+
+/// Bash: wait (bounded) until the presented file changes, then write the
+/// first and the last token to `o.txt`.
+const WAIT_FOR_A_NEW_TOKEN: &[&str] = &[
+    r#"first=$(cat "$TOK_FILE"); i=0"#,
+    r#"while [ "$(cat "$TOK_FILE")" = "$first" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done"#,
+    r#"printf '%s %s' "$first" "$(cat "$TOK_FILE")" > o.txt"#,
+];
+
+/// `heph run <addr> --json`, bounded.
+pub(super) async fn run(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<JsonRun> {
+    let m = Matcher::Addr(parse_addr(addr)?);
+    let run = tokio::time::timeout(BOUND, run_json(engine, &m, &["--json"], None))
+        .await
+        .context("the run hung")?;
+    Ok(run)
+}
+
+/// Every `credential_refresh` event in `events`.
+pub(super) fn refreshes(events: &[BuildEvent]) -> Vec<&CredentialRefreshData> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BuildEventKind::CredentialRefresh(d) => Some(&**d),
+            _ => None,
+        })
+        .collect()
+}
+
+fn outcomes<'a>(events: &[&'a CredentialRefreshData]) -> Vec<&'a RefreshOutcome> {
+    events.iter().map(|d| &d.outcome).collect()
+}
+
+/// How many times the counting source ran.
+fn source_runs(counter: &Path) -> usize {
+    std::fs::read_to_string(counter).map_or(0, |s| s.lines().count())
+}
+
+/// `ExecuteStart`s of `addr` in `events`.
+pub(super) fn starts(events: &[BuildEvent], addr: &str) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(&e.kind, BuildEventKind::ExecuteStart { addr: a, .. } if a == addr))
+        .count()
+}
+
+/// `addr`'s single output, as text, in `rs`.
+async fn output_in(
+    engine: &Arc<Engine>,
+    rs: Arc<heph::engine::request_state::RequestState>,
+    addr: &str,
+) -> anyhow::Result<String> {
+    let addr = parse_addr(addr)?;
+    let r = tokio::time::timeout(
+        BOUND,
+        Arc::clone(engine).result_addr(rs, &addr, OutputMatcher::All, &ResultOptions::default()),
+    )
+    .await
+    .context("the run hung")??;
+    Ok(common::artifact_string(&r))
+}
+
+/// The one `stopped` among `events`, which must be the last.
+pub(super) fn assert_stopped_last(
+    events: &[&CredentialRefreshData],
+) -> anyhow::Result<(u32, u32, u32)> {
+    let stopped: Vec<_> = events
+        .iter()
+        .filter(|d| matches!(d.outcome, RefreshOutcome::Stopped { .. }))
+        .collect();
+    assert_eq!(stopped.len(), 1, "one `stopped`: {events:?}");
+    match events.last().map(|d| &d.outcome) {
+        Some(&RefreshOutcome::Stopped {
+            attempts,
+            refreshed,
+            failed,
+        }) => Ok((attempts, refreshed, failed)),
+        _ => anyhow::bail!("`stopped` is the last event: {events:?}"),
+    }
+}
+
+// -- zero cost (R-I14) -------------------------------------------------------
+
+/// A target holding no credential arms nothing: no event.
+#[tokio::test]
+async fn a_target_without_credentials_arms_nothing() -> anyhow::Result<()> {
+    let ws = workspace();
+    ws.write_build_file(
+        "app",
+        r#"target(name = "use", driver = "bash", out = "o.txt", run = "echo hi > o.txt")"#,
+    );
+    let run = run(&ws.engine, USE).await?;
+    run.res?;
+    assert!(refreshes(&run.events).is_empty(), "{:?}", run.events);
+    Ok(())
+}
+
+/// Material with no expiry, and an env-only presentation of expiring
+/// material, arm nothing: no `armed`, no `stopped` (R-I2).
+#[tokio::test]
+async fn a_noexpiry_or_env_only_presentation_spawns_no_task() -> anyhow::Result<()> {
+    let counter_dir = tempfile::tempdir()?;
+    let counter = counter_dir.path().join("runs");
+    for (ttl, present) in [(None, FILE), (Some("20s"), r#"{"env": {"T": "${token}"}}"#)] {
+        let ws = workspace();
+        write_credential(&ws, &counting_source(&counter, None), ttl, present);
+        write_consumer(&ws, &["echo hi > o.txt"], "cache = False,");
+        let run = run(&ws.engine, USE).await?;
+        run.res?;
+        let events = refreshes(&run.events);
+        assert!(
+            !events.iter().any(|d| matches!(
+                d.outcome,
+                RefreshOutcome::Armed { .. } | RefreshOutcome::Stopped { .. }
+            )),
+            "ttl {ttl:?}, {present}: {events:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A cache hit runs no source and arms nothing.
+#[tokio::test]
+async fn a_cache_hit_runs_no_cli_and_arms_nothing() -> anyhow::Result<()> {
+    let counter_dir = tempfile::tempdir()?;
+    let counter = counter_dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    write_consumer(&ws, &["echo hi > o.txt"], "");
+    let first = run(&ws.engine, USE).await?;
+    first.res?;
+    assert!(
+        outcomes(&refreshes(&first.events))
+            .iter()
+            .any(|o| matches!(o, RefreshOutcome::Armed { .. })),
+        "the first run arms: {:?}",
+        first.events
+    );
+    let ran = source_runs(&counter);
+
+    let next = run(&ws.reopen()?, USE).await?;
+    next.res?;
+    assert_eq!(starts(&next.events, USE), 0, "a cache hit");
+    assert!(refreshes(&next.events).is_empty(), "{:?}", next.events);
+    assert_eq!(source_runs(&counter), ran, "no source run on a hit");
+    Ok(())
+}
+
+// -- the refresh ---------------------------------------------------------------
+
+/// R-I3, R-D12, O-R7: the file is rewritten before the material expires, the
+/// run sees the new token in place, and the event says how: `via: file`,
+/// `from: source`, the old and new expiry. `run --json` carries the same
+/// events on the target's entry.
+#[tokio::test]
+async fn a_presented_file_is_rewritten_before_expiry() -> anyhow::Result<()> {
+    let counter_dir = tempfile::tempdir()?;
+    let counter = counter_dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    write_consumer(&ws, WAIT_FOR_A_NEW_TOKEN, "cache = False,");
+    let started = std::time::Instant::now();
+    let run = run(&ws.engine, USE).await?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "rewritten before the 20 s token expired: {:?}, {:?}",
+        started.elapsed(),
+        refreshes(&run.events)
+    );
+    let events = refreshes(&run.events);
+    assert!(
+        matches!(
+            outcomes(&events).first(),
+            Some(RefreshOutcome::Armed { .. })
+        ),
+        "{events:?}"
+    );
+    let refreshed = events
+        .iter()
+        .find(|d| d.outcome == RefreshOutcome::Refreshed)
+        .with_context(|| format!("a `refreshed`: {events:?}"))?;
+    assert_eq!(refreshed.credential, CRED);
+    assert_eq!(refreshed.consumer, USE);
+    assert_eq!(refreshed.files, vec!["tok".to_string()]);
+    assert_eq!(refreshed.via, RefreshVia::File);
+    assert_eq!(refreshed.from, Some(RefreshFrom::Source));
+    assert!(
+        refreshed.new_expires_at > refreshed.old_expires_at,
+        "{refreshed:?}"
+    );
+    // At R-I3's point (expiry − 15 s), not once the held entry stopped
+    // being usable (expiry − 10 s): the store's own copy of the held token
+    // never stands in for the refresh.
+    let at_ms = run
+        .events
+        .iter()
+        .find_map(|e| match &e.kind {
+            BuildEventKind::CredentialRefresh(d) if d.outcome == RefreshOutcome::Refreshed => {
+                Some(e.at_unix_ms)
+            }
+            _ => None,
+        })
+        .context("the refreshed event")?;
+    let old = refreshed.old_expires_at.context("an old expiry")?;
+    assert!(
+        at_ms < old.saturating_sub(10).saturating_mul(1000),
+        "refreshed at {at_ms} ms, the old token expiring at {old} s"
+    );
+    let (_, n_refreshed, failed) = assert_stopped_last(&events)?;
+    assert!(n_refreshed >= 1 && failed == 0, "{events:?}");
+
+    // The target saw the token change in place.
+    let entry = run.entry(USE);
+    let json = &entry["credential_refresh"];
+    let kinds: Vec<&str> = json
+        .as_array()
+        .with_context(|| format!("credential_refresh on the entry: {entry}"))?
+        .iter()
+        .filter_map(|e| e["outcome"]["kind"].as_str())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"armed"), "{json}");
+    assert_eq!(kinds.last(), Some(&"stopped"), "{json}");
+    let json_refreshed = json
+        .as_array()
+        .and_then(|a| a.iter().find(|e| e["outcome"]["kind"] == "refreshed"))
+        .with_context(|| format!("a refreshed entry: {json}"))?;
+    assert_eq!(json_refreshed["via"], "file", "{json_refreshed}");
+    assert_eq!(json_refreshed["from"], "source", "{json_refreshed}");
+    assert_eq!(json_refreshed["credential"], CRED, "{json_refreshed}");
+    Ok(())
+}
+
+/// A consumer that starts after another run's refresh is presented the
+/// token that refresh published, without running the source again.
+#[tokio::test]
+async fn a_consumer_starting_after_a_refresh_presents_the_published_token() -> anyhow::Result<()> {
+    let counter_dir = tempfile::tempdir()?;
+    let counter = counter_dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    let run_lines = WAIT_FOR_A_NEW_TOKEN
+        .iter()
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = [{run_lines}])
+target(name = "late", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, deps = [":use"], run = 'cat "$TOK_FILE" > o.txt')
+"#
+        ),
+    );
+    let rs = ws.engine.new_state();
+    let late = output_in(&ws.engine, Arc::clone(&rs), "//app:late").await?;
+    let used = output_in(&ws.engine, rs, USE).await?;
+    let (first, last) = used
+        .split_once(' ')
+        .with_context(|| format!("two tokens: {used:?}"))?;
+    assert_ne!(first, last, "{used}");
+    assert_eq!(late, last, "the late consumer holds the published token");
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "one first acquire, one refresh: the late consumer ran no source"
+    );
+    Ok(())
+}
+
+/// R-I10: refreshes reach no hash. The consumer's def hash and hashin are
+/// the same before and after a run that refreshed, and the next invocation
+/// is a cache hit.
+#[tokio::test]
+async fn refresh_ahead_reaches_no_hash() -> anyhow::Result<()> {
+    let counter_dir = tempfile::tempdir()?;
+    let counter = counter_dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    // Cached, and its output does not depend on the token.
+    write_consumer(
+        &ws,
+        &[
+            r#"first=$(cat "$TOK_FILE"); i=0"#,
+            r#"while [ "$(cat "$TOK_FILE")" = "$first" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done"#,
+            "echo done > o.txt",
+        ],
+        "",
+    );
+    let before = hashes(&ws.engine).await?;
+    let first = run(&ws.engine, USE).await?;
+    first.res?;
+    assert!(
+        refreshes(&first.events)
+            .iter()
+            .any(|d| d.outcome == RefreshOutcome::Refreshed),
+        "the run refreshed: {:?}",
+        first.events
+    );
+    let engine = ws.reopen()?;
+    assert_eq!(hashes(&engine).await?, before, "def hash and hashin");
+    let ran = source_runs(&counter);
+    let next = run(&engine, USE).await?;
+    next.res?;
+    assert_eq!(starts(&next.events, USE), 0, "the next run is a hit");
+    assert_eq!(source_runs(&counter), ran);
+    Ok(())
+}
+
+/// The consumer's def hash and hashin.
+async fn hashes(engine: &Arc<Engine>) -> anyhow::Result<(Vec<u8>, String)> {
+    let addr = parse_addr(USE)?;
+    let def = Arc::clone(engine)
+        .get_def(engine.new_state(), &addr)
+        .await?;
+    let hashin = Arc::clone(engine)
+        .meta(engine.new_state(), &addr)
+        .await?
+        .hashin;
+    Ok((def.target_def.hash.clone(), hashin))
+}
+
+// -- the run's end stops the timer (R-I1) --------------------------------------
+
+/// A cancelled, a timed-out and a failed run each stop their timer: one
+/// `stopped`, last, and no source run after it, even past the refresh point.
+#[tokio::test]
+async fn a_cancelled_run_stops_refreshing() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("started");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    let touch = format!(": > '{}'", marker.display());
+    write_consumer(&ws, &[&touch, "sleep 60"], "cache = False,");
+    let m = Matcher::Addr(parse_addr(USE)?);
+    let run = tokio::time::timeout(
+        BOUND,
+        run_json_cancel_on_file(&ws.engine, &m, &["--json"], &marker),
+    )
+    .await
+    .context("the run hung")?;
+    assert!(run.res.is_err(), "cancelled");
+    assert_stops(&run, &counter).await
+}
+
+/// See [`a_cancelled_run_stops_refreshing`].
+#[tokio::test]
+async fn a_timed_out_run_stops_refreshing_before_its_files_are_removed() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    write_consumer(&ws, &["sleep 60"], r#"cache = False, timeout = "2s","#);
+    let run = run(&ws.engine, USE).await?;
+    assert!(run.res.is_err(), "timed out");
+    assert_stops(&run, &counter).await
+}
+
+/// See [`a_cancelled_run_stops_refreshing`].
+#[tokio::test]
+async fn a_failed_target_stops_refreshing() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    write_consumer(&ws, &["sleep 1", "exit 1"], "cache = False,");
+    let run = run(&ws.engine, USE).await?;
+    assert!(run.res.is_err(), "failed");
+    assert_stops(&run, &counter).await
+}
+
+/// The run armed, stopped before its first refresh, and its timer never
+/// ran the source after: one source run, even past the refresh point.
+async fn assert_stops(run: &JsonRun, counter: &Path) -> anyhow::Result<()> {
+    let events = refreshes(&run.events);
+    assert!(
+        matches!(
+            outcomes(&events).first(),
+            Some(RefreshOutcome::Armed { .. })
+        ),
+        "{events:?}"
+    );
+    let (attempts, _, _) = assert_stopped_last(&events)?;
+    assert_eq!(attempts, 0, "stopped before the refresh point: {events:?}");
+    tokio::time::sleep(PAST_THE_POINT).await;
+    assert_eq!(source_runs(counter), 1, "no refresh after the run ended");
+    Ok(())
+}
+
+/// R-I1, R-I12: a run cancelled while its refresh's source command runs
+/// kills that command (it was the only waiter), and remembers nothing: the
+/// next run's refresh runs the source again.
+#[tokio::test]
+async fn a_cancelled_run_kills_its_refresh_cli() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (counter, pid, marker) = (
+        dir.path().join("runs"),
+        dir.path().join("pid"),
+        dir.path().join("refreshing"),
+    );
+    let ws = workspace();
+    // The second run (the first refresh) records its pid and hangs.
+    let source = format!(
+        r#"heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; if [ $n -eq 2 ]; then echo $$ > '{p}'; : > '{m}'; exec sleep 60; fi; printf '{{\"token\":\"t%s\"}}' $n"], fields = {{"token": "token"}})"#,
+        c = counter.display(),
+        p = pid.display(),
+        m = marker.display(),
+    );
+    write_credential(&ws, &source, Some("20s"), FILE);
+    let wait = WAIT_FOR_A_NEW_TOKEN
+        .iter()
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = ["sleep 60"])
+target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = [{wait}])
+"#
+        ),
+    );
+    let m = Matcher::Addr(parse_addr(USE)?);
+    let run = tokio::time::timeout(
+        BOUND,
+        run_json_cancel_on_file(&ws.engine, &m, &["--json"], &marker),
+    )
+    .await
+    .context("the run hung")?;
+    assert!(run.res.is_err(), "cancelled");
+    let pid: libc::pid_t = std::fs::read_to_string(&pid)?.trim().parse()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !crate::run_timeout::process_gone(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refresh's source command {pid} still runs after the cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Nothing remembered: the next run refreshes from the source.
+    let rs = ws.engine.new_state();
+    let out = output_in(&ws.engine, rs, "//app:again").await?;
+    let tokens: Vec<&str> = out.split(' ').collect();
+    assert!(
+        matches!(tokens[..], [first, last] if first != last),
+        "the next run's file was rewritten: {out:?}"
+    );
+    assert!(source_runs(&counter) >= 3, "the source ran again");
+    Ok(())
+}
+
+/// R-I12: a run cancelled while the cell's refresh runs does not cancel it
+/// for another run waiting on the same flight. Run A's refresh runs the
+/// source a second time (20 s); run B starts during it, holding the first
+/// token past its point, so B's refresh joins A's flight; A is cancelled
+/// while both wait. B's file is still rewritten with that one run's token.
+///
+/// No signal says B joined, so the margins are wide: the token lives 60 s
+/// (points 12 to 15 s in, jitter under 3 s; usable until 30 s), B starts
+/// 3 s after A's refresh did, so past its own point, and A is cancelled 3 s
+/// after B's consumer started, with 14 s of the source's run still to go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_sibling_does_not_cancel_the_shared_refresh() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (counter, refreshing, b_started, cancel_a, b_out) = (
+        dir.path().join("runs"),
+        dir.path().join("refreshing"),
+        dir.path().join("b_started"),
+        dir.path().join("cancel_a"),
+        dir.path().join("b_out"),
+    );
+    let ws = workspace();
+    // The second run (A's refresh) says so, then takes 20 s and yields an
+    // hour-long token: its point is not passed when it lands (a 60 s one,
+    // stamped from the run's start, would be refreshed again at once).
+    let source = format!(
+        r#"heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; e=60; if [ $n -eq 2 ]; then : > '{m}'; sleep 20; e=3600; fi; printf '{{\"token\":\"t%s\",\"exp\":%s}}' $n $e"], fields = {{"token": "token"}}, expires = "exp")"#,
+        c = counter.display(),
+        m = refreshing.display(),
+    );
+    write_credential(&ws, &source, None, FILE);
+    let wait = std::iter::once(format!(": > '{}'", b_started.display()))
+        .chain(WAIT_FOR_A_NEW_TOKEN.iter().map(|l| (*l).to_string()))
+        .chain(std::iter::once(format!("cp o.txt '{}'", b_out.display())))
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = ["sleep 60"])
+target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = [{wait}])
+"#
+        ),
+    );
+    let m = Matcher::Addr(parse_addr(USE)?);
+    let a = tokio::time::timeout(
+        BOUND,
+        run_json_cancel_on_file(&ws.engine, &m, &["--json"], &cancel_a),
+    );
+    let b = async {
+        wait_until_exists(&refreshing).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let out = run(&ws.engine, "//app:again");
+        let cancel = async {
+            wait_until_exists(&b_started).await?;
+            // B's point had passed when it armed: by now its refresh has
+            // joined A's flight.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            std::fs::write(&cancel_a, "")?;
+            anyhow::Ok(())
+        };
+        let (out, cancelled) = tokio::join!(out, cancel);
+        cancelled?;
+        out
+    };
+    let (a, b) = tokio::join!(a, b);
+    let a = a.context("run A hung")?;
+    assert!(a.res.is_err(), "run A was cancelled");
+    let b = b?;
+    if let Err(e) = &b.res {
+        anyhow::bail!("run B: {e:#}");
+    }
+    let events = refreshes(&b.events);
+    assert_eq!(
+        std::fs::read_to_string(&b_out)?,
+        "t1 t2",
+        "run B's file was rewritten by the flight A stopped waiting on: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|d| d.outcome == RefreshOutcome::Refreshed)
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "the first fetch, then the one shared refresh"
+    );
+    Ok(())
+}
+
+/// Until `path` exists, bounded.
+async fn wait_until_exists(path: &Path) -> anyhow::Result<()> {
+    tokio::time::timeout(BOUND, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("{} never appeared", path.display()))
+}
+
+/// R-I3: a timer that wakes past the held token's expiry (a host that
+/// slept) still refreshes and rewrites the file; past the token's usable
+/// end it does not wait on the store entry's stamp alone. The sleep is the
+/// engine's wall clock moved two hours on while the target runs.
+#[tokio::test]
+async fn a_refresh_after_the_old_token_lapsed_still_rewrites() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (counter, started) = (dir.path().join("runs"), dir.path().join("started"));
+    let ws = workspace();
+    // An hour-long token: only the jump reaches its refresh point.
+    write_credential(&ws, &counting_source(&counter, None), Some("1h"), FILE);
+    let touch = format!(": > '{}'", started.display());
+    let lines: Vec<&str> = std::iter::once(touch.as_str())
+        .chain(WAIT_FOR_A_NEW_TOKEN.iter().copied())
+        .collect();
+    write_consumer(&ws, &lines, "cache = False,");
+    let jump = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Expiries are whole seconds: past the first token's second, so the
+        // refresh's token expires later whichever clock stamps it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        ws.engine.advance_wall_clock(Duration::from_secs(2 * 3600));
+    };
+    let (run, ()) = tokio::join!(run(&ws.engine, USE), jump);
+    let run = run?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}: {:?}", refreshes(&run.events));
+    }
+    let events = refreshes(&run.events);
+    assert!(
+        events
+            .iter()
+            .any(|d| d.outcome == RefreshOutcome::Refreshed),
+        "{events:?}"
+    );
+    let entry = run.entry(USE);
+    assert!(
+        source_runs(&counter) >= 2,
+        "the source ran past the lapse: {entry}"
+    );
+    Ok(())
+}
+
+// -- failures --------------------------------------------------------------------
+
+/// R-I8: a refresh that failed does not fail the target; when the target
+/// then fails for its own reason, its failure report names the credential,
+/// the file, the old expiry (RFC 3339), the exit code and the reason's own
+/// next action: no sign-in for a source that declares none.
+#[tokio::test]
+async fn a_failed_refresh_ahead_is_named_in_the_targets_failure_report() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let ws = workspace();
+    write_credential(
+        &ws,
+        &counting_source(&counter, Some((2, &marker))),
+        Some("20s"),
+        FILE,
+    );
+    let wait = format!(
+        "i=0; while [ ! -e '{}' ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done",
+        marker.display()
+    );
+    write_consumer(&ws, &[&wait, "sleep 1", "exit 1"], "cache = False,");
+    let run = run(&ws.engine, USE).await?;
+    assert!(run.res.is_err(), "the target fails on its own");
+    let events = refreshes(&run.events);
+    assert!(
+        events.iter().any(|d| matches!(
+            d.outcome,
+            RefreshOutcome::Failed {
+                reason: RefreshFailReason::SourceExit { code: Some(3) },
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    for needle in [
+        "credential //auth:c: refreshing tok ahead of expiry failed (source_exit, code 3)",
+        "it kept the material expiring at 20",
+        "the target ended before it expired",
+        "Fix the source",
+    ] {
+        assert!(run.boxes.contains(needle), "{needle:?} in:\n{}", run.boxes);
+    }
+    // The source declares no `login`: a sign-in would not repair it.
+    assert!(!run.boxes.contains("auth login"), "{}", run.boxes);
+    Ok(())
+}
+
+/// R-D12: `heph inspect failure --json` carries what the run's timer did
+/// before the target failed: `armed`, then the failed refresh, read from the
+/// failure slot alone.
+#[tokio::test]
+async fn inspect_failure_json_carries_the_refresh_events() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let ws = workspace();
+    write_credential(
+        &ws,
+        &counting_source(&counter, Some((2, &marker))),
+        Some("20s"),
+        FILE,
+    );
+    let wait = format!(
+        "i=0; while [ ! -e '{}' ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done",
+        marker.display()
+    );
+    write_consumer(&ws, &[&wait, "sleep 1", "exit 1"], "cache = False,");
+    let run = run(&ws.engine, USE).await?;
+    assert!(run.res.is_err(), "the target fails on its own");
+    ws.engine.failure_slots().writes_drained().await;
+
+    let addr = parse_addr(USE)?;
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &addr)?
+        .context("a recorded failure")?;
+    let json = serde_json::to_value(&view)?;
+    let events = json["credential_refresh"]
+        .as_array()
+        .with_context(|| format!("credential_refresh: {json}"))?;
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|e| e["outcome"]["kind"].as_str())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"armed"), "{json}");
+    let failed = events
+        .iter()
+        .find(|e| e["outcome"]["kind"] == "failed")
+        .with_context(|| format!("a failed refresh: {json}"))?;
+    assert_eq!(failed["credential"], CRED, "{failed}");
+    assert_eq!(failed["files"], serde_json::json!(["tok"]), "{failed}");
+    assert_eq!(
+        failed["outcome"]["reason"],
+        serde_json::json!({"kind": "source_exit", "code": 3}),
+        "{failed}"
+    );
+    assert!(
+        !kinds.contains(&"stopped"),
+        "teardown reports `stopped` after the failure is made: {json}"
+    );
+    Ok(())
+}
+
+// -- through a runner (O-R3, R-E3) ---------------------------------------------
+
+/// The refresh-ahead timing every runner check runs with.
+fn timing() -> Timing {
+    Timing {
+        floor: Duration::from_secs(1),
+        slice: Duration::from_secs(1),
+    }
+}
+
+/// O-R3: `//app:use`, run through `runner` (none: locally), sees its
+/// presented file rewritten in place: the runner reaches
+/// `.heph/auth/<addr>/` as a directory at the same path, not a copy and not
+/// a bind mount of the one file.
+async fn assert_rename_seen(ws: &Workspace, runner: Option<&str>) -> anyhow::Result<()> {
+    assert_rename_seen_after(ws, runner, &[]).await
+}
+
+/// [`assert_rename_seen`], the consumer running `guard` (bash) first.
+async fn assert_rename_seen_after(
+    ws: &Workspace,
+    runner: Option<&str>,
+    guard: &[&str],
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    write_credential(ws, &counting_source(&counter, None), Some("20s"), FILE);
+    let extra = runner.map_or_else(
+        || "cache = False,".to_string(),
+        |r| format!("cache = False, runner = {r:?},"),
+    );
+    let lines: Vec<&str> = guard.iter().chain(WAIT_FOR_A_NEW_TOKEN).copied().collect();
+    write_consumer(ws, &lines, &extra);
+    let rs = ws.engine.new_state();
+    let out = output_in(&ws.engine, rs, USE).await?;
+    assert_eq!(
+        out, "t1 t2",
+        "through {runner:?}, the target sees the file rewritten"
+    );
+    Ok(())
+}
+
+/// O-R3: the rename is seen locally, through a `wrap` runner (an argv
+/// prefix and env over a local process) and through the `oci` runner (a
+/// container that bind-mounts heph's home; skipped where no docker daemon
+/// answers, as the `oci_runner` suite is). The devenv runners are not
+/// checked here: they need an opt-in environment.
+#[tokio::test]
+async fn a_rename_is_seen_through_each_runner() -> anyhow::Result<()> {
+    assert_rename_seen(&workspace(), None).await?;
+
+    let ws = workspace();
+    ws.write_build_file(
+        "xr",
+        r#"target(name = "runner", driver = "bash", out = "runner.json", run = """cat > $OUT <<'JSON'
+{"version": 1, "fingerprint": "fp-1", "runner": "wrap",
+ "config": {"prefix": ["/usr/bin/env", "XR_PREFIX=yes"], "env": {"XR_MARK": "wrapped"}}}
+JSON""")
+"#,
+    );
+    assert_rename_seen(&ws, Some("//xr:runner")).await?;
+
+    if !super::oci_runner::docker_ready() {
+        eprintln!("skipping the oci row: no docker daemon is answering on this host");
+        return Ok(());
+    }
+    if !super::oci_runner::build_marker_image() {
+        eprintln!("skipping the oci row: could not build the fixture image");
+        return Ok(());
+    }
+    let ws = Workspace::with_refresh_timing_and(
+        timing(),
+        common::Extras {
+            oci_runner: true,
+            ..Default::default()
+        },
+    );
+    ws.write_build_file(
+        "xo",
+        &format!(
+            r#"target(name = "runner", driver = "oci.runner", image = "{}")
+"#,
+            super::oci_runner::MARKER_IMAGE
+        ),
+    );
+    // The marker exists only inside the image: a consumer that quietly ran
+    // on the host fails here rather than passing.
+    assert_rename_seen_after(
+        &ws,
+        Some("//xo:runner"),
+        &["test -f /etc/heph-e2e-marker || { echo 'not in the container' >&2; exit 9; }"],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Under FUSE (the fake form: the engine maps build sandboxes through
+/// lower and upper roots, nothing mounted), the presented file is still
+/// rewritten where the target reads it, and it is the plain sandbox's
+/// `.heph/auth`, never the overlay: `$TOK_FILE` is under neither root and
+/// nothing is written to the upper one.
+#[tokio::test]
+async fn token_env_file_is_refreshed_under_fuse() -> anyhow::Result<()> {
+    let fake = tempfile::tempdir()?;
+    let (lower, upper) = (fake.path().join("lower"), fake.path().join("upper"));
+    std::fs::create_dir_all(&upper)?;
+    let ws = Workspace::with_refresh_timing_and(
+        timing(),
+        common::Extras {
+            fake_fuse_dirs: Some((lower.clone(), upper.clone())),
+            ..Default::default()
+        },
+    );
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let seen = dir.path().join("tok_file");
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    let record = format!(
+        r#"printf '%s' "$TOK_FILE" > {:?}"#,
+        seen.display().to_string()
+    );
+    let lines: Vec<&str> = std::iter::once(record.as_str())
+        .chain(WAIT_FOR_A_NEW_TOKEN.iter().copied())
+        .collect();
+    write_consumer(&ws, &lines, "cache = False,");
+    let out = output_in(&ws.engine, ws.engine.new_state(), USE).await?;
+    assert_eq!(out, "t1 t2", "the target sees the file rewritten");
+
+    let tok_file = std::path::PathBuf::from(std::fs::read_to_string(&seen)?);
+    assert!(
+        tok_file.starts_with(ws.engine.home.join("sandbox")),
+        "$TOK_FILE is in the plain sandbox: {}",
+        tok_file.display()
+    );
+    for root in [&lower, &upper] {
+        assert!(
+            !tok_file.starts_with(root),
+            "$TOK_FILE is not under {}: {}",
+            root.display(),
+            tok_file.display()
+        );
+    }
+    let written: Vec<_> = std::fs::read_dir(&upper)?.collect::<Result<_, _>>()?;
+    assert!(
+        written.is_empty(),
+        "nothing is written to the upper root: {:?}",
+        written
+            .iter()
+            .map(std::fs::DirEntry::path)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+// -- GKE shaped (the Goal) -----------------------------------------------------
+
+/// The Goal, GKE-shaped: `heph.gcp.access_token` over a fake gcloud with
+/// `ttl = "20s"` (it reports no `token_expiry`), presented with
+/// `heph.gcp.token_env()`. The consumer carries gcloud as a tool and asks
+/// it for the token again and again, as a long deploy's
+/// `gke-gcloud-auth-plugin` does; the fake honours
+/// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one does. Mid-run, gcloud
+/// starts answering with the refreshed token, before the first one
+/// expired; `GOOGLE_OAUTH_ACCESS_TOKEN` stays the snapshot it was (R-E1).
+#[tokio::test]
+async fn token_env_file_is_refreshed_ahead_during_a_long_run() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    ws.write_file(
+        "tools/gcloud.sh",
+        &format!(
+            r#"#!/bin/sh
+[ "$*" = "config config-helper --format=json" ] || {{ echo "unexpected: $*" >&2; exit 64; }}
+if [ -n "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE" ]; then
+    printf '{{"credential":{{"access_token":"%s"}}}}' "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")"
+    exit 0
+fi
+echo >> '{c}'
+n=0; while read -r l; do n=$((n+1)); done < '{c}'
+printf '{{"credential":{{"access_token":"ya29.t%s"}}}}' "$n"
+"#,
+            c = counter.display()
+        ),
+    );
+    ws.write_build_file(
+        "tools",
+        r#"target(name = "gcloud", driver = "bash", out = "gcloud",
+       deps = {"s": "//@heph/fs:file@f=tools/gcloud.sh"},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")
+"#,
+    );
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.gcp.access_token(tool = "//tools:gcloud", ttl = "20s",
+                                        present = heph.gcp.token_env())])
+"#,
+    );
+    // What it saw goes outside the sandbox: an uncached target's output
+    // would run it again.
+    let seen = dir.path().join("seen");
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "use", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], tools = ["//tools:gcloud"],
+       run = ['ask() {{ gcloud config config-helper --format=json; }}',
+              'first=$(ask); i=0',
+              'while [ "$(ask)" = "$first" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done',
+              'printf "%s|%s|%s" "$first" "$(ask)" "$GOOGLE_OAUTH_ACCESS_TOKEN" > {seen:?}',
+              'echo done > o.txt'])
+"#,
+        ),
+    );
+    let started = std::time::Instant::now();
+    let run = run(&ws.engine, USE).await?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "refreshed before the 20 s token expired: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&seen)?,
+        r#"{"credential":{"access_token":"ya29.t1"}}|{"credential":{"access_token":"ya29.t2"}}|ya29.t1"#,
+        "gcloud read the rewritten file; the variable is a snapshot"
+    );
+    assert_eq!(source_runs(&counter), 2, "the fetch, then one refresh");
+    let events = refreshes(&run.events);
+    assert!(
+        events.iter().any(|d| d.outcome == RefreshOutcome::Refreshed
+            && d.credential == CRED
+            && d.from == Some(RefreshFrom::Source)),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+// -- storm control (R-I13, R-I7, R-D7) -----------------------------------------
+
+/// How many consumers a storm test runs at once.
+const STORM: usize = 50;
+
+/// A [`workspace`] that runs all [`STORM`] consumers at once on any host.
+/// `cpu: 0` is granted at once, but each run of a managed driver also takes
+/// a `sandbox` slot, [`SANDBOXES_PER_CPU`] per CPU of the engine's
+/// parallelism: on a 4-CPU runner that is 16, and the consumers would start
+/// in waves 8 s apart, the third after the first token stopped being usable
+/// (its expiry less the skew margin, 10 s in). Such a consumer fetches anew
+/// rather than holding the token the storm is about.
+///
+/// [`SANDBOXES_PER_CPU`]: heph::engine::resource_pool::SANDBOXES_PER_CPU
+fn storm_workspace() -> Workspace {
+    workspace_running_at_once(STORM)
+}
+
+/// A workspace whose engine runs `n` managed `cpu: 0` targets at once, on
+/// any host (see [`storm_workspace`]).
+fn workspace_running_at_once(n: usize) -> Workspace {
+    let per_cpu = usize::try_from(heph::engine::resource_pool::SANDBOXES_PER_CPU).expect("small");
+    Workspace::with_refresh_timing_and(
+        timing(),
+        common::Extras {
+            parallelism: Some(n.div_ceil(per_cpu)),
+            ..Default::default()
+        },
+    )
+}
+
+/// `//app:u0` … `//app:u{STORM-1}`, each holding `//auth:c` as [`FILE`] and
+/// running `lines`, in a [`storm_workspace`].
+fn write_storm(ws: &Workspace, lines: &[&str]) {
+    let run = lines
+        .iter()
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let targets: String = (0..STORM)
+        .map(|i| {
+            format!(
+                r#"target(name = "u{i}", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], resources = {{"cpu": 0}}, run = [{run}])
+"#
+            )
+        })
+        .collect();
+    ws.write_build_file("app", &targets);
+}
+
+/// `heph run //app: --json`, bounded.
+async fn run_storm(engine: &Arc<Engine>) -> anyhow::Result<JsonRun> {
+    let m = Matcher::Package(heph::htpkg::PkgBuf::from("app"));
+    tokio::time::timeout(BOUND, run_json(engine, &m, &["--json"], None))
+        .await
+        .context("the run hung")
+}
+
+/// R-I13: fifty consumers of one token reach its refresh point together and
+/// run its source once between them; the first fetch is one run too. Their
+/// attempts are spread by the per-consumer jitter, not in lockstep (R-D7).
+///
+/// The token lives 60 s: its point is 12 to 15 s in (jitter under 3 s), and
+/// the refreshed token's another 12 s or more after that, so a consumer
+/// that arms late still holds no token whose point passes while it runs.
+#[tokio::test]
+async fn n_consumers_one_cli_at_the_refresh_point() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = storm_workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("60s"), FILE);
+    // Until the file holds anything but the first token; a consumer that
+    // starts after the refresh is done at once.
+    write_storm(
+        &ws,
+        &[
+            r#"i=0; while [ "$(cat "$TOK_FILE")" = t1 ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done"#,
+            r#"cat "$TOK_FILE" > o.txt"#,
+        ],
+    );
+    let run = run_storm(&ws.engine).await?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "one CLI run for the first fetch, one for the refresh point"
+    );
+    // Each consumer's first attempt, when it was reported.
+    let mut first_attempt = std::collections::BTreeMap::new();
+    for e in &run.events {
+        if let BuildEventKind::CredentialRefresh(d) = &e.kind
+            && !matches!(d.outcome, RefreshOutcome::Armed { .. })
+        {
+            first_attempt
+                .entry(d.consumer.clone())
+                .or_insert(e.at_unix_ms);
+        }
+    }
+    assert_eq!(first_attempt.len(), STORM, "every consumer refreshed");
+    let (lo, hi) = first_attempt
+        .values()
+        .fold((u64::MAX, 0), |(lo, hi), &at| (lo.min(at), hi.max(at)));
+    assert!(
+        hi - lo >= 200,
+        "the consumers' attempts are spread by their jitter, not in lockstep: {} ms",
+        hi - lo
+    );
+    Ok(())
+}
+
+/// R-I7: a source that fails at the refresh point fails once for every
+/// consumer of the cell: the failure is remembered, and no consumer runs
+/// the source again until its store entry changes.
+#[tokio::test]
+async fn a_failing_source_runs_once_for_n_consumers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let ws = storm_workspace();
+    write_credential(
+        &ws,
+        &counting_source(&counter, Some((2, &marker))),
+        Some("20s"),
+        FILE,
+    );
+    // Past every consumer's refresh point, and several floors more.
+    write_storm(&ws, &["sleep 8", "echo hi > o.txt"]);
+    let run = run_storm(&ws.engine).await?;
+    // Before the run's own result: a consumer that started once the first
+    // token was no longer usable fails on a fetch of its own, which says
+    // nothing about the refresh this test is about.
+    let armed = run
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(&e.kind, BuildEventKind::CredentialRefresh(d)
+                if matches!(d.outcome, RefreshOutcome::Armed { .. }))
+        })
+        .count();
+    assert_eq!(
+        armed, STORM,
+        "every consumer started holding the first token"
+    );
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert!(marker.exists(), "the refresh ran and failed");
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "the first fetch, then one failing run for all {STORM} consumers"
+    );
+    let events = refreshes(&run.events);
+    let failed: std::collections::BTreeSet<_> = events
+        .iter()
+        .filter(|d| matches!(d.outcome, RefreshOutcome::Failed { .. }))
+        .map(|d| d.consumer.as_str())
+        .collect();
+    assert_eq!(failed.len(), STORM, "every consumer reports it: {failed:?}");
+    Ok(())
+}
+
+/// How many consumers start once the first token is no longer usable.
+const LATE: usize = 5;
+
+/// The hint a failure of a source with a `login` offers.
+const SIGN_IN: &str = "run `heph auth login //auth:c`";
+
+/// `source` (an `exec` source) with a `login`: its command failing reads as
+/// a lapsed sign-in, and offers [`SIGN_IN`].
+fn signing_in(source: &str) -> String {
+    let open = source.strip_suffix(')').expect("a source call");
+    format!(r#"{open}, login = [["true"]])"#)
+}
+
+/// `//app:early`, holding `//auth:c` from the start and running `early`
+/// (bash), and `//app:late0` … `//app:late{LATE-1}`, which depend on
+/// `//app:wait` (12 s) and so start once the first token of a 20 s `ttl`
+/// is no longer usable (its expiry less the 10 s skew margin), each writing
+/// the token it was presented to `<dir>/late<i>`.
+fn write_late_consumers(ws: &Workspace, early: &[&str], dir: &Path) {
+    let early = early
+        .iter()
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut build = format!(
+        r#"
+target(name = "early", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], resources = {{"cpu": 0}}, run = [{early}])
+target(name = "wait", driver = "bash", out = "o.txt", cache = False,
+       resources = {{"cpu": 0}}, run = ["sleep 12", "echo > o.txt"])
+"#
+    );
+    for i in 0..LATE {
+        let out = dir.join(format!("late{i}"));
+        build.push_str(&format!(
+            r#"target(name = "late{i}", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], deps = [":wait"], resources = {{"cpu": 0}},
+       run = ['cat "$TOK_FILE" > {out:?}', "echo > o.txt"])
+"#
+        ));
+    }
+    ws.write_build_file("app", &build);
+}
+
+/// D37: consumers that start once the first token is no longer usable,
+/// after its refresh failed, take the remembered failure as their own
+/// fetch's answer: the source runs for the first fetch and the failed
+/// refresh, not once more per late consumer. Each still fails with the
+/// source's typed failure, as a fetch of its own would.
+#[tokio::test]
+async fn late_consumers_reuse_a_failed_refresh() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let ws = workspace_running_at_once(LATE + 2);
+    write_credential(
+        &ws,
+        &signing_in(&counting_source(&counter, Some((2, &marker)))),
+        Some("20s"),
+        FILE,
+    );
+    // Past the refresh point, so the refresh runs (and fails) while held.
+    write_late_consumers(&ws, &["sleep 8", "echo hi > o.txt"], dir.path());
+    let run = run_storm(&ws.engine).await?;
+    let Err(e) = &run.res else {
+        anyhow::bail!("the late consumers fail");
+    };
+    assert!(marker.exists(), "the refresh ran and failed");
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "the first fetch and the failed refresh, for all {LATE} late consumers: {e:#}"
+    );
+    for i in 0..LATE {
+        let entry = run.entry(&format!("//app:late{i}"));
+        assert_eq!(
+            entry["error"], "credential //auth:c via exec(sh): `sh` exited with code 3",
+            "{entry}"
+        );
+        // The source's typed failure (its `AcquireFailed`), as a fetch of
+        // its own carries it: the sign-in hint is read off it, not off the
+        // text.
+        assert!(
+            entry["hints"]
+                .as_array()
+                .is_some_and(|hs| hs.iter().any(|h| h["text"] == SIGN_IN)),
+            "{entry}"
+        );
+    }
+    for i in 0..LATE {
+        assert!(
+            !dir.path().join(format!("late{i}")).exists(),
+            "late{i} did not run"
+        );
+    }
+    Ok(())
+}
+
+/// D37: the memory lasts until the store entry's stamp moves. Another
+/// process writing a fresh entry after the refresh failed lifts it: a
+/// consumer starting later takes that entry, and runs no source.
+#[tokio::test]
+async fn a_store_write_lifts_the_memory_for_late_consumers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let done = dir.path().join("early-done");
+    let ws = workspace_running_at_once(LATE + 2);
+    write_credential(
+        &ws,
+        &counting_source(&counter, Some((2, &marker))),
+        Some("20s"),
+        FILE,
+    );
+    // The early consumer ends before the entry is written, so no timer of
+    // its own adopts the entry for the late ones.
+    let touch = format!(": > '{}'", done.display());
+    write_late_consumers(&ws, &["sleep 8", &touch, "echo hi > o.txt"], dir.path());
+    let store = heph::engine::credential_store::CredentialStore::new(&ws.engine.home);
+    let sign_in = async {
+        wait_until_exists(&done).await?;
+        anyhow::ensure!(marker.exists(), "the refresh failed first");
+        // Another process signs in: the entry is written with fresh material.
+        let entry = std::fs::read_dir(store.root())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+            .context("the first fetch's entry")?;
+        let key = entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("entry key")?
+            .to_owned();
+        let old: serde_json::Value = serde_json::from_slice(&std::fs::read(&entry)?)?;
+        let source = old["source"].as_str().context("entry source")?;
+        let now = std::time::SystemTime::now();
+        let expires_at = now.duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600;
+        let fresh = hplugin::credential::Material {
+            fields: [("token".to_owned(), "signed-in".to_owned())].into(),
+            expires_at: Some(expires_at),
+            ..Default::default()
+        };
+        store.put(&key, CRED, source, &fresh, now)?;
+        anyhow::Ok(())
+    };
+    let (run, signed_in) = tokio::join!(run_storm(&ws.engine), sign_in);
+    signed_in?;
+    let run = run?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "the first fetch and the failed refresh only"
+    );
+    for i in 0..LATE {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("late{i}")))?,
+            "signed-in",
+            "late{i} was presented the entry written after the failure"
+        );
+    }
+    Ok(())
+}
+
+/// R-D7: a refresh whose source hangs does not hold back another
+/// credential of the same run. `//slow:c` lives 12 s, so its refresh is
+/// due about 3 s in, before `//auth:c`'s (about 5 s in), and its second run
+/// sleeps 10 s, then marks that it returned; `//auth:c` is rewritten while
+/// that run still sleeps.
+async fn a_slow_refresh_does_not_hold_back(dir: &Path) -> anyhow::Result<()> {
+    let counter = dir.join("runs");
+    let slow = dir.join("slow");
+    let returned = dir.join("slow-returned");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    ws.write_build_file(
+        "slow",
+        &format!(
+            r#"
+target(name = "c", driver = "auth.credential", ttl = "12s",
+       sources = [heph.auth.exec(["sh", "-c", "echo >> '{s}'; n=0; while read -r l; do n=$((n+1)); done < '{s}'; if [ $n -ge 2 ]; then sleep 10; : > '{r}'; fi; printf '{{\"token\":\"s%s\"}}' $n"], fields = {{"token": "token"}})],
+       present = {{"files": {{"slow": "${{token}}"}}, "env": {{"SLOW_FILE": "${{file:slow}}"}}}})
+"#,
+            s = slow.display(),
+            r = returned.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c", "//slow:c"], run = [{}])
+"#,
+            WAIT_FOR_A_NEW_TOKEN
+                .iter()
+                .map(|l| format!("{l:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    let rs = ws.engine.new_state();
+    let out = output_in(&ws.engine, rs, USE).await?;
+    assert_eq!(out, "t1 t2", "//auth:c was rewritten");
+    assert!(
+        !returned.exists(),
+        "//auth:c was rewritten only after //slow:c's refresh command returned \
+         ({} source runs)",
+        source_runs(&slow)
+    );
+    assert_eq!(source_runs(&slow), 2, "//slow:c's refresh had started");
+    Ok(())
+}
+
+/// On one thread the source command's wait is async, so it never holds
+/// the timer.
+#[tokio::test]
+async fn a_slow_refresh_does_not_starve_another_credential() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    a_slow_refresh_does_not_hold_back(dir.path()).await
+}
+
+/// On a multi-thread runtime a source command's wait on macOS parks its
+/// worker in `block_in_place` until the command exits, so a refresh polled
+/// inside the timer's own task stops the timer with it. Each attempt runs
+/// as its own task, and the run's other credentials are still refreshed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocking_refresh_command_does_not_stop_the_runs_timer() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    a_slow_refresh_does_not_hold_back(dir.path()).await
+}
+
+// -- redaction (R-I11, R-I16, R-I10) -------------------------------------------
+
+/// A source like [`counting_source`] whose tokens are long enough to be
+/// scrubbed: `rfa-s3cr3t-gen<n>-q7z`.
+fn secret_source(counter: &Path) -> String {
+    format!(
+        r#"heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; printf '{{\"token\":\"rfa-s3cr3t-gen%s-q7z\"}}' $n"], fields = {{"token": "token"}})"#,
+        c = counter.display(),
+    )
+}
+
+/// Every token [`secret_source`] has handed out.
+fn secret_tokens(counter: &Path) -> Vec<String> {
+    (1..=source_runs(counter))
+        .map(|n| format!("rfa-s3cr3t-gen{n}-q7z"))
+        .collect()
+}
+
+/// `//app:use`, presenting `//auth:c` as a file and printing the token in it
+/// before and after a refresh rewrites it; its outputs are its whole tree,
+/// `extra` the rest of the call.
+fn write_printing_consumer(ws: &Workspace, last: &str, extra: &str) {
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "**/*", credentials = ["//auth:c"], {extra}
+       run = [
+    'first=$(cat "$TOK_FILE"); echo "before $first"; i=0',
+    'while [ "$(cat "$TOK_FILE")" = "$first" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done',
+    'echo "after $(cat "$TOK_FILE")"',
+    'mkdir -p sub && echo done > sub/o.txt',
+    '{last}',
+])
+"#
+        ),
+    );
+}
+
+/// `text` holds none of `tokens`, and says what it scrubbed.
+fn assert_scrubbed(what: &str, text: &str, tokens: &[String]) {
+    for t in tokens {
+        assert!(!text.contains(t.as_str()), "{t} in the {what}:\n{text}");
+    }
+    assert!(
+        text.contains("before [redacted]") && text.contains("after [redacted]"),
+        "both lines, scrubbed, in the {what}:\n{text}"
+    );
+}
+
+/// R-I11, R-I16: a token the timer refreshed mid-run is scrubbed from what
+/// the target prints of it, like the one it started with, in the **packed**
+/// log of the cache entry and in any live log left; and the stored
+/// artifacts hold no presentation (`.heph/auth`) or temporary file (R-I10).
+/// A failing run's slot log and `inspect failure --json` hold neither token
+/// either.
+#[tokio::test]
+async fn a_refreshed_token_printed_by_the_target_is_scrubbed_from_log_and_failure()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &secret_source(&counter), Some("20s"), FILE);
+    write_printing_consumer(&ws, "true", "");
+    let ok = run(&ws.engine, USE).await?;
+    ok.res?;
+    let tokens = secret_tokens(&counter);
+    assert!(tokens.len() >= 2, "the run refreshed: {tokens:?}");
+
+    let log = crate::run_log::cached_log(&ws.engine, USE)
+        .await?
+        .context("a packed log in the cache entry")?;
+    assert_scrubbed("packed log", &log, &tokens);
+    for (i, live) in std::fs::read_dir(ws.engine.home.join("runs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .enumerate()
+    {
+        let text = std::fs::read_to_string(live.path()).unwrap_or_default();
+        for t in &tokens {
+            assert!(!text.contains(t.as_str()), "{t} in live log {i}:\n{text}");
+        }
+    }
+    let boxes = format!("{}{}", ok.boxes, ok.report);
+    for t in &tokens {
+        assert!(!boxes.contains(t.as_str()), "{t} in what the run printed");
+    }
+
+    let rs = ws.engine.new_state();
+    let addr = parse_addr(USE)?;
+    let stored = tokio::time::timeout(
+        BOUND,
+        Arc::clone(&ws.engine).result_addr(
+            rs,
+            &addr,
+            OutputMatcher::All,
+            &ResultOptions::default(),
+        ),
+    )
+    .await
+    .context("the run hung")??;
+    let paths = common::artifact_paths(&stored);
+    assert!(
+        paths.iter().any(|p| p.ends_with("sub/o.txt")),
+        "the tree was packed: {paths:?}"
+    );
+    for p in &paths {
+        let s = p.to_string_lossy();
+        assert!(
+            !s.contains(".heph") && !s.contains("auth/") && !s.ends_with(".tmp"),
+            "no presentation or temporary file is stored: {p:?}"
+        );
+    }
+    drop(stored);
+
+    // The same run, failing: the slot's log and its JSON view.
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &secret_source(&counter), Some("20s"), FILE);
+    write_printing_consumer(&ws, "exit 1", "cache = False,");
+    let failed = run(&ws.engine, USE).await?;
+    assert!(failed.res.is_err(), "the target fails on its own");
+    let tokens = secret_tokens(&counter);
+    assert!(tokens.len() >= 2, "the run refreshed: {tokens:?}");
+    ws.engine.failure_slots().writes_drained().await;
+    let slots = ws.engine.failure_slots();
+    slots.read(&addr).context("a recorded failure")?;
+    let slot_log = std::fs::read_to_string(slots.slot_dir(&addr).join("log.txt"))?;
+    assert_scrubbed("failure slot log", &slot_log, &tokens);
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &addr)?
+        .context("a recorded failure")?;
+    let json = serde_json::to_string(&view)?;
+    for t in &tokens {
+        assert!(!json.contains(t.as_str()), "{t} in inspect failure --json");
+    }
+    for t in &tokens {
+        assert!(!failed.boxes.contains(t.as_str()), "{t} in the failure box");
+    }
+    Ok(())
+}

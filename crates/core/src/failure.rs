@@ -19,7 +19,7 @@
 //! cannot name).
 
 use crate::diagnostic::Diagnostic;
-use crate::events::{LeftBehindData, TimedOutData};
+use crate::events::{CredentialRefreshData, LeftBehindData, TimedOutData};
 use serde::{Deserialize, Serialize};
 
 /// The most bytes one cause ([`FailureRecord::causes`]) keeps.
@@ -152,6 +152,37 @@ pub struct FailureRecord {
     /// [`CredentialSource`](crate::diagnostic::HintKind::CredentialSource).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_walk: Option<CredentialWalkData>,
+    /// What the run's refresh-ahead timer did before the run failed (R-D12):
+    /// its `credential_refresh` events, oldest first, the last
+    /// [`REFRESH_EVENTS_CAP`]. Empty for a run that armed no timer. Never
+    /// material.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_refresh: Vec<CredentialRefreshData>,
+}
+
+/// The most `credential_refresh` events a record keeps
+/// ([`FailureRecord::credential_refresh`]): the latest, past the cap. Their
+/// text counts toward [`RECORD_CAP`] too, and a record over it sheds them,
+/// oldest first, before anything else.
+pub const REFRESH_EVENTS_CAP: usize = 32;
+
+/// The bytes of text one `credential_refresh` event holds, as
+/// [`FailureRecord::text_len`] counts them: its names, its files, and a
+/// failure's sign-in command and remedy. Enum names and numbers are not
+/// text.
+fn refresh_text_len(e: &CredentialRefreshData) -> usize {
+    use crate::events::{RefreshFailReason, RefreshOutcome};
+    let outcome = match &e.outcome {
+        RefreshOutcome::Failed { reason, remedy } => {
+            remedy.iter().map(String::len).sum::<usize>()
+                + match reason {
+                    RefreshFailReason::LoginRequired { command } => command.len(),
+                    _ => 0,
+                }
+        }
+        _ => 0,
+    };
+    e.credential.len() + e.consumer.len() + e.files.iter().map(String::len).sum::<usize>() + outcome
 }
 
 /// The most sources a [`CredentialWalkData`] keeps, in chain order; the rest
@@ -257,6 +288,7 @@ impl FailureRecord {
             missing_dep: None,
             family_unbound: None,
             credential_walk: None,
+            credential_refresh: Vec::new(),
         }
     }
 
@@ -343,6 +375,11 @@ impl FailureRecord {
                 .credential_walk
                 .as_ref()
                 .map_or(0, CredentialWalkData::text_len)
+            + self
+                .credential_refresh
+                .iter()
+                .map(refresh_text_len)
+                .sum::<usize>()
             + after_exit
     }
 

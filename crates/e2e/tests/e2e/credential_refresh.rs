@@ -1,8 +1,9 @@
-//! The helper socket's refresh (`refresh_credential_source`) is an acquire
-//! from the source the host chose: it keys its material as the first acquire
-//! did, a source's own credentials included, and gives material with no
-//! expiry the declaration's `ttl`, as the first acquire does. It runs under
-//! the consumer's lock, so it never builds a tool and waits on a sign-in's
+//! The helper socket's refresh (a live credential's `current`, over the
+//! lapsed material a run holds) is an acquire from the source the host
+//! chose: it keys its material as the first acquire did, a source's own
+//! credentials included, and gives material with no expiry the
+//! declaration's `ttl`, as the first acquire does. It runs under the
+//! consumer's lock, so it never builds a tool and waits on a sign-in's
 //! credential lock only up to D33's bound.
 #![expect(
     clippy::panic_in_result_fn,
@@ -10,26 +11,50 @@
 )]
 
 use crate::common::Workspace;
-use heph::engine::LockBackend;
-use heph::engine::credential::{Chain, CredentialLock, CredentialLockBusy};
+use heph::engine::credential::{Acquired, Chain, CredentialLock, CredentialLockBusy};
+use heph::engine::{Engine, LockBackend};
 use heph::htaddr::parse_addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The credential.
 const CRED: &str = "//auth:c";
 
-/// The refresh, bounded: a hang is a failure with a name.
+/// Material this engine never acquired, long lapsed, from source 0: what a
+/// helper's socket holds once it lapsed, under a key no cell or store entry
+/// has, so the refresh re-runs the source rather than adopting the first
+/// acquire's material from the cell or the store under its own key (the
+/// source's re-run still keys what it brings as the first acquire did).
+pub(crate) fn never_acquired() -> Acquired {
+    Acquired {
+        material: hplugin::credential::Material {
+            expires_at: Some(1),
+            ..Default::default()
+        },
+        source: "never".to_string(),
+        source_index: 0,
+        acquired_at: UNIX_EPOCH,
+        key: "never-acquired".to_string(),
+        from_disk: false,
+    }
+}
+
+/// The refresh a helper call makes over `held` on `engine`, bounded: a hang
+/// is a failure with a name.
+pub(crate) async fn refresh_held(
+    engine: &Arc<Engine>,
+    addr: &str,
+    held: Acquired,
+) -> anyhow::Result<hplugin::credential::Material> {
+    let live = engine
+        .live_credential(&engine.new_state(), &parse_addr(addr)?, held)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(60), live.current()).await?
+}
+
+/// The refresh over material this engine never acquired.
 async fn refresh(ws: &Workspace) -> anyhow::Result<hplugin::credential::Material> {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        ws.engine.refresh_credential_source(
-            &ws.engine.new_state(),
-            &parse_addr(CRED)?,
-            0,
-            &Chain::root(),
-        ),
-    )
-    .await?
+    refresh_held(&ws.engine, CRED, never_acquired()).await
 }
 
 /// Every store entry, as `(key, addr, token)`.
@@ -87,6 +112,45 @@ target(name = "c", driver = "auth.credential",
         (before + 600..=after + 600).contains(&expires_at),
         "expires_at {expires_at} is not ttl after the refresh ({before}..={after})"
     );
+    Ok(())
+}
+
+/// A source's own `ttl` bounds material that reports no expiry, and comes
+/// before the credential's: the acquire and a helper refresh both give it
+/// the source's 45 minutes, not the credential's 10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_ttl_fills_in_for_material_with_no_expiry() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf raw-tok"], kind = "bearer", ttl = "45m")],
+       ttl = "10m",
+       present = {"env": {"T": "${token}"}})
+"#,
+    );
+    let before = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let acquired = tokio::time::timeout(
+        Duration::from_secs(60),
+        ws.engine
+            .acquire_credential(&ws.engine.new_state(), &parse_addr(CRED)?, &Chain::root()),
+    )
+    .await??;
+    let refreshed = refresh(&ws).await?;
+    let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    for (what, material) in [("acquire", acquired.material), ("refresh", refreshed)] {
+        assert_eq!(
+            material.fields.get("token").map(String::as_str),
+            Some("raw-tok"),
+            "{what}"
+        );
+        let expires_at = material.expires_at.unwrap_or_default();
+        assert!(
+            (before + 2700..=after + 2700).contains(&expires_at),
+            "{what}: expires_at {expires_at} is not the source's ttl ({before}..={after})"
+        );
+    }
     Ok(())
 }
 
@@ -253,5 +317,49 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
         "bounded by the source's timeout, under D25's bound: {took:?}"
     );
     assert_eq!(lines(&ran), 1, "the source never ran under the held lock");
+    Ok(())
+}
+
+/// One clock (RA-F1, FQ9): an acquire reads material's age off the
+/// engine's wall clock, the one a refresh's timer reads, both in the cell
+/// and in the store. Material whose `ttl` lapsed on that clock is fetched
+/// again, though the system clock says it is still good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acquire_ages_material_on_the_engines_wall_clock() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("cred-ran");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo x >> {}; printf '{{\"token\":\"t\"}}'"],
+                                 fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            ran.display()
+        ),
+    );
+    let addr = parse_addr(CRED)?;
+    let acquire = async || {
+        ws.engine
+            .acquire_credential(&ws.engine.new_state(), &addr, &Chain::root())
+            .await
+    };
+    let first = acquire().await?;
+    let again = acquire().await?;
+    assert_eq!(again.key, first.key);
+    assert_eq!(lines(&ran), 1, "held, the cell serves it");
+
+    ws.engine.advance_wall_clock(Duration::from_secs(11 * 60));
+    let lapsed = acquire().await?;
+    assert_eq!(lines(&ran), 2, "lapsed on the wall clock: the source ran");
+    assert!(!lapsed.from_disk, "not the lapsed store entry");
+    assert!(
+        lapsed.acquired_at >= first.acquired_at + Duration::from_secs(11 * 60),
+        "stamped on the wall clock: {:?} after {:?}",
+        lapsed.acquired_at,
+        first.acquired_at
+    );
     Ok(())
 }

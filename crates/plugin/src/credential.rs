@@ -14,6 +14,7 @@
 //! Every type that crosses the seam is plain data (`serde` both ways), so the
 //! same calls can later be encoded across a cdylib boundary unchanged.
 
+pub mod declare;
 pub mod kit;
 pub mod source;
 
@@ -36,7 +37,19 @@ pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
 /// The one type in heph that holds a secret. It is never hashed, never packed
 /// into an artifact, never put on the event stream, never printed by `inspect`,
 /// and its `Debug` deliberately shows only field *names*. Its serde form is the
-/// credential store's disk format: it must not change.
+/// credential store's disk format, and what a presenter plugin decodes across
+/// the seam: it must not change.
+///
+/// A field is added only as `#[serde(default, skip_serializing_if = …)]`, as
+/// `env_digest` and `expiry_note` are: an entry written before it still loads,
+/// and material that leaves it unset serializes byte for byte as it did
+/// before the field existed.
+///
+/// [`ExpiryNote`] and [`NoJwtExp`] are closed enums: a variant a newer heph
+/// added does not decode in an older one. The cost was accepted, as each
+/// reader fails safe: the store drops an entry it cannot decode, a miss that
+/// acquires again, and a presenter plugin's decode fails loudly with an error
+/// naming the request.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Material {
     /// Named string values, reachable from a presentation as `${<name>}`.
@@ -47,6 +60,87 @@ pub struct Material {
     /// Absolute expiry, in Unix seconds. `None` means the source reported none
     /// and the declaration set no `ttl`.
     pub expires_at: Option<u64>,
+    /// Set by a source whose material, or the request that fetched it, was
+    /// derived from host environment values its declaration names (an `env`
+    /// source's names, a `$VAR` in an http template; D22): a digest of those
+    /// values. The `HOME` an acquire is handed and `~` expansion do not count.
+    ///
+    /// The host never persists such material to the disk tier, whatever its
+    /// expiry: on a reused machine the next job's environment is another
+    /// identity. It folds the digest into the key the material was acquired
+    /// under, so a credential acquired through it keys apart when the values
+    /// change, and strips it before the material goes anywhere else.
+    ///
+    /// Serde-defaulted and left out when unset: material from a source that
+    /// predates it reads as derived from nothing, and the disk format of every
+    /// entry the host may write is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_digest: Option<String>,
+    /// Where `expires_at` came from, when it is not simply what the source
+    /// reported, or why a source that reads one found none. `heph auth
+    /// explain` names it (R-D13). It selects nothing and reaches no hash.
+    ///
+    /// Serde-defaulted and left out when unset, like `env_digest`: an entry
+    /// written before it reads as "as reported", and every entry without one
+    /// keeps its disk form byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_note: Option<ExpiryNote>,
+}
+
+/// [`Material::expiry_note`]: what heph knows about where an expiry came
+/// from. Absent means the source reported `expires_at` as it is (or reported
+/// none and nothing filled one in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryNote {
+    /// A declared `ttl` (the source's or the credential's) filled it in.
+    Ttl,
+    /// The `exp` claim of the JWT the source's `expires = {"jwt_exp": …}`
+    /// names (R-D11).
+    JwtExp,
+    /// The source names a JWT for its expiry and the JWT gave none usable, so
+    /// the material has no expiry (R-D11).
+    NoJwtExp(NoJwtExp),
+}
+
+/// Why a JWT gave no expiry (R-D11). Carries no byte of the token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoJwtExp {
+    /// The named field is absent, or not a string.
+    NotAString,
+    /// Not three `.`-separated segments: opaque, or encrypted (JWE).
+    NotAJwt,
+    /// The payload is over the size a JWT's claims may take.
+    TooLarge,
+    /// The payload is not base64url.
+    NotBase64,
+    /// The payload is not a JSON object.
+    NotJson,
+    /// The claims have no `exp`.
+    NoExp,
+    /// `exp` is not a non-negative whole number of seconds.
+    NotAnInteger,
+    /// `exp` is not after now.
+    Past,
+    /// `exp` is too far from now to be a short-lived token's expiry.
+    TooFar,
+}
+
+impl std::fmt::Display for NoJwtExp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAString => "the field is missing or not a string",
+            Self::NotAJwt => "it is not a JWT (three dot-separated segments)",
+            Self::TooLarge => "its payload is over 16 KiB",
+            Self::NotBase64 => "its payload is not base64url",
+            Self::NotJson => "its payload is not a JSON object",
+            Self::NoExp => "its claims have no `exp`",
+            Self::NotAnInteger => "its `exp` is not a whole number of seconds",
+            Self::Past => "its `exp` has passed",
+            Self::TooFar => "its `exp` is more than a year away",
+        })
+    }
 }
 
 /// Names only. A `{material:?}` in a log line, a span field or a panic message
@@ -58,6 +152,8 @@ impl std::fmt::Debug for Material {
             .field("fields", &self.fields.keys().collect::<Vec<_>>())
             .field("files", &self.files.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
+            .field("env_derived", &self.env_digest.is_some())
+            .field("expiry_note", &self.expiry_note)
             .finish()
     }
 }
@@ -72,16 +168,25 @@ impl Material {
     /// The margin shrinks for genuinely short-lived material: a token whose total
     /// life is under a minute would otherwise be born unusable, and those are
     /// exactly the credentials a callback presentation exists to serve.
+    ///
+    /// An `expires_at` too far out for a `SystemTime` is no expiry (R-I15).
     pub fn usable_at(&self, now: SystemTime, acquired_at: SystemTime) -> bool {
-        let Some(expires_at) = self.expires_at else {
+        let Some(expiry) = self.expiry() else {
             return true;
         };
-        let expiry = UNIX_EPOCH + Duration::from_secs(expires_at);
         let lifetime = expiry.duration_since(acquired_at).unwrap_or(Duration::ZERO);
         let margin = SKEW_MARGIN.min(lifetime / 2);
         expiry
             .checked_sub(margin)
             .is_some_and(|usable_until| now < usable_until)
+    }
+
+    /// The absolute expiry as a wall time, or `None` when there is none.
+    ///
+    /// `expires_at` comes from a source, so it can be any `u64`: one past what a
+    /// `SystemTime` holds is treated as no expiry rather than a panic (R-I15).
+    pub fn expiry(&self) -> Option<SystemTime> {
+        UNIX_EPOCH.checked_add(Duration::from_secs(self.expires_at?))
     }
 
     /// Every secret string in this material, for the log redactor.
@@ -677,6 +782,26 @@ pub fn declared_names(decl: &PresenterDecl) -> BTreeSet<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn usable_at_does_not_panic_on_a_huge_expiry() {
+        let now = SystemTime::now();
+        for expires_at in [u64::MAX, u64::MAX / 2] {
+            let m = Material {
+                expires_at: Some(expires_at),
+                ..Material::default()
+            };
+            // Too far out for a `SystemTime`: no expiry, so usable.
+            assert!(m.usable_at(now, now), "expires_at = {expires_at}");
+        }
+        // An ordinary expiry still works both ways.
+        let soon = Material {
+            expires_at: Some(10),
+            ..Material::default()
+        };
+        assert!(!soon.usable_at(now, UNIX_EPOCH));
+        assert!(soon.usable_at(UNIX_EPOCH, UNIX_EPOCH));
+    }
+
     fn decl_env(names: &[&str]) -> PresenterDecl {
         PresenterDecl {
             env: names
@@ -941,8 +1066,52 @@ mod tests {
             fields: BTreeMap::from([("token".to_string(), "s3cr3t-value".to_string())]),
             files: BTreeMap::new(),
             expires_at: None,
+            env_digest: None,
+            expiry_note: None,
         };
         let text = format!("{m:?}");
         assert!(text.contains("token") && !text.contains("s3cr3t"), "{text}");
+    }
+
+    /// FQ12: `expiry_note` keeps the disk format. Unset, material serializes
+    /// to exactly the bytes it did before the field existed; an entry
+    /// written then loads with it unset; set, it round-trips.
+    #[test]
+    fn expiry_note_unset_keeps_the_bytes_and_old_entries_load() {
+        let encode = |m: &Material| serde_json::to_string(m).expect("encode");
+        let decode = |s: &str| serde_json::from_str::<Material>(s).expect("decode");
+        let m = Material {
+            fields: BTreeMap::from([("token".to_owned(), "t".to_owned())]),
+            files: BTreeMap::from([("key".to_owned(), PathBuf::from("/s/key"))]),
+            expires_at: Some(1_900_000_000),
+            env_digest: None,
+            expiry_note: None,
+        };
+        let old = r#"{"fields":{"token":"t"},"files":{"key":"/s/key"},"expires_at":1900000000}"#;
+        assert_eq!(encode(&m), old);
+
+        let loaded = decode(old);
+        assert_eq!(loaded.expiry_note, None);
+        assert_eq!(loaded.expires_at, Some(1_900_000_000));
+
+        for note in [
+            ExpiryNote::Ttl,
+            ExpiryNote::JwtExp,
+            ExpiryNote::NoJwtExp(NoJwtExp::TooFar),
+        ] {
+            let with = Material {
+                expiry_note: Some(note),
+                ..m.clone()
+            };
+            assert_eq!(decode(&encode(&with)).expiry_note, Some(note));
+        }
+    }
+
+    /// The closed-enum cost the `Material` doc records: a note an older heph
+    /// does not know fails the decode rather than loading as something else.
+    #[test]
+    fn an_unknown_expiry_note_fails_the_decode() {
+        let entry = r#"{"fields":{},"files":{},"expires_at":1,"expiry_note":"from_the_future"}"#;
+        assert!(serde_json::from_str::<Material>(entry).is_err());
     }
 }

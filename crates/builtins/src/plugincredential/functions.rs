@@ -26,10 +26,12 @@
 //! the set is small and known, and a hand-typed one fails silently inside somebody
 //! else's SDK. That asymmetry is the whole rule.
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
-use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+use hplugin::credential::source::MaterialKind;
+use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionSlot, PluginFn, PluginFnDef};
 use hplugin::htspec::FromSpecValue;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -130,6 +132,15 @@ fn aws_profile_fields(args: &FnArgs) -> Vec<(&'static str, Value)> {
     out
 }
 
+/// An `http` source's `expires`: a JSON path, or `{"jwt_exp": <path>}`
+/// naming a JWT whose `exp` is the expiry (R-D11).
+pub(crate) fn http_expires_ty() -> ParamType {
+    ParamType::union(vec![
+        ParamType::String,
+        ParamType::strukt(vec![("jwt_exp", ParamType::String)]),
+    ])
+}
+
 /// The shape a source constructor returns: one struct covering every inline
 /// kind's fields, which is what the driver's own schema says too.
 pub(crate) fn source_ty() -> ParamType {
@@ -146,7 +157,7 @@ pub(crate) fn source_ty() -> ParamType {
         ("path", ParamType::String),
         ("run", strs()),
         ("fields", field_map_ty()),
-        ("expires", ParamType::String),
+        ("expires", http_expires_ty()),
         // One argv, or a list of argvs each of which may be a bare string —
         // `parse_login`'s two shapes.
         ("login", ParamType::list(strs())),
@@ -154,10 +165,71 @@ pub(crate) fn source_ty() -> ParamType {
         ("tools", strs()),
         ("env", str_map()),
         ("timeout", ParamType::String),
+        ("yields", material_kind_ty()),
+        ("ttl", ParamType::String),
         ("paths", str_map()),
         ("provider", oidc_provider_ty()),
         ("audience", ParamType::String),
+        ("url", ParamType::String),
+        ("headers", str_map()),
+        ("probe", ParamType::one_of(["connect"])),
+        ("request", socket_request_ty()),
     ])
+}
+
+/// A `socket` source's `request`: a path, or the full request.
+fn socket_request_ty() -> ParamType {
+    ParamType::union(vec![
+        ParamType::String,
+        ParamType::strukt(vec![
+            (
+                "method",
+                ParamType::one_of(super::source::SOCKET_METHODS.iter().copied()),
+            ),
+            ("path", ParamType::String),
+            ("headers", str_map()),
+            ("body", ParamType::String),
+        ]),
+    ])
+}
+
+/// Copy each named argument that is set into the source dict.
+fn copy_named(out: &mut HashMap<String, Value>, args: &FnArgs, keys: &[&str]) {
+    for k in keys {
+        if let Some(v) = args.named.get(*k)
+            && !matches!(v, Value::Null())
+        {
+            out.insert((*k).to_string(), v.clone());
+        }
+    }
+}
+
+/// The material kinds a text source may declare (D4): every kind but
+/// `files`, which a target or a passthrough yields.
+fn material_kind_ty() -> ParamType {
+    ParamType::one_of(
+        MaterialKind::ALL
+            .into_iter()
+            .filter(|k| *k != MaterialKind::Files)
+            .map(MaterialKind::as_str),
+    )
+}
+
+/// A source constructor's `kind` (D4) and, where `with_ttl`, its `ttl`, put
+/// into the source dict: `kind` travels as `yields`, since the dict's own
+/// `kind` names the source kind.
+fn apply_declared(out: &mut HashMap<String, Value>, args: &FnArgs, with_ttl: bool) {
+    if let Some(k) = args.named.get("kind")
+        && !matches!(k, Value::Null())
+    {
+        out.insert("yields".to_string(), k.clone());
+    }
+    if with_ttl
+        && let Some(t) = args.named.get("ttl")
+        && !matches!(t, Value::Null())
+    {
+        out.insert("ttl".to_string(), t.clone());
+    }
 }
 
 /// One entry of a credential's `sources`: a target address, or an inline
@@ -293,7 +365,110 @@ fn present_def(
 // The functions
 // ---------------------------------------------------------------------------
 
-pub fn definitions() -> Vec<PluginFnDef> {
+/// `heph.auth.oidc`'s legacy provider name, kept so a declaration written
+/// before GitHub's minting moved into the `gh` plugin still parses (D7).
+pub(super) const LEGACY_PROVIDER: &str = "github_actions";
+
+/// Where [`LEGACY_PROVIDER`] now lives: `heph.gh.actions_id_token`.
+pub(super) const LEGACY_PLUGIN: &str = "gh";
+pub(super) const LEGACY_FN: &str = "actions_id_token";
+
+/// `heph.auth.oidc`. `generic` is the builtin `oidc` source.
+/// `github_actions` (also the default) is the `gh` plugin's
+/// `heph.gh.actions_id_token`, called through the engine's function
+/// registry with the same arguments (D7): the `auth` plugin names no GitHub
+/// endpoint itself (I16), and a workspace without the `gh` plugin is told
+/// which entry to add.
+struct Oidc {
+    functions: Arc<FunctionSlot>,
+}
+
+#[async_trait]
+impl PluginFn for Oidc {
+    async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
+        let provider = match args.positional.first() {
+            Some(Value::String(p)) if !p.is_empty() => p.clone(),
+            _ => LEGACY_PROVIDER.to_string(),
+        };
+        if provider != LEGACY_PROVIDER {
+            let mut out = HashMap::from([
+                ("kind".to_string(), s("oidc")),
+                ("provider".to_string(), s(provider)),
+            ]);
+            if let Some(a) = opt_str(&args, "audience") {
+                out.insert("audience".to_string(), s(a));
+            }
+            apply_common(&mut out, &args);
+            return Ok(Value::Map(out).into());
+        }
+        let registry = self.functions.get()?;
+        let Some(target) = registry.get(LEGACY_PLUGIN, LEGACY_FN) else {
+            anyhow::bail!(
+                "heph.auth.oidc({LEGACY_PROVIDER:?}) is the `{LEGACY_PLUGIN}` plugin's \
+                 `heph.{LEGACY_PLUGIN}.{LEGACY_FN}`, and this workspace does not configure the \
+                 `{LEGACY_PLUGIN}` plugin: add its entry (`path:` or `url:` of its manifest) to \
+                 `plugins:` in `.hephconfig`"
+            );
+        };
+        let named = ["audience", "when", "credentials", "present", "hint"]
+            .into_iter()
+            .filter_map(|k| {
+                args.named
+                    .get(k)
+                    .filter(|v| !matches!(v, Value::Null()))
+                    .map(|v| (k.to_string(), v.clone()))
+            })
+            .collect();
+        let func = Arc::clone(&target.func);
+        drop(registry);
+        func.call(
+            ctx,
+            FnArgs {
+                positional: Vec::new(),
+                named,
+            },
+        )
+        .await
+        .with_context(|| {
+            format!("heph.auth.oidc({LEGACY_PROVIDER:?}) calling heph.{LEGACY_PLUGIN}.{LEGACY_FN}")
+        })
+    }
+}
+
+fn oidc_def(functions: Arc<FunctionSlot>) -> PluginFnDef {
+    let mut named = vec![Param::optional(
+        "audience",
+        ParamType::String,
+        Value::Null(),
+    )];
+    named.extend(common_source_params());
+    named.sort_by_key(|p| p.name);
+    PluginFnDef {
+        name: "oidc".to_string(),
+        signature: FnSignature {
+            // `""` is listed because the body takes it for the default — the
+            // schema says what the call accepts, not only what is documented.
+            positional: vec![Param::optional(
+                "provider",
+                ParamType::one_of([LEGACY_PROVIDER, "generic", ""]),
+                s(LEGACY_PROVIDER),
+            )],
+            named,
+            variadic: None,
+            returns: source_ty(),
+        },
+        doc: "A source minting a workload-identity token from the CI provider heph \
+              detects. Probes that the provider is present — on a laptop that probe \
+              fails cleanly, which is what lets this sit above the vendor-CLI source in \
+              a chain that serves both. Yields `${id_token}`. `provider` is `generic` \
+              or `github_actions`; `github_actions` (the default) is the `gh` plugin's \
+              `heph.gh.actions_id_token`, so the workspace must configure that plugin."
+            .to_string(),
+        func: Arc::new(Oidc { functions }),
+    }
+}
+
+pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
     vec![
         // ---- field values ----
         def(
@@ -320,10 +495,13 @@ pub fn definitions() -> Vec<PluginFnDef> {
         source_def(
             "env",
             vec![Param::required("names", strs())],
-            vec![],
+            vec![Param::optional("kind", material_kind_ty(), Value::Null())],
             "A source reading host environment variables. Probes that each is set. \
              Yields one material field per name, lowercased: `env([\"GITHUB_TOKEN\"])` \
-             yields `${github_token}`.",
+             yields `${github_token}`. `kind` declares the material kind it yields \
+             (bearer, id_token, basic, aws), checked by name against the presenter: \
+             one variable then lands in the kind's field, so \
+             `env([\"GITHUB_TOKEN\"], kind = \"bearer\")` yields `${token}`.",
             |args| {
                 let names = positional_strings(args, "env", "`names`")?;
                 let mut out = HashMap::from([
@@ -333,6 +511,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         Value::List(names.into_iter().map(Value::String).collect()),
                     ),
                 ]);
+                apply_declared(&mut out, args, false);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
             },
@@ -343,13 +522,16 @@ pub fn definitions() -> Vec<PluginFnDef> {
             vec![
                 Param::optional("fields", field_map_ty(), Value::Null()),
                 Param::optional("expires", ParamType::String, Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+                Param::optional("ttl", ParamType::String, Value::Null()),
             ],
             "A source reading a file on the host. Probes that the path exists. With \
              `fields` the file is parsed as JSON and each field is picked out by a \
              (possibly dotted) key; without it the whole file becomes `${value}`. A \
              field may instead be `heph.auth.literal(\"…\")`, a fixed value. \
              `expires` names the JSON key carrying the expiry — an absolute timestamp \
-             or a duration in seconds, told apart by type, since vendors do both.",
+             or a duration in seconds, told apart by type, since vendors do both. \
+             `kind` and `ttl` as on `heph.auth.exec`.",
             |args| {
                 let path = match args.positional.first() {
                     Some(Value::String(p)) if !p.is_empty() => p.clone(),
@@ -366,6 +548,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         out.insert(k.to_string(), v.clone());
                     }
                 }
+                apply_declared(&mut out, args, true);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
             },
@@ -381,6 +564,8 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::optional("tools", strs(), Value::Null()),
                 Param::optional("env", str_map(), Value::Null()),
                 Param::optional("timeout", ParamType::String, Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+                Param::optional("ttl", ParamType::String, Value::Null()),
             ],
             "A source running one command whose **stdout** is the credential. Probes \
              that `run[0]` resolves inside `runner`, then runs it there. With `tools` \
@@ -401,7 +586,15 @@ pub fn definitions() -> Vec<PluginFnDef> {
              the CLI at a config the repository commits. `PATH` is refused: the probe \
              looks the program up on this host's. `timeout` (default `5m`) stops a \
              command that has not exited by then and fails the source with \
-             \"`<program>` timed out after <timeout>\"; it reaches no key. A command \
+             \"`<program>` timed out after <timeout>\"; it reaches no key. `kind` \
+             declares the material kind it yields (bearer, id_token, basic, aws), \
+             checked by name against the presenter: a raw stdout then lands in the \
+             kind's one field instead of `${value}` (`kind = \"bearer\"` over \
+             `gh auth token` yields `${token}`; `kind = \"basic\"` with a literal \
+             `username` makes stdout the `password`), and a JSON one must name every \
+             field the kind holds. `ttl` (e.g. `45m`) bounds material that reports no \
+             expiry, set under the token's real life; it comes before the \
+             credential's `ttl`. A command \
              that writes files is a target, not a source — there is deliberately no \
              way to name output files here.",
             |args| {
@@ -422,6 +615,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         out.insert(k.to_string(), v.clone());
                     }
                 }
+                apply_declared(&mut out, args, true);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
             },
@@ -480,37 +674,78 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Ok(Value::Map(out))
             },
         ),
+        oidc_def(functions),
         source_def(
-            "oidc",
-            // `""` is listed because the body takes it for the default — the
-            // schema says what the call accepts, not only what is documented.
-            vec![Param::optional(
-                "provider",
-                ParamType::union(vec![oidc_provider_ty(), ParamType::literal("")]),
-                s("github_actions"),
-            )],
-            vec![Param::optional(
-                "audience",
-                ParamType::String,
-                Value::Null(),
-            )],
-            "A source minting a workload-identity token from the CI provider heph \
-             detects. Probes that the provider is present — on a laptop that probe \
-             fails cleanly, which is what lets this sit above the vendor-CLI source in \
-             a chain that serves both. Yields `${id_token}`. `provider` is \
-             `github_actions` or `generic`.",
+            "http",
+            vec![Param::required("url", ParamType::String)],
+            vec![
+                Param::optional("headers", str_map(), Value::Null()),
+                Param::optional("fields", field_map_ty(), Value::Null()),
+                Param::optional("expires", http_expires_ty(), Value::Null()),
+                Param::optional("probe", ParamType::one_of(["connect"]), Value::Null()),
+                Param::optional("timeout", ParamType::String, Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+                Param::optional("ttl", ParamType::String, Value::Null()),
+            ],
+            "A source making one GET whose response is the credential, read as \
+             `heph.auth.exec` reads stdout (`fields`, `expires`, `kind`, `ttl` alike): a \
+             cloud metadata server, a local token endpoint. `expires` may also be \
+             `{\"jwt_exp\": <path>}`: the JSON value at the path is a JWT whose `exp` claim, \
+             parsed and not verified, is the expiry; a token without a usable `exp` has none. \
+             `$NAME` in `url` or a header \
+             value is a host variable, read when the credential is acquired (`$$` is a \
+             literal `$`); material fetched with one is never kept on disk, since the next \
+             job's environment may be another identity. Redirects are not followed, no \
+             proxy is used, the body is bounded, and `timeout` (default `30s`) fails a \
+             request that has not answered. The probe makes no request: the source applies \
+             where its `when` says and every `$NAME` it reads is set; `probe = \"connect\"` \
+             also opens a TCP connection to the URL's host, bounded at 5s.",
             |args| {
-                let provider = match args.positional.first() {
+                let url = match args.positional.first() {
+                    Some(Value::String(u)) if !u.is_empty() => u.clone(),
+                    _ => anyhow::bail!("heph.auth.http: `url` is required"),
+                };
+                let mut out =
+                    HashMap::from([("kind".to_string(), s("http")), ("url".to_string(), s(url))]);
+                copy_named(
+                    &mut out,
+                    args,
+                    &["headers", "fields", "expires", "probe", "timeout"],
+                );
+                apply_declared(&mut out, args, true);
+                apply_common(&mut out, args);
+                Ok(Value::Map(out))
+            },
+        ),
+        source_def(
+            "socket",
+            vec![Param::required("path", ParamType::String)],
+            vec![
+                Param::optional("request", socket_request_ty(), Value::Null()),
+                Param::optional("fields", field_map_ty(), Value::Null()),
+                Param::optional("expires", ParamType::String, Value::Null()),
+                Param::optional("timeout", ParamType::String, Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+                Param::optional("ttl", ParamType::String, Value::Null()),
+            ],
+            "A source making one HTTP request over a Unix socket, whose response is the \
+             credential, read as `heph.auth.http` reads it: a SPIFFE Workload API sidecar, \
+             a local broker. No network. `path` is the socket (`~/` is the home directory, \
+             a relative path is from the workspace root), shorter than 104 bytes. \
+             `request` is the request path (default `\"/\"`) or a dict of `method` (GET or \
+             POST), `path`, `headers` and `body`, in which `$NAME` is a host variable as in \
+             `heph.auth.http`. The probe checks that the socket exists.",
+            |args| {
+                let path = match args.positional.first() {
                     Some(Value::String(p)) if !p.is_empty() => p.clone(),
-                    _ => "github_actions".to_string(),
+                    _ => anyhow::bail!("heph.auth.socket: `path` is required"),
                 };
                 let mut out = HashMap::from([
-                    ("kind".to_string(), s("oidc")),
-                    ("provider".to_string(), s(provider)),
+                    ("kind".to_string(), s("socket")),
+                    ("path".to_string(), s(path)),
                 ]);
-                if let Some(a) = opt_str(args, "audience") {
-                    out.insert("audience".to_string(), s(a));
-                }
+                copy_named(&mut out, args, &["request", "fields", "expires", "timeout"]);
+                apply_declared(&mut out, args, true);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
             },
@@ -848,12 +1083,78 @@ mod tests {
     /// One case: the function name, its positionals, and its named arguments.
     type Case = (&'static str, Vec<Value>, Vec<(&'static str, Value)>);
 
+    /// Stands in for `heph.gh.actions_id_token`: an http source whose URL
+    /// carries the named arguments it was given, sorted, so a test sees what
+    /// `oidc("github_actions")` forwarded.
+    struct StubIdToken;
+
+    #[async_trait]
+    impl PluginFn for StubIdToken {
+        async fn call(&self, _: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
+            let mut seen: Vec<String> = args
+                .named
+                .iter()
+                .map(|(k, v)| match v {
+                    Value::String(v) => format!("{k}={v}"),
+                    _ => k.clone(),
+                })
+                .collect();
+            seen.sort();
+            assert!(args.positional.is_empty(), "forwarded positionals");
+            Ok(Value::Map(HashMap::from([
+                ("kind".to_string(), s("http")),
+                ("url".to_string(), s(&format!("$U&{}", seen.join("&")))),
+                ("yields".to_string(), s("id_token")),
+            ]))
+            .into())
+        }
+    }
+
+    /// `auth`'s functions in a sealed registry, with the stub as
+    /// `heph.gh.actions_id_token` when `with_gh`.
+    fn registry(with_gh: bool) -> (Arc<hplugin::function::FunctionRegistry>, Arc<FunctionSlot>) {
+        let slot = FunctionSlot::new();
+        let mut reg = hplugin::function::FunctionRegistry::default();
+        reg.insert("auth", definitions(Arc::clone(&slot)))
+            .expect("auth");
+        if with_gh {
+            reg.insert(
+                LEGACY_PLUGIN,
+                vec![PluginFnDef {
+                    name: LEGACY_FN.to_string(),
+                    signature: FnSignature {
+                        positional: vec![],
+                        named: vec![],
+                        variadic: None,
+                        returns: source_ty(),
+                    },
+                    doc: String::new(),
+                    func: Arc::new(StubIdToken),
+                }],
+            )
+            .expect("gh");
+        }
+        let reg = Arc::new(reg);
+        slot.seal(&reg);
+        (reg, slot)
+    }
+
     fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> anyhow::Result<Value> {
-        let defs = definitions();
-        let d = defs
-            .iter()
-            .find(|d| d.name == name)
-            .ok_or_else(|| anyhow::anyhow!("no such function {name}"))?;
+        call_in(true, name, positional, named)
+    }
+
+    fn call_in(
+        with_gh: bool,
+        name: &str,
+        positional: Vec<Value>,
+        named: &[(&str, Value)],
+    ) -> anyhow::Result<Value> {
+        let (reg, _slot) = registry(with_gh);
+        let f = reg
+            .get("auth", name)
+            .ok_or_else(|| anyhow::anyhow!("no such function {name}"))?
+            .func
+            .clone();
         let args = FnArgs {
             positional,
             named: named
@@ -861,7 +1162,6 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
         };
-        let f = d.func.clone();
         futures::executor::block_on(async move {
             f.call(
                 &FnCallContext {
@@ -951,6 +1251,51 @@ mod tests {
                 vec![s("gh-token")],
                 vec![("login", list(&["gh", "auth", "login"]))],
             ),
+            (
+                "http",
+                vec![s("http://169.254.169.254/token?aud=$AUD")],
+                vec![
+                    (
+                        "headers",
+                        Value::Map(
+                            [("Metadata-Flavor".to_string(), s("Google"))]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    ),
+                    ("probe", s("connect")),
+                    ("timeout", s("5s")),
+                    ("kind", s("id_token")),
+                    ("ttl", s("10m")),
+                ],
+            ),
+            ("http", vec![s("https://h/t")], vec![]),
+            ("socket", vec![s("~/.svc/agent.sock")], vec![]),
+            (
+                "socket",
+                vec![s("run/agent.sock")],
+                vec![
+                    (
+                        "request",
+                        Value::Map(
+                            [
+                                ("method".to_string(), s("POST")),
+                                ("path".to_string(), s("/v1/token")),
+                                ("body".to_string(), s(r#"{"aud":"$AUD"}"#)),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        ),
+                    ),
+                    ("timeout", s("2s")),
+                    ("kind", s("bearer")),
+                ],
+            ),
+            (
+                "socket",
+                vec![s("/run/agent.sock")],
+                vec![("request", s("/token"))],
+            ),
         ];
         for (name, positional, named) in cases {
             let v = call(name, positional, &named).unwrap_or_else(|e| panic!("{name}: {e:#}"));
@@ -986,11 +1331,19 @@ mod tests {
         let source = source_ty();
         assert_eq!(
             field_ty(&source, "kind"),
-            ParamType::one_of(["env", "file", "exec", "passthrough", "oidc"])
+            ParamType::one_of([
+                "env",
+                "file",
+                "exec",
+                "passthrough",
+                "oidc",
+                "http",
+                "socket"
+            ])
         );
         assert_eq!(
             field_ty(&source, "provider"),
-            ParamType::one_of(["github_actions", "generic"])
+            ParamType::one_of(["generic"])
         );
         // A dialect name or the dict: the names splice into the union flat,
         // the dict is its last member.
@@ -1002,7 +1355,7 @@ mod tests {
         let dict = members.last().expect("helper has members");
         assert_eq!(field_ty(dict, "dialect"), dialects);
 
-        let defs = definitions();
+        let defs = definitions(FunctionSlot::new());
         let oidc = defs.iter().find(|d| d.name == "oidc").expect("oidc");
         let provider = &oidc.signature.positional[0].ty;
         for ok in ["github_actions", "generic", ""] {
@@ -1010,6 +1363,61 @@ mod tests {
             call("oidc", vec![s(ok)], &[]).unwrap_or_else(|e| panic!("{ok:?}: {e:#}"));
         }
         assert!(!provider.matches(&s("github")));
+    }
+
+    /// D7: `oidc("github_actions")`, and the default, is the `gh` plugin's
+    /// `actions_id_token`, called with every non-null named argument and no
+    /// positional. `generic` stays the builtin `oidc` source.
+    #[test]
+    fn oidc_github_actions_calls_the_gh_function_with_its_arguments() {
+        let want = s("$U&audience=sts.amazonaws.com&hint=h&when=ci");
+        for provider in [vec![s("github_actions")], vec![s("")], vec![]] {
+            let got = call(
+                "oidc",
+                provider.clone(),
+                &[
+                    ("audience", s("sts.amazonaws.com")),
+                    ("when", s("ci")),
+                    ("hint", s("h")),
+                    ("credentials", Value::Null()),
+                ],
+            )
+            .expect("call");
+            let Value::Map(m) = got else {
+                panic!("not a dict: {got:?}");
+            };
+            assert_eq!(m.get("kind"), Some(&s("http")), "{provider:?}");
+            assert_eq!(m.get("url"), Some(&want), "{provider:?}");
+        }
+        let generic = call("oidc", vec![s("generic")], &[("audience", s("a"))]).expect("generic");
+        assert_eq!(
+            generic,
+            Value::Map(HashMap::from([
+                ("kind".to_string(), s("oidc")),
+                ("provider".to_string(), s("generic")),
+                ("audience".to_string(), s("a")),
+            ]))
+        );
+    }
+
+    /// D7: without the `gh` plugin the legacy name fails at the call, naming
+    /// the function it is and the `.hephconfig` entry that supplies it.
+    /// `generic` needs no plugin.
+    #[test]
+    fn oidc_github_actions_without_the_gh_plugin_names_the_entry_to_add() {
+        for provider in [vec![s("github_actions")], vec![]] {
+            let err = call_in(false, "oidc", provider, &[]).expect_err("refused");
+            let msg = format!("{err:#}");
+            for want in [
+                "heph.gh.actions_id_token",
+                "`gh` plugin",
+                "plugins:",
+                ".hephconfig",
+            ] {
+                assert!(msg.contains(want), "{want:?} missing from: {msg}");
+            }
+        }
+        call_in(false, "oidc", vec![s("generic")], &[]).expect("generic needs no plugin");
     }
 
     /// Hand-written source dicts in each shape the parser takes match the
@@ -1045,11 +1453,56 @@ mod tests {
             ]),
             // A bare target address: the producer form.
             s("//auth:vault"),
+            m(vec![
+                ("kind", s("http")),
+                ("url", s("https://h/t?k=$K")),
+                ("headers", m(vec![("Authorization", s("Bearer $T"))])),
+                ("fields", m(vec![("token", s("access_token"))])),
+                ("expires", s("expires_in")),
+                ("probe", s("connect")),
+                ("timeout", s("10s")),
+            ]),
+            m(vec![("kind", s("socket")), ("path", s("/run/s.sock"))]),
+            m(vec![
+                ("kind", s("socket")),
+                ("path", s("/run/s.sock")),
+                ("request", s("/token")),
+            ]),
+            m(vec![
+                ("kind", s("socket")),
+                ("path", s("/run/s.sock")),
+                (
+                    "request",
+                    m(vec![
+                        ("method", s("POST")),
+                        ("path", s("/token")),
+                        ("headers", m(vec![("X-A", s("$A"))])),
+                        ("body", s("{}")),
+                    ]),
+                ),
+            ]),
         ];
         let entry = source_entry_ty();
         for v in cases {
             SourceDecl::parse(&v).unwrap_or_else(|e| panic!("{v:?} does not parse: {e:#}"));
             assert!(entry.matches(&v), "{v:?} parses but the schema refuses it");
+        }
+        // The closed sets of the request kinds: a near-miss is refused by
+        // both the parser and the schema.
+        for near_miss in [
+            m(vec![
+                ("kind", s("http")),
+                ("url", s("https://h/")),
+                ("probe", s("tcp")),
+            ]),
+            m(vec![
+                ("kind", s("socket")),
+                ("path", s("/run/s.sock")),
+                ("request", m(vec![("method", s("PUT"))])),
+            ]),
+        ] {
+            SourceDecl::parse(&near_miss).expect_err("near miss");
+            assert!(!entry.matches(&near_miss), "{near_miss:?}");
         }
         // And the other direction, for the enums: a near-miss is refused by both.
         let typo = m(vec![("kind", s("execs")), ("run", s("x"))]);
@@ -1383,9 +1836,13 @@ mod tests {
         assert!(format!("{err:#}").contains("not both"), "{err:#}");
     }
 
+    /// O4: core (`heph.auth.*`) has no source preset for a product. This
+    /// guards `auth` only: a vendor's convenience functions live in its own
+    /// plugin (`heph.aws.*`, `heph.gcp.*`, `heph.gh.*`), as pure expansions
+    /// to these generic sources.
     #[test]
     fn there_is_no_source_preset_for_any_product() {
-        let names: Vec<&str> = definitions()
+        let names: Vec<&str> = definitions(FunctionSlot::new())
             .iter()
             .map(|d| d.name.clone())
             .map(|n| Box::leak(n.into_boxed_str()) as &str)
@@ -1393,15 +1850,15 @@ mod tests {
         for banned in ["vault", "op", "onepassword", "aws_sso", "gcloud", "az"] {
             assert!(
                 !names.contains(&banned),
-                "`heph.auth.{banned}` must not exist: a source preset is a workflow frozen into a \
-                 plugin, and the list has no end"
+                "`heph.auth.{banned}` must not exist: core ships no source preset (the list has \
+                 no end); a vendor's function belongs to the vendor's plugin"
             );
         }
     }
 
     #[test]
     fn every_function_is_documented() {
-        for d in definitions() {
+        for d in definitions(FunctionSlot::new()) {
             assert!(!d.doc.is_empty(), "heph.auth.{} has no doc", d.name);
         }
     }

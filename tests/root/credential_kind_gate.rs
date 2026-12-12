@@ -61,6 +61,49 @@ const WORDS: &[&str] = &[
     "kubeconfig",
 ];
 
+/// Vendor namespaces that span identifier segments, so [`WORDS`] cannot
+/// match them (`actions_id_token` is three ordinary words): GitHub Actions'
+/// OIDC provider name, its token endpoint's variables, and GitHub's raw
+/// content host. Compared as lower-case substrings. Since stage 4 they are
+/// the `gh` plugin's (D7, I16).
+const PHRASES: &[&str] = &["github_actions", "actions_id_token", "githubusercontent"];
+
+/// The phrases of [`PHRASES`] `text` contains.
+fn named_phrases(text: &str) -> Vec<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    PHRASES
+        .iter()
+        .copied()
+        .filter(|p| lower.contains(p))
+        .collect()
+}
+
+/// The builtin `auth` plugin's code: generic sources and the credential
+/// vocabulary, naming no vendor's endpoint or environment (I16).
+const AUTH_PLUGIN: &str = "crates/builtins/src/plugincredential";
+
+/// Phrases that stay in the auth plugin, by file, each with its reason.
+const AUTH_ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "crates/builtins/src/plugincredential/source.rs",
+        "github_actions",
+        "`detected_ci_provider`'s marker table: the `when = \"ci:<provider>\"` \
+         vocabulary (five CIs), which `when = \"ci\"` needs inside Actions; a CI \
+         name, not a credential endpoint",
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "github_actions",
+        "D7: `heph.auth.oidc(\"github_actions\")` is a legacy name the function \
+         maps onto `heph.gh.actions_id_token`, through the function registry",
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "actions_id_token",
+        "D7: the name of the `gh` function the legacy `oidc` provider calls",
+    ),
+];
+
 /// Occurrences that stay, by file and word, each with its reason.
 const ALLOWED_WORDS: &[(&str, &str, &str)] = &[
     (
@@ -241,6 +284,9 @@ fn engine_names_no_credential_kind() {
                 }
                 offenders.push(format!("{rel_s}:{n}: {what} names `{w}`: {text:?}"));
             }
+            for p in named_phrases(text) {
+                offenders.push(format!("{rel_s}:{n}: {what} names `{p}`: {text:?}"));
+            }
         };
         for (n, code) in &file.code {
             check(*n, "code", code);
@@ -297,9 +343,69 @@ fn engine_names_no_credential_kind() {
     }
 }
 
+/// I16: the builtin `auth` plugin names no vendor source's namespace. GitHub
+/// Actions' minting is `heph.gh.actions_id_token`, an `http` source the `gh`
+/// plugin declares; auth only maps the legacy `oidc` name onto it (D7).
+#[test]
+fn auth_plugin_names_no_vendor_source_namespace() {
+    let found = non_test_sources(&["crates/builtins"]);
+    let mut offenders = Vec::new();
+    let mut used = Vec::new();
+    let mut scanned = 0;
+    for (rel, file) in &found {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        if !rel_s.starts_with(AUTH_PLUGIN) {
+            continue;
+        }
+        scanned += 1;
+        let texts = file
+            .code
+            .iter()
+            .map(|(n, c)| (n, "code", c))
+            .chain(file.strings.iter().map(|(n, s)| (n, "literal", s)));
+        for (n, what, text) in texts {
+            for p in named_phrases(text) {
+                if AUTH_ALLOWED.iter().any(|(f, a, _)| *f == rel_s && *a == p) {
+                    used.push((rel_s.clone(), p));
+                    continue;
+                }
+                offenders.push(format!("{rel_s}:{n}: {what} names `{p}`: {text:?}"));
+            }
+        }
+    }
+    assert!(
+        scanned > 5,
+        "scanned only {scanned} files under {AUTH_PLUGIN} — the layout changed"
+    );
+    assert!(
+        offenders.is_empty(),
+        "the auth plugin must name no vendor endpoint or environment (I16, \
+         docs/CREDENTIALS.md): a vendor's source is a function of its plugin over \
+         the generic `http`/`exec`/`env` sources. These do:\n  {}",
+        offenders.join("\n  ")
+    );
+    for (file, phrase, _) in AUTH_ALLOWED {
+        assert!(
+            used.iter().any(|(f, p)| f == file && p == phrase),
+            "`{phrase}` in {file} is allowed but no longer named there — drop it \
+             from AUTH_ALLOWED"
+        );
+    }
+}
+
 /// The matching itself: what it must find, and what it must leave alone.
 #[test]
 fn credential_kind_words_and_imports_are_found() {
+    assert_eq!(
+        named_phrases("ACTIONS_ID_TOKEN_REQUEST_URL"),
+        ["actions_id_token"]
+    );
+    assert_eq!(named_phrases("ci:github_actions"), ["github_actions"]);
+    assert_eq!(
+        named_phrases("https://raw.githubusercontent.com/x"),
+        ["githubusercontent"]
+    );
+    assert!(named_phrases("github actions id token").is_empty());
     assert_eq!(named_words("Dialect::Aws"), ["aws"]);
     assert_eq!(named_words("let own_netrc = x;"), ["netrc"]);
     assert_eq!(named_words("AWS_CONFIG_FILE"), ["aws"]);

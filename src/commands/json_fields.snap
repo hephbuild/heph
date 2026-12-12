@@ -13,6 +13,40 @@ auth explain	caches[].state	"enabled"	free	default
 auth explain	caches[].state	"fetching"	free	default
 auth explain	caches[].state	"not_bootstrapped"	free	default
 auth explain	caches[].state	string	free	default
+auth explain	expiry	object?	free	default
+auth explain	expiry.at	string	free	default
+auth explain	expiry.origin	"jwt_exp"	free	default
+auth explain	expiry.origin	"source"	free	default
+auth explain	expiry.origin	"ttl"	free	default
+auth explain	expiry.origin	string	free	default
+auth explain	refresh	object?	free	default
+auth explain	refresh.from	"nothing"	free	default
+auth explain	refresh.from	"process"	free	default
+auth explain	refresh.from	"store"	free	default
+auth explain	refresh.from	string	free	default
+auth explain	refresh.lead_secs	number?	free	default
+auth explain	refresh.mode	"file_rewrite"	free	default
+auth explain	refresh.mode	"not_predicted"	free	default
+auth explain	refresh.mode	"on_demand"	free	default
+auth explain	refresh.mode	"snapshot"	free	default
+auth explain	refresh.mode	string	free	default
+auth explain	refresh.no_jwt_exp	"no_exp"	free	default
+auth explain	refresh.no_jwt_exp	"not_a_jwt"	free	default
+auth explain	refresh.no_jwt_exp	"not_a_string"	free	default
+auth explain	refresh.no_jwt_exp	"not_an_integer"	free	default
+auth explain	refresh.no_jwt_exp	"not_base64"	free	default
+auth explain	refresh.no_jwt_exp	"not_json"	free	default
+auth explain	refresh.no_jwt_exp	"past"	free	default
+auth explain	refresh.no_jwt_exp	"too_far"	free	default
+auth explain	refresh.no_jwt_exp	"too_large"	free	default
+auth explain	refresh.no_jwt_exp	string?	free	default
+auth explain	refresh.point	string?	free	default
+auth explain	refresh.reason	"no_expiry"	free	default
+auth explain	refresh.reason	"no_qualifying_file"	free	default
+auth explain	refresh.reason	"nothing_held"	free	default
+auth explain	refresh.reason	"render_failed"	free	default
+auth explain	refresh.reason	"short_lifetime"	free	default
+auth explain	refresh.reason	string?	free	default
 auth explain	sources	[object]	free	default
 auth explain	sources[].chosen	bool	free	default
 auth explain	sources[].hint	string	free	default
@@ -53,6 +87,64 @@ inspect deps	ref	string	free	default
 inspect failure	addr	string?	free	default
 inspect failure	boundary	string?	free	default
 inspect failure	causes	[string]	free	default
+inspect failure	credential_refresh	[object]	free	default
+inspect failure	credential_refresh[].acquired_at	number?	free	default
+inspect failure	credential_refresh[].attempt	number	free	default
+inspect failure	credential_refresh[].credential	string	free	default
+inspect failure	credential_refresh[].files	[string]	free	default
+inspect failure	credential_refresh[].from	"source"	free	default
+inspect failure	credential_refresh[].from	"store"	free	default
+inspect failure	credential_refresh[].from	"unknown"	free	default
+inspect failure	credential_refresh[].from	string?	free	default
+inspect failure	credential_refresh[].new_expires_at	number?	free	default
+inspect failure	credential_refresh[].next_attempt_at	number?	free	default
+inspect failure	credential_refresh[].old_expires_at	number?	free	default
+inspect failure	credential_refresh[].outcome	object	free	default
+inspect failure	credential_refresh[].outcome.kind	"armed"	free	default
+inspect failure	credential_refresh[].outcome.kind	"busy"	free	default
+inspect failure	credential_refresh[].outcome.kind	"cannot_refresh"	free	default
+inspect failure	credential_refresh[].outcome.kind	"failed"	free	default
+inspect failure	credential_refresh[].outcome.kind	"refreshed"	free	default
+inspect failure	credential_refresh[].outcome.kind	"short_lifetime"	free	default
+inspect failure	credential_refresh[].outcome.kind	"snapshot_only"	free	default
+inspect failure	credential_refresh[].outcome.kind	"still_current"	free	default
+inspect failure	credential_refresh[].outcome.kind	"stopped"	free	default
+inspect failure	credential_refresh[].outcome.kind	"unknown"	free	default
+inspect failure	credential_refresh[].outcome{kind=armed}.first_point	number	free	default
+inspect failure	credential_refresh[].outcome{kind=armed}.floor_secs	number	free	default
+inspect failure	credential_refresh[].outcome{kind=armed}.lead_secs	number	free	default
+inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	"no_sandbox"	free	default
+inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	"no_source"	free	default
+inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	"target_source"	free	default
+inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	"unknown"	free	default
+inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	string	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason	object	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"cancelled"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"declaration_changed"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"file_pinned"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"login_required"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"other"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"render_failed"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"source_exit"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"store_stamp_unchanged"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"timed_out"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"unknown"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"write_failed"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason{kind=login_required}.command	string	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason{kind=source_exit}.code	number?	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.remedy	[string]	free	default
+inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"env"	free	default
+inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"file_pinned"	free	default
+inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"unknown"	free	default
+inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	string	free	default
+inspect failure	credential_refresh[].outcome{kind=stopped}.attempts	number	free	default
+inspect failure	credential_refresh[].outcome{kind=stopped}.failed	number	free	default
+inspect failure	credential_refresh[].outcome{kind=stopped}.refreshed	number	free	default
+inspect failure	credential_refresh[].via	"env"	free	default
+inspect failure	credential_refresh[].via	"file"	free	default
+inspect failure	credential_refresh[].via	"helper"	free	default
+inspect failure	credential_refresh[].via	"unknown"	free	default
+inspect failure	credential_refresh[].via	string	free	default
 inspect failure	credential_walk	object?	free	default
 inspect failure	credential_walk.addr	string	free	default
 inspect failure	credential_walk.more	number	free	default
@@ -220,6 +312,64 @@ run	cache	"none"	free	default
 run	cache	"remote"	free	default
 run	cache	string?	free	default
 run	causes	[string]	free	default
+run	credential_refresh	[object]	free	default
+run	credential_refresh[].acquired_at	number?	free	default
+run	credential_refresh[].attempt	number	free	default
+run	credential_refresh[].credential	string	free	default
+run	credential_refresh[].files	[string]	free	default
+run	credential_refresh[].from	"source"	free	default
+run	credential_refresh[].from	"store"	free	default
+run	credential_refresh[].from	"unknown"	free	default
+run	credential_refresh[].from	string?	free	default
+run	credential_refresh[].new_expires_at	number?	free	default
+run	credential_refresh[].next_attempt_at	number?	free	default
+run	credential_refresh[].old_expires_at	number?	free	default
+run	credential_refresh[].outcome	object	free	default
+run	credential_refresh[].outcome.kind	"armed"	free	default
+run	credential_refresh[].outcome.kind	"busy"	free	default
+run	credential_refresh[].outcome.kind	"cannot_refresh"	free	default
+run	credential_refresh[].outcome.kind	"failed"	free	default
+run	credential_refresh[].outcome.kind	"refreshed"	free	default
+run	credential_refresh[].outcome.kind	"short_lifetime"	free	default
+run	credential_refresh[].outcome.kind	"snapshot_only"	free	default
+run	credential_refresh[].outcome.kind	"still_current"	free	default
+run	credential_refresh[].outcome.kind	"stopped"	free	default
+run	credential_refresh[].outcome.kind	"unknown"	free	default
+run	credential_refresh[].outcome{kind=armed}.first_point	number	free	default
+run	credential_refresh[].outcome{kind=armed}.floor_secs	number	free	default
+run	credential_refresh[].outcome{kind=armed}.lead_secs	number	free	default
+run	credential_refresh[].outcome{kind=cannot_refresh}.reason	"no_sandbox"	free	default
+run	credential_refresh[].outcome{kind=cannot_refresh}.reason	"no_source"	free	default
+run	credential_refresh[].outcome{kind=cannot_refresh}.reason	"target_source"	free	default
+run	credential_refresh[].outcome{kind=cannot_refresh}.reason	"unknown"	free	default
+run	credential_refresh[].outcome{kind=cannot_refresh}.reason	string	free	default
+run	credential_refresh[].outcome{kind=failed}.reason	object	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"cancelled"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"declaration_changed"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"file_pinned"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"login_required"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"other"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"render_failed"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"source_exit"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"store_stamp_unchanged"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"timed_out"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"unknown"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"write_failed"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason{kind=login_required}.command	string	free	default
+run	credential_refresh[].outcome{kind=failed}.reason{kind=source_exit}.code	number?	free	default
+run	credential_refresh[].outcome{kind=failed}.remedy	[string]	free	default
+run	credential_refresh[].outcome{kind=snapshot_only}.reason	"env"	free	default
+run	credential_refresh[].outcome{kind=snapshot_only}.reason	"file_pinned"	free	default
+run	credential_refresh[].outcome{kind=snapshot_only}.reason	"unknown"	free	default
+run	credential_refresh[].outcome{kind=snapshot_only}.reason	string	free	default
+run	credential_refresh[].outcome{kind=stopped}.attempts	number	free	default
+run	credential_refresh[].outcome{kind=stopped}.failed	number	free	default
+run	credential_refresh[].outcome{kind=stopped}.refreshed	number	free	default
+run	credential_refresh[].via	"env"	free	default
+run	credential_refresh[].via	"file"	free	default
+run	credential_refresh[].via	"helper"	free	default
+run	credential_refresh[].via	"unknown"	free	default
+run	credential_refresh[].via	string	free	default
 run	credential_walk	object?	free	default
 run	credential_walk.addr	string	free	default
 run	credential_walk.more	number	free	default

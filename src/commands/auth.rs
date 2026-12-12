@@ -428,17 +428,28 @@ fn cached_expiry(
     addr: &Addr,
     source: &hbuiltins::plugincredential::SourceDecl,
 ) -> Option<String> {
+    rfc3339(cached_hit(engine, addr, source)?.material.expires_at?)
+}
+
+/// The usable cached entry for this credential + source, when one exists.
+/// Best-effort like [`cached_expiry`]: keyed as a root acquire of `source`.
+fn cached_hit(
+    engine: &Arc<Engine>,
+    addr: &Addr,
+    source: &hbuiltins::plugincredential::SourceDecl,
+) -> Option<crate::engine::credential_store::Hit> {
     let store = crate::engine::CredentialStore::new(&engine.home);
     let key = crate::engine::credential_store::resolution_key(
         &addr.format(),
         &serde_json::to_string(&source.kind).unwrap_or_default(),
         &[],
     );
-    let secs = store
-        .get(&key, std::time::SystemTime::now())?
-        .material
-        .expires_at?;
-    let at = chrono::DateTime::from_timestamp(secs as i64, 0)?;
+    store.get(&key, std::time::SystemTime::now())
+}
+
+/// Unix seconds as RFC 3339, `None` past what a timestamp holds.
+fn rfc3339(secs: u64) -> Option<String> {
+    let at = chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)?;
     Some(at.to_rfc3339())
 }
 
@@ -455,6 +466,326 @@ pub struct ExplainView {
     /// credential is acquired lazily, at the cache's first remote lookup, so
     /// a fresh `explain` reports `not_bootstrapped` (D28).
     caches: Vec<ExplainCache>,
+    /// What refresh ahead would do with the material held now, in this
+    /// process or the credential store, through the presentation of the
+    /// source that acquired it (R-D13). A prediction from the function a
+    /// run's timer uses, not a guarantee. Always present since `explain`
+    /// reports why there is no prediction: mode `not_predicted`, reason
+    /// `nothing_held` (`explain` acquires nothing) or `render_failed` (the
+    /// presentation cannot be rendered without a build). A heph that
+    /// predates `not_predicted` left the object out instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh: Option<ExplainRefresh>,
+    /// When the held material expires and where that came from; absent when
+    /// it has no expiry, or nothing holds it. Present on `render_failed`
+    /// when the held material has an expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expiry: Option<ExplainExpiry>,
+}
+
+/// [`ExplainView::refresh`].
+#[derive(Debug, serde::Serialize, output::Shape)]
+pub struct ExplainRefresh {
+    /// How the material is kept current: a presented file `file_rewrite`
+    /// ahead of expiry, a helper fetching `on_demand` on each call, or a
+    /// `snapshot` the target keeps as it started; `not_predicted` when
+    /// `explain` cannot tell, its `reason` saying why.
+    mode: RefreshModeView,
+    /// Why, when it is not the plain case: `no_expiry` (nothing to refresh
+    /// ahead of), `no_qualifying_file` (no presented file carries the
+    /// material; an environment variable is never rewritten) or
+    /// `short_lifetime` (rewrites are paced by the 15 s floor); on
+    /// `not_predicted`, `nothing_held` or `render_failed`. A newer heph may
+    /// add one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<PlanReasonView>,
+    /// On `no_expiry`, when the source names a JWT for the expiry: why the
+    /// JWT gave none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_jwt_exp: Option<NoJwtExpView>,
+    /// The same reason, for the text form's wording.
+    #[serde(skip)]
+    no_jwt_exp_why: Option<hplugin::credential::NoJwtExp>,
+    /// On `file_rewrite`: how far ahead of the expiry the file is
+    /// rewritten, in seconds, before a run's jitter (which only moves it
+    /// earlier, by at most 30 s).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lead_secs: Option<u64>,
+    /// On `file_rewrite`: when, RFC 3339: the expiry less the lead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    point: Option<String>,
+    /// What the prediction was made from: material this `process` holds, or
+    /// the credential `store`'s entry; `nothing` on `nothing_held`.
+    from: HeldIn,
+    /// On `render_failed`: why, for the text form's wording.
+    #[serde(skip)]
+    render_error: Option<String>,
+}
+
+/// [`ExplainView::expiry`].
+#[derive(Debug, serde::Serialize, output::Shape)]
+pub struct ExplainExpiry {
+    /// The expiry, RFC 3339.
+    at: String,
+    /// Where it came from: what the `source` reported, a declared `ttl`, or
+    /// the `exp` claim of the JWT the source names (`jwt_exp`).
+    origin: ExpiryOriginView,
+}
+
+/// [`ExplainRefresh::mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshModeView {
+    FileRewrite,
+    OnDemand,
+    Snapshot,
+    NotPredicted,
+}
+
+/// [`ExplainRefresh::reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReasonView {
+    NoExpiry,
+    NoQualifyingFile,
+    ShortLifetime,
+    NothingHeld,
+    RenderFailed,
+}
+
+/// [`ExplainRefresh::no_jwt_exp`]: [`hplugin::credential::NoJwtExp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum NoJwtExpView {
+    NotAString,
+    NotAJwt,
+    TooLarge,
+    NotBase64,
+    NotJson,
+    NoExp,
+    NotAnInteger,
+    Past,
+    TooFar,
+}
+
+/// [`ExplainRefresh::from`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldIn {
+    Process,
+    Store,
+    /// Nothing holds the material: `not_predicted` with `nothing_held`.
+    Nothing,
+}
+
+/// [`ExplainExpiry::origin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryOriginView {
+    Source,
+    Ttl,
+    JwtExp,
+}
+
+impl From<hplugin::credential::NoJwtExp> for NoJwtExpView {
+    fn from(r: hplugin::credential::NoJwtExp) -> Self {
+        use hplugin::credential::NoJwtExp as N;
+        match r {
+            N::NotAString => Self::NotAString,
+            N::NotAJwt => Self::NotAJwt,
+            N::TooLarge => Self::TooLarge,
+            N::NotBase64 => Self::NotBase64,
+            N::NotJson => Self::NotJson,
+            N::NoExp => Self::NoExp,
+            N::NotAnInteger => Self::NotAnInteger,
+            N::Past => Self::Past,
+            N::TooFar => Self::TooFar,
+        }
+    }
+}
+
+/// The prediction's two parts for `material`, acquired at `acquired_at`.
+fn explain_prediction(
+    plan: &crate::engine::credential_refresh::RefreshPlan,
+    material: &hplugin::credential::Material,
+    from: HeldIn,
+) -> (ExplainRefresh, Option<ExplainExpiry>) {
+    use crate::engine::credential_refresh::{PlanReason, RefreshMode};
+    use hplugin::credential::ExpiryNote;
+    let note = material.expiry_note;
+    let no_jwt_exp = match note {
+        Some(ExpiryNote::NoJwtExp(r)) if material.expires_at.is_none() => Some(r),
+        _ => None,
+    };
+    let refresh = ExplainRefresh {
+        mode: match plan.mode {
+            RefreshMode::FileRewrite => RefreshModeView::FileRewrite,
+            RefreshMode::OnDemand => RefreshModeView::OnDemand,
+            RefreshMode::Snapshot => RefreshModeView::Snapshot,
+        },
+        reason: plan.reason.map(|r| match r {
+            PlanReason::NoExpiry => PlanReasonView::NoExpiry,
+            PlanReason::NoQualifyingFile => PlanReasonView::NoQualifyingFile,
+            PlanReason::ShortLifetime => PlanReasonView::ShortLifetime,
+        }),
+        no_jwt_exp: no_jwt_exp.map(Into::into),
+        no_jwt_exp_why: no_jwt_exp,
+        lead_secs: plan.lead.map(|l| l.as_secs()),
+        point: plan
+            .point
+            .and_then(|p| p.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| rfc3339(d.as_secs())),
+        from,
+        render_error: None,
+    };
+    (refresh, explain_expiry(material))
+}
+
+/// [`ExplainView::expiry`] for `material`: `None` when it has no expiry.
+fn explain_expiry(material: &hplugin::credential::Material) -> Option<ExplainExpiry> {
+    use hplugin::credential::ExpiryNote;
+    let at = material.expires_at.and_then(rfc3339)?;
+    Some(ExplainExpiry {
+        at,
+        origin: match material.expiry_note {
+            Some(ExpiryNote::Ttl) => ExpiryOriginView::Ttl,
+            Some(ExpiryNote::JwtExp) => ExpiryOriginView::JwtExp,
+            Some(ExpiryNote::NoJwtExp(_)) | None => ExpiryOriginView::Source,
+        },
+    })
+}
+
+/// A `not_predicted` [`ExplainRefresh`]: `reason` says why, `render_error`
+/// what failed on `render_failed`.
+fn not_predicted(
+    reason: PlanReasonView,
+    from: HeldIn,
+    render_error: Option<String>,
+) -> ExplainRefresh {
+    ExplainRefresh {
+        mode: RefreshModeView::NotPredicted,
+        reason: Some(reason),
+        no_jwt_exp: None,
+        no_jwt_exp_why: None,
+        lead_secs: None,
+        point: None,
+        from,
+        render_error,
+    }
+}
+
+/// [`ExplainView::refresh`] and [`ExplainView::expiry`]: from the material
+/// this process holds, else the store's entry for the chosen source.
+/// `not_predicted` when nothing holds the material (`nothing_held`), or the
+/// presentation cannot be rendered for the prediction (`render_failed`, the
+/// held material's expiry still reported).
+fn explain_refresh(
+    engine: &Arc<Engine>,
+    addr: &Addr,
+    def: &CredentialDef,
+    steps: &[ExplainStep],
+) -> (ExplainRefresh, Option<ExplainExpiry>) {
+    let held = match engine.held_credential(addr) {
+        Some(a) => Some((a.material, a.acquired_at, a.source_index, HeldIn::Process)),
+        None => steps
+            .iter()
+            .find(|s| s.chosen)
+            .and_then(|s| Some((s.index, def.sources.get(s.index)?)))
+            .and_then(|(index, source)| {
+                let hit = cached_hit(engine, addr, source)?;
+                Some((hit.material, hit.acquired_at, index, HeldIn::Store))
+            }),
+    };
+    let Some((material, acquired_at, index, from)) = held else {
+        return (
+            not_predicted(PlanReasonView::NothingHeld, HeldIn::Nothing, None),
+            None,
+        );
+    };
+    let plan = def
+        .sources
+        .get(index)
+        .with_context(|| format!("{addr} has no source {}", index + 1))
+        .and_then(|source| def.presentation_for(source))
+        .and_then(|present| {
+            engine
+                .predict_refresh(addr, present, &material, acquired_at)
+                .context("rendering the presentation to predict its refresh")
+        });
+    match plan {
+        Ok(plan) => explain_prediction(&plan, &material, from),
+        Err(err) => (
+            not_predicted(PlanReasonView::RenderFailed, from, Some(format!("{err:#}"))),
+            explain_expiry(&material),
+        ),
+    }
+}
+
+/// `explain`'s refresh lines: the prediction, or why there is none, then
+/// the expiry when the material has one.
+fn render_explain_refresh(refresh: &ExplainRefresh, expiry: Option<&ExplainExpiry>) -> String {
+    let held = match refresh.from {
+        HeldIn::Process => "held in this process",
+        HeldIn::Store => "cached in the credential store",
+        HeldIn::Nothing => "nothing holds it",
+    };
+    let mut out = match refresh.mode {
+        RefreshModeView::NotPredicted => match refresh.reason {
+            Some(PlanReasonView::NothingHeld) => {
+                "  refresh: not predicted: nothing holds the material yet (`explain` acquires \
+                 nothing; a run or `heph auth login` does)"
+                    .to_owned()
+            }
+            _ => format!(
+                "  refresh: not predicted: {}",
+                refresh
+                    .render_error
+                    .as_deref()
+                    .unwrap_or("the presentation cannot be rendered")
+            ),
+        },
+        RefreshModeView::FileRewrite => {
+            let mut s = format!(
+                "  refresh: the presented file is rewritten {}s before expiry, at {} (predicted \
+                 from the material {held})",
+                refresh.lead_secs.unwrap_or_default(),
+                refresh.point.as_deref().unwrap_or("?"),
+            );
+            if refresh.reason == Some(PlanReasonView::ShortLifetime) {
+                s.push_str("; short-lived, so rewrites are paced by the 15s floor");
+            }
+            s
+        }
+        RefreshModeView::OnDemand => format!(
+            "  refresh: on demand: the helper fetches on each call (predicted from the material \
+             {held})"
+        ),
+        RefreshModeView::Snapshot => {
+            let why = match (refresh.reason, refresh.no_jwt_exp_why) {
+                (Some(PlanReasonView::NoExpiry), Some(jwt)) => {
+                    format!("the material has no expiry: its JWT gives no usable `exp` ({jwt})")
+                }
+                (Some(PlanReasonView::NoExpiry), None) => "the material has no expiry".to_owned(),
+                (Some(PlanReasonView::NoQualifyingFile), _) => {
+                    "no presented file carries the material, and an environment variable is \
+                     never rewritten"
+                        .to_owned()
+                }
+                _ => "nothing is rewritten".to_owned(),
+            };
+            format!("  refresh: none, a snapshot: {why} (predicted from the material {held})")
+        }
+    };
+    out.push('\n');
+    if let Some(e) = expiry {
+        let origin = match e.origin {
+            ExpiryOriginView::Source => "as the source reported",
+            ExpiryOriginView::Ttl => "from the declared ttl",
+            ExpiryOriginView::JwtExp => "from its JWT's exp",
+        };
+        out.push_str(&format!("  expires {} ({origin})\n", e.at));
+    }
+    out
 }
 
 /// One remote cache in [`ExplainView::caches`].
@@ -647,19 +978,20 @@ async fn explain_body(
     let def = parse_declaration(&spec)?;
     let steps = explain_steps(&engine, &rs, &addr, &def).await?;
     let caches = explain_caches(&engine, &addr);
+    let prediction = explain_refresh(&engine, &addr, &def, &steps);
 
     if json.enabled() {
         // `--json` reports the walk and exits 0 either way: whether a source
         // was chosen is in the document.
-        let view = ExplainView {
-            addr: addr.format(),
-            sources: steps,
-            caches,
-        };
+        let view = explain_view(&addr, steps, caches, prediction);
         let cancelled = || rs.ctoken().is_cancelled();
         return json.record(&view, &cancelled);
     }
     let mut out = render_explain(&addr, &steps)?;
+    out.push_str(&render_explain_refresh(
+        &prediction.0,
+        prediction.1.as_ref(),
+    ));
     for cache in &caches {
         out.push_str(&render_explain_cache(cache));
     }
@@ -669,6 +1001,27 @@ async fn explain_body(
         anyhow::bail!("no source applies here");
     }
     Ok(())
+}
+
+/// The `--json` document: a prediction whose render failed is
+/// `not_predicted{render_failed}`, its error logged as a warning since the
+/// document does not carry the wording.
+fn explain_view(
+    addr: &Addr,
+    sources: Vec<ExplainStep>,
+    caches: Vec<ExplainCache>,
+    (refresh, expiry): (ExplainRefresh, Option<ExplainExpiry>),
+) -> ExplainView {
+    if let Some(err) = &refresh.render_error {
+        tracing::warn!(credential = %addr, error = %err, "refresh not predicted");
+    }
+    ExplainView {
+        addr: addr.format(),
+        sources,
+        caches,
+        refresh: Some(refresh),
+        expiry,
+    }
 }
 
 /// The chain walk of `def`, each source with what it yields and what its
@@ -1544,6 +1897,8 @@ mod tests {
             addr: addr.format(),
             sources: steps,
             caches: Vec::new(),
+            refresh: None,
+            expiry: None,
         })?;
         let template = serde_json::json!([{
             "presenter": "auth.template",
@@ -1622,6 +1977,20 @@ mod tests {
                     remedy: vec!["heph".into()],
                 },
             )],
+            refresh: Some(ExplainRefresh {
+                mode: RefreshModeView::Snapshot,
+                reason: Some(PlanReasonView::NoExpiry),
+                no_jwt_exp: Some(NoJwtExpView::NotAJwt),
+                no_jwt_exp_why: None,
+                lead_secs: Some(360),
+                point: Some("2026-09-08T15:35:00+00:00".into()),
+                from: HeldIn::Process,
+                render_error: None,
+            }),
+            expiry: Some(ExplainExpiry {
+                at: "2026-09-08T15:41:00+00:00".into(),
+                origin: ExpiryOriginView::JwtExp,
+            }),
         })?;
         output::check_keys(&LogoutRecord {
             cleared: "/home/.heph/auth".into(),
@@ -2079,6 +2448,8 @@ mod tests {
                     "shared".into(),
                     crate::engine::cache_credential::CacheCredentialState::NotBootstrapped,
                 )],
+                refresh: None,
+                expiry: None,
             },
             &output::never_cancelled,
         )?;
@@ -2140,6 +2511,8 @@ mod tests {
                     addr: token().format(),
                     sources: Vec::new(),
                     caches: explain_caches(&engine, &token()),
+                    refresh: None,
+                    expiry: None,
                 },
                 &output::never_cancelled,
             )?;
@@ -2149,6 +2522,264 @@ mod tests {
              \"caches\":[{\"name\":\"shared\",\"state\":\"not_bootstrapped\"}]}\n"
         );
         Ok(())
+    }
+
+    /// `explain --json`'s document for `//auth:token` on `engine`, built
+    /// through the steps [`explain_body`] takes.
+    async fn explain_json(engine: &Arc<Engine>) -> anyhow::Result<serde_json::Value> {
+        let rs = engine.new_state();
+        let spec = Arc::clone(engine).get_spec(rs.clone(), &token()).await?;
+        let def = parse_declaration(&spec)?;
+        let steps = explain_steps(engine, &rs, &token(), &def).await?;
+        let prediction = explain_refresh(engine, &token(), &def, &steps);
+        let view = explain_view(&token(), steps, Vec::new(), prediction);
+        let mut out = Vec::new();
+        json_args::<ExplainView>(true)
+            .printer_to(&mut out, output::Style::Compact)
+            .record(&view, &output::never_cancelled)?;
+        Ok(serde_json::from_slice(&out)?)
+    }
+
+    /// Material in the credential store for `//auth:token`'s first source,
+    /// living an hour from `acquired_at`, its expiry filled in by a `ttl`.
+    fn store_ttl_material(engine: &Engine, acquired_at: u64) -> anyhow::Result<()> {
+        let def_source = hbuiltins::plugincredential::SourceDecl::parse(&env_source("PATH"))?;
+        let key = crate::engine::credential_store::resolution_key(
+            &token().format(),
+            &serde_json::to_string(&def_source.kind)?,
+            &[],
+        );
+        let material = hplugin::credential::Material {
+            fields: [("token".to_owned(), "t1".to_owned())].into(),
+            expires_at: Some(acquired_at + 3600),
+            expiry_note: Some(hplugin::credential::ExpiryNote::Ttl),
+            ..Default::default()
+        };
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(acquired_at);
+        crate::engine::CredentialStore::new(&engine.home).put(
+            &key,
+            &token().format(),
+            "env",
+            &material,
+            at,
+        )?;
+        Ok(())
+    }
+
+    /// R-D13: `explain --json` carries the refresh prediction and the expiry
+    /// for material the store holds: a presented file is rewritten ahead of
+    /// a ttl expiry, by the timer's lead; an environment-only presentation
+    /// is a snapshot, as no file carries the material. Nothing held, the
+    /// refresh is `not_predicted{nothing_held}` and the expiry absent.
+    #[tokio::test]
+    async fn auth_explain_json_has_refresh_and_expiry() -> anyhow::Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let expires = rfc3339(now + 3600).expect("rfc3339");
+
+        let root = tempfile::tempdir()?;
+        let files = Value::Map(
+            [(
+                "files".to_string(),
+                Value::Map([("token".to_string(), s("${token}"))].into()),
+            )]
+            .into(),
+        );
+        let engine = presenting_engine(
+            root.path(),
+            vec![("//auth:token", vec![env_source("PATH")])],
+            &files,
+        )?;
+        let doc = explain_json(&engine).await?;
+        assert_eq!(
+            doc["refresh"],
+            serde_json::json!({
+                "mode": "not_predicted",
+                "reason": "nothing_held",
+                "from": "nothing",
+            }),
+            "nothing held, nothing predicted: {doc}"
+        );
+        assert!(doc.get("expiry").is_none(), "{doc}");
+
+        store_ttl_material(&engine, now)?;
+        let doc = explain_json(&engine).await?;
+        // An hour's life: the 60s skew margin plus the 5 min lead cap.
+        let lead = 360;
+        assert_eq!(
+            doc["refresh"],
+            serde_json::json!({
+                "mode": "file_rewrite",
+                "lead_secs": lead,
+                "point": rfc3339(now + 3600 - lead).expect("rfc3339"),
+                "from": "store",
+            }),
+            "{doc}"
+        );
+        assert_eq!(
+            doc["expiry"],
+            serde_json::json!({"at": expires, "origin": "ttl"}),
+            "{doc}"
+        );
+
+        let root = tempfile::tempdir()?;
+        let engine = credential_engine(root.path(), vec![env_source("PATH")])?;
+        store_ttl_material(&engine, now)?;
+        let doc = explain_json(&engine).await?;
+        assert_eq!(
+            doc["refresh"],
+            serde_json::json!({
+                "mode": "snapshot",
+                "reason": "no_qualifying_file",
+                "from": "store",
+            }),
+            "{doc}"
+        );
+        assert_eq!(
+            doc["expiry"],
+            serde_json::json!({"at": expires, "origin": "ttl"}),
+            "{doc}"
+        );
+        Ok(())
+    }
+
+    fn refresh_view(mode: RefreshModeView, from: HeldIn) -> ExplainRefresh {
+        ExplainRefresh {
+            mode,
+            reason: None,
+            no_jwt_exp: None,
+            no_jwt_exp_why: None,
+            lead_secs: None,
+            point: None,
+            from,
+            render_error: None,
+        }
+    }
+
+    /// PV3: a render that failed is `not_predicted{render_failed}` from where
+    /// the material is held, and still reports the material's expiry, in
+    /// both forms; the `--json` document leaves the error's wording out.
+    #[test]
+    fn a_failed_render_is_not_predicted_and_keeps_the_expiry() -> anyhow::Result<()> {
+        let material = hplugin::credential::Material {
+            expires_at: Some(1_765_447_200),
+            expiry_note: Some(hplugin::credential::ExpiryNote::Ttl),
+            ..Default::default()
+        };
+        let refresh = not_predicted(
+            PlanReasonView::RenderFailed,
+            HeldIn::Store,
+            Some("the presentation names a deferred value".to_owned()),
+        );
+        let expiry = explain_expiry(&material);
+        assert_eq!(
+            render_explain_refresh(&refresh, expiry.as_ref()),
+            "  refresh: not predicted: the presentation names a deferred value\n\
+             \x20 expires 2025-12-11T10:00:00+00:00 (from the declared ttl)\n"
+        );
+        let doc = serde_json::to_value(explain_view(
+            &token(),
+            Vec::new(),
+            Vec::new(),
+            (refresh, expiry),
+        ))?;
+        assert_eq!(
+            doc["refresh"],
+            serde_json::json!({
+                "mode": "not_predicted",
+                "reason": "render_failed",
+                "from": "store",
+            }),
+            "{doc}"
+        );
+        assert_eq!(
+            doc["expiry"],
+            serde_json::json!({"at": "2025-12-11T10:00:00+00:00", "origin": "ttl"}),
+            "{doc}"
+        );
+        Ok(())
+    }
+
+    /// R-D13's text form: each prediction, phrased as one, names where the
+    /// material it was made from is held; nothing held and a failed render
+    /// say why there is none.
+    #[test]
+    fn the_explain_refresh_lines_render_unchanged() {
+        let at = "2026-12-11T10:00:00+00:00";
+        let expiry = |origin| ExplainExpiry {
+            at: at.to_owned(),
+            origin,
+        };
+        let rewrite = ExplainRefresh {
+            lead_secs: Some(360),
+            point: Some("2026-12-11T09:54:00+00:00".to_owned()),
+            ..refresh_view(RefreshModeView::FileRewrite, HeldIn::Store)
+        };
+        let short = ExplainRefresh {
+            reason: Some(PlanReasonView::ShortLifetime),
+            lead_secs: Some(15),
+            point: Some("2026-12-11T09:59:45+00:00".to_owned()),
+            ..refresh_view(RefreshModeView::FileRewrite, HeldIn::Process)
+        };
+        let on_demand = refresh_view(RefreshModeView::OnDemand, HeldIn::Process);
+        let no_jwt = ExplainRefresh {
+            reason: Some(PlanReasonView::NoExpiry),
+            no_jwt_exp: Some(NoJwtExpView::NotAJwt),
+            no_jwt_exp_why: Some(hplugin::credential::NoJwtExp::NotAJwt),
+            ..refresh_view(RefreshModeView::Snapshot, HeldIn::Process)
+        };
+        let env_only = ExplainRefresh {
+            reason: Some(PlanReasonView::NoQualifyingFile),
+            ..refresh_view(RefreshModeView::Snapshot, HeldIn::Store)
+        };
+        let ttl = expiry(ExpiryOriginView::Ttl);
+        let jwt = expiry(ExpiryOriginView::JwtExp);
+        let reported = expiry(ExpiryOriginView::Source);
+        let got = [
+            render_explain_refresh(&rewrite, Some(&ttl)),
+            render_explain_refresh(&short, Some(&jwt)),
+            render_explain_refresh(&on_demand, Some(&reported)),
+            render_explain_refresh(&no_jwt, None),
+            render_explain_refresh(&env_only, Some(&ttl)),
+            render_explain_refresh(
+                &not_predicted(PlanReasonView::NothingHeld, HeldIn::Nothing, None),
+                None,
+            ),
+            render_explain_refresh(
+                &not_predicted(
+                    PlanReasonView::RenderFailed,
+                    HeldIn::Process,
+                    Some("the presentation names a deferred value".to_owned()),
+                ),
+                None,
+            ),
+        ]
+        .concat();
+        assert_eq!(
+            got,
+            "  refresh: the presented file is rewritten 360s before expiry, at \
+             2026-12-11T09:54:00+00:00 (predicted from the material cached in the credential \
+             store)\n\
+             \x20 expires 2026-12-11T10:00:00+00:00 (from the declared ttl)\n\
+             \x20 refresh: the presented file is rewritten 15s before expiry, at \
+             2026-12-11T09:59:45+00:00 (predicted from the material held in this process); \
+             short-lived, so rewrites are paced by the 15s floor\n\
+             \x20 expires 2026-12-11T10:00:00+00:00 (from its JWT's exp)\n\
+             \x20 refresh: on demand: the helper fetches on each call (predicted from the \
+             material held in this process)\n\
+             \x20 expires 2026-12-11T10:00:00+00:00 (as the source reported)\n\
+             \x20 refresh: none, a snapshot: the material has no expiry: its JWT gives no usable \
+             `exp` (it is not a JWT (three dot-separated segments)) (predicted from the material \
+             held in this process)\n\
+             \x20 refresh: none, a snapshot: no presented file carries the material, and an \
+             environment variable is never rewritten (predicted from the material cached in the \
+             credential store)\n\
+             \x20 expires 2026-12-11T10:00:00+00:00 (from the declared ttl)\n\
+             \x20 refresh: not predicted: nothing holds the material yet (`explain` acquires \
+             nothing; a run or `heph auth login` does)\n\
+             \x20 refresh: not predicted: the presentation names a deferred value\n"
+        );
     }
 
     /// Board E1: only an `exec` source with neither tools nor a runner is

@@ -806,8 +806,17 @@ impl Engine {
         // `--keep-failed-sandboxes`. The log is what makes that useful, not
         // the token. Only presented: the material was
         // acquired before the run took any pool (`acquire_credentials`).
-        let (credential_mounts, _credential_teardown) = self
-            .present_credentials(rs, addr, &sandbox_dir, &credentials)
+        // An environment variable holding material that expires within the
+        // run is a snapshot, and says so once (R-I9): hence the timeout.
+        let (credential_mounts, credential_teardown) = self
+            .present_credentials(
+                rs,
+                addr,
+                &sandbox_dir,
+                &credentials,
+                log.as_ref(),
+                target.timeout.map(hplugin::driver::Timeout::duration),
+            )
             .await
             .stage(Boundary::Credentials, addr)?;
         // The log's needles, set before the run so its first byte is
@@ -818,6 +827,8 @@ impl Engine {
         // presented value can be minted from and the run can print a part
         // of; the presented values are joined in as well, should one ever be
         // presented without being registered.
+        // Which of them are which credential's: a refresh takes a value out
+        // only once nothing the run was handed holds it (R-E7).
         if let Some(log) = &log {
             let scrub = rs.scrub_for(&[addr]);
             log.set_needles(hdriver_support::redact::Needles::new(
@@ -826,7 +837,9 @@ impl Engine {
                     .flat_map(|m| m.redact.iter().map(String::as_str))
                     .chain(scrub.values()),
             ));
+            log.hold_spawn(credentials.spawn_values());
         }
+        credentials.seed_plugin_logs();
         let exec_wrapper: InteractiveWrapper = wrapper.unwrap_or_else(|| {
             Arc::new(|inner: InteractiveInner| {
                 Box::pin(async move {
@@ -985,6 +998,9 @@ impl Engine {
         let res = rx
             .await
             .map_err(|_recv_err| anyhow::anyhow!("wrapper never invoked inner"))?;
+        // A failed run names each credential whose refresh ahead failed
+        // (R-I8). The teardown, and with it the timer, ends here.
+        let res = res.map_err(|e| credential_teardown.with_refresh_hints(e, self.wall_clock.now()));
         Ok((res, terminal))
     }
 
