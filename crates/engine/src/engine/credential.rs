@@ -36,14 +36,14 @@
 //! useful, not the token.
 
 use crate::engine::Engine;
+use crate::engine::credential_claims::{PresentationClaims, check_consumer, check_uniform};
 use crate::engine::credential_presenter::{PresenterPluginMissing, PresenterRegistry};
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hbuiltins::plugincredential::{
-    CredentialDef, DRIVER_NAME, Presentation, SourceDecl, parse_declaration,
-    presenters::check_presentation_clashes, sources::parse_expiry,
+    CredentialDef, DRIVER_NAME, Presentation, SourceDecl, parse_declaration, sources::parse_expiry,
 };
 use hdriver_support::credential::is_credential;
 use hmodel::htaddr::Addr;
@@ -282,6 +282,8 @@ pub struct WalkStep {
 pub struct SourceKinds {
     /// What the source yields, known from its declaration or at acquire.
     pub yields: Yield,
+    /// The registered kind `yields` is, if exactly one fits.
+    pub kind: Option<String>,
     /// Each presenter call of its presentation, in order.
     pub presenters: Vec<PresenterKinds>,
 }
@@ -291,9 +293,9 @@ pub struct SourceKinds {
 pub struct PresenterKinds {
     /// The presenter component, `<plugin>.<local>`.
     pub component: String,
-    /// The kinds whose fields meet every field it requires; `None` when it
-    /// requires no material field, so any kind meets it.
-    pub accepts: Option<Vec<hplugin::credential::source::MaterialKind>>,
+    /// The registered kinds whose fields meet every field it requires, by
+    /// name; `None` when it requires no material field, so any kind meets it.
+    pub accepts: Option<Vec<String>>,
 }
 
 /// Why a probe skipped a source.
@@ -908,7 +910,7 @@ impl Engine {
             });
         }
 
-        check_presentation_collisions(consumer, &resolved)?;
+        check_presentation_collisions(&self.presenters, consumer, &resolved)?;
         Ok(resolved)
     }
 
@@ -1436,6 +1438,10 @@ impl Engine {
     /// is known from its declaration, against every presenter call of the
     /// presentation it uses. A target source, and any source whose kind
     /// defers its yield, is checked at acquire instead (E2).
+    ///
+    /// Then each presenter call of every presentation is checked by its
+    /// presenter (G2), and every source makes the same claims of each
+    /// presenter that asks for it ([`check_uniform`]).
     pub fn check_declared_kinds(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
         self.check_presenter_plugins(addr, def)?;
         for (index, source) in def.sources.iter().enumerate() {
@@ -1447,7 +1453,25 @@ impl Engine {
                 .with_context(|| format!("credential {addr}: source `{component}`"))?;
             self.check_source_kind(addr, def, index, source, &yields)?;
         }
-        Ok(())
+
+        let credential = addr.format();
+        let claims_of = |p: &Presentation| PresentationClaims::of(&self.presenters, &credential, p);
+        let own = def.present.as_ref().map(claims_of).transpose()?;
+        let overrides = def
+            .sources
+            .iter()
+            .map(|s| s.present.as_ref().map(claims_of).transpose())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut sources = Vec::with_capacity(def.sources.len());
+        for (source, over) in def.sources.iter().zip(&overrides) {
+            // A source with neither is refused by `presentation_for` below.
+            let Some(claims) = over.as_ref().or(own.as_ref()) else {
+                def.presentation_for(source)?;
+                continue;
+            };
+            sources.push((source.label(), claims));
+        }
+        check_uniform(&self.presenters, &sources).with_context(|| format!("credential {addr}"))
     }
 
     /// D7: every presenter a presentation of `def` calls (the credential's
@@ -1504,6 +1528,8 @@ impl Engine {
             Some((_, kind)) => kind.yields(&source.config()?)?,
             None => Yield::Deferred,
         };
+        let kinds = self.presenters.kinds();
+        let kind = yields.kind(kinds).map(str::to_string);
         let presenters = def
             .presentation_for(source)?
             .calls()?
@@ -1513,11 +1539,15 @@ impl Engine {
                 let required = needs.iter().any(|f| f.required);
                 Ok(PresenterKinds {
                     component: call.component.to_string(),
-                    accepts: required.then(|| accepted_kinds(&needs)),
+                    accepts: required.then(|| accepted_kinds(&needs, kinds)),
                 })
             })
             .collect::<anyhow::Result<_>>()?;
-        Ok(SourceKinds { yields, presenters })
+        Ok(SourceKinds {
+            yields,
+            kind,
+            presenters,
+        })
     }
 
     /// The one kind check parse and acquire share (I14, E2): `yields` against
@@ -1539,14 +1569,16 @@ impl Engine {
         for call in present.calls()? {
             let needs = self.presenter(call.component)?.requires(&call.config)?;
             if let Err(missing) = check_kind(yields, &needs) {
+                let kinds = self.presenters.kinds();
                 return Err(KindMismatch {
                     credential: addr.format(),
                     index: index + 1,
                     label: source.label(),
                     yields: yields.clone(),
+                    yields_kind: yields.kind(kinds).map(str::to_string),
                     presenter: call.component.to_string(),
                     missing,
-                    accepted: accepted_kinds(&needs),
+                    accepted: accepted_kinds(&needs, kinds),
                 }
                 .into());
             }
@@ -2171,7 +2203,7 @@ impl Engine {
                 files: files.clone(),
                 helper: helper.clone(),
             };
-            let out = self.presenter(component)?.present(&req)?;
+            let out = self.present_through(component, &req)?;
             for (name, value) in out.env {
                 // Two presenters of one credential must not silently shadow
                 // each other: the same value is no conflict.
@@ -2520,10 +2552,13 @@ fn finish_presented(
                 }
             }
         }
-        let env = presenters.get(component)?.merge(&MergeRequest {
-            dir: dir.clone(),
-            parts,
-        })?;
+        let env = presenters.get(component)?.merge(
+            presenters.reservations(),
+            &MergeRequest {
+                dir: dir.clone(),
+                parts,
+            },
+        )?;
         merged.push((component.to_string(), contributors, env));
     }
     let mut mounts: Vec<CredentialMount> = presented.into_iter().map(|p| p.mount).collect();
@@ -2831,13 +2866,15 @@ fn every_presentation(rc: &ResolvedCredential) -> impl Iterator<Item = &Presenta
 }
 
 /// Two credentials on one target presenting the same thing: one environment
-/// variable, one netrc machine, one AWS profile, or an AWS identity in the
-/// environment beside an AWS profile.
+/// variable, or what the claim rules refuse ([`check_consumer`]: one claim
+/// of one presenter, or an identity in the environment beside a presentation
+/// through the presenter that reads it).
 ///
 /// Rejected rather than resolved: silently winning either way leaves one of the
 /// two identities inoperative with nothing to see, and "which credential am I
 /// actually using?" is the question this whole feature exists to answer.
 fn check_presentation_collisions(
+    presenters: &PresenterRegistry,
     consumer: &Addr,
     resolved: &[ResolvedCredential],
 ) -> anyhow::Result<()> {
@@ -2859,13 +2896,19 @@ fn check_presentation_collisions(
         }
     }
 
-    // What the auth plugin's per-consumer documents cannot share: a netrc
-    // machine, an AWS profile, and what would shadow either.
-    let creds: Vec<(String, Vec<&Presentation>)> = resolved
+    // What presenters' per-consumer documents cannot share, as each
+    // presenter claims it.
+    let creds = resolved
         .iter()
-        .map(|rc| (rc.addr.to_string(), every_presentation(rc).collect()))
-        .collect();
-    check_presentation_clashes(&consumer.to_string(), &creds)
+        .map(|rc| {
+            let addr = rc.addr.format();
+            let claims = every_presentation(rc)
+                .map(|p| PresentationClaims::of(presenters, &addr, p))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok((addr, claims))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    check_consumer(presenters, &consumer.format(), &creds)
 }
 
 #[cfg(test)]
@@ -3073,83 +3116,13 @@ mod tests {
             "deploy".to_string(),
             Default::default(),
         );
-        assert!(
-            check_presentation_collisions(&consumer, &[mk("a", "TOKEN"), mk("b", "OTHER")]).is_ok()
-        );
-        let err = check_presentation_collisions(&consumer, &[mk("a", "TOKEN"), mk("b", "TOKEN")])
-            .expect_err("must fail");
+        let ps = builtin_presenters();
+        check_presentation_collisions(&ps, &consumer, &[mk("a", "TOKEN"), mk("b", "OTHER")])
+            .expect("two variables");
+        let err =
+            check_presentation_collisions(&ps, &consumer, &[mk("a", "TOKEN"), mk("b", "TOKEN")])
+                .expect_err("must fail");
         assert!(format!("{err:#}").contains("shadow"), "{err:#}");
-    }
-
-    fn aws_credential(name: &str, sources: &[Option<(&str, bool)>]) -> ResolvedCredential {
-        use hbuiltins::plugincredential::{Helper, Presentation};
-        let present = |p: &Option<(&str, bool)>| Presentation {
-            helper: Some(Helper {
-                dialect: Some(hbuiltins::plugincredential::Dialect::Aws),
-                profile: p.map(|(n, _)| n.to_string()),
-                default: p.is_some_and(|(_, d)| d),
-                ..Helper::default()
-            }),
-            ..Presentation::default()
-        };
-        ResolvedCredential {
-            addr: Addr::new(
-                hmodel::htpkg::PkgBuf::from("auth"),
-                name.to_string(),
-                Default::default(),
-            ),
-            def: CredentialDef {
-                sources: sources
-                    .iter()
-                    .map(|p| SourceDecl {
-                        kind: SourceKind::Env {
-                            names: vec!["X".to_string()],
-                        },
-                        when: None,
-                        credentials: vec![],
-                        present: Some(present(p)),
-                        hint: None,
-                    })
-                    .collect(),
-                present: None,
-                ttl: None,
-            },
-            deferred: vec![],
-        }
-    }
-
-    /// Two AWS credentials on one target are fine as two profiles, and refused
-    /// as one — whichever source of each would win here, since a clash only a
-    /// laptop's source hits must fail in CI too.
-    #[test]
-    fn two_credentials_claiming_one_aws_profile_are_refused() {
-        let consumer = Addr::new(
-            hmodel::htpkg::PkgBuf::from("svc"),
-            "deploy".to_string(),
-            Default::default(),
-        );
-        let ecr = aws_credential("ecr", &[Some(("ecr", false)), Some(("ecr", false))]);
-        let env = aws_credential("env", &[None]);
-        check_presentation_collisions(&consumer, &[ecr, env]).expect("a profile and [default]");
-
-        // The clash is on the second source only.
-        let a = aws_credential("a", &[Some(("x", false)), Some(("shared", false))]);
-        let b = aws_credential("b", &[Some(("shared", false))]);
-        let err = check_presentation_collisions(&consumer, &[a, b])
-            .expect_err("one profile, two accounts");
-        assert!(
-            format!("{err:#}").contains("AWS profile `shared`"),
-            "{err:#}"
-        );
-
-        // `default = True` claims `[default]` beside its own name.
-        let a = aws_credential("a", &[Some(("x", true))]);
-        let b = aws_credential("b", &[None]);
-        let err = check_presentation_collisions(&consumer, &[a, b]).expect_err("two defaults");
-        assert!(
-            format!("{err:#}").contains("both present as `[default]`"),
-            "{err:#}"
-        );
     }
 
     /// A credential presenting `var` through its `env`, and nothing else.
@@ -3172,57 +3145,14 @@ mod tests {
         }
     }
 
-    /// An AWS identity in the environment is `[default]`, and it may share a
-    /// target with no other AWS credential: SDKs read `AWS_ROLE_ARN` before any
-    /// profile, so `aws --profile ecr` beside it would assume its role.
-    #[test]
-    fn an_aws_identity_in_the_environment_shares_a_target_with_no_aws_profile() {
-        let consumer = Addr::new(
-            hmodel::htpkg::PkgBuf::from("svc"),
-            "deploy".to_string(),
-            Default::default(),
-        );
-        for creds in [
-            [
-                env_credential("web", "AWS_ROLE_ARN"),
-                aws_credential("ecr", &[Some(("ecr", false))]),
-            ],
-            [
-                aws_credential("ecr", &[Some(("ecr", false))]),
-                env_credential("web", "AWS_ROLE_ARN"),
-            ],
-        ] {
-            let err = check_presentation_collisions(&consumer, &creds)
-                .expect_err("an env role beside a named profile");
-            let msg = format!("{err:#}");
-            assert!(msg.contains("//auth:web presents `AWS_ROLE_ARN`"), "{msg}");
-            assert!(msg.contains("//auth:ecr"), "{msg}");
-            assert!(msg.contains("`profile = …` on each"), "{msg}");
-        }
-
-        // Beside a `[default]` callback, both are `[default]`.
-        let err = check_presentation_collisions(
-            &consumer,
-            &[
-                env_credential("keys", "AWS_ACCESS_KEY_ID"),
-                aws_credential("cb", &[None]),
-            ],
-        )
-        .expect_err("two `[default]`s");
-        assert!(
-            format!("{err:#}").contains("both present as `[default]`"),
-            "{err:#}"
-        );
-
-        // Beside a credential that is not AWS at all, nothing clashes.
-        check_presentation_collisions(
-            &consumer,
-            &[
-                env_credential("web", "AWS_ROLE_ARN"),
-                env_credential("gh", "GH_TOKEN"),
-            ],
-        )
-        .expect("not an AWS credential");
+    /// The auth plugin's presenters alone, which the collision tests present
+    /// through.
+    fn builtin_presenters() -> PresenterRegistry {
+        PresenterRegistry::with_plugins([(
+            "auth",
+            hbuiltins::plugincredential::presenters::presenters(),
+        )])
+        .expect("register the auth presenters")
     }
 
     /// The presenters of the auth plugin and of the aws plugin, whose merge
@@ -3512,11 +3442,11 @@ mod tests {
             });
             rc
         };
-        check_presentation_collisions(&consumer, &[netrc("a", &["a.x"]), netrc("b", &["b.x"])])
-            .expect("two machines");
-        let err =
-            check_presentation_collisions(&consumer, &[netrc("a", &["a.x"]), netrc("b", &["A.X"])])
-                .expect_err("one machine");
+        let ps = builtin_presenters();
+        let check =
+            |creds: &[ResolvedCredential]| check_presentation_collisions(&ps, &consumer, creds);
+        check(&[netrc("a", &["a.x"]), netrc("b", &["b.x"])]).expect("two machines");
+        let err = check(&[netrc("a", &["a.x"]), netrc("b", &["A.X"])]).expect_err("one machine");
         assert!(
             format!("{err:#}").contains(
                 "//app:use declares both //auth:a and //auth:b, and both present the netrc \
@@ -3524,13 +3454,14 @@ mod tests {
             ),
             "{err:#}"
         );
-        let err = check_presentation_collisions(
-            &consumer,
-            &[env_credential("own", NETRC_ENV), netrc("b", &["b.x"])],
-        )
-        .expect_err("NETRC beside a merged netrc");
+        let err = check(&[env_credential("own", NETRC_ENV), netrc("b", &["b.x"])])
+            .expect_err("NETRC beside a merged netrc");
         assert!(
-            format!("{err:#}").contains("//auth:own presents `NETRC` itself"),
+            format!("{err:#}").contains(
+                "//app:use declares both //auth:own and //auth:b, and //auth:own presents \
+                 `NETRC` itself beside //auth:b's presentation through `auth.netrc`: it would \
+                 shadow the netrc heph merges"
+            ),
             "{err:#}"
         );
     }
