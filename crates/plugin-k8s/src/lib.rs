@@ -8,7 +8,8 @@
 
 use hplugin::credential::kit::{accepts, json_line, require, rfc3339};
 use hplugin::credential::{
-    CredentialPresenter, PresentRequest, PresenterDecl, Rendered, RespondRequest,
+    CheckRequest, Claim, CredentialPresenter, PresentRequest, PresenterDecl, Rendered,
+    RespondRequest,
 };
 use std::sync::Arc;
 
@@ -41,6 +42,25 @@ impl CredentialPresenter for Kubernetes {
             responds: true,
             ..PresenterDecl::default()
         }
+    }
+
+    /// It writes no document of its own, so nothing calls back into heph
+    /// unless the presentation's own `files` or `env` place the callback.
+    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        if !req
+            .files
+            .values()
+            .chain(req.env.values())
+            .any(|t| t.contains("${helper:command}"))
+        {
+            anyhow::bail!(
+                "a `kubernetes` helper writes no document of its own, so nothing calls back \
+                 into heph unless the kubeconfig you present places it — put \
+                 `${{helper:command}}` and `${{helper:args}}` in the `exec` stanza of the \
+                 user you present"
+            );
+        }
+        Ok(Vec::new())
     }
 
     fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {

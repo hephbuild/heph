@@ -10,7 +10,8 @@ use hplugin::credential::kit::{
     strings,
 };
 use hplugin::credential::{
-    CredentialPresenter, PresentRequest, PresenterDecl, Rendered, RespondRequest,
+    CheckRequest, Claim, CredentialPresenter, PresentRequest, PresenterDecl, Rendered,
+    RespondRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,6 +29,17 @@ const GCP_ADC_FILE: &str = "gcp-adc.json";
 
 /// The material spellings accepted, first present wins.
 const GCP_TOKEN: &[&str] = &["id_token", "token", "value"];
+
+/// Variables that pick the project, region or zone a Google tool works on:
+/// content, not material (E7), so no presenter may present one and a
+/// consumer sets them as ordinary hashed inputs.
+const GCP_CONTENT_SELECTORS: &[&str] = &[
+    "CLOUDSDK_CORE_PROJECT",
+    "CLOUDSDK_COMPUTE_REGION",
+    "CLOUDSDK_COMPUTE_ZONE",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+];
 
 /// The helper fields this presenter reads (the auth plugin's `helper`
 /// presentation). Unknown keys are ignored.
@@ -57,8 +69,22 @@ impl CredentialPresenter for Gcp {
             files: strings(&[GCP_ADC_FILE]),
             accepts: vec![accepts("token", GCP_TOKEN, true)],
             responds: true,
+            content_selectors: strings(GCP_CONTENT_SELECTORS),
             ..PresenterDecl::default()
         }
+    }
+
+    /// The document names the pool provider the token is presented for, so
+    /// a presentation without one cannot be rendered.
+    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        let cfg: GcpConfig = decode_config(PLUGIN, &req.config)?;
+        if cfg.audience.is_none() {
+            anyhow::bail!(
+                "the gcp credential helper needs an `audience` — the workload-identity pool \
+                 provider this token is presented for"
+            );
+        }
+        Ok(Vec::new())
     }
 
     fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
