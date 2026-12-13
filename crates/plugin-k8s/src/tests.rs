@@ -1,5 +1,6 @@
 use super::*;
-use hplugin::credential::kit::testing::{json, material, present_req, respond};
+use hplugin::credential::Reservations;
+use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
 
 #[test]
 fn kubernetes_speaks_the_exec_credential_object() {
@@ -23,11 +24,40 @@ fn the_declaration_and_a_render_pass_the_host_check() {
         let component = format!("{PLUGIN}.{}", p.name());
         assert_eq!(component, "k8s.kubernetes");
         let decl = p.declaration();
-        hplugin::credential::check_declaration(&component, &decl).expect("declaration");
+        let res = Reservations::of([(component.as_str(), &decl)]).expect("reservations");
+        hplugin::credential::check_declaration(&component, &decl, &res).expect("declaration");
         assert!(decl.responds);
         let rendered = p
             .present(&present_req("//auth:c", serde_json::json!({}), &m))
             .expect("present");
-        hplugin::credential::check_rendered(&component, &decl, &rendered).expect("in bounds");
+        hplugin::credential::check_rendered(&component, &decl, &res, &rendered).expect("in bounds");
+    }
+}
+
+/// The presenter writes no document, so a presentation that places the
+/// callback nowhere is inert and refused at parse; `${helper:command}` in a
+/// presented file or variable is enough.
+#[test]
+fn the_check_needs_the_callback_placed() {
+    let cfg = serde_json::json!({});
+    let err = testing::check(
+        &Kubernetes,
+        cfg.clone(),
+        &[],
+        &[("kubeconfig", "users: []")],
+    )
+    .expect_err("no callback");
+    assert!(
+        format!("{err:#}").contains("put `${helper:command}` and `${helper:args}`"),
+        "{err:#}"
+    );
+    let placed = "command: ${helper:command}\nargs: ${helper:args}";
+    for (env, files) in [
+        (vec![], vec![("kubeconfig", placed)]),
+        (vec![("KUBE_EXEC", placed)], vec![]),
+    ] {
+        let claims =
+            testing::check(&Kubernetes, cfg.clone(), &env, &files).expect("callback placed");
+        assert!(claims.is_empty());
     }
 }

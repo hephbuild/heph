@@ -297,7 +297,7 @@ pub fn json_line(doc: &serde_json::Value) -> Vec<u8> {
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
     use super::super::CredentialPresenter;
-    use super::super::{HelperCall, Material, PresentRequest, RespondRequest};
+    use super::super::{CheckRequest, Claim, HelperCall, Material, PresentRequest, RespondRequest};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -364,5 +364,27 @@ pub mod testing {
             files: BTreeMap::new(),
             helper: Some(call()),
         }
+    }
+
+    /// The parse-time check of one presentation of `//auth:c` with this
+    /// presenter config, beside these `env` and `files` templates.
+    pub fn check(
+        p: &dyn CredentialPresenter,
+        config: serde_json::Value,
+        env: &[(&str, &str)],
+        files: &[(&str, &str)],
+    ) -> anyhow::Result<Vec<Claim>> {
+        let owned = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        p.check(&CheckRequest {
+            credential: "//auth:c".to_string(),
+            config,
+            env: owned(env),
+            files: owned(files),
+        })
     }
 }
