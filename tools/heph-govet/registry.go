@@ -1,19 +1,29 @@
 package main
 
 import (
+	"slices"
+
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/suite/vet"
 
-	// Off-by-default vet passes (as in `go vet` / golangci): opt-in via
-	// `linters.settings.govet.enable` / `enable-all`. These are the only passes
-	// named here — the default-on set comes from `vet.Suite`, see govetAll.
+	// The vet passes outside `go vet`'s suite that golangci's govet knows:
+	// `inline` (on by default there) and the opt-in rest, via
+	// `linters.settings.govet.enable` / `enable-all`. The suite itself comes
+	// from `vet.Suite`, see govetAll.
+	"golang.org/x/tools/go/analysis/passes/atomicalign"
+	"golang.org/x/tools/go/analysis/passes/deepequalerrors"
 	"golang.org/x/tools/go/analysis/passes/fieldalignment"
+	"golang.org/x/tools/go/analysis/passes/findcall"
+	"golang.org/x/tools/go/analysis/passes/httpmux"
+	"golang.org/x/tools/go/analysis/passes/inline"
 	"golang.org/x/tools/go/analysis/passes/nilness"
+	"golang.org/x/tools/go/analysis/passes/reflectvaluecompare"
 	"golang.org/x/tools/go/analysis/passes/shadow"
 	"golang.org/x/tools/go/analysis/passes/sortslice"
 	"golang.org/x/tools/go/analysis/passes/unusedwrite"
 
 	"honnef.co/go/tools/analysis/lint"
+	"honnef.co/go/tools/quickfix"
 	"honnef.co/go/tools/simple"
 	"honnef.co/go/tools/staticcheck"
 	"honnef.co/go/tools/stylecheck"
@@ -30,14 +40,22 @@ import (
 // like gofmt/gofumpt/goimports) or that need whole-program analysis (`unused`)
 // cannot run in the per-package unitchecker model and are intentionally absent —
 // see the package doc in main.go.
-func registry(cfg golangciConfig) map[string][]*analysis.Analyzer {
+func registry(cfg golangciConfig) (map[string][]*analysis.Analyzer, error) {
 	s := cfg.Linters.Settings
-	return map[string][]*analysis.Analyzer{
-		"govet":       resolveGovet(s.Govet),
-		"staticcheck": filterChecks(honnefAnalyzers(staticcheck.Analyzers), s.Staticcheck.Checks),
-		"gosimple":    filterChecks(honnefAnalyzers(simple.Analyzers), s.Gosimple.Checks),
-		"stylecheck":  filterChecks(honnefAnalyzers(stylecheck.Analyzers), s.Stylecheck.Checks),
+	govet, err := resolveGovet(s.Govet)
+	if err != nil {
+		return nil, err
 	}
+	return map[string][]*analysis.Analyzer{
+		"govet": govet,
+		// golangci v2's `staticcheck` is every honnef check — SA, ST, S and QF —
+		// selected by the one `settings.staticcheck.checks` list.
+		"staticcheck": filterChecks(honnefAnalyzers(slices.Concat(
+			staticcheck.Analyzers, stylecheck.Analyzers, simple.Analyzers, quickfix.Analyzers,
+		)), s.Staticcheck.Checks),
+		// No `gosimple`/`stylecheck`: golangci v2 removed both names, and a
+		// config that still uses them is refused as v1 (refuseV1).
+	}, nil
 }
 
 // govetEntry is a vet analyzer plus whether it belongs to the default `govet`
@@ -62,31 +80,44 @@ type govetEntry struct {
 // Selection and settings are keyed by analyzer *name* (see resolveGovet), so a
 // suite that grows upstream needs no change here — a `.golangci.yml` naming a
 // new analyzer just starts working.
+//
+// golangci's govet adds one analyzer to its default set that `go vet` does not
+// run, `inline` (calls to `//go:fix inline` functions), and knows more opt-in
+// ones than `go vet`'s extras; both are listed here so a config written for
+// golangci selects the same analyzers. (golangci's default lacks scannererr and
+// sqlrowserr, which its x/tools predates; heph-govet keeps them, as `go vet`
+// does.)
 func govetAll() []govetEntry {
+	// On by default in golangci's govet, though not in `go vet`.
+	extraOn := []*analysis.Analyzer{inline.Analyzer}
 	// Off by default, as in `go vet` and golangci: noisy or expensive enough
 	// that an always-on set is the wrong default. The upstream suite omits
-	// fieldalignment by name for exactly that reason.
+	// fieldalignment by name for exactly that reason. golangci's `enable-all`
+	// turns every one of them on, findcall included.
 	off := []*analysis.Analyzer{
 		shadow.Analyzer, fieldalignment.Analyzer, nilness.Analyzer,
-		sortslice.Analyzer, unusedwrite.Analyzer,
+		sortslice.Analyzer, unusedwrite.Analyzer, atomicalign.Analyzer,
+		deepequalerrors.Analyzer, findcall.Analyzer, httpmux.Analyzer,
+		reflectvaluecompare.Analyzer,
 	}
-	out := make([]govetEntry, 0, len(vet.Suite)+len(off))
-	inSuite := make(map[string]bool, len(vet.Suite))
-	for _, a := range vet.Suite {
-		out = append(out, govetEntry{a, true})
-		inSuite[a.Name] = true
-	}
-	for _, a := range off {
-		// Upstream can promote one of these into the suite — hostport and
-		// waitgroup arrived in `go vet` exactly that way. Appending it anyway
-		// would shadow the default-on entry, because resolveGovet keys by name
-		// and takes the last one it sees: a `go vet` default would silently
-		// switch itself off on an x/tools bump. The suite wins.
-		if inSuite[a.Name] {
-			continue
+	out := make([]govetEntry, 0, len(vet.Suite)+len(extraOn)+len(off))
+	seen := make(map[string]bool, cap(out))
+	add := func(as []*analysis.Analyzer, defaultOn bool) {
+		for _, a := range as {
+			// Upstream can promote an extra into the suite — hostport and
+			// waitgroup arrived in `go vet` exactly that way. Listing it twice
+			// would run it twice, or, were it the off entry that won, switch a
+			// `go vet` default off on an x/tools bump. The first entry wins.
+			if seen[a.Name] {
+				continue
+			}
+			seen[a.Name] = true
+			out = append(out, govetEntry{a, defaultOn})
 		}
-		out = append(out, govetEntry{a, false})
 	}
+	add(vet.Suite, true)
+	add(extraOn, true)
+	add(off, false)
 	return out
 }
 
@@ -100,8 +131,10 @@ func honnefAnalyzers(in []*lint.Analyzer) []*analysis.Analyzer {
 	return out
 }
 
-// defaultStandard is golangci-lint's `default: standard` linter group.
-var defaultStandard = []string{"govet"}
+// defaultStandard is golangci-lint's `default: standard` linter group, less the
+// members heph-govet does not run: upstream's group is errcheck, govet,
+// ineffassign, staticcheck and unused.
+var defaultStandard = []string{"govet", "staticcheck"}
 
 // defaultAll is every linter known to this binary.
 func defaultAll(r map[string][]*analysis.Analyzer) []string {
