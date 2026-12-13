@@ -10,7 +10,8 @@ use hplugin::credential::kit::{
     accepts, decode_config, exact, is_write, json_line, path_string, require, strings,
 };
 use hplugin::credential::{
-    CredentialPresenter, PresentRequest, PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
+    CheckRequest, Claim, CredentialPresenter, PresentRequest, PresenterDecl, Rendered,
+    RespondRequest, UnmatchedRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -78,8 +79,21 @@ impl CredentialPresenter for Docker {
             ],
             responds: true,
             reads_request: true,
+            owned_names: strings(&[DOCKER_SUBDIR]),
             ..PresenterDecl::default()
         }
+    }
+
+    /// A credHelpers map with no registry authenticates nothing.
+    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
+        if cfg.registries.is_empty() {
+            anyhow::bail!(
+                "the docker credential helper needs at least one entry in `registries` — a \
+                 credHelpers map with no entries authenticates nothing"
+            );
+        }
+        Ok(Vec::new())
     }
 
     fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {

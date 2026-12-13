@@ -1,6 +1,6 @@
 use super::*;
-use hplugin::credential::kit::testing::{json, material, present_req, respond};
-use hplugin::credential::{check_declaration, check_rendered};
+use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
+use hplugin::credential::{Reservations, check_declaration, check_rendered};
 
 fn docker_cfg(registries: &[&str]) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "dialect": "Docker", "registries": registries }))
@@ -121,8 +121,10 @@ fn the_declaration_and_a_render_pass_the_host_check() {
     for p in &ps {
         let component = format!("oci.{}", p.name());
         assert_eq!(component, COMPONENT);
-        check_declaration(&component, &p.declaration()).expect("declaration");
-        assert!(p.declaration().responds);
+        let decl = p.declaration();
+        let res = Reservations::of([(component.as_str(), &decl)]).expect("reservations");
+        check_declaration(&component, &decl, &res).expect("declaration");
+        assert!(decl.responds);
         let rendered = p
             .present(&present_req(
                 "//auth:c",
@@ -130,6 +132,41 @@ fn the_declaration_and_a_render_pass_the_host_check() {
                 &material(&[("token", "t")], None),
             ))
             .expect("present");
-        check_rendered(&component, &p.declaration(), &rendered).expect("in bounds");
+        check_rendered(&component, &decl, &res, &rendered).expect("in bounds");
     }
+}
+
+/// The `docker` subdirectory is the presenter's own: another presenter
+/// naming it, in any case, is refused at registration.
+#[test]
+fn the_docker_subdirectory_is_owned() {
+    let decl = Docker.declaration();
+    let other = PresenterDecl {
+        files: vec!["DOCKER".to_string()],
+        ..PresenterDecl::default()
+    };
+    let res = Reservations::of([(COMPONENT, &decl), ("x.other", &other)]).expect("reservations");
+    check_declaration(COMPONENT, &decl, &res).expect("its own subdirectory");
+    let err = check_declaration("x.other", &other, &res).expect_err("another's file `DOCKER`");
+    assert!(format!("{err:#}").contains(COMPONENT), "{err:#}");
+}
+
+/// A presentation with no registry is refused at parse; one with a registry
+/// claims nothing.
+#[test]
+fn the_check_needs_a_registry() {
+    let err = testing::check(&Docker, serde_json::json!({"registries": []}), &[], &[])
+        .expect_err("no registry");
+    assert!(
+        format!("{err:#}").contains("at least one entry in `registries`"),
+        "{err:#}"
+    );
+    let claims = testing::check(
+        &Docker,
+        serde_json::json!({"registries": ["ghcr.io"]}),
+        &[],
+        &[],
+    )
+    .expect("a registry");
+    assert!(claims.is_empty());
 }

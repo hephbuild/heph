@@ -1,5 +1,6 @@
 use super::*;
-use hplugin::credential::kit::testing::{json, material, present_req, respond};
+use hplugin::credential::Reservations;
+use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
 
 #[test]
 fn gcp_speaks_the_executable_sourced_contract() {
@@ -26,11 +27,46 @@ fn the_declaration_and_a_render_pass_the_host_check() {
     for p in presenters() {
         assert_eq!(p.name(), PLUGIN, "the plugin's unnamed component");
         let decl = p.declaration();
-        hplugin::credential::check_declaration(PLUGIN, &decl).expect("declaration");
+        let res = Reservations::of([(PLUGIN, &decl)]).expect("reservations");
+        hplugin::credential::check_declaration(PLUGIN, &decl, &res).expect("declaration");
         assert!(decl.responds);
         let rendered = p
             .present(&present_req("//auth:c", cfg.clone(), &m))
             .expect("present");
-        hplugin::credential::check_rendered(PLUGIN, &decl, &rendered).expect("in bounds");
+        hplugin::credential::check_rendered(PLUGIN, &decl, &res, &rendered).expect("in bounds");
     }
+}
+
+/// E7: the project, region and zone variables select content. With the gcp
+/// presenter registered, no presenter may declare one, in any case.
+#[test]
+fn the_project_variables_are_content_selectors() {
+    let gcp = Gcp.declaration();
+    for sel in GCP_CONTENT_SELECTORS {
+        let lower = sel.to_ascii_lowercase();
+        let other = PresenterDecl {
+            env: hplugin::credential::kit::exact(&[lower.as_str()]),
+            ..PresenterDecl::default()
+        };
+        let res = Reservations::of([(PLUGIN, &gcp), ("x.other", &other)]).expect("reservations");
+        let err = hplugin::credential::check_declaration("x.other", &other, &res)
+            .expect_err("a content selector");
+        assert!(
+            format!("{err:#}").contains("selects content"),
+            "{sel}: {err:#}"
+        );
+    }
+}
+
+/// A presentation with no `audience` is refused at parse.
+#[test]
+fn the_check_needs_an_audience() {
+    let err = testing::check(&Gcp, serde_json::json!({}), &[], &[]).expect_err("no audience");
+    assert!(
+        format!("{err:#}").contains("needs an `audience`"),
+        "{err:#}"
+    );
+    let claims = testing::check(&Gcp, serde_json::json!({"audience": "aud"}), &[], &[])
+        .expect("an audience");
+    assert!(claims.is_empty());
 }
