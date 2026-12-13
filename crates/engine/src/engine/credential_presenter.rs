@@ -17,8 +17,9 @@
 use crate::engine::credential_store::write_private_file;
 use anyhow::Context as _;
 use hplugin::credential::{
-    AcceptedField, CredentialPresenter, MergeRequest, Merged, PresentRequest, PresenterDecl,
-    Rendered, RespondRequest, check_declaration, check_merged, check_rendered, guarded,
+    AcceptedField, CheckRequest, Claim, CredentialPresenter, MergeRequest, Merged, PresentRequest,
+    PresenterDecl, Rendered, Reservations, RespondRequest, check_declaration, check_merged,
+    check_rendered, guarded,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -131,14 +132,24 @@ impl RegisteredPresenter {
         guarded(&self.component, || self.presenter.requires(config))
     }
 
+    /// Check one presenter call of a declaration at parse and return what it
+    /// claims of the presenter on a consumer: guarded `check`.
+    pub fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        guarded(&self.component, || self.presenter.check(req))
+    }
+
     /// Render one credential's presentation and write it: guarded `present`,
-    /// then [`check_rendered`], then files at `0600` under `req.dir` (or the
-    /// declared `subdir`), then shims into [`SHIM_DIR`] calling back
-    /// `req.helper`. Nothing is written when the check refuses.
-    pub fn present(&self, req: &PresentRequest) -> anyhow::Result<PresentedCall> {
+    /// then [`check_rendered`] against `res`, then files at `0600` under
+    /// `req.dir` (or the declared `subdir`), then shims into [`SHIM_DIR`]
+    /// calling back `req.helper`. Nothing is written when the check refuses.
+    pub fn present(
+        &self,
+        res: &Reservations,
+        req: &PresentRequest,
+    ) -> anyhow::Result<PresentedCall> {
         let component = self.component.as_str();
         let rendered: Rendered = guarded(component, || self.presenter.present(req))?;
-        check_rendered(component, &self.decl, &rendered)?;
+        check_rendered(component, &self.decl, res, &rendered)?;
 
         let mut out = PresentedCall {
             env: rendered.env,
@@ -186,12 +197,16 @@ impl RegisteredPresenter {
 
     /// Merge every part one consumer's credentials rendered for this
     /// presenter and write the result into `req.dir`: guarded `merge`, then
-    /// [`check_merged`], then the files at `0600`. Returns the environment
-    /// every contributing credential carries.
-    pub fn merge(&self, req: &MergeRequest) -> anyhow::Result<BTreeMap<String, String>> {
+    /// [`check_merged`] against `res`, then the files at `0600`. Returns the
+    /// environment every contributing credential carries.
+    pub fn merge(
+        &self,
+        res: &Reservations,
+        req: &MergeRequest,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
         let component = self.component.as_str();
         let merged: Merged = guarded(component, || self.presenter.merge(req))?;
-        check_merged(component, &self.decl, &merged)?;
+        check_merged(component, &self.decl, res, &merged)?;
         for (name, body) in &merged.files {
             write_private_file(&req.dir.join(name), body)
                 .with_context(|| format!("write `{name}`, merged by `{component}`"))?;
@@ -211,24 +226,38 @@ impl RegisteredPresenter {
     }
 }
 
-/// Every presenter the registered plugins provide, by component.
+/// Every presenter the registered plugins provide, by component, and the
+/// reservations their declarations make together.
 #[derive(Debug, Default)]
 pub struct PresenterRegistry {
     by_name: HashMap<String, Arc<RegisteredPresenter>>,
+    res: Reservations,
+}
+
+/// One plugin's presenters, named and checked, and the reservations the
+/// registry holds once they are in: what [`PresenterRegistry::prepare`]
+/// returns and [`PresenterRegistry::insert`] takes.
+#[derive(Debug)]
+pub(crate) struct PreparedPresenters {
+    presenters: Vec<RegisteredPresenter>,
+    res: Reservations,
 }
 
 impl PresenterRegistry {
     /// Name and check one plugin's presenters without registering any: each
-    /// becomes `<plugin>.<local>` via `resolve`, its declaration is read once
-    /// and checked, and a name taken twice (in this plugin or already
-    /// registered) is refused.
+    /// becomes `<plugin>.<local>` via `resolve`, its declaration is read once,
+    /// a name taken twice (in this plugin or already registered) is refused,
+    /// its reservations are added to the registry's, and every declaration —
+    /// the registered ones included — is checked against the result, so the
+    /// outcome does not depend on the order plugins register in.
     pub(crate) fn prepare(
         &self,
         plugin: &str,
         presenters: Vec<Arc<dyn CredentialPresenter>>,
         resolve: impl Fn(&str) -> anyhow::Result<String>,
-    ) -> anyhow::Result<Vec<RegisteredPresenter>> {
+    ) -> anyhow::Result<PreparedPresenters> {
         let mut out: Vec<RegisteredPresenter> = Vec::with_capacity(presenters.len());
+        let mut res = self.res.clone();
         for presenter in presenters {
             let component = resolve(presenter.name())?;
             if out.iter().any(|p| p.component == component) || self.by_name.contains_key(&component)
@@ -239,21 +268,42 @@ impl PresenterRegistry {
                 );
             }
             let decl = guarded(&component, || Ok(presenter.declaration()))?;
-            check_declaration(&component, &decl)?;
+            res.add(&component, &decl)?;
             out.push(RegisteredPresenter {
                 component,
                 presenter,
                 decl,
             });
         }
-        Ok(out)
+        if !out.is_empty() {
+            for p in out.iter().chain(self.by_name.values().map(AsRef::as_ref)) {
+                check_declaration(&p.component, &p.decl, &res)?;
+            }
+        }
+        Ok(PreparedPresenters {
+            presenters: out,
+            res,
+        })
     }
 
     /// Register what [`prepare`](Self::prepare) returned.
-    pub(crate) fn insert(&mut self, prepared: Vec<RegisteredPresenter>) {
-        for p in prepared {
+    pub(crate) fn insert(&mut self, prepared: PreparedPresenters) {
+        let PreparedPresenters { presenters, res } = prepared;
+        for p in presenters {
             self.by_name.insert(p.component.clone(), Arc::new(p));
         }
+        self.res = res;
+    }
+
+    /// The reservations every registered declaration makes together, which
+    /// every render and merge is checked against.
+    pub fn reservations(&self) -> &Reservations {
+        &self.res
+    }
+
+    /// Every registered material kind, sorted by name.
+    pub fn kinds(&self) -> &[hplugin::credential::source::MaterialKindDecl] {
+        self.res.kinds()
     }
 
     /// The presenter registered as `component`.
@@ -310,7 +360,8 @@ impl crate::engine::Engine {
         component: &str,
         req: &PresentRequest,
     ) -> anyhow::Result<PresentedCall> {
-        self.presenter(component)?.present(req)
+        self.presenter(component)?
+            .present(self.presenters.reservations(), req)
     }
 }
 
