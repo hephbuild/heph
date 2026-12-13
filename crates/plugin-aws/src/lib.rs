@@ -12,9 +12,10 @@ use hplugin::credential::kit::{
     RenderCtx, accepts, decode_config, exact, helper_call, json_line, path_string, render, require,
     rfc3339, shell_join, strings, template_requires,
 };
+use hplugin::credential::source::MaterialKindDecl;
 use hplugin::credential::{
-    AcceptedField, ConfigSection, CredentialPresenter, MergeRequest, Merged, PresentRequest,
-    PresenterDecl, Rendered, RespondRequest,
+    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, EnvClaim, MergeRequest,
+    Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -89,9 +90,9 @@ impl AwsConfig {
     }
 }
 
-/// A profile name as it may appear in a `[profile <name>]` header. The auth
-/// plugin checks the declaration with the same rule; this is the check where
-/// the name becomes a header, since nothing else stops it closing one.
+/// A profile name as it may appear in a `[profile <name>]` header. The parse
+/// check ([`validate_profile_name`]) applies the same rule; this is the check
+/// where the name becomes a header, since nothing else stops it closing one.
 fn check_profile_header(name: &str) -> anyhow::Result<()> {
     if name.is_empty()
         || !name
@@ -104,6 +105,77 @@ fn check_profile_header(name: &str) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// A `profile` as declared: [`check_profile_header`]'s rule, and not
+/// `default`, because `[profile default]` and `[default]` are two spellings
+/// SDKs disagree about; the credential means `[default]`, which is what
+/// leaving `profile` out (or `default = True`) says.
+fn validate_profile_name(name: &str) -> anyhow::Result<()> {
+    check_profile_header(name)?;
+    if name == AWS_DEFAULT_PROFILE {
+        anyhow::bail!(
+            "AWS profile name `default`: leave `profile` out to present the credential as \
+             `[default]`, or pass `default = True` beside a named profile"
+        );
+    }
+    Ok(())
+}
+
+/// A web-identity session name, as STS accepts it: 2 to 64 ASCII letters,
+/// digits and `_+=,.@-`. Checked on the declaration, so a bad one is reported
+/// where it was written rather than by `AssumeRoleWithWebIdentity` inside a
+/// target.
+fn validate_session_name(name: &str) -> anyhow::Result<()> {
+    let ok = (2..=64).contains(&name.len())
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '=' | ',' | '.' | '@' | '-')
+        });
+    if !ok {
+        anyhow::bail!(
+            "the aws helper's `session_name` {name:?} must be 2 to 64 letters, digits or \
+             `_+=,.@-` — STS refuses any other role session name"
+        );
+    }
+    Ok(())
+}
+
+/// The variables through which an AWS SDK picks an identity, or the files it
+/// finds one in.
+///
+/// A presentation whose `env` sets one presents an AWS identity as surely as
+/// this presenter does, and it counts as `[default]`: SDKs read
+/// `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` before any profile, so
+/// `aws --profile ecr` beside one still assumes the variables' role.
+pub const AWS_IDENTITY_ENV: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+];
+
+/// Variables that pick the region an AWS tool works in: content, not
+/// material (E7), so no presenter may present one and a consumer sets them
+/// as ordinary hashed inputs.
+const AWS_CONTENT_SELECTORS: &[&str] = &["AWS_REGION", "AWS_DEFAULT_REGION"];
+
+/// The material kind this plugin defines: an access key pair, and the
+/// session token of temporary credentials.
+pub const AWS_KIND: &str = "aws";
+
+/// The claim of one AWS config section: two credentials of one consumer may
+/// not present one.
+fn profile_claim(name: &str) -> Claim {
+    Claim {
+        key: name.to_string(),
+        label: name.to_string(),
+        clash: aws_profile_clash(name),
+    }
 }
 
 /// The AWS credential-process contract, or a web identity: one section of
@@ -159,8 +231,62 @@ impl CredentialPresenter for Aws {
                 accepts("session_token", AWS_SESSION_TOKEN, false),
             ],
             responds: true,
+            kinds: vec![MaterialKindDecl::new(
+                AWS_KIND,
+                &["access_key_id", "secret_access_key"],
+                &["session_token"],
+            )],
+            content_selectors: strings(AWS_CONTENT_SELECTORS),
+            // A target reaches whichever profile the winning source
+            // presented, so every source presents the same ones.
+            uniform_claims: true,
+            env_claim: Some(EnvClaim {
+                names: strings(AWS_IDENTITY_ENV),
+                claim: Some(profile_claim(AWS_DEFAULT_PROFILE)),
+                why: "an AWS SDK reads it before (or instead of) any section of the AWS config \
+                      heph generates, so a tool selecting a profile would still use the \
+                      variable's identity. Present every AWS credential of a target as a named \
+                      profile — `profile = …` on each — rather than through AWS_* variables"
+                    .to_string(),
+            }),
             ..PresenterDecl::default()
         }
+    }
+
+    /// The declaration's own rules, and the AWS config sections it claims:
+    /// its `profile` (or `[default]`), plus `[default]` with `default`.
+    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        let cfg: AwsConfig = decode_config(PLUGIN, &req.config)?;
+        if let Some(name) = &cfg.profile {
+            validate_profile_name(name)?;
+        } else if cfg.default {
+            anyhow::bail!(
+                "the aws helper's `default = True` needs a `profile`: without one the credential \
+                 is already presented as `[default]`"
+            );
+        }
+        if let Some(session) = &cfg.session_name {
+            if cfg.role.is_none() {
+                anyhow::bail!(
+                    "the aws helper's `session_name` names a web-identity session, so it needs a \
+                     `role`"
+                );
+            }
+            validate_session_name(session)?;
+        }
+        if cfg.role.is_some() && !req.files.contains_key(AWS_WEB_IDENTITY_TOKEN_FILE) {
+            anyhow::bail!(
+                "an aws web-identity helper (`role`) reads its token from the presented file \
+                 `{AWS_WEB_IDENTITY_TOKEN_FILE}` — add `files = {{\"{AWS_WEB_IDENTITY_TOKEN_FILE}\": \
+                 \"${{id_token}}\"}}`, or use `heph.auth.aws_web_identity`"
+            );
+        }
+        Ok(cfg
+            .aws_profiles()
+            .iter()
+            .map(String::as_str)
+            .map(profile_claim)
+            .collect())
     }
 
     /// A web identity (`role`) reads no key pair: the SDK reads the token file
