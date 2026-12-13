@@ -216,12 +216,107 @@ pub fn decode_config<T: serde::de::DeserializeOwned>(
         .with_context(|| format!("decode the configuration of presenter `{component}`"))
 }
 
+/// Refuse a deferred value (`${read://…}`) anywhere in a presenter's config
+/// but the fields named in `templates`.
+///
+/// The host collects every reference in a declaration and resolves it, but
+/// substitutes it only where a presenter renders a template: anywhere else
+/// the reference would reach the tool verbatim. A presenter whose config
+/// takes no template passes `&[]`.
+pub fn no_deferred(
+    component: &str,
+    config: &serde_json::Value,
+    templates: &[&str],
+) -> anyhow::Result<()> {
+    fn walk(v: &serde_json::Value) -> anyhow::Result<()> {
+        match v {
+            serde_json::Value::String(s) => crate::htspec::reject_deferred_reference(s),
+            serde_json::Value::Array(items) => items.iter().try_for_each(walk),
+            serde_json::Value::Object(m) => m.values().try_for_each(walk),
+            _ => Ok(()),
+        }
+    }
+    let serde_json::Value::Object(fields) = config else {
+        return walk(config);
+    };
+    for (key, v) in fields {
+        if !templates.contains(&key.as_str()) {
+            walk(v).with_context(|| format!("presenter `{component}`: `{key}`"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Check a presentation template at the declaration: its syntax, and that
+/// each reference is one a presentation renders — `${<field>}`,
+/// `${netrc:<field>}`, `${file:<name>}`, `${helper:command}`,
+/// `${helper:args}` and `${read://…}`. `field` names it in the error.
+///
+/// Done on the declaration so a typo is reported once, at the source, rather
+/// than once per consumer at acquisition time.
+pub fn check_template(field: &str, raw: &str) -> anyhow::Result<()> {
+    use hcore::template::{Piece, RUNTIME_READ_KIND, SRC_KIND};
+    let pieces = hcore::template::parse(raw).with_context(|| format!("in `{field}`"))?;
+    for piece in &pieces {
+        let Piece::Ref(r) = piece else {
+            continue;
+        };
+        match r.kind {
+            // A bare `${name}` is a material field. Which fields exist
+            // depends on which source wins, so it can only be checked at
+            // acquisition — where the error names the credential, the field
+            // and the source that produced the material. `${netrc:…}` is one
+            // too, plus its token rule at render.
+            None | Some(NETRC_KIND) | Some("file") => {}
+            // A deferred value: an ARN, an audience, a registry —
+            // configuration whose owner is the producer that wrote it rather
+            // than this declaration. The host resolves it before the
+            // presentation is rendered, and folds the producer into the
+            // consumer's key. It is read from a cached artifact, so it must
+            // be something you would commit: a token is not.
+            Some("read") => {}
+            Some("helper") => match r.arg {
+                "command" | "args" => {}
+                other => anyhow::bail!(
+                    "unknown template token `${{helper:{other}}}` in `{field}` — expected \
+                     `${{helper:command}}` (the heph binary) or `${{helper:args}}` (the argv \
+                     tail that selects the presenter and this credential)"
+                ),
+            },
+            // `${runtime_read:}` is kept out of the cache key, and what a
+            // credential presents selects what its consumer may reach: an
+            // identity is never a label.
+            Some(RUNTIME_READ_KIND) => anyhow::bail!(
+                "`{}` in `{field}`: a credential refuses `${{runtime_read://…}}`, which is kept \
+                 out of the cache key. What a credential presents selects what its consumer \
+                 reaches, and a runtime read is a label, never a selector: use `${{read://…}}`",
+                r.raw
+            ),
+            // `${src:}` is the sandbox path of an artifact, and a credential
+            // has no sandbox: refused rather than left to resolve to nothing.
+            Some(SRC_KIND) => anyhow::bail!(
+                "`{}` in `{field}`: a credential has no sandbox, so there is no path for \
+                 `${{src://…}}` to name. Use `${{read://…}}` for a producer's contents, or take \
+                 the artifact as an ordinary dep on the consumer",
+                r.raw
+            ),
+            Some(other) => anyhow::bail!(
+                "unknown template kind {other:?} in `{field}` — a presentation understands \
+                 `${{<field>}}` (material), `${{netrc:<field>}}` (material as one netrc token), \
+                 `${{file:<name>}}`, `${{helper:command}}`, `${{helper:args}}` and \
+                 `${{read://pkg:name}}` (a deferred value). Write a literal `$` as `$$`"
+            ),
+        }
+    }
+    Ok(())
+}
+
 /// The callback argv the host passes every helper presentation.
-pub fn helper_call<'a>(req: &'a PresentRequest, dialect: &str) -> anyhow::Result<&'a HelperCall> {
+pub fn helper_call<'a>(req: &'a PresentRequest, component: &str) -> anyhow::Result<&'a HelperCall> {
     req.helper.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
-            "credential {}: the `{dialect}` helper has no callback argv — the host passes one for \
-             every helper presentation",
+            "credential {}: the `{component}` helper has no callback argv — the host passes one \
+             for every helper presentation",
             req.credential
         )
     })
