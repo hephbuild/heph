@@ -11,16 +11,18 @@
 //! dialect names and maps each to its component ([`dialect_component`]); the
 //! template renderer they share is the SDK's (`hplugin::credential::kit`).
 
-use super::present::{AWS_DEFAULT_PROFILE, Dialect, NETRC_ENV, NETRC_FILE};
+use super::present::{Dialect, NETRC_ENV, NETRC_FILE};
 use anyhow::Context as _;
 use hmodel::htpkg::PkgBuf;
 use hplugin::credential::kit::{
     NetrcTokenProblem, RenderCtx, accepts, decode_config as config, exact, helper_call, is_write,
     path_string, render, require, shell_join, strings, template_requires,
 };
+use hplugin::credential::source::{FILES_KIND, MaterialKindDecl};
 use hplugin::credential::{
-    AcceptedField, ConfigSection, CredentialPresenter, EnvName, HelperCall, MergeRequest, Merged,
-    PresentRequest, PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
+    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, EnvClaim, EnvName,
+    HelperCall, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
+    UnmatchedRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -119,6 +121,14 @@ impl CredentialPresenter for Template {
     fn declaration(&self) -> PresenterDecl {
         PresenterDecl {
             templated: true,
+            // The generic kinds: what a template, a netrc or a git helper
+            // reads. A vendor's kind is its plugin's.
+            kinds: vec![
+                MaterialKindDecl::new("bearer", &["token"], &[]),
+                MaterialKindDecl::new("id_token", &["id_token"], &[]),
+                MaterialKindDecl::new("basic", &["username", "password"], &[]),
+                MaterialKindDecl::new(FILES_KIND, &[], &[]),
+            ],
             ..PresenterDecl::default()
         }
     }
@@ -257,8 +267,37 @@ impl CredentialPresenter for Netrc {
             files: strings(&[NETRC_FILE]),
             config_keys: strings(NETRC_KEYS),
             merged_files: strings(&[NETRC_MERGED_NAME]),
+            owned_names: strings(&[NETRC_FILE]),
+            // A hand-written `NETRC` would shadow the merged file.
+            env_claim: Some(EnvClaim {
+                names: strings(&[NETRC_ENV]),
+                claim: None,
+                why: format!(
+                    "it would shadow the netrc heph merges from every netrc credential of the \
+                     target. Present it with `heph.auth.netrc([...])` too, so the two merge, \
+                     instead of setting `{NETRC_ENV}`"
+                ),
+            }),
             ..PresenterDecl::default()
         }
+    }
+
+    /// Each machine, lowercased (a host name is case-insensitive): two
+    /// credentials of one consumer may not present one.
+    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        let cfg: NetrcConfig = config("auth.netrc", &req.config)?;
+        Ok(cfg
+            .machines
+            .iter()
+            .map(|m| {
+                let key = m.to_ascii_lowercase();
+                Claim {
+                    clash: netrc_machine_clash(&key),
+                    label: key.clone(),
+                    key,
+                }
+            })
+            .collect())
     }
 
     fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
@@ -360,120 +399,6 @@ impl CredentialPresenter for Netrc {
 }
 
 // ---------------------------------------------------------------------------
-// Declaration clashes
-// ---------------------------------------------------------------------------
-
-/// Why two credentials may not both present one AWS section, for a message.
-pub fn aws_profile_clash(name: &str) -> String {
-    if name == AWS_DEFAULT_PROFILE {
-        "both present as `[default]` (a credential with no `profile`, one with `default = True`, \
-         or one presenting AWS_* variables) — give one of them a `profile`"
-            .to_string()
-    } else {
-        format!("both present the AWS profile `{name}` — give one of them another `profile`")
-    }
-}
-
-/// The netrc and AWS clashes between one consumer's credentials, refused on
-/// the declarations: `creds` is each credential with every presentation it
-/// could use (each source's override and its own), since which one wins is
-/// not known until acquisition.
-///
-/// - one netrc machine in two credentials (compared lowercased);
-/// - a hand-written `NETRC` beside another credential's netrc, which would
-///   shadow the merged file;
-/// - one AWS profile in two credentials (an identity in the environment
-///   claims `[default]`);
-/// - an AWS identity in the environment beside another AWS credential, which
-///   an SDK reads before any profile.
-pub fn check_presentation_clashes(
-    consumer: &str,
-    creds: &[(String, Vec<&super::present::Presentation>)],
-) -> anyhow::Result<()> {
-    use std::collections::BTreeSet;
-
-    // netrc presentations merge into one file `NETRC` names, so they share
-    // the variable; a machine is what two of them may not share.
-    let mut machines: BTreeMap<String, &str> = BTreeMap::new();
-    for (addr, presentations) in creds {
-        let claimed: BTreeSet<String> = presentations
-            .iter()
-            .filter_map(|p| p.netrc.as_ref())
-            .flat_map(|n| n.machine_keys())
-            .collect();
-        for m in claimed {
-            if let Some(other) = machines.get(&m)
-                && *other != addr.as_str()
-            {
-                anyhow::bail!(
-                    "{consumer} declares both {other} and {addr}, and {}",
-                    netrc_machine_clash(&m)
-                );
-            }
-            machines.insert(m, addr);
-        }
-    }
-    for (a, own) in creds {
-        if !own.iter().any(|p| p.env.contains_key(NETRC_ENV)) {
-            continue;
-        }
-        let merged = creds
-            .iter()
-            .find(|(o, ps)| o != a && ps.iter().any(|p| p.netrc.is_some()));
-        if let Some((b, _)) = merged {
-            anyhow::bail!(
-                "{consumer} declares both {a} and {b}, and {a} presents `{NETRC_ENV}` itself, \
-                 which would shadow the netrc heph merges for {b}. Present {a} with \
-                 `heph.auth.netrc([...])` too, so the two merge"
-            );
-        }
-    }
-
-    // The AWS profiles each credential could claim, by the same rule: every
-    // presentation, so a clash that only one environment's source would hit
-    // is refused in all of them. One credential claiming a profile through
-    // two sources (its CI web identity and its laptop callback) is the point.
-    let mut profiles: BTreeMap<&str, &str> = BTreeMap::new();
-    for (addr, presentations) in creds {
-        let claimed: BTreeSet<&str> = presentations
-            .iter()
-            .flat_map(|p| p.aws_profiles())
-            .collect();
-        for name in claimed {
-            if let Some(other) = profiles.insert(name, addr)
-                && other != addr.as_str()
-            {
-                anyhow::bail!(
-                    "{consumer} declares both {other} and {addr}, and {}",
-                    aws_profile_clash(name)
-                );
-            }
-        }
-    }
-
-    // An identity in the environment beside any other AWS credential. SDKs
-    // read `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` before any
-    // profile, so `aws --profile ecr` would assume the variables' role
-    // instead of `ecr`'s, with nothing to say so.
-    for (a, own) in creds {
-        let Some(var) = own.iter().find_map(|p| p.aws_identity_env()) else {
-            continue;
-        };
-        let other = creds
-            .iter()
-            .find(|(o, ps)| o != a && ps.iter().any(|p| !p.aws_profiles().is_empty()));
-        if let Some((b, _)) = other {
-            anyhow::bail!(
-                "{consumer} declares both {a} and {b}, and {a} presents `{var}`, which an AWS SDK \
-                 reads before any profile: a tool selecting {b}'s profile would still use {a}'s \
-                 identity. Present both as named profiles — `profile = …` on each"
-            );
-        }
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // auth.git
 // ---------------------------------------------------------------------------
 
@@ -533,6 +458,7 @@ impl CredentialPresenter for Git {
                 EnvName::Indexed("GIT_CONFIG_KEY_".to_string()),
                 EnvName::Indexed("GIT_CONFIG_VALUE_".to_string()),
             ],
+            env_prefixes: strings(&["GIT_CONFIG_"]),
             accepts: vec![
                 accepts("password", GIT_PASSWORD, true),
                 accepts("username", USERNAME, false),

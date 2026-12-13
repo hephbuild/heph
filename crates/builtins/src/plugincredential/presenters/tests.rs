@@ -1,9 +1,20 @@
 use super::*;
 use hplugin::credential::kit::testing::{call, material, present_req, respond, text};
 use hplugin::credential::{
-    MergePart, UnknownPresentRef, check_declaration, check_merged, check_rendered, read_request,
+    MergePart, Reservations, UnknownPresentRef, check_declaration, check_merged, check_rendered,
+    read_request,
 };
 use std::path::{Path, PathBuf};
+
+/// The reservations of every builtin presenter together, as the engine
+/// holds them.
+fn res() -> Reservations {
+    let decls: Vec<(String, PresenterDecl)> = presenters()
+        .iter()
+        .map(|p| (format!("{AUTH_PLUGIN}.{}", p.name()), p.declaration()))
+        .collect();
+    Reservations::of(decls.iter().map(|(c, d)| (c.as_str(), d))).expect("reservations")
+}
 
 // ---------------------------------------------------------------------------
 // The helper conformance tests, moved from `src/commands/auth_helper.rs`. The
@@ -154,9 +165,10 @@ fn every_builtin_declaration_passes_the_host_check() {
     let ps = presenters();
     let names: Vec<_> = ps.iter().map(|p| p.name()).collect();
     assert_eq!(names, ["template", "netrc", "git"]);
+    let res = res();
     for p in &ps {
         let component = format!("{AUTH_PLUGIN}.{}", p.name());
-        check_declaration(&component, &p.declaration()).unwrap_or_else(|e| {
+        check_declaration(&component, &p.declaration(), &res).unwrap_or_else(|e| {
             panic!("{component}: {e:#}");
         });
     }
@@ -200,7 +212,7 @@ fn every_helper_render_stays_inside_its_declaration() {
     let rendered = Git
         .present(&present_req("//auth:c", cfg, &m))
         .expect("present");
-    check_rendered("auth.git", &Git.declaration(), &rendered).expect("declared");
+    check_rendered("auth.git", &Git.declaration(), &res(), &rendered).expect("declared");
 }
 
 #[test]
@@ -248,7 +260,7 @@ fn template_presenter_renders_files_that_name_each_other() {
     assert_eq!(r.files["a"], b"/s/.heph/auth/c/b");
     assert_eq!(r.env["KUBECONFIG"], "/s/.heph/auth/c/a");
     // Templated: the host checks its names at render instead.
-    check_rendered(TEMPLATE_COMPONENT, &Template.declaration(), &r).expect("in bounds");
+    check_rendered(TEMPLATE_COMPONENT, &Template.declaration(), &res(), &r).expect("in bounds");
 
     let err = Template
         .present(&present_req(
@@ -287,7 +299,7 @@ fn netrc_part(credential: &str, machines: &[&str]) -> MergePart {
     let r = Netrc
         .present(&present_req(credential, cfg, &m))
         .expect("present");
-    check_rendered("auth.netrc", &Netrc.declaration(), &r).expect("declared");
+    check_rendered("auth.netrc", &Netrc.declaration(), &res(), &r).expect("declared");
     MergePart {
         credential: credential.to_string(),
         sections: r.sections,
@@ -301,7 +313,7 @@ fn netrc_merge_writes_every_machine_in_order() {
         netrc_part("//auth:a", &["A.example", "c.example"]),
     ];
     let merged = Netrc.merge(&merge_req(parts)).expect("merge");
-    check_merged("auth.netrc", &Netrc.declaration(), &merged).expect("declared");
+    check_merged("auth.netrc", &Netrc.declaration(), &res(), &merged).expect("declared");
     assert_eq!(
         String::from_utf8(merged.files[NETRC_MERGED_NAME].clone()).expect("utf-8"),
         "machine A.example login user password pass\n\
@@ -467,4 +479,31 @@ fn shell_join_quotes_what_a_shell_would_otherwise_split() {
         ),
         "'/Applications/My Tools/heph' //auth:aws"
     );
+}
+
+/// A netrc presentation claims each machine, lowercased, with the clash
+/// sentence the host puts after "declares both A and B, and".
+#[test]
+fn netrc_check_claims_each_machine_by_its_lowercased_name() {
+    let req = hplugin::credential::CheckRequest {
+        credential: "//auth:a".to_string(),
+        config: serde_json::json!({
+            "machines": ["A.example", "b.example"],
+            "login": "${netrc:u}",
+            "password": "${netrc:p}",
+        }),
+        env: BTreeMap::new(),
+        files: BTreeMap::new(),
+    };
+    let claims = Netrc.check(&req).expect("check");
+    let keys: Vec<&str> = claims.iter().map(|c| c.key.as_str()).collect();
+    assert_eq!(keys, ["a.example", "b.example"]);
+    assert_eq!(
+        claims[0].clash,
+        "both present the netrc machine `a.example` — a request carries one identity, so drop \
+         `a.example` from one of them"
+    );
+    let env_claim = Netrc.declaration().env_claim.expect("an env claim");
+    assert_eq!(env_claim.names, [NETRC_ENV]);
+    assert!(env_claim.claim.is_none());
 }

@@ -7,7 +7,6 @@ use super::*;
 use crate::engine::cache_test_support::addr;
 use crate::engine::engine::PluginParts;
 use hcore::htvalue::Value;
-use hplugin::credential::source::MaterialKind;
 
 /// An engine with the vendor presenters' plugins configured beside auth's
 /// (D7): the rows below present through aws, kubernetes and docker.
@@ -233,11 +232,12 @@ fn a_kind_refusal_names_what_was_yielded_and_what_is_accepted() {
     .expect_err("refused");
     let k = e.downcast_ref::<KindMismatch>().expect("a KindMismatch");
     assert_eq!(k.presenter, "auth.git");
-    assert_eq!(k.accepted, [MaterialKind::Bearer, MaterialKind::Basic]);
+    // The registered kinds, in name order.
+    assert_eq!(k.accepted, ["basic", "bearer"]);
     let text = e.to_string();
     for want in [
         "github_token",
-        "bearer, basic",
+        "basic, bearer",
         "`password` (spelled token or password or value)",
     ] {
         assert!(text.contains(want), "{want}: {text}");

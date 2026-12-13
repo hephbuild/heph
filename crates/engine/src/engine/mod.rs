@@ -30,6 +30,7 @@ pub mod execrunner_host;
 pub use approval::{ApprovalHandler, ApprovalNotice, ApprovalRequest, read_notice_from_store};
 pub mod codegen_lock;
 pub mod credential;
+mod credential_claims;
 pub mod credential_presenter;
 pub mod credential_socket;
 pub mod credential_store;
