@@ -1,6 +1,6 @@
 use super::*;
-use hplugin::credential::kit::testing::{json, material, present_req, respond};
-use hplugin::credential::{MergePart, check_merged};
+use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
+use hplugin::credential::{MergePart, Reservations, check_merged};
 use std::path::PathBuf;
 
 /// AWS rejects anything but `Version: 1`, and re-invokes against
@@ -77,7 +77,9 @@ fn aws_merge_writes_one_config_with_default_first() {
         aws_part("//auth:main", serde_json::json!({})),
     ];
     let merged = Aws.merge(&merge_req(parts)).expect("merge");
-    check_merged(PLUGIN, &Aws.declaration(), &merged).expect("declared");
+    let decl = Aws.declaration();
+    let res = Reservations::of([(PLUGIN, &decl)]).expect("reservations");
+    check_merged(PLUGIN, &decl, &res, &merged).expect("declared");
     assert_eq!(
         String::from_utf8(merged.files[AWS_CONFIG_NAME].clone()).expect("utf-8"),
         "# //auth:main\n[default]\ncredential_process = /usr/local/bin/heph __auth-helper x\n\
@@ -180,11 +182,212 @@ fn the_declaration_and_a_render_pass_the_host_check() {
     for p in presenters() {
         assert_eq!(p.name(), PLUGIN, "the plugin's unnamed component");
         let decl = p.declaration();
-        hplugin::credential::check_declaration(PLUGIN, &decl).expect("declaration");
+        let res = Reservations::of([(PLUGIN, &decl)]).expect("reservations");
+        hplugin::credential::check_declaration(PLUGIN, &decl, &res).expect("declaration");
         assert!(decl.responds);
         let rendered = p
             .present(&present_req("//auth:c", cfg.clone(), &m))
             .expect("present");
-        hplugin::credential::check_rendered(PLUGIN, &decl, &rendered).expect("in bounds");
+        hplugin::credential::check_rendered(PLUGIN, &decl, &res, &rendered).expect("in bounds");
+    }
+}
+
+/// The `aws` kind is this plugin's: a key pair, and a session token when the
+/// credentials are temporary. Material holding the pair is of it.
+#[test]
+fn the_aws_kind_is_declared_here() {
+    let decl = Aws.declaration();
+    let res = Reservations::of([(PLUGIN, &decl)]).expect("reservations");
+    let kind = res
+        .kinds()
+        .iter()
+        .find(|k| k.name == AWS_KIND)
+        .expect("the aws kind");
+    assert_eq!(kind.fields, ["access_key_id", "secret_access_key"]);
+    assert_eq!(kind.optional, ["session_token"]);
+    let fields = ["access_key_id", "secret_access_key", "session_token"]
+        .map(str::to_string)
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        MaterialKindDecl::infer(&fields, res.kinds()),
+        Some(AWS_KIND)
+    );
+}
+
+/// E7: the region variables select content. With the aws presenter
+/// registered, no presenter may declare one, in any case.
+#[test]
+fn the_region_variables_are_content_selectors() {
+    let aws = Aws.declaration();
+    for sel in AWS_CONTENT_SELECTORS {
+        let lower = sel.to_ascii_lowercase();
+        let other = PresenterDecl {
+            env: hplugin::credential::kit::exact(&[lower.as_str()]),
+            ..PresenterDecl::default()
+        };
+        let res = Reservations::of([(PLUGIN, &aws), ("x.other", &other)]).expect("reservations");
+        let err = hplugin::credential::check_declaration("x.other", &other, &res)
+            .expect_err("a content selector");
+        assert!(
+            format!("{err:#}").contains("selects content"),
+            "{sel}: {err:#}"
+        );
+    }
+}
+
+/// The AWS config sections a presentation claims: its `profile`, or
+/// `[default]` without one, plus `[default]` with `default = True`. Each
+/// claim's clash sentence says which section two credentials both present.
+#[test]
+fn a_presentation_claims_its_profile_or_default() {
+    let keys = |cfg: serde_json::Value| -> Vec<String> {
+        testing::check(&Aws, cfg, &[], &[])
+            .expect("check")
+            .into_iter()
+            .map(|c| c.key)
+            .collect()
+    };
+    assert_eq!(keys(serde_json::json!({})), ["default"]);
+    assert_eq!(keys(serde_json::json!({"profile": "ecr"})), ["ecr"]);
+    assert_eq!(
+        keys(serde_json::json!({"profile": "ecr", "default": true})),
+        ["ecr", "default"]
+    );
+
+    let claims =
+        testing::check(&Aws, serde_json::json!({"profile": "ecr"}), &[], &[]).expect("check");
+    assert!(
+        claims[0]
+            .clash
+            .contains("both present the AWS profile `ecr`"),
+        "{:?}",
+        claims[0]
+    );
+    let claims = testing::check(&Aws, serde_json::json!({}), &[], &[]).expect("check");
+    assert!(
+        claims[0].clash.contains("both present as `[default]`"),
+        "{:?}",
+        claims[0]
+    );
+
+    // An identity in a presentation's `env` claims `[default]` too: SDKs
+    // read the variables before any profile.
+    let ec = Aws.declaration().env_claim.expect("an env claim");
+    assert_eq!(ec.names, AWS_IDENTITY_ENV);
+    assert_eq!(
+        ec.claim.map(|c| c.key).as_deref(),
+        Some(AWS_DEFAULT_PROFILE)
+    );
+    assert!(ec.why.contains("`profile = …` on each"), "{}", ec.why);
+    assert!(Aws.declaration().uniform_claims);
+}
+
+/// The declaration's fields, checked against each other at parse.
+#[test]
+fn the_check_holds_the_fields_to_each_other() {
+    let token = [("token", "${id_token}")];
+    // `true`: with the presented token file.
+    let cases: &[(&str, serde_json::Value, bool, &str)] = &[
+        (
+            "default without a profile",
+            serde_json::json!({"default": true}),
+            true,
+            "needs a `profile`",
+        ),
+        (
+            "session name without a role",
+            serde_json::json!({"session_name": "ci"}),
+            true,
+            "needs a `role`",
+        ),
+        (
+            "role without a token file",
+            serde_json::json!({"role": "arn:aws:iam::1:role/r"}),
+            false,
+            "presented file `token`",
+        ),
+        (
+            "the name `default`",
+            serde_json::json!({"profile": "default"}),
+            false,
+            "leave `profile` out",
+        ),
+        (
+            "a name that closes the header",
+            serde_json::json!({"profile": "a]\n[evil"}),
+            false,
+            "section header",
+        ),
+        (
+            "an empty name",
+            serde_json::json!({"profile": ""}),
+            false,
+            "non-empty",
+        ),
+        (
+            "a name with a space",
+            serde_json::json!({"profile": "my profile"}),
+            false,
+            "section header",
+        ),
+        (
+            "a non-ASCII name",
+            serde_json::json!({"profile": "prød"}),
+            false,
+            "section header",
+        ),
+    ];
+    for (what, cfg, with_token, want) in cases {
+        let files: &[(&str, &str)] = if *with_token { &token } else { &[] };
+        let err = testing::check(&Aws, cfg.clone(), &[], files).expect_err(what);
+        assert!(format!("{err:#}").contains(want), "{what}: {err:#}");
+    }
+
+    // The web-identity form passes with its token file; its role is a
+    // template, which the check leaves to the render.
+    let claims = testing::check(
+        &Aws,
+        serde_json::json!({
+            "profile": "ecr",
+            "role": "${read://infra:role-arn}",
+            "session_name": "ci",
+        }),
+        &[],
+        &token,
+    )
+    .expect("web identity");
+    assert_eq!(claims.len(), 1);
+}
+
+/// A web-identity session name is checked against what STS accepts, where it
+/// was written rather than by `AssumeRoleWithWebIdentity` inside a target.
+#[test]
+fn a_session_name_is_checked_against_what_sts_accepts() {
+    let with_session = |name: &str| {
+        testing::check(
+            &Aws,
+            serde_json::json!({"role": "arn:aws:iam::1:role/r", "session_name": name}),
+            &[],
+            &[("token", "${id_token}")],
+        )
+    };
+    let too_long = "a".repeat(65);
+    for bad in ["", "a", too_long.as_str(), "my session", "ci/main", "prød"] {
+        let err = with_session(bad).expect_err(bad);
+        assert!(
+            format!("{err:#}").contains("`session_name`"),
+            "{bad:?}: {err:#}"
+        );
+    }
+    let longest = "a".repeat(64);
+    for good in [
+        "ci",
+        "heph",
+        "a_b+c=d,e.f@g-h",
+        "GitHub-Run.42",
+        longest.as_str(),
+    ] {
+        with_session(good).expect(good);
     }
 }

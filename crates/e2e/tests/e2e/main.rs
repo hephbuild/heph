@@ -33,6 +33,7 @@ mod codegen_index_read;
 mod codegen_index_write;
 mod codegen_keep_import;
 mod core_resource;
+mod credential_claims;
 mod credential_errors;
 mod credential_kinds;
 mod credential_presenter;
