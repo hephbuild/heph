@@ -134,12 +134,6 @@ const ALLOWED_IMPORTS: &[(&str, &str)] = &[
          and carries its config opaquely",
     ),
     (
-        "presenters::check_presentation_clashes",
-        "two credentials on one consumer claiming one per-consumer document entry \
-         (a netrc machine, a merged profile); the rule is the auth plugin's, the \
-         engine only asks it. A presenter hook would make it the presenter's",
-    ),
-    (
         "presenters::shim_script",
         "the script the host writes for a presenter's declared helper shim; the \
          host owns the shim, the script's text is the auth plugin's",
@@ -194,7 +188,7 @@ fn named_words(text: &str) -> Vec<&'static str> {
 }
 
 /// Every item named under `plugincredential::` in `code`: a path's tail
-/// (`presenters::check_presentation_clashes`) or each member of a `{..}` group.
+/// (`presenters::shim_script`) or each member of a `{..}` group.
 fn credential_imports(code: &str) -> Vec<String> {
     const ANCHOR: &str = "plugincredential::";
     let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
@@ -311,7 +305,7 @@ fn credential_kind_words_and_imports_are_found() {
 
     let s = scan(
         "use hbuiltins::plugincredential::{\n    CredentialDef, Dialect,\n    \
-         presenters::check_presentation_clashes,\n};\nfn f() { \
+         presenters::shim_script,\n};\nfn f() { \
          hbuiltins::plugincredential::present::validate_file_name(x); }\n",
     );
     let code = s
@@ -325,7 +319,7 @@ fn credential_kind_words_and_imports_are_found() {
         [
             "CredentialDef",
             "Dialect",
-            "presenters::check_presentation_clashes",
+            "presenters::shim_script",
             "present::validate_file_name"
         ]
     );
