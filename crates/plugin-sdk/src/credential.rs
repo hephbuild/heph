@@ -19,13 +19,15 @@
 
 use crate::seam_panic;
 use hplugin::credential::source::{CommandOutput, CommandRequest, CredentialSource, SourceContext};
-use hplugin::credential::{CredentialPresenter, MergeRequest, PresentRequest, RespondRequest};
+use hplugin::credential::{
+    CheckRequest, CredentialPresenter, MergeRequest, PresentRequest, RespondRequest,
+};
 use hplugin_stabby::abi::{
     CONTEXT_ENV, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND, DynCredentialPresenter,
-    DynCredentialSource, DynSourceContext, NamedPresenter, NamedSource, PRESENTER_DECLARATION,
-    PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES, PRESENTER_RESPOND, SOURCE_ACQUIRE,
-    SOURCE_PROBE, SOURCE_YIELDS, StableCredentialPresenter, StableCredentialSource,
-    StableSourceContextDyn as _,
+    DynCredentialSource, DynSourceContext, NamedPresenter, NamedSource, PRESENTER_CHECK,
+    PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
+    PRESENTER_RESPOND, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS, StableCredentialPresenter,
+    StableCredentialSource, StableSourceContextDyn as _,
 };
 use hplugin_stabby::credential_wire::{self, ERR, OK, Reply};
 use hplugin_stabby::vtable::dynify;
@@ -101,6 +103,9 @@ impl GuestPresenter {
             }
             PRESENTER_REQUIRES => {
                 reply(decode::<serde_json::Value>(req, "requires").and_then(|c| p.requires(&c)))
+            }
+            PRESENTER_CHECK => {
+                reply(decode::<CheckRequest>(req, "check").and_then(|r| p.check(&r)))
             }
             PRESENTER_MERGE => {
                 reply(decode::<MergeRequest>(req, "merge").and_then(|r| p.merge(&r)))
