@@ -599,7 +599,7 @@ async fn explain_steps(
                 chosen: s.skipped.is_none(),
                 skipped: s.skipped.clone(),
                 hint: s.hint.clone(),
-                yields: kinds.yields.kind().map(|k| k.as_str().to_string()),
+                yields: kinds.kind,
                 yields_fields,
                 yields_at_acquire,
                 presenters: kinds
@@ -608,12 +608,7 @@ async fn explain_steps(
                     .map(|p| ExplainPresenter {
                         presenter: p.component,
                         accepts_any: p.accepts.is_none(),
-                        accepts: p
-                            .accepts
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|k| k.as_str().to_string())
-                            .collect(),
+                        accepts: p.accepts.unwrap_or_default(),
                     })
                     .collect(),
             })

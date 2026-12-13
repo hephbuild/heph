@@ -16,7 +16,7 @@ use crate::run_json::{JsonRun, run_json};
 use heph::engine::credential::Chain;
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
-use hplugin::credential::source::{KindMismatch, MaterialKind, Yield};
+use hplugin::credential::source::{KindMismatch, Yield};
 use std::sync::Arc;
 
 /// The consumer.
@@ -146,7 +146,7 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
     );
     assert_eq!(kind.presenter, "auth.git");
     assert_eq!(missing(&kind), ["password"]);
-    assert_eq!(kind.accepted, [MaterialKind::Bearer, MaterialKind::Basic]);
+    assert_eq!(kind.accepted, ["basic", "bearer"]);
     let text = format!("{e:#}");
     assert!(text.contains("source 2 (env(GITHUB_TOKEN))"), "{text}");
 
@@ -294,7 +294,7 @@ target(name = "c", driver = "auth.credential",
             (2, "env(PASSWORD)"),
             "{read}"
         );
-        assert_eq!(kind.accepted, [MaterialKind::Bearer], "{read}");
+        assert_eq!(kind.accepted, ["bearer"], "{read}");
         let text = format!("{e:#}");
         for w in words {
             assert!(text.contains(w), "{read}: {w}: {text}");
