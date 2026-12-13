@@ -250,11 +250,7 @@ mod tests {
         }
         fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
             let keys = req.config["claims"].as_array().cloned().unwrap_or_default();
-            Ok(keys
-                .iter()
-                .filter_map(|k| k.as_str())
-                .map(claim)
-                .collect())
+            Ok(keys.iter().filter_map(|k| k.as_str()).map(claim).collect())
         }
     }
 
