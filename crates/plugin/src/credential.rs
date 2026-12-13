@@ -107,9 +107,8 @@ impl Material {
 pub enum EnvName {
     /// Exactly this name, compared byte for byte.
     Exact(String),
-    /// `<prefix><n>` for a decimal `n`: an indexed family such as
-    /// `GIT_CONFIG_KEY_<n>`. Reserved to the builtin git presenter
-    /// ([`INDEXED_ENV_OWNER`]).
+    /// `<prefix><n>` for a decimal `n`: an indexed family. Only under a
+    /// prefix the presenter owns ([`PresenterDecl::env_prefixes`]).
     Indexed(String),
 }
 
@@ -150,8 +149,8 @@ pub struct PresenterDecl {
     /// each.
     pub files: Vec<String>,
     /// A subdirectory of the presentation directory the presenter's files go
-    /// into instead (Docker's `DOCKER_CONFIG` names a directory). Reserved to
-    /// the first-party owner of that host name.
+    /// into instead (e.g. a tool whose config variable names a directory).
+    /// One of its own [`owned_names`](Self::owned_names).
     pub subdir: Option<String>,
     /// Keys of the config sections it hands its [`merge`](CredentialPresenter::merge).
     pub config_keys: Vec<String>,
@@ -170,6 +169,78 @@ pub struct PresenterDecl {
     /// builtin template presenter ([`TEMPLATE_PRESENTER`]) only, whose names
     /// the host checks at render instead.
     pub templated: bool,
+    /// The material kinds it defines (D4): each name once across every
+    /// registered presenter.
+    #[serde(default)]
+    pub kinds: Vec<source::MaterialKindDecl>,
+    /// Environment names that select content rather than carry material
+    /// (E7): no presenter may declare one, this one included. Compared with
+    /// ASCII case folded.
+    #[serde(default)]
+    pub content_selectors: Vec<String>,
+    /// Environment name prefixes it owns exclusively: no other presenter may
+    /// produce a name under one, and an [`EnvName::Indexed`] family must be
+    /// under one. A prefix two presenters claim is refused at registration.
+    #[serde(default)]
+    pub env_prefixes: Vec<String>,
+    /// Names in a presentation directory it owns exclusively (a file, its
+    /// [`subdir`](Self::subdir), its merged files): no other presenter may
+    /// name one, in any case. A name two presenters claim is refused at
+    /// registration.
+    #[serde(default)]
+    pub owned_names: Vec<String>,
+    /// Whether every source of one credential must make the same
+    /// [`check`](CredentialPresenter::check) claims of it: a tool selecting a
+    /// claim would otherwise reach a different identity, or none, depending
+    /// on which source won.
+    #[serde(default)]
+    pub uniform_claims: bool,
+    /// Environment names through which a tool reads this presenter's
+    /// identity without it, so a presentation setting one in its `env`
+    /// counts as presenting through it.
+    #[serde(default)]
+    pub env_claim: Option<EnvClaim>,
+}
+
+/// A key a presentation claims of its presenter on a consumer: two
+/// credentials of one consumer may not claim one key of one presenter. The
+/// host compares keys and nothing else; the presenter says what a clash
+/// means.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Claim {
+    /// What is compared, byte for byte.
+    pub key: String,
+    /// How a message names it.
+    pub label: String,
+    /// The presenter's sentence for two credentials claiming it, read after
+    /// "the consumer declares both A and B, and …".
+    pub clash: String,
+}
+
+/// See [`PresenterDecl::env_claim`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvClaim {
+    /// The variables, byte for byte.
+    pub names: Vec<String>,
+    /// What a presentation setting one claims of the presenter, if anything.
+    pub claim: Option<Claim>,
+    /// Why one of `names` cannot sit beside a presentation through this
+    /// presenter, the same credential's or another's.
+    pub why: String,
+}
+
+/// One presenter call's slice of a declaration, for the parse-time
+/// [`check`](CredentialPresenter::check).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckRequest {
+    /// The credential's address, for messages.
+    pub credential: String,
+    /// The presenter's slice of the declaration, as `present` will get it.
+    pub config: serde_json::Value,
+    /// The same presentation's `env`: name → template, unrendered.
+    pub env: BTreeMap<String, String>,
+    /// The same presentation's `files`: name → template, unrendered.
+    pub files: BTreeMap<String, String>,
 }
 
 /// The argv a helper document names to call back into heph.
@@ -278,6 +349,12 @@ pub trait CredentialPresenter: Send + Sync {
     fn requires(&self, _config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         Ok(self.declaration().accepts)
     }
+    /// Check one presentation's slice of a declaration, at parse, before
+    /// anything is acquired: refuse a config this presenter cannot render,
+    /// and return the [`Claim`]s it makes on the consumer. None by default.
+    fn check(&self, _req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        Ok(Vec::new())
+    }
     /// Merge every credential's [`Rendered::sections`] for one consumer.
     fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         if req.parts.is_empty() {
@@ -335,19 +412,13 @@ impl std::error::Error for UnmatchedRequest {}
 /// The builtin template presenter: the only one whose names come from the
 /// declaration.
 pub const TEMPLATE_PRESENTER: &str = "auth.template";
-/// The builtin git presenter: the only one that may produce `GIT_CONFIG_*`.
-pub const INDEXED_ENV_OWNER: &str = "auth.git";
-/// The first-party owner of each host-reserved name it may declare: the
-/// Docker config directory is the oci plugin's presenter's (D7), the merged
-/// netrc the auth plugin's. Plugin names are unique, so the component name
-/// identifies the plugin.
-const HOST_NAME_OWNERS: &[(&str, &str)] = &[("docker", "oci.docker"), ("netrc", "auth.netrc")];
 
 /// Names the host uses in a presentation directory itself: the shim
-/// directory, Docker's config directory and the merged netrc. `pin.json`, the
-/// helper pin an older heph wrote there, stays reserved: releasing it would
-/// accept presentations an older heph refused.
-pub const HOST_FILE_NAMES: &[&str] = &["pin.json", "bin", "docker", "netrc"];
+/// directory. `pin.json`, the helper pin an older heph wrote there, stays
+/// reserved: releasing it would accept presentations an older heph refused.
+/// Every other reserved name is a presenter's own
+/// ([`PresenterDecl::owned_names`]).
+pub const HOST_FILE_NAMES: &[&str] = &["pin.json", "bin"];
 
 /// The most bytes one rendered presentation may hold, files and environment
 /// together.
@@ -378,21 +449,6 @@ const RESERVED_ENV: &[&str] = &[
     "LOGNAME",
 ];
 const RESERVED_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_"];
-/// Reserved to [`INDEXED_ENV_OWNER`].
-const GIT_CONFIG_PREFIX: &str = "GIT_CONFIG_";
-
-/// Names that select content rather than carry material (E7): refused from
-/// every presenter's declaration.
-pub const CONTENT_SELECTORS: &[&str] = &[
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "CLOUDSDK_CORE_PROJECT",
-    "CLOUDSDK_COMPUTE_REGION",
-    "CLOUDSDK_COMPUTE_ZONE",
-    "GOOGLE_CLOUD_PROJECT",
-    "GCLOUD_PROJECT",
-    "AZURE_SUBSCRIPTION_ID",
-];
 
 /// Whether a presented environment variable would override what the host sets
 /// for the run, or change how a shell or the loader behaves.
@@ -400,17 +456,168 @@ pub fn is_reserved_env_name(name: &str) -> bool {
     RESERVED_ENV.contains(&name) || RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-fn check_env_name(component: &str, name: &str) -> anyhow::Result<()> {
+/// What the registered presenters reserved, each with the component that
+/// declared it: the union of every declaration's
+/// [`content_selectors`](PresenterDecl::content_selectors),
+/// [`env_prefixes`](PresenterDecl::env_prefixes),
+/// [`owned_names`](PresenterDecl::owned_names) and
+/// [`kinds`](PresenterDecl::kinds).
+///
+/// Every check of a declaration or a render is against the whole set, so a
+/// reservation binds a presenter registered before the one that declared it
+/// as much as one registered after: the outcome does not depend on the order
+/// plugins load in.
+#[derive(Debug, Clone, Default)]
+pub struct Reservations {
+    /// Uppercased → as declared.
+    selectors: BTreeMap<String, String>,
+    /// Prefix → owner.
+    prefixes: BTreeMap<String, String>,
+    /// Lowercased → (as declared, owner).
+    names: BTreeMap<String, (String, String)>,
+    /// Every kind, sorted by name.
+    kinds: Vec<source::MaterialKindDecl>,
+    /// Kind name → the component that declared it.
+    kind_owners: BTreeMap<String, String>,
+}
+
+impl Reservations {
+    /// The reservations of these declarations.
+    pub fn of<'a>(
+        decls: impl IntoIterator<Item = (&'a str, &'a PresenterDecl)>,
+    ) -> anyhow::Result<Self> {
+        let mut out = Self::default();
+        for (component, decl) in decls {
+            out.add(component, decl)?;
+        }
+        Ok(out)
+    }
+
+    /// Add `component`'s reservations. A prefix overlapping another
+    /// component's, a name another component owns (in any case) and a kind
+    /// another component defines are refused.
+    pub fn add(&mut self, component: &str, decl: &PresenterDecl) -> anyhow::Result<()> {
+        for sel in &decl.content_selectors {
+            if sel.is_empty() {
+                anyhow::bail!("presenter `{component}` declares an empty content selector");
+            }
+            self.selectors
+                .entry(sel.to_ascii_uppercase())
+                .or_insert_with(|| sel.clone());
+        }
+        for prefix in &decl.env_prefixes {
+            if prefix.is_empty() || is_reserved_env_name(prefix) {
+                anyhow::bail!(
+                    "presenter `{component}` reserves the environment prefix {prefix:?}, which \
+                     no presenter may own"
+                );
+            }
+            if let Some((theirs, owner)) = self.prefixes.iter().find(|(p, o)| {
+                o.as_str() != component
+                    && (p.starts_with(prefix.as_str()) || prefix.starts_with(p.as_str()))
+            }) {
+                anyhow::bail!(
+                    "presenter `{component}` reserves the environment prefix `{prefix}`, which \
+                     overlaps `{theirs}`, reserved by `{owner}`"
+                );
+            }
+            self.prefixes.insert(prefix.clone(), component.to_string());
+        }
+        for name in &decl.owned_names {
+            validate_file_name(name)
+                .with_context(|| format!("presenter `{component}` reserves the name {name:?}"))?;
+            if let Some(host) = HOST_FILE_NAMES
+                .iter()
+                .find(|h| h.eq_ignore_ascii_case(name))
+            {
+                anyhow::bail!(
+                    "presenter `{component}` reserves the name `{name}`, which the host uses as \
+                     `{host}` in the presentation directory"
+                );
+            }
+            let folded = name.to_ascii_lowercase();
+            if let Some((theirs, owner)) = self.names.get(&folded)
+                && owner != component
+            {
+                anyhow::bail!(
+                    "presenter `{component}` reserves the name `{name}`, which `{owner}` \
+                     reserves as `{theirs}`"
+                );
+            }
+            self.names
+                .insert(folded, (name.clone(), component.to_string()));
+        }
+        for kind in &decl.kinds {
+            if kind.name.is_empty() {
+                anyhow::bail!("presenter `{component}` declares a material kind with no name");
+            }
+            // A kind that requires no field is what files are (`check`,
+            // `infer`): any other such kind would be read as files.
+            if kind.fields.is_empty() && kind.name != source::FILES_KIND {
+                anyhow::bail!(
+                    "presenter `{component}` declares the material kind `{}` with no required \
+                     field; only `{}` requires none",
+                    kind.name,
+                    source::FILES_KIND
+                );
+            }
+            if let Some(owner) = self.kind_owners.get(&kind.name) {
+                anyhow::bail!(
+                    "presenter `{component}` declares the material kind `{}`, which `{owner}` \
+                     already declares",
+                    kind.name
+                );
+            }
+            self.kind_owners
+                .insert(kind.name.clone(), component.to_string());
+            let at = self.kinds.partition_point(|k| k.name < kind.name);
+            self.kinds.insert(at, kind.clone());
+        }
+        Ok(())
+    }
+
+    /// Every registered material kind, sorted by name.
+    pub fn kinds(&self) -> &[source::MaterialKindDecl] {
+        &self.kinds
+    }
+
+    /// The content selector `name` is, as declared, compared with ASCII case
+    /// folded.
+    fn selector(&self, name: &str) -> Option<&str> {
+        self.selectors
+            .get(&name.to_ascii_uppercase())
+            .map(String::as_str)
+    }
+
+    /// The reserved prefix `name` is under, and its owner.
+    fn prefix_owner(&self, name: &str) -> Option<(&str, &str)> {
+        self.prefixes
+            .iter()
+            .find(|(p, _)| name.starts_with(p.as_str()))
+            .map(|(p, o)| (p.as_str(), o.as_str()))
+    }
+
+    /// The reserved name `name` equals with ASCII case folded, as declared,
+    /// and its owner.
+    fn name_owner(&self, name: &str) -> Option<(&str, &str)> {
+        self.names
+            .get(&name.to_ascii_lowercase())
+            .map(|(n, o)| (n.as_str(), o.as_str()))
+    }
+}
+
+fn check_env_name(component: &str, name: &str, res: &Reservations) -> anyhow::Result<()> {
     if is_reserved_env_name(name) {
         anyhow::bail!(
             "presenter `{component}` sets `{name}`, which the host reserves: a presentation \
              carries material and handles, never the run's own environment"
         );
     }
-    if name.starts_with(GIT_CONFIG_PREFIX) && component != INDEXED_ENV_OWNER {
+    if let Some((prefix, owner)) = res.prefix_owner(name)
+        && owner != component
+    {
         anyhow::bail!(
-            "presenter `{component}` sets `{name}`: `{GIT_CONFIG_PREFIX}*` is reserved to \
-             `{INDEXED_ENV_OWNER}`"
+            "presenter `{component}` sets `{name}`: `{prefix}*` is reserved to `{owner}`"
         );
     }
     if name.is_empty() || name.contains(['=', '\0']) {
@@ -448,24 +655,34 @@ pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse a name a host name or another name of the same set equals with ASCII
-/// case folded: APFS folds case, so `AWS` and `aws` are one file on macOS, and
-/// the rule is the same on Linux (O17).
+/// Refuse a name a host name, a reserved name or another name of the same set
+/// equals with ASCII case folded: APFS folds case, so `AWS` and `aws` are one
+/// file on macOS, and the rule is the same on Linux (O17). A name `owner`
+/// reserved is its to use; with no `owner`, no reserved name is.
 fn check_case_collisions<'a>(
     component: &str,
     names: impl IntoIterator<Item = &'a str>,
-    owned: &[&str],
+    res: &Reservations,
+    owner: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for name in names {
         let folded = name.to_ascii_lowercase();
         if let Some(host) = HOST_FILE_NAMES
             .iter()
-            .find(|h| h.eq_ignore_ascii_case(name) && !owned.contains(h))
+            .find(|h| h.eq_ignore_ascii_case(name))
         {
             anyhow::bail!(
                 "presenter `{component}` names the file `{name}`, which the host uses as `{host}` \
                  in the presentation directory"
+            );
+        }
+        if let Some((theirs, by)) = res.name_owner(name)
+            && owner != Some(by)
+        {
+            anyhow::bail!(
+                "presenter `{component}` names the file `{name}`, which `{by}` reserves as \
+                 `{theirs}` in the presentation directory"
             );
         }
         if let Some(other) = seen.insert(folded, name)
@@ -480,17 +697,13 @@ fn check_case_collisions<'a>(
     Ok(())
 }
 
-/// The host names `component` may use as its own.
-fn owned_host_names(component: &str) -> Vec<&'static str> {
-    HOST_NAME_OWNERS
-        .iter()
-        .filter(|(_, owner)| *owner == component)
-        .map(|(name, _)| *name)
-        .collect()
-}
-
-/// Check a presenter's declaration at registration (D20, E7).
-pub fn check_declaration(component: &str, decl: &PresenterDecl) -> anyhow::Result<()> {
+/// Check a presenter's declaration at registration (D20, E7), against every
+/// registered presenter's reservations, its own included.
+pub fn check_declaration(
+    component: &str,
+    decl: &PresenterDecl,
+    res: &Reservations,
+) -> anyhow::Result<()> {
     if decl.templated && component != TEMPLATE_PRESENTER {
         anyhow::bail!(
             "presenter `{component}` declares templated names, which only \
@@ -499,25 +712,21 @@ pub fn check_declaration(component: &str, decl: &PresenterDecl) -> anyhow::Resul
     }
     for name in &decl.env {
         if let EnvName::Indexed(prefix) = name
-            && component != INDEXED_ENV_OWNER
+            && res.prefix_owner(prefix).map(|(_, o)| o) != Some(component)
         {
             anyhow::bail!(
-                "presenter `{component}` declares the indexed family `{prefix}<n>`, which only \
-                 `{INDEXED_ENV_OWNER}` may"
+                "presenter `{component}` declares the indexed family `{prefix}<n>`, which is \
+                 under no environment prefix it reserves"
             );
         }
-        check_env_name(component, name.as_str())?;
-        if let Some(sel) = CONTENT_SELECTORS
-            .iter()
-            .find(|s| s.eq_ignore_ascii_case(name.as_str()))
-        {
+        check_env_name(component, name.as_str(), res)?;
+        if let Some(sel) = res.selector(name.as_str()) {
             anyhow::bail!(
                 "presenter `{component}` declares `{sel}`, which selects content rather than \
                  carrying material: it is an ordinary hashed input on the consumer"
             );
         }
     }
-    let owned = owned_host_names(component);
     for name in decl
         .files
         .iter()
@@ -529,11 +738,11 @@ pub fn check_declaration(component: &str, decl: &PresenterDecl) -> anyhow::Resul
             .with_context(|| format!("presenter `{component}` declares the name {name:?}"))?;
     }
     if let Some(sub) = &decl.subdir
-        && !owned.contains(&sub.as_str())
+        && res.name_owner(sub).map(|(_, o)| o) != Some(component)
     {
         anyhow::bail!(
-            "presenter `{component}` declares the subdirectory `{sub}`; only the first-party \
-             owner of a host name may"
+            "presenter `{component}` declares the subdirectory `{sub}`, which is not a name it \
+             reserves (`owned_names`)"
         );
     }
     check_case_collisions(
@@ -542,9 +751,10 @@ pub fn check_declaration(component: &str, decl: &PresenterDecl) -> anyhow::Resul
             .iter()
             .chain(&decl.merged_files)
             .map(String::as_str),
-        &owned,
+        res,
+        Some(component),
     )?;
-    check_case_collisions(component, decl.shims.iter().map(String::as_str), &[])?;
+    check_case_collisions(component, decl.shims.iter().map(String::as_str), res, None)?;
     Ok(())
 }
 
@@ -554,6 +764,7 @@ pub fn check_declaration(component: &str, decl: &PresenterDecl) -> anyhow::Resul
 pub fn check_rendered(
     component: &str,
     decl: &PresenterDecl,
+    res: &Reservations,
     rendered: &Rendered,
 ) -> anyhow::Result<()> {
     let size: usize = rendered.files.values().map(Vec::len).sum::<usize>()
@@ -569,7 +780,7 @@ pub fn check_rendered(
         );
     }
     for name in rendered.env.keys() {
-        check_env_name(component, name)?;
+        check_env_name(component, name, res)?;
         if !decl.templated && !decl.env.iter().any(|d| d.matches(name)) {
             anyhow::bail!(
                 "presenter `{component}` rendered the environment variable `{name}`, which it \
@@ -577,7 +788,6 @@ pub fn check_rendered(
             );
         }
     }
-    let owned = owned_host_names(component);
     for name in rendered.files.keys() {
         validate_file_name(name)
             .with_context(|| format!("presenter `{component}` rendered the file {name:?}"))?;
@@ -587,7 +797,12 @@ pub fn check_rendered(
             );
         }
     }
-    check_case_collisions(component, rendered.files.keys().map(String::as_str), &owned)?;
+    check_case_collisions(
+        component,
+        rendered.files.keys().map(String::as_str),
+        res,
+        Some(component),
+    )?;
     for shim in &rendered.shims {
         if !decl.shims.contains(shim) {
             anyhow::bail!(
@@ -615,9 +830,14 @@ pub fn check_rendered(
 }
 
 /// Check what a merge produced against the declaration.
-pub fn check_merged(component: &str, decl: &PresenterDecl, merged: &Merged) -> anyhow::Result<()> {
+pub fn check_merged(
+    component: &str,
+    decl: &PresenterDecl,
+    res: &Reservations,
+    merged: &Merged,
+) -> anyhow::Result<()> {
     for name in merged.env.keys() {
-        check_env_name(component, name)?;
+        check_env_name(component, name, res)?;
         if !decl.env.iter().any(|d| d.matches(name)) {
             anyhow::bail!(
                 "presenter `{component}` merged the environment variable `{name}`, which it does \
@@ -687,6 +907,27 @@ mod tests {
         }
     }
 
+    /// A fixture presenter that reserves one of each.
+    const OWNER: &str = "acme.owner";
+
+    fn owner_decl() -> PresenterDecl {
+        PresenterDecl {
+            env_prefixes: vec!["TOOL_CONFIG_".to_string()],
+            owned_names: vec!["cfgdir".to_string()],
+            content_selectors: vec!["TOOL_REGION".to_string()],
+            kinds: vec![source::MaterialKindDecl::new(
+                "pair",
+                &["id", "secret"],
+                &[],
+            )],
+            ..PresenterDecl::default()
+        }
+    }
+
+    fn res() -> Reservations {
+        Reservations::of([(OWNER, &owner_decl())]).expect("reservations")
+    }
+
     fn decl_files(names: &[&str]) -> PresenterDecl {
         PresenterDecl {
             files: names.iter().map(|n| (*n).to_string()).collect(),
@@ -726,42 +967,48 @@ mod tests {
 
         // Names match byte-exact: never by prefix, case or Unicode folding.
         let decl = decl_files(&["config"]);
-        assert!(check_rendered("p.x", &decl, &files(&["config"])).is_ok());
+        assert!(check_rendered("p.x", &decl, &res(), &files(&["config"])).is_ok());
         for near in ["Config", "\u{441}onfig", "config ", "config.d"] {
-            let e = err_text(check_rendered("p.x", &decl, &files(&[near])));
+            let e = err_text(check_rendered("p.x", &decl, &res(), &files(&[near])));
             assert!(e.contains("does not declare"), "{near:?}: {e}");
         }
 
-        // Host names, whatever their case.
-        for host in ["pin.json", "bin", "docker", "netrc", "BIN", "Pin.json"] {
+        // Host names and reserved names, whatever their case.
+        for host in ["pin.json", "bin", "cfgdir", "CfgDir", "BIN", "Pin.json"] {
             let decl = decl_files(&[host]);
-            assert!(check_declaration("p.x", &decl).is_err(), "{host}");
+            assert!(check_declaration("p.x", &decl, &res()).is_err(), "{host}");
         }
 
-        // GIT_CONFIG_* from anyone but the builtin git presenter.
-        for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE_0"] {
+        // A reserved prefix from anyone but its owner.
+        for name in ["TOOL_CONFIG_COUNT", "TOOL_CONFIG_VALUE_0"] {
             assert!(
-                check_declaration("p.x", &decl_env(&[name])).is_err(),
+                check_declaration("p.x", &decl_env(&[name]), &res()).is_err(),
                 "{name}"
             );
-            assert!(check_declaration(INDEXED_ENV_OWNER, &decl_env(&[name])).is_ok());
+            assert!(check_declaration(OWNER, &decl_env(&[name]), &res()).is_ok());
         }
         let indexed = PresenterDecl {
-            env: vec![EnvName::Indexed("GIT_CONFIG_KEY_".to_string())],
+            env: vec![EnvName::Indexed("TOOL_CONFIG_KEY_".to_string())],
             ..PresenterDecl::default()
         };
-        assert!(check_declaration("p.x", &indexed).is_err());
-        assert!(check_declaration(INDEXED_ENV_OWNER, &indexed).is_ok());
+        assert!(check_declaration("p.x", &indexed, &res()).is_err());
+        assert!(check_declaration(OWNER, &indexed, &res()).is_ok());
+        // An indexed family under no reserved prefix is nobody's.
+        let loose = PresenterDecl {
+            env: vec![EnvName::Indexed("LOOSE_".to_string())],
+            ..PresenterDecl::default()
+        };
+        assert!(check_declaration(OWNER, &loose, &res()).is_err());
         let r = Rendered {
-            env: BTreeMap::from([("GIT_CONFIG_KEY_12".to_string(), String::new())]),
+            env: BTreeMap::from([("TOOL_CONFIG_KEY_12".to_string(), String::new())]),
             ..Rendered::default()
         };
-        assert!(check_rendered(INDEXED_ENV_OWNER, &indexed, &r).is_ok());
+        assert!(check_rendered(OWNER, &indexed, &res(), &r).is_ok());
         let r = Rendered {
-            env: BTreeMap::from([("GIT_CONFIG_KEY_x".to_string(), String::new())]),
+            env: BTreeMap::from([("TOOL_CONFIG_KEY_x".to_string(), String::new())]),
             ..Rendered::default()
         };
-        assert!(check_rendered(INDEXED_ENV_OWNER, &indexed, &r).is_err());
+        assert!(check_rendered(OWNER, &indexed, &res(), &r).is_err());
 
         // A presenter declaring nothing writes nothing.
         let none = PresenterDecl::default();
@@ -769,8 +1016,8 @@ mod tests {
             env: BTreeMap::from([("TOKEN".to_string(), "v".to_string())]),
             ..Rendered::default()
         };
-        assert!(check_rendered("p.x", &none, &r).is_err());
-        assert!(check_rendered("p.x", &none, &files(&["f"])).is_err());
+        assert!(check_rendered("p.x", &none, &res(), &r).is_err());
+        assert!(check_rendered("p.x", &none, &res(), &files(&["f"])).is_err());
         let r = Rendered {
             sections: vec![ConfigSection {
                 claims: vec![],
@@ -778,12 +1025,12 @@ mod tests {
             }],
             ..Rendered::default()
         };
-        assert!(check_rendered("p.x", &none, &r).is_err());
+        assert!(check_rendered("p.x", &none, &res(), &r).is_err());
         let r = Rendered {
             shims: vec!["s".to_string()],
             ..Rendered::default()
         };
-        assert!(check_rendered("p.x", &none, &r).is_err());
+        assert!(check_rendered("p.x", &none, &res(), &r).is_err());
 
         // Over the host's size bound, naming it.
         let decl = decl_files(&["big"]);
@@ -792,7 +1039,8 @@ mod tests {
             ..Rendered::default()
         };
         assert!(
-            err_text(check_rendered("p.x", &decl, &r)).contains(&RENDERED_MAX_BYTES.to_string())
+            err_text(check_rendered("p.x", &decl, &res(), &r))
+                .contains(&RENDERED_MAX_BYTES.to_string())
         );
     }
 
@@ -810,17 +1058,17 @@ mod tests {
             "SHELLOPTS",
             "BASHOPTS",
         ] {
-            let e = err_text(check_declaration("p.x", &decl_env(&[name])));
+            let e = err_text(check_declaration("p.x", &decl_env(&[name]), &res()));
             assert!(e.contains("reserves"), "{name}: {e}");
         }
-        assert!(check_declaration("p.x", &decl_env(&["TOKEN"])).is_ok());
+        assert!(check_declaration("p.x", &decl_env(&["TOKEN"]), &res()).is_ok());
         // Only the builtin template presenter may be templated.
         let templated = PresenterDecl {
             templated: true,
             ..PresenterDecl::default()
         };
-        assert!(check_declaration("p.x", &templated).is_err());
-        assert!(check_declaration(TEMPLATE_PRESENTER, &templated).is_ok());
+        assert!(check_declaration("p.x", &templated, &res()).is_err());
+        assert!(check_declaration(TEMPLATE_PRESENTER, &templated, &res()).is_ok());
     }
 
     #[test]
@@ -834,31 +1082,35 @@ mod tests {
             "LD_PRELOAD",
             "BASH_FUNC_f%%",
             "SHELLOPTS",
-            "GIT_CONFIG_COUNT",
+            "TOOL_CONFIG_COUNT",
         ] {
             let r = Rendered {
                 env: BTreeMap::from([(name.to_string(), "v".to_string())]),
                 ..Rendered::default()
             };
             assert!(
-                check_rendered(TEMPLATE_PRESENTER, &decl, &r).is_err(),
+                check_rendered(TEMPLATE_PRESENTER, &decl, &res(), &r).is_err(),
                 "{name}"
             );
         }
         // Anything else is the author's to name.
         let r = Rendered {
-            env: BTreeMap::from([("GH_TOKEN".to_string(), "v".to_string())]),
+            env: BTreeMap::from([("TOOL_TOKEN".to_string(), "v".to_string())]),
             ..files(&["kubeconfig"])
         };
-        assert!(check_rendered(TEMPLATE_PRESENTER, &decl, &r).is_ok());
-        // Host names are refused at render too.
-        assert!(check_rendered(TEMPLATE_PRESENTER, &decl, &files(&["netrc"])).is_err());
-        assert!(check_rendered(TEMPLATE_PRESENTER, &decl, &files(&["Docker"])).is_err());
+        assert!(check_rendered(TEMPLATE_PRESENTER, &decl, &res(), &r).is_ok());
+        // Reserved names are refused at render too, in any case.
+        assert!(check_rendered(TEMPLATE_PRESENTER, &decl, &res(), &files(&["bin"])).is_err());
+        assert!(check_rendered(TEMPLATE_PRESENTER, &decl, &res(), &files(&["CfgDir"])).is_err());
     }
 
     #[test]
     fn names_differing_only_by_case_are_refused_on_every_platform() {
-        let e = err_text(check_declaration("p.x", &decl_files(&["AWS", "aws"])));
+        let e = err_text(check_declaration(
+            "p.x",
+            &decl_files(&["CONF", "conf"]),
+            &res(),
+        ));
         assert!(e.contains("only by case"), "{e}");
         let decl = PresenterDecl {
             templated: true,
@@ -867,27 +1119,101 @@ mod tests {
         let e = err_text(check_rendered(
             TEMPLATE_PRESENTER,
             &decl,
+            &res(),
             &files(&["Kc", "kc"]),
         ));
         assert!(e.contains("only by case"), "{e}");
-        // A host name's owner may use it; nobody else may, in any case.
-        let owner = PresenterDecl {
-            subdir: Some("docker".to_string()),
+        // A reserved name's owner may use it as its subdirectory; nobody else
+        // may, in any case, and an unreserved name is nobody's subdirectory.
+        let sub = |name: &str| PresenterDecl {
+            subdir: Some(name.to_string()),
             ..PresenterDecl::default()
         };
-        assert!(check_declaration("oci.docker", &owner).is_ok());
-        assert!(check_declaration("p.x", &owner).is_err());
-        assert!(check_declaration("auth.docker", &owner).is_err());
+        assert!(check_declaration(OWNER, &sub("cfgdir"), &res()).is_ok());
+        assert!(check_declaration("p.x", &sub("cfgdir"), &res()).is_err());
+        assert!(check_declaration("p.x", &sub("CFGDIR"), &res()).is_err());
+        assert!(check_declaration(OWNER, &sub("elsewhere"), &res()).is_err());
     }
 
     #[test]
     fn content_selectors_are_refused_for_every_presenter() {
-        for component in ["auth.aws", "auth.gcp", "acme.thing"] {
-            for sel in CONTENT_SELECTORS {
-                let e = err_text(check_declaration(component, &decl_env(&[sel])));
+        // The declarer included: a selector is nobody's to present.
+        for component in [OWNER, "p.x", "acme.thing"] {
+            for sel in ["TOOL_REGION", "tool_region"] {
+                let e = err_text(check_declaration(component, &decl_env(&[sel]), &res()));
                 assert!(e.contains("selects content"), "{component} {sel}: {e}");
             }
         }
+        // Nothing declared, nothing refused.
+        assert!(
+            check_declaration("p.x", &decl_env(&["TOOL_REGION"]), &Reservations::default()).is_ok()
+        );
+    }
+
+    /// G4/G5: a reservation is one presenter's: a second claimer of a prefix,
+    /// a name or a kind is refused, whichever registers first.
+    #[test]
+    fn a_reservation_has_one_owner() {
+        let owner = owner_decl();
+        let clash =
+            |decl: PresenterDecl| err_text(Reservations::of([(OWNER, &owner), ("p.x", &decl)]));
+        let e = clash(PresenterDecl {
+            env_prefixes: vec!["TOOL_".to_string()],
+            ..PresenterDecl::default()
+        });
+        assert!(e.contains("overlaps `TOOL_CONFIG_`"), "{e}");
+        let e = clash(PresenterDecl {
+            owned_names: vec!["CFGDIR".to_string()],
+            ..PresenterDecl::default()
+        });
+        assert!(
+            e.contains(&format!("`{OWNER}` reserves as `cfgdir`")),
+            "{e}"
+        );
+        let e = clash(PresenterDecl {
+            kinds: vec![source::MaterialKindDecl::new("pair", &["a"], &[])],
+            ..PresenterDecl::default()
+        });
+        assert!(e.contains("material kind `pair`"), "{e}");
+        // A kind requiring no field would be read as files: only files may.
+        let e = clash(PresenterDecl {
+            kinds: vec![source::MaterialKindDecl::new("empty", &[], &[])],
+            ..PresenterDecl::default()
+        });
+        assert!(e.contains("`empty` with no required field"), "{e}");
+        assert!(
+            Reservations::of([(
+                "p.x",
+                &PresenterDecl {
+                    kinds: vec![source::MaterialKindDecl::new(source::FILES_KIND, &[], &[])],
+                    ..PresenterDecl::default()
+                },
+            )])
+            .is_ok()
+        );
+        // A host name is nobody's to reserve.
+        let e = err_text(Reservations::of([(
+            "p.x",
+            &PresenterDecl {
+                owned_names: vec!["Bin".to_string()],
+                ..PresenterDecl::default()
+            },
+        )]));
+        assert!(e.contains("the host uses"), "{e}");
+        // Selectors are shared, not owned.
+        let again = PresenterDecl {
+            content_selectors: vec!["TOOL_REGION".to_string()],
+            ..PresenterDecl::default()
+        };
+        assert!(Reservations::of([(OWNER, &owner), ("p.x", &again)]).is_ok());
+        // Kinds are listed by name, whoever declared them.
+        let more = PresenterDecl {
+            kinds: vec![source::MaterialKindDecl::new("a_kind", &["a"], &[])],
+            ..PresenterDecl::default()
+        };
+        let r = Reservations::of([(OWNER, &owner), ("p.x", &more)]).expect("disjoint");
+        let names: Vec<&str> = r.kinds().iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["a_kind", "pair"]);
     }
 
     struct Panics;

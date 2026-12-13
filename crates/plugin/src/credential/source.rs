@@ -15,79 +15,57 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-/// A material kind: the core contract between what a source yields and what a
+/// A material kind: the contract between what a source yields and what a
 /// presenter (or a cache scheme) accepts (D4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MaterialKind {
-    /// `access_key_id`, `secret_access_key`, optional `session_token`.
-    Aws,
-    /// `token`.
-    Bearer,
-    /// `id_token`.
-    IdToken,
-    /// `username`, `password`.
-    Basic,
-    /// Opaque named files.
-    Files,
+///
+/// Kinds are declared by the plugins that know them, on a presenter's
+/// [`PresenterDecl::kinds`](super::PresenterDecl::kinds), and the host holds
+/// the union ([`Reservations`](super::Reservations) refuses a name declared
+/// twice). The SDK names none but [`FILES_KIND`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MaterialKindDecl {
+    /// The name declarations and messages use.
+    pub name: String,
+    /// The fields material of this kind always holds, by their canonical
+    /// spelling. Empty for a kind of opaque files.
+    pub fields: Vec<String>,
+    /// The fields it may also hold.
+    #[serde(default)]
+    pub optional: Vec<String>,
 }
 
-impl MaterialKind {
-    pub const ALL: [MaterialKind; 5] = [
-        MaterialKind::Aws,
-        MaterialKind::Bearer,
-        MaterialKind::IdToken,
-        MaterialKind::Basic,
-        MaterialKind::Files,
-    ];
+/// The kind of material that is named files and no field: what a
+/// [`Yield::Files`] is.
+pub const FILES_KIND: &str = "files";
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Aws => "aws",
-            Self::Bearer => "bearer",
-            Self::IdToken => "id_token",
-            Self::Basic => "basic",
-            Self::Files => "files",
+impl MaterialKindDecl {
+    /// A kind with these required and optional fields.
+    pub fn new(name: &str, fields: &[&str], optional: &[&str]) -> Self {
+        let owned = |s: &[&str]| s.iter().map(|f| (*f).to_string()).collect();
+        Self {
+            name: name.to_string(),
+            fields: owned(fields),
+            optional: owned(optional),
         }
     }
 
-    /// The fields material of this kind holds, by their canonical spelling.
-    pub fn fields(self) -> &'static [&'static str] {
-        match self {
-            Self::Aws => &["access_key_id", "secret_access_key", "session_token"],
-            Self::Bearer => &["token"],
-            Self::IdToken => &["id_token"],
-            Self::Basic => &["username", "password"],
-            Self::Files => &[],
-        }
+    /// Every field it may hold, required first.
+    pub fn all_fields(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().chain(&self.optional).map(String::as_str)
     }
 
-    /// The kind a set of field names is structurally, when exactly one fits
-    /// (D4: a legacy undeclared source is typed from its fields).
-    pub fn infer(fields: &BTreeSet<String>) -> Option<MaterialKind> {
-        let has = |n: &str| fields.contains(n);
-        let fits: Vec<MaterialKind> = [
-            (
-                MaterialKind::Aws,
-                has("access_key_id") && has("secret_access_key"),
-            ),
-            (MaterialKind::Basic, has("username") && has("password")),
-            (MaterialKind::IdToken, has("id_token")),
-            (MaterialKind::Bearer, has("token")),
-        ]
-        .into_iter()
-        .filter_map(|(k, fit)| fit.then_some(k))
-        .collect();
-        match fits.as_slice() {
-            [one] => Some(*one),
+    /// The kind a set of field names is structurally, when exactly one of
+    /// `kinds` fits (D4: a legacy undeclared source is typed from its
+    /// fields). A kind fits when the set holds every field it requires; a
+    /// kind that requires none (files) never fits a field set.
+    pub fn infer<'k>(fields: &BTreeSet<String>, kinds: &'k [MaterialKindDecl]) -> Option<&'k str> {
+        let mut fits = kinds.iter().filter(|k| {
+            !k.fields.is_empty() && k.fields.iter().all(|f| fields.contains(f.as_str()))
+        });
+        match (fits.next(), fits.next()) {
+            (Some(one), None) => Some(one.name.as_str()),
             _ => None,
         }
-    }
-}
-
-impl std::fmt::Display for MaterialKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -103,11 +81,11 @@ pub enum Yield {
 }
 
 impl Yield {
-    /// The kind it is, declared or inferred, for messages.
-    pub fn kind(&self) -> Option<MaterialKind> {
+    /// The kind it is among the registered `kinds`, for messages.
+    pub fn kind<'k>(&self, kinds: &'k [MaterialKindDecl]) -> Option<&'k str> {
         match self {
-            Self::Fields(f) => MaterialKind::infer(f),
-            Self::Files(_) => Some(MaterialKind::Files),
+            Self::Fields(f) => MaterialKindDecl::infer(f, kinds),
+            Self::Files(_) => Some(FILES_KIND),
             Self::Deferred => None,
         }
     }
@@ -122,16 +100,21 @@ impl Yield {
     }
 }
 
-/// The kinds a presenter accepts, derived from the fields it reads: every
-/// kind whose canonical fields satisfy each required field.
-pub fn accepted_kinds(accepts: &[AcceptedField]) -> Vec<MaterialKind> {
-    MaterialKind::ALL
-        .into_iter()
-        .filter(|k| *k != MaterialKind::Files)
+/// The kinds of `kinds` a presenter accepts, derived from the fields it
+/// reads: every kind with fields whose fields satisfy each required field, in
+/// the order `kinds` lists them.
+pub fn accepted_kinds(accepts: &[AcceptedField], kinds: &[MaterialKindDecl]) -> Vec<String> {
+    if accepts.is_empty() {
+        return Vec::new();
+    }
+    kinds
+        .iter()
+        .filter(|k| !k.fields.is_empty())
         .filter(|k| {
-            let fields: BTreeSet<String> = k.fields().iter().map(|s| (*s).to_string()).collect();
-            !accepts.is_empty() && missing_fields(&fields, accepts).is_empty()
+            let fields: BTreeSet<String> = k.all_fields().map(str::to_string).collect();
+            missing_fields(&fields, accepts).is_empty()
         })
+        .map(|k| k.name.clone())
         .collect()
 }
 
@@ -254,10 +237,13 @@ pub struct KindMismatch {
     pub index: usize,
     pub label: String,
     pub yields: Yield,
+    /// The registered kind `yields` is, if exactly one fits.
+    pub yields_kind: Option<String>,
     pub presenter: String,
     /// The fields it needs and the source lacks, with their spellings.
     pub missing: Vec<AcceptedField>,
-    pub accepted: Vec<MaterialKind>,
+    /// The registered kinds the presenter accepts, by name.
+    pub accepted: Vec<String>,
 }
 
 impl std::fmt::Display for KindMismatch {
@@ -274,10 +260,7 @@ impl std::fmt::Display for KindMismatch {
             Yield::Files(f) => ("files", names(f)),
             Yield::Deferred => ("fields", "nothing known".to_string()),
         };
-        let kind = self
-            .yields
-            .kind()
-            .map_or_else(|| "no single kind".to_string(), |k| k.to_string());
+        let kind = self.yields_kind.as_deref().unwrap_or("no single kind");
         let missing = self
             .missing
             .iter()
@@ -287,11 +270,7 @@ impl std::fmt::Display for KindMismatch {
         let accepted = if self.accepted.is_empty() {
             "none of the material kinds".to_string()
         } else {
-            self.accepted
-                .iter()
-                .map(|k| k.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            self.accepted.join(", ")
         };
         write!(
             f,
@@ -362,18 +341,43 @@ mod tests {
         }
     }
 
+    fn kinds() -> Vec<MaterialKindDecl> {
+        vec![
+            MaterialKindDecl::new("pair", &["key_id", "secret"], &["session"]),
+            MaterialKindDecl::new("bearer", &["token"], &[]),
+            MaterialKindDecl::new("id_token", &["id_token"], &[]),
+            MaterialKindDecl::new(FILES_KIND, &[], &[]),
+        ]
+    }
+
     #[test]
     fn kinds_are_inferred_only_when_unambiguous() {
-        assert_eq!(
-            MaterialKind::infer(&set(&["token"])),
-            Some(MaterialKind::Bearer)
-        );
-        assert_eq!(
-            MaterialKind::infer(&set(&["access_key_id", "secret_access_key"])),
-            Some(MaterialKind::Aws)
-        );
-        assert_eq!(MaterialKind::infer(&set(&["token", "id_token"])), None);
-        assert_eq!(MaterialKind::infer(&set(&["value"])), None);
+        let kinds = kinds();
+        let infer = |f: &[&str]| MaterialKindDecl::infer(&set(f), &kinds);
+        assert_eq!(infer(&["token"]), Some("bearer"));
+        assert_eq!(infer(&["key_id", "secret"]), Some("pair"));
+        assert_eq!(infer(&["key_id", "secret", "session"]), Some("pair"));
+        assert_eq!(infer(&["key_id"]), None);
+        assert_eq!(infer(&["token", "id_token"]), None);
+        assert_eq!(infer(&["value"]), None);
+        // A kind of files never fits a field set, even an empty one.
+        assert_eq!(infer(&[]), None);
+        assert_eq!(Yield::Files(set(&["f"])).kind(&kinds), Some(FILES_KIND));
+        // Nothing registered, nothing inferred.
+        assert_eq!(MaterialKindDecl::infer(&set(&["token"]), &[]), None);
+    }
+
+    #[test]
+    fn accepted_kinds_come_from_the_registered_kinds() {
+        use crate::credential::kit::accepts;
+        let kinds = kinds();
+        let token = [accepts("token", &["token", "id_token"], true)];
+        assert_eq!(accepted_kinds(&token, &kinds), ["bearer", "id_token"]);
+        // An optional field counts toward what a kind holds.
+        let session = [accepts("session", &["session"], true)];
+        assert_eq!(accepted_kinds(&session, &kinds), ["pair"]);
+        // Reading nothing accepts no kind in particular.
+        assert!(accepted_kinds(&[], &kinds).is_empty());
     }
 
     #[test]
