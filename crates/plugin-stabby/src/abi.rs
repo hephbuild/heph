@@ -465,6 +465,8 @@ pub const PRESENTER_REQUIRES: u32 = 3;
 pub const PRESENTER_MERGE: u32 = 4;
 /// `respond(&RespondRequest)` → the helper's stdout bytes, as a JSON array.
 pub const PRESENTER_RESPOND: u32 = 5;
+/// `check(&CheckRequest)` → `Vec<Claim>`.
+pub const PRESENTER_CHECK: u32 = 6;
 
 /// An owned, ABI-stable handle to a plugin's credential presenter.
 pub type DynCredentialPresenter =
