@@ -12,7 +12,7 @@
 
 use crate::abi::{
     CONTEXT_ENV, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND, DynCredentialPresenter,
-    DynCredentialSource, DynSourceContext, PRESENTER_DECLARATION, PRESENTER_MERGE,
+    DynCredentialSource, DynSourceContext, PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE,
     PRESENTER_PRESENT, PRESENTER_REQUIRES, PRESENTER_RESPOND, SOURCE_ACQUIRE, SOURCE_PROBE,
     SOURCE_YIELDS, StableCredentialPresenterDyn, StableCredentialSourceDyn, StableSourceContext,
 };
@@ -26,8 +26,8 @@ use hplugin::credential::source::{
     Acquired, CommandRequest, CredentialSource, ProbeOutcome, SourceContext, Yield,
 };
 use hplugin::credential::{
-    AcceptedField, CredentialPresenter, MergeRequest, Merged, PresentRequest, PresenterDecl,
-    Rendered, RespondRequest,
+    AcceptedField, CheckRequest, Claim, CredentialPresenter, MergeRequest, Merged, PresentRequest,
+    PresenterDecl, Rendered, RespondRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -148,6 +148,10 @@ impl CredentialPresenter for PluginPresenter {
             Stage::Parse,
             request(config)?,
         )
+    }
+
+    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        self.call(PRESENTER_CHECK, "check", Stage::Parse, request(req)?)
     }
 
     fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
