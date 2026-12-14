@@ -137,7 +137,7 @@ pub struct ConfigYaml {
     /// Resource pools, one entry per pool: `{unit: <count|cpu|bytes>, value:
     /// <amount>}`, or the amount alone for `cpu` (CPUs, or `50%` of the
     /// parallelism), `memory` (a size, or a percentage of the memory this
-    /// process may use) and a `count` pool (`docker: 2`). A pool with no value
+    /// process may use) and a `count` pool (`licenses: 2`). A pool with no value
     /// is unbounded; `0` declares a pool whose capacity each run sets
     /// (`--resource gpu=<n>` or `HEPH_RESOURCE_GPU=<n>`). A profile overrides
     /// per pool; a pool's unit cannot change across profiles.
