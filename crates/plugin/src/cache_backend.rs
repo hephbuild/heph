@@ -21,7 +21,8 @@
 pub mod wire;
 
 use crate::credential::Material;
-use crate::credential::source::MaterialKind;
+#[cfg(doc)]
+use crate::credential::source::MaterialKindDecl;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -34,9 +35,9 @@ use std::sync::Arc;
 pub struct BackendDecl {
     /// The URI schemes it serves (`s3`, `s3a`), without `://`.
     pub schemes: Vec<String>,
-    /// The material kinds a cache credential may have, in order of
-    /// preference.
-    pub accepts: Vec<MaterialKind>,
+    /// The material kinds a cache credential may have, by their registered
+    /// names ([`MaterialKindDecl::name`]), in order of preference.
+    pub accepts: Vec<String>,
     /// The prefix of the environment variables it reads (`HEPH_S3_`).
     pub env_namespace: String,
     /// Its label in telemetry and diagnostics (`s3`).

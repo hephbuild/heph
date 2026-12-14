@@ -1680,10 +1680,7 @@ impl Engine {
                     schemes: b.decl.schemes.clone(),
                 })
                 .collect(),
-            presenters: presenters
-                .iter()
-                .map(|p| p.component().to_owned())
-                .collect(),
+            presenters: presenters.components().map(str::to_owned).collect(),
             sources: credential_sources.iter().map(|(c, _)| c.clone()).collect(),
         };
         info.drivers.sort();
@@ -1725,6 +1722,7 @@ impl Engine {
         }
         self.hooks.extend(hooks);
         self.presenters.insert(presenters);
+        self.remote_caches.kinds = self.presenters.kinds().to_vec();
         self.remote_caches.backends.insert(backends);
         self.credential_sources.extend(credential_sources);
         self.plugins.insert(name.to_string(), info);

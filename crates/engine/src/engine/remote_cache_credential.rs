@@ -10,15 +10,62 @@
 use crate::engine::cache_credential::CacheCredentialCell;
 use crate::engine::credential::Material;
 use async_trait::async_trait;
-use hplugin::credential::source::MaterialKind;
+use hplugin::credential::source::MaterialKindDecl;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
 };
 use std::sync::Arc;
 
-/// What core's `http(s)://` backend accepts, in order of preference: a bearer
-/// token wins over a username and password when both are there.
-pub(crate) const HTTP_ACCEPTS: &[MaterialKind] = &[MaterialKind::Bearer, MaterialKind::Basic];
+/// The kind holding a bearer `token`, as the auth plugin registers it.
+const BEARER: &str = "bearer";
+/// The kind holding a `username` and a `password`, as the auth plugin
+/// registers it.
+const BASIC: &str = "basic";
+
+/// What core's `http(s)://` backend accepts, by kind name, in order of
+/// preference: a bearer token wins over a username and password when both
+/// are there.
+pub(crate) const HTTP_ACCEPTS: &[&str] = &[BEARER, BASIC];
+
+/// What a cache's backend accepts: the kind names it declared, in its order,
+/// and the registered declaration of each (D4: a kind is registered by the
+/// plugin that knows it, never known to core). A name no plugin registered
+/// fits no material.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Accepts {
+    names: Vec<String>,
+    kinds: Vec<MaterialKindDecl>,
+}
+
+impl Accepts {
+    /// `names`, resolved against the registered `kinds`.
+    pub(crate) fn resolve<S: AsRef<str>>(names: &[S], kinds: &[MaterialKindDecl]) -> Self {
+        let names: Vec<String> = names.iter().map(|n| n.as_ref().to_owned()).collect();
+        let kinds = names
+            .iter()
+            .filter_map(|n| kinds.iter().find(|k| &k.name == n).cloned())
+            .collect();
+        Self { names, kinds }
+    }
+
+    /// Core's `http(s)://` accepts, over the bearer and basic kinds as the
+    /// auth plugin declares them.
+    #[cfg(test)]
+    pub(crate) fn http_for_tests() -> Self {
+        Self::resolve(
+            HTTP_ACCEPTS,
+            &[
+                MaterialKindDecl::new(BEARER, &["token"], &[]),
+                MaterialKindDecl::new(BASIC, &["username", "password"], &[]),
+            ],
+        )
+    }
+
+    /// The registered declaration of the accepted kind `name`.
+    fn decl(&self, name: &str) -> Option<&MaterialKindDecl> {
+        self.kinds.iter().find(|k| k.name == name)
+    }
+}
 
 /// The material a cache's backend accepts did not come out of the credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +77,7 @@ pub(crate) struct KindMismatch {
     pub yielded: Vec<String>,
     /// The first required field that is missing, when an accepted kind was
     /// half there.
-    pub missing: Option<&'static str>,
+    pub missing: Option<String>,
 }
 
 impl std::fmt::Display for KindMismatch {
@@ -59,27 +106,25 @@ impl std::error::Error for KindMismatch {}
 
 /// The kind of `accepts`, in its order, that `material` is (I14): the check a
 /// cache's credential passes before its material reaches the backend.
-pub(crate) fn fit_kind(
-    accepts: &[MaterialKind],
+pub(crate) fn fit_kind<'a>(
+    accepts: &'a Accepts,
     material: &Material,
-) -> Result<MaterialKind, KindMismatch> {
-    if let Some(kind) = accepts.iter().find(|k| k.check(material).is_ok()) {
-        return Ok(*kind);
+) -> Result<&'a str, KindMismatch> {
+    let decls = || accepts.names.iter().filter_map(|n| accepts.decl(n));
+    if let Some(kind) = decls().find(|k| k.check(material).is_ok()) {
+        return Ok(kind.name.as_str());
     }
     // A kind half there is the likelier intent: name what it lacks.
-    let missing = accepts.iter().find_map(|k| {
+    let missing = decls().find_map(|k| {
         let half = k
-            .required()
+            .fields
             .iter()
-            .any(|spellings| material.field(spellings).is_some());
-        half.then(|| k.check(material).err()).flatten()
+            .any(|f| k.spellings(f).any(|n| material.fields.contains_key(n)));
+        half.then(|| k.check(material).err().map(str::to_owned))
+            .flatten()
     });
     Err(KindMismatch {
-        accepts: accepts
-            .iter()
-            .map(|k| k.as_str())
-            .collect::<Vec<_>>()
-            .join(" or "),
+        accepts: accepts.names.join(" or "),
         yielded: material.fields.keys().cloned().collect(),
         missing,
     })
@@ -120,11 +165,12 @@ struct AuthorizingService {
     cell: Arc<CacheCredentialCell>,
 }
 
-/// The `Authorization` value for `material`, by [`HTTP_ACCEPTS`]' order.
-fn authorization(material: &Material) -> Option<String> {
-    match fit_kind(HTTP_ACCEPTS, material).ok()? {
-        MaterialKind::Bearer => Some(format!("Bearer {}", material.field(&["token"])?)),
-        MaterialKind::Basic => {
+/// The `Authorization` value for `material`, by `accepts`' order (the
+/// cell's, resolved from [`HTTP_ACCEPTS`]).
+fn authorization(accepts: &Accepts, material: &Material) -> Option<String> {
+    match fit_kind(accepts, material).ok()? {
+        BEARER => Some(format!("Bearer {}", material.field(&["token"])?)),
+        BASIC => {
             use base64::Engine as _;
             let username = material.field(&["username"])?;
             let password = material.field(&["password"])?;
@@ -147,7 +193,7 @@ impl HttpService for AuthorizingService {
             .material_for_op()
             .await
             .map_err(|e| HttpError::new(HttpErrorKind::Unknown, e))?;
-        let Some(value) = authorization(&material) else {
+        let Some(value) = authorization(self.cell.accepts(), &material) else {
             return Err(HttpError::new(
                 HttpErrorKind::Unknown,
                 no_material(&self.cell, "bearer or basic"),
@@ -200,41 +246,69 @@ mod tests {
         let both = material(&[("token", "T"), ("username", "u"), ("password", "p")]);
         let half_pair = material(&[("access_key_id", "AK")]);
 
-        let key_pair = &[MaterialKind::Aws][..];
-        let token = &[MaterialKind::Bearer][..];
-        assert_eq!(fit_kind(key_pair, &pair), Ok(MaterialKind::Aws));
-        assert_eq!(fit_kind(key_pair, &pascal), Ok(MaterialKind::Aws));
-        let refused = fit_kind(key_pair, &bearer).expect_err("bearer to a key pair");
-        assert_eq!(refused.accepts, "aws");
+        let kinds = kinds();
+        let key_pair = Accepts::resolve(&["pair"], &kinds);
+        let token = Accepts::resolve(&[BEARER], &kinds);
+        let http = Accepts::resolve(HTTP_ACCEPTS, &kinds);
+        assert_eq!(fit_kind(&key_pair, &pair), Ok("pair"));
+        // A registered alias spelling fits too.
+        assert_eq!(fit_kind(&key_pair, &pascal), Ok("pair"));
+        let refused = fit_kind(&key_pair, &bearer).expect_err("bearer to a key pair");
+        assert_eq!(refused.accepts, "pair");
         assert_eq!(refused.yielded, vec!["token".to_owned()]);
         assert_eq!(refused.missing, None);
-        let half = fit_kind(key_pair, &half_pair).expect_err("half a key pair");
-        assert_eq!(half.missing, Some("secret_access_key"));
+        let half = fit_kind(&key_pair, &half_pair).expect_err("half a key pair");
+        assert_eq!(half.missing.as_deref(), Some("secret_access_key"));
         assert!(half.to_string().contains("secret_access_key"), "{half}");
 
-        assert_eq!(fit_kind(token, &bearer), Ok(MaterialKind::Bearer));
-        assert_eq!(fit_kind(token, &pair).expect_err("pair").accepts, "bearer");
-        assert!(fit_kind(token, &basic).is_err());
+        assert_eq!(fit_kind(&token, &bearer), Ok(BEARER));
+        assert_eq!(fit_kind(&token, &pair).expect_err("pair").accepts, "bearer");
+        assert!(fit_kind(&token, &basic).is_err());
 
-        assert_eq!(fit_kind(HTTP_ACCEPTS, &bearer), Ok(MaterialKind::Bearer));
-        assert_eq!(fit_kind(HTTP_ACCEPTS, &basic), Ok(MaterialKind::Basic));
-        assert_eq!(fit_kind(HTTP_ACCEPTS, &both), Ok(MaterialKind::Bearer));
-        let e = fit_kind(HTTP_ACCEPTS, &pair).expect_err("pair to http");
+        assert_eq!(fit_kind(&http, &bearer), Ok(BEARER));
+        assert_eq!(fit_kind(&http, &basic), Ok(BASIC));
+        assert_eq!(fit_kind(&http, &both), Ok(BEARER));
+        let e = fit_kind(&http, &pair).expect_err("pair to http");
         assert_eq!(e.accepts, "bearer or basic");
         assert_eq!(
-            fit_kind(HTTP_ACCEPTS, &material(&[("username", "u")]))
+            fit_kind(&http, &material(&[("username", "u")]))
                 .expect_err("half basic")
-                .missing,
+                .missing
+                .as_deref(),
             Some("password")
         );
 
-        let e = fit_kind(&[], &bearer).expect_err("no credential here");
+        let e = fit_kind(&Accepts::default(), &bearer).expect_err("no credential here");
         assert!(e.to_string().contains("takes no credential"), "{e}");
+
+        // A kind no plugin registered fits nothing, and is still named.
+        let unknown = Accepts::resolve(&["unregistered"], &kinds);
+        let e = fit_kind(&unknown, &bearer).expect_err("unregistered kind");
+        assert_eq!(e.accepts, "unregistered");
+    }
+
+    /// The kinds a host would hold: auth's, and a key pair whose plugin
+    /// declares PascalCase aliases (as a vendor's STS answers).
+    fn kinds() -> Vec<MaterialKindDecl> {
+        vec![
+            MaterialKindDecl::new(BEARER, &["token"], &[]),
+            MaterialKindDecl::new(BASIC, &["username", "password"], &[]),
+            MaterialKindDecl::new(
+                "pair",
+                &["access_key_id", "secret_access_key"],
+                &["session_token"],
+            )
+            .with_aliases("access_key_id", &["AccessKeyId"])
+            .with_aliases("secret_access_key", &["SecretAccessKey"])
+            .with_aliases("session_token", &["SessionToken"]),
+        ]
     }
 
     /// `http(s)://` signs with a bearer token over a username and password.
     #[test]
     fn the_http_authorization_prefers_the_bearer_token() {
+        let http = Accepts::resolve(HTTP_ACCEPTS, &kinds());
+        let authorization = |m: &Material| authorization(&http, m);
         assert_eq!(
             authorization(&material(&[
                 ("token", "T"),
@@ -254,8 +328,8 @@ mod tests {
     #[test]
     fn a_kind_mismatch_never_quotes_material() {
         let secret = "s3cr3t-value";
-        let e =
-            fit_kind(&[MaterialKind::Aws], &material(&[("token", secret)])).expect_err("mismatch");
+        let pair = Accepts::resolve(&["pair"], &kinds());
+        let e = fit_kind(&pair, &material(&[("token", secret)])).expect_err("mismatch");
         assert!(!e.to_string().contains(secret), "{e}");
         assert!(!format!("{e:?}").contains(secret), "{e:?}");
     }

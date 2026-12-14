@@ -23,7 +23,7 @@ use crate::engine::credential_store::{CredentialStore, store_stamp};
 use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::error::CycleError;
 use crate::engine::live_credential::{Held, Refresher, Remembered, SharedRefresh, refresh_shared};
-use crate::engine::remote_cache_credential::{KindMismatch, fit_kind};
+use crate::engine::remote_cache_credential::{Accepts, KindMismatch, fit_kind};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hbuiltins::plugincredential::{DRIVER_NAME, parse_declaration};
@@ -31,7 +31,7 @@ use hcore::events::BuildEventKind;
 pub use hcore::events::CacheDisablePhase;
 use hcore::hasync::StdCancellationToken;
 use hmodel::htaddr::Addr;
-use hplugin::credential::source::MaterialKind;
+use hplugin::credential::source::MaterialKindDecl;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -213,8 +213,9 @@ pub(crate) struct CacheCredentialCell {
     pub(super) cache: String,
     pub(super) credential: Addr,
     /// The material kinds the cache's backend accepts, in its order of
-    /// preference (its declaration's `accepts`).
-    accepts: Vec<MaterialKind>,
+    /// preference (its declaration's `accepts`), resolved against the
+    /// registered kinds.
+    accepts: Accepts,
     /// `heph auth login <credential>`, for the warnings.
     remedy: String,
     state: parking_lot::Mutex<CellState>,
@@ -307,7 +308,7 @@ impl std::fmt::Debug for CacheCredentialCell {
 }
 
 impl CacheCredentialCell {
-    pub(crate) fn new(cache: &str, credential: &Addr, accepts: Vec<MaterialKind>) -> Arc<Self> {
+    pub(crate) fn new(cache: &str, credential: &Addr, accepts: Accepts) -> Arc<Self> {
         Arc::new(Self {
             cache: cache.to_owned(),
             credential: credential.clone(),
@@ -328,14 +329,20 @@ impl CacheCredentialCell {
     }
 
     /// The cell for `def`, when it names a credential; `accepts` is what its
-    /// backend declares.
-    pub(crate) fn for_def(
+    /// backend declares, by kind name, and `kinds` every registered kind.
+    pub(crate) fn for_def<S: AsRef<str>>(
         def: &crate::engine::RemoteCacheDef,
-        accepts: &[MaterialKind],
+        accepts: &[S],
+        kinds: &[MaterialKindDecl],
     ) -> Option<Arc<Self>> {
         def.credential
             .as_ref()
-            .map(|addr| Self::new(&def.name, addr, accepts.to_vec()))
+            .map(|addr| Self::new(&def.name, addr, Accepts::resolve(accepts, kinds)))
+    }
+
+    /// What the cache's backend accepts.
+    pub(crate) fn accepts(&self) -> &Accepts {
+        &self.accepts
     }
 
     /// `acquired`'s material, held, when it is a kind the cache's backend
@@ -434,11 +441,7 @@ impl CacheCredentialCell {
     /// An enabled cell holding a bearer that never lapses.
     #[cfg(test)]
     pub(crate) fn enabled_for_tests(cache: &str, credential: &Addr) -> Arc<Self> {
-        let cell = Self::new(
-            cache,
-            credential,
-            crate::engine::remote_cache_credential::HTTP_ACCEPTS.to_vec(),
-        );
+        let cell = Self::new(cache, credential, Accepts::http_for_tests());
         cell.enabled.store(true, Ordering::Release);
         cell.state.lock().state = CacheCredentialState::Enabled;
         *cell.material.write() = Some(Arc::new(Held {
@@ -1746,11 +1749,7 @@ mod tests {
 
     /// A cell over core's `http(s)://` backend.
     fn http_cell(credential: &Addr) -> Arc<CacheCredentialCell> {
-        CacheCredentialCell::new(
-            "main",
-            credential,
-            crate::engine::remote_cache_credential::HTTP_ACCEPTS.to_vec(),
-        )
+        CacheCredentialCell::new("main", credential, Accepts::http_for_tests())
     }
 
     /// D36: the first lookup claims the walk; a later one during it waits,
@@ -2479,11 +2478,22 @@ mod tests {
         use crate::engine::cache_backend_registry::{BackendRegistry, MissingBackend};
         use crate::engine::{RemoteCacheDef, RemoteCacheSet};
 
+        // The kinds the host would hold: auth's, and a key pair a vendor
+        // plugin declares.
+        let kinds = [
+            MaterialKindDecl::new("bearer", &["token"], &[]),
+            MaterialKindDecl::new("basic", &["username", "password"], &[]),
+            MaterialKindDecl::new(
+                "aws",
+                &["access_key_id", "secret_access_key"],
+                &["session_token"],
+            ),
+        ];
         let mut backends = BackendRegistry::default();
         for (plugin, schemes, accepts) in [
-            ("aws", &["s3", "s3a"][..], vec![MaterialKind::Aws]),
-            ("gcp", &["gs"][..], vec![MaterialKind::Bearer]),
-            ("azure", &["az", "abfss"][..], vec![MaterialKind::Bearer]),
+            ("aws", &["s3", "s3a"][..], vec!["aws".to_owned()]),
+            ("gcp", &["gs"][..], vec!["bearer".to_owned()]),
+            ("azure", &["az", "abfss"][..], vec!["bearer".to_owned()]),
         ] {
             let prepared = backends
                 .prepare(
@@ -2534,6 +2544,7 @@ mod tests {
                 home.path().to_path_buf(),
                 false,
                 &backends,
+                &kinds,
                 MissingBackend::Fail,
             )
             .unwrap_or_else(|e| panic!("build {uri}: {e:#}"));

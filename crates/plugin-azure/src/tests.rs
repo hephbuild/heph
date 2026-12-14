@@ -1,6 +1,7 @@
 use super::*;
 use cache_objstore::object_store::memory::InMemory;
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
+use hplugin::credential::source::MaterialKindDecl;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -165,14 +166,26 @@ fn a_cache_kind_must_fit_its_scheme() {
     let bearer = material(&[("token", "T")]);
     let aws = material(&[("access_key_id", "AK"), ("secret_access_key", "SK")]);
     let basic = material(&[("username", "u"), ("password", "p")]);
-    let kind_of = |m: &Material| MaterialKind::infer(&m.fields.keys().cloned().collect());
+    // The kinds the host would hold: auth's and the aws plugin's.
+    let kinds = [
+        MaterialKindDecl::new("bearer", &["token"], &[]),
+        MaterialKindDecl::new("basic", &["username", "password"], &[]),
+        MaterialKindDecl::new(
+            "aws",
+            &["access_key_id", "secret_access_key"],
+            &["session_token"],
+        ),
+    ];
+    let kind_of =
+        |m: &Material| MaterialKindDecl::infer(&m.fields.keys().cloned().collect(), &kinds);
     for scheme in ["az", "adl", "azure", "abfs", "abfss"] {
         assert!(
             decl.schemes.iter().any(|s| s == scheme),
             "{scheme} is not declared"
         );
-        assert_eq!(decl.accepts, vec![MaterialKind::Bearer], "{scheme}");
-        let accepts = |m: &Material| kind_of(m).is_some_and(|k| decl.accepts.contains(&k));
+        assert_eq!(decl.accepts, ["bearer"], "{scheme}");
+        let accepts =
+            |m: &Material| kind_of(m).is_some_and(|k| decl.accepts.iter().any(|a| a == k));
         assert!(accepts(&bearer), "{scheme} refuses bearer");
         assert!(!accepts(&aws), "{scheme} accepts aws");
         assert!(!accepts(&basic), "{scheme} accepts basic");

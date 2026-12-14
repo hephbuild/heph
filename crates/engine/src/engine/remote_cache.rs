@@ -79,6 +79,7 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use hcore::hasync::Cancellable;
 use hmodel::htaddr::Addr;
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
+use hplugin::credential::source::MaterialKindDecl;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -665,7 +666,13 @@ impl ConfiguredCache {
     /// [`Self::with_credential`] so the backend's client and the set share one.
     #[cfg(test)]
     fn new(def: RemoteCacheDef, backend: impl stub::IntoBackend) -> Self {
-        let credential = CacheCredentialCell::for_def(&def, HTTP_ACCEPTS);
+        let credential = def.credential.as_ref().map(|addr| {
+            CacheCredentialCell::new(
+                &def.name,
+                addr,
+                crate::engine::remote_cache_credential::Accepts::http_for_tests(),
+            )
+        });
         Self::with_credential(def, backend.into_backend(), Arc::default(), credential)
     }
 
@@ -1175,13 +1182,15 @@ impl RemoteCacheSet {
     /// Build the set from definitions. Backend construction is synchronous (no
     /// network), so a bad URI fails here, at engine startup, with context.
     /// Only core's own schemes: no plugin backend is registered here, so any
-    /// other scheme is [`MissingCacheBackend`].
+    /// other scheme is [`MissingCacheBackend`]; nor any material kind, so a
+    /// cache that names a credential is never enabled.
     pub fn new(defs: &[RemoteCacheDef], home: PathBuf) -> anyhow::Result<Arc<Self>> {
         Self::build(
             defs,
             home,
             false,
             &BackendRegistry::default(),
+            &[],
             MissingBackend::Fail,
         )
     }
@@ -1202,6 +1211,7 @@ impl RemoteCacheSet {
         home: PathBuf,
         allow_http_for_tests: bool,
         backends: &BackendRegistry,
+        kinds: &[MaterialKindDecl],
         missing: MissingBackend,
     ) -> anyhow::Result<Arc<Self>> {
         // Each cache reads credentials from a namespace derived from its name.
@@ -1235,7 +1245,8 @@ impl RemoteCacheSet {
                 Some((_, Some(registered))) => {
                     // One cell, read by the backend through its context and
                     // settled by the engine, against what the backend accepts.
-                    let credential = CacheCredentialCell::for_def(def, &registered.decl.accepts);
+                    let credential =
+                        CacheCredentialCell::for_def(def, &registered.decl.accepts, kinds);
                     let remedy: Arc<std::sync::OnceLock<String>> = Arc::default();
                     let backend = PluginCacheBackend::new(
                         Arc::clone(registered),
@@ -1287,7 +1298,7 @@ impl RemoteCacheSet {
                 "http" => HTTP_ACCEPTS,
                 _ => &[],
             };
-            let credential = CacheCredentialCell::for_def(def, accepts);
+            let credential = CacheCredentialCell::for_def(def, accepts, kinds);
             let backend = remote_cache_objstore::from_uri(
                 &def.uri,
                 def.concurrency,
@@ -5781,6 +5792,7 @@ mod tests {
             dir.path().to_path_buf(),
             false,
             &BackendRegistry::default(),
+            &[],
             MissingBackend::Fail,
         )
         .err()
@@ -5807,6 +5819,7 @@ mod tests {
             dir.path().to_path_buf(),
             false,
             &BackendRegistry::default(),
+            &[],
             MissingBackend::Skip,
         )
         .expect("skipped");
@@ -5828,6 +5841,7 @@ mod tests {
             dir.path().to_path_buf(),
             false,
             &registry_of(&["blob", "s3"]),
+            &[],
             MissingBackend::Fail,
         )
         .expect("built with no call into the plugin");

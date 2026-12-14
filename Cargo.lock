@@ -1795,6 +1795,7 @@ dependencies = [
  "plugin",
  "plugin-abi",
  "plugin-aws",
+ "plugin-azure",
  "plugin-devenv",
  "plugin-gcp",
  "plugin-gh",

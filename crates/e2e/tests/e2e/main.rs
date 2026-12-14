@@ -28,6 +28,7 @@ mod cache_backend_plugin;
 mod cache_credential;
 mod cache_credential_closure;
 mod cache_load;
+mod cache_object_paths;
 mod cache_outcome;
 mod clean;
 mod codegen_commands;

@@ -72,7 +72,7 @@ fn write_adc(dir: &Path, body: &str) -> PathBuf {
 fn the_declaration_serves_gs_with_bearer_material() {
     let decl = GcsBackend.declaration();
     assert_eq!(decl.schemes, ["gs"]);
-    assert_eq!(decl.accepts, [MaterialKind::Bearer]);
+    assert_eq!(decl.accepts, ["bearer"]);
     assert_eq!(decl.env_namespace, "HEPH_GCS_");
     assert_eq!(decl.kind_label, "gcs");
     assert_eq!(GcsBackend.name(), "gcs");

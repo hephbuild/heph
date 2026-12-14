@@ -34,7 +34,6 @@ use cache_objstore::{
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, OpenRequest, Opened,
 };
-use hplugin::credential::source::MaterialKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
@@ -75,7 +74,8 @@ impl CacheBackendFactory for GcsBackend {
     fn declaration(&self) -> BackendDecl {
         BackendDecl {
             schemes: vec![SCHEME.to_owned()],
-            accepts: vec![MaterialKind::Bearer],
+            // auth's `bearer` kind: `token`.
+            accepts: vec!["bearer".to_owned()],
             env_namespace: GCS_ENV_PREFIX.to_owned(),
             kind_label: "gcs".to_owned(),
         }
