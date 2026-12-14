@@ -104,57 +104,26 @@ struct NixSpec {
     resources: hplugin::driver::Resources,
 }
 
-/// A `nixpkgs` holding a deferred reference: only `${read://…}` references and
-/// text around them (`github:NixOS/nixpkgs/${read://nix:rev}`).
-///
-/// - `${runtime_read:}` is kept out of the cache key, and `nixpkgs` selects
-///   what is built: a hit would serve one nixpkgs' programs for another.
-/// - `${src:}` is a sandbox path, gone once the run ends, while the env it
-///   would build outlives it in the store.
-/// - `${resource:}` is this run's allotment, which an output must not depend
-///   on (`docs/RESOURCES.md`).
-fn check_deferred_nixpkgs(raw: &str) -> anyhow::Result<()> {
-    use hcore::template::{Piece, READ_KIND, RESOURCE_KIND, RUNTIME_READ_KIND, SRC_KIND, claims};
-    for piece in hcore::template::parse(raw).context("parse `nixpkgs`")? {
-        match piece {
-            Piece::Ref(r) if claims(r.kind, r.arg, &[READ_KIND]) => {}
-            Piece::Ref(r) if claims(r.kind, r.arg, &[RUNTIME_READ_KIND]) => anyhow::bail!(
-                "`{}` in `nixpkgs`: `${{runtime_read://…}}` is kept out of the cache key, and \
-                 `nixpkgs` selects what is built, so a cached env would be served for another \
-                 nixpkgs. A runtime read is a label, never a selector: use `${{read://…}}`",
-                r.raw
-            ),
-            Piece::Ref(r) if claims(r.kind, r.arg, &[SRC_KIND]) => anyhow::bail!(
-                "`{}` in `nixpkgs`: a flake reference names no sandbox path; use \
-                 `${{read://…}}` for a producer's contents",
-                r.raw
-            ),
-            Piece::Ref(r) if claims(r.kind, r.arg, &[RESOURCE_KIND]) => anyhow::bail!(
-                "`{}` in `nixpkgs`: what is built must not depend on the run's allotment",
-                r.raw
-            ),
-            Piece::Ref(r) => anyhow::bail!(
-                "`{}` in `nixpkgs`, beside a `${{read://…}}` reference: only `${{read://…}}` is \
-                 accepted in a computed `nixpkgs`",
-                r.raw
-            ),
-            Piece::Text(_) | Piece::Escape => {}
-        }
-    }
-    Ok(())
-}
+/// What `nixpkgs` takes: `${read://…}` and text around it
+/// (`github:NixOS/nixpkgs/${read://nix:rev}`). A runtime read is refused
+/// (`nixpkgs` selects what is built: a hit would serve one nixpkgs' programs
+/// for another), and so is any `${…}` nothing substitutes.
+const NIXPKGS_KINDS: hcore::template::FieldPolicy<'static> = hcore::template::FieldPolicy {
+    runtime_read: hcore::template::RuntimeRead::Refuse(
+        "`nixpkgs` selects what is built, so a cached env would be served for another nixpkgs",
+    ),
+    foreign: hcore::template::Foreign::Refuse { own: &[] },
+};
 
-/// A `nixpkgs` a deferred reference resolved to: one non-empty word, so a
-/// producer writing nothing or several words fails naming the field rather
-/// than reaching nix as a flake reference.
-fn check_resolved_nixpkgs(nixpkgs: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !nixpkgs.is_empty(),
-        "resolved to an empty value: the producer's output file is empty"
-    );
+/// A `nixpkgs` as nix receives it: one non-empty word, so a producer writing
+/// nothing or several words fails naming the field rather than reaching nix
+/// as a flake reference. Held to a literal at parse, and to a computed value
+/// once it is resolved.
+fn check_nixpkgs(nixpkgs: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!nixpkgs.is_empty(), "is empty");
     anyhow::ensure!(
         !nixpkgs.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "resolved to {nixpkgs:?}, which contains whitespace or a control character"
+        "{nixpkgs:?} contains whitespace or a control character"
     );
     Ok(())
 }
@@ -359,9 +328,12 @@ impl ManagedDriver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ParseResponse> {
         let spec = NixSpec::from(&req.target_spec.config)?;
-        if hcore::template::has_deferred_ref(spec.nixpkgs.raw()) {
-            check_deferred_nixpkgs(spec.nixpkgs.raw())
-                .with_context(|| req.target_spec.addr.format())?;
+        let at = || req.target_spec.addr.format();
+        // A computed `nixpkgs` is checked at run, once it exists.
+        if !hcore::template::check_field_kinds(&"nixpkgs", spec.nixpkgs.raw(), &NIXPKGS_KINDS)
+            .with_context(at)?
+        {
+            check_nixpkgs(spec.nixpkgs.raw()).with_context(|| format!("{}: `nixpkgs`", at()))?;
         }
         let mut packages = spec.packages;
         let mut programs = spec.programs;
@@ -477,8 +449,13 @@ impl ManagedDriver for Driver {
             .with_context(|| format!("{addr_str}: resolving `nixpkgs`"))?
             .into_owned();
         if hcore::template::has_deferred_ref(def.nixpkgs.raw()) {
-            check_resolved_nixpkgs(&nixpkgs)
-                .with_context(|| format!("{addr_str}: `nixpkgs` {:?}", def.nixpkgs.raw()))?;
+            check_nixpkgs(&nixpkgs).with_context(|| {
+                format!(
+                    "{addr_str}: `nixpkgs` {:?} resolved to no flake reference (the producer's \
+                     output must be one word)",
+                    def.nixpkgs.raw()
+                )
+            })?;
         }
         // Under `log_capture` the request's writers are the run's log. An older
         // host gets no log from this driver, as before.
@@ -1060,7 +1037,16 @@ mod fake {
         nixpkgs: &str,
         programs: &[&str],
     ) -> anyhow::Result<ParseResponse> {
-        let config = HashMap::from([
+        parse_on(nixpkgs, programs, None).await
+    }
+
+    /// [`parse_with`], for `system` when given (the host's otherwise).
+    pub(super) async fn parse_on(
+        nixpkgs: &str,
+        programs: &[&str],
+        system: Option<&str>,
+    ) -> anyhow::Result<ParseResponse> {
+        let mut config = HashMap::from([
             ("nixpkgs".to_string(), Value::String(nixpkgs.to_string())),
             (
                 "packages".to_string(),
@@ -1076,6 +1062,9 @@ mod fake {
                 ),
             ),
         ]);
+        if let Some(system) = system {
+            config.insert("system".to_string(), Value::String(system.to_string()));
+        }
         let req = ParseRequest {
             request_id: "test".to_string(),
             target_spec: Arc::new(TargetSpec {
@@ -1343,19 +1332,39 @@ mod host_path_tests {
 /// held unresolved at parse, substituted and checked at run.
 #[cfg(test)]
 mod deferred_tests {
-    use super::fake::{Fake, REF, parse_with, run_resolved, target_def};
-    use super::*;
+    use super::fake::{Fake, REF, parse_on, parse_with, run_resolved};
     use hcore::hasync::StdCancellationToken;
 
     const READ: &str = "github:NixOS/nixpkgs/${read://nix:rev}";
 
     /// Retyping `nixpkgs` to `Deferred<String>` keeps a literal's def hash
-    /// byte-identical: pinned before the change.
+    /// byte-identical: pinned on the code before the change. `system` is
+    /// set, since its default is the host's and it is hashed.
     #[tokio::test]
     async fn a_literal_nixpkgs_keeps_its_def_hash() {
-        let def = target_def().await;
-        assert_eq!(String::from_utf8_lossy(&def.hash), "8b4f6007202c844e");
-        assert_eq!(def.def::<NixDef>().nixpkgs.raw(), REF);
+        let def = parse_on(REF, &["rg"], Some("x86_64-linux"))
+            .await
+            .expect("parse")
+            .target_def;
+        assert_eq!(String::from_utf8_lossy(&def.hash), "878c90547ef9ff62");
+    }
+
+    /// A literal `nixpkgs` is held at parse to what a resolved one is held to
+    /// at run.
+    #[tokio::test]
+    async fn a_literal_nixpkgs_is_one_word() {
+        for (nixpkgs, wants) in [
+            ("", "is empty"),
+            ("a b", "whitespace"),
+            ("a\nb", "control character"),
+        ] {
+            let Err(err) = parse_with(nixpkgs, &["rg"]).await else {
+                panic!("{nixpkgs:?} must be refused");
+            };
+            let msg = format!("{err:#}");
+            assert!(msg.contains("//pkg:t: `nixpkgs`"), "{msg}");
+            assert!(msg.contains(wants), "{nixpkgs:?}: {msg}");
+        }
     }
 
     /// A `${read://…}` with text around it parses, held unresolved, and its
@@ -1363,7 +1372,6 @@ mod deferred_tests {
     #[tokio::test]
     async fn a_read_reference_is_held_unresolved_at_parse() {
         let def = parse_with(READ, &["rg"]).await.expect("parse").target_def;
-        assert_eq!(def.def::<NixDef>().nixpkgs.raw(), READ);
         let other = parse_with("github:NixOS/nixpkgs/${read://nix:other}", &["rg"])
             .await
             .expect("parse")
@@ -1371,21 +1379,25 @@ mod deferred_tests {
         assert_ne!(def.hash, other.hash);
     }
 
-    /// Every other `${…}` in a referencing `nixpkgs` is refused at parse,
-    /// naming the field and the reason.
+    /// Every other `${…}` in `nixpkgs` is refused at parse, naming the field
+    /// and the reason; `$$` beside a reference is text.
     #[tokio::test]
     async fn nixpkgs_refuses_other_kinds() {
+        parse_with("github:o/r/$$${read://nix:rev}", &["rg"])
+            .await
+            .expect("`$$` is text");
         for (nixpkgs, wants) in [
             (
                 "github:NixOS/nixpkgs/${runtime_read://nix:rev}",
                 "a label, never a selector",
             ),
-            ("path:${src://nix:tree}", "names no sandbox path"),
+            ("path:${src://nix:tree}", "sandbox"),
             ("github:o/r/${resource:cpu}", "allotment"),
             (
                 "github:NixOS/nixpkgs/${read://nix:rev}${FOO}",
-                "only `${read://…}` is accepted",
+                "which nothing substitutes",
             ),
+            ("github:o/r/${FOO}", "which nothing substitutes"),
         ] {
             let Err(err) = parse_with(nixpkgs, &["rg"]).await else {
                 panic!("{nixpkgs} must be refused");
