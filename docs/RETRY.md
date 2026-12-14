@@ -109,6 +109,9 @@ exit whose output has a line matching one of them is marked
   than that is matched on its first 64 KiB and the rest is skipped up to the
   next newline. A trailing line with no newline is matched at the end, as
   received.
+- `$` matches at the end of what is matched. On a line longer than 64 KiB
+  that is the cut, not the line's real end, so `error$` can match a line
+  whose 64 KiB happen to end in `error`.
 - When several patterns match one line, the first in the list wins. After the
   first match the scanner turns itself off.
 - With `retry_on_log` unset, the scanner costs nothing per byte.
@@ -146,24 +149,44 @@ this revision in the meantime.
 Under FUSE the wait is at least the mount's entry TTL (1s), so the kernel
 cannot show the next attempt a file the reclaim removed.
 
+`--keep-failed-sandboxes` keeps **only the final attempt's** sandbox. Every
+retried attempt's sandbox is removed before the next attempt starts (step 1),
+so there is no earlier sandbox to keep; what an earlier attempt printed is in
+the log (see [Logs](#logs)).
+
+Deferred values (`${read://…}`, `docs/DEFERRED_VALUES.md`) are read **once
+per run**, and every attempt uses that value. The target's hashin covers the
+producer's content, and the producer cannot change while the retry holds its
+lock, so a later attempt has nothing new to read.
+
 ## Outcomes
 
 Every record of a run that failed retryably, or passed after a retry, carries
 `retry: {outcome, attempts, max_attempts, attempts_detail}`: on
 `FailureRecord`, on the `ResultEnd` event and in `heph run --json`'s and
-`heph inspect failure --json`'s output. It is absent on a first-try success
-and on a cache hit.
+`heph inspect failure --json`'s output.
 
-| `outcome` | Meaning |
-|---|---|
-| `passed_after_retry` | a later attempt passed |
-| `not_retryable` | the final failure was not marked retryable |
-| `no_policy` | marked retryable, but neither the target nor its driver declares a policy; `retry = True` turns retrying on |
-| `disabled` | marked retryable, but `retry = False` (or `{"enabled": False}`) turned it off |
-| `exhausted` | every attempt the policy allows failed retryably |
-| `abandoned` | an attempt timed out and did not stop within the timeout's grace |
-| `still_running` | the driver could not confirm that nothing the attempt started is still running |
-| `cancelled` | the build was stopped (Ctrl-C, `--fail-fast`) during an attempt or a backoff |
+The block is there only once the policy was resolved, which happens when a
+failure needed it (see [Resolution](#resolution-target-driver-engine)). So:
+
+- A first-try success and a cache hit carry no block.
+- A first-try failure that is not retryable carries no block. `not_retryable`
+  appears only after at least one retry: an earlier attempt failed
+  retryably, and the final one failed for another reason.
+- A first attempt that was **abandoned** at its timeout, or that its driver
+  could not confirm over, does carry a block (`abandoned` or `still_running`,
+  attempt 1 of M): both would have been retryable.
+
+| `outcome` | Meaning | What to do |
+|---|---|---|
+| `passed_after_retry` | a later attempt passed | nothing; if it happens often, find out why the first attempt fails |
+| `not_retryable` | an earlier attempt was retried, and the final failure was not marked retryable | read the final attempt's error: it is a real failure |
+| `no_policy` | marked retryable, but neither the target nor its driver declares a policy | add `retry = True` to the target if the failure is transient |
+| `disabled` | marked retryable, but `retry = False` (or `{"enabled": False}`) turned it off | nothing, unless the target should retry: then remove the `False` |
+| `exhausted` | every attempt the policy allows failed retryably | the cause outlasted the backoff: raise `max_retries` or `backoff.max`, or cap concurrency with a `resources` pool when it is a rate limit |
+| `abandoned` | an attempt timed out and did not stop within the timeout's grace | make the target end on SIGINT, or raise its `timeout` |
+| `still_running` | the driver could not confirm that nothing the attempt started is still running | see [Nothing still running](#nothing-still-running): use a session runner, or no runner |
+| `cancelled` | the build was stopped (Ctrl-C, `--fail-fast`) during an attempt or a backoff | nothing: the target was not finished |
 
 The value is a name, not a closed set: a newer heph may add one.
 
@@ -208,6 +231,76 @@ its `: `). `heph log -f` follows the attempts as they run.
 A failed attempt that will be retried does no `in_place` write-back and fills
 no failure slot. Only the final failure does.
 
+## A worked example
+
+```python
+bash(
+    name = "fetch",
+    run = "curl -fsS https://example.com/data -o data",
+    out = "data",
+    retry = 2,
+    retry_on_log = ["(?i)connection reset by peer"],
+)
+```
+
+`heph inspect retry //svc:fetch --json` shows the resolved policy, before
+anything runs:
+
+```json
+{
+  "addr": "//svc:fetch",
+  "state": "enabled",
+  "enabled": {"value": true, "source": "target"},
+  "max_retries": {"value": 2, "source": "target"},
+  "max_attempts": 3,
+  "backoff": {
+    "initial_ms": {"value": 1000, "source": "engine"},
+    "max_ms": {"value": 30000, "source": "engine"},
+    "multiplier": {"value": 2.0, "source": "engine"}
+  },
+  "driver": "bash",
+  "driver_default": true,
+  "note": null
+}
+```
+
+Suppose every attempt has its connection reset. The failure slot's `log.txt`
+(`heph inspect failure //svc:fetch` says where it is) holds the three
+attempts. The two retried ones are each closed by a header; the final one is
+not retried, so it has none:
+
+```
+curl: (56) Recv failure: Connection reset by peer
+── attempt 1 of 3: log_match: (?i)connection reset by peer ──
+curl: (56) Recv failure: Connection reset by peer
+── attempt 2 of 3: log_match: (?i)connection reset by peer ──
+curl: (56) Recv failure: Connection reset by peer
+```
+
+The `retry` block of its record, in `heph run --json` and `heph inspect
+failure --json`:
+
+```json
+"retry": {
+  "outcome": "exhausted",
+  "attempts": 3,
+  "max_attempts": 3,
+  "attempts_detail": [
+    {"kind": "log_match", "detail": "(?i)connection reset by peer",
+     "duration_ms": 412, "backoff_ms": 734, "queue_wait_ms": 0, "log_offset": 0},
+    {"kind": "log_match", "detail": "(?i)connection reset by peer",
+     "duration_ms": 398, "backoff_ms": 1610, "queue_wait_ms": 12, "log_offset": 120},
+    {"kind": "log_match", "detail": "(?i)connection reset by peer",
+     "duration_ms": 405, "backoff_ms": 0, "queue_wait_ms": 0, "log_offset": 240}
+  ]
+}
+```
+
+The waits are drawn from the upper half of 1s, then of 2s, and the last
+attempt waits for nothing. `log_offset` is where each attempt starts in that
+`log.txt`. A field with no value (`kind` on an attempt that failed for good, an
+empty `detail`, a `log_offset` the log does not keep) is left out.
+
 ## Timeouts
 
 `timeout` (`docs/TIMEOUTS.md`) bounds **each attempt**, with a fresh clock. A
@@ -229,12 +322,39 @@ from a clean directory.
 - `exec`/`bash`, on a failed exit it is about to mark retryable, kill what is
   left of the run's process group and reap it first. If the group cannot be
   confirmed empty, the failure is not marked, and the outcome is
-  `still_running`.
+  `still_running`. The same check runs on an attempt stopped at its
+  `timeout`, which the engine would retry.
 - **Under a runner** (`runner = …`, `docs/EXEC_RUNNERS.md`) the group lives in
   the runner. Only a **session runner's agent** can confirm it: on every
-  failed exit the agent kills, reaps and confirms its own group, and reports
-  it. A wrap runner or a plugin runner never confirms it, so its failure is
-  never marked retryable and the outcome is `still_running`.
+  failed exit, and on a stop, the agent kills, reaps and confirms its own
+  group, and reports it. A wrap runner or a plugin runner never confirms it.
+
+Which runs end `still_running` instead of being retried:
+
+| Runs under | A `retry_on_log` match | A timed-out attempt |
+|---|---|---|
+| no runner | retried, once the group is confirmed empty | retried, once the group is confirmed empty |
+| a session runner (agent) | retried, once the agent reports the group empty | retried, once the agent reports the group empty |
+| a wrap runner | `still_running` | `still_running` |
+| a plugin runner | `still_running` | `still_running` |
+
+A failure that ends `still_running` carries a hint: "the failure would have
+been retried (…), but heph retries only once every process the run started
+has exited: use a runner that confirms it (a session runner), or drop the
+runner". The part in brackets is the driver's reason, also the attempt's
+`detail` in the record.
+
+A user's stop (Ctrl-C, `--fail-fast`) is never retried, so `exec` skips the
+check and does not wait for an agent's report then.
+
+**A zombie on Linux keeps the group non-empty.** A killed process stays in
+its group as a zombie until its parent reaps it. When that parent is a pid 1
+that does not reap (a GitHub Actions `container:` job, `docker run` without
+`--init`), the group never empties on Linux, and the target ends
+`still_running` rather than being retried. macOS does not count a zombie as a
+group member, so the same target retries there. This difference is accepted,
+not fixed: run the container with `--init`, or with another pid 1 that reaps
+its children.
 - **A process that leaves its process group is outside this rule** (E3): a
   tool that calls `setsid`, a daemon, a container started through `dockerd`
   with the sandbox bind-mounted. It survives the kill, and the group can look

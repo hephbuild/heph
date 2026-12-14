@@ -590,18 +590,30 @@ agent's group reaches it: before this, a target that ignored its cancel (a hung
 `vitest` and its workers) and timed out just before heph exited was left
 running, reparented to init, after the build.
 
-On a **failed exit** the agent also `SIGKILL`s what the target left in its
-group, reaps what it adopted, and reports in its reply whether the group is
-confirmed empty (one byte inside the outcome's frame; an older agent's reply
-lacks it and reads as not confirmed). The client writes that verdict to the
-file `HEPH_RUNNER_REPORT` names — a per-spawn path in the socket's private
-directory, set on the client's environment after the runner prepared the
-spec, stripped by the client and again by the agent, so it reaches no target
-and no hash. `exec` reads it to decide whether a `retry_on_log` match may be
-retried (engine-retry I6): unconfirmed, the failure is final and marked
-`still_running`. Under any non-agent runner nothing reports on the target's
-processes (a container or a remote host is out of the local group's reach),
-so such a match is never retried.
+On **every failed exit**, and when the run is **cancelled or its client
+disconnects**, the agent also `SIGKILL`s what the target left in its group,
+reaps what it adopted, and checks that the group is empty. It does this for
+every target, whether or not the target has a retry policy: the cost is one
+`kill` and a short poll on a run that already failed.
+
+The agent then **writes the verdict itself** to the file `HEPH_RUNNER_REPORT`
+names. That is a per-spawn path in the socket's private directory, set on the
+client's environment after the runner prepared the spec, and stripped by the
+client and again by the agent, so it reaches no target and no hash. The agent
+writes the file rather than the client because a stopped run's client is
+killed before it could hear a reply. The agent opens the file without
+`create`, so a late verdict for a run heph already dropped leaves nothing
+behind. It writes only a `report-` file in its own socket directory. The
+verdict also rides in the reply (one byte inside the outcome's frame; an
+older agent's reply lacks it and reads as not confirmed).
+
+`exec` reads the file to decide whether a `retry_on_log` match, or an attempt
+stopped at its `timeout`, may be retried (engine-retry I6). Unconfirmed, the
+failure is final and marked `still_running`. Under any non-agent runner
+nothing reports on the target's processes (a container or a remote host is
+out of the local group's reach), so such a failure is never retried. A user's
+stop (Ctrl-C, `--fail-fast`) is never retried, so `exec` does not wait for
+the report then.
 
 ## Plugins
 
