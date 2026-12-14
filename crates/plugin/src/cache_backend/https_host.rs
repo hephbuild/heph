@@ -70,10 +70,17 @@ pub struct HostClaim {
     pub options: BTreeMap<String, String>,
 }
 
-/// Whether `host` (lower case) falls under `suffix` on a label boundary.
+/// `host` without the trailing dot of a fully qualified name:
+/// `a.example.com.` is the host `a.example.com`.
+fn unqualified(host: &str) -> &str {
+    host.strip_suffix('.').unwrap_or(host)
+}
+
+/// Whether `host` (lower case, fully qualified or not) falls under `suffix`
+/// on a label boundary.
 pub fn host_under(host: &str, suffix: &str) -> bool {
     !suffix.is_empty()
-        && host
+        && unqualified(host)
             .strip_suffix(suffix)
             .is_some_and(|head| head.is_empty() || head.ends_with('.'))
 }
@@ -90,8 +97,10 @@ impl BackendDecl {
 
     /// What this backend says of an `https://` URI with `host` (lower case)
     /// and `path` (as the URI spells it, leading `/` included), when one of
-    /// its suffixes claims the host.
+    /// its suffixes claims the host. A fully qualified host (trailing dot)
+    /// is matched and rendered without its dot.
     pub fn claim_https(&self, host: &str, path: &str) -> Option<HostClaim> {
+        let host = unqualified(host);
         let claimed = self.https_suffix(host)?;
         let scheme = self.schemes.first()?.clone();
         let path = path.trim_start_matches('/');
@@ -310,6 +319,22 @@ mod tests {
         assert!(!host_under("store.example.org", "store.example"));
         assert!(!host_under("x", ""));
         assert_eq!(fixture().claim_https("mystore.example", "/b/k"), None);
+    }
+
+    /// A fully qualified host names the same host: it is claimed, and the
+    /// rewrite and options render it without the dot.
+    #[test]
+    fn a_trailing_dot_is_the_same_host() {
+        assert!(host_under("a.store.example.", "store.example"));
+        assert!(!host_under("mystore.example.", "store.example"));
+        let d = fixture();
+        let c = d.claim_https("bkt.api.store.example.", "/p").unwrap();
+        assert_eq!(c.rewrite.as_deref(), Some("blob://bkt/p"));
+        let c = d.claim_https("acct.compat.example.", "/b/k").unwrap();
+        assert_eq!(
+            c.options.get("endpoint").map(String::as_str),
+            Some("https://acct.compat.example")
+        );
     }
 
     #[test]
