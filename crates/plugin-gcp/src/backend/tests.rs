@@ -441,20 +441,30 @@ fn read_adc_type_none_on_missing_or_garbage() {
     assert_eq!(read_adc_type(&no_type), None);
 }
 
-/// `endpoint` and `region` are S3's; on a `gs://` cache they would point it
-/// somewhere the config does not say.
+/// The backend takes no cache option: `endpoint` or `region` on a `gs://`
+/// cache would point it somewhere the config does not say.
 #[tokio::test]
 async fn endpoint_or_region_on_gs_is_rejected() {
     let uri = "gs://some-bucket/prefix";
     let mut req = request(uri, "", &[]);
-    req.endpoint = Some("https://example.invalid".to_owned());
+    req.options
+        .insert("endpoint".to_owned(), "https://example.invalid".to_owned());
     let e = open(no_credential(), req).await.expect_err("endpoint");
     let msg = format!("{e:#}");
-    assert!(msg.contains("endpoint") && msg.contains(uri), "{msg}");
+    assert!(msg.contains("`endpoint`") && msg.contains(uri), "{msg}");
     let mut req = request(uri, "", &[]);
-    req.region = Some("auto".to_owned());
+    req.options.insert("region".to_owned(), "auto".to_owned());
     let e = open(no_credential(), req).await.expect_err("region");
-    assert!(format!("{e:#}").contains("region"), "{e:#}");
+    assert!(format!("{e:#}").contains("`region`"), "{e:#}");
+}
+
+/// GCS's https host stays a plain HTTP cache, as it always was: the
+/// backend claims no https host.
+#[test]
+fn it_claims_no_https_host() {
+    let decl = GcsBackend.declaration();
+    assert!(decl.https_hosts.is_empty());
+    assert_eq!(decl.claim_https("storage.googleapis.com", "/bkt/a"), None);
 }
 
 /// The scoped path reads no ambient variable, so a `HEPH_GCS_*` credential

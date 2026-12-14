@@ -8,8 +8,12 @@
 //!   ambient `AWS_*`, the most specific that says anything taking the store
 //!   alone (see [`SchemeEnv`]), all read from the environment the host hands
 //!   the backend, never from the plugin's own process;
-//! - the cache's `endpoint` and `region` from `.hephconfig`, which outrank all
-//!   three, and the `http://` endpoint opt-in to plaintext;
+//! - the cache's options, `endpoint` and `region` ([`OPTIONS`]), from
+//!   `.hephconfig`, which outrank all three, and the `http://` endpoint opt-in
+//!   to plaintext; any other option is refused;
+//! - the `https://` hosts of S3 (path style and virtual-hosted) and of
+//!   Cloudflare R2 ([`https_hosts`]), which the host refuses as a plain HTTP
+//!   cache and rewrites onto `s3://`;
 //! - the cache's credential: with one, its `aws` material, asked of the host
 //!   ([`BackendContext::material`]) on each request, is the only identity the
 //!   store signs with;
@@ -25,7 +29,7 @@ use cache_objstore::{
     ensure_rustls_provider_installed, env_prefixes, material_error, retry_config,
 };
 use hplugin::cache_backend::{
-    BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
+    BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
 use std::sync::Arc;
@@ -51,6 +55,45 @@ pub const S3_ENV_PREFIX: &str = "HEPH_S3_";
 
 /// The component's local name: it is the aws plugin's `aws.s3`.
 pub const S3_BACKEND: &str = "s3";
+
+/// The cache option naming a service to talk to instead of AWS (an
+/// S3-compatible store: R2, MinIO).
+pub const ENDPOINT: &str = "endpoint";
+/// The cache option naming the region requests are signed for.
+pub const REGION: &str = "region";
+/// Every cache option this backend takes.
+pub const OPTIONS: &[&str] = &[ENDPOINT, REGION];
+
+/// The `https://` hosts S3's store answers on, each written on `s3://`:
+/// - AWS, path style (`s3.<region>.amazonaws.com/<bucket>/…`) and
+///   virtual-hosted (`<bucket>.s3[.-]<region>.amazonaws.com/…`); any other
+///   `amazonaws.com` host is claimed too, with no rewrite;
+/// - Cloudflare R2 (`<account>.r2.cloudflarestorage.com/<bucket>/…`), which
+///   needs the account host as the cache's `endpoint`.
+pub fn https_hosts() -> Vec<HttpsHost> {
+    let rewrite = |host: &str, uri: &str, endpoint: bool| HostRewrite {
+        host: host.to_owned(),
+        uri: uri.to_owned(),
+        options: endpoint
+            .then(|| (ENDPOINT.to_owned(), "https://{host}".to_owned()))
+            .into_iter()
+            .collect(),
+    };
+    vec![
+        HttpsHost {
+            suffix: "amazonaws.com".to_owned(),
+            rewrites: vec![
+                rewrite("s3*", "s3://{first}/{rest}", false),
+                rewrite("{bucket}.s3.*", "s3://{bucket}/{path}", false),
+                rewrite("{bucket}.s3-*", "s3://{bucket}/{path}", false),
+            ],
+        },
+        HttpsHost {
+            suffix: "r2.cloudflarestorage.com".to_owned(),
+            rewrites: vec![rewrite("*", "s3://{first}/{rest}", true)],
+        },
+    ]
+}
 
 /// S3 error codes meaning the request's credentials are no good, which S3
 /// answers with a **400** rather than 401/403 — so object_store reports them
@@ -79,6 +122,7 @@ impl CacheBackendFactory for S3Backend {
             accepts: vec![AWS_KIND.to_owned()],
             env_namespace: S3_ENV_PREFIX.to_owned(),
             kind_label: "s3".to_owned(),
+            https_hosts: https_hosts(),
         }
     }
 
@@ -109,6 +153,7 @@ pub fn build(
     use anyhow::Context as _;
 
     let uri = req.uri.as_str();
+    req.take_only_options(OPTIONS)?;
     let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
     let prefix = reject_non_s3(&url)?;
     let prefixes = env_prefixes(req, S3_ENV_PREFIX);
@@ -124,7 +169,7 @@ pub fn build(
     // `.hephconfig` wins over an ambient `AWS_ENDPOINT_URL` / `AWS_REGION` —
     // the repo's own config is the more specific statement of where its cache
     // lives.
-    if let Some(endpoint) = &req.endpoint {
+    if let Some(endpoint) = req.option(ENDPOINT) {
         builder = builder.with_endpoint(endpoint);
         if endpoint.starts_with("http://") {
             // object_store refuses plaintext HTTP unless asked; spelling out
@@ -132,7 +177,7 @@ pub fn build(
             builder = builder.with_allow_http(true);
         }
     }
-    if let Some(region) = &req.region {
+    if let Some(region) = req.option(REGION) {
         builder = builder.with_region(region);
     }
     // The cdylib has its own statics, so its own crypto provider.

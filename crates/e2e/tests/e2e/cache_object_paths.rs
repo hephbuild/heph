@@ -47,8 +47,7 @@ fn object_path_under(uri: &str, env: &[(String, String)], key: &str) -> anyhow::
     let req = OpenRequest {
         uri: uri.to_owned(),
         concurrency: 4,
-        endpoint: None,
-        region: None,
+        options: Default::default(),
         cache_env_prefix: String::new(),
         env: env.to_vec(),
         credentialed: false,

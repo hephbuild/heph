@@ -1,6 +1,5 @@
 //! What every vendor cache backend plugin does the same way when it builds its
-//! store: the environment namespaces it reads, the `.hephconfig` settings it
-//! refuses, the store built behind the kit's auth classifier, and the host's
+//! store: the environment namespaces it reads, the store built behind the kit's auth classifier, and the host's
 //! refusal to hand it material turned into a store error.
 //!
 //! Written once here so the three plugins cannot drift: a backend that types a
@@ -22,21 +21,6 @@ pub fn env_prefixes<'a>(req: &'a OpenRequest, backend_prefix: &'a str) -> Vec<&'
         .into_iter()
         .filter(|p| !p.is_empty())
         .collect()
-}
-
-/// Refuse a cache's `endpoint` and `region`, which are S3's settings, on any
-/// other backend. Silently dropping them would leave a cache pointed at the
-/// wrong host with nothing in the output saying so.
-pub fn reject_endpoint_and_region(req: &OpenRequest) -> anyhow::Result<()> {
-    let field = match (&req.endpoint, &req.region) {
-        (Some(_), _) => "endpoint",
-        (_, Some(_)) => "region",
-        _ => return Ok(()),
-    };
-    anyhow::bail!(
-        "`{field}` is only supported for s3:// remote caches, not {}",
-        req.uri
-    )
 }
 
 /// The host's failure to hand a cache credential's material, as an error of
@@ -149,11 +133,9 @@ classified_builder!(
 mod tests {
     use super::*;
 
-    fn req(endpoint: Option<&str>, region: Option<&str>, prefix: &str) -> OpenRequest {
+    fn req(prefix: &str) -> OpenRequest {
         OpenRequest {
             uri: "gs://bucket/p".to_owned(),
-            endpoint: endpoint.map(str::to_owned),
-            region: region.map(str::to_owned),
             cache_env_prefix: prefix.to_owned(),
             ..OpenRequest::default()
         }
@@ -161,24 +143,13 @@ mod tests {
 
     #[test]
     fn the_cache_namespace_outranks_the_backend_one() {
-        let r = req(None, None, "HEPH_CACHE_CI_");
+        let r = req("HEPH_CACHE_CI_");
         assert_eq!(
             env_prefixes(&r, "HEPH_GCS_"),
             ["HEPH_CACHE_CI_", "HEPH_GCS_"]
         );
-        let r = req(None, None, "");
+        let r = req("");
         assert_eq!(env_prefixes(&r, "HEPH_GCS_"), ["HEPH_GCS_"]);
-    }
-
-    #[test]
-    fn endpoint_and_region_are_refused_naming_the_field() {
-        reject_endpoint_and_region(&req(None, None, "")).expect("neither set");
-        let err = reject_endpoint_and_region(&req(Some("http://x"), Some("r"), ""))
-            .expect_err("endpoint refused");
-        assert!(err.to_string().contains("`endpoint`"), "{err}");
-        let err =
-            reject_endpoint_and_region(&req(None, Some("r"), "")).expect_err("region refused");
-        assert!(err.to_string().contains("`region`"), "{err}");
     }
 
     #[test]

@@ -454,6 +454,17 @@ mod tests {
                 accepts: vec!["bearer".to_owned(), "basic".to_owned()],
                 env_namespace: "HEPH_MEM_".to_owned(),
                 kind_label: "mem".to_owned(),
+                https_hosts: vec![hplugin::cache_backend::HttpsHost {
+                    suffix: "mem.example".to_owned(),
+                    rewrites: vec![hplugin::cache_backend::HostRewrite {
+                        host: "{bucket}.mem.example".to_owned(),
+                        uri: "mem://{bucket}/{path}".to_owned(),
+                        options: BTreeMap::from([(
+                            "endpoint".to_owned(),
+                            "https://{host}".to_owned(),
+                        )]),
+                    }],
+                }],
             }
         }
 
@@ -470,11 +481,10 @@ mod tests {
             // Every request field reaches the answer, so one lost on the way
             // shows up as a different remedy.
             let remedy = format!(
-                "{} {} {:?} {:?} {} {:?} {}",
+                "{} {} {:?} {} {:?} {}",
                 req.uri,
                 req.concurrency,
-                req.endpoint,
-                req.region,
+                req.options,
                 req.cache_env_prefix,
                 req.env,
                 req.credentialed
@@ -602,8 +612,10 @@ mod tests {
         OpenRequest {
             uri: "mem://bucket/prefix".to_owned(),
             concurrency: 7,
-            endpoint: Some("http://127.0.0.1:9".to_owned()),
-            region: Some("eu-west-3".to_owned()),
+            options: BTreeMap::from([
+                ("endpoint".to_owned(), "http://127.0.0.1:9".to_owned()),
+                ("region".to_owned(), "eu-west-3".to_owned()),
+            ]),
             cache_env_prefix: "HEPH_CACHE_MAIN_".to_owned(),
             env: vec![("HEPH_MEM_KEY".to_owned(), "v".to_owned())],
             credentialed: true,

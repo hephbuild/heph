@@ -319,3 +319,160 @@ async fn a_scheme_two_plugins_provide_is_refused_naming_both() {
         ("blob", "first", "second")
     );
 }
+
+/// An engine with one cache at `uri` and the real cloud plugins registered.
+fn engine_with_cloud_plugins(root: &Path, uri: &str) -> Engine {
+    let mut e = Engine::new(Config {
+        remote_caches: vec![RemoteCacheDef {
+            name: "shared".into(),
+            uri: uri.into(),
+            read: true,
+            write: true,
+            concurrency: 10,
+            endpoint: None,
+            region: None,
+            credential: None,
+        }],
+        ..Config::for_tests(root)
+    })
+    .expect("engine");
+    for (plugin, backends) in [
+        ("aws", hplugin_aws::backends()),
+        ("azure", hplugin_azure::backends()),
+        ("gcp", hplugin_gcp::backends()),
+    ] {
+        e.register_plugin(plugin, |_| {
+            Ok(PluginParts::default().with_backends(backends))
+        })
+        .expect("register the cloud plugin");
+    }
+    e
+}
+
+/// G9: a cloud store's own host behind `https://` is claimed by the plugin
+/// that serves the store, and refused naming the URI that plugin writes it
+/// as. Core names none of these hosts; the plugins declare them.
+#[tokio::test]
+async fn a_cloud_store_host_behind_https_is_refused_by_its_plugin() {
+    /// (uri, component, scheme, rewrite, options)
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        &'static [(&'static str, &'static str)],
+    );
+    let cases: &[Case] = &[
+        (
+            "https://some-bucket.s3.us-east-1.amazonaws.com/prefix",
+            "aws.s3",
+            "s3",
+            Some("s3://some-bucket/prefix"),
+            &[],
+        ),
+        (
+            "https://my.dotted.bucket.s3-eu-west-1.amazonaws.com/a/b",
+            "aws.s3",
+            "s3",
+            Some("s3://my.dotted.bucket/a/b"),
+            &[],
+        ),
+        (
+            "https://s3.eu-west-1.amazonaws.com/bucket/prefix/",
+            "aws.s3",
+            "s3",
+            Some("s3://bucket/prefix"),
+            &[],
+        ),
+        // Not a bucket host: nothing to rewrite onto, still refused.
+        (
+            "https://api.execute-api.amazonaws.com/p",
+            "aws.s3",
+            "s3",
+            None,
+            &[],
+        ),
+        (
+            "https://acct.r2.cloudflarestorage.com/bucket/repo",
+            "aws.s3",
+            "s3",
+            Some("s3://bucket/repo"),
+            &[("endpoint", "https://acct.r2.cloudflarestorage.com")],
+        ),
+        (
+            "https://acct.blob.core.windows.net/container/repo",
+            "azure",
+            "az",
+            Some("az://container@acct.blob.core.windows.net/repo"),
+            &[],
+        ),
+        (
+            "https://acct.dfs.core.windows.net/fs",
+            "azure",
+            "az",
+            Some("az://fs@acct.dfs.core.windows.net"),
+            &[],
+        ),
+        (
+            "https://acct.dfs.fabric.microsoft.com/ws/repo",
+            "azure",
+            "az",
+            Some("az://ws@acct.dfs.fabric.microsoft.com/repo"),
+            &[],
+        ),
+    ];
+    let root = tempfile::tempdir().expect("root");
+    for (uri, component, scheme, rewrite, options) in cases {
+        let e = engine_with_cloud_plugins(root.path(), uri);
+        let err = e
+            .finish_remote_caches(heph::engine::MissingBackend::Fail)
+            .err()
+            .unwrap_or_else(|| panic!("{uri}: a cloud store's host is not an HTTP cache"));
+        let typed = err
+            .chain()
+            .find_map(|e| e.downcast_ref::<heph::engine::CloudHostUri>())
+            .unwrap_or_else(|| panic!("{uri}: typed: {err:#}"));
+        assert_eq!(typed.component, *component, "{uri}");
+        assert_eq!(typed.scheme, *scheme, "{uri}");
+        assert_eq!(typed.rewrite.as_deref(), *rewrite, "{uri}");
+        let want: BTreeMap<String, String> = options
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        assert_eq!(typed.options, want, "{uri}");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("configure remote cache `shared`"), "{msg}");
+        if let Some(rewrite) = rewrite {
+            assert!(msg.contains(&format!("`{rewrite}`")), "{msg}");
+        }
+    }
+}
+
+/// GCS's own host behind `https://` was a plain HTTP cache before the cloud
+/// stores moved to plugins, and the gcp plugin claims no host: it still is.
+/// So is a cloud host whose plugin is not configured.
+#[tokio::test]
+async fn the_gcs_host_behind_https_stays_an_http_cache() {
+    let root = tempfile::tempdir().expect("root");
+    let e = engine_with_cloud_plugins(root.path(), "https://storage.googleapis.com/bucket/repo");
+    e.finish_remote_caches(heph::engine::MissingBackend::Fail)
+        .expect("an HTTP cache, as before");
+    assert!(!e.remote_caches().is_empty());
+
+    let bare = Engine::new(Config {
+        remote_caches: vec![RemoteCacheDef {
+            name: "shared".into(),
+            uri: "https://some-bucket.s3.us-east-1.amazonaws.com/prefix".into(),
+            read: true,
+            write: true,
+            concurrency: 10,
+            endpoint: None,
+            region: None,
+            credential: None,
+        }],
+        ..Config::for_tests(root.path())
+    })
+    .expect("engine");
+    bare.finish_remote_caches(heph::engine::MissingBackend::Fail)
+        .expect("no plugin claims the host: a plain HTTP cache");
+}

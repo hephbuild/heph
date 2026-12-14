@@ -25,6 +25,14 @@ fn request(vars: &[(&str, &str)]) -> OpenRequest {
     }
 }
 
+/// A cache's options, as `.hephconfig`'s `endpoint`/`region` hand them over.
+fn opts(endpoint: Option<&str>, region: Option<&str>) -> BTreeMap<String, String> {
+    [(ENDPOINT, endpoint), (REGION, region)]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.to_owned(), v?.to_owned())))
+        .collect()
+}
+
 /// The store's `Debug`, which every layer down to the credential derives.
 ///
 /// Never embedded in an assertion message: the store holds whatever
@@ -56,6 +64,66 @@ fn the_backend_declares_s3_and_aws_material() {
     assert_eq!(decl.kind_label, "s3");
 }
 
+/// The https hosts of S3 and R2 are claimed and written on `s3://`, R2's with
+/// its account host as the `endpoint` (what the host's refusal names).
+#[test]
+fn its_https_hosts_rewrite_onto_s3() {
+    let decl = S3Backend.declaration();
+    // (host, path, rewrite, endpoint)
+    let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+        (
+            "some-bucket.s3.us-east-1.amazonaws.com",
+            "/prefix",
+            Some("s3://some-bucket/prefix"),
+            None,
+        ),
+        (
+            "my.dotted.bucket.s3-eu-west-1.amazonaws.com",
+            "/a/b",
+            Some("s3://my.dotted.bucket/a/b"),
+            None,
+        ),
+        (
+            "s3.eu-west-1.amazonaws.com",
+            "/bucket/prefix/",
+            Some("s3://bucket/prefix"),
+            None,
+        ),
+        ("bucket.s3.amazonaws.com", "", Some("s3://bucket"), None),
+        // Not a bucket host: nothing to rewrite onto, still claimed.
+        ("api.execute-api.amazonaws.com", "/p", None, None),
+        ("s3.amazonaws.com", "/", None, None),
+        (
+            "acct.r2.cloudflarestorage.com",
+            "/bucket/repo",
+            Some("s3://bucket/repo"),
+            Some("https://acct.r2.cloudflarestorage.com"),
+        ),
+    ];
+    for (host, path, rewrite, endpoint) in cases {
+        let claim = decl.claim_https(host, path).expect(host);
+        assert_eq!(claim.scheme, "s3", "{host}");
+        assert_eq!(claim.rewrite.as_deref(), *rewrite, "{host}{path}");
+        assert_eq!(claim.options.get(ENDPOINT).map(String::as_str), *endpoint);
+    }
+    assert_eq!(decl.claim_https("notamazonaws.com", "/b"), None);
+    assert_eq!(decl.claim_https("example.com", "/b"), None);
+}
+
+/// An option outside `endpoint`/`region` is refused, naming it: dropped, it
+/// would leave the cache configured otherwise than its config says.
+#[test]
+fn an_unknown_option_is_refused() {
+    let mut req = request(&[]);
+    req.options.insert("zone".to_owned(), "a".to_owned());
+    let err = build(&req, None).err().expect("zone refused");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("`zone`") && msg.contains("`endpoint`, `region`"),
+        "{msg}"
+    );
+}
+
 // --- Scheme --------------------------------------------------------------
 
 /// `s3a://` is the same store under Hadoop's spelling.
@@ -63,7 +131,7 @@ fn the_backend_declares_s3_and_aws_material() {
 fn s3a_builds_the_same_store() {
     let req = OpenRequest {
         uri: "s3a://some-bucket/prefix".to_owned(),
-        endpoint: Some("https://example.invalid".to_owned()),
+        options: opts(Some("https://example.invalid"), None),
         ..request(&[])
     };
     let backend = build(&req, None).expect("s3a backend");
@@ -115,8 +183,10 @@ fn s3_scheme_wires_retry_config_not_object_store_default() {
 #[test]
 fn s3_endpoint_and_region_reach_the_built_store() {
     let debug = store_debug(&OpenRequest {
-        endpoint: Some("https://accountid.r2.cloudflarestorage.com".to_owned()),
-        region: Some("auto".to_owned()),
+        options: opts(
+            Some("https://accountid.r2.cloudflarestorage.com"),
+            Some("auto"),
+        ),
         ..request(&[])
     });
     assert!(
@@ -139,7 +209,7 @@ fn s3_endpoint_and_region_reach_the_built_store() {
 #[test]
 fn s3_http_endpoint_opts_into_plaintext() {
     let debug = store_debug(&OpenRequest {
-        endpoint: Some("http://localhost:9000".to_owned()),
+        options: opts(Some("http://localhost:9000"), None),
         ..request(&[])
     });
     assert!(
@@ -158,7 +228,7 @@ fn s3_http_endpoint_opts_into_plaintext() {
 #[test]
 fn s3_https_endpoint_leaves_plaintext_blocked() {
     let debug = store_debug(&OpenRequest {
-        endpoint: Some("https://accountid.r2.cloudflarestorage.com".to_owned()),
+        options: opts(Some("https://accountid.r2.cloudflarestorage.com"), None),
         ..request(&[])
     });
     assert!(
@@ -378,7 +448,7 @@ fn s3_scoped_env_can_redirect_the_endpoint() {
 #[test]
 fn config_endpoint_outranks_the_scoped_env() {
     let debug = store_debug(&OpenRequest {
-        endpoint: Some("https://from-config.invalid".to_owned()),
+        options: opts(Some("https://from-config.invalid"), None),
         ..request(&[("HEPH_S3_ENDPOINT_URL", "https://scoped.invalid")])
     });
     assert!(
@@ -744,8 +814,7 @@ fn fake_request(fake: &FakeS3, scheme: &str, vars: &[(&str, &str)]) -> OpenReque
     OpenRequest {
         uri: format!("{scheme}://{BUCKET}/repo"),
         concurrency: 4,
-        endpoint: Some(fake.endpoint.clone()),
-        region: Some("us-east-1".to_owned()),
+        options: opts(Some(&fake.endpoint), Some("us-east-1")),
         cache_env_prefix: "HEPH_CACHE_MAIN_".to_owned(),
         env: env(vars),
         credentialed: true,
@@ -847,8 +916,7 @@ async fn a_refused_material_request_keeps_its_kind() {
         (FailureKind::Skip, false),
     ] {
         let req = OpenRequest {
-            endpoint: Some("http://127.0.0.1:9".to_owned()),
-            region: Some("us-east-1".to_owned()),
+            options: opts(Some("http://127.0.0.1:9"), Some("us-east-1")),
             credentialed: true,
             ..request(&[])
         };
@@ -1034,7 +1102,7 @@ async fn the_backend_round_trips_across_the_seam() {
     // A store's refusal crosses typed.
     let endpoint = canned_http_server("403 Forbidden", s3_error_body!("InvalidAccessKeyId")).await;
     let req = OpenRequest {
-        endpoint: Some(endpoint),
+        options: opts(Some(&endpoint), None),
         ..fake_request(&fake, "s3", &[])
     };
     let opened = loaded

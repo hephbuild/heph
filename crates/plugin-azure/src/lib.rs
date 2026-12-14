@@ -8,7 +8,11 @@
 //!   (whose prefix the host hands it), and the ambient `AZURE_*` variables,
 //!   all read from the environment the host hands it in the open request,
 //!   never from the process;
-//! - the remedy for a refused Azure CLI login, `az login`.
+//! - the remedy for a refused Azure CLI login, `az login`;
+//! - the `https://` hosts of Blob Storage, ADLS Gen2 and Fabric
+//!   ([`HTTPS_HOSTS`]), which the host refuses as a plain HTTP cache and
+//!   rewrites onto `az://<container>@<account host>/…`;
+//! - which cache options it takes: none.
 //!
 //! A cache naming a credential signs with that credential's bearer token and
 //! nothing else: no `HEPH_*` or ambient variable supplies a credential, and the
@@ -24,11 +28,10 @@ use cache_objstore::object_store::path::Path as ObjPath;
 use cache_objstore::object_store::{CredentialProvider, ObjectStoreScheme};
 use cache_objstore::{
     ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts, config_on,
-    ensure_rustls_provider_installed, env_prefixes, material_error, reject_endpoint_and_region,
-    retry_config,
+    ensure_rustls_provider_installed, env_prefixes, material_error, retry_config,
 };
 use hplugin::cache_backend::{
-    BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
+    BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
 use std::sync::Arc;
@@ -45,6 +48,19 @@ pub const PLUGIN: &str = "azure";
 /// The URI schemes this backend serves: every spelling object_store's Azure
 /// store recognizes.
 pub const SCHEMES: [&str; 5] = ["az", "adl", "azure", "abfs", "abfss"];
+
+/// The `https://` host suffixes of the stores this backend serves: Blob
+/// Storage, ADLS Gen2 and their Fabric counterparts.
+pub const HTTPS_HOSTS: [&str; 4] = [
+    "blob.core.windows.net",
+    "dfs.core.windows.net",
+    "blob.fabric.microsoft.com",
+    "dfs.fabric.microsoft.com",
+];
+
+/// `https://<account host>/<container>/<path>` on `az://`, which keeps the
+/// account: object_store reads it from the user part's host.
+const HTTPS_REWRITE: &str = "az://{first}@{host}/{rest}";
 
 /// The env-var prefix that scopes a setting to heph's Azure caches: the
 /// suffix is the store's own setting name, so `HEPH_AZURE_ACCOUNT_NAME` is
@@ -125,22 +141,33 @@ pub fn declaration() -> BackendDecl {
         accepts: vec![BEARER_KIND.to_owned()],
         env_namespace: AZURE_ENV_PREFIX.to_owned(),
         kind_label: KIND_LABEL.to_owned(),
+        https_hosts: HTTPS_HOSTS
+            .iter()
+            .map(|suffix| HttpsHost {
+                suffix: (*suffix).to_owned(),
+                rewrites: vec![HostRewrite {
+                    host: "*".to_owned(),
+                    uri: HTTPS_REWRITE.to_owned(),
+                    options: Default::default(),
+                }],
+            })
+            .collect(),
     }
 }
 
 /// Build the backend for one cache. Synchronous and offline: it constructs
 /// the client only, and the first request surfaces a refused credential.
 ///
-/// `endpoint` and `region` are refused rather than dropped: a cache pointed at
-/// a host its config does not name would otherwise fail with nothing saying
-/// why. An Azure endpoint goes in `HEPH_AZURE_ENDPOINT` (or the cache's own
-/// namespace) instead.
+/// Every cache option (`endpoint`, `region`) is refused rather than dropped:
+/// a cache pointed at a host its config does not name would otherwise fail
+/// with nothing saying why. An Azure endpoint goes in `HEPH_AZURE_ENDPOINT`
+/// (or the cache's own namespace) instead.
 pub fn open_backend(
     req: &OpenRequest,
     ctx: Arc<dyn BackendContext>,
 ) -> anyhow::Result<ObjStoreBackend> {
     let uri = req.uri.as_str();
-    reject_endpoint_and_region(req)?;
+    req.take_only_options(&[])?;
     let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
     let (scheme, path) = ObjectStoreScheme::parse(&url)
         .with_context(|| format!("recognize remote cache uri scheme {uri}"))?;

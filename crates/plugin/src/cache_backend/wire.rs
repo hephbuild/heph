@@ -110,5 +110,29 @@ mod tests {
                 ..OpenRequest::default()
             },
         );
+        reads(
+            r#"{"uri":"blob://b","options":{"endpoint":"https://e"}}"#,
+            OpenRequest {
+                uri: "blob://b".into(),
+                options: [("endpoint".into(), "https://e".into())].into(),
+                ..OpenRequest::default()
+            },
+        );
+        reads(
+            r#"{"schemes":["blob"],"https_hosts":[{"suffix":"store.example",
+                "rewrites":[{"host":"*","uri":"blob://{first}","later":1}]}]}"#,
+            BackendDecl {
+                schemes: vec!["blob".into()],
+                https_hosts: vec![crate::cache_backend::HttpsHost {
+                    suffix: "store.example".into(),
+                    rewrites: vec![crate::cache_backend::HostRewrite {
+                        host: "*".into(),
+                        uri: "blob://{first}".into(),
+                        ..Default::default()
+                    }],
+                }],
+                ..BackendDecl::default()
+            },
+        );
     }
 }

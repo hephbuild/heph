@@ -315,36 +315,65 @@ fn azure_scheme_wires_retry_config_not_object_store_default() {
     );
 }
 
-/// `endpoint` and `region` belong to S3 caches: on an Azure one they would
-/// point the cache somewhere the config does not say, so the open fails,
-/// naming the field and the uri.
+/// The backend takes no cache option: `endpoint` or `region` on an Azure
+/// cache would point it somewhere the config does not say, so the open
+/// fails, naming the option and the uri.
 #[test]
 fn endpoint_or_region_on_an_azure_scheme_is_rejected() {
+    let with = |uri: &str, key: &str, value: &str| OpenRequest {
+        options: [(key.to_owned(), value.to_owned())].into(),
+        ..request(uri, &[])
+    };
     for scheme in SCHEMES {
         let uri = format!("{scheme}://container@account.dfs.core.windows.net/prefix");
-        let err = open_backend(
-            &OpenRequest {
-                endpoint: Some("https://example.invalid".to_owned()),
-                ..request(&uri, &[])
-            },
-            no_ctx(),
-        )
-        .err()
-        .expect("endpoint on an Azure cache must not be accepted");
+        let err = open_backend(&with(&uri, "endpoint", "https://example.invalid"), no_ctx())
+            .err()
+            .expect("endpoint on an Azure cache must not be accepted");
         let msg = format!("{err:#}");
-        assert!(msg.contains("endpoint") && msg.contains(&uri), "{msg}");
+        assert!(msg.contains("`endpoint`") && msg.contains(&uri), "{msg}");
 
-        let err = open_backend(
-            &OpenRequest {
-                region: Some("auto".to_owned()),
-                ..request(&uri, &[])
-            },
-            no_ctx(),
-        )
-        .err()
-        .expect("region on an Azure cache must not be accepted");
-        assert!(format!("{err:#}").contains("region"), "{err:#}");
+        let err = open_backend(&with(&uri, "region", "auto"), no_ctx())
+            .err()
+            .expect("region on an Azure cache must not be accepted");
+        assert!(format!("{err:#}").contains("`region`"), "{err:#}");
     }
+}
+
+/// The https hosts of every store this backend serves are claimed, and
+/// written on `az://` with the account kept (what the host's refusal
+/// names).
+#[test]
+fn its_https_hosts_rewrite_onto_az() {
+    let decl = declaration();
+    for (host, want) in [
+        (
+            "acct.blob.core.windows.net",
+            "az://container@acct.blob.core.windows.net/a/b",
+        ),
+        (
+            "acct.dfs.core.windows.net",
+            "az://container@acct.dfs.core.windows.net/a/b",
+        ),
+        (
+            "onelake.dfs.fabric.microsoft.com",
+            "az://container@onelake.dfs.fabric.microsoft.com/a/b",
+        ),
+        (
+            "onelake.blob.fabric.microsoft.com",
+            "az://container@onelake.blob.fabric.microsoft.com/a/b",
+        ),
+    ] {
+        let claim = decl.claim_https(host, "/container/a/b/").expect(host);
+        assert_eq!(claim.scheme, "az", "{host}");
+        assert_eq!(claim.rewrite.as_deref(), Some(want), "{host}");
+        assert!(claim.options.is_empty(), "{host}");
+    }
+    let claim = decl
+        .claim_https("acct.blob.core.windows.net", "/")
+        .expect("claimed without a container");
+    assert_eq!(claim.rewrite, None);
+    assert_eq!(decl.claim_https("windows.net", "/c"), None);
+    assert_eq!(decl.claim_https("evilblob.core.windows.net", "/c"), None);
 }
 
 // ------------------------------------------------- HEPH_AZURE_ namespace
