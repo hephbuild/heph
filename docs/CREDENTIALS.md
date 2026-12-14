@@ -117,7 +117,7 @@ use them in a real setup:
 | `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
 | `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
-| `azure` | `heph-azure-plugin` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | — |
+| `azure` | `heph-azure-plugin` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
 
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
 `plugins:`").
@@ -606,7 +606,7 @@ than read as "not given".
 | `k8s` | [`exec_credential`](plugins/k8s.md#credentials), and why GKE and EKS need none |
 | `oci` | [`docker`](plugins/oci.md#credentials) |
 | `gh` | [`cli_token`, `job_token`, `actions_id_token`, `present`, `git`](plugins/gh.md#credentials) |
-| `azure` | `workload`: an identity token as a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, beside `AZURE_CLIENT_ID` and `AZURE_TENANT_ID` |
+| `azure` | [`workload`](plugins/azure.md#credentials): an identity token as a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, beside `AZURE_CLIENT_ID` and `AZURE_TENANT_ID` |
 
 **`heph.auth.oidc(provider, …)` names its provider.** There is no default and
 no detection: the provider is a reference, named the way every plugin
@@ -1501,23 +1501,24 @@ change it like any other cache field.
 ### Who serves a cache's scheme
 
 heph serves `file://`, `memory://`, `http://` and `https://` itself; no
-plugin may claim one of them. Any other scheme is served by the plugin backend
-that declares it: a plugin listed in `plugins:` registers the URI schemes its
-cache backend serves, and each scheme belongs to one plugin (two plugins
-declaring the same scheme is an error naming both). heph links no cloud
-object store: the cloud schemes are served by the vendor plugins, each a
-cdylib of its own.
+plugin may claim one of them. Any other scheme is served by whichever plugin
+registers it: a plugin listed in `plugins:` declares the URI schemes its cache
+backend serves, and each scheme belongs to one plugin (two plugins declaring
+the same scheme is an error naming both). heph links no object store of its
+own. `heph tool plugins` lists the configured plugins and the schemes each
+one's backends serve (`--json`: `cache_backends[].schemes`).
 
-| `uri` scheme | Plugin | Release asset |
+The plugins heph releases that serve a scheme, each page with the cache's
+`.hephconfig` entry, the environment its backend reads and a credential that
+signs it:
+
+| `uri` scheme | Plugin | Page |
 |---|---|---|
-| `s3://`, `s3a://` | `aws` | `heph-aws-plugin` |
-| `gs://` | `gcp` | `heph-gcp-plugin` |
-| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | `azure` | `heph-azure-plugin` |
+| `s3://`, `s3a://` (S3, R2, MinIO, any S3-compatible store) | `aws` | [Remote cache](plugins/aws.md#remote-cache) |
+| `gs://` | `gcp` | [Remote cache](plugins/gcp.md#remote-cache) |
+| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | `azure` | [Remote cache](plugins/azure.md#remote-cache) |
 
-Each asset is built for every supported target (linux/amd64, linux/arm64,
-darwin/arm64) and published with each heph release, with a manifest naming
-all three, `heph-<plugin>-plugin.json`. A workspace with such a cache adds
-that manifest's entry to `plugins:`:
+A workspace with such a cache adds the plugin's manifest to `plugins:`:
 
 ```yaml
 plugins:
@@ -1527,23 +1528,25 @@ caches:
     uri: s3://bucket/prefix
 ```
 
-`heph tool plugins` lists the configured plugins and the schemes each one's
-backends serve (`--json`: `cache_backends[].schemes`).
+**Options are the plugin's.** A cache's `endpoint` and `region` keys are
+handed to its backend as options of those names, unread by heph; the backend
+says what they mean, and one that takes neither refuses the cache rather than
+ignore them (`` `endpoint` is not a setting of the backend that serves …: it
+takes none ``). heph's own schemes take neither.
 
-**A cloud store's own host over `https://` is refused.** These hosts were
-built as the vendor's store before the backends moved into plugins; read as a
-plain HTTP cache they would stop signing, so they are refused when the engine
-starts, with the URI rewritten onto the store's scheme:
+**A plugin may claim its store's `https://` hosts.** A backend declares the
+host suffixes its store answers on, and how a URI on one is written on its
+scheme. With that plugin configured, a cache on such a host is refused when
+the engine starts, since a plain HTTP cache would reach it without signing,
+and the error gives the rewritten URI:
 
-| Host | Write it as |
-|---|---|
-| `*.amazonaws.com` (S3, path or virtual-hosted style) | `s3://<bucket>/<path>` |
-| `<account>.r2.cloudflarestorage.com` (Cloudflare R2) | `s3://<bucket>/<path>` with `endpoint: https://<account>.r2.cloudflarestorage.com` |
-| `<account>.blob.core.windows.net`, `<account>.dfs.core.windows.net` | `az://<container>@<host>/<path>` |
-| the Microsoft Fabric hosts (`*.dfs.fabric.microsoft.com`, …) | `az://<workspace>@<host>/<path>` |
+```
+remote cache uri https://<bucket>.s3.<region>.amazonaws.com/<path> is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `s3://<bucket>/<path>`, which the cache backend `aws.s3` serves (`heph tool plugins` lists the schemes each configured plugin serves)
+```
+<!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
 
-and add the scheme's plugin. `https://storage.googleapis.com/…` is not on the
-list: it was a plain HTTP cache before, and still is.
+Without the plugin, the same URI is a plain HTTP cache. Each plugin's page
+lists the hosts it claims.
 
 The caches are built once every plugin has registered. A cache whose scheme
 no configured plugin serves stops the command when the engine starts, with no
@@ -1574,23 +1577,23 @@ with a warning at that point, and the build goes on without it, as a failed
 credential does (below). The command does not fail, and a command that never
 touches the cache never sees the problem.
 
-**The environment a backend reads.** The plugin reads the store's settings
-and its ambient credential, not heph's core: `AWS_*` for `aws`, Application
-Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`,
-`GOOGLE_SERVICE_ACCOUNT`) for `gcp`, `AZURE_*` for `azure`, as before. heph's
-own namespaces for a cache whose ambient environment belongs to something
-else are read by the plugin too: `HEPH_S3_*`, `HEPH_GCS_*` and `HEPH_AZURE_*`
-for every cache of that scheme, and `HEPH_CACHE_<NAME>_*` (whose prefix the
-host hands the plugin) for one cache alone. Without the plugin configured,
-none of them is read. The core caches read `HEPH_HTTP_*` and
-`HEPH_CACHE_<NAME>_*` themselves.
+**The environment a backend reads.** heph hands each backend its own
+environment, and the plugin reads from it the store's settings and its
+ambient identity; heph's core reads none of them. A cache whose ambient
+environment belongs to something else (the build's own cloud identity) can
+take its settings from heph's namespaces instead, read by the plugin too: the
+one its backend declares for every cache of its scheme (`HEPH_<KIND>_*`, e.g.
+`HEPH_S3_*`), and `HEPH_CACHE_<NAME>_*` (whose prefix the host hands the
+plugin) for one cache alone. The most specific namespace that sets anything
+configures the store alone. Without the plugin configured, none of them is
+read. The core caches read `HEPH_HTTP_*` and `HEPH_CACHE_<NAME>_*` themselves.
+Each plugin's page names its variables.
 
 A `gs://` cache does not exchange an `external_account` credential file
 (workload identity federation): the `gcp` backend refuses one at its first
-use, pointing here. Name a `credential:` on the cache instead: an
-`auth.credential` whose source yields a GCS access token as bearer material
-(`token`), such as a `heph.auth.oidc(...)` source, or a `heph.auth.exec` of
-`gcloud auth print-access-token`.
+use, pointing here. Name a `credential:` on the cache instead, whose source
+yields a Cloud Storage access token as bearer material (`token`): see
+[the `gcp` plugin's remote cache](plugins/gcp.md#who-signs-a-credential).
 
 **The fetch is lazy.** Nothing is acquired at startup. The credential is
 fetched at the first remote lookup of a target that missed locally, before
@@ -1680,9 +1683,8 @@ A plugin backend that declares no kind takes no credential either, and a
 credential on its cache is refused the same way.
 
 With `credential:` set, the client reads no credential from the environment:
-neither the ambient one (`AWS_ACCESS_KEY_ID`, Application Default
-Credentials) nor heph's `HEPH_<KIND>_*` and `HEPH_CACHE_<NAME>_*` namespaces.
-`endpoint` and `region` still apply.
+neither the ambient one its plugin would read nor heph's `HEPH_<KIND>_*` and
+`HEPH_CACHE_<NAME>_*` namespaces. `endpoint` and `region` still apply.
 
 **A credentialed cache is never latency-probed.** A probe would have to fetch
 the credential, or would fail without it. The caches without a credential are
