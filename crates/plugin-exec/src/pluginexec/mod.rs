@@ -3382,11 +3382,10 @@ async fn unconfirmed_group(
             GroupWitness::Agent(_) => Some(
                 "the runner's agent did not confirm the target's process group empty".to_string(),
             ),
-            GroupWitness::AgentUnreported => Some(
+            GroupWitness::AgentUnreported(e) => Some(format!(
                 "heph could not create the file the runner's agent reports the target's \
-                 process group in"
-                    .to_string(),
-            ),
+                 process group in: {e}"
+            )),
             // The remedy rides the detail: the engine's hint quotes it, and
             // knows nothing of runners.
             GroupWitness::Runner => Some(
@@ -3412,9 +3411,9 @@ enum GroupWitness {
     /// An agent runner: the target's group is the agent's, and the agent
     /// reports whether it confirmed it empty.
     Agent(Arc<hexecrunner::agent::AgentReport>),
-    /// An agent runner whose report file could not be created: the agent
-    /// cannot say.
-    AgentUnreported,
+    /// An agent runner whose report file could not be created (why): the
+    /// agent cannot say.
+    AgentUnreported(String),
     /// Any other runner. Its target may live where no group of this process
     /// reaches (a container, another host), and nothing reports on it.
     Runner,
@@ -3428,7 +3427,9 @@ impl GroupWitness {
             (true, Some(hexecrunner::AgentClient::Reported(report))) => {
                 Self::Agent(Arc::clone(report))
             }
-            (true, Some(hexecrunner::AgentClient::Unreported)) => Self::AgentUnreported,
+            (true, Some(hexecrunner::AgentClient::Unreported(e))) => {
+                Self::AgentUnreported(e.clone())
+            }
             (true, None) => Self::Runner,
         }
     }
