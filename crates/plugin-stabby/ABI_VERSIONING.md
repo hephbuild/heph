@@ -246,7 +246,10 @@ skipped in silence.
   `KIND_UNSPECIFIED = 0`) is the driver's typed mark that a run's failure is
   worth another attempt; the host reads an unspecified or unknown kind as
   `other`, still retryable, and the mark is never also a frame of the error.
-  `TargetSpec.retry` (8) and `DeclaredTarget.retry` (12) carry a target's own
+  `RunFailure.still_running` (12, `StillRunning { string detail }`) is the
+  driver's typed mark that a failure it would have called retryable is final
+  because something the run started may still be running; carried as
+  `retryable` is, absent is no such fact. `TargetSpec.retry` (8) and `DeclaredTarget.retry` (12) carry a target's own
   policy, `TargetDef.retry` (15) the default a driver advertises: a
   `RetrySpec` (`enabled`, `max_retries`, `backoff { initial_ms, max_ms,
   multiplier }`, each optional and inherited when absent), checked at decode

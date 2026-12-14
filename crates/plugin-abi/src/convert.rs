@@ -2913,10 +2913,13 @@ pub fn create_error_from_meta(meta: &[u8], plugin: &str) -> anyhow::Result<Optio
 /// `causes` leave those frames out
 /// ([`is_after_exit_frame`](hplugin::error::is_after_exit_frame)), so the
 /// host says each once. A [`Retryable`] mark crosses the same way, in field
-/// 11 and never as a frame.
+/// 11 and never as a frame, and a
+/// [`StillRunning`](hplugin::error::StillRunning) one in field 12.
 pub fn run_failure_to_pb(err: &anyhow::Error) -> pb::RunFailure {
     let skip = |f: &hcore::hmemoizer::ErrorFrame<'_>| {
-        hplugin::error::is_after_exit_frame(f) || hplugin::error::is_retryable_frame(f)
+        hplugin::error::is_after_exit_frame(f)
+            || hplugin::error::is_retryable_frame(f)
+            || hplugin::error::is_still_running_frame(f)
     };
     let mut failure = pb::RunFailure {
         error: error_to_pb_as(err, Typed::diagnostic_of(err), skip).into(),
@@ -2955,6 +2958,13 @@ pub fn run_failure_to_pb(err: &anyhow::Error) -> pb::RunFailure {
     }
     if let Some(r) = hplugin::error::retryable(err) {
         failure.retryable = retryable_to_pb(r).into();
+    }
+    if let Some(s) = hplugin::error::still_running(err) {
+        failure.still_running = pb::StillRunning {
+            detail: Some(s.detail.clone()),
+            ..Default::default()
+        }
+        .into();
     }
     failure
 }
@@ -3038,6 +3048,7 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
         failure_out_not_kept,
         fixes_not_written,
         retryable,
+        still_running,
         ..
     } = failure;
     let how = Rebuild {
@@ -3084,8 +3095,13 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
     };
     // The driver's retryable mark, put back as the context it was on the
     // plugin's side (0.24.1). Absent is a final failure.
-    match retryable.into_option() {
+    let err = match retryable.into_option() {
         Some(r) => retryable_from_pb(r).mark(err),
+        None => err,
+    };
+    // Why a failure that would have been retryable is final (0.24.1).
+    match still_running.into_option() {
+        Some(s) => hplugin::error::StillRunning::new(s.detail.unwrap_or_default()).mark(err),
         None => err,
     }
 }
@@ -3906,6 +3922,34 @@ mod tests {
                 "{kind}: the exit still crosses"
             );
         }
+    }
+
+    /// I6 case b: a run's `StillRunning` mark crosses typed in field 12,
+    /// never as a frame, and comes back alone: never read as retryable.
+    #[test]
+    fn still_running_run_failure_mark_round_trips() {
+        let mark =
+            hplugin::error::StillRunning::new("log_match `flaky`: group not confirmed empty");
+        let err = mark.clone().mark(exited_with_after_exit(None, &[]));
+        let wire = run_failure_to_pb(&err);
+        only_the_exit_frame(&wire);
+        assert!(wire.still_running.is_set());
+        assert!(!wire.retryable.is_set());
+        let back = run_failure_from_pb(via_bytes(&wire));
+        assert_eq!(hplugin::error::still_running(&back), Some(&mark));
+        assert!(hplugin::error::retryable(&back).is_none(), "{back:#}");
+        assert_eq!(
+            hcore::hmemoizer::chain_message(&back),
+            hcore::hmemoizer::chain_message(&err),
+            "the mark adds no words"
+        );
+        assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(1)));
+
+        // What every older plugin sends: no such fact.
+        let plain = run_failure_to_pb(&exited_with_after_exit(None, &[]));
+        assert!(!plain.still_running.is_set());
+        let back = run_failure_from_pb(via_bytes(&plain));
+        assert!(hplugin::error::still_running(&back).is_none(), "{back:#}");
     }
 
     /// D11: an absent, unspecified or out-of-range kind (a newer plugin's)

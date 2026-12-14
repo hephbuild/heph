@@ -407,6 +407,20 @@ message RunFailure {
   // rebuilt error as the same typed context. Absent is a final failure — what
   // every older plugin sends. Never hashed.
   Retryable retryable = 11;
+  // The driver's mark that it would have called the failure retryable but
+  // could not confirm that nothing the run started is still running (since
+  // 0.24.1), typed (hplugin's StillRunning). The failure is final. Carried
+  // like `retryable`: never also a frame of `error`. Absent is no such fact
+  // — what every older plugin sends. Never hashed.
+  StillRunning still_running = 12;
+}
+
+// Why a failure that would have been retryable is final: something the run
+// started may still be running.
+message StillRunning {
+  // What would have been retried, and why the run could not be confirmed
+  // over.
+  string detail = 1;
 }
 
 // Why a run's failure is retryable. Every kind is retryable: the host reads

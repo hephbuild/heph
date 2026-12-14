@@ -1335,6 +1335,57 @@ pub fn is_retryable_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
     f.downcast_ref::<Retryable>().is_some()
 }
 
+/// A driver's mark that its run's failure would have been [`Retryable`],
+/// but that it could not confirm nothing the run started is still running
+/// (I6 case b), so the failure is final: the engine reports it as
+/// `still_running` rather than `not_retryable`. Attached as a context
+/// ([`StillRunning::mark`]) and read with [`still_running`], never from
+/// text. A chain carries this or [`Retryable`], never both.
+///
+/// Empty `Display`, as [`Retryable`]'s: no rendered message shows it
+/// ([`is_still_running_frame`]). It crosses the plugin ABI typed, as
+/// `RunFailure.still_running` (since 0.24.1), never as a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StillRunning {
+    /// What would have been retried, and why the run could not be confirmed
+    /// over. Never hashed.
+    pub detail: String,
+}
+
+impl StillRunning {
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+
+    /// `e`, marked final because something the run started may be running.
+    pub fn mark(self, e: anyhow::Error) -> anyhow::Error {
+        e.context(self)
+    }
+}
+
+impl fmt::Display for StillRunning {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for StillRunning {}
+
+/// The [`StillRunning`] mark on `err`'s chain, through shared memoizer
+/// errors, or `None`.
+pub fn still_running(err: &anyhow::Error) -> Option<&StillRunning> {
+    hcore::hmemoizer::downcast_chain_ref::<StillRunning>(err)
+}
+
+/// Whether `f` is a [`StillRunning`] mark: a frame no rendered message
+/// shows, and one a `RunFailure` carries in a field of its own. A typed
+/// downcast, never a text match.
+pub fn is_still_running_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
+    f.downcast_ref::<StillRunning>().is_some()
+}
+
 impl fmt::Display for RemoteProcessFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)

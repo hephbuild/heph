@@ -37,7 +37,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// `RunFailure.retryable` (11, `Retryable { Kind kind, string detail }`,
 /// `KIND_UNSPECIFIED = 0`); the host reads an unspecified or unknown kind
 /// as `other`, still retryable, and the mark is never also a frame of the
-/// error. A target's own policy, `TargetSpec.retry` (8) and
+/// error. `RunFailure.still_running` (12, `StillRunning { string detail }`)
+/// is the driver's typed mark that a failure it would have called retryable
+/// is final because something the run started may still be running; it is
+/// carried as `retryable` is, and absent is no such fact. A target's own
+/// policy, `TargetSpec.retry` (8) and
 /// `DeclaredTarget.retry` (12), and the default a driver advertises,
 /// `TargetDef.retry` (15), are a `RetrySpec` (targetdef.proto: `enabled`,
 /// `max_retries`, `backoff { initial_ms, max_ms, multiplier }`, each

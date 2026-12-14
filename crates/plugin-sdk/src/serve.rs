@@ -3664,8 +3664,18 @@ mod tests {
     }
 
     /// A managed driver that advertises a retry default on every def, and
-    /// whose `run` fails marked retryable.
-    struct RetryDriver;
+    /// whose `run` fails marked by `mark`.
+    struct RetryDriver {
+        mark: fn(anyhow::Error) -> anyhow::Error,
+    }
+
+    fn mark_retryable(err: anyhow::Error) -> anyhow::Error {
+        hplugin::error::Retryable::new(hplugin::error::RetryableKind::HttpStatus, "503").mark(err)
+    }
+
+    fn mark_still_running(err: anyhow::Error) -> anyhow::Error {
+        hplugin::error::StillRunning::new("group not confirmed empty").mark(err)
+    }
 
     fn advertised_retry() -> hplugin::provider::RetrySpec {
         hplugin::provider::RetrySpec {
@@ -3720,15 +3730,19 @@ mod tests {
             _c: &(dyn Cancellable + Send + Sync),
         ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
             let err = anyhow::anyhow!("registry answered 503").context("push manifest");
-            Err(
-                hplugin::error::Retryable::new(hplugin::error::RetryableKind::HttpStatus, "503")
-                    .mark(err),
-            )
+            Err((self.mark)(err))
         }
     }
 
     fn retry_driver_host() -> hplugin_stabby::load_stable::StableRemoteManagedDriver {
-        let dynd = make_dyn_managed_driver(Arc::new(RetryDriver) as Arc<dyn ManagedDriver>);
+        retry_driver_host_marking(mark_retryable)
+    }
+
+    fn retry_driver_host_marking(
+        mark: fn(anyhow::Error) -> anyhow::Error,
+    ) -> hplugin_stabby::load_stable::StableRemoteManagedDriver {
+        let dynd =
+            make_dyn_managed_driver(Arc::new(RetryDriver { mark }) as Arc<dyn ManagedDriver>);
         hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "retrydrv")
             .expect("load")
             .with_plugin("retryplug")
@@ -3757,7 +3771,51 @@ mod tests {
     /// typed on the host's error, and adds no words to it.
     #[test]
     fn retry_mark_crosses_the_stabby_seam() {
-        let host = retry_driver_host();
+        let err = run_retry_driver(retry_driver_host());
+        assert_eq!(
+            hplugin::error::retryable(&err),
+            Some(&hplugin::error::Retryable::new(
+                hplugin::error::RetryableKind::HttpStatus,
+                "503"
+            )),
+            "{err:#}"
+        );
+        assert!(hplugin::error::still_running(&err).is_none(), "{err:#}");
+        mark_is_no_frame(&err);
+    }
+
+    /// I6 case b, through the stabby seam: a run's `StillRunning` mark comes
+    /// back typed on the host's error, alone, and adds no words to it.
+    #[test]
+    fn still_running_mark_crosses_the_stabby_seam() {
+        let err = run_retry_driver(retry_driver_host_marking(mark_still_running));
+        assert_eq!(
+            hplugin::error::still_running(&err),
+            Some(&hplugin::error::StillRunning::new(
+                "group not confirmed empty"
+            )),
+            "{err:#}"
+        );
+        assert!(hplugin::error::retryable(&err).is_none(), "{err:#}");
+        mark_is_no_frame(&err);
+    }
+
+    fn mark_is_no_frame(err: &anyhow::Error) {
+        let frames = hplugin::diagnostic::cause_frames(err);
+        assert!(
+            frames.iter().all(|f| !f.is_empty()),
+            "the mark is no frame: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| f.contains("registry answered 503")),
+            "{frames:?}"
+        );
+    }
+
+    /// The error a [`RetryDriver`]'s run fails with, as the host sees it.
+    fn run_retry_driver(
+        host: hplugin_stabby::load_stable::StableRemoteManagedDriver,
+    ) -> anyhow::Error {
         let ct = StdCancellationToken::new();
         let target = convert::target_def_from_pb(wire_target()).expect("def");
         let id = "r".to_string();
@@ -3768,27 +3826,10 @@ mod tests {
             sandbox_pkg_dir: "/sb/ws/p".into(),
             inputs: vec![],
         };
-        let err = match futures::executor::block_on(host.run(req, &ct)) {
+        match futures::executor::block_on(host.run(req, &ct)) {
             Err(e) => e,
             Ok(_) => panic!("run fails"),
-        };
-        assert_eq!(
-            hplugin::error::retryable(&err),
-            Some(&hplugin::error::Retryable::new(
-                hplugin::error::RetryableKind::HttpStatus,
-                "503"
-            )),
-            "{err:#}"
-        );
-        let frames = hplugin::diagnostic::cause_frames(&err);
-        assert!(
-            frames.iter().all(|f| !f.is_empty()),
-            "the mark is no frame: {frames:?}"
-        );
-        assert!(
-            frames.iter().any(|f| f.contains("registry answered 503")),
-            "{frames:?}"
-        );
+        }
     }
 
     /// D2: a driver's `apply_transitive` that fails crosses with its
