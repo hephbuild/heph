@@ -1,5 +1,5 @@
 use super::*;
-use hplugin::credential::kit::testing::{call, material, present_req, respond, text};
+use hplugin::credential::kit::testing::{call, material, present_req};
 use hplugin::credential::{
     MergePart, Reservations, UnknownPresentRef, check_declaration, check_merged, check_rendered,
     read_request,
@@ -16,115 +16,11 @@ fn res() -> Reservations {
     Reservations::of(decls.iter().map(|(c, d)| (c.as_str(), d))).expect("reservations")
 }
 
-// ---------------------------------------------------------------------------
-// The helper conformance tests, moved from `src/commands/auth_helper.rs`. The
-// vendor formats' are in their plugins (aws, gcp, k8s, oci).
-// ---------------------------------------------------------------------------
-
+/// The helper request body is bounded by the host: exactly 64 KiB is
+/// accepted, one byte over or not UTF-8 is refused, saying which. The
+/// presenters' own request grammars are tested in their plugins.
 #[test]
-fn git_frames_key_values_and_echoes_the_hosts_it_was_asked_about() {
-    let out = text(respond(
-        &Git,
-        &material(&[("token", "t")], Some(1_893_456_000)),
-        "protocol=https\nhost=github.com\n\n",
-        None,
-    ));
-    assert_eq!(
-        out,
-        "protocol=https\nhost=github.com\nusername=x-access-token\npassword=t\npassword_expiry_utc=1893456000\n\n"
-    );
-}
-
-#[test]
-fn git_output_always_ends_with_the_blank_line_that_terminates_it() {
-    let out = text(respond(&Git, &material(&[("token", "t")], None), "", None));
-    assert!(out.ends_with("\n\n"), "{out:?}");
-}
-
-// ---------------------------------------------------------------------------
-// T-P: request matching. The docker half is `oci.docker`'s
-// (`plugin-oci/src/pluginoci/credential_tests.rs`).
-// ---------------------------------------------------------------------------
-
-fn git_cfg(hosts: &[&str]) -> Option<serde_json::Value> {
-    Some(serde_json::json!({ "dialect": "Git", "hosts": hosts }))
-}
-
-fn is_unmatched(r: &anyhow::Result<Vec<u8>>) -> bool {
-    matches!(r, Err(e) if e.downcast_ref::<UnmatchedRequest>().is_some())
-}
-
-#[test]
-fn printer_matches_requests() {
-    let m = material(&[("token", "t")], None);
-    let git = |stdin: &str, declared: &[&str]| respond(&Git, &m, stdin, git_cfg(declared));
-
-    // git: https and a declared host; unknown keys ignored.
-    let out = text(git(
-        "protocol=https\nhost=github.com\npath=o/r.git\nwwwauth[]=Basic realm=x\ncapability[]=authtype\n\n",
-        &["github.com"],
-    ));
-    assert!(
-        out.starts_with("protocol=https\nhost=github.com\nusername="),
-        "{out:?}"
-    );
-    git("protocol=https\nhost=GitHub.com\n\n", &["github.com"]).expect("case folded");
-    // A near-miss host, a port, plain http, an empty host: no match.
-    for stdin in [
-        "protocol=https\nhost=github.comx\n\n",
-        "protocol=https\nhost=github.com:8443\n\n",
-        "protocol=http\nhost=github.com\n\n",
-        "protocol=https\nhost=\n\n",
-        "host=github.com\n\n",
-    ] {
-        let r = git(stdin, &["github.com"]);
-        assert!(is_unmatched(&r), "{stdin:?}: {r:?}");
-    }
-    // CRLF, EOF with no blank line, and bare LF all match.
-    for stdin in [
-        "protocol=https\r\nhost=github.com\r\n\r\n",
-        "protocol=https\nhost=github.com",
-        "protocol=https\nhost=github.com\n",
-    ] {
-        let out = text(git(stdin, &["github.com"]));
-        assert!(
-            out.starts_with("protocol=https\nhost=github.com\n"),
-            "{stdin:?}: {out:?}"
-        );
-    }
-    // Refused, saying which: host twice, a line with no `=`, a NUL byte.
-    for (stdin, says) in [
-        (
-            "protocol=https\nhost=a.com\nhost=github.com\n\n",
-            "`host` twice",
-        ),
-        (
-            "protocol=https\nhost=github.com\nnonsense\n\n",
-            "has no `=`",
-        ),
-        ("protocol=https\nhost=github.com\0\n\n", "NUL byte"),
-    ] {
-        let r = git(stdin, &["github.com"]);
-        let err = r.expect_err(stdin);
-        assert!(err.downcast_ref::<UnmatchedRequest>().is_none(), "{err:#}");
-        assert!(format!("{err:#}").contains(says), "{stdin:?}: {err:#}");
-    }
-
-    // store and erase: success, empty stdout.
-    for op in ["store", "erase"] {
-        let out = Git
-            .respond(&RespondRequest {
-                operation: Some(op.to_string()),
-                stdin: "protocol=https\nhost=elsewhere\n\n".to_string(),
-                material: m.clone(),
-                config: git_cfg(&["github.com"]),
-            })
-            .expect("no-op");
-        assert!(out.is_empty(), "{op}");
-    }
-
-    // The request body is bounded by the host: exactly 64 KiB is accepted,
-    // one byte over or not UTF-8 is refused, saying which.
+fn the_helper_request_body_is_bounded() {
     let max = hplugin::credential::HELPER_STDIN_MAX;
     assert_eq!(
         read_request(&vec![b'a'; max][..])
@@ -138,24 +34,6 @@ fn printer_matches_requests() {
     assert!(format!("{bad:#}").contains("UTF-8"), "{bad:#}");
 }
 
-#[test]
-fn an_unmatched_helper_request_fails_naming_the_declared_ones() {
-    let m = material(&[("token", "secret-material")], None);
-    let err = respond(
-        &Git,
-        &m,
-        "protocol=https\nhost=gitlab.com\n\n",
-        git_cfg(&["github.com", "gitlab.example.com"]),
-    )
-    .expect_err("miss");
-    let msg = format!("{err:#}");
-    let unmatched = err.downcast_ref::<UnmatchedRequest>().expect("typed");
-    assert_eq!(unmatched.declared, ["github.com", "gitlab.example.com"]);
-    assert!(msg.contains("https://gitlab.com"), "{msg}");
-    assert!(msg.contains("github.com, gitlab.example.com"), "{msg}");
-    assert!(!msg.contains("secret-material"), "{msg}");
-}
-
 // ---------------------------------------------------------------------------
 // Declarations and renders against the host's rules.
 // ---------------------------------------------------------------------------
@@ -164,7 +42,7 @@ fn an_unmatched_helper_request_fails_naming_the_declared_ones() {
 fn every_builtin_declaration_passes_the_host_check() {
     let ps = presenters();
     let names: Vec<_> = ps.iter().map(|p| p.name()).collect();
-    assert_eq!(names, ["template", "netrc", "git"]);
+    assert_eq!(names, ["template", "netrc"]);
     let res = res();
     for p in &ps {
         let component = format!("{AUTH_PLUGIN}.{}", p.name());
@@ -172,68 +50,6 @@ fn every_builtin_declaration_passes_the_host_check() {
             panic!("{component}: {e:#}");
         });
     }
-}
-
-/// D7: each dialect names the component of the plugin that owns its wire
-/// format. Only git's is auth's own; the rest are vendor plugins', which a
-/// workspace configures (the engine refuses a presentation whose plugin it
-/// does not have, naming it).
-#[test]
-fn every_dialect_names_its_owning_plugins_component() {
-    let mapped: Vec<_> = Dialect::ALL
-        .into_iter()
-        .map(|d| (d.as_str(), dialect_component(d)))
-        .collect();
-    assert_eq!(
-        mapped,
-        [
-            ("aws", "aws"),
-            ("gcp", "gcp"),
-            ("docker", "oci.docker"),
-            ("git", "auth.git"),
-            ("kubernetes", "k8s.kubernetes"),
-        ]
-    );
-    let git = presenter("git").expect("auth's own dialect");
-    assert_eq!(
-        format!("{AUTH_PLUGIN}.{}", git.name()),
-        dialect_component(Dialect::Git)
-    );
-    assert!(git.declaration().responds);
-    for d in Dialect::ALL.into_iter().filter(|d| *d != Dialect::Git) {
-        assert!(presenter(d.as_str()).is_none(), "{} moved out", d.as_str());
-    }
-}
-
-#[test]
-fn every_helper_render_stays_inside_its_declaration() {
-    let m = material(&[("token", "t")], None);
-    let cfg = serde_json::json!({"hosts": ["github.com", "gitlab.com"]});
-    let rendered = Git
-        .present(&present_req("//auth:c", cfg, &m))
-        .expect("present");
-    check_rendered("auth.git", &Git.declaration(), &res(), &rendered).expect("declared");
-}
-
-#[test]
-fn git_presents_one_helper_per_host_through_the_environment() {
-    let m = material(&[("token", "t")], None);
-    let r = Git
-        .present(&present_req(
-            "//auth:gh",
-            serde_json::json!({"hosts": ["github.com"]}),
-            &m,
-        ))
-        .expect("present");
-    assert_eq!(r.env["GIT_CONFIG_COUNT"], "1");
-    assert_eq!(
-        r.env["GIT_CONFIG_KEY_0"],
-        "credential.https://github.com.helper"
-    );
-    assert_eq!(
-        r.env["GIT_CONFIG_VALUE_0"],
-        "!/usr/local/bin/heph __auth-helper x"
-    );
 }
 
 /// The shim a presenter's `shims` names (e.g. `oci.docker`'s) execs the

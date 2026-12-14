@@ -34,7 +34,6 @@ use hplugin::htspec::FromSpecValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::present::Dialect;
 use super::source::{InlineKind, LITERAL_KEY, OIDC_PROVIDERS};
 
 // ---------------------------------------------------------------------------
@@ -66,25 +65,19 @@ fn oidc_provider_ty() -> ParamType {
     ParamType::one_of(OIDC_PROVIDERS.iter().copied())
 }
 
-/// `present.helper`: a dialect name, or the dict whose keys [`Helper`]'s
-/// derive owns — the two shapes `parse_helper` dispatches on.
-///
-/// [`Helper`]: super::present::Helper
+/// `present.helper`: a presenter component, or a dict naming one under
+/// `presenter` beside that presenter's config — the two shapes `parse_helper`
+/// dispatches on. The config's keys are the presenter's, which checks them at
+/// parse, so the dict is typed only as far as a presenter config's values go.
 pub(crate) fn helper_ty() -> ParamType {
-    let dialect = <Dialect as FromSpecValue>::spec_param_type();
     ParamType::union(vec![
-        dialect.clone(),
-        ParamType::strukt(vec![
-            ("dialect", dialect),
-            ("registries", strs()),
-            ("hosts", strs()),
-            ("audience", ParamType::String),
-            ("impersonate", ParamType::String),
-            ("profile", ParamType::String),
-            ("default", ParamType::Bool),
-            ("role", ParamType::String),
-            ("session_name", ParamType::String),
-        ]),
+        ParamType::String,
+        ParamType::map(ParamType::union(vec![
+            ParamType::String,
+            ParamType::Bool,
+            ParamType::Int,
+            strs(),
+        ])),
     ])
 }
 
@@ -524,7 +517,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
              credential on one target shares one generated file, so a target can use \
              one account per profile.",
             |args| {
-                let mut helper = vec![("dialect", s("aws"))];
+                let mut helper = vec![("presenter", s("aws"))];
                 helper.extend(aws_profile_fields(args));
                 Ok(map(vec![("helper", map(helper))]))
             },
@@ -557,7 +550,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 let token = ("files", map(vec![("token", s("${id_token}"))]));
                 if opt_str(args, "profile").is_some() {
                     let mut helper = vec![
-                        ("dialect", s("aws")),
+                        ("presenter", s("aws")),
                         ("role", s(role)),
                         ("session_name", s(session)),
                     ];
@@ -671,7 +664,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                     (
                         "helper",
                         map(vec![
-                            ("dialect", s("git")),
+                            ("presenter", s("gh.git")),
                             (
                                 "hosts",
                                 Value::List(hosts.into_iter().map(Value::String).collect()),
@@ -695,7 +688,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Ok(map(vec![(
                     "helper",
                     map(vec![
-                        ("dialect", s("docker")),
+                        ("presenter", s("oci.docker")),
                         (
                             "registries",
                             Value::List(registries.into_iter().map(Value::String).collect()),
@@ -717,7 +710,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Ok(map(vec![(
                     "helper",
                     map(vec![
-                        ("dialect", s("git")),
+                        ("presenter", s("gh.git")),
                         (
                             "hosts",
                             Value::List(hosts.into_iter().map(Value::String).collect()),
@@ -971,8 +964,6 @@ mod tests {
     /// the LSP flags a typo and never a value the parser takes.
     #[test]
     fn closed_string_sets_are_the_literals_the_parsers_accept() {
-        let dialect_names = ["aws", "gcp", "docker", "git", "kubernetes"];
-        let dialects = ParamType::one_of(dialect_names);
         let source = source_ty();
         assert_eq!(
             field_ty(&source, "kind"),
@@ -982,15 +973,10 @@ mod tests {
             field_ty(&source, "provider"),
             ParamType::one_of(["github_actions", "generic"])
         );
-        // A dialect name or the dict: the names splice into the union flat,
-        // the dict is its last member.
+        // The helper names a presenter component: an open set, which the
+        // registry checks, so the schema offers no literals for it.
         let helper = field_ty(&presentation_ty(), "helper");
-        assert_eq!(helper.literals(), dialect_names);
-        let ParamType::Union(members) = &helper else {
-            panic!("helper is a dialect or a dict: {}", helper.render());
-        };
-        let dict = members.last().expect("helper has members");
-        assert_eq!(field_ty(dict, "dialect"), dialects);
+        assert!(helper.literals().is_empty(), "{}", helper.render());
 
         let defs = definitions();
         let oidc = defs.iter().find(|d| d.name == "oidc").expect("oidc");
@@ -1024,7 +1010,10 @@ mod tests {
                     "present",
                     m(vec![(
                         "helper",
-                        m(vec![("dialect", s("docker")), ("registries", s("ghcr.io"))]),
+                        m(vec![
+                            ("presenter", s("oci.docker")),
+                            ("registries", s("ghcr.io")),
+                        ]),
                     )]),
                 ),
             ]),
@@ -1050,48 +1039,35 @@ mod tests {
         assert!(!entry.matches(&Value::Int(1)));
     }
 
-    /// `Presentation`'s own schema says what `parse_helper` takes, string form
-    /// included — the same type the presets' return value is checked against.
+    /// `Presentation`'s own schema takes every helper shape `parse_helper`
+    /// does — the shorthand and a dict of any presenter's config — so the
+    /// LSP never flags a helper the parser accepts.
     #[test]
-    fn presentation_helper_field_schema_includes_the_dialect_name_form() {
+    fn the_helper_schema_takes_every_shape_parse_helper_does() {
+        let m = |pairs: Vec<(&str, Value)>| {
+            Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        };
         let schema = Presentation::spec_param_type();
-        let rendered = schema.render();
-        assert!(rendered.contains("\"kubernetes\""), "{rendered}");
-        assert!(rendered.contains("registries"), "{rendered}");
-    }
-
-    /// `helper_ty`'s dict form lists exactly `Helper`'s fields (the keys its
-    /// derive parses, read off its serialized form), so neither can gain a key
-    /// the other lacks.
-    #[test]
-    fn helper_ty_dict_lists_exactly_helpers_fields() {
-        use crate::plugincredential::present::Helper;
-        let ParamType::Union(members) = helper_ty() else {
-            panic!("helper is a dialect or a dict");
-        };
-        // The dialect names splice in flat; the dict form is the last member.
-        let Some(ParamType::Struct(fields)) = members.last() else {
-            panic!("the dict form is a struct");
-        };
-        let mut schema: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-        schema.sort_unstable();
-        // Every field set: the AWS ones are skipped when unset, so that a
-        // declaration using none of them keeps its resolution key.
-        let every = Helper {
-            profile: Some("p".to_string()),
-            default: true,
-            role: Some(hplugin::driver::Deferred::new("r")),
-            session_name: Some("s".to_string()),
-            ..Helper::default()
-        };
-        let serde_json::Value::Object(helper) =
-            serde_json::to_value(every).expect("serialize Helper")
-        else {
-            panic!("Helper serializes to an object");
-        };
-        let mut parsed: Vec<&str> = helper.keys().map(String::as_str).collect();
-        parsed.sort_unstable();
-        assert_eq!(schema, parsed);
+        let helper = field_ty(&presentation_ty(), "helper");
+        assert_eq!(helper, helper_ty());
+        for v in [
+            s("k8s.kubernetes"),
+            m(vec![
+                ("presenter", s("aws")),
+                ("profile", s("ecr")),
+                ("default", Value::Bool(true)),
+            ]),
+            m(vec![
+                ("presenter", s("gh.git")),
+                ("hosts", list(&["github.com"])),
+            ]),
+        ] {
+            assert!(helper.matches(&v), "{v:?}");
+            let presentation = m(vec![("helper", v)]);
+            assert!(schema.matches(&presentation), "{presentation:?}");
+            Presentation::parse(&presentation)
+                .unwrap_or_else(|e| panic!("{presentation:?}: {e:#}"));
+        }
     }
 
     #[test]
@@ -1190,14 +1166,15 @@ mod tests {
         assert_eq!(p.files.get("token").map(|d| d.raw()), Some("${id_token}"));
         assert!(p.env.is_empty(), "no AWS_* variable may claim the target");
         let h = p.helper.expect("an aws helper");
-        assert_eq!(h.dialect, Some(Dialect::Aws));
-        assert_eq!(h.profile.as_deref(), Some("ecr"));
+        assert_eq!(h.presenter, "aws");
         assert_eq!(
-            h.role.as_ref().map(|r| r.raw()),
-            Some("arn:aws:iam::123:role/deployer")
+            h.config_value(),
+            serde_json::json!({
+                "profile": "ecr",
+                "role": "arn:aws:iam::123:role/deployer",
+                "session_name": "ci",
+            })
         );
-        assert_eq!(h.session_name.as_deref(), Some("ci"));
-        assert!(!h.default);
 
         // `default` alone is the environment form already, so it is refused
         // rather than silently ignored.
@@ -1225,8 +1202,12 @@ mod tests {
         )
         .expect("parse");
         let h = p.helper.expect("an aws helper");
-        assert_eq!(h.aws_profiles().collect::<Vec<_>>(), ["ecr", "default"]);
-        assert!(h.role.is_none(), "a callback, not a web identity");
+        assert_eq!(h.presenter, "aws");
+        // No `role`: a callback, not a web identity.
+        assert_eq!(
+            h.config_value(),
+            serde_json::json!({"profile": "ecr", "default": true})
+        );
     }
 
     #[test]

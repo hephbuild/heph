@@ -95,13 +95,43 @@ fn aws_merge_writes_one_config_with_default_first() {
 }
 
 #[test]
-fn aws_merge_without_a_default_selects_no_ambient_profile() {
+fn aws_merge_of_one_credential_makes_it_the_default() {
     let parts = vec![aws_part(
         "//auth:ecr",
         serde_json::json!({"profile": "ecr"}),
     )];
     let merged = Aws.merge(&merge_req(parts)).expect("merge");
+    let decl = Aws.declaration();
+    let res = Reservations::of([(PLUGIN, &decl)]).expect("reservations");
+    check_merged(PLUGIN, &decl, &res, &merged).expect("declared");
+    assert_eq!(
+        String::from_utf8(merged.files[AWS_CONFIG_NAME].clone()).expect("utf-8"),
+        "# //auth:ecr\n[default]\ncredential_process = /usr/local/bin/heph __auth-helper x\n\
+         # //auth:ecr\n[profile ecr]\ncredential_process = /usr/local/bin/heph __auth-helper x\n"
+    );
+    assert_eq!(merged.env["AWS_PROFILE"], "default");
+
+    // `default = True` on the one credential says what it already is.
+    let parts = vec![aws_part(
+        "//auth:ecr",
+        serde_json::json!({"profile": "ecr", "default": true}),
+    )];
+    let explicit = Aws.merge(&merge_req(parts)).expect("merge");
+    assert_eq!(explicit, merged);
+}
+
+#[test]
+fn aws_merge_of_several_without_a_default_selects_no_ambient_profile() {
+    let parts = vec![
+        aws_part("//auth:ecr", serde_json::json!({"profile": "ecr"})),
+        aws_part("//auth:s3", serde_json::json!({"profile": "s3"})),
+    ];
+    let merged = Aws.merge(&merge_req(parts)).expect("merge");
     assert_eq!(merged.env["AWS_PROFILE"], AWS_NO_DEFAULT_PROFILE);
+    let doc = String::from_utf8(merged.files[AWS_CONFIG_NAME].clone()).expect("utf-8");
+    assert!(!doc.contains("[default]"), "{doc}");
+    validate_profile_name(AWS_NO_DEFAULT_PROFILE)
+        .expect_err("the placeholder is a name no profile can have");
 }
 
 #[test]
@@ -390,4 +420,27 @@ fn a_session_name_is_checked_against_what_sts_accepts() {
     ] {
         with_session(good).expect(good);
     }
+}
+
+/// What the auth plugin's helper used to check for aws: an unknown key, a
+/// deferred value outside `role`, and a typo'd template kind in `role`, which
+/// is caught where an `env` template's would be. A deferred `role` is a
+/// template like any other and passes.
+#[test]
+fn the_check_refuses_an_unknown_key_a_stray_deferred_value_and_a_bad_role() {
+    let token = [(AWS_WEB_IDENTITY_TOKEN_FILE, "${id_token}")];
+    let check = |cfg: serde_json::Value| testing::check(&Aws, cfg, &[], &token);
+
+    check(serde_json::json!({"role": "${read://infra:role-arn}"})).expect("a deferred role");
+
+    let err = check(serde_json::json!({"hosts": ["x"]})).expect_err("unknown key");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("aws") && msg.contains("hosts"), "{msg}");
+
+    let err = check(serde_json::json!({"profile": "${read://infra:profile}"}))
+        .expect_err("deferred profile");
+    assert!(format!("{err:#}").contains("`profile`"), "{err:#}");
+
+    let err = check(serde_json::json!({"role": "${fiel:token}"})).expect_err("unknown kind");
+    assert!(format!("{err:#}").contains("helper.role"), "{err:#}");
 }

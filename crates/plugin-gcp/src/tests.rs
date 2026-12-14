@@ -70,3 +70,28 @@ fn the_check_needs_an_audience() {
         .expect("an audience");
     assert!(claims.is_empty());
 }
+
+/// What the auth plugin's helper derive used to refuse for gcp: an unknown
+/// key, and a deferred value in the `audience` (rendered into the document
+/// unresolved otherwise).
+#[test]
+fn the_check_refuses_an_unknown_key_and_a_deferred_audience() {
+    let err = testing::check(
+        &Gcp,
+        serde_json::json!({"audience": "aud", "hosts": ["x"]}),
+        &[],
+        &[],
+    )
+    .expect_err("unknown key");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("gcp") && msg.contains("hosts"), "{msg}");
+
+    let err = testing::check(
+        &Gcp,
+        serde_json::json!({"audience": "${read://pkg:aud}"}),
+        &[],
+        &[],
+    )
+    .expect_err("deferred audience");
+    assert!(format!("{err:#}").contains("`audience`"), "{err:#}");
+}

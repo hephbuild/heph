@@ -1,28 +1,25 @@
-//! The auth plugin's builtin presenters: template, netrc and git.
+//! The auth plugin's builtin presenters: template and netrc, the generic
+//! formats.
 //!
 //! Each is pure (D25): `present` returns what to write and the host writes it,
 //! after checking every name against the presenter's `declaration` (D20).
-//! `respond` answers a helper request with the bytes the calling tool reads,
-//! which are third-party grammars heph must produce byte-exactly — each one
-//! has a pinned conformance test below.
 //!
-//! The vendor wire formats are their plugins' (D7): `aws`, `gcp`,
-//! `k8s.kubernetes` and `oci.docker`. The auth plugin keeps their legacy
-//! dialect names and maps each to its component ([`dialect_component`]); the
-//! template renderer they share is the SDK's (`hplugin::credential::kit`).
+//! The helper wire formats are their plugins' (D7): `aws`, `gcp`,
+//! `k8s.kubernetes`, `oci.docker` and `gh.git`. A helper presentation names
+//! the component; the template renderer they share is the SDK's
+//! (`hplugin::credential::kit`).
 
-use super::present::{Dialect, NETRC_ENV, NETRC_FILE};
+use super::present::{NETRC_ENV, NETRC_FILE};
 use anyhow::Context as _;
 use hmodel::htpkg::PkgBuf;
 use hplugin::credential::kit::{
-    NetrcTokenProblem, RenderCtx, accepts, decode_config as config, exact, helper_call, is_write,
-    path_string, render, require, shell_join, strings, template_requires,
+    NetrcTokenProblem, RenderCtx, decode_config as config, exact, path_string, render, shell_join,
+    strings, template_requires,
 };
 use hplugin::credential::source::{FILES_KIND, MaterialKindDecl};
 use hplugin::credential::{
-    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, EnvClaim, EnvName,
-    HelperCall, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
-    UnmatchedRequest,
+    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, EnvClaim, HelperCall,
+    MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -38,41 +35,14 @@ pub const NETRC_MERGED_NAME: &str = "netrc";
 /// The netrc presenter's section keys: one machine's entry.
 const NETRC_KEYS: &[&str] = &["machine", "login", "password"];
 
-// The material spellings the git dialect accepts, first present wins. Declared
-// from the same lists `respond` reads, so the declaration and the behaviour
-// cannot drift.
-const GIT_PASSWORD: &[&str] = &["token", "password", "value"];
-const USERNAME: &[&str] = &["username", "user"];
-
 /// Every builtin presenter of the auth plugin, for the engine to register.
 pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
-    vec![Arc::new(Template), Arc::new(Netrc), Arc::new(Git)]
+    vec![Arc::new(Template), Arc::new(Netrc)]
 }
 
 /// The builtin presenter with this local name, or `None`.
 pub fn presenter(local: &str) -> Option<Arc<dyn CredentialPresenter>> {
     presenters().into_iter().find(|p| p.name() == local)
-}
-
-/// The presenter component a helper dialect is rendered by (D7): the legacy
-/// dialect names stay the BUILD surface, and each maps to the plugin that owns
-/// the wire format. `git` is auth's own.
-pub fn dialect_component(d: Dialect) -> &'static str {
-    match d {
-        Dialect::Aws => "aws",
-        Dialect::Gcp => "gcp",
-        Dialect::Docker => "oci.docker",
-        Dialect::Git => "auth.git",
-        Dialect::Kubernetes => "k8s.kubernetes",
-    }
-}
-
-/// The helper fields the git dialect reads; see `present::Helper`. Unknown
-/// keys (its `dialect`, the other dialects' fields) are ignored.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(default)]
-struct GitConfig {
-    hosts: Vec<String>,
 }
 
 /// The script the host writes for a declared helper shim: exec the callback.
@@ -395,148 +365,6 @@ impl CredentialPresenter for Netrc {
                 path_string(&req.dir.join(NETRC_MERGED_NAME)),
             )]),
         })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// auth.git
-// ---------------------------------------------------------------------------
-
-/// The git credential-helper protocol, injected through `GIT_CONFIG_*` so no
-/// gitconfig is written and the developer's own is never touched.
-#[derive(Debug)]
-pub struct Git;
-
-/// The `protocol` and `host` of a git credential request, which is `key=value`
-/// lines up to a blank line or EOF, each ended by LF or CRLF.
-#[derive(Debug, Default)]
-struct GitRequest<'a> {
-    protocol: Option<&'a str>,
-    host: Option<&'a str>,
-}
-
-fn parse_git_request(stdin: &str) -> anyhow::Result<GitRequest<'_>> {
-    if stdin.contains('\0') {
-        anyhow::bail!("the git credential request holds a NUL byte");
-    }
-    let mut out = GitRequest::default();
-    for (i, line) in stdin.split('\n').enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() {
-            break;
-        }
-        // The line itself is not quoted: a request may carry a password.
-        let Some((k, v)) = line.split_once('=') else {
-            anyhow::bail!(
-                "line {} of the git credential request has no `=`",
-                i.saturating_add(1)
-            );
-        };
-        let slot = match k {
-            "protocol" => &mut out.protocol,
-            "host" => &mut out.host,
-            // `path`, `wwwauth[]`, `capability[]`, …: not what a helper is
-            // scoped by.
-            _ => continue,
-        };
-        if slot.replace(v).is_some() {
-            anyhow::bail!("the git credential request names `{k}` twice");
-        }
-    }
-    Ok(out)
-}
-
-impl CredentialPresenter for Git {
-    fn name(&self) -> &str {
-        "git"
-    }
-
-    fn declaration(&self) -> PresenterDecl {
-        PresenterDecl {
-            env: vec![
-                EnvName::Exact("GIT_CONFIG_COUNT".to_string()),
-                EnvName::Indexed("GIT_CONFIG_KEY_".to_string()),
-                EnvName::Indexed("GIT_CONFIG_VALUE_".to_string()),
-            ],
-            env_prefixes: strings(&["GIT_CONFIG_"]),
-            accepts: vec![
-                accepts("password", GIT_PASSWORD, true),
-                accepts("username", USERNAME, false),
-            ],
-            responds: true,
-            reads_request: true,
-            ..PresenterDecl::default()
-        }
-    }
-
-    /// Through the environment rather than a gitconfig: it avoids generating a
-    /// file, avoids any chance of touching the developer's real one, and the
-    /// settings vanish with the process.
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
-        let cfg: GitConfig = config("auth.git", &req.config)?;
-        let call = helper_call(req, "git")?;
-        let helper_value = format!("!{}", shell_join(&call.command, &call.args));
-        let mut env =
-            BTreeMap::from([("GIT_CONFIG_COUNT".to_string(), cfg.hosts.len().to_string())]);
-        for (i, host) in cfg.hosts.iter().enumerate() {
-            env.insert(
-                format!("GIT_CONFIG_KEY_{i}"),
-                format!("credential.https://{host}.helper"),
-            );
-            env.insert(format!("GIT_CONFIG_VALUE_{i}"), helper_value.clone());
-        }
-        Ok(Rendered {
-            env,
-            ..Rendered::default()
-        })
-    }
-
-    /// `key=value` lines terminated by a blank line, in both directions.
-    /// `password_expiry_utc` is a Unix timestamp git honours by re-asking once
-    /// it passes — which is what makes this dialect survive an expiry
-    /// mid-fetch.
-    fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
-        if is_write(req) {
-            return Ok(Vec::new());
-        }
-        let asked = parse_git_request(&req.stdin)?;
-        if let Some(cfg) = &req.config {
-            let cfg: GitConfig = config("auth.git", cfg)?;
-            let host = asked.host.unwrap_or_default();
-            let hit = asked.protocol == Some("https")
-                && !host.is_empty()
-                && cfg.hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
-            if !hit {
-                return Err(UnmatchedRequest {
-                    asked: format!("{}://{host}", asked.protocol.unwrap_or_default()),
-                    declared: cfg.hosts,
-                }
-                .into());
-            }
-        }
-        let m = &req.material;
-        let password = require(m, GIT_PASSWORD, "token")?;
-        // Not `<token>` here: git sends the username as basic-auth, and GitHub
-        // (the dominant case) accepts any non-empty username with a token as
-        // the password.
-        let username = m.field(USERNAME).unwrap_or("x-access-token");
-        let mut out = String::new();
-        // Echo back the protocol/host git asked about. Git tolerates their
-        // absence, but returning them is what lets a helper be scoped to one
-        // host in a config that also has others.
-        if let Some(p) = asked.protocol {
-            out.push_str(&format!("protocol={p}\n"));
-        }
-        if let Some(h) = asked.host {
-            out.push_str(&format!("host={h}\n"));
-        }
-        out.push_str(&format!("username={username}\n"));
-        out.push_str(&format!("password={password}\n"));
-        if let Some(at) = m.expires_at {
-            out.push_str(&format!("password_expiry_utc={at}\n"));
-        }
-        out.push('\n');
-        Ok(out.into_bytes())
     }
 }
 
