@@ -122,9 +122,6 @@ const VCS: &str = "VCS, not a credential vendor";
 const LOG_TARGET: &str = "a dependency's tracing target in the log filter, not a vendor dispatch";
 /// OpenID Connect is a standard; `oidc` is the auth plugin's generic source.
 const OIDC: &str = "OIDC: a standard, the auth plugin's generic source";
-/// `heph.auth.azure_workload`, the last vendor preset in `heph.auth`: it has
-/// no plugin to move to until plugin-azure exists.
-const CRED5_AZURE: &str = "moves to plugin-azure in cred/5";
 
 /// Mentions that stay, by file and word: `(file, word, mentions, reason)`.
 ///
@@ -178,7 +175,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "oidc",
-        20,
+        19,
         OIDC,
     ),
     (
@@ -192,13 +189,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "oidc",
         18,
         OIDC,
-    ),
-    // `heph.auth.azure_workload` and its text.
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "azure",
-        11,
-        CRED5_AZURE,
     ),
 ];
 
@@ -554,7 +544,6 @@ const ALLOWED_SURFACE: &[(&str, &str, &str)] = &[
     ("presenter `netrc`", "netrc", NETRC),
     ("function `oidc`", "oidc", OIDC),
     ("source `oidc`", "oidc", OIDC),
-    ("function `azure_workload`", "azure", CRED5_AZURE),
 ];
 
 /// What the auth plugin registers, by name: its functions and their

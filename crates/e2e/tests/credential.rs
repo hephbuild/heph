@@ -1861,9 +1861,10 @@ target(name = "b", driver = "auth.credential",
     Ok(())
 }
 
-/// The `azure_workload` preset is Azure's federated credential: the token as
-/// a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, with the client and
-/// tenant ids the author passed, verbatim, beside it.
+/// `heph.azure.workload` is Azure's federated credential: the token as a
+/// `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, with the client and
+/// tenant ids the author passed, verbatim, beside it. The azure plugin's
+/// function, called through the stable ABI as its cdylib hands it over.
 #[tokio::test]
 async fn azure_workload_presents_token_file_and_ids() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1873,7 +1874,7 @@ async fn azure_workload_presents_token_file_and_ids() -> anyhow::Result<()> {
 target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"jwt-material\"}'"],
            fields = {"id_token": "t"})],
-       present = heph.auth.azure_workload(client_id = "client-123", tenant_id = "tenant-456"))
+       present = heph.azure.workload(client_id = "client-123", tenant_id = "tenant-456"))
 "#,
     );
     ws.write_build_file(

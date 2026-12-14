@@ -117,6 +117,7 @@ use them in a real setup:
 | `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
 | `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
+| `azure` | `heph-azure-plugin` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | — |
 
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
 `plugins:`").
@@ -607,6 +608,7 @@ than read as "not given".
 | `k8s` | [`exec_credential`](plugins/k8s.md#credentials), and why GKE and EKS need none |
 | `oci` | [`docker`](plugins/oci.md#credentials) |
 | `gh` | [`cli_token`, `job_token`, `actions_id_token`, `present`, `git`](plugins/gh.md#credentials) |
+| `azure` | `workload`: an identity token as a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, beside `AZURE_CLIENT_ID` and `AZURE_TENANT_ID` |
 
 **`heph.auth.oidc(provider, …)` names its provider.** There is no default and
 no detection: the provider is a reference, named the way every plugin
@@ -1200,10 +1202,12 @@ calling an old name fails as an unknown function
 | `heph.auth.github` | `heph.gh.present` |
 | `heph.auth.git` | `heph.gh.git` |
 | `heph.auth.docker` | `heph.oci.docker` |
+| `heph.auth.azure_workload` | `heph.azure.workload` |
 
 Signatures and returned presentations are unchanged, so a credential's key
-does not move. `heph.auth.azure_workload` stays in `auth` until an `azure`
-plugin exists.
+does not move. `heph.azure.workload` presents through `auth`'s template
+presenter (the `azure` plugin has none of its own), but it is the `azure`
+plugin's function, so it needs that plugin configured all the same.
 
 **A presenter checks its own config.** `check` runs on each presentation's
 slice of a declaration when the credential is parsed, before anything is
@@ -1238,7 +1242,7 @@ entry. Everything else does, and the entry is the plugin's cdylib manifest
 
 | You write | Needs the entry for |
 |---|---|
-| `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("auth.generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, `azure_workload`, an `env`/`files` presentation | nothing (builtin `auth`) |
+| `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("auth.generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, an `env`/`files` presentation | nothing (builtin `auth`) |
 | `heph.<plugin>.<fn>(...)` | `<plugin>` |
 | a `helper` naming `"<plugin>"` or `"<plugin>.<local>"` | `<plugin>` |
 | `when = "ci:<plugin>.<name>"` | `<plugin>` |
