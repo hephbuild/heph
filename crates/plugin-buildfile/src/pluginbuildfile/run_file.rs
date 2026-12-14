@@ -7449,6 +7449,22 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
         assert_eq!(ok.target("t").expect("t").retry, None);
     }
 
+    /// D1's driver defaults are 500ms: a BUILD file writes the same in `ms`,
+    /// alone or in a compound, and `initial <= max` compares milliseconds.
+    #[test]
+    fn retry_backoff_takes_milliseconds() {
+        let spec = parsed_retry(r#"{"backoff": {"initial": "500ms", "max": "1s500ms"}}"#)
+            .expect("ms")
+            .expect("declared");
+        assert_eq!(spec.backoff.initial_ms, Some(500));
+        assert_eq!(spec.backoff.max_ms, Some(1_500));
+        let e = retry_err(r#"{"backoff": {"initial": "1500ms", "max": "1s"}}"#);
+        assert!(
+            e.contains("`backoff.initial` (1500ms) must not be longer than `backoff.max` (1000ms)"),
+            "{e}"
+        );
+    }
+
     /// A value of the wrong type is refused with the shapes `retry` takes.
     #[test]
     fn retry_wrong_type_lists_the_shapes() {
@@ -7568,8 +7584,8 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
     }
 
     /// Whole milliseconds: a remainder is dropped, but a non-zero wait under
-    /// 1ms is refused rather than read as no wait. `parse_duration` cannot
-    /// produce one today; the conversion holds if it learns `ms`.
+    /// 1ms is refused rather than read as no wait. `parse_duration`'s finest
+    /// unit is `ms`, so it cannot produce one; the conversion holds anyway.
     #[test]
     fn retry_duration_under_a_millisecond_refused() {
         use std::time::Duration;

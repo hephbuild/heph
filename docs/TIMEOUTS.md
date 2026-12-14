@@ -11,8 +11,8 @@ target(
 )
 ```
 
-`timeout` is a duration string (`"90s"`, `"10m"`, `"1h30m"`) or a whole
-number of seconds (`600`). It must be above zero; leave it out for no limit.
+`timeout` is a duration string (`"500ms"`, `"90s"`, `"10m"`, `"1h30m"`) or a
+whole number of seconds (`600`). It must be above zero; leave it out for no limit.
 Anything else (`"0s"`, `"soon"`, `1.5`, a `${read://…}` reference) fails the
 driver's parse, naming the target.
 
