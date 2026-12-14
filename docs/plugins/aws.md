@@ -18,7 +18,12 @@ to `plugins:` in `.hephconfig`:
 ```yaml
 plugins:
   - url: https://…/heph-aws-plugin.json   # or `path:` to a local manifest
+    checksum: sha256:…                     # pins the manifest; the manifest pins the cdylib
 ```
+
+`heph tool plugins` lists it once it loads, with its functions
+(`heph.aws.sso_profile`, …), and `heph inspect functions` prints each one's
+documentation.
 
 Without it, a BUILD file calling `heph.aws.*` is refused at evaluation, and a
 consumer of a credential presenting through `aws` is refused before anything
@@ -28,8 +33,46 @@ The `aws` CLI is never taken from the host: each function that runs it takes
 `tools`, the tool targets you declare (`//tools:aws` below; one address or a
 list), and `bin`, the CLI's file name in them.
 
-<!-- TODO(D2): a worked `//tools:aws` tool target (AWS CLI v2 for linux/amd64,
-linux/arm64 and darwin/arm64), and the laptop + CI chain in full. -->
+### The `aws` tool target
+
+The builtin `nix` driver gives the same pinned CLI on all three platforms
+(it needs `nix` on the host):
+
+```python
+# //tools/BUILD
+target(
+    name     = "aws",
+    driver   = "nix",
+    nixpkgs  = "github:NixOS/nixpkgs/<pinned commit>",
+    packages = ["pkgs.awscli2"],
+    programs = ["aws"],   # one output, `aws`: what `tool` and `tools` name
+)
+```
+
+Other ways:
+
+- **The CLI already on heph's `PATH`** (a devenv shell, Homebrew):
+  `tools = "//@heph/bin:aws"`, heph's host-binary target. Nothing is pinned:
+  each machine runs the version it has.
+- **A download.** AWS ships CLI v2 as an installer (a zip holding
+  `aws/install` on Linux, a `.pkg` on macOS), not as one binary, so a
+  download needs an install step per OS. `nix` avoids that.
+
+## What the target sees
+
+| Presentation | Environment | Files (`0600`, gone with the sandbox) |
+|---|---|---|
+| `heph.aws.process(...)` (the `sso_profile` default) | `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_PROFILE` | `aws-config`, one section per AWS credential, each `credential_process = heph __auth-helper aws …`; `aws-credentials`, empty |
+| `heph.aws.web_identity(..., profile = …)` | the same three | `aws-config` with `role_arn`, `web_identity_token_file`, `role_session_name`; the token file |
+| `heph.aws.web_identity(...)` without `profile` | `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_ROLE_SESSION_NAME` | the token file |
+
+A target's one AWS credential is also `[default]`, whatever its `profile`,
+and `AWS_PROFILE` is `default`: a tool that names no profile (`aws ecr
+get-login-password`, a kubeconfig's `aws eks get-token`, an SDK with no
+`profile` setting) reaches it. With several AWS credentials, `AWS_PROFILE`
+is `default` only when one of them is `[default]` (`default = True` beside
+`profile`), otherwise `heph:no-default`. The region is not a credential: set
+`AWS_REGION` in the consumer's `env`, where it is hashed.
 
 ## Credentials
 
@@ -160,14 +203,15 @@ ecr = target(
                              login = [["aws", "sso", "login", "--sso-session", "corp"]]),
     ],
 )
-# `env` (profile "env", default = True) is declared the same way.
+# `//auth:env` (profile "env", default = True on both sources) is declared
+# the same way.
 
 # //svc/BUILD
 target(
     name        = "push",
     driver      = "bash",
-    credentials = [ecr, env],
-    tools       = [terraform],
+    credentials = ["//auth:ecr", "//auth:env"],
+    tools       = ["//tools:terraform"],
     env         = {"AWS_REGION": "eu-west-1"},
     # provider "aws" { alias = "ecr"  profile = "ecr" }, and the default
     # provider on `[default]`, which is the `env` credential.
@@ -196,9 +240,11 @@ Rules:
   credential: SDKs read those variables before any profile, so `aws --profile
   ecr` would use its identity. Give both credentials a `profile`.
 - An `aws` helper may not present those variables in its own `env`.
-- `AWS_PROFILE` is always set: `default` when some credential is `[default]`,
-  otherwise `heph:no-default`, a name no section has, so a tool that names no
-  profile fails rather than reach an identity nothing declared.
+- `AWS_PROFILE` is always set: `default` when the target has one AWS
+  credential (it is then `[default]` as well as its own profile) or when some
+  credential is `[default]`, otherwise `heph:no-default`, a name no section
+  has, so with several credentials a tool that names no profile fails rather
+  than pick one or reach an identity nothing declared.
 - `AWS_SHARED_CREDENTIALS_FILE` points at an empty file beside the config, so
   `~/.aws/credentials` cannot shadow a section.
 - Instance metadata (IMDS) on a cloud runner is not blocked. A tool that names
@@ -218,10 +264,178 @@ page.
 
 ## Recipes
 
-<!-- TODO(D2): `aws sso login` on a laptop + web identity on GitHub Actions,
-one credential; ECR push with `ecr_login` + `heph.oci.docker`; EKS kubectl
-through `aws eks update-kubeconfig`; Terraform with two accounts. Name the
-test beside each snippet. -->
+Two AWS accounts on one target (Terraform) is
+[above](#two-aws-accounts-on-one-target).
+
+### One credential: SSO on a laptop, OIDC on GitHub Actions
+
+<!-- tested: the profile rule, crates/e2e/tests/e2e/credential_claims.rs::every_source_of_a_credential_presents_the_same_aws_profiles; sso_profile, crates/e2e/tests/e2e/credential_vendor_functions.rs::sso_profile_acquires_through_the_aws_tool -->
+```python
+# //auth/BUILD
+aws = target(
+    name    = "aws",
+    driver  = "auth.credential",
+    sources = [
+        # GitHub Actions: the job's OIDC token; the AWS SDK assumes the role.
+        heph.gh.actions_id_token(
+            audience = "sts.amazonaws.com",
+            present  = heph.aws.web_identity(
+                role    = "arn:aws:iam::111111111111:role/ci-deploy",
+                profile = "main",
+                default = True,
+            ),
+        ),
+        # Laptop: the developer's IAM Identity Center session.
+        heph.aws.sso_profile(
+            profile = "main",
+            tools   = "//tools:aws",
+            present = heph.aws.process(profile = "main", default = True),
+        ),
+    ],
+)
+
+# //svc/BUILD
+target(
+    name        = "whoami",
+    driver      = "bash",
+    credentials = ["//auth:aws"],
+    tools       = ["//tools:aws"],
+    env         = {"AWS_REGION": "eu-west-1"},
+    run         = "aws sts get-caller-identity --query Arn --output text > $OUT",
+    out         = "arn.txt",
+    cache       = False,   # the output names the identity
+)
+```
+
+Both sources present `[profile main]` and `[default]`; a chain whose sources
+present different profiles is refused. A target with this one AWS credential
+would see it as `[default]` anyway; `default = True` keeps it `[default]` on a
+target that has other AWS credentials too, so a tool that names no profile
+works there (see [What the target sees](#what-the-target-sees)).
+
+On the laptop, `aws sso login` needs the profile in `~/.aws/config`
+(`aws configure sso` writes it):
+
+```ini
+[profile main]
+sso_session    = corp
+sso_account_id = 111111111111
+sso_role_name  = Developer
+region         = eu-west-1
+
+[sso-session corp]
+sso_start_url           = https://acme.awsapps.com/start
+sso_region              = eu-west-1
+sso_registration_scopes = sso:account:access
+```
+
+To commit that file instead, pass `env = {"AWS_CONFIG_FILE":
+"${workspace}/tools/aws/config"}` to `sso_profile`, as the
+[two-account recipe](#two-aws-accounts-on-one-target) does, and `login` and
+`tools` for a sign-in that writes it (see
+[`heph.aws.sso_profile`](#hephawssso_profile)).
+
+Signing in:
+
+```sh
+heph auth status                 # one row per credential; non-zero unless all are ok
+heph auth login //auth:aws       # runs `aws sso login --profile main` from //tools:aws
+```
+
+A build never signs in: with the SSO session expired it fails with
+`credential //auth:aws needs a sign-in (exec(aws from //tools:aws))` and the
+hint ``run `heph auth login //auth:aws` ``. Credentials sharing one SSO
+session sign in once per `heph auth login`.
+
+On Actions, the job needs the token permission, and the role's trust policy
+must accept GitHub's issuer (`token.actions.githubusercontent.com`) with
+`aud` = `sts.amazonaws.com` and a `sub` condition naming the repository:
+
+```yaml
+permissions:
+  id-token: write    # heph.gh.actions_id_token
+  contents: read
+steps:
+  - uses: actions/checkout@v4
+  - run: heph run //svc:whoami
+```
+
+`heph.gh.*` needs the [`gh` plugin](gh.md#setup) in `plugins:` too.
+
+### Pushing to Amazon ECR
+
+`ecr_login` runs `aws ecr get-login-password` as the AWS credential above,
+and `heph.oci.docker` presents the password to every Docker-helper client.
+
+<!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::ecr_login_yields_aws_and_the_password -->
+```python
+# //auth/BUILD
+ECR = "111111111111.dkr.ecr.eu-west-1.amazonaws.com"
+
+ecr = target(
+    name    = "ecr",
+    driver  = "auth.credential",
+    sources = [heph.aws.ecr_login(tools = "//tools:aws", registry = ECR,
+                                  credentials = ["//auth:aws"])],
+    present = heph.oci.docker([ECR]),
+)
+
+# //app/BUILD: the registry driver, no CLI and no daemon
+target(name = "push", driver = "oci.push", image = ":img",
+       ref = "111111111111.dkr.ecr.eu-west-1.amazonaws.com/app:${image_hashout}",
+       credentials = ["//auth:ecr"])
+
+# or a CLI reading the same presentation (`//tools:crane`: see the oci page)
+target(name = "promote", driver = "bash", tools = ["//tools:crane"],
+       credentials = ["//auth:ecr"], cache = False,
+       run = "crane copy 111111111111.dkr.ecr.eu-west-1.amazonaws.com/app:candidate "
+             + "111111111111.dkr.ecr.eu-west-1.amazonaws.com/app:prod")
+```
+
+`aws ecr get-login-password` names no profile, so it uses `[default]`: the
+target's one AWS credential is. A target with several needs `default = True`
+on the one the CLI should use; otherwise it fails with `The config profile
+(heph:no-default) could not be found`. The repository must exist: ECR does
+not create one on push. [The `oci` page](oci.md#recipes) has the
+docker/podman/skopeo variants.
+
+### EKS with kubectl
+
+`aws eks update-kubeconfig` writes a kubeconfig whose user runs `aws eks
+get-token`. It holds no secret, so it is an ordinary output (see
+[GKE and EKS use no function](k8s.md#gke-and-eks-use-no-function)):
+
+<!-- tested (get-token through the presented profile, refreshed mid-run): crates/bin-e2e/tests/credential_vendor.rs::eks_option_b_with_fake_aws_and_plugin -->
+```python
+# //k8s/prod/BUILD
+target(
+    name        = "kubeconfig",
+    driver      = "bash",
+    credentials = ["//auth:aws"],
+    tools       = ["//tools:aws"],
+    out         = "kubeconfig",
+    run         = "aws eks update-kubeconfig --name prod --region eu-west-1 --kubeconfig $OUT",
+    # The endpoint and CA are the cluster's live state.
+    cache       = {"max_age_local": "24h"},
+)
+
+target(
+    name        = "deploy",
+    driver      = "bash",
+    credentials = ["//auth:aws"],
+    tools       = ["//tools:aws", "//tools:kubectl"],   # kubectl runs `aws eks get-token`
+    deps        = {"kubeconfig": ":kubeconfig"},
+    run         = "kubectl --kubeconfig $SRC_KUBECONFIG apply -f manifests/",
+    cache       = False,
+)
+```
+
+`get-token` runs with the profile the kubeconfig names (`AWS_PROFILE` in its
+`env`, from `--profile` or the presented `AWS_PROFILE`): the target's one AWS
+credential is `[default]`; with several, make this one `[default]` or pass
+`--profile main`. Through
+`heph.aws.process` the token is re-minted when it lapses, so a long rollout
+keeps working. [The `k8s` page](k8s.md) covers kubeconfigs further.
 
 ## Remote cache
 
@@ -230,5 +444,38 @@ its environment and credentials. -->
 
 ## Troubleshooting
 
-<!-- TODO(D2): `heph auth explain`, `heph tool plugins`, and the common
-errors verbatim (missing plugin entry, profile clash, expired SSO session). -->
+- `heph auth status` says which credentials apply here; `heph auth explain
+  //auth:aws` prints the whole chain: each source, why it was skipped, which
+  won, and what it yields against what the `aws` presenter accepts.
+  `heph tool plugins` shows whether `aws` (and `gh`, for the CI half) loaded.
+- The plugin is not configured:
+
+  ```
+  auth/BUILD:3:18-36: heph.aws.sso_profile: no plugin named "aws"; plugins with functions: auth, fs.
+  A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in
+  `.hephconfig`. See `heph inspect functions`
+  ```
+  <!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::a_vendor_function_without_its_plugin_names_the_entry_to_add -->
+
+- `credential //auth:aws needs a sign-in (exec(aws from //tools:aws))`: the
+  SSO session expired. Run `heph auth login //auth:aws`.
+- `` //app:use declares both //auth:a and //auth:b, and both present the AWS profile `shared` — give one of them another `profile` ``,
+  or `` … both present as `[default]` … ``: two credentials on one target
+  claim one section. Give each its own `profile`, and at most one
+  `default = True`.
+- `` sources[0] … claims … of `aws` and sources[1] … claims …. Every source of one credential makes the same claims of `aws` … ``:
+  the CI and laptop halves present different profiles. Give both the same
+  `profile` and `default`.
+- `` //auth:web presents `AWS_ROLE_ARN` … ``: a credential presenting AWS
+  variables (`heph.aws.web_identity` without `profile`) shares a target with
+  another AWS credential. Give both a `profile`.
+  <!-- tested: crates/e2e/tests/e2e/credential_claims.rs (all three) -->
+- `The config profile (heph:no-default) could not be found` (from the CLI):
+  the target has several AWS credentials, the tool names no profile, and none
+  is `[default]`. Add `default = True` to one, or pass `--profile`.
+- `` heph.aws.ecr_login: `registry` must be an ECR registry host, `<account>.dkr.ecr.<region>.amazonaws.com`, got "…" ``.
+- `` AWS profile name `default`: leave `profile` out to present the credential as `[default]`, or pass `default = True` beside a named profile ``.
+- On Actions, a missing `id-token: write` leaves the OIDC source
+  inapplicable, so the chain falls to the laptop source, which then fails
+  running `aws configure export-credentials` (no SSO profile on a runner).
+  `heph auth explain` shows the OIDC source skipped.
