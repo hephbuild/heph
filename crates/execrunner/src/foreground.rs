@@ -243,7 +243,7 @@ pub async fn spawn_foreground(
         program: spec.program.clone(),
         cwd: spec.cwd.clone(),
         // A foreground run is never retried, so nothing reads a report.
-        agent_report: None,
+        agent: None,
     };
     let slave = cmd.slave.take();
     let on_exit = cmd.on_exit.take();

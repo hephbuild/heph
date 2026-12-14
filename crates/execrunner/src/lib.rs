@@ -629,11 +629,14 @@ pub async fn spawn_io_with_path(
     prepare(runner, &mut spec, path, tty, ctoken).await?;
     // Only after `prepare`: the runner is what made this an agent client, and
     // the path is per spawn, so it is on no spec a runner or a hash sees.
-    let agent_report = agent::AgentReport::arm(&mut spec.env).map(Arc::new);
+    let agent = agent::AgentReport::arm(&mut spec.env).map(|armed| match armed {
+        Ok(report) => AgentClient::Reported(Arc::new(report)),
+        Err(_) => AgentClient::Unreported,
+    });
     let spawned_as = SpawnedAs {
         program: spec.program.clone(),
         cwd: spec.cwd.clone(),
-        agent_report,
+        agent,
     };
     Ok((proc_exec::spawn(spec), spawned_as))
 }
@@ -643,11 +646,21 @@ pub async fn spawn_io_with_path(
 pub struct SpawnedAs {
     pub program: PathBuf,
     pub cwd: PathBuf,
-    /// Under an agent runner, where its client leaves the agent's verdict on
-    /// the target's process group, readable once the client is reaped
-    /// ([`agent::AgentReport`]). `None` for every other spawn, and for a
-    /// foreground one.
-    pub agent_report: Option<Arc<agent::AgentReport>>,
+    /// Under an agent runner, where the agent leaves its verdict on the
+    /// target's process group ([`agent::AgentReport`]). `None` for every other
+    /// spawn, and for a foreground one.
+    pub agent: Option<AgentClient>,
+}
+
+/// A spawn the runner turned into an agent client: what will say whether the
+/// agent confirmed the target's process group empty.
+#[derive(Debug, Clone)]
+pub enum AgentClient {
+    /// The agent writes its verdict here.
+    Reported(Arc<agent::AgentReport>),
+    /// The report file could not be created, so nothing will say: the group
+    /// reads as not confirmed.
+    Unreported,
 }
 
 #[cfg(test)]

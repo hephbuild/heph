@@ -1324,9 +1324,9 @@ impl SinkLoss {
 ///
 /// `scan` is `retry_on_log`'s line scanner, fed the raw chunks before
 /// redaction (E2): one `Option` check per chunk when the option is unset.
-/// Returns its verdict, the index of the first pattern a line matched, once
-/// both streams end. When the caller drops this future on a drain timeout it
-/// finishes the scanner itself, so the partial last line still counts.
+/// The tee only feeds it: the caller finishes the scanner once the run is
+/// over, whether this future ended or was dropped on a drain timeout, so the
+/// partial last line counts either way.
 #[expect(
     clippy::too_many_arguments,
     reason = "one tee over both streams: two sinks, two counters, redaction and the log scan"
@@ -1343,11 +1343,9 @@ async fn tee_output<'io>(
     stderr_bytes: &std::sync::atomic::AtomicUsize,
     needles: Option<Arc<redact::Needles>>,
     mut scan: Option<&mut log_scan::LogScan>,
-) -> Option<usize> {
+) {
     use tokio::io::AsyncWriteExt;
-    let Some(mut reader) = reader else {
-        return scan.and_then(log_scan::LogScan::finish);
-    };
+    let Some(mut reader) = reader else { return };
     let mut absorbed = SinkCost::default();
     let (mut lost_stdout, mut lost_stderr) = (SinkLoss::default(), SinkLoss::default());
     // One redactor per stream, never one shared. The held-back tail is a
@@ -1444,7 +1442,6 @@ async fn tee_output<'io>(
     absorbed.finish(addr);
     lost_stdout.finish(addr, "stdout");
     lost_stderr.finish(addr, "stderr");
-    scan.and_then(log_scan::LogScan::finish)
 }
 
 /// Cumulative time a target spent blocked while heph wrote the target's own
@@ -1550,17 +1547,15 @@ async fn pump_stdin_pty(
 /// spending it only lengthens the genuinely-stuck case, which is a bug you
 /// want to see.
 ///
-/// Returns `(waited, output)`, `output` being `None` when the deadline
-/// elapsed. `timeout` polls the inner future before the delay, so a drain
-/// that lands exactly on the deadline still counts as finished.
-async fn drain_bounded<T>(
-    io: impl std::future::Future<Output = T>,
-) -> (std::time::Duration, Option<T>) {
+/// Returns `(waited, timed_out)`. `timeout` polls the inner future before the
+/// delay, so a drain that lands exactly on the deadline still counts as
+/// finished.
+async fn drain_bounded(io: impl std::future::Future<Output = ()>) -> (std::time::Duration, bool) {
     let started = std::time::Instant::now();
-    let output = tokio::time::timeout(proc_exec::DRAIN_DEADLINE, io)
+    let timed_out = tokio::time::timeout(proc_exec::DRAIN_DEADLINE, io)
         .await
-        .ok();
-    (started.elapsed(), output)
+        .is_err();
+    (started.elapsed(), timed_out)
 }
 
 /// Pump bytes from an async source into a [`proc_exec::StdinPump`].
@@ -3031,10 +3026,8 @@ impl Driver {
             },
             Pipes {
                 stdin: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'r>>,
-                /// Single tee over both streams — see [`tee_output`]. Its
-                /// output is `retry_on_log`'s verdict.
-                output:
-                    std::pin::Pin<Box<dyn std::future::Future<Output = Option<usize>> + Send + 'r>>,
+                /// Single tee over both streams — see [`tee_output`].
+                output: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'r>>,
             },
         }
 
@@ -3164,8 +3157,7 @@ impl Driver {
                         _ = stdin_cancel_tx.send(());
                         if !ctoken.is_cancelled() {
                             hcore::hmemoizer::set_phase("pluginexec:post_wait_io_drain");
-                            let (waited, drained) = drain_bounded(&mut io).await;
-                            let timed_out = drained.is_none();
+                            let (waited, timed_out) = drain_bounded(&mut io).await;
                             let pty_bytes = stdout_bytes.load(std::sync::atomic::Ordering::Relaxed);
                             if timed_out {
                                 tracing::warn!(
@@ -3203,8 +3195,7 @@ impl Driver {
                         _ = stdin_cancel_tx.send(());
                         if !ctoken.is_cancelled() {
                             hcore::hmemoizer::set_phase("pluginexec:post_wait_io_drain");
-                            let (waited, drained) = drain_bounded(&mut io).await;
-                            let timed_out = drained.is_none();
+                            let (waited, timed_out) = drain_bounded(&mut io).await;
                             let out_bytes = stdout_bytes.load(std::sync::atomic::Ordering::Relaxed);
                             let err_bytes = stderr_bytes.load(std::sync::atomic::Ordering::Relaxed);
                             if timed_out {
@@ -3245,6 +3236,13 @@ impl Driver {
         // cancellation skips the failure slot, so it costs nothing there. Best
         // effort — a log path that cannot be described does not replace the
         // cancellation.
+        //
+        // The engine retries a run that timed out (I6 case a), and only once
+        // nothing it started is still running: the same confirmation a
+        // `retry_on_log` match needs, so the same witness gives it, and a
+        // run it cannot confirm is marked `StillRunning`. A real
+        // cancellation is never retried and ignores the mark. A `--shell`
+        // is never retried either, and is the user's to end.
         if ctoken.is_cancelled() {
             let log = if writes_log {
                 log_response(&output_log_path)
@@ -3253,10 +3251,27 @@ impl Driver {
             } else {
                 vec![]
             };
-            return Err(hplugin::error::with_failure_artifacts(
-                anyhow::anyhow!("cancelled"),
-                log,
-            ));
+            let mut cancelled = anyhow::anyhow!("cancelled");
+            if !shell {
+                let witness = GroupWitness::of(def.runner.is_some(), &spawned_as);
+                // The agent's client was killed after its grace, while the
+                // agent may still be giving the target its own and then
+                // confirming the group: its report gets as long.
+                let wait = proc_exec::CANCEL_GRACE + LEFTOVER_KILL_WITHIN + AGENT_REPORT_SLACK;
+                if let Some(why) = unconfirmed_group(pgid, witness, wait).await {
+                    tracing::debug!(
+                        addr = addr_str.as_str(),
+                        why = why.as_str(),
+                        "the run was stopped, and heph could not confirm that every process \
+                         it started has exited"
+                    );
+                    cancelled = hplugin::error::StillRunning::new(format!(
+                        "the run was stopped, but {why}"
+                    ))
+                    .mark(cancelled);
+                }
+            }
+            return Err(hplugin::error::with_failure_artifacts(cancelled, log));
         }
         let status = wait_res
             .context("wait task panicked")?
@@ -3275,11 +3290,7 @@ impl Driver {
                 && let Some(index) = scan.finish()
             {
                 let pattern = scan.patterns().source(index).to_string();
-                let witness = match (&def.runner, &spawned_as.agent_report) {
-                    (None, _) => GroupWitness::Local,
-                    (Some(_), Some(report)) => GroupWitness::Agent(report),
-                    (Some(_), None) => GroupWitness::Runner,
-                };
+                let witness = GroupWitness::of(def.runner.is_some(), &spawned_as);
                 failed = mark_log_match(failed, pattern, pgid, witness, &addr_str).await;
             }
             let log = if writes_log {
@@ -3315,29 +3326,12 @@ async fn mark_log_match(
     failed: anyhow::Error,
     pattern: String,
     pgid: i32,
-    witness: GroupWitness<'_>,
+    witness: GroupWitness,
     addr: &str,
 ) -> anyhow::Error {
-    let local_gone = tokio::task::spawn_blocking(move || {
-        hproc::process_supervisor::kill_group_until_empty(pgid, LEFTOVER_KILL_WITHIN)
-    })
-    .await
-    .unwrap_or(false);
-    let unconfirmed = match witness {
-        GroupWitness::Local if local_gone => None,
-        GroupWitness::Local => Some(format!(
-            "the run's process group was not empty {}s after SIGKILL",
-            LEFTOVER_KILL_WITHIN.as_secs()
-        )),
-        GroupWitness::Agent(report) if local_gone && report.group_confirmed_empty() => None,
-        GroupWitness::Agent(_) => {
-            Some("the runner's agent did not confirm the target's process group empty".to_string())
-        }
-        GroupWitness::Runner => Some(
-            "the runner does not report whether the target's processes have exited".to_string(),
-        ),
-    };
-    let Some(why) = unconfirmed else {
+    // The client exited of its own accord, after the agent reported: nothing
+    // to wait for.
+    let Some(why) = unconfirmed_group(pgid, witness, std::time::Duration::ZERO).await else {
         return hplugin::error::Retryable::new(hplugin::error::RetryableKind::LogMatch, pattern)
             .mark(failed);
     };
@@ -3352,17 +3346,85 @@ async fn mark_log_match(
         .mark(failed)
 }
 
+/// Margin on top of the agent's own cancel grace and group kill, for a
+/// cancelled run's report to land.
+const AGENT_REPORT_SLACK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Why nothing confirms that the run's processes have all exited, or `None`
+/// once something has (engine-retry I6). `SIGKILL`s what is left of the group
+/// `pgid` first, which this driver spawned, whatever the witness: under a
+/// runner its being empty confirms nothing on its own.
+///
+/// `report_wait` is how long an agent's report may take to say so: zero when
+/// the client exited of its own accord, after the agent wrote it.
+async fn unconfirmed_group(
+    pgid: i32,
+    witness: GroupWitness,
+    report_wait: std::time::Duration,
+) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let local_gone =
+            hproc::process_supervisor::kill_group_until_empty(pgid, LEFTOVER_KILL_WITHIN);
+        match witness {
+            GroupWitness::Local if local_gone => None,
+            GroupWitness::Local => Some(format!(
+                "the run's process group was not empty {}s after SIGKILL",
+                LEFTOVER_KILL_WITHIN.as_secs()
+            )),
+            GroupWitness::Agent(report)
+                if local_gone && report.wait_group_confirmed_empty(report_wait) =>
+            {
+                None
+            }
+            GroupWitness::Agent(_) => Some(
+                "the runner's agent did not confirm the target's process group empty".to_string(),
+            ),
+            GroupWitness::AgentUnreported => Some(
+                "heph could not create the file the runner's agent reports the target's \
+                 process group in"
+                    .to_string(),
+            ),
+            GroupWitness::Runner => Some(
+                "the runner does not report whether the target's processes have exited".to_string(),
+            ),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Some(format!(
+            "checking that the run's processes exited failed: {e}"
+        ))
+    })
+}
+
 /// Who can confirm that nothing a failed run started is still running
-/// (engine-retry I6 case b).
-enum GroupWitness<'a> {
+/// (engine-retry I6).
+enum GroupWitness {
     /// No runner: the target leads the group this driver spawned it into.
     Local,
-    /// An agent runner: the target's group is the agent's, and the agent's
-    /// client reports whether the agent confirmed it empty.
-    Agent(&'a hexecrunner::agent::AgentReport),
+    /// An agent runner: the target's group is the agent's, and the agent
+    /// reports whether it confirmed it empty.
+    Agent(Arc<hexecrunner::agent::AgentReport>),
+    /// An agent runner whose report file could not be created: the agent
+    /// cannot say.
+    AgentUnreported,
     /// Any other runner. Its target may live where no group of this process
     /// reaches (a container, another host), and nothing reports on it.
     Runner,
+}
+
+impl GroupWitness {
+    /// The witness for a run spawned as `spawned_as`, under a runner or not.
+    fn of(under_runner: bool, spawned_as: &hexecrunner::SpawnedAs) -> Self {
+        match (under_runner, &spawned_as.agent) {
+            (false, _) => Self::Local,
+            (true, Some(hexecrunner::AgentClient::Reported(report))) => {
+                Self::Agent(Arc::clone(report))
+            }
+            (true, Some(hexecrunner::AgentClient::Unreported)) => Self::AgentUnreported,
+            (true, None) => Self::Runner,
+        }
+    }
 }
 
 /// A run's response: its one `log.txt` artifact.
@@ -3678,11 +3740,8 @@ mod tests {
     /// knob, so a future divergence should fail here.
     #[tokio::test]
     async fn drain_bounded_reports_the_deadline_elapsing() {
-        let (waited, output) = drain_bounded(std::future::pending::<()>()).await;
-        assert!(
-            output.is_none(),
-            "a drain that never finishes must be reported"
-        );
+        let (waited, timed_out) = drain_bounded(std::future::pending::<()>()).await;
+        assert!(timed_out, "a drain that never finishes must be reported");
         assert!(
             waited >= proc_exec::DRAIN_DEADLINE,
             "waited {waited:?}, shorter than the shared deadline \
@@ -3693,8 +3752,8 @@ mod tests {
 
     #[tokio::test]
     async fn drain_bounded_stays_quiet_when_io_finishes_in_time() {
-        let (waited, output) = drain_bounded(async {}).await;
-        assert!(output.is_some());
+        let (waited, timed_out) = drain_bounded(async {}).await;
+        assert!(!timed_out);
         assert!(waited < proc_exec::DRAIN_DEADLINE, "waited {waited:?}");
     }
 

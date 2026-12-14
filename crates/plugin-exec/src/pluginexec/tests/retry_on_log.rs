@@ -69,6 +69,16 @@ async fn run_def_in(
     stdio: RunStdio,
     request_id: &str,
 ) -> (anyhow::Result<ManagedRunResponse>, tempfile::TempDir) {
+    run_def_until(def, stdio, request_id, &StdCancellationToken::new()).await
+}
+
+/// [`run_def_in`], under `ctoken`.
+async fn run_def_until(
+    def: &hplugin::driver::targetdef::TargetDef,
+    stdio: RunStdio,
+    request_id: &str,
+    ctoken: &StdCancellationToken,
+) -> (anyhow::Result<ManagedRunResponse>, tempfile::TempDir) {
     let root = tempfile::tempdir().expect("tempdir");
     let dir = root.path().join("sbx");
     let ws = dir.join("ws");
@@ -94,7 +104,7 @@ async fn run_def_in(
                 sandbox_pkg_dir: pkg,
                 inputs: vec![],
             },
-            &StdCancellationToken::new(),
+            ctoken,
         )
         .await;
     (result, root)
@@ -318,7 +328,7 @@ async fn retry_on_log_under_a_runner_without_confirmation_is_still_running() {
     let mark = hplugin::error::still_running(&err).expect("marked still running");
     assert!(mark.detail.contains("`flaky`"), "{}", mark.detail);
 
-    // An agent runner whose client wrote nothing: not confirmed either.
+    // An agent runner that wrote nothing: not confirmed either.
     let sock = tempfile::tempdir().expect("tempdir");
     let err = run_under_runner(
         "echo flaky; exit 3",
@@ -330,9 +340,9 @@ async fn retry_on_log_under_a_runner_without_confirmation_is_still_running() {
     assert!(hplugin::error::still_running(&err).is_some(), "{err:#}");
 }
 
-/// Under an agent runner whose client reports the group confirmed empty, a
-/// matching failure is retryable. The script stands in for the client: it
-/// writes the verdict where the report variable says.
+/// Under an agent runner that reports the group confirmed empty, a matching
+/// failure is retryable. The script stands in for the agent: it writes the
+/// verdict where the report variable says.
 #[tokio::test]
 async fn retry_on_log_under_an_agent_that_confirms_is_retryable() {
     let sock = tempfile::tempdir().expect("tempdir");
@@ -348,4 +358,162 @@ async fn retry_on_log_under_an_agent_that_confirms_is_retryable() {
     let mark = retryable(&err).expect("marked retryable");
     assert_eq!(mark.kind, RetryableKind::LogMatch);
     assert!(hplugin::error::still_running(&err).is_none(), "{err:#}");
+}
+
+/// An agent runner whose report file could not be created says so, rather
+/// than reading as a runner that reports nothing.
+#[tokio::test]
+async fn retry_on_log_under_an_unreported_agent_says_why() {
+    let sock = tempfile::tempdir().expect("tempdir");
+    let err = run_under_runner(
+        "echo flaky; exit 3",
+        "retry-on-log-agent-unreported",
+        Some(sock.path().join("missing").join("a.sock")),
+    )
+    .await;
+    assert!(retryable(&err).is_none(), "{err:#}");
+    let mark = hplugin::error::still_running(&err).expect("marked still running");
+    assert!(
+        mark.detail.contains("could not create the file"),
+        "{}",
+        mark.detail
+    );
+}
+
+/// What a stopped run ran under.
+enum Under {
+    Nothing,
+    /// A runner that reports nothing.
+    Runner,
+    /// An agent runner, its socket here.
+    Agent(PathBuf),
+}
+
+/// `script` (no `retry_on_log`), stopped once it has created `started`, as
+/// the engine's timeout stops a run (I6 case a): its error.
+async fn stopped_run(
+    script: &str,
+    request_id: &'static str,
+    under: Under,
+    started: &std::path::Path,
+) -> anyhow::Error {
+    let mut config = HashMap::from([("run".to_string(), strs(&["/bin/sh", "-c", script]))]);
+    let agent_socket = match under {
+        Under::Nothing => None,
+        Under::Runner => Some(None),
+        Under::Agent(socket) => Some(Some(socket)),
+    };
+    if let Some(agent_socket) = agent_socket {
+        hexecrunner::install_host(Arc::new(PassThrough {
+            request_id,
+            agent_socket,
+        }));
+        config.insert(
+            "runner".to_string(),
+            Value::String("//tools:runner".to_string()),
+        );
+    }
+    let def = parse_def(&Driver::new_exec(), config).await.expect("parse");
+    let ctoken = StdCancellationToken::new();
+    let started = started.to_path_buf();
+    let stopper = tokio::spawn(enclose!((ctoken) async move {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        ctoken.cancel();
+    }));
+    let (result, _root) = run_def_until(&def, RunStdio::Captured, request_id, &ctoken).await;
+    stopper.abort();
+    let err = failure(result, "a stopped run fails");
+    assert_eq!(hcore::hmemoizer::chain_message(&err), "cancelled");
+    err
+}
+
+/// I6 case a with no runner: a stopped run's group is killed and confirmed
+/// gone, a background job that ignored the SIGINT included, so the engine
+/// may retry it if it timed out. No mark.
+#[tokio::test]
+async fn a_stopped_run_confirms_its_group_gone() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (bg, started) = (root.path().join("bg"), root.path().join("started"));
+    let err = stopped_run(
+        &format!(
+            "sleep 300 & echo $! > '{}'; : > '{}'; wait",
+            bg.display(),
+            started.display()
+        ),
+        "stopped-local",
+        Under::Nothing,
+        &started,
+    )
+    .await;
+    assert!(hplugin::error::still_running(&err).is_none(), "{err:#}");
+    let pid: i32 = std::fs::read_to_string(&bg)
+        .expect("bg pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    assert!(
+        !hproc::pid_alive(pid),
+        "the background job is gone before the failure is reported"
+    );
+}
+
+/// I6 case a under a runner that reports nothing: killing what this driver
+/// spawned does not reach a target that lives elsewhere, so a stopped run is
+/// `StillRunning`, and a timeout is not retried.
+#[tokio::test]
+async fn a_stopped_run_under_a_runner_is_still_running() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let started = root.path().join("started");
+    let err = stopped_run(
+        &format!(": > '{}'; sleep 300", started.display()),
+        "stopped-runner",
+        Under::Runner,
+        &started,
+    )
+    .await;
+    let mark = hplugin::error::still_running(&err).expect("marked still running");
+    assert!(
+        mark.detail
+            .starts_with("the run was stopped, but the runner does not report"),
+        "{}",
+        mark.detail
+    );
+}
+
+/// I6 case a under an agent runner: confirmed only by the agent's report.
+/// The script stands in for the agent, writing the verdict where the report
+/// variable says; an agent that writes nothing leaves it `StillRunning`.
+#[tokio::test]
+async fn a_stopped_run_under_an_agent_is_confirmed_by_its_report() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let started = root.path().join("started");
+    let err = stopped_run(
+        &format!(
+            "printf 'group-empty\\n' > \"${}\"; : > '{}'; sleep 300",
+            hexecrunner::agent::REPORT_ENV,
+            started.display()
+        ),
+        "stopped-agent-confirms",
+        Under::Agent(root.path().join("a.sock")),
+        &started,
+    )
+    .await;
+    assert!(hplugin::error::still_running(&err).is_none(), "{err:#}");
+
+    let silent = root.path().join("silent-started");
+    let err = stopped_run(
+        &format!(": > '{}'; sleep 300", silent.display()),
+        "stopped-agent-silent",
+        Under::Agent(root.path().join("b.sock")),
+        &silent,
+    )
+    .await;
+    let mark = hplugin::error::still_running(&err).expect("marked still running");
+    assert!(
+        mark.detail.contains("agent did not confirm"),
+        "{}",
+        mark.detail
+    );
 }

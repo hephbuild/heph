@@ -17,8 +17,8 @@
 )]
 
 use execrunner::agent::{
-    ExecOutcome, ExecRequest, InFlight, exec_via_agent, exec_via_agent_reply, serve_for_test,
-    start_via_agent,
+    AgentReport, ExecOutcome, ExecRequest, InFlight, REPORT_ENV, SOCK_ENV, exec_via_agent,
+    exec_via_agent_reply, serve_for_test, start_via_agent,
 };
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _};
@@ -527,10 +527,11 @@ fn agent_failed_exit_confirms_group_empty() {
     let pidfile = dir.path().join("bg");
     let out = capture();
     let devnull = std::fs::File::open("/dev/null").expect("/dev/null");
-    let req = sh(&format!(
+    let mut req = sh(&format!(
         "sleep 300 & echo $! > {}; exit 3",
         pidfile.display()
     ));
+    let report = arm_report(&agent, &mut req);
     let reply = exec_via_agent_reply(
         &agent.socket,
         &req,
@@ -539,6 +540,10 @@ fn agent_failed_exit_confirms_group_empty() {
     .expect("exec via agent");
     assert_eq!(reply.outcome, ExecOutcome::Exited(3));
     assert!(reply.group_confirmed_empty, "{reply:?}");
+    assert!(
+        report.group_confirmed_empty(),
+        "the agent wrote the report before it replied"
+    );
     let bg = wait_for_pid(&pidfile).expect("the background job started");
     assert!(
         wait_until_dead(bg, Duration::from_secs(5)),
@@ -553,6 +558,60 @@ fn agent_failed_exit_confirms_group_empty() {
     .expect("exec via agent");
     assert_eq!(reply.outcome, ExecOutcome::Exited(0));
     assert!(!reply.group_confirmed_empty, "{reply:?}");
+}
+
+/// Engine-retry I6 under an agent runner, for a run that timed out: its
+/// client is killed (here, its connection dropped) while the target and a
+/// SIGINT-ignoring grandchild still run. Nobody is left to hear a reply, so
+/// the agent kills the group, confirms it empty and says so in the report
+/// file — the only word the driver gets.
+#[test]
+fn a_disconnect_reports_the_group_confirmed_empty() {
+    let agent = Agent::start();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut req, pidfile, gpidfile) = target_with_a_sigint_ignoring_grandchild(dir.path());
+    let report = arm_report(&agent, &mut req);
+    let out = capture();
+
+    let gpid = {
+        let devnull = std::fs::File::open("/dev/null").expect("/dev/null");
+        let _conn = start_via_agent(
+            &agent.socket,
+            &req,
+            [devnull.as_fd(), out.as_fd(), out.as_fd()],
+        )
+        .expect("handshake");
+        wait_for_pid(&pidfile).expect("the target should have started");
+        wait_for_pid(&gpidfile).expect("the grandchild should have started")
+    };
+    assert!(
+        !report.group_confirmed_empty(),
+        "nothing is confirmed while the group runs"
+    );
+
+    assert!(
+        report.wait_group_confirmed_empty(Duration::from_secs(30)),
+        "the agent never confirmed the cancelled target's group empty"
+    );
+    assert!(
+        wait_until_dead(gpid, Duration::from_secs(1)),
+        "the grandchild (pid {gpid}) outlived a group reported empty"
+    );
+}
+
+/// Arm a report as the spawning side does for this agent's client, and name
+/// it in `req` as the client forwards it.
+fn arm_report(agent: &Agent, req: &mut ExecRequest) -> AgentReport {
+    let mut env = vec![(
+        OsString::from(SOCK_ENV),
+        agent.socket.clone().into_os_string(),
+    )];
+    let report = AgentReport::arm(&mut env)
+        .expect("an agent client")
+        .expect("report file");
+    req.env
+        .extend(env.into_iter().filter(|(k, _)| k == REPORT_ENV));
+    report
 }
 
 /// Read a pid a target wrote, waiting for the file to appear.
