@@ -315,7 +315,7 @@ filesystem.
 | `format` | from `out` | `tar`, `tar.gz`, `tar.zst` or `zip`. Inferred from `out`'s suffix when omitted; one of the two must name it. A `format` contradicting `out`'s suffix (`zip` with `x.tar.gz`) is refused, and so is `tar.xz` or `gz` as `format`, or implied by `out` when `format` is omitted: they are read only. With `format` set, an `out` whose suffix names only a read-only format (`x.gz`, `x.txz`) names none, and takes `format`. |
 | `out` | `<name>.<format>` | A **file**, relative to the package: the archive. It never overwrites a file a dep staged at the same path; that is an error. |
 | `strip_prefix` | none | Leading directory removed from every entry, written workspace-relative (`pkg/out`). |
-| `prefix` | none | Leading directory prepended to every entry, after `strip_prefix`. May hold a `${read://pkg:name}` ([deferred value](DEFERRED_VALUES.md)), as in `tool-${read://release:version}`: substituted at run and checked then as a literal is at parse. `${runtime_read:}`, `${src:}` and `${resource:}` are refused at parse, since the bytes must stay a function of what the key covers. |
+| `prefix` | none | Leading directory prepended to every entry, after `strip_prefix`. May hold a `${read://pkg:name}` ([deferred value](DEFERRED_VALUES.md)), as in `tool-${read://release:version}`: substituted at run and checked then as a literal is at parse. `${runtime_read:}`, `${src:}` and `${resource:}` are refused at parse, since the bytes must stay a function of what the key covers, as is any other `${…}`; `$$` is text. |
 | `cache` | `True` | See [Cache keys](#cache-keys). |
 | `resources` | `{"cpu": 1}` | Never hashed. |
 
