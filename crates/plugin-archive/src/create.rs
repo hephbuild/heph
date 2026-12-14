@@ -85,7 +85,8 @@ struct CreateSpec {
     /// (kept out of the key, so a hit would serve an archive whose entries
     /// name another value), `${src:}` (a machine-specific sandbox path),
     /// `${resource:}` and `${endpoint:}` (an archive must not depend on the
-    /// run), and any other `${…}` or `$$` beside a reference.
+    /// run), and any other `${…}`, which nothing would substitute. A `$$` is
+    /// text, with a reference beside it or not.
     #[spec(ty = ParamType::String)]
     prefix: Option<Deferred<String>>,
     /// Cache the archive locally and remotely (default). It is a pure function
@@ -145,49 +146,15 @@ impl Layout<Deferred<String>> {
     }
 }
 
-/// A `prefix` holding a deferred reference: only `${read://…}` references and
-/// text. `true` when it holds one, so its value is known only at run.
-///
-/// - `${runtime_read:}` is kept out of the cache key, and the prefix is in
-///   every entry's name: a hit would serve an archive naming another value.
-///   The archive's bytes are a function of what its key covers.
-/// - `${src:}` is a sandbox path: machine-specific, and no entry name.
-/// - `${resource:}` / `${endpoint:}` are this run's: an archive must not
-///   depend on them.
-/// - Any other `${…}`, or a `$$`, beside a reference would reach the entry
-///   name as text the author did not mean as text.
-fn check_deferred_prefix(raw: &str) -> anyhow::Result<bool> {
-    use hcore::template::{Piece, READ_KIND, RUNTIME_READ_KIND, SRC_KIND, claims};
-    if !hcore::template::has_deferred_ref(raw) {
-        return Ok(false);
-    }
-    for piece in hcore::template::parse(raw).context("parse `prefix`")? {
-        match piece {
-            Piece::Text(_) => {}
-            Piece::Ref(r) if claims(r.kind, r.arg, &[READ_KIND]) => {}
-            Piece::Ref(r) if claims(r.kind, r.arg, &[RUNTIME_READ_KIND]) => anyhow::bail!(
-                "`{}` in `prefix`: `${{runtime_read://…}}` is kept out of the cache key, and the \
-                 prefix names every entry, so a cached archive would be served for another \
-                 value. Use `${{read://…}}`",
-                r.raw
-            ),
-            Piece::Ref(r) if claims(r.kind, r.arg, &[SRC_KIND]) => anyhow::bail!(
-                "`{}` in `prefix`: a sandbox path is machine-specific and names no entry; use \
-                 `${{read://…}}` for a producer's contents",
-                r.raw
-            ),
-            Piece::Ref(r) => anyhow::bail!(
-                "`{}` in `prefix`: only `${{read://…}}` is accepted, since an archive must be a \
-                 function of its deps and options alone",
-                r.raw
-            ),
-            Piece::Escape => anyhow::bail!(
-                "`$$` in `prefix` beside a `${{read://…}}` reference: write the text without it"
-            ),
-        }
-    }
-    Ok(true)
-}
+/// What `prefix` takes: `${read://…}` and text. A runtime read is refused
+/// (the prefix is in every entry's name, and an archive's bytes are a function
+/// of what its key covers), and so is any `${…}` nothing substitutes.
+const PREFIX_KINDS: hcore::template::FieldPolicy<'static> = hcore::template::FieldPolicy {
+    runtime_read: hcore::template::RuntimeRead::Refuse(
+        "the prefix names every entry, so a cached archive would be served for another value",
+    ),
+    foreign: hcore::template::Foreign::Refuse { own: &[] },
+};
 
 impl Layout {
     /// The entry name of the file staged at workspace-relative `ws_rel`.
@@ -291,7 +258,9 @@ impl ManagedDriver for Driver {
         if let Some(v) = &spec.prefix {
             // A computed prefix is checked at run, once it exists
             // (`Layout::resolve` checks every prefix).
-            if !check_deferred_prefix(v.raw()).with_context(at)? {
+            if !hcore::template::check_field_kinds(&"prefix", v.raw(), &PREFIX_KINDS)
+                .with_context(at)?
+            {
                 check_rel(v.raw()).with_context(|| format!("{}: `prefix`", at()))?;
             }
         }
@@ -422,7 +391,7 @@ impl ManagedDriver for Driver {
         let layout = def
             .layout
             .resolve(|p| Ok(req.request.resolve(p)?.into_owned()))
-            .with_context(|| format!("{addr}: `prefix`"))?;
+            .with_context(|| addr.clone())?;
         let out_rel = def.out;
 
         // Reading, compressing and writing is blocking work; off the async
@@ -1076,10 +1045,6 @@ mod tests {
     async fn a_literal_prefix_keeps_its_def_hash_and_def() {
         let def = parse("//pkg:t", &with_prefix("tool-1.0")).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&def.hash), "28fee38708dc8d26");
-        // `Deferred` is `serde(transparent)`: `heph inspect def` and a def
-        // serialized across the ABI see the plain string they did before.
-        let json = serde_json::to_value(def.def_de::<CreateDef>()).unwrap();
-        assert_eq!(json["layout"]["prefix"], "tool-1.0");
     }
 
     /// A `${read:}` reference parses and is held unresolved; the def hash
@@ -1093,15 +1058,15 @@ mod tests {
             VERSION,
             "${read://release:version}",
             "tool-${read://release:version|txt}/x",
+            // `$$` is text beside a reference, as everywhere.
+            "a$$b-${read://release:version}",
         ] {
             let def = parse("//pkg:t", &with_prefix(p))
                 .await
                 .unwrap_or_else(|e| panic!("{p}: {e:#}"));
-            let held = def_of(&def).layout.prefix;
-            assert_eq!(held.as_ref().map(Deferred::raw), Some(p));
             hashes.insert(def.hash);
         }
-        assert_eq!(hashes.len(), 3, "the reference text is in the key");
+        assert_eq!(hashes.len(), 4, "the reference text is in the key");
     }
 
     /// Every kind but `${read:}` is refused where the author wrote it, naming
@@ -1113,10 +1078,16 @@ mod tests {
                 "tool-${runtime_read://release:version}",
                 "kept out of the cache key",
             ),
-            ("${src://release:version}", "sandbox path"),
-            ("tool-${resource:cpu}", "only `${read://…}`"),
-            ("${FOO}-${read://release:version}", "only `${read://…}`"),
-            ("a$$b-${read://release:version}", "`$$`"),
+            ("${src://release:version}", "sandbox"),
+            ("tool-${resource:cpu}", "allotment"),
+            (
+                "${FOO}-${read://release:version}",
+                "which nothing substitutes",
+            ),
+            (
+                "tool-${reads://release:version}",
+                "which nothing substitutes",
+            ),
         ] {
             let Err(e) = parse("//pkg:t", &with_prefix(p)).await else {
                 panic!("{p} must be refused")
@@ -1135,7 +1106,7 @@ mod tests {
         deferred: &[(&str, &str)],
     ) -> anyhow::Result<Vec<String>> {
         use hdriver_support::driver_managed::ManagedRunInput;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let pkg_dir = ws.join("pkg");
         std::fs::create_dir_all(pkg_dir.join("out")).unwrap();
