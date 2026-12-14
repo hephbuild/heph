@@ -29,6 +29,31 @@ message TargetSpec {
   // when the provider does not know. Provider to host only:
   // the host never sets it in the spec of a driver's ParseRequest.
   SpecSource source = 7;
+  // The target's own retry policy (since 0.24.1), engine-owned like
+  // `approval`: never hashed, never in a run. Absent is none declared.
+  // Provider to host only: the host never sets it in the spec of a driver's
+  // ParseRequest.
+  RetrySpec retry = 8;
+}
+
+// A retry policy as one source declares it (hplugin's RetrySpec): a target's
+// `retry`, or the default a driver advertises. Every field is optional and
+// the host resolves the effective policy field by field; absent is
+// inherited. The host checks a received one as it checks a BUILD file's
+// (max_retries at most 100, a finite multiplier of at least 1, initial no
+// longer than max) and refuses the message otherwise. Never hashed.
+message RetrySpec {
+  // Absent in a present spec reads as on.
+  bool enabled = 1;
+  // Retries after the first attempt; 0 never retries.
+  uint32 max_retries = 2;
+  RetryBackoff backoff = 3;
+}
+
+message RetryBackoff {
+  uint64 initial_ms = 1;
+  uint64 max_ms = 2;
+  double multiplier = 3;
 }
 
 // Where a provider declared a target: a workspace-relative file and the span
@@ -190,6 +215,10 @@ message TargetDef {
   // (since 0.21.0). Absent — what every older plugin sends — is none. Never
   // hashed, never an output.
   repeated FailureOutput failure_outputs = 14;
+  // The retry policy the driver advertises for its targets (since 0.24.1),
+  // which a target's own `retry` overrides field by field. Absent advertises
+  // nothing — what every older plugin sends. Never hashed.
+  RetrySpec retry = 15;
 }
 
 // Where an entrypoint runs. Mirrors driver::targetdef::Workdir.

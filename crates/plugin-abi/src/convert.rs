@@ -33,10 +33,11 @@ use hplugin::driver::{
     Allotment, ContinueSender, Disposition, Foreground, PtyStdio, Resources, RunOptions, RunStdio,
     Signal, SignalSender, StopReceiver, Timeout,
 };
-use hplugin::error::Exit;
+use hplugin::error::{Exit, Retryable, RetryableKind};
 use hplugin::function::{DeclaredState, DeclaredTarget, FnArgs, FnOutcome};
 use hplugin::provider::{
-    Approval, AttachDecl, EndpointDecl, MetaDecl, SpecSource, State, TargetMeta, TargetSpec,
+    Approval, AttachDecl, EndpointDecl, MetaDecl, RetryBackoff, RetrySpec, SpecSource, State,
+    TargetMeta, TargetSpec,
 };
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
@@ -808,15 +809,17 @@ pub fn sandbox_from_pb(s: pb::Sandbox) -> anyhow::Result<Sandbox> {
 // ---- TargetSpec ----
 
 pub fn target_spec_to_pb(t: &TargetSpec) -> pb::TargetSpec {
-    let mut spec = target_spec_to_pb_without_source(t);
+    let mut spec = target_spec_to_pb_for_parse(t);
     spec.source = t.source.as_ref().map(spec_source_to_pb).into();
+    spec.retry = t.retry.as_ref().map(retry_spec_to_pb).into();
     spec
 }
 
-/// [`target_spec_to_pb`] without where the target was declared: what a
-/// driver's parse request carries (I1), built without the source's file
-/// `String` it would drop.
-pub fn target_spec_to_pb_without_source(t: &TargetSpec) -> pb::TargetSpec {
+/// [`target_spec_to_pb`] without what the engine owns and no driver may
+/// see (I1): where the target was declared, and its `retry`. What a
+/// driver's parse request carries, built without either, so a driver that
+/// keys its def on the spec's bytes cannot pick them up.
+pub fn target_spec_to_pb_for_parse(t: &TargetSpec) -> pb::TargetSpec {
     pb::TargetSpec {
         addr: addr_to_pb(&t.addr).into(),
         driver: Some(t.driver.clone()),
@@ -882,6 +885,8 @@ pub fn target_spec_from_pb(t: pb::TargetSpec) -> anyhow::Result<TargetSpec> {
                 .map(approval_from_pb)
                 .transpose()?
                 .unwrap_or_default(),
+            // Absent — what every plugin before 0.24.1 sends — is none.
+            retry: retry_spec_from_pb(t.retry.into_option(), "TargetSpec.retry")?,
             source: t
                 .source
                 .into_option()
@@ -907,6 +912,78 @@ fn approval_from_pb(a: pb::Approval) -> anyhow::Result<Approval> {
         required: required(a.required, "Approval.required")?,
         notice: a.notice,
     })
+}
+
+// ---- Retry (since 0.24.1) ----
+
+pub fn retry_spec_to_pb(r: &RetrySpec) -> pb::RetrySpec {
+    pb::RetrySpec {
+        enabled: r.enabled,
+        max_retries: r.max_retries,
+        backoff: if r.backoff.is_empty() {
+            buffa::MessageField::none()
+        } else {
+            pb::RetryBackoff {
+                initial_ms: r.backoff.initial_ms,
+                max_ms: r.backoff.max_ms,
+                multiplier: r.backoff.multiplier,
+                ..Default::default()
+            }
+            .into()
+        },
+        ..Default::default()
+    }
+}
+
+/// A received retry policy, checked as a BUILD file's is
+/// ([`RetrySpec::check`]): a plugin cannot hand the engine a policy a BUILD
+/// file could not declare. Absent is none; an absent field is inherited.
+fn retry_spec_from_pb(r: Option<pb::RetrySpec>, field: &str) -> anyhow::Result<Option<RetrySpec>> {
+    let Some(r) = r else {
+        return Ok(None);
+    };
+    let backoff = r.backoff.into_option().unwrap_or_default();
+    let spec = RetrySpec {
+        enabled: r.enabled,
+        max_retries: r.max_retries,
+        backoff: RetryBackoff {
+            initial_ms: backoff.initial_ms,
+            max_ms: backoff.max_ms,
+            multiplier: backoff.multiplier,
+        },
+    };
+    spec.check().with_context(|| format!("decoding {field}"))?;
+    Ok(Some(spec))
+}
+
+fn retryable_to_pb(r: &Retryable) -> pb::Retryable {
+    use pb::retryable::Kind;
+    let kind = match r.kind {
+        RetryableKind::HttpStatus => Kind::HttpStatus,
+        RetryableKind::Transport => Kind::Transport,
+        RetryableKind::LogMatch => Kind::LogMatch,
+        RetryableKind::Timeout => Kind::Timeout,
+        RetryableKind::Other => Kind::Other,
+    };
+    pb::Retryable {
+        kind: Some(EnumValue::Known(kind)),
+        detail: Some(r.detail.clone()),
+        ..Default::default()
+    }
+}
+
+/// Every kind is retryable: an absent, unspecified or unknown one (a newer
+/// plugin's) is [`RetryableKind::Other`], never dropped.
+fn retryable_from_pb(r: pb::Retryable) -> Retryable {
+    use pb::retryable::Kind;
+    let kind = match r.kind {
+        Some(EnumValue::Known(Kind::HttpStatus)) => RetryableKind::HttpStatus,
+        Some(EnumValue::Known(Kind::Transport)) => RetryableKind::Transport,
+        Some(EnumValue::Known(Kind::LogMatch)) => RetryableKind::LogMatch,
+        Some(EnumValue::Known(Kind::Timeout)) => RetryableKind::Timeout,
+        _ => RetryableKind::Other,
+    };
+    Retryable::new(kind, r.detail.unwrap_or_default())
 }
 
 // ---- Declarations (what a plugin function declared) ----
@@ -1039,6 +1116,7 @@ pub fn declared_target_to_pb(t: &DeclaredTarget) -> pb::DeclaredTarget {
             ref v => value_to_pb(v).into(),
         },
         approval: approval_to_pb(&t.approval).into(),
+        retry: t.retry.as_ref().map(retry_spec_to_pb).into(),
         config: values_to_pb(&t.config),
         doc: t.doc.clone(),
         params: meta_params_to_pb(&t.params),
@@ -1069,6 +1147,8 @@ pub fn declared_target_from_pb(t: pb::DeclaredTarget) -> anyhow::Result<Declared
                 .map(approval_from_pb)
                 .transpose()?
                 .unwrap_or_default(),
+            // Absent — what every plugin before 0.24.1 sends — is none.
+            retry: retry_spec_from_pb(t.retry.into_option(), "DeclaredTarget.retry")?,
             config: values_from_pb(t.config, "DeclaredTarget.config")?,
             name: name.clone(),
             // Raw, as `target()` takes them: the host checks them with the
@@ -1703,6 +1783,7 @@ pub fn target_def_to_pb(td: &TargetDef) -> anyhow::Result<pb::TargetDef> {
         entrypoint: td.entrypoint.as_ref().map(entrypoint_to_pb).into(),
         resources: resources_to_pb(&td.resources),
         timeout_ms: td.timeout.map(Timeout::as_millis),
+        retry: td.retry.as_deref().map(retry_spec_to_pb).into(),
         ..Default::default()
     })
 }
@@ -2831,9 +2912,12 @@ pub fn create_error_from_meta(meta: &[u8], plugin: &str) -> anyhow::Result<Optio
 /// typed, in fields 8 and 9, and only there: the error's `frames` and
 /// `causes` leave those frames out
 /// ([`is_after_exit_frame`](hplugin::error::is_after_exit_frame)), so the
-/// host says each once.
+/// host says each once. A [`Retryable`] mark crosses the same way, in field
+/// 11 and never as a frame.
 pub fn run_failure_to_pb(err: &anyhow::Error) -> pb::RunFailure {
-    let skip = hplugin::error::is_after_exit_frame;
+    let skip = |f: &hcore::hmemoizer::ErrorFrame<'_>| {
+        hplugin::error::is_after_exit_frame(f) || hplugin::error::is_retryable_frame(f)
+    };
     let mut failure = pb::RunFailure {
         error: error_to_pb_as(err, Typed::diagnostic_of(err), skip).into(),
         ..Default::default()
@@ -2868,6 +2952,9 @@ pub fn run_failure_to_pb(err: &anyhow::Error) -> pb::RunFailure {
             ..Default::default()
         }
         .into();
+    }
+    if let Some(r) = hplugin::error::retryable(err) {
+        failure.retryable = retryable_to_pb(r).into();
     }
     failure
 }
@@ -2950,6 +3037,7 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
         write_back,
         failure_out_not_kept,
         fixes_not_written,
+        retryable,
         ..
     } = failure;
     let how = Rebuild {
@@ -2987,12 +3075,19 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
             _ => hplugin::error::FixesNotWrittenWhy::Unknown(why),
         }),
     };
-    if failure_out_not_kept.is_empty() {
-        return err;
+    let err = if failure_out_not_kept.is_empty() {
+        err
+    } else {
+        err.context(hplugin::error::FailureOutNotKept(
+            after_exit_frames_from_pb(failure_out_not_kept),
+        ))
+    };
+    // The driver's retryable mark, put back as the context it was on the
+    // plugin's side (0.24.1). Absent is a final failure.
+    match retryable.into_option() {
+        Some(r) => retryable_from_pb(r).mark(err),
+        None => err,
     }
-    err.context(hplugin::error::FailureOutNotKept(
-        after_exit_frames_from_pb(failure_out_not_kept),
-    ))
 }
 
 /// [`run_failure_from_pb_of`] for a caller that does not know the plugin's
@@ -3049,6 +3144,9 @@ pub fn target_def_from_pb(td: pb::TargetDef) -> anyhow::Result<TargetDef> {
                 .map(Timeout::from_millis)
                 .transpose()
                 .context("decoding TargetDef.timeout_ms")?,
+            // Absent — what every plugin before 0.24.1 sends — advertises
+            // nothing.
+            retry: retry_spec_from_pb(td.retry.into_option(), "TargetDef.retry")?.map(Arc::new),
             addr: addr.clone(),
         })
     })();
@@ -3555,6 +3653,7 @@ mod tests {
                 required: true,
                 notice: vec!["plan".to_string()],
             },
+            retry: Some(full_retry_spec()),
             source: Some(
                 SpecSource::checked("a/BUILD".into(), call_span(3, 1, 5, 2)).expect("source"),
             ),
@@ -3580,7 +3679,280 @@ mod tests {
         assert_eq!(back.transitive.deps[0].id, "id1");
         assert!(matches!(back.transitive.deps[0].mode, Mode::Link));
         assert_eq!(back.approval, spec.approval);
+        assert_eq!(back.retry, spec.retry);
         assert_eq!(back.source, spec.source);
+    }
+
+    /// Every field of a retry policy set.
+    fn full_retry_spec() -> RetrySpec {
+        RetrySpec {
+            enabled: Some(true),
+            max_retries: Some(5),
+            backoff: RetryBackoff {
+                initial_ms: Some(500),
+                max_ms: Some(8_000),
+                multiplier: Some(1.5),
+            },
+        }
+    }
+
+    /// The retry policies D1 and D6 can declare, each field set or not.
+    fn retry_specs() -> Vec<RetrySpec> {
+        vec![
+            RetrySpec::default(),
+            RetrySpec::on(),
+            RetrySpec::off(),
+            RetrySpec::retries(0),
+            RetrySpec::retries(RetrySpec::MAX_RETRIES),
+            RetrySpec {
+                backoff: RetryBackoff {
+                    initial_ms: Some(0),
+                    ..RetryBackoff::default()
+                },
+                ..RetrySpec::default()
+            },
+            full_retry_spec(),
+        ]
+    }
+
+    /// D11: `TargetSpec.retry` (8) crosses provider to host, field for
+    /// field, an absent field staying absent (it is inherited).
+    #[test]
+    fn retry_target_spec_round_trips() {
+        for retry in retry_specs() {
+            let spec = TargetSpec {
+                addr: addr("//p", "t"),
+                driver: "exec".into(),
+                retry: Some(retry.clone()),
+                ..Default::default()
+            };
+            let back = target_spec_from_pb(via_bytes(&target_spec_to_pb(&spec))).expect("decode");
+            assert_eq!(back.retry, Some(retry));
+        }
+    }
+
+    /// D11: `DeclaredTarget.retry` (12) crosses, field for field.
+    #[test]
+    fn retry_declared_target_round_trips() {
+        for retry in retry_specs() {
+            let t = DeclaredTarget {
+                name: "t".into(),
+                retry: Some(retry.clone()),
+                ..DeclaredTarget::default()
+            };
+            let back =
+                declared_target_from_pb(via_bytes(&declared_target_to_pb(&t))).expect("decode");
+            assert_eq!(back.retry, Some(retry));
+        }
+    }
+
+    /// D11: `TargetDef.retry` (15), the driver's advertised default,
+    /// crosses, field for field.
+    #[test]
+    fn retry_target_def_round_trips() {
+        for retry in retry_specs() {
+            let td = TargetDef {
+                retry: Some(Arc::new(retry.clone())),
+                ..full_target_def()
+            };
+            let back = target_def_from_pb(via_bytes(&target_def_to_pb(&td).expect("encode")))
+                .expect("decode");
+            assert_eq!(back.retry.as_deref(), Some(&retry));
+        }
+    }
+
+    /// D11: the old layout, what every peer before 0.24.1 sends, has none
+    /// of the four fields, and reads as no retry everywhere.
+    #[test]
+    fn retry_old_layout_decodes_as_no_retry() {
+        let spec = TargetSpec {
+            addr: addr("//p", "t"),
+            driver: "exec".into(),
+            ..Default::default()
+        };
+        let wire = target_spec_to_pb(&spec);
+        assert!(!wire.retry.is_set(), "none declared, nothing sent");
+        assert_eq!(
+            target_spec_from_pb(via_bytes(&wire)).expect("decode").retry,
+            None
+        );
+
+        let t = DeclaredTarget {
+            name: "t".into(),
+            ..DeclaredTarget::default()
+        };
+        let wire = declared_target_to_pb(&t);
+        assert!(!wire.retry.is_set());
+        assert_eq!(
+            declared_target_from_pb(via_bytes(&wire))
+                .expect("decode")
+                .retry,
+            None
+        );
+
+        let wire = full_target_def_pb();
+        assert!(!wire.retry.is_set());
+        assert!(
+            target_def_from_pb(via_bytes(&wire))
+                .expect("decode")
+                .retry
+                .is_none()
+        );
+
+        let err = exited_with_after_exit(None, &[]);
+        let wire = run_failure_to_pb(&err);
+        assert!(!wire.retryable.is_set(), "a final failure sends no mark");
+        let back = run_failure_from_pb(via_bytes(&wire));
+        assert!(hplugin::error::retryable(&back).is_none(), "{back:#}");
+    }
+
+    /// D6's checks hold for a policy from a plugin too: one a BUILD file
+    /// could not declare is refused at decode, naming the field.
+    #[test]
+    fn retry_invalid_policy_is_refused_on_decode() {
+        let bad = RetrySpec::retries(RetrySpec::MAX_RETRIES + 1);
+        let spec = TargetSpec {
+            addr: addr("//p", "t"),
+            driver: "exec".into(),
+            retry: Some(bad.clone()),
+            ..Default::default()
+        };
+        let err = target_spec_from_pb(target_spec_to_pb(&spec))
+            .err()
+            .expect("refused");
+        assert!(format!("{err:#}").contains("TargetSpec.retry"), "{err:#}");
+
+        let mut wire = full_target_def_pb();
+        wire.retry = pb::RetrySpec {
+            backoff: pb::RetryBackoff {
+                multiplier: Some(f64::NAN),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }
+        .into();
+        let err = target_def_from_pb(wire).err().expect("refused");
+        assert!(format!("{err:#}").contains("TargetDef.retry"), "{err:#}");
+
+        let t = DeclaredTarget {
+            name: "t".into(),
+            retry: Some(bad),
+            ..DeclaredTarget::default()
+        };
+        let err = declared_target_from_pb(declared_target_to_pb(&t)).expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("DeclaredTarget.retry"),
+            "{err:#}"
+        );
+    }
+
+    /// I1: the spec a driver's parse request carries has no `retry`, and
+    /// the same bytes with or without one, so a driver keying its def on
+    /// the spec's bytes cannot pick it up.
+    #[test]
+    fn parse_request_has_no_retry() {
+        let bare = TargetSpec {
+            addr: addr("//p", "t"),
+            driver: "exec".into(),
+            ..Default::default()
+        };
+        let with = TargetSpec {
+            retry: Some(full_retry_spec()),
+            ..bare.clone()
+        };
+        let wire = target_spec_to_pb_for_parse(&with);
+        assert!(!wire.retry.is_set(), "retry left out of the parse request");
+        assert_eq!(
+            wire.encode_to_vec(),
+            target_spec_to_pb_for_parse(&bare).encode_to_vec()
+        );
+        assert!(
+            target_spec_to_pb(&with).retry.is_set(),
+            "the provider-to-host form keeps it"
+        );
+    }
+
+    /// I3/D11: a run's `Retryable` mark crosses typed in field 11, never as
+    /// a frame, and the host reads it back off the rebuilt chain, every kind
+    /// as itself and the detail whole.
+    #[test]
+    fn retry_run_failure_mark_round_trips() {
+        for kind in [
+            RetryableKind::HttpStatus,
+            RetryableKind::Transport,
+            RetryableKind::LogMatch,
+            RetryableKind::Timeout,
+            RetryableKind::Other,
+        ] {
+            let err = Retryable::new(kind, "503 Service Unavailable")
+                .mark(exited_with_after_exit(None, &[]));
+            let wire = run_failure_to_pb(&err);
+            only_the_exit_frame(&wire);
+            let back = run_failure_from_pb(via_bytes(&wire));
+            assert_eq!(
+                hplugin::error::retryable(&back),
+                Some(&Retryable::new(kind, "503 Service Unavailable")),
+                "{kind}"
+            );
+            assert_eq!(
+                hcore::hmemoizer::chain_message(&back),
+                hcore::hmemoizer::chain_message(&err),
+                "{kind}: the mark adds no words"
+            );
+            assert_eq!(
+                hplugin::error::process_exit(&back),
+                Some(Exit::Code(1)),
+                "{kind}: the exit still crosses"
+            );
+        }
+    }
+
+    /// D11: an absent, unspecified or out-of-range kind (a newer plugin's)
+    /// is `Other`, and still retryable.
+    #[test]
+    fn retryable_unknown_kind_stays_retryable() {
+        use pb::retryable::Kind;
+        for kind in [
+            None,
+            Some(EnumValue::Known(Kind::Unspecified)),
+            Some(EnumValue::Unknown(99)),
+            Some(EnumValue::Unknown(i32::MAX)),
+            Some(EnumValue::Unknown(-1)),
+        ] {
+            let wire = pb::RunFailure {
+                error: pb::Error {
+                    frames: vec!["boom".to_string()],
+                    ..Default::default()
+                }
+                .into(),
+                retryable: pb::Retryable {
+                    kind,
+                    detail: Some("why".to_string()),
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            };
+            let back = run_failure_from_pb(via_bytes(&wire));
+            assert_eq!(
+                hplugin::error::retryable(&back),
+                Some(&Retryable::new(RetryableKind::Other, "why")),
+                "{kind:?}"
+            );
+        }
+        // The out-of-range integer on the wire itself, not through the enum.
+        let mut bytes = pb::RunFailure::default().encode_to_vec();
+        let mut inner = Vec::new();
+        enum_field(1, 1234, &mut inner);
+        buffa::types::put_len_delimited_header(11, inner.len() as u64, &mut bytes);
+        bytes.extend_from_slice(&inner);
+        let wire: pb::RunFailure = crate::decode(&bytes).expect("decode");
+        let back = run_failure_from_pb(wire);
+        assert_eq!(
+            hplugin::error::retryable(&back).map(|r| r.kind),
+            Some(RetryableKind::Other)
+        );
     }
 
     fn call_span(l: u32, c: u32, el: u32, ec: u32) -> hplugin::diagnostic::Span {

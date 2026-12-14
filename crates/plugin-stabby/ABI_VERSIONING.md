@@ -241,6 +241,27 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.24.1** (additive patch) — engine-level target retry.
+  `RunFailure.retryable` (11, `Retryable { Kind kind, string detail }`,
+  `KIND_UNSPECIFIED = 0`) is the driver's typed mark that a run's failure is
+  worth another attempt; the host reads an unspecified or unknown kind as
+  `other`, still retryable, and the mark is never also a frame of the error.
+  `TargetSpec.retry` (8) and `DeclaredTarget.retry` (12) carry a target's own
+  policy, `TargetDef.retry` (15) the default a driver advertises: a
+  `RetrySpec` (`enabled`, `max_retries`, `backoff { initial_ms, max_ms,
+  multiplier }`, each optional and inherited when absent), checked at decode
+  as a BUILD file's is. Absent is no retry everywhere; none of it is hashed.
+  `TargetSpec.retry` travels provider to host only: the host leaves it out of
+  a driver's `ParseRequest`, as it does `source`. The skew, accepted: a 0.24.1
+  driver that relies on the host to retry (oci, http, whose own loops are
+  gone) loses its retries on a 0.24.0 host, which ignores the mark; the
+  failure is loud and nothing wrong is cached. A 0.24.0 plugin on a 0.24.1
+  host sends no mark and keeps its own loop. A plugin function's `retry` is
+  dropped by a 0.24.0 host. An intentional load-time break outside the wire:
+  a driver declaring an option named `retry` is refused at registration,
+  naming the driver, the option and the rename (`target()` consumes the
+  key); none is known in tree. An option named `approval` only warns.
+  `MIN_PLUGIN_ABI` stays 0.24.0: no plugin must be rebuilt.
 - **0.24.0** (break, wire) — attached targets. `GetResponse.meta` (2, a
   `TargetMeta`: doc, params with optional defaults, attach entries as
   declared, listed args, and `endpoints` (6, `EndpointDecl`: name,

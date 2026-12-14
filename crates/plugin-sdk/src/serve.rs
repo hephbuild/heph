@@ -3445,6 +3445,9 @@ mod tests {
                 let spec = hplugin::provider::TargetSpec {
                     addr: req.addr.clone(),
                     driver: "exec".into(),
+                    // `retry` (0.24.1) rides the spec, provider to host.
+                    retry: (req.addr.name == "retry")
+                        .then(|| hplugin::provider::RetrySpec::retries(4)),
                     ..Default::default()
                 };
                 Ok(GetResponse::with_meta(spec, Some(Arc::new(meta))))
@@ -3504,6 +3507,22 @@ mod tests {
         let got = meta_get(&host, "t").unwrap_or_else(|_| panic!("get t"));
         assert_eq!(got.meta.as_deref(), Some(&meta_fixture()));
         assert_eq!(got.target_spec.driver, "exec");
+    }
+
+    /// D11, through the stabby seam: a cdylib provider's `TargetSpec.retry`
+    /// reaches the host; a spec that declares none reads as none.
+    #[test]
+    fn retry_target_spec_crosses_the_stabby_seam() {
+        let dynp = make_dyn_provider(Arc::new(MetaProvider) as Arc<dyn Provider>);
+        let host =
+            hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, "metap").expect("load");
+        let got = meta_get(&host, "retry").unwrap_or_else(|_| panic!("get retry"));
+        assert_eq!(
+            got.target_spec.retry,
+            Some(hplugin::provider::RetrySpec::retries(4))
+        );
+        let got = meta_get(&host, "t").unwrap_or_else(|_| panic!("get t"));
+        assert_eq!(got.target_spec.retry, None);
     }
 
     /// `abi_invalid_meta_refused` through the seam (I11): a meta the check
@@ -3642,6 +3661,134 @@ mod tests {
                 Ok(_) => panic!("{hashin}: run fails"),
             }
         }
+    }
+
+    /// A managed driver that advertises a retry default on every def, and
+    /// whose `run` fails marked retryable.
+    struct RetryDriver;
+
+    fn advertised_retry() -> hplugin::provider::RetrySpec {
+        hplugin::provider::RetrySpec {
+            enabled: None,
+            max_retries: Some(5),
+            backoff: hplugin::provider::RetryBackoff {
+                initial_ms: Some(500),
+                max_ms: Some(8_000),
+                multiplier: None,
+            },
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ManagedDriver for RetryDriver {
+        fn config(
+            &self,
+            _r: hplugin::driver::ConfigRequest,
+        ) -> Result<hplugin::driver::ConfigResponse> {
+            Ok(hplugin::driver::ConfigResponse {
+                name: "retrydrv".into(),
+            })
+        }
+        fn schema(&self) -> hplugin::driver::DriverSchema {
+            hplugin::driver::DriverSchema::default()
+        }
+        /// I1: the spec it is sent has no `retry`, whatever the target
+        /// declared; a def that says otherwise fails the parse.
+        async fn parse(
+            &self,
+            r: hplugin::driver::ParseRequest,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hplugin::driver::ParseResponse> {
+            anyhow::ensure!(
+                r.target_spec.retry.is_none(),
+                "the driver was sent the target's retry"
+            );
+            let mut target_def = convert::target_def_from_pb(wire_target())?;
+            target_def.retry = Some(Arc::new(advertised_retry()));
+            Ok(hplugin::driver::ParseResponse { target_def })
+        }
+        async fn apply_transitive(
+            &self,
+            _r: hplugin::driver::ApplyTransitiveRequest,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hplugin::driver::ApplyTransitiveResponse> {
+            anyhow::bail!("unused")
+        }
+        async fn run<'a, 'io>(
+            &self,
+            _r: hdriver_support::driver_managed::ManagedRunRequest<'a, 'io>,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
+            let err = anyhow::anyhow!("registry answered 503").context("push manifest");
+            Err(
+                hplugin::error::Retryable::new(hplugin::error::RetryableKind::HttpStatus, "503")
+                    .mark(err),
+            )
+        }
+    }
+
+    fn retry_driver_host() -> hplugin_stabby::load_stable::StableRemoteManagedDriver {
+        let dynd = make_dyn_managed_driver(Arc::new(RetryDriver) as Arc<dyn ManagedDriver>);
+        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "retrydrv")
+            .expect("load")
+            .with_plugin("retryplug")
+    }
+
+    /// D11, through the stabby seam: the driver's advertised default
+    /// (`TargetDef.retry`) comes back with its def, and the target's own
+    /// `retry` is never sent to the driver (I1).
+    #[test]
+    fn retry_driver_default_crosses_the_stabby_seam() {
+        let host = retry_driver_host();
+        let ct = StdCancellationToken::new();
+        let mut req = parse_request();
+        req.target_spec = Arc::new(hplugin::provider::TargetSpec {
+            retry: Some(hplugin::provider::RetrySpec::retries(9)),
+            ..(*req.target_spec).clone()
+        });
+        let parsed = futures::executor::block_on(host.parse(req, &ct)).expect("parse");
+        assert_eq!(
+            parsed.target_def.retry.as_deref(),
+            Some(&advertised_retry())
+        );
+    }
+
+    /// I3/D11, through the stabby seam: a run's `Retryable` mark comes back
+    /// typed on the host's error, and adds no words to it.
+    #[test]
+    fn retry_mark_crosses_the_stabby_seam() {
+        let host = retry_driver_host();
+        let ct = StdCancellationToken::new();
+        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let id = "r".to_string();
+        let req = hdriver_support::driver_managed::ManagedRunRequest {
+            request: RunRequest::new(&id, &target, "/sb"),
+            sandbox_dir: "/sb".into(),
+            sandbox_ws_dir: "/sb/ws".into(),
+            sandbox_pkg_dir: "/sb/ws/p".into(),
+            inputs: vec![],
+        };
+        let err = match futures::executor::block_on(host.run(req, &ct)) {
+            Err(e) => e,
+            Ok(_) => panic!("run fails"),
+        };
+        assert_eq!(
+            hplugin::error::retryable(&err),
+            Some(&hplugin::error::Retryable::new(
+                hplugin::error::RetryableKind::HttpStatus,
+                "503"
+            )),
+            "{err:#}"
+        );
+        let frames = hplugin::diagnostic::cause_frames(&err);
+        assert!(
+            frames.iter().all(|f| !f.is_empty()),
+            "the mark is no frame: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| f.contains("registry answered 503")),
+            "{frames:?}"
+        );
     }
 
     /// D2: a driver's `apply_transitive` that fails crosses with its
@@ -4089,6 +4236,7 @@ mod tests {
                         required: true,
                         notice: vec!["sec".into()],
                     },
+                    retry: Some(hplugin::provider::RetrySpec::retries(7)),
                     config: [("run".to_string(), Value::String("gen".into()))].into(),
                     doc: Some("Generate\n\nThe codegen step.".into()),
                     params: vec![("port".into(), Some("41234".into()))],
@@ -4933,6 +5081,9 @@ mod tests {
         assert_eq!(t.config.get("run"), Some(&Value::String("gen".into())));
         assert!(t.approval.required);
         assert_eq!(t.approval.notice, ["sec"]);
+        // `retry` crosses typed (0.24.1), for the host to check as a BUILD
+        // file's.
+        assert_eq!(t.retry, Some(hplugin::provider::RetrySpec::retries(7)));
         // The metadata crosses raw (0.24.0), for the host to check with the
         // BUILD file's own code.
         assert_eq!(t.doc.as_deref(), Some("Generate\n\nThe codegen step."));

@@ -584,6 +584,7 @@ mod tests {
             labels: vec![],
             transitive: Default::default(),
             approval: Default::default(),
+            retry: None,
             source: None,
         };
         let res = Driver
@@ -648,6 +649,7 @@ mod tests {
                 labels: vec![],
                 transitive: Default::default(),
                 approval: Default::default(),
+                retry: None,
                 source: None,
             };
             async move {

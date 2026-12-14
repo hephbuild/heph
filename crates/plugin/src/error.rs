@@ -1221,6 +1221,96 @@ pub fn is_after_exit_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
         || f.downcast_ref::<FixesNotWrittenWhy>().is_some()
 }
 
+/// Why a driver called its run's failure retryable: what an attempt header,
+/// an event and a record say, and nothing else. Every kind is retryable; the
+/// engine never decides by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RetryableKind {
+    /// The other side answered with a status worth another try (429, 5xx).
+    HttpStatus,
+    /// The request failed before any answer (a reset, a refused connect).
+    Transport,
+    /// A line of the run's output matched one of the target's
+    /// `retry_on_log` patterns.
+    LogMatch,
+    /// The attempt ran past its `timeout` (the engine marks it).
+    Timeout,
+    /// A kind this build does not know, from a newer plugin across the ABI,
+    /// or none said. Still retryable.
+    Other,
+}
+
+impl RetryableKind {
+    /// The kind as events, `--json` and the attempt header spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HttpStatus => "http_status",
+            Self::Transport => "transport",
+            Self::LogMatch => "log_match",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for RetryableKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A driver's mark that its run failed for a reason worth another attempt
+/// (I3): attached to the run's own error as a context
+/// ([`Retryable::mark`]) and read with [`retryable`], never from text. The
+/// engine reads it only on the error `Driver::run` returned, and retries
+/// only under an effective policy.
+///
+/// Empty `Display`: it marks a chain, it adds no words to it, and no
+/// rendered message shows it ([`is_retryable_frame`]). It crosses the plugin
+/// ABI typed, as `RunFailure.retryable` (since 0.24.1), never as a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retryable {
+    pub kind: RetryableKind,
+    /// What the attempt header shows after the kind: a status (`429`), the
+    /// matched pattern, the failed request. Never hashed.
+    pub detail: String,
+}
+
+impl Retryable {
+    pub fn new(kind: RetryableKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// `e`, marked retryable.
+    pub fn mark(self, e: anyhow::Error) -> anyhow::Error {
+        e.context(self)
+    }
+}
+
+impl fmt::Display for Retryable {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for Retryable {}
+
+/// The [`Retryable`] mark on `err`'s chain, through shared memoizer errors,
+/// or `None` when the failure is final.
+pub fn retryable(err: &anyhow::Error) -> Option<&Retryable> {
+    hcore::hmemoizer::downcast_chain_ref::<Retryable>(err)
+}
+
+/// Whether `f` is a [`Retryable`] mark: a frame no rendered message shows,
+/// and one a `RunFailure` carries in a field of its own. A typed downcast,
+/// never a text match.
+pub fn is_retryable_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
+    f.downcast_ref::<Retryable>().is_some()
+}
+
 impl fmt::Display for RemoteProcessFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
