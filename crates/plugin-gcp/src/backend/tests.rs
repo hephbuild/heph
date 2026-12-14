@@ -295,9 +295,17 @@ async fn an_external_account_adc_is_refused_pointing_at_a_cache_credential() {
         assert!(msg.contains("credential:"), "{why}: {msg}");
         // The recipe is in the message itself, for a reader without the docs.
         assert!(
-            msg.contains(r#"heph.auth.exec(["gcloud", "auth", "print-access-token"])"#),
+            msg.contains(r#"heph.gcp.access_token(tools = "//tools:gcloud")"#),
             "{why}: {msg}"
         );
+        assert!(
+            msg.contains(
+                r#"heph.auth.exec(["gcloud", "auth", "print-access-token"], kind = "bearer")"#
+            ),
+            "{why}: {msg}"
+        );
+        // An `oidc` source yields an `id_token`, which the cache refuses.
+        assert!(!msg.contains("heph.auth.oidc"), "{why}: {msg}");
         assert!(msg.contains("from its first use"), "{why}: {msg}");
     }
 

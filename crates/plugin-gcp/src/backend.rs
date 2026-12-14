@@ -114,9 +114,11 @@ impl std::fmt::Display for ExternalAccountAdc {
             "{} holds an external_account credential, which a gs:// cache does not \
              support, so the cache is off from its first use: name a credential on the \
              cache instead (`credential:` under the cache in .hephconfig), an \
-             `auth.credential` target whose source yields an access token, e.g. \
-             `heph.auth.exec([\"gcloud\", \"auth\", \"print-access-token\"])` or \
-             `heph.auth.oidc(...)` (see docs/CREDENTIALS.md)",
+             `auth.credential` target whose source yields a `bearer` access token, \
+             the only kind a gs:// cache accepts, e.g. \
+             `heph.gcp.access_token(tools = \"//tools:gcloud\")` or \
+             `heph.auth.exec([\"gcloud\", \"auth\", \"print-access-token\"], kind = \"bearer\")` \
+             (see docs/plugins/gcp.md)",
             self.path.display()
         )
     }
