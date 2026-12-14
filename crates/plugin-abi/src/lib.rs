@@ -41,7 +41,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// `CONTEXT_MATERIAL`) and answers the instance's id and remedy, and an
 /// `invoke` future for the per-instance operations (`BACKEND_GET_TO_FILE`,
 /// `BACKEND_PUT_FROM_FILE`, `BACKEND_READ_SMALL`, `BACKEND_WRITE_SMALL`,
-/// `BACKEND_EXISTS`, `BACKEND_LIST_NAMES`). Requests are serde-JSON of
+/// `BACKEND_EXISTS`, `BACKEND_LIST_NAMES`). The declaration (`BackendDecl`)
+/// carries the backend's `schemes`, the credential kinds it `accepts`, its
+/// `env_namespace`, `kind_label` and `https_hosts`; a presenter's
+/// `MaterialKindDecl` gains `aliases` (absent reads as none). Requests are
+/// serde-JSON of
 /// `hplugin::cache_backend::wire`, small objects cross as raw bytes, and a
 /// failure reply carries a 4-byte kind (0 other, 1 refused credential, 2 an
 /// operation the host's credential skipped; an unknown kind reads as other)

@@ -261,10 +261,17 @@ skipped in silence.
   string map of the cache's backend settings (`.hephconfig`'s `endpoint`
   and `region` reach it as the options `endpoint` and `region`); a backend
   refuses a key it does not know. The declaration (`BackendDecl`) carries
+  the `schemes` the backend serves, the material kinds a cache credential
+  may have (`accepts`, registered kind names in order of preference; the
+  host refuses a credential of any other kind before its material reaches
+  the backend), its `env_namespace` and `kind_label`, and
   `https_hosts`: the host suffixes the backend's store answers on behind
   `https://`, each with rewrite rules (a host pattern, a URI template on
   one of the backend's schemes, option templates), so the host refuses a
   plain HTTP cache on such a host with the URI the backend writes it as.
+  A presenter's `MaterialKindDecl` gains `aliases` (other spellings of a
+  field, by its canonical name; absent reads as none), which the host's
+  kind check and every reader of the field honour.
   Every request and reply struct
   (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
   as its default, so a field added in a patch decodes at both ends.
