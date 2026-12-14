@@ -69,6 +69,8 @@ pub struct DriverFaults {
     runs: AtomicUsize,
     shell_runs: AtomicUsize,
     leftovers: parking_lot::Mutex<Vec<bool>>,
+    parses: AtomicUsize,
+    parses_seeing_retry: AtomicUsize,
 }
 
 impl Default for DriverFaults {
@@ -84,6 +86,8 @@ impl Default for DriverFaults {
             runs: AtomicUsize::new(0),
             shell_runs: AtomicUsize::new(0),
             leftovers: parking_lot::Mutex::new(Vec::new()),
+            parses: AtomicUsize::new(0),
+            parses_seeing_retry: AtomicUsize::new(0),
         }
     }
 }
@@ -147,6 +151,17 @@ impl DriverFaults {
     /// Calls of `run_shell`, so far.
     pub fn shell_runs(&self) -> usize {
         self.shell_runs.load(Ordering::SeqCst)
+    }
+
+    /// Calls of `parse`, so far.
+    pub fn parses(&self) -> usize {
+        self.parses.load(Ordering::SeqCst)
+    }
+
+    /// Calls of `parse` whose spec carried the target's `retry`: none, when
+    /// the engine keeps it from drivers (engine-retry I1).
+    pub fn parses_seeing_retry(&self) -> usize {
+        self.parses_seeing_retry.load(Ordering::SeqCst)
     }
 
     /// For each run, in order, whether it found the
@@ -274,6 +289,12 @@ impl ManagedDriver for FaultDriver {
         req: ParseRequest,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ParseResponse> {
+        self.faults.parses.fetch_add(1, Ordering::SeqCst);
+        if req.target_spec.retry.is_some() {
+            self.faults
+                .parses_seeing_retry
+                .fetch_add(1, Ordering::SeqCst);
+        }
         let mut res = ManagedDriver::parse(&self.inner, req, ctoken).await?;
         if let Some(spec) = &self.faults.retry_default {
             res.target_def.retry = Some(Arc::clone(spec));

@@ -232,7 +232,10 @@ pub struct TargetSpec {
     pub approval: Approval,
     /// `target(retry = …)`: the target's own retry policy, `None` when it
     /// declares none. See [`RetrySpec`]: engine-owned, never hashed, never
-    /// sent to a driver. Serialized only when present, so `inspect spec
+    /// sent to a driver. The engine moves it out of the provider's spec
+    /// before sharing it, so the spec an in-process driver's `parse` gets
+    /// has `None` here, and the host leaves it out of a cdylib's
+    /// `ParseRequest`. Serialized only when present, so `inspect spec
     /// --json` of every other target is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetrySpec>,

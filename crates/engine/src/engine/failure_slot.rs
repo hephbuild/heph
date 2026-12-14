@@ -3264,14 +3264,14 @@ mod tests {
             };
             hplugin::provider::SpecSource::checked(Arc::from(f), call).expect("source")
         });
-        Some(Arc::new(EngineTargetSpec {
-            spec: Arc::new(hplugin::provider::TargetSpec {
+        Some(Arc::new(EngineTargetSpec::new(
+            hplugin::provider::TargetSpec {
                 source,
                 ..Default::default()
-            }),
-            meta: None,
-            provider: provider.to_owned(),
-        }))
+            },
+            None,
+            provider.to_owned(),
+        )))
     }
 
     /// A source file slot of `rel` listing `pkgs`, failed in `provider`.

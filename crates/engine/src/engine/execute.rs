@@ -4,9 +4,9 @@ use crate::engine::driver::{RunInput, RunRequest, RunResponse};
 use crate::engine::error::SandboxFate;
 use crate::engine::execute_retry::{AttemptRecord, RetryOutcome, RetryState};
 use crate::engine::link::{self, LinkedTargetDef, LinkedTargetDefInput};
-use crate::engine::provider::TargetSpec;
 use crate::engine::request_state::RequestState;
 use crate::engine::result::{OutputMatcher, ResultOptions};
+use crate::engine::spec::EngineTargetSpec;
 use crate::engine::{Engine, InteractiveInner, InteractiveWrapper, TerminalUse};
 use anyhow::Context;
 use async_recursion::async_recursion;
@@ -62,7 +62,9 @@ impl Engine {
         self: Arc<Self>,
         rs: Arc<RequestState>,
         addr: &Addr,
-        spec: &TargetSpec,
+        // The engine's spec, not the driver's: its `retry` is the target's
+        // policy, which the `TargetSpec` a driver sees never carries (I1).
+        spec: &EngineTargetSpec,
         def: &LinkedTargetDef,
         hashin: &str,
         exec_wrapper: Option<InteractiveWrapper>,

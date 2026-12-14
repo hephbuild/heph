@@ -7,9 +7,10 @@ use crate::engine::error::{
     MissingDep, MultiError, RevisionChangedError, ShellNeedsSingleTarget, TargetFailure,
     TargetNotFoundError, UpstreamFailed,
 };
+#[cfg(test)]
+use crate::engine::provider::TargetSpec;
 use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
-    TargetSpec,
 };
 use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
 use crate::engine::request_state::{AddrKey, RequestState};
@@ -1886,8 +1887,9 @@ pub enum OutputMatcher {
 struct ExecuteOptions<'a> {
     hashin: &'a String,
     /// Shared, not borrowed plainly: the memoizer closures below need owned,
-    /// `'static` copies, and an `Arc::clone` is all that costs.
-    spec: &'a Arc<TargetSpec>,
+    /// `'static` copies, and an `Arc::clone` is all that costs. The engine's
+    /// spec, which carries the target's `retry` (I1).
+    spec: &'a Arc<EngineTargetSpec>,
     def: &'a Arc<LinkedTargetDef>,
     force: bool,
     interactive: Option<InteractiveWrapper>,
@@ -4866,7 +4868,7 @@ impl Engine {
                             output_names,
                             &ExecuteOptions {
                                 hashin: &meta.hashin,
-                                spec: &spec.spec,
+                                spec: &spec,
                                 def: &def,
                                 force,
                                 interactive,
@@ -8385,11 +8387,11 @@ impl Engine {
                 None => crate::engine::params::refused(e),
             })?;
 
-            return anyhow::Ok(Arc::new(EngineTargetSpec {
-                spec: Arc::new(spec),
+            return anyhow::Ok(Arc::new(EngineTargetSpec::new(
+                spec,
                 meta,
-                provider: provider.name.clone(),
-            }));
+                provider.name.clone(),
+            )));
         }
 
         // No provider produced a spec. If one cycled, that's the meaningful
