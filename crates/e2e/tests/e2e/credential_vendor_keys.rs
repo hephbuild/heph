@@ -40,7 +40,7 @@ pub(crate) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
 }
 
 /// `heph.<plugin>.<name>(...)`, from a sealed registry holding `auth`'s
-/// functions and the vendor plugins' (`gh`, `aws`, `gcp`, `oci`), with the
+/// functions and the vendor plugins' (`gh`, `aws`, `gcp`, `oci`, `azure`), with the
 /// identity-token providers `gh`'s presenter declares, as the engine
 /// registers them: `heph.auth.oidc("gh.actions")` calls
 /// `heph.gh.actions_id_token` through it (G8).
@@ -71,6 +71,9 @@ pub(crate) fn call_fn(
     registry
         .insert("oci", hplugin_oci::pluginoci::credential::functions("oci"))
         .expect("oci functions");
+    registry
+        .insert("azure", hplugin_azure::functions::functions("azure"))
+        .expect("azure functions");
     let registry = Arc::new(registry);
     slot.seal(&registry);
     let f = registry
@@ -250,6 +253,15 @@ fn golden_keys_for_every_vendor_preset() {
         (
             "git",
             call_fn("gh", "git", vec![list(&["github.com"])], &[]),
+        ),
+        (
+            "azure_workload",
+            call_fn(
+                "azure",
+                "workload",
+                vec![],
+                &[("client_id", s("cid")), ("tenant_id", s("tid"))],
+            ),
         ),
     ];
     let cases = presets
@@ -607,4 +619,7 @@ const GOLDEN_PRESETS: &[(&str, &str)] = &[
     ("github", "ca541aedc018f6d4"),
     ("docker", "2b5d7cd738bd5958"),
     ("git", "c2ac6cd2a87ba66a"),
+    // `heph.auth.azure_workload` until cred/5: moved to `heph.azure.workload`
+    // with the key it had.
+    ("azure_workload", "3a2adb4a93104190"),
 ];

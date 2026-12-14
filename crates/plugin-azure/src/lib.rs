@@ -1,6 +1,7 @@
 //! The azure plugin's remote cache backend: `az://`, `adl://`, `azure://`,
 //! `abfs://` and `abfss://` caches on Azure Blob Storage (and ADLS Gen2), over
-//! the `cache-objstore` kit with object_store's Azure store.
+//! the `cache-objstore` kit with object_store's Azure store; and its BUILD
+//! function, `heph.azure.workload` ([`functions`]).
 //!
 //! What this plugin owns, and core no longer knows:
 //! - the schemes, and which material a credentialed cache takes (`bearer`);
@@ -36,6 +37,8 @@ use object_store::path::Path as ObjPath;
 use object_store::{CredentialProvider, ObjectStoreScheme};
 use std::sync::Arc;
 use url::Url;
+
+pub mod functions;
 
 classified_builder!(AzureBuilder(MicrosoftAzureBuilder) -> MicrosoftAzure, AzureCredential, "Azure");
 
