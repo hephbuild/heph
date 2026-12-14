@@ -17,7 +17,8 @@
 )]
 
 use execrunner::agent::{
-    ExecOutcome, ExecRequest, InFlight, exec_via_agent, serve_for_test, start_via_agent,
+    ExecOutcome, ExecRequest, InFlight, exec_via_agent, exec_via_agent_reply, serve_for_test,
+    start_via_agent,
 };
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _};
@@ -514,6 +515,44 @@ fn await_reply(mut conn: std::os::unix::net::UnixStream) -> ExecOutcome {
     let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
     conn.read_exact(&mut body).expect("reply body");
     ExecOutcome::decode(&body[..]).expect("decode reply")
+}
+
+/// Engine-retry I6 case b under an agent runner: on a failed exit the agent
+/// kills what the target left in its group, confirms the group empty and says
+/// so in its reply; a passing exit is never confirmed (nothing retries it).
+#[test]
+fn agent_failed_exit_confirms_group_empty() {
+    let agent = Agent::start();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pidfile = dir.path().join("bg");
+    let out = capture();
+    let devnull = std::fs::File::open("/dev/null").expect("/dev/null");
+    let req = sh(&format!(
+        "sleep 300 & echo $! > {}; exit 3",
+        pidfile.display()
+    ));
+    let reply = exec_via_agent_reply(
+        &agent.socket,
+        &req,
+        [devnull.as_fd(), out.as_fd(), out.as_fd()],
+    )
+    .expect("exec via agent");
+    assert_eq!(reply.outcome, ExecOutcome::Exited(3));
+    assert!(reply.group_confirmed_empty, "{reply:?}");
+    let bg = wait_for_pid(&pidfile).expect("the background job started");
+    assert!(
+        wait_until_dead(bg, Duration::from_secs(5)),
+        "the leftover job was killed"
+    );
+
+    let reply = exec_via_agent_reply(
+        &agent.socket,
+        &sh("exit 0"),
+        [devnull.as_fd(), out.as_fd(), out.as_fd()],
+    )
+    .expect("exec via agent");
+    assert_eq!(reply.outcome, ExecOutcome::Exited(0));
+    assert!(!reply.group_confirmed_empty, "{reply:?}");
 }
 
 /// Read a pid a target wrote, waiting for the file to appear.

@@ -60,13 +60,22 @@ async fn run_def(
     def: &hplugin::driver::targetdef::TargetDef,
     stdio: RunStdio,
 ) -> (anyhow::Result<ManagedRunResponse>, tempfile::TempDir) {
+    run_def_in(def, stdio, "retry-on-log").await
+}
+
+/// [`run_def`], in request `request_id` (what a runner host owns).
+async fn run_def_in(
+    def: &hplugin::driver::targetdef::TargetDef,
+    stdio: RunStdio,
+    request_id: &str,
+) -> (anyhow::Result<ManagedRunResponse>, tempfile::TempDir) {
     let root = tempfile::tempdir().expect("tempdir");
     let dir = root.path().join("sbx");
     let ws = dir.join("ws");
     let pkg = ws.join("app");
     std::fs::create_dir_all(&pkg).expect("sandbox");
     std::fs::create_dir_all(dir.join("list")).expect("list dir");
-    let request_id = "retry-on-log".to_string();
+    let request_id = request_id.to_string();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut req = RunRequest::new(&request_id, def, &dir);
@@ -233,4 +242,110 @@ async fn failed_exit_kills_the_group() -> anyhow::Result<()> {
         "the background job is gone before the failure is reported"
     );
     Ok(())
+}
+
+/// A runner host that leaves the spec as it is, owning one request. With
+/// `agent_socket` it also says the spawn is an agent client (the session
+/// runner's `SOCK_ENV`), so the spawn is armed with a report file.
+struct PassThrough {
+    request_id: &'static str,
+    agent_socket: Option<PathBuf>,
+}
+
+#[async_trait::async_trait]
+impl hexecrunner::RunnerHost for PassThrough {
+    fn owns(&self, request_id: &str) -> bool {
+        request_id == self.request_id
+    }
+    fn alive(&self) -> bool {
+        true
+    }
+    async fn prepare(
+        &self,
+        _request_id: &str,
+        _addr: &hmodel::htaddr::Addr,
+        mut rewrite: hexecrunner::SpecRewrite,
+        _tty: bool,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hexecrunner::PrepareOutcome> {
+        if let Some(socket) = &self.agent_socket {
+            rewrite.env.push((
+                hexecrunner::agent::SOCK_ENV.into(),
+                socket.clone().into_os_string(),
+            ));
+        }
+        Ok(hexecrunner::PrepareOutcome {
+            rewrite,
+            supplies_environment: false,
+        })
+    }
+}
+
+/// `script` under a runner, with `retry_on_log` matching `flaky`, in request
+/// `request_id` owned by a [`PassThrough`].
+async fn run_under_runner(
+    script: &str,
+    request_id: &'static str,
+    agent_socket: Option<PathBuf>,
+) -> anyhow::Error {
+    hexecrunner::install_host(Arc::new(PassThrough {
+        request_id,
+        agent_socket,
+    }));
+    let def = parse_def(
+        &Driver::new_exec(),
+        HashMap::from([
+            ("run".to_string(), strs(&["/bin/sh", "-c", script])),
+            ("retry_on_log".to_string(), strs(&["flaky"])),
+            (
+                "runner".to_string(),
+                Value::String("//tools:runner".to_string()),
+            ),
+        ]),
+    )
+    .await
+    .expect("parse");
+    let (result, _root) = run_def_in(&def, RunStdio::Captured, request_id).await;
+    failure(result, "exit 3 fails")
+}
+
+/// I6 case b: under a runner that reports nothing, a matching failure is not
+/// marked retryable but `StillRunning`, naming the pattern.
+#[tokio::test]
+async fn retry_on_log_under_a_runner_without_confirmation_is_still_running() {
+    let err = run_under_runner("echo flaky; exit 3", "retry-on-log-runner", None).await;
+    assert!(retryable(&err).is_none(), "{err:#}");
+    let mark = hplugin::error::still_running(&err).expect("marked still running");
+    assert!(mark.detail.contains("`flaky`"), "{}", mark.detail);
+
+    // An agent runner whose client wrote nothing: not confirmed either.
+    let sock = tempfile::tempdir().expect("tempdir");
+    let err = run_under_runner(
+        "echo flaky; exit 3",
+        "retry-on-log-agent-silent",
+        Some(sock.path().join("a.sock")),
+    )
+    .await;
+    assert!(retryable(&err).is_none(), "{err:#}");
+    assert!(hplugin::error::still_running(&err).is_some(), "{err:#}");
+}
+
+/// Under an agent runner whose client reports the group confirmed empty, a
+/// matching failure is retryable. The script stands in for the client: it
+/// writes the verdict where the report variable says.
+#[tokio::test]
+async fn retry_on_log_under_an_agent_that_confirms_is_retryable() {
+    let sock = tempfile::tempdir().expect("tempdir");
+    let err = run_under_runner(
+        &format!(
+            "echo flaky; printf 'group-empty\\n' > \"${}\"; exit 3",
+            hexecrunner::agent::REPORT_ENV
+        ),
+        "retry-on-log-agent-confirms",
+        Some(sock.path().join("a.sock")),
+    )
+    .await;
+    let mark = retryable(&err).expect("marked retryable");
+    assert_eq!(mark.kind, RetryableKind::LogMatch);
+    assert!(hplugin::error::still_running(&err).is_none(), "{err:#}");
 }

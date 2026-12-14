@@ -590,6 +590,19 @@ agent's group reaches it: before this, a target that ignored its cancel (a hung
 `vitest` and its workers) and timed out just before heph exited was left
 running, reparented to init, after the build.
 
+On a **failed exit** the agent also `SIGKILL`s what the target left in its
+group, reaps what it adopted, and reports in its reply whether the group is
+confirmed empty (one byte inside the outcome's frame; an older agent's reply
+lacks it and reads as not confirmed). The client writes that verdict to the
+file `HEPH_RUNNER_REPORT` names — a per-spawn path in the socket's private
+directory, set on the client's environment after the runner prepared the
+spec, stripped by the client and again by the agent, so it reaches no target
+and no hash. `exec` reads it to decide whether a `retry_on_log` match may be
+retried (engine-retry I6): unconfirmed, the failure is final and marked
+`still_running`. Under any non-agent runner nothing reports on the target's
+processes (a container or a remote host is out of the local group's reach),
+so such a match is never retried.
+
 ## Plugins
 
 A driver in a **cdylib** plugin runs its target under a runner the same way a

@@ -627,9 +627,13 @@ pub async fn spawn_io_with_path(
     // build target's `--shell`, on the driver's own PTY.
     let tty = spec.ctty;
     prepare(runner, &mut spec, path, tty, ctoken).await?;
+    // Only after `prepare`: the runner is what made this an agent client, and
+    // the path is per spawn, so it is on no spec a runner or a hash sees.
+    let agent_report = agent::AgentReport::arm(&mut spec.env).map(Arc::new);
     let spawned_as = SpawnedAs {
         program: spec.program.clone(),
         cwd: spec.cwd.clone(),
+        agent_report,
     };
     Ok((proc_exec::spawn(spec), spawned_as))
 }
@@ -639,6 +643,11 @@ pub async fn spawn_io_with_path(
 pub struct SpawnedAs {
     pub program: PathBuf,
     pub cwd: PathBuf,
+    /// Under an agent runner, where its client leaves the agent's verdict on
+    /// the target's process group, readable once the client is reaped
+    /// ([`agent::AgentReport`]). `None` for every other spawn, and for a
+    /// foreground one.
+    pub agent_report: Option<Arc<agent::AgentReport>>,
 }
 
 #[cfg(test)]

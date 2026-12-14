@@ -3275,8 +3275,12 @@ impl Driver {
                 && let Some(index) = scan.finish()
             {
                 let pattern = scan.patterns().source(index).to_string();
-                failed =
-                    mark_log_match(failed, pattern, pgid, def.runner.is_some(), &addr_str).await;
+                let witness = match (&def.runner, &spawned_as.agent_report) {
+                    (None, _) => GroupWitness::Local,
+                    (Some(_), Some(report)) => GroupWitness::Agent(report),
+                    (Some(_), None) => GroupWitness::Runner,
+                };
+                failed = mark_log_match(failed, pattern, pgid, witness, &addr_str).await;
             }
             let log = if writes_log {
                 log_response(&output_log_path)?.artifacts
@@ -3299,35 +3303,66 @@ impl Driver {
 /// started is still running (I6 case b): what is left of the group `pgid` is
 /// `SIGKILL`ed and the group is confirmed empty first, because the engine
 /// releases the execute lock before the next attempt, and another run may
-/// take it. Unconfirmed, the failure stays final and says why in a warning.
+/// take it. Unconfirmed, the failure stays final, marked
+/// [`StillRunning`](hplugin::error::StillRunning) with the pattern and why, so
+/// the engine reports `still_running` rather than `not_retryable`.
 ///
-/// Under a runner the target may not be in `pgid` at all: an agent runner's
-/// lives in the agent's own group, out of this process's reach. Until the
-/// agent reports its group empty, such a failure is never marked.
+/// Under a runner the target may not be in `pgid` at all, which is then only
+/// the group of the process this driver spawned in its place: what
+/// [`GroupWitness`] says. `pgid` is killed either way, since this process
+/// spawned it; its being empty confirms nothing on its own under a runner.
 async fn mark_log_match(
     failed: anyhow::Error,
     pattern: String,
     pgid: i32,
-    under_runner: bool,
+    witness: GroupWitness<'_>,
     addr: &str,
 ) -> anyhow::Error {
-    let group_gone = tokio::task::spawn_blocking(move || {
+    let local_gone = tokio::task::spawn_blocking(move || {
         hproc::process_supervisor::kill_group_until_empty(pgid, LEFTOVER_KILL_WITHIN)
     })
     .await
     .unwrap_or(false);
-    if group_gone && !under_runner {
+    let unconfirmed = match witness {
+        GroupWitness::Local if local_gone => None,
+        GroupWitness::Local => Some(format!(
+            "the run's process group was not empty {}s after SIGKILL",
+            LEFTOVER_KILL_WITHIN.as_secs()
+        )),
+        GroupWitness::Agent(report) if local_gone && report.group_confirmed_empty() => None,
+        GroupWitness::Agent(_) => {
+            Some("the runner's agent did not confirm the target's process group empty".to_string())
+        }
+        GroupWitness::Runner => Some(
+            "the runner does not report whether the target's processes have exited".to_string(),
+        ),
+    };
+    let Some(why) = unconfirmed else {
         return hplugin::error::Retryable::new(hplugin::error::RetryableKind::LogMatch, pattern)
             .mark(failed);
-    }
+    };
     tracing::warn!(
         addr,
         pattern = pattern.as_str(),
-        under_runner,
+        why = why.as_str(),
         "the output matched `retry_on_log`, but heph could not confirm that every process the \
          run started has exited, so the failure is not retried"
     );
-    failed
+    hplugin::error::StillRunning::new(format!("`retry_on_log` matched `{pattern}`, but {why}"))
+        .mark(failed)
+}
+
+/// Who can confirm that nothing a failed run started is still running
+/// (engine-retry I6 case b).
+enum GroupWitness<'a> {
+    /// No runner: the target leads the group this driver spawned it into.
+    Local,
+    /// An agent runner: the target's group is the agent's, and the agent's
+    /// client reports whether the agent confirmed it empty.
+    Agent(&'a hexecrunner::agent::AgentReport),
+    /// Any other runner. Its target may live where no group of this process
+    /// reaches (a container, another host), and nothing reports on it.
+    Runner,
 }
 
 /// A run's response: its one `log.txt` artifact.

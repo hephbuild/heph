@@ -62,8 +62,8 @@ use std::sync::Arc;
 
 /// Environment variable carrying the agent socket path to the client.
 ///
-/// One of exactly two control values that ride the environment, with
-/// [`PATH_SUFFIX_ENV`]. Everything else — cwd, the ctty flag, argv — travels in
+/// One of exactly three control values that ride the environment, with
+/// [`PATH_SUFFIX_ENV`] and [`REPORT_ENV`]. Everything else — cwd, the ctty flag, argv — travels in
 /// the request frame, so the agent's strip is exact keys rather than a prefix
 /// scan. A prefix scan would silently rob a target of a legitimately-named
 /// variable, and the target's environment would then differ from the one its
@@ -80,6 +80,24 @@ pub const SOCK_ENV: &str = "HEPH_RUNNER_SOCK";
 /// after the runner has prepared the spec, and the environment is the one part
 /// of the spec that reaches the client unchanged.
 pub const PATH_SUFFIX_ENV: &str = "HEPH_RUNNER_PATH_SUFFIX";
+
+/// Environment variable naming the file the client writes the agent's verdict
+/// on the target's process group to ([`AgentReport`]).
+///
+/// Set by the spawning side ([`crate::spawn_io_with_path`]) on the client's own
+/// environment, after the runner prepared the spec: a per-spawn path, so it
+/// must reach no hash and no target. The client strips it from the request and
+/// the agent strips it again, as it does [`SOCK_ENV`].
+pub const REPORT_ENV: &str = "HEPH_RUNNER_REPORT";
+
+/// What the client writes to [`REPORT_ENV`]'s file when the agent confirmed
+/// the target's group empty. Anything else — an empty file, no file, other
+/// bytes — is "not confirmed".
+const REPORT_GROUP_EMPTY: &[u8] = b"group-empty\n";
+
+/// How long a failed target's leftover group gets to die once `SIGKILL`ed
+/// before the agent reports it not confirmed empty.
+const LEFTOVER_KILL_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The `heph __runner-agent` subcommand name.
 pub const AGENT_SUBCOMMAND: &str = "__runner-agent";
@@ -115,6 +133,103 @@ pub enum ExecOutcome {
     Signaled(i32),
     /// The agent could not run it at all.
     Failed(String),
+}
+
+/// The agent's whole answer to one request: how the target ended, and whether
+/// the agent then confirmed that nothing it started is still running.
+///
+/// On the wire the confirmation is one byte **inside** the outcome's frame,
+/// after the outcome. Additive both ways: an older client decodes the outcome
+/// from the front of the body and never looks past it, and an older agent's
+/// body simply ends there, which reads as not confirmed. A byte after the
+/// frame instead would hang a newer client on an older agent, which keeps its
+/// end of the socket open until the client closes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecReply {
+    pub outcome: ExecOutcome,
+    /// The target exited non-zero (or of a signal), and the agent then
+    /// `SIGKILL`ed what was left of its process group, reaped what it could
+    /// and saw the group gone. False in every other case, including an agent
+    /// that predates the report.
+    pub group_confirmed_empty: bool,
+}
+
+impl ExecReply {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.outcome.encode();
+        out.push(u8::from(self.group_confirmed_empty));
+        out
+    }
+
+    /// The outcome, then the confirmation byte if there is one: a body that
+    /// ends after the outcome is an older agent's, not confirmed.
+    pub fn decode(body: &[u8]) -> std::io::Result<Self> {
+        let mut r = body;
+        let outcome = ExecOutcome::decode(&mut r)?;
+        Ok(Self {
+            outcome,
+            group_confirmed_empty: r.first() == Some(&1),
+        })
+    }
+}
+
+/// Where a client under an agent runner leaves what the agent said about the
+/// target's process group, for the driver that spawned the client to read
+/// once it is reaped (engine-retry I6 case b).
+///
+/// Created empty, exclusively, next to the agent's socket (a directory private
+/// to this user) when the spawn is armed, and removed when this is dropped.
+/// Empty, absent or anything but the confirmation reads as not confirmed, so
+/// an older client that never writes it fails safe.
+#[derive(Debug)]
+pub struct AgentReport {
+    path: tempfile::TempPath,
+}
+
+impl AgentReport {
+    /// Arm a spawn the runner turned into an agent client (its environment
+    /// carries [`SOCK_ENV`]): create the report file and name it in `env` under
+    /// [`REPORT_ENV`]. `None`, with `env` untouched, for any other spawn, or
+    /// when the file cannot be created — the report is only ever a reason to
+    /// retry, so its absence costs a retry, never the run.
+    pub(crate) fn arm(env: &mut Vec<(OsString, OsString)>) -> Option<Self> {
+        let socket = env.iter().find(|(k, _)| k == SOCK_ENV).map(|(_, v)| v)?;
+        let dir = Path::new(socket).parent()?;
+        let file = match tempfile::Builder::new().prefix("report-").tempfile_in(dir) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::debug!(dir = %dir.display(), error = %e, "exec-runner: cannot create the agent report file; the group will read as not confirmed");
+                return None;
+            }
+        };
+        let path = file.into_temp_path();
+        env.retain(|(k, _)| k != REPORT_ENV);
+        env.push((OsString::from(REPORT_ENV), path.as_os_str().to_owned()));
+        Some(Self { path })
+    }
+
+    /// Whether the agent confirmed the target's process group empty. Read once
+    /// the client is reaped; before that it is "not confirmed" at best.
+    pub fn group_confirmed_empty(&self) -> bool {
+        std::fs::read(&self.path).is_ok_and(|b| b == REPORT_GROUP_EMPTY)
+    }
+
+    /// The file's path: what the client writes to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// The client's half of the report: write the agent's verdict where
+/// [`REPORT_ENV`] says. Best effort — a write that fails leaves the file
+/// empty, which reads as not confirmed. Nothing is written for an unconfirmed
+/// group, which reads the same.
+fn write_report(path: Option<OsString>, reply: &ExecReply) {
+    if let Some(path) = path
+        && reply.group_confirmed_empty
+    {
+        _ = std::fs::write(path, REPORT_GROUP_EMPTY);
+    }
 }
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
@@ -357,7 +472,7 @@ fn client_request(argv: Vec<OsString>) -> anyhow::Result<ExecRequest> {
         .next()
         .ok_or_else(|| anyhow::anyhow!("{CLIENT_SUBCOMMAND}: no program after `--`"))?;
     let env = std::env::vars_os()
-        .filter(|(k, _)| k != SOCK_ENV)
+        .filter(|(k, _)| k != SOCK_ENV && k != REPORT_ENV)
         .collect::<Vec<_>>();
     Ok(ExecRequest {
         program: PathBuf::from(program),
@@ -377,7 +492,11 @@ fn client_request(argv: Vec<OsString>) -> anyhow::Result<ExecRequest> {
 /// `args()`).
 pub fn client_main(argv_after_sep: Vec<OsString>) -> ! {
     match client_run(argv_after_sep) {
-        Ok(outcome) => finish(outcome),
+        Ok(reply) => {
+            // Before exiting: the driver reads it once this process is reaped.
+            write_report(std::env::var_os(REPORT_ENV), &reply);
+            finish(reply.outcome)
+        }
         Err(e) => {
             eprintln!("heph {CLIENT_SUBCOMMAND}: {e:#}");
             std::process::exit(126);
@@ -445,7 +564,7 @@ fn forward_terminal_signals(sock: &UnixStream) {
     }
 }
 
-fn client_run(argv_after_sep: Vec<OsString>) -> anyhow::Result<ExecOutcome> {
+fn client_run(argv_after_sep: Vec<OsString>) -> anyhow::Result<ExecReply> {
     let sock_path = std::env::var_os(SOCK_ENV).ok_or_else(|| {
         anyhow::anyhow!(
             "{SOCK_ENV} is not set. `heph {CLIENT_SUBCOMMAND}` is an internal subcommand heph \
@@ -475,6 +594,15 @@ pub fn exec_via_agent(
     req: &ExecRequest,
     fds: [BorrowedFd<'_>; 3],
 ) -> anyhow::Result<ExecOutcome> {
+    Ok(exec_via_agent_reply(socket, req, fds)?.outcome)
+}
+
+/// [`exec_via_agent`], with the agent's whole [`ExecReply`].
+pub fn exec_via_agent_reply(
+    socket: &Path,
+    req: &ExecRequest,
+    fds: [BorrowedFd<'_>; 3],
+) -> anyhow::Result<ExecReply> {
     exec_via_agent_inner(socket, req, fds, false)
 }
 
@@ -487,7 +615,7 @@ fn exec_via_agent_inner(
     req: &ExecRequest,
     fds: [BorrowedFd<'_>; 3],
     relay_signals: bool,
-) -> anyhow::Result<ExecOutcome> {
+) -> anyhow::Result<ExecReply> {
     let mut sock = start_via_agent(socket, req, fds)?;
     if relay_signals {
         forward_terminal_signals(&sock);
@@ -498,7 +626,7 @@ fn exec_via_agent_inner(
              fate is unknown."
         )
     })?;
-    Ok(ExecOutcome::decode(&body[..])?)
+    Ok(ExecReply::decode(&body)?)
 }
 
 /// The request half of [`exec_via_agent`]: connect, hand over the descriptors,
@@ -889,11 +1017,14 @@ fn raise_fd_limit() {
 
 async fn handle_conn(conn: UnixStream, fds: [OwnedFd; 3], in_flight: Arc<InFlight>) {
     let mut conn = conn;
-    let outcome = match run_one(&mut conn, fds, &in_flight).await {
-        Ok(o) => o,
-        Err(e) => ExecOutcome::Failed(format!("{e:#}")),
+    let reply = match run_one(&mut conn, fds, &in_flight).await {
+        Ok(r) => r,
+        Err(e) => ExecReply {
+            outcome: ExecOutcome::Failed(format!("{e:#}")),
+            group_confirmed_empty: false,
+        },
     };
-    if let Err(e) = write_frame(&mut conn, &outcome.encode()) {
+    if let Err(e) = write_frame(&mut conn, &reply.encode()) {
         tracing::warn!(error = %e, "exec-runner agent: could not report the outcome");
     }
 }
@@ -912,7 +1043,9 @@ async fn handle_conn(conn: UnixStream, fds: [OwnedFd; 3], in_flight: Arc<InFligh
 /// list both sides legitimately contribute to — the target's entries (its
 /// tools, then anything it declared) lead, the environment's follow; and
 /// [`PATH_SUFFIX_ENV`], what heph supplies, which goes behind both.
+/// [`REPORT_ENV`] is the client's alone and reaches no target.
 fn agent_environment(request: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    let control = |k: &OsString| k == SOCK_ENV || k == PATH_SUFFIX_ENV || k == REPORT_ENV;
     let find = |key: &str| {
         request
             .iter()
@@ -923,12 +1056,12 @@ fn agent_environment(request: Vec<(OsString, OsString)>) -> Vec<(OsString, OsStr
     let suffix = find(PATH_SUFFIX_ENV);
 
     let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
-        .filter(|(k, _)| k != SOCK_ENV && k != PATH_SUFFIX_ENV && k != "PATH")
+        .filter(|(k, _)| !control(k) && k != "PATH")
         .collect();
     let runner_path = std::env::var_os("PATH");
 
     for (k, v) in request {
-        if k == "PATH" || k == SOCK_ENV || k == PATH_SUFFIX_ENV {
+        if k == "PATH" || control(&k) {
             continue;
         }
         match env.iter_mut().find(|(existing, _)| *existing == k) {
@@ -947,7 +1080,7 @@ async fn run_one(
     conn: &mut UnixStream,
     fds: [OwnedFd; 3],
     in_flight: &Arc<InFlight>,
-) -> anyhow::Result<ExecOutcome> {
+) -> anyhow::Result<ExecReply> {
     let body = read_frame(conn).map_err(|e| anyhow::anyhow!("read exec request: {e}"))?;
     let req = ExecRequest::decode(&body[..]).map_err(|e| anyhow::anyhow!("decode request: {e}"))?;
 
@@ -1052,11 +1185,34 @@ async fn run_one(
             if relayed.load(std::sync::atomic::Ordering::Acquire) {
                 killpg(pgid, libc::SIGKILL);
             }
-            match status {
-                Ok(Ok(st)) => Ok(outcome_of(st)),
-                Ok(Err(e)) => Ok(ExecOutcome::Failed(format!("wait for target: {e}"))),
-                Err(e) => Ok(ExecOutcome::Failed(format!("target wait task: {e}"))),
-            }
+            let outcome = match status {
+                Ok(Ok(st)) => outcome_of(st),
+                Ok(Err(e)) => ExecOutcome::Failed(format!("wait for target: {e}")),
+                Err(e) => ExecOutcome::Failed(format!("target wait task: {e}")),
+            };
+            // A failed exit may be retried, and only once nothing it started
+            // is still running (engine-retry I6 case b). The group is this
+            // agent's, out of the driver's reach, so the agent kills what is
+            // left of it, reaps what it adopted and reports the group gone.
+            // On every failed exit: the agent does not know which the driver
+            // will mark.
+            let group_confirmed_empty = match outcome {
+                ExecOutcome::Exited(0) | ExecOutcome::Failed(_) => false,
+                ExecOutcome::Exited(_) | ExecOutcome::Signaled(_) => {
+                    tokio::task::spawn_blocking(move || {
+                        hproc::process_supervisor::kill_group_until_empty(
+                            pgid,
+                            LEFTOVER_KILL_WITHIN,
+                        )
+                    })
+                    .await
+                    .unwrap_or(false)
+                }
+            };
+            Ok(ExecReply {
+                outcome,
+                group_confirmed_empty,
+            })
         }
         _ = eof => {
             // `proc_exec`'s own cancel, so a cancelled agent target dies the
@@ -1076,10 +1232,15 @@ async fn run_one(
                 }
             };
             killpg(pgid, libc::SIGKILL);
-            match status {
-                Ok(Ok(st)) => Ok(outcome_of(st)),
-                _ => Ok(ExecOutcome::Signaled(libc::SIGKILL)),
-            }
+            let outcome = match status {
+                Ok(Ok(st)) => outcome_of(st),
+                _ => ExecOutcome::Signaled(libc::SIGKILL),
+            };
+            // A cancelled run is never retried, and its client is gone.
+            Ok(ExecReply {
+                outcome,
+                group_confirmed_empty: false,
+            })
         }
     }
 }
@@ -1165,6 +1326,79 @@ mod tests {
         }
     }
 
+    /// An older agent's reply is the outcome alone: it reads as not
+    /// confirmed. And a newer agent's reply still decodes for an older client,
+    /// which reads the outcome from the front of the body.
+    #[test]
+    fn an_old_agents_reply_is_not_confirmed() {
+        for outcome in [
+            ExecOutcome::Exited(3),
+            ExecOutcome::Signaled(9),
+            ExecOutcome::Failed("nope".to_string()),
+        ] {
+            let old = ExecReply::decode(&outcome.encode()).expect("decode");
+            assert_eq!(old.outcome, outcome);
+            assert!(!old.group_confirmed_empty, "{outcome:?}");
+
+            let new = ExecReply {
+                outcome: outcome.clone(),
+                group_confirmed_empty: true,
+            };
+            let body = new.encode();
+            assert_eq!(ExecReply::decode(&body).expect("decode"), new);
+            assert_eq!(ExecOutcome::decode(&body[..]).expect("old client"), outcome);
+        }
+    }
+
+    /// The report file: armed only for an agent client, named under
+    /// `REPORT_ENV`, "not confirmed" until the client writes the verdict, and
+    /// removed when the spawn's report is dropped.
+    #[test]
+    fn the_report_reads_what_the_client_wrote() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut plain = vec![(OsString::from(REPORT_ENV), OsString::from("mine"))];
+        assert!(AgentReport::arm(&mut plain).is_none());
+        assert_eq!(plain.len(), 1, "a non-agent spawn's env is untouched");
+
+        let mut env = vec![(
+            OsString::from(SOCK_ENV),
+            dir.path().join("a.sock").into_os_string(),
+        )];
+        let report = AgentReport::arm(&mut env).expect("armed");
+        let named: Vec<_> = env.iter().filter(|(k, _)| k == REPORT_ENV).collect();
+        assert_eq!(named.len(), 1);
+        assert_eq!(Path::new(&named[0].1), report.path());
+        assert!(!report.group_confirmed_empty(), "nothing written yet");
+
+        let unconfirmed = ExecReply {
+            outcome: ExecOutcome::Exited(3),
+            group_confirmed_empty: false,
+        };
+        write_report(Some(named[0].1.clone()), &unconfirmed);
+        assert!(!report.group_confirmed_empty());
+        let confirmed = ExecReply {
+            group_confirmed_empty: true,
+            ..unconfirmed
+        };
+        write_report(Some(named[0].1.clone()), &confirmed);
+        assert!(report.group_confirmed_empty());
+
+        let path = report.path().to_path_buf();
+        drop(report);
+        assert!(!path.exists(), "removed with the report");
+    }
+
+    /// The report variable is the client's alone: the agent never passes it
+    /// on to a target.
+    #[test]
+    fn the_agent_strips_the_report_variable() {
+        let env = agent_environment(vec![(
+            OsString::from(REPORT_ENV),
+            OsString::from("/tmp/heph-0/report-x"),
+        )]);
+        assert!(!env.iter().any(|(k, _)| k == REPORT_ENV));
+    }
+
     #[test]
     fn a_corrupt_length_is_rejected_rather_than_allocated() {
         let mut bytes = (MAX_FRAME + 1).to_le_bytes().to_vec();
@@ -1187,10 +1421,15 @@ mod tests {
     fn the_client_strips_the_socket_variable() {
         // SAFETY: single-threaded test.
         unsafe { std::env::set_var(SOCK_ENV, "/tmp/whatever.sock") };
+        // SAFETY: as above.
+        unsafe { std::env::set_var(REPORT_ENV, "/tmp/whatever-report") };
         let r = client_request(vec![OsString::from("/bin/true")]).expect("request");
         assert!(!r.env.iter().any(|(k, _)| k == SOCK_ENV));
+        assert!(!r.env.iter().any(|(k, _)| k == REPORT_ENV));
         // SAFETY: as above.
         unsafe { std::env::remove_var(SOCK_ENV) };
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(REPORT_ENV) };
     }
 
     fn path_of(env: &[(OsString, OsString)]) -> Option<OsString> {
