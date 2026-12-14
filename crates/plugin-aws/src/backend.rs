@@ -83,10 +83,12 @@ pub fn https_hosts() -> Vec<HttpsHost> {
     vec![
         HttpsHost {
             suffix: "amazonaws.com".to_owned(),
+            // Virtual-hosted first: a bucket named `s3…` would match the
+            // path style's `s3*` too, and lose its name to the path.
             rewrites: vec![
-                rewrite("s3*", "s3://{first}/{rest}", false),
                 rewrite("{bucket}.s3.*", "s3://{bucket}/{path}", false),
                 rewrite("{bucket}.s3-*", "s3://{bucket}/{path}", false),
+                rewrite("s3*", "s3://{first}/{rest}", false),
             ],
         },
         HttpsHost {
