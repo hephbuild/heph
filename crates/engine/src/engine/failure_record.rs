@@ -2406,6 +2406,7 @@ mod tests {
                         hplugin::error::RetryableKind::HttpStatus,
                         detail(i),
                     )),
+                    still_running: None,
                     duration_ms: 10,
                     backoff_ms: 5,
                     queue_wait_ms: 1,

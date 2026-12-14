@@ -93,10 +93,7 @@ impl Engine {
         }
 
         hcore::hmemoizer::set_phase("execute:inputs_result_exec");
-        let deps_result = self
-            .clone()
-            .inputs_result_exec(rs.clone(), &def.inputs)
-            .await?;
+        let dep_results = self.clone().inputs_results(rs.clone(), &def.inputs).await?;
 
         // What every attempt shares, resolved once: which scratch slots and
         // credentials the target names, and the deferred values' bytes. What
@@ -181,9 +178,11 @@ impl Engine {
         }
         // What a `--fail-fast` stop finds running, until the run ends.
         let _open = rs.open_execute(&addr_str);
-        // Moved into the attempt that is known to be the last, cloned for
-        // any other.
-        let mut inputs = Some(deps_result);
+        // Each attempt builds its inputs from the deps' results, which are
+        // kept (a count each) while another attempt may follow, and dropped
+        // with the attempt known to be the last. The wrapper is moved into
+        // that one, cloned for any other.
+        let mut dep_results = Some(dep_results);
         let mut wrapper = exec_wrapper;
         // A retried run's live log, from one attempt to the next (D9).
         let mut live_log: Option<(
@@ -240,18 +239,29 @@ impl Engine {
                     },
                 )
                 .stage(Boundary::ResolveDeferred, addr)?;
-                // The attempt's inputs and wrapper: moved into the last one,
-                // cloned while another may follow. Before the first failure
-                // the policy is unknown, so any declaration keeps a copy.
+                // The attempt's inputs, built afresh: a first-try pass copies
+                // nothing for a retry it never makes. The deps' results and
+                // the wrapper are kept while another attempt may follow.
+                // Before the first failure the policy is unknown, so any
+                // declaration keeps them.
                 let keep = may_retry
                     && retry.policy.is_none_or(|p| {
                         retry.attempts.len().saturating_add(1)
                             < usize::try_from(p.max_attempts()).unwrap_or(usize::MAX)
                     });
-                let (deps_result, exec_wrapper) = if keep {
-                    (inputs.clone().unwrap_or_default(), wrapper.clone())
+                let Some(results) = dep_results.as_deref() else {
+                    anyhow::bail!(
+                        "bug: {addr}'s attempt {} has no inputs: an earlier attempt was taken \
+                         for the last",
+                        retry.attempts.len().saturating_add(1)
+                    );
+                };
+                let deps_result = run_inputs(&def.inputs, results);
+                let exec_wrapper = if keep {
+                    wrapper.clone()
                 } else {
-                    (inputs.take().unwrap_or_default(), wrapper.take())
+                    dep_results = None;
+                    wrapper.take()
                 };
                 let mut reservation = Some(reservation);
                 // Where this attempt starts in the run's log (D9).
@@ -400,10 +410,20 @@ impl Engine {
                     let failed =
                         failed_attempt(err, stop_decided, rs.ctoken(), mark.as_ref(), shell);
                     // Every attempt is recorded once one failed
-                    // retryably, so "attempt n of M" counts them all.
-                    if mark.is_some() || failed.still_running || !retry.attempts.is_empty() {
+                    // retryably, or would have, so "attempt n of M" counts
+                    // them all.
+                    if mark.is_some()
+                        || failed.still_running
+                        || failed.abandoned
+                        || !retry.attempts.is_empty()
+                    {
                         retry.attempts.push(AttemptRecord {
                             retryable: mark.clone(),
+                            still_running: failed
+                                .still_running
+                                .then(|| hplugin::error::still_running(err))
+                                .flatten()
+                                .map(|s| s.detail.clone()),
                             duration_ms: elapsed_ms(attempt_started),
                             backoff_ms: 0,
                             queue_wait_ms: queued_ms,
@@ -432,6 +452,11 @@ impl Engine {
                         error = %format_args!("{err:#}"),
                         "attempt failed retryably; running it again"
                     );
+                    // The run is over: its cpu and memory go back first, in
+                    // reverse acquisition order, so neither the log's end nor
+                    // a reclaim queued behind other removals holds them. The
+                    // execute lock stays held through the reclaim (I2).
+                    drop(reservation.take());
                     if let Some((log, guard)) = live {
                         let header = retry
                             .attempts
@@ -723,8 +748,21 @@ impl Engine {
                     Ok(Some((artifacts, host_paths, teardown, sandbox_guards, live_log, streamed))) => {
                         // Nothing for a first-try pass: no allocation.
                         let retry = (!retry.attempts.is_empty()).then(|| {
+                            // A cached pass's log is its entry's, which holds
+                            // the passing attempt alone, from its start: the
+                            // live file the earlier offsets point into is
+                            // unlinked once the entry is written (D9).
+                            let log_offset = if def.target.cache.enabled {
+                                for earlier in &mut retry.attempts {
+                                    earlier.log_offset = None;
+                                }
+                                log_offset.map(|_| 0)
+                            } else {
+                                log_offset
+                            };
                             retry.attempts.push(AttemptRecord {
                                 retryable: None,
+                                still_running: None,
                                 duration_ms,
                                 backoff_ms: 0,
                                 queue_wait_ms: queued_ms,
@@ -938,6 +976,51 @@ impl Engine {
         let run = crate::engine::run_log::fail_on_write_error(log, run);
         (run, file)
     }
+}
+
+/// A run's inputs from its inputs' results ([`Engine::inputs_results`],
+/// one per input, in order): each result's artifacts as `Dep`, then its
+/// support artifacts as `Support`.
+fn run_inputs(
+    inputs: &[LinkedTargetDefInput],
+    results: &[Arc<crate::engine::result::EResult>],
+) -> Vec<RunInput> {
+    let len = results
+        .iter()
+        .map(|r| r.artifacts.len().saturating_add(r.support_artifacts.len()))
+        .sum();
+    let mut run_inputs = Vec::with_capacity(len);
+    for (input, res) in inputs.iter().zip(results) {
+        let dep_inputs = res.artifacts.iter().map(|art| RunInput {
+            artifact: InputArtifact {
+                r#type: Type::Dep,
+                origin_id: input.origin_id.clone(),
+                content: Arc::clone(art),
+            },
+            origin_id: input.origin_id.clone(),
+            source_addr: input.target.addr.clone(),
+            filters: input.filters.clone(),
+            annotations: input.annotations.clone(),
+        });
+        // Support artifacts share the dep's origin_id/source_addr/
+        // annotations but are routed as Type::Support so the managed
+        // bridge materializes them into the sandbox without a list
+        // file. Filters don't apply — support files are an all-or-
+        // nothing per-dep set.
+        let support_inputs = res.support_artifacts.iter().map(|art| RunInput {
+            artifact: InputArtifact {
+                r#type: Type::Support,
+                origin_id: input.origin_id.clone(),
+                content: Arc::clone(art),
+            },
+            origin_id: input.origin_id.clone(),
+            source_addr: input.target.addr.clone(),
+            filters: vec![],
+            annotations: input.annotations.clone(),
+        });
+        run_inputs.extend(dep_inputs.chain(support_inputs));
+    }
+    run_inputs
 }
 
 /// The log a run returned as `a`, if `a` holds one heph reads.
@@ -1374,6 +1457,19 @@ impl Engine {
         rc: Arc<RequestState>,
         inputs: &[LinkedTargetDefInput],
     ) -> anyhow::Result<Vec<RunInput>> {
+        let results = self.inputs_results(rc, inputs).await?;
+        Ok(run_inputs(inputs, &results))
+    }
+
+    /// Each input's result, in `inputs`' order, its tool outputs checked:
+    /// what [`run_inputs`] builds a run's inputs from. Held by a retried
+    /// run instead of a copy of its inputs, so a first-try pass copies
+    /// nothing and a retry builds its own.
+    async fn inputs_results(
+        self: Arc<Self>,
+        rc: Arc<RequestState>,
+        inputs: &[LinkedTargetDefInput],
+    ) -> anyhow::Result<Vec<Arc<crate::engine::result::EResult>>> {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
@@ -1394,40 +1490,11 @@ impl Engine {
                     })
                     .await?;
                 }
-                let dep_inputs = res.artifacts.iter().map(|art| RunInput {
-                    artifact: InputArtifact {
-                        r#type: Type::Dep,
-                        origin_id: input.origin_id.clone(),
-                        content: Arc::clone(art),
-                    },
-                    origin_id: input.origin_id.clone(),
-                    source_addr: input.target.addr.clone(),
-                    filters: input.filters.clone(),
-                    annotations: input.annotations.clone(),
-                });
-                // Support artifacts share the dep's origin_id/source_addr/
-                // annotations but are routed as Type::Support so the managed
-                // bridge materializes them into the sandbox without a list
-                // file. Filters don't apply — support files are an all-or-
-                // nothing per-dep set.
-                let support_inputs = res.support_artifacts.iter().map(|art| RunInput {
-                    artifact: InputArtifact {
-                        r#type: Type::Support,
-                        origin_id: input.origin_id.clone(),
-                        content: Arc::clone(art),
-                    },
-                    origin_id: input.origin_id.clone(),
-                    source_addr: input.target.addr.clone(),
-                    filters: vec![],
-                    annotations: input.annotations.clone(),
-                });
-                let run_inputs: Vec<RunInput> = dep_inputs.chain(support_inputs).collect();
-                anyhow::Ok(run_inputs)
+                anyhow::Ok(res)
             })
         });
 
-        let results = crate::engine::fanout::join_all_failable(futs, fail_fast).await?;
-        Ok(results.into_iter().flatten().collect())
+        crate::engine::fanout::join_all_failable(futs, fail_fast).await
     }
 
     /// Everything a run takes before its sandbox exists, in the one order

@@ -600,6 +600,16 @@ async fn reclaim_finishes_before_unlock() -> anyhow::Result<()> {
     )
     .await;
     assert_eq!(faults.runs(), 1);
+    // The attempt's cpu went back before its removal was queued: a reclaim
+    // waiting behind the gate holds none.
+    racing(
+        "a",
+        &mut run_a,
+        snapshot_until(&a, "a's cpu back while its removal is held", |s| {
+            held(s, PoolName::CPU) == 0 && s.main.removals_pending == 1
+        }),
+    )
+    .await;
     let held_until = Instant::now() + Duration::from_secs(1);
     while Instant::now() < held_until {
         assert!(

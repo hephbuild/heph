@@ -64,6 +64,10 @@ pub struct AttemptRecord {
     /// Why the attempt was retryable; `None` for an attempt that passed or
     /// failed for good.
     pub retryable: Option<Retryable>,
+    /// Why an attempt that would have been retried was not: its driver's
+    /// [`StillRunning`](hplugin::error::StillRunning) detail (I6). The
+    /// attempt's `detail` in records, events and `--json`.
+    pub still_running: Option<String>,
     /// From admission to the attempt's verdict: the run, not its waits.
     pub duration_ms: u64,
     /// The wait after this attempt, as actually waited; 0 for the last.
@@ -165,10 +169,11 @@ impl RetryState {
                 .iter()
                 .map(|a| hcore::failure::AttemptData {
                     kind: a.retryable.as_ref().map(|r| r.kind.as_str().to_owned()),
-                    detail: a
-                        .retryable
-                        .as_ref()
-                        .map_or_else(String::new, |r| r.detail.clone()),
+                    detail: match (&a.retryable, &a.still_running) {
+                        (Some(r), _) => r.detail.clone(),
+                        (None, Some(detail)) => detail.clone(),
+                        (None, None) => String::new(),
+                    },
                     duration_ms: a.duration_ms,
                     backoff_ms: a.backoff_ms,
                     queue_wait_ms: a.queue_wait_ms,
@@ -179,25 +184,46 @@ impl RetryState {
     }
 
     /// The hint a final failure carries when it was retryable and nothing
-    /// asked for retrying it (I4).
+    /// asked for retrying it (I4), or when it would have been retried but
+    /// something its run started may still be running (I6).
     pub fn hint(&self) -> Option<hcore::diagnostic::Hint> {
-        if self.outcome != Some(RetryOutcome::NoPolicy) {
-            return None;
-        }
-        let why = self
-            .attempts
-            .last()
-            .and_then(|a| a.retryable.as_ref())
-            .map(|r| match r.detail.as_str() {
-                "" => format!(" ({})", r.kind),
-                detail => format!(" ({}: {detail})", r.kind),
-            })
-            .unwrap_or_default();
+        let last = self.attempts.last();
+        let text = match self.outcome? {
+            RetryOutcome::NoPolicy => {
+                let why = last
+                    .and_then(|a| a.retryable.as_ref())
+                    .map(|r| match r.detail.as_str() {
+                        "" => format!(" ({})", r.kind),
+                        detail => format!(" ({}: {detail})", r.kind),
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "the failure is marked retryable by the driver{why}: `retry = True` on the \
+                     target turns retrying on"
+                )
+            }
+            RetryOutcome::StillRunning => {
+                let why = last
+                    .and_then(|a| a.still_running.as_deref())
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                format!(
+                    "the failure would have been retried{why}, but heph retries only once every \
+                     process the run started has exited: use a runner that confirms it (a \
+                     session runner), or drop the runner"
+                )
+            }
+            RetryOutcome::PassedAfterRetry
+            | RetryOutcome::NotRetryable
+            | RetryOutcome::Disabled
+            | RetryOutcome::Exhausted
+            | RetryOutcome::Abandoned
+            | RetryOutcome::Cancelled => return None,
+        };
         Some(hcore::diagnostic::Hint::new(
             hcore::diagnostic::HintKind::Other,
-            format!(
-                "the failure is retryable{why}: `retry = True` on the target turns retrying on"
-            ),
+            text,
         ))
     }
 }
@@ -245,8 +271,9 @@ pub(crate) struct Failed<'e> {
 /// Decide a failed attempt, in the spec's order (D8): stopped, then
 /// abandoned or still running, then retryable, then final. The policy is
 /// resolved, through `policy`, only when a failure that is or would have been
-/// retryable needs it (I4), and once: a still-running attempt resolves it so
-/// its record says "attempt n of M" like any other, and is never retried.
+/// retryable needs it (I4), and once: an abandoned or still-running attempt
+/// resolves it so its record says "attempt n of M" like any other, and is
+/// never retried.
 pub(crate) fn decide(
     failed: &Failed<'_>,
     state: &mut RetryState,
@@ -269,7 +296,10 @@ pub(crate) fn verdict(
     if failed.stopped {
         return Verdict::Stopped;
     }
+    // Both would have been retryable: the policy is resolved so the record
+    // says "attempt n of M", as for any retryable failure.
     if failed.abandoned {
+        policy.get_or_insert_with(resolve);
         return Verdict::Final(RetryOutcome::Abandoned);
     }
     if failed.still_running {
@@ -349,6 +379,7 @@ mod tests {
     fn record(state: &mut RetryState) {
         state.attempts.push(AttemptRecord {
             retryable: Some(mark()),
+            still_running: None,
             duration_ms: 0,
             backoff_ms: 0,
             queue_wait_ms: 0,
@@ -414,6 +445,14 @@ mod tests {
             decide(&stopped, &mut state, || enabled(3)),
             Verdict::Stopped
         );
+        assert_eq!(
+            decide(&failed(None), &mut state, || enabled(3)),
+            Verdict::Final(RetryOutcome::NotRetryable)
+        );
+        assert!(
+            state.policy.is_none(),
+            "nothing retryable was decided: the policy is never resolved (I4)"
+        );
         let abandoned = Failed {
             abandoned: true,
             ..failed(Some(&m))
@@ -423,13 +462,12 @@ mod tests {
             Verdict::Final(RetryOutcome::Abandoned)
         );
         assert_eq!(
-            decide(&failed(None), &mut state, || enabled(3)),
-            Verdict::Final(RetryOutcome::NotRetryable)
+            state.max_attempts(),
+            4,
+            "an abandoned attempt would have been retryable: the policy is resolved, so its \
+             record says 1 of M"
         );
-        assert!(
-            state.policy.is_none(),
-            "nothing retryable was decided: the policy is never resolved (I4)"
-        );
+        assert!(state.is_reportable());
     }
 
     /// A still-running attempt is final whatever its policy allows (I6), in
@@ -589,6 +627,7 @@ mod tests {
         record(&mut state);
         state.attempts.push(AttemptRecord {
             retryable: None,
+            still_running: None,
             duration_ms: 7,
             backoff_ms: 0,
             queue_wait_ms: 2,
@@ -618,8 +657,43 @@ mod tests {
         record(&mut state);
         let hint = state.hint().expect("a hint");
         assert!(hint.text.contains("`retry = True`"), "{}", hint.text);
-        assert!(hint.text.contains("http_status: 503"), "{}", hint.text);
+        assert!(
+            hint.text
+                .contains("marked retryable by the driver (http_status: 503)"),
+            "{}",
+            hint.text
+        );
         state.outcome = Some(RetryOutcome::Exhausted);
         assert_eq!(state.hint(), None);
+    }
+
+    /// A still-running attempt's record carries why it was not retried, as
+    /// its detail, and its failure a hint on what would let heph retry it.
+    #[test]
+    fn still_running_detail_reaches_the_record_and_a_hint() {
+        let why = "`retry_on_log` matched `flaky`, but the runner does not report whether the \
+                   target's processes have exited";
+        let state = RetryState {
+            policy: Some(enabled(3)),
+            outcome: Some(RetryOutcome::StillRunning),
+            attempts: vec![AttemptRecord {
+                retryable: None,
+                still_running: Some(why.to_owned()),
+                duration_ms: 0,
+                backoff_ms: 0,
+                queue_wait_ms: 0,
+                log_offset: None,
+            }],
+            ..RetryState::default()
+        };
+        let data = state.data();
+        assert_eq!(data.outcome, "still_running");
+        let [only] = data.attempts_detail.as_slice() else {
+            panic!("one attempt: {data:?}");
+        };
+        assert_eq!((only.kind.as_deref(), only.detail.as_str()), (None, why));
+        let hint = state.hint().expect("a hint");
+        assert!(hint.text.contains(why), "{}", hint.text);
+        assert!(hint.text.contains("session runner"), "{}", hint.text);
     }
 }

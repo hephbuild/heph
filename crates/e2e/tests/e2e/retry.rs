@@ -743,9 +743,12 @@ async fn timeout_abandoned_is_not_retried() -> anyhow::Result<()> {
     let run = ws.run("//p:t").await;
     abandoned(&run);
     assert_eq!(ws.faults.runs(), 1, "an abandoned attempt is never retried");
-    // No retryable failure came before it, so no policy was ever resolved:
-    // nothing to report.
-    assert_eq!(run.retry_data(), None);
+    // It would have been retryable, so the policy is resolved and the
+    // record says which attempt of how many was abandoned.
+    let data = run.retried();
+    assert_eq!(data.outcome, "abandoned");
+    assert_eq!((data.attempts, data.max_attempts), (1, 4));
+    assert_eq!(kinds(&data), [(None, "")]);
 
     let ws = Ws::with(
         &build,
@@ -886,6 +889,23 @@ async fn still_running_is_not_retried() -> anyhow::Result<()> {
     let data = run.retried();
     assert_eq!(data.outcome, "still_running");
     assert_eq!(data.attempts, 1);
+    // Why it was not retried reaches the record, and a hint says what
+    // would let heph retry it.
+    assert_eq!(kinds(&data), [(None, "injected")]);
+    let hints: Vec<_> = run
+        .failure()
+        .record
+        .diagnostic
+        .hints
+        .iter()
+        .map(|h| h.text.as_str())
+        .collect();
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.contains("would have been retried (injected)") && h.contains("runner")),
+        "{hints:?}"
+    );
     let text = crate::common::failure_text(run.failure());
     assert!(
         text.contains("a still-running failure, injected by the fault driver"),

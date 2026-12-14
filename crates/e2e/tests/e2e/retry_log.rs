@@ -259,8 +259,14 @@ async fn success_caches_only_the_passing_attempt() -> anyhow::Result<()> {
         &fast(3),
         DriverFaults::new().plan(transports(2)),
     )?;
-    assert_eq!(ws.run().await?, "out-3");
+    let (res, data) = crate::retry::run_retry(&ws.engine, "//p:t").await;
+    assert_eq!(crate::common::artifact_string(&*res?).trim(), "out-3");
     assert_eq!(ws.faults.runs(), 3);
+    // The record points into the log `heph log` serves for a cached pass,
+    // the entry's: the passing attempt from its start, and no earlier one.
+    let data = data.expect("a pass after a retry reports it");
+    let offsets: Vec<_> = data.attempts_detail.iter().map(|a| a.log_offset).collect();
+    assert_eq!(offsets, [None, None, Some(0)]);
 
     let log = crate::run_log::cached_log(&ws.engine, "//p:t")
         .await?
