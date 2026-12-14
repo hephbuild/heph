@@ -68,11 +68,14 @@ pub const HTTPS_HOSTS: [&str; 4] = [
 const HTTPS_REWRITE: &str = "az://{first}@{host}/{rest}";
 
 /// The env-var prefix that scopes a setting to heph's Azure caches: the
-/// suffix is the store's own setting name, so `HEPH_AZURE_ACCOUNT_NAME` is
-/// `AZURE_STORAGE_ACCOUNT_NAME`, and the vendor half of the name is optional
-/// (`HEPH_AZURE_STORAGE_ACCOUNT_NAME` names the same setting). One variable
-/// under it replaces the whole ambient environment; see [`SchemeEnv`]. A
-/// cache's own `HEPH_CACHE_<NAME>_` namespace outranks it.
+/// suffix is any name object_store's `AzureConfigKey` accepts, matched
+/// case-insensitively, so `HEPH_AZURE_ACCOUNT_NAME` is
+/// `AZURE_STORAGE_ACCOUNT_NAME`. The suffix is that name verbatim, never a
+/// shortened one: the full `HEPH_AZURE_AZURE_STORAGE_ACCOUNT_NAME` names the
+/// same setting, but `HEPH_AZURE_STORAGE_ACCOUNT_NAME` is refused
+/// (`storage_account_name` is no setting). One variable under it replaces the
+/// whole ambient environment; see [`SchemeEnv`]. A cache's own
+/// `HEPH_CACHE_<NAME>_` namespace outranks it.
 pub const AZURE_ENV_PREFIX: &str = "HEPH_AZURE_";
 
 /// The label of these caches in telemetry and diagnostics.
