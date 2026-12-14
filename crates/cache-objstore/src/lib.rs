@@ -3,8 +3,8 @@
 //! whichever store it builds.
 //!
 //! Core builds its own `http(s)://`, `file://` and `memory://` caches with it,
-//! and a cache backend plugin builds its vendor's store (S3, GCS, Azure) with
-//! it, turning on the matching crate feature. What is here is everything that
+//! and a cache backend plugin builds its own store with it, turning on that
+//! store's object_store feature in its own manifest. What is here is everything that
 //! does not depend on which store is behind it:
 //!
 //! - [`ObjStoreBackend`]: the [`CacheBackend`](hplugin::cache_backend::CacheBackend)
@@ -20,11 +20,12 @@
 //! - [`SchemeEnv`]: how a store's environment is split between heph's own
 //!   namespaces and the ambient one.
 //! - What every backend plugin builds the same way: [`env_prefixes`],
-//!   [`material_error`] and
-//!   [`build_auth_classified`].
+//!   [`material_error`], and [`build_auth_classified`] over the plugin's
+//!   [`classified_builder!`] newtype.
 //!
 //! `object_store` is re-exported so a backend builds its store against the same
-//! version, with the features this crate turned on.
+//! version; the plugin's own object_store dependency turns on its store's
+//! feature, which cargo unifies into this one.
 
 mod auth;
 mod backend;

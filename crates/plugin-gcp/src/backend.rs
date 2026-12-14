@@ -22,21 +22,23 @@
 
 use anyhow::Context;
 use async_trait::async_trait;
-use cache_objstore::object_store::gcp::{
-    GcpCredential, GoogleCloudStorageBuilder, GoogleConfigKey,
-};
-use cache_objstore::object_store::path::Path as ObjPath;
-use cache_objstore::object_store::{self, CredentialProvider};
 use cache_objstore::{
-    AuthError, NegotiatingConnector, ObjStoreBackend, SchemeEnv, build_auth_classified, config_on,
-    env_prefixes, material_error, retry_config,
+    AuthError, NegotiatingConnector, ObjStoreBackend, SchemeEnv, build_auth_classified,
+    classified_builder, config_on, env_prefixes, material_error, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, OpenRequest, Opened,
 };
+use object_store::CredentialProvider;
+use object_store::gcp::{
+    GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey,
+};
+use object_store::path::Path as ObjPath;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
+
+classified_builder!(GcsBuilder(GoogleCloudStorageBuilder) -> GoogleCloudStorage, GcpCredential, "GCS");
 
 /// The backend component's local name: `gcp.gcs`.
 const COMPONENT: &str = "gcs";
@@ -212,7 +214,7 @@ fn open_gcs(
         _ => None,
     };
     // A token endpoint's refusal reaches the host as an auth failure.
-    let store = build_auth_classified(builder, uri)?;
+    let store = build_auth_classified(GcsBuilder(builder), uri)?;
     Ok((
         ObjStoreBackend::new(Box::new(store), prefix, remedy, concurrency),
         remedy,

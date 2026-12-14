@@ -9,8 +9,10 @@ workspace = true
 [dependencies]
 # The cache backend seam (`hplugin::cache_backend`) and the material it reads.
 hplugin = { package = "plugin", path = "../plugin" }
-# The object-store backend kit, with the one vendor store this plugin serves.
-cache-objstore = { path = "../cache-objstore", features = ["azure"] }
+# The object-store backend kit, and object_store's Azure store, which this
+# plugin turns on itself (the kit names no store).
+cache-objstore = { path = "../cache-objstore" }
+object_store = { version = "0.14.2", default-features = false, features = ["azure"] }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 url = "2.5.8"
