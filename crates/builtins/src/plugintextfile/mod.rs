@@ -377,7 +377,10 @@ mod tests {
     /// The def hash and the artifact's hashout, as literals: both reach cache
     async fn parse_text(text: &str) -> anyhow::Result<ParseResponse> {
         Driver
-            .parse(make_parse_req("//pkg:t", basic_config(text, "f")), &ctoken())
+            .parse(
+                make_parse_req("//pkg:t", basic_config(text, "f")),
+                &ctoken(),
+            )
             .await
     }
 
@@ -421,7 +424,10 @@ mod tests {
             Err(e) => e,
         };
         let msg = format!("{err:#}");
-        assert!(msg.contains("`text`") && msg.contains("${src://tools:cli}"), "{msg}");
+        assert!(
+            msg.contains("`text`") && msg.contains("${src://tools:cli}"),
+            "{msg}"
+        );
 
         for text in ["${src:0:3}", "${HOME}/x", "pid $$"] {
             let parsed = parse_text(text).await.expect(text);
