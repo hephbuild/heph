@@ -17,15 +17,13 @@
 //! `oci_tag`).
 
 use anyhow::Context as _;
-use hcore::hasync::Cancellable;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::manifest::OciImageIndex;
 use oci_client::{Client, Reference};
 
 use super::archive::{self, Blob, Layout};
 use super::auth::RegistryCredentials;
-use super::retry::{GaveUp, with_retry};
-use hcore::hasync::retry::Retry;
+use super::retry::transient;
 
 /// A blob as one request body, without copying a file-backed blob onto the heap.
 ///
@@ -69,32 +67,26 @@ pub(super) fn blob_body(blob: &Blob) -> anyhow::Result<bytes::Bytes> {
 /// 405, so every blob over one chunk failed to push. A monolithic upload never
 /// sends a second PATCH, and every registry must accept it.
 ///
-/// A retry starts the upload over, POST included: the body is mapped once and
-/// shared by every attempt.
+/// A retried run starts the upload over, POST included (see [`super::retry`]).
 async fn push_blob(
     client: &Client,
     reference: &Reference,
     blob: &Blob,
     digest: &str,
-    retry: &Retry,
-    ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<()> {
     let body = blob_body(blob)?;
-    with_retry(retry, ctoken, "push blob", || async {
-        if body.is_empty() {
-            // `push_blob` refuses an empty body (`PushNoDataError`). An empty
-            // stream with a declared size of 0 is the same POST and the
-            // closing PUT, with `Content-Length: 0` and nothing in between.
-            // The size is mandatory since oci-client 0.18: with
-            // `use_monolithic_push` it is the header.
-            client
-                .push_blob_stream(reference, futures::stream::empty(), digest, Some(0))
-                .await
-        } else {
-            client.push_blob(reference, body.clone(), digest).await
-        }
-    })
-    .await?;
+    if body.is_empty() {
+        // `push_blob` refuses an empty body (`PushNoDataError`). An empty
+        // stream with a declared size of 0 is the same POST and the closing
+        // PUT, with `Content-Length: 0` and nothing in between. The size is
+        // mandatory since oci-client 0.18: with `use_monolithic_push` it is
+        // the header.
+        client
+            .push_blob_stream(reference, futures::stream::empty(), digest, Some(0))
+            .await?;
+    } else {
+        client.push_blob(reference, body, digest).await?;
+    }
     Ok(())
 }
 
@@ -119,15 +111,13 @@ fn client(insecure: bool) -> Client {
 /// Returns the digest the registry filed it under — the same value `docker_build`'s
 /// `digest` output group carries, so a caller can compare them.
 ///
-/// Every request a registry turns away for now (a rate limit, an unavailable
-/// gateway) is retried as `retry` says; see [`super::retry`].
+/// A request the registry turns away for now (a rate limit, a 5xx) fails the
+/// push, and the driver marks the run retryable; see [`super::retry`].
 pub(crate) async fn push_layout(
     layout: &Layout,
     reference: &str,
     insecure: bool,
     creds: &RegistryCredentials<'_>,
-    retry: &Retry,
-    ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<String> {
     let reference: Reference = reference
         .parse()
@@ -156,31 +146,21 @@ pub(crate) async fn push_layout(
         blobs.extend(manifest.layers.iter().map(|l| l.digest.clone()));
         for digest in blobs {
             // Present: nothing to upload. Not there, or an answer that does
-            // not settle it: upload, and let that answer speak. Rate-limited on
-            // every attempt: an error, since the upload would be turned away
-            // the same way.
-            let exists = with_retry(retry, ctoken, "check blob", || {
-                client.blob_exists(&reference, &digest)
-            })
-            .await;
-            match exists {
+            // not settle it: upload, and let that answer speak. Turned away
+            // for now: an error, the run's to retry, since the upload would be
+            // turned away the same way.
+            match client.blob_exists(&reference, &digest).await {
                 Ok(true) => continue,
                 Ok(false) => {}
-                Err(e) if e.is::<GaveUp>() => {
-                    return Err(e.context(format!("check whether blob {digest} is there")));
+                Err(e) if transient(&e).is_some() => {
+                    return Err(anyhow::Error::from(e)
+                        .context(format!("check whether blob {digest} is there")));
                 }
                 Err(e) => tracing::debug!(%digest, error = ?e, "blob check failed; uploading"),
             }
-            push_blob(
-                &client,
-                &reference,
-                layout.blob(&digest)?,
-                &digest,
-                retry,
-                ctoken,
-            )
-            .await
-            .with_context(|| format!("push blob {digest}"))?;
+            push_blob(&client, &reference, layout.blob(&digest)?, &digest)
+                .await
+                .with_context(|| format!("push blob {digest}"))?;
         }
 
         // The layout's own bytes, not a re-serialization: a registry digests
@@ -194,12 +174,12 @@ pub(crate) async fn push_layout(
             .unwrap_or_else(|| oci_client::manifest::OCI_IMAGE_MEDIA_TYPE.to_string())
             .parse()
             .context("manifest media type")?;
-        with_retry(retry, ctoken, "push manifest", || {
-            client.push_manifest_raw(&reference, raw.clone(), Clone::clone(&content_type))
-        })
-        .await
-        .context("push image manifest")?;
-        entries.push((platform.clone(), digest.clone(), raw.len() as i64));
+        let len = raw.len() as i64;
+        client
+            .push_manifest_raw(&reference, raw, content_type)
+            .await
+            .context("push image manifest")?;
+        entries.push((platform.clone(), digest.clone(), len));
     }
 
     // One image: its manifest is what the tag points at. More than one: the tag
@@ -219,11 +199,10 @@ pub(crate) async fn push_layout(
         .collect();
 
     let index = archive::oci_index(manifests);
-    with_retry(retry, ctoken, "push manifest list", || {
-        client.push_manifest_list(&reference, &auth, index.clone())
-    })
-    .await
-    .context("push manifest list")
+    client
+        .push_manifest_list(&reference, &auth, index)
+        .await
+        .context("push manifest list")
 }
 
 /// `<registry>/<repository>@<digest>` — the ref with its tag replaced by what
@@ -425,15 +404,14 @@ fn manifest_media_type(raw: &[u8]) -> anyhow::Result<String> {
 /// leaves the earlier ones moved: the error names them, and a re-run moves the
 /// rest.
 ///
-/// Every request a registry turns away for now (a rate limit, an unavailable
-/// gateway) is retried as `retry` says; see [`super::retry`].
+/// A request the registry turns away for now (a rate limit, a 5xx) fails the
+/// run, and the driver marks it retryable; see [`super::retry`]. A retried run
+/// starts over, and skips the tags an earlier attempt already moved.
 pub(crate) async fn tag(
     reference: &str,
     tags: &[String],
     insecure: bool,
     creds: &RegistryCredentials<'_>,
-    retry: &Retry,
-    ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<String> {
     let reference: Reference = reference
         .parse()
@@ -452,16 +430,17 @@ pub(crate) async fn tag(
     )
     .await?;
 
-    let pulled = with_retry(retry, ctoken, "pull manifest", || {
-        client.pull_manifest_raw(&reference, &auth, MANIFEST_TYPES)
-    })
-    .await;
-    let (raw, digest) = match pulled {
+    let (raw, digest) = match client
+        .pull_manifest_raw(&reference, &auth, MANIFEST_TYPES)
+        .await
+    {
         Ok(found) => found,
-        Err(e) if e.downcast_ref().is_some_and(is_not_found) => anyhow::bail!(
+        Err(e) if is_not_found(&e) => anyhow::bail!(
             "{reference} is not in the registry, so there is nothing to tag: push it first ({e})"
         ),
-        Err(e) => return Err(e.context(format!("pull the manifest of {reference}"))),
+        Err(e) => {
+            return Err(anyhow::Error::from(e).context(format!("pull the manifest of {reference}")));
+        }
     };
     let media_type =
         manifest_media_type(&raw).with_context(|| format!("read the manifest of {reference}"))?;
@@ -485,7 +464,7 @@ pub(crate) async fn tag(
                 )
             }
         };
-        if points_at(&client, &dest, &auth, &digest, retry, ctoken)
+        if points_at(&client, &dest, &auth, &digest)
             .await
             .with_context(context)?
         {
@@ -493,11 +472,10 @@ pub(crate) async fn tag(
             done.push(tag);
             continue;
         }
-        with_retry(retry, ctoken, "push manifest", || {
-            client.push_manifest_raw(&dest, raw.clone(), Clone::clone(&content_type))
-        })
-        .await
-        .with_context(context)?;
+        client
+            .push_manifest_raw(&dest, raw.clone(), Clone::clone(&content_type))
+            .await
+            .with_context(context)?;
         done.push(tag);
     }
     Ok(pinned_ref(&reference, &digest))
@@ -506,25 +484,21 @@ pub(crate) async fn tag(
 /// Whether `dest` already resolves to `digest`, read off the registry's
 /// `Docker-Content-Digest` (a `HEAD`, which registries meter far more loosely
 /// than a write). Not there, or an answer that does not settle it: `false`, and
-/// the write goes ahead and speaks for itself. Rate-limited on every attempt:
-/// an error, since the write would only be turned away the same way.
+/// the write goes ahead and speaks for itself. Turned away for now: an error,
+/// the run's to retry, since the write would only be turned away the same way.
 async fn points_at(
     client: &Client,
     dest: &Reference,
     auth: &oci_client::secrets::RegistryAuth,
     digest: &str,
-    retry: &Retry,
-    ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<bool> {
-    match with_retry(retry, ctoken, "check tag", || {
-        client.fetch_manifest_digest(dest, auth)
-    })
-    .await
-    {
+    match client.fetch_manifest_digest(dest, auth).await {
         Ok(current) => Ok(current == digest),
-        Err(e) if e.is::<GaveUp>() => Err(e.context(format!("check where {dest} points"))),
+        Err(e) if transient(&e).is_some() => {
+            Err(anyhow::Error::from(e).context(format!("check where {dest} points")))
+        }
         Err(e) => {
-            if !e.downcast_ref().is_some_and(is_not_found) {
+            if !is_not_found(&e) {
                 tracing::debug!(%dest, error = ?e, "could not read where the tag points; writing it");
             }
             Ok(false)
@@ -1302,16 +1276,9 @@ mod tests {
             Blob::Bytes(data.clone()),
         ] {
             seen.lock().expect("log").clear();
-            push_blob(
-                &client,
-                &reference,
-                &blob,
-                &digest,
-                &FAST_RETRY,
-                &hcore::hasync::StdCancellationToken::new(),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("push {blob:?}: {e:#}"));
+            push_blob(&client, &reference, &blob, &digest)
+                .await
+                .unwrap_or_else(|e| panic!("push {blob:?}: {e:#}"));
 
             let seen = seen.lock().expect("log").clone();
             let carrying: Vec<_> = seen.iter().filter(|s| !s.body.is_empty()).collect();
@@ -1352,16 +1319,9 @@ mod tests {
 
         for blob in [Blob::File(path), Blob::Bytes(Vec::new())] {
             seen.lock().expect("log").clear();
-            push_blob(
-                &client,
-                &reference,
-                &blob,
-                &digest,
-                &FAST_RETRY,
-                &hcore::hasync::StdCancellationToken::new(),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("push {blob:?}: {e:#}"));
+            push_blob(&client, &reference, &blob, &digest)
+                .await
+                .unwrap_or_else(|e| panic!("push {blob:?}: {e:#}"));
             let methods: Vec<_> = seen
                 .lock()
                 .expect("log")
@@ -1495,13 +1455,6 @@ mod tests {
         assert!(manifest_media_type(br#"{"mediaType":1}"#).is_err());
     }
 
-    /// Three attempts, a millisecond or two apart.
-    const FAST_RETRY: Retry = Retry {
-        attempts: 3,
-        first: std::time::Duration::from_millis(1),
-        max: std::time::Duration::from_millis(2),
-    };
-
     /// A one-image layout in `dir`: [`testreg::oci_manifest`] and its `{}`
     /// config. Returns it with the manifest's digest.
     fn one_image_layout(dir: &std::path::Path) -> (Layout, String) {
@@ -1531,8 +1484,6 @@ mod tests {
             &format!("{}/acme/app:{tag}", reg.host()),
             true,
             &RegistryCredentials::None,
-            &FAST_RETRY,
-            &hcore::hasync::StdCancellationToken::new(),
         )
         .await
     }
@@ -1544,53 +1495,67 @@ mod tests {
             .count()
     }
 
-    /// A push the registry turns away for now is retried: a blob upload
-    /// starts over (a new POST), and a manifest write is sent again.
+    /// The detail of the [`Retryable`](hplugin::error::Retryable) mark the
+    /// driver puts on `err`, `None` when it puts none.
+    fn marked(err: anyhow::Error) -> Option<String> {
+        let err = super::super::retry::mark(err);
+        hplugin::error::retryable(&err).map(|r| r.detail.clone())
+    }
+
+    /// A push the registry turns away for now fails once, with no retry of
+    /// its own, as a run the driver marks retryable; the engine's next
+    /// attempt runs it again from the top: the blob upload starts over (a new
+    /// POST), and what an earlier attempt already wrote is not written again.
     #[tokio::test]
-    async fn a_push_turned_away_for_now_is_retried() {
+    async fn a_push_turned_away_for_now_fails_retryable_and_a_rerun_lands() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (layout, digest) = one_image_layout(dir.path());
         let reg = testreg::MockRegistry::start(None);
 
-        // The config blob's upload is turned away twice, then lands.
-        reg.turn_away_puts(&["429 Too Many Requests", "503 Service Unavailable"]);
+        // The config blob's upload is turned away, then lands on the re-run.
+        reg.turn_away_puts(&["429 Too Many Requests"]);
+        let err = push_to(&reg, &layout, "1").await.expect_err("turned away");
+        assert_eq!(count(&reg, "POST /v2/acme/app/blobs/uploads/"), 1);
+        assert_eq!(marked(err).as_deref(), Some("429 Too Many Requests"));
         assert_eq!(push_to(&reg, &layout, "1").await.expect("push"), digest);
-        assert_eq!(count(&reg, "POST /v2/acme/app/blobs/uploads/"), 3);
+        assert_eq!(count(&reg, "POST /v2/acme/app/blobs/uploads/"), 2);
         assert!(reg.get("acme/app", "1").is_some());
 
-        // The blob is there now: the manifest write is what is turned away.
-        reg.turn_away_puts(&["429 Too Many Requests", "429 Too Many Requests"]);
+        // The blob is there now: the manifest write is what is turned away,
+        // by any 5xx, and the re-run uploads nothing again.
+        reg.turn_away_puts(&["500 Internal Server Error"]);
+        let err = push_to(&reg, &layout, "2").await.expect_err("turned away");
+        assert_eq!(marked(err).as_deref(), Some("500 Internal Server Error"));
         assert_eq!(push_to(&reg, &layout, "2").await.expect("push"), digest);
-        assert_eq!(count(&reg, "PUT /v2/acme/app/manifests/2"), 3);
+        assert_eq!(count(&reg, "PUT /v2/acme/app/manifests/2"), 2);
         assert_eq!(
             count(&reg, "POST /v2/acme/app/blobs/uploads/"),
-            3,
+            2,
             "nothing re-uploaded"
         );
     }
 
-    /// Rate-limited on every attempt: the error names the blob and leads with
-    /// the rate limit, and stops at the policy's attempts.
+    /// Rate-limited: the error names the blob and leads with the rate limit
+    /// and its remedy, and the push sent the upload once.
     #[tokio::test]
-    async fn a_push_rate_limited_on_every_attempt_says_so() {
+    async fn a_push_rate_limited_says_so() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (layout, _) = one_image_layout(dir.path());
         let reg = testreg::MockRegistry::start(None);
         reg.turn_away_puts(&["429 Too Many Requests"; 10]);
-        let err = format!(
-            "{:#}",
-            push_to(&reg, &layout, "1").await.expect_err("limited")
-        );
+        let err = push_to(&reg, &layout, "1").await.expect_err("limited");
+        let err = format!("{:#}", super::super::retry::mark(err));
         assert!(
             err.contains(&format!("push blob {}", testreg::digest_of(b"{}"))),
             "{err}"
         );
+        // The mark itself renders nothing; the remedy leads what does.
         assert!(
-            err.contains("the registry rate-limited every attempt (HTTP 429)"),
+            err.trim_start_matches(": ")
+                .starts_with(super::super::retry::RATE_LIMITED),
             "{err}"
         );
-        assert!(err.contains("(3 attempts over "), "{err}");
-        assert_eq!(count(&reg, "POST /v2/acme/app/blobs/uploads/"), 3);
+        assert_eq!(count(&reg, "POST /v2/acme/app/blobs/uploads/"), 1);
         assert!(reg.get("acme/app", "1").is_none());
     }
 
@@ -1614,8 +1579,6 @@ mod tests {
                 &[tag.to_string()],
                 true,
                 &RegistryCredentials::None,
-                &super::super::retry::REGISTRY,
-                &hcore::hasync::StdCancellationToken::new(),
             )
             .await
             .unwrap_or_else(|e| panic!("{source}: {e:#}"));

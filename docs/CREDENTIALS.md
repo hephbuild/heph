@@ -618,10 +618,14 @@ re-run costs the registry reads, not writes. The tags are not moved atomically:
 each is its own request, so a failure partway leaves the earlier ones moved.
 The error names them, and a re-run moves the rest.
 
-`oci.push` and `oci.tag` retry a request the registry turns away for now
-(HTTP 429 or an envelope coded `TOOMANYREQUESTS`; 502, 503 or 504) up to six
-times, with jittered waits growing from 0.5s to 8s; a 500 is not retried. A
-retried blob upload starts over. A registry that meters writes tightly (ECR
+A run of `oci.push`, `oci.tag`, `oci.exists` or `oci.pull` that the registry
+turns away for now (HTTP 429 or an envelope coded `TOOMANYREQUESTS`, or any
+5xx) fails retryable, and the engine runs it again: by default up to five
+retries, with jittered waits growing from 0.5s to 8s, during which the target
+holds none of its resources. A target's `retry = ...` overrides that policy. A
+retry re-runs the whole target: a blob upload starts over, and a blob or tag an
+earlier attempt already wrote is checked and skipped. A registry that meters
+writes tightly (ECR
 allows about 10 manifest writes a second per account and region, and every
 push and tag writes at least one) can still turn a large batch of them away.
 Cap how many run at once with a custom pool, on the push targets and the tag
