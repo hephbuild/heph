@@ -248,7 +248,8 @@ impl Workspace {
             .with_managed_driver(Box::new(pluginexec::Driver::new_exec().with_host_path()))
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .with_managed_driver(Box::new(pluginhttp::Driver))
-            .with_driver(Box::new(heph::plugintemplate::Driver));
+            .with_driver(Box::new(heph::plugintemplate::Driver))
+            .with_driver(Box::new(heph::plugintextfile::Driver));
         let builder = if let Some(p) = p {
             builder.with_parallelism(p)
         } else {
@@ -320,6 +321,9 @@ impl Workspace {
         engine
             .register_driver(|_| Box::new(heph::plugintemplate::Driver))
             .context("reopen: register template driver")?;
+        engine
+            .register_driver(|_| Box::new(heph::plugintextfile::Driver))
+            .context("reopen: register textfile driver")?;
         let engine = Arc::new(engine);
         engine.install_exec_runner_host();
         Ok(engine)

@@ -383,7 +383,7 @@ accepted:
 
 - `exec`/`bash` `run`, and `env`/`runtime_env` values;
 - the `go.link` driver's link flags (`-X main.version=${runtime_read://…}`);
-- the `template` driver's `vars`;
+- the `template` driver's `vars` and the `textfile` driver's `text`;
 - `oci.image`'s `env` and `labels` values, and `docker_build`'s `build_args`
   values (a stamped version or revision; a build arg that picks a base with
   `FROM ${BASE}` is a selector, and takes `${read:}`);
@@ -471,7 +471,9 @@ FUSE the sandbox root is redirected after the host has set it). Consumers: the
 credential driver's presentation templates, the `exec` driver's `run`, `env`
 and `runtime_env` values in **both exec and bash mode**, `oci.push`'s `ref`, and the `template` driver's
 `vars` (`${read:}` only — it renders without a sandbox, so `${src:}` is refused at
-parse; see [TEMPLATE.md](TEMPLATE.md)), and `http_fetch`'s `url`; in the OCI
+parse; see [TEMPLATE.md](TEMPLATE.md)), the `textfile` driver's `text` (likewise
+no sandbox and no `${src:}`: `text = "version=${read://:ver}"` needs no
+template), and `http_fetch`'s `url`; in the OCI
 family, `oci.image`'s `env` and `labels` values, `entrypoint`, `cmd`, `user`,
 `workdir` and `exposed_ports`, `docker_build`'s `build_args` values, `stage`,
 `cache_from` and `cache_to`, `oci.pull`'s `ref` and `oci.load`'s `tag`;
@@ -557,7 +559,6 @@ ones a reader is most likely to ask about:
 | `http_fetch` `sha256` | a pin is a reviewed literal, and parse reads it for the unpinned and credentialed checks |
 | `gh.asset_url` `api` | the allowlist the credentials are sent under; it must be static and reviewable |
 | `heph.gh.release_asset(...)` args | used at load: percent-encoded into URLs and turned into names and `out` |
-| `text_file` `text` | `template(src = <text_file>, vars = {…})` already composes text from values |
 | `oci.layer` `prefix`, `mode` | normalized or parsed at parse and hashed in that form |
 | `oci.image`/`docker_build`/`oci.pull` `platforms`, `oci.load` `platform`, `docker_build` `builder` | shape the deps, the probe and the per-platform contexts at parse |
 | `docker_build` `secrets`, `ssh` | their hermeticity check runs at parse |
