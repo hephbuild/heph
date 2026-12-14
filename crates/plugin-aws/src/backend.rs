@@ -21,8 +21,8 @@
 //!   **400**, read from its `<Code>` ([`S3_AUTH_ERROR_CODES`]).
 
 use cache_objstore::{
-    AuthError, ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts,
-    classified_builder, ensure_rustls_provider_installed, env_prefixes, material_error,
+    AuthError, MaterialCredential, ObjStoreBackend, SchemeEnv, build_auth_classified,
+    build_with_opts, classified_builder, ensure_rustls_provider_installed, env_prefixes,
     retry_config,
 };
 use hplugin::cache_backend::{
@@ -30,7 +30,7 @@ use hplugin::cache_backend::{
 };
 use hplugin::credential::Material;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
-use object_store::{CredentialProvider, ObjectStore, ObjectStoreScheme, path::Path as ObjPath};
+use object_store::{ObjectStore, ObjectStoreScheme, path::Path as ObjPath};
 use std::sync::Arc;
 use url::Url;
 
@@ -187,7 +187,7 @@ pub fn build(
     ensure_rustls_provider_installed();
     let store = match credential {
         Some(ctx) => builder
-            .with_credentials(Arc::new(ContextAwsProvider(ctx)))
+            .with_credentials(Arc::new(MaterialCredential::new(ctx, "S3", aws_credential)))
             .build()
             .with_context(|| format!("build S3 store for {uri}"))?,
         None => build_auth_classified(S3Builder(builder), uri)?,
@@ -259,36 +259,6 @@ pub fn has_s3_auth_code(e: &(dyn std::error::Error + 'static)) -> bool {
         link = err.source();
     }
     false
-}
-
-/// The cache credential's `aws` material, asked of the host on every request:
-/// the host decides whether what it holds is still good, and refreshes it when
-/// it is not.
-struct ContextAwsProvider(Arc<dyn BackendContext>);
-
-impl std::fmt::Debug for ContextAwsProvider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ContextAwsProvider")
-    }
-}
-
-#[async_trait::async_trait]
-impl CredentialProvider for ContextAwsProvider {
-    type Credential = AwsCredential;
-
-    async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-        let material = self
-            .0
-            .material()
-            .await
-            .map_err(|e| material_error("S3", e))?;
-        aws_credential(&material)
-            .map(Arc::new)
-            .map_err(|e| object_store::Error::Generic {
-                store: "S3",
-                source: e.into(),
-            })
-    }
 }
 
 /// `material` as an S3 signing credential: `access_key_id` and

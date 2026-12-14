@@ -1,6 +1,7 @@
 //! What every vendor cache backend plugin does the same way when it builds its
-//! store: the environment namespaces it reads, the store built behind the kit's auth classifier, and the host's
-//! refusal to hand it material turned into a store error.
+//! store: the environment namespaces it reads, the store built behind the kit's auth classifier, the host's
+//! refusal to hand it material turned into a store error, and a credentialed
+//! cache's signer over that material ([`MaterialCredential`]).
 //!
 //! Written once here so the three plugins cannot drift: a backend that types a
 //! host refusal differently from the others would turn a cache off without
@@ -8,7 +9,8 @@
 
 use crate::auth::{AuthError, auth_classifying, no_transient_source};
 use anyhow::Context as _;
-use hplugin::cache_backend::{BackendFailure, FailureKind, OpenRequest};
+use hplugin::cache_backend::{BackendContext, BackendFailure, FailureKind, OpenRequest};
+use hplugin::credential::Material;
 use object_store::CredentialProvider;
 use std::sync::Arc;
 
@@ -37,6 +39,64 @@ pub fn material_error(store: &'static str, e: anyhow::Error) -> object_store::Er
         } else {
             source
         },
+    }
+}
+
+/// A credentialed cache's signer: the cache credential's material, asked of
+/// the host on every request (the host decides whether what it holds is
+/// still good, and refreshes it in place), turned into the store's
+/// credential by `convert`.
+///
+/// The host's failure to hand material is classified by
+/// [`material_error`]. Material `convert` refuses is an [`AuthError`]: the
+/// host checked the kind before it reached the backend, so material that
+/// still lacks what the store signs with is a credential that will never
+/// work, not a request to retry.
+pub struct MaterialCredential<C> {
+    ctx: Arc<dyn BackendContext>,
+    store: &'static str,
+    convert: fn(&Material) -> anyhow::Result<C>,
+}
+
+impl<C> MaterialCredential<C> {
+    /// The signer of `store` (`S3`, `GCS`, `Azure`) over `ctx`'s material.
+    pub fn new(
+        ctx: Arc<dyn BackendContext>,
+        store: &'static str,
+        convert: fn(&Material) -> anyhow::Result<C>,
+    ) -> Self {
+        Self {
+            ctx,
+            store,
+            convert,
+        }
+    }
+}
+
+impl<C> std::fmt::Debug for MaterialCredential<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaterialCredential")
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: std::fmt::Debug + Send + Sync + 'static> CredentialProvider for MaterialCredential<C> {
+    type Credential = C;
+
+    async fn get_credential(&self) -> object_store::Result<Arc<C>> {
+        let material = self
+            .ctx
+            .material()
+            .await
+            .map_err(|e| material_error(self.store, e))?;
+        (self.convert)(&material)
+            .map(Arc::new)
+            .map_err(|e| object_store::Error::Generic {
+                store: self.store,
+                source: Box::new(AuthError::new(e.into())),
+            })
     }
 }
 
@@ -165,5 +225,47 @@ mod tests {
         let skipped = anyhow::Error::new(material_error("GCS", skip));
         assert!(!crate::is_auth_chain(&skipped));
         assert_eq!(BackendFailure::kind_of(&skipped), FailureKind::Skip);
+    }
+
+    /// The host's material, or its refusal to give any.
+    struct Ctx(Option<Material>);
+
+    #[async_trait::async_trait]
+    impl BackendContext for Ctx {
+        async fn material(&self) -> anyhow::Result<Material> {
+            self.0
+                .clone()
+                .ok_or_else(|| BackendFailure::auth(anyhow::anyhow!("refused")))
+        }
+    }
+
+    fn token(material: &Material) -> anyhow::Result<String> {
+        material
+            .field(&["token"])
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("no token"))
+    }
+
+    /// Every backend's signer classifies alike: converted material signs,
+    /// material it cannot sign with and a host refusal are auth failures.
+    #[tokio::test]
+    async fn the_signer_classifies_missing_material_as_auth() {
+        let material = |pairs: &[(&str, &str)]| Material {
+            fields: pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..Material::default()
+        };
+        let signer = |m: Option<Material>| MaterialCredential::new(Arc::new(Ctx(m)), "X", token);
+        let signed = signer(Some(material(&[("token", "t")])))
+            .get_credential()
+            .await
+            .expect("signs");
+        assert_eq!(*signed, "t");
+        for m in [Some(material(&[("other", "o")])), None] {
+            let err = signer(m).get_credential().await.expect_err("cannot sign");
+            assert!(crate::is_auth_chain(&anyhow::Error::new(err)));
+        }
     }
 }

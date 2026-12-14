@@ -1,6 +1,6 @@
 use super::fake_s3::{BUCKET, FakeS3};
 use super::*;
-use cache_objstore::object_store::RetryConfig;
+use cache_objstore::object_store::{CredentialProvider, RetryConfig};
 use cache_objstore::{REQUEST_TIMEOUT, auth_classifying, is_auth_chain, no_transient_source};
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
 use std::collections::BTreeMap;
