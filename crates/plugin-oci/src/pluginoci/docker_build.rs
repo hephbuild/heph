@@ -228,9 +228,12 @@ struct DockerBuildSpec {
     /// different name/value pair than the one written here.
     ///
     /// Deferrable, each value (never a key): `${read://pkg:name}` is the
-    /// contents of that target's single output, or `${runtime_read://pkg:name}`
-    /// for a label such as a version string — kept out of the cache key, so a
-    /// cached image keeps the value it was built with.
+    /// contents of that target's single output. `${runtime_read://pkg:name}`
+    /// is refused: a Dockerfile can use an arg to select what is built
+    /// (`ARG D` then `FROM alpine@sha256:${D}`, `COPY --from=${X}`,
+    /// `BUILDKIT_SYNTAX`), and a key that does not move with it would serve a
+    /// stale base on a hit. Other text, `$$` and `${HOME}` included, is passed
+    /// as written.
     build_args: HashMap<String, Deferred<String>>,
     /// Build a specific stage (`--target`) of a multi-stage Dockerfile, i.e. the
     /// name in `FROM … AS <stage>`. Named `stage` rather than buildx's `target`
@@ -305,14 +308,16 @@ struct DockerBuildSpec {
     /// `["type=registry,ref=reg/img:cache"]`. A build *optimization* — excluded
     /// from the input hash, so changing it never busts the heph cache.
     ///
-    /// Deferrable, each entry: `${runtime_read://pkg:name}` keeps the
-    /// producer out of the key as the text is (a cache location changes how
-    /// long a build takes, never what it produces), and `${read://pkg:name}`
-    /// is taken too, at the cost of a rebuild whenever the producer changes.
+    /// Deferrable, each entry. `${runtime_read://pkg:name}` inherits the
+    /// field's existing exemption: the text is off the def hash, and so is
+    /// the producer. `${read://pkg:name}` is taken too, and adds a hashed edge:
+    /// a rebuild whenever the producer changes, so extra misses, never a
+    /// wrong build.
     cache_from: Vec<Deferred<String>>,
     /// BuildKit `--cache-to` refs, e.g.
     /// `["type=registry,ref=reg/img:cache,mode=max"]` or `["type=inline"]`.
-    /// A build optimization — excluded from the input hash.
+    /// A build optimization — excluded from the input hash, although
+    /// `type=inline` writes cache metadata into the image config.
     ///
     /// Deferrable, each entry, as `cache_from`.
     cache_to: Vec<Deferred<String>>,
@@ -535,25 +540,26 @@ impl BuildValues {
 }
 
 /// Refuse, at parse, a reference kind a deferrable field does not take.
-/// `build_args` values are labels and the cache refs change no output, so
-/// those take `${runtime_read:}`; `stage` chooses what is built and does not.
+///
+/// `build_args` and `stage` refuse `${runtime_read:}`: each can decide what
+/// is built, and a runtime read is kept out of the key. The cache refs take
+/// it: they are off the def hash already (see the field docs).
 fn check_build_kinds(spec: &DockerBuildSpec) -> anyhow::Result<()> {
-    use super::{RuntimeRead, check_value_kinds, check_value_list, check_value_map};
-    const D: &str = "docker_build";
-    check_value_map(D, "build_args", &spec.build_args, RuntimeRead::Label)?;
+    use super::{LABEL_KINDS, check_list, check_map, selector_kinds};
+    const BUILD_ARGS: hcore::template::FieldPolicy<'static> = selector_kinds(
+        "a Dockerfile can use a build arg to select what is built (`FROM \
+         alpine@sha256:${D}`, `COPY --from=${X}`, `BUILDKIT_SYNTAX`), so a hit would serve an \
+         image built from another base",
+    );
+    const STAGE: hcore::template::FieldPolicy<'static> = selector_kinds(
+        "`stage` chooses which stage is built, so a hit would serve an image built for another",
+    );
+    check_map("build_args", &spec.build_args, &BUILD_ARGS)?;
     if let Some(stage) = &spec.stage {
-        check_value_kinds(
-            D,
-            "stage",
-            stage.raw(),
-            RuntimeRead::Refused(
-                "it chooses which stage is built, and a cached image would be served for \
-                 another",
-            ),
-        )?;
+        hcore::template::check_field_kinds(&"stage", stage.raw(), &STAGE)?;
     }
-    check_value_list(D, "cache_from", &spec.cache_from, RuntimeRead::Label)?;
-    check_value_list(D, "cache_to", &spec.cache_to, RuntimeRead::Label)
+    check_list("cache_from", &spec.cache_from, &LABEL_KINDS)?;
+    check_list("cache_to", &spec.cache_to, &LABEL_KINDS)
 }
 
 /// Bump to invalidate cached builds when the output layout / arg recipe changes.
@@ -604,9 +610,12 @@ impl Hash for DockerBuildDef {
         self.platform_contexts.hash(state);
         // `cache_from` / `cache_to` are deliberately excluded: they select where
         // BuildKit may reuse layers from, which changes how long a build takes
-        // and can change the exported layer digests, but never what the image
-        // does. Changing them must not bust an otherwise-valid heph entry — and
-        // on a heph cache hit no build runs, so they have no effect at all.
+        // and can change the exported layer digests (and `type=inline` writes
+        // cache metadata into the image config), but never what the image
+        // does. Editing their text does not bust an otherwise-valid heph entry,
+        // and on a heph cache hit no build runs, so they have no effect at all.
+        // A `${read://…}` in one is the exception: the host appends a hashed
+        // edge to its producer, so a new value is a miss, never a wrong build.
     }
 }
 
@@ -826,7 +835,7 @@ impl ManagedDriver for Driver {
         let addr = &req.target_spec.addr;
         let spec =
             DockerBuildSpec::from(&req.target_spec.config).context("parse docker_build config")?;
-        check_build_kinds(&spec)?;
+        check_build_kinds(&spec).with_context(|| addr.format())?;
         let pkg = addr.package.clone();
         let pkg_str = addr.package.as_str();
 
@@ -3553,25 +3562,53 @@ exit 0
         }
     }
 
-    /// `${runtime_read:}` is taken by the build args (labels) and the cache
-    /// refs (no output depends on them), and refused, named, in `stage`,
-    /// which chooses what is built.
+    /// `${runtime_read:}` is taken by the cache refs (off the def hash
+    /// already), and refused, named, in `stage` and the build args, either of
+    /// which can choose what is built.
     #[tokio::test]
-    async fn runtime_read_is_refused_only_in_stage() {
+    async fn runtime_read_is_refused_where_it_could_select() {
         let sbx = Sandbox::new("app");
         for key in DEFERRABLE_KEYS {
             let config = with(key, shaped(key, "${runtime_read://app:v}"));
-            if key == "stage" {
-                let err = parse_err(&sbx, "//app:img", config).await;
-                assert!(
-                    err.contains("`stage` holds `${runtime_read://app:v}`")
-                        && err.contains("chooses which stage is built"),
-                    "{err}"
-                );
-            } else {
-                parse_in(&sbx, "//app:img", config).await;
+            match key {
+                "stage" => {
+                    let err = parse_err(&sbx, "//app:img", config).await;
+                    assert!(
+                        err.contains("`stage` holds `${runtime_read://app:v}`")
+                            && err.contains("chooses which stage is built")
+                            && err.contains("//app:img"),
+                        "{err}"
+                    );
+                }
+                "build_args" => {
+                    let err = parse_err(&sbx, "//app:img", config).await;
+                    assert!(
+                        err.contains("`build_args.K` holds `${runtime_read://app:v}`")
+                            && err.contains("`FROM alpine@sha256:${D}`")
+                            && err.contains("//app:img"),
+                        "{err}"
+                    );
+                }
+                _ => {
+                    parse_in(&sbx, "//app:img", config).await;
+                }
             }
         }
+    }
+
+    /// A build arg's key takes no reference: the shared decoder refuses one.
+    #[tokio::test]
+    async fn a_reference_in_a_build_arg_key_is_refused() {
+        let sbx = Sandbox::new("app");
+        let config = with(
+            "build_args",
+            Value::Map(HashMap::from([(
+                "${read://app:k}".to_string(),
+                Value::String("v".to_string()),
+            )])),
+        );
+        let err = parse_err(&sbx, "//app:img", config).await;
+        assert!(err.contains("deferred value reference"), "{err}");
     }
 
     /// At run each deferrable field is its resolved value, and that is what
@@ -3593,9 +3630,18 @@ exit 0
                     Value::Map(HashMap::from([
                         (
                             "VERSION".to_string(),
-                            Value::String("${runtime_read://app:v}".to_string()),
+                            Value::String("${read://app:v}".to_string()),
                         ),
                         ("LIT".to_string(), Value::String("$$x".to_string())),
+                        // Mixed: only the read is replaced.
+                        (
+                            "HOMED".to_string(),
+                            Value::String("${HOME}/${read://x:y}".to_string()),
+                        ),
+                        (
+                            "ESCAPED".to_string(),
+                            Value::String("a$$b${read://x:y}".to_string()),
+                        ),
                     ])),
                 ),
                 ("stage", Value::String("${read://app:stage}".to_string())),
@@ -3612,19 +3658,33 @@ exit 0
         let def = target.def_de::<DockerBuildDef>();
         let id = "r".to_string();
         let mut req = hplugin::driver::RunRequest::new(&id, &target, PathBuf::new());
+        // Each raw text as the host renders it: its references substituted,
+        // everything else byte for byte.
+        let host = |raw: &str| {
+            hcore::template::substitute(raw, hcore::template::DEFERRED_KINDS, |r| {
+                Ok(match r.raw {
+                    "${read://app:v}" => "1.2.3",
+                    "${read://app:stage}" => "runtime",
+                    "${read://infra:reg}" => "reg.io",
+                    "${read://x:y}" => "V",
+                    other => panic!("unexpected {other}"),
+                }
+                .to_string())
+            })
+            .expect("substitute")
+        };
         req.deferred = [
-            ("${runtime_read://app:v}", "1.2.3"),
-            ("${read://app:stage}", "runtime"),
-            (
-                "type=registry,ref=${read://infra:reg}/app:cache",
-                "type=registry,ref=reg.io/app:cache",
-            ),
+            "${read://app:v}",
+            "${read://app:stage}",
+            "type=registry,ref=${read://infra:reg}/app:cache",
+            "${HOME}/${read://x:y}",
+            "a$$b${read://x:y}",
         ]
         .into_iter()
-        .map(|(k, v)| {
+        .map(|k| {
             (
                 k.to_string(),
-                hplugin::driver::DeferredValue::Ready(v.to_string()),
+                hplugin::driver::DeferredValue::Ready(host(k)),
             )
         })
         .collect();
@@ -3646,10 +3706,12 @@ exit 0
             "--target runtime",
             "--build-arg LIT=$$x",
             "--build-arg VERSION=1.2.3",
+            "--build-arg HOMED=${HOME}/V",
+            "--build-arg ESCAPED=a$$bV",
             "--cache-from type=registry,ref=reg.io/app:cache",
         ] {
             assert!(argv.contains(want), "{want}: {argv}");
         }
-        assert!(!argv.contains("${"), "an unresolved reference: {argv}");
+        assert!(!argv.contains("${read"), "an unresolved reference: {argv}");
     }
 }

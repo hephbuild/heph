@@ -295,7 +295,9 @@ impl ManagedDriver for Driver {
         // A ref holding a `${read://…}` is known only at run, where the pull
         // warns on what it resolved to (`resolved_ref_warning`); and its
         // producer's content is in the key, so the key moves with the ref.
-        let src_reads = super::check_reads("oci_pull", "ref", spec.src.raw())?;
+        let src_reads =
+            hcore::template::check_field_kinds(&"ref", spec.src.raw(), &super::REF_KINDS)
+                .with_context(|| addr.format())?;
         let src = spec.src.raw();
         if !src_reads && !is_digest_pinned(src) {
             tracing::warn!(image = src, "{}", unpinned_tag_warning(src, &addr.format()));
@@ -875,7 +877,7 @@ mod tests {
         for bad in ["${src://app:x}", "alpine:${TAG}"] {
             let err = format!("{:#}", parse_ref(bad).await.err().expect("refused"));
             assert!(
-                err.contains("`ref` holds") && err.contains("oci_pull"),
+                err.contains("`ref` holds") && err.contains("//base:alpine"),
                 "{bad}: {err}"
             );
         }

@@ -472,6 +472,152 @@ pub fn substitute(
     Ok(out)
 }
 
+/// Whether a deferrable field takes `${runtime_read://…}` besides
+/// `${read://…}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeRead<'a> {
+    /// It does: the field is a label (a version stamped into an image, an env
+    /// value), and an artifact keeping the value it was built with is what the
+    /// author accepts by writing one.
+    Allow,
+    /// It does not, for the reason given: a clause completing "kept out of the
+    /// cache key, and …", saying what the field selects.
+    Refuse(&'a str),
+}
+
+/// What a `${…}` heph does not own means in a deferrable field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Foreign<'a> {
+    /// Text, reproduced byte for byte, as it was before the field was
+    /// deferrable: a value field (an env value, a build arg) whose text is
+    /// somebody else's and may hold `${HOME}` or an unterminated `${`.
+    Text,
+    /// Refused wherever it appears, with a reference beside it or not: a
+    /// reference-shaped field (a url, an image reference, a flake reference)
+    /// in which no `${…}` means anything, so one is a typo (`${reads://…}`).
+    /// `own` names the bare `${name}`s the driver substitutes itself, which
+    /// are taken (`${image_hashout}` in a push's `ref`).
+    Refuse {
+        /// The bare `${name}`s the driver substitutes itself.
+        own: &'a [&'a str],
+    },
+}
+
+/// Which `${…}` a deferrable field takes. `${read://…}` always; `$$` is always
+/// text, reproduced verbatim whether or not a reference appears; `${src:}`,
+/// `${resource:}` and `${endpoint:}` never.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldPolicy<'a> {
+    pub runtime_read: RuntimeRead<'a>,
+    pub foreign: Foreign<'a>,
+}
+
+/// Refuse, at parse, a `${…}` that deferrable field `field` does not take, per
+/// `policy`. `Ok(true)` when `raw` holds a `${read://…}` (or an allowed
+/// `${runtime_read://…}`), so its value is known only at run.
+///
+/// The one answer to "which kinds does this field take?", so two fields of the
+/// same shape cannot disagree about `$$` or a stray `${FOO}`. `field` is only
+/// formatted on refusal: pass `&format_args!("env.{k}")` for an entry.
+///
+/// - `${src:}` is a path in this run's sandbox: gone once the run ends, and
+///   never a value a field configures.
+/// - `${resource:}` / `${endpoint:}` are this run's allotment and the address
+///   its client bound: what a target produces must not depend on them.
+pub fn check_field_kinds(
+    field: &dyn std::fmt::Display,
+    raw: &str,
+    policy: &FieldPolicy<'_>,
+) -> anyhow::Result<bool> {
+    use anyhow::Context as _;
+    let pieces = match policy.foreign {
+        // Text that does not tokenize is text too: only a reference heph owns
+        // makes the field's text matter.
+        Foreign::Text if !has_deferred_ref(raw) => return Ok(false),
+        Foreign::Refuse { .. } if !has_ref(raw) => return Ok(false),
+        Foreign::Text | Foreign::Refuse { .. } => {
+            parse(raw).with_context(|| format!("parse `{field}`"))?
+        }
+    };
+    let mut holds = false;
+    for piece in &pieces {
+        let Piece::Ref(r) = piece else {
+            // Text, and `$$`: reproduced verbatim by the substitution.
+            continue;
+        };
+        if claims(r.kind, r.arg, &[READ_KIND]) {
+            holds = true;
+            continue;
+        }
+        if claims(r.kind, r.arg, &[RUNTIME_READ_KIND]) {
+            match policy.runtime_read {
+                RuntimeRead::Allow => {
+                    holds = true;
+                    continue;
+                }
+                RuntimeRead::Refuse(why) => anyhow::bail!(
+                    "`{field}` holds `{}`: `${{runtime_read://…}}` is kept out of the cache key, \
+                     and {why}. A runtime read is a label, never a selector: use \
+                     `${{read://pkg:name}}`",
+                    r.raw
+                ),
+            }
+        }
+        if claims(r.kind, r.arg, &[SRC_KIND]) {
+            anyhow::bail!(
+                "`{field}` holds `{}`: `${{src://…}}` is a path in this run's sandbox, gone once \
+                 it ends, and never what `{field}` configures. Use `${{read://pkg:name}}` for a \
+                 producer's contents",
+                r.raw
+            );
+        }
+        if claims(r.kind, r.arg, &[RESOURCE_KIND]) {
+            anyhow::bail!(
+                "`{field}` holds `{}`: `${{resource:…}}` is this run's allotment, and what a \
+                 target produces must not depend on it",
+                r.raw
+            );
+        }
+        if claims(r.kind, r.arg, &[ENDPOINT_KIND]) {
+            anyhow::bail!(
+                "`{field}` holds `{}`: `${{endpoint:…}}` is the address an invocation's client \
+                 bound, and what a target produces must not depend on it",
+                r.raw
+            );
+        }
+        // A kind added to `DEFERRED_KINDS` and not yet classified here: refused
+        // rather than passed through as text.
+        if claims(r.kind, r.arg, DEFERRED_KINDS) {
+            anyhow::bail!(
+                "`{field}` holds `{}`, a reference `{field}` does not take: use \
+                 `${{read://pkg:name}}` for a producer's contents",
+                r.raw
+            );
+        }
+        match policy.foreign {
+            Foreign::Text => {}
+            Foreign::Refuse { own } if r.kind.is_none() && own.contains(&r.arg) => {}
+            Foreign::Refuse { own } => {
+                let mut takes = String::from("`${read://pkg:name}` for a target's output");
+                if policy.runtime_read == RuntimeRead::Allow {
+                    takes.push_str(", `${runtime_read://pkg:name}` for one kept out of the key");
+                }
+                for name in own {
+                    takes.push_str(", `${");
+                    takes.push_str(name);
+                    takes.push_str("}`");
+                }
+                anyhow::bail!(
+                    "`{field}` holds `{}`, which nothing substitutes: `{field}` takes only \
+                     {takes}",
+                    r.raw
+                );
+            }
+        }
+    }
+    Ok(holds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +1084,119 @@ mod tests {
         .expect("sub");
         assert_eq!(out, "V-V");
         assert_eq!(seen, 2);
+    }
+
+    const VALUE: FieldPolicy<'static> = FieldPolicy {
+        runtime_read: RuntimeRead::Allow,
+        foreign: Foreign::Text,
+    };
+    const SELECTOR: FieldPolicy<'static> = FieldPolicy {
+        runtime_read: RuntimeRead::Refuse("it selects what is fetched"),
+        foreign: Foreign::Refuse { own: &[] },
+    };
+    const OWN: FieldPolicy<'static> = FieldPolicy {
+        runtime_read: RuntimeRead::Refuse("it selects what is pushed"),
+        foreign: Foreign::Refuse {
+            own: &["image_hashout"],
+        },
+    };
+
+    /// `Ok(holds)` or the refusal's text.
+    fn kinds(raw: &str, policy: &FieldPolicy<'_>) -> Result<bool, String> {
+        check_field_kinds(&format_args!("f.k"), raw, policy).map_err(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn a_field_takes_what_its_policy_says() {
+        // (input, value policy, selector policy): `Ok(holds)`, or `Err(a
+        // substring of the refusal)`.
+        type Want = Result<bool, &'static str>;
+        let cases: &[(&str, Want, Want)] = &[
+            ("plain", Ok(false), Ok(false)),
+            ("", Ok(false), Ok(false)),
+            // `$$` is text, alone or beside a reference.
+            ("a$$b", Ok(false), Ok(false)),
+            ("a$$b${read://x:y}", Ok(true), Ok(true)),
+            ("${read://x:y}", Ok(true), Ok(true)),
+            // A foreign `${…}`: text in a value, a typo in a selector.
+            (
+                "${FOO}",
+                Ok(false),
+                Err("`${FOO}`, which nothing substitutes"),
+            ),
+            (
+                "${FOO}/${read://x:y}",
+                Ok(true),
+                Err("`${FOO}`, which nothing substitutes"),
+            ),
+            // bash substring of `$src`: not heph's.
+            ("${src:0:3}", Ok(false), Err("which nothing substitutes")),
+            (
+                "${src:0:3}${read://x:y}",
+                Ok(true),
+                Err("which nothing substitutes"),
+            ),
+            // Near-miss kinds are not heph's either.
+            (
+                "${reads://x:y}",
+                Ok(false),
+                Err("`${reads://x:y}`, which nothing"),
+            ),
+            ("${read:x:y}", Ok(false), Err("which nothing substitutes")),
+            (
+                "${resource:CPU}",
+                Ok(false),
+                Err("which nothing substitutes"),
+            ),
+            // Unterminated: text in a value, refused naming the field in a
+            // selector.
+            ("a${b", Ok(false), Err("parse `f.k`")),
+            ("${read://x:y}${", Ok(false), Err("parse `f.k`")),
+            // runtime_read per policy.
+            (
+                "${runtime_read://x:y}",
+                Ok(true),
+                Err("it selects what is fetched"),
+            ),
+            // Refused everywhere.
+            (
+                "${src://x:y}",
+                Err("`${src://x:y}`: `${src://…}`"),
+                Err("sandbox"),
+            ),
+            (
+                "v-${resource:cpu}",
+                Err("`${resource:…}`"),
+                Err("allotment"),
+            ),
+            ("${endpoint:debug}", Err("`${endpoint:…}`"), Err("client")),
+            ("${endpoint:}", Err("`${endpoint:…}`"), Err("client")),
+        ];
+        for (raw, value, selector) in cases {
+            for (policy, want) in [(&VALUE, value), (&SELECTOR, selector)] {
+                let got = kinds(raw, policy);
+                match (want, &got) {
+                    (Ok(w), Ok(g)) => assert_eq!(w, g, "{raw:?} under {policy:?}"),
+                    (Err(w), Err(g)) => {
+                        assert!(g.contains(w), "{raw:?} under {policy:?}: {g}");
+                        assert!(g.contains("`f.k`"), "names the field: {g}");
+                    }
+                    _ => panic!("{raw:?} under {policy:?}: want {want:?}, got {got:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_s_own_variable_is_taken_and_listed() {
+        assert_eq!(kinds("r:${image_hashout}", &OWN), Ok(false));
+        assert_eq!(kinds("${read://x:y}:${image_hashout}", &OWN), Ok(true));
+        // A typo of it is refused, and the refusal lists what the field takes.
+        let e = kinds("r:${hashout}", &OWN).expect_err("typo");
+        assert!(e.contains("`${image_hashout}`"), "{e}");
+        assert!(!e.contains("runtime_read"), "{e}");
+        // Only as a bare name.
+        assert!(kinds("${x:image_hashout}", &OWN).is_err());
     }
 
     #[test]

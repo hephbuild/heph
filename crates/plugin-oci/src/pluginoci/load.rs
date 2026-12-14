@@ -541,7 +541,10 @@ impl ManagedDriver for Driver {
         // A `tag` holding a `${read://…}` names its repository too, or not,
         // only once it has a value, so both halves wait for the run.
         let (repo, tag, tag_read) = match spec.tag {
-            Some(r) if super::check_reads("oci_load", "tag", r.raw())? => {
+            Some(r)
+                if hcore::template::check_field_kinds(&"tag", r.raw(), &super::REF_KINDS)
+                    .with_context(|| addr.format())? =>
+            {
                 (String::new(), None, Some(r))
             }
             Some(r) => {

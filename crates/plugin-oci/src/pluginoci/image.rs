@@ -266,29 +266,31 @@ impl ImageConfig {
     }
 }
 
-/// Why `${runtime_read://…}` is refused in an image config attribute other
-/// than an env value or a label: it completes "because …".
-const RUNTIME_READ_RUNS: &str = "it decides what the image runs, and a cached image would keep \
-                                 the value it was built with";
+/// What an image config attribute other than an env value or a label takes:
+/// `${runtime_read://…}` is refused there, since the attribute decides what
+/// the image runs.
+const RUNS_KINDS: hcore::template::FieldPolicy<'static> = super::selector_kinds(
+    "the field decides what the image runs, so a cached image would keep the value it was \
+     built with",
+);
 
 /// Refuse, at parse, a reference kind an image config attribute does not
 /// take. Env values and labels are labels; the rest decide what the image
 /// runs.
 fn check_config_kinds(spec: &OciImageSpec) -> anyhow::Result<()> {
-    use super::{RuntimeRead, check_value_kinds, check_value_list, check_value_map};
-    const D: &str = "oci.image";
-    let runs = RuntimeRead::Refused(RUNTIME_READ_RUNS);
-    check_value_list(D, "entrypoint", &spec.entrypoint, runs)?;
-    check_value_list(D, "cmd", &spec.cmd, runs)?;
-    check_value_list(D, "exposed_ports", &spec.exposed_ports, runs)?;
+    use super::{LABEL_KINDS, check_list, check_map};
+    use hcore::template::check_field_kinds;
+    check_list("entrypoint", &spec.entrypoint, &RUNS_KINDS)?;
+    check_list("cmd", &spec.cmd, &RUNS_KINDS)?;
+    check_list("exposed_ports", &spec.exposed_ports, &RUNS_KINDS)?;
     if let Some(user) = &spec.user {
-        check_value_kinds(D, "user", user.raw(), runs)?;
+        check_field_kinds(&"user", user.raw(), &RUNS_KINDS)?;
     }
     if let Some(workdir) = &spec.workdir {
-        check_value_kinds(D, "workdir", workdir.raw(), runs)?;
+        check_field_kinds(&"workdir", workdir.raw(), &RUNS_KINDS)?;
     }
-    check_value_map(D, "env", &spec.env, RuntimeRead::Label)?;
-    check_value_map(D, "labels", &spec.labels, RuntimeRead::Label)
+    check_map("env", &spec.env, &LABEL_KINDS)?;
+    check_map("labels", &spec.labels, &LABEL_KINDS)
 }
 
 /// Bump to invalidate cached images when the emitted bytes change shape.
@@ -564,7 +566,7 @@ impl ManagedDriver for Driver {
         let addr = &req.target_spec.addr;
         let pkg = addr.package.to_owned();
         let spec = OciImageSpec::from(&req.target_spec.config).context("parse oci_image config")?;
-        check_config_kinds(&spec)?;
+        check_config_kinds(&spec).with_context(|| addr.format())?;
 
         anyhow::ensure!(
             !spec.platforms.is_empty(),
@@ -1980,5 +1982,60 @@ mod tests {
             ImageConfig::resolve(&unresolved, &req).expect_err("unresolved")
         );
         assert!(err.contains("resolve `user`"), "{err}");
+    }
+
+    /// A field mixing a read with text heph does not own parses, and only
+    /// the read is replaced: `${HOME}` and `$$` reach the config as written.
+    #[test]
+    fn a_mixed_field_keeps_its_text_around_the_read() {
+        use hcore::htvalue::Value;
+        const MIXED: [&str; 2] = ["${HOME}/${read://x:y}", "a$$b${read://x:y}"];
+        let parsed = parse_image(&with(
+            "env",
+            Value::Map(HashMap::from([
+                ("H".to_string(), Value::String(MIXED[0].to_string())),
+                ("E".to_string(), Value::String(MIXED[1].to_string())),
+            ])),
+        ))
+        .expect("parses");
+        let target = parsed.target_def;
+        let d = target.def_de::<OciImageDef>();
+        let id = "r".to_string();
+        let mut req = hplugin::driver::RunRequest::new(&id, &target, PathBuf::new());
+        // Each raw text as the host renders it.
+        req.deferred = MIXED
+            .into_iter()
+            .map(|raw| {
+                let v = hcore::template::substitute(raw, hcore::template::DEFERRED_KINDS, |_| {
+                    Ok("V".to_string())
+                })
+                .expect("substitute");
+                (raw.to_string(), hplugin::driver::DeferredValue::Ready(v))
+            })
+            .collect();
+        let config = ImageConfig::resolve(d, &req).expect("resolve");
+        assert_eq!(config.env["H"], "${HOME}/V");
+        assert_eq!(config.env["E"], "a$$bV");
+    }
+
+    /// An env or label key takes no reference: the shared decoder refuses one.
+    #[test]
+    fn a_reference_in_an_env_or_label_key_is_refused() {
+        use hcore::htvalue::Value;
+        for key in ["env", "labels"] {
+            let err = format!(
+                "{:#}",
+                parse_image(&with(
+                    key,
+                    Value::Map(HashMap::from([(
+                        "${read://x:y}".to_string(),
+                        Value::String("v".to_string()),
+                    )])),
+                ))
+                .err()
+                .unwrap_or_else(|| panic!("{key}: a reference in a key accepted"))
+            );
+            assert!(err.contains("deferred value reference"), "{key}: {err}");
+        }
     }
 }
