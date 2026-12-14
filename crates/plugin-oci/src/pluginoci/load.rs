@@ -253,8 +253,15 @@ impl OciLoadDef {
             LoadRef::Literal { repo, tag } => Ok((repo.clone(), tag.clone())),
             LoadRef::Read(raw) => {
                 let value = req.resolve(raw).context("resolve `tag`")?;
-                split_ref(&value)
-                    .with_context(|| format!("`tag` {:?} resolved to {value:?}", raw.raw()))
+                let resolved = || format!("`tag` {:?} resolved to {value:?}", raw.raw());
+                // `split_ref`'s own refusal tells a literal to drop the field;
+                // a computed one has nothing to drop.
+                anyhow::ensure!(
+                    !value.is_empty(),
+                    "{}, which names no repository",
+                    resolved()
+                );
+                split_ref(&value).with_context(resolved)
             }
         }
     }
@@ -1257,14 +1264,16 @@ mod tests {
                 && err.contains("a label, never a selector"),
             "{err}"
         );
-        let err = format!(
-            "{:#}",
-            parse_tag("app:${src://app:v}")
-                .await
-                .err()
-                .expect("refused")
-        );
-        assert!(err.contains("`tag` holds `${src://app:v}`"), "{err}");
+        for bad in ["${src://app:v}", "${resource:cpu}"] {
+            let err = format!(
+                "{:#}",
+                parse_tag(&format!("app:{bad}"))
+                    .await
+                    .err()
+                    .expect("refused")
+            );
+            assert!(err.contains(&format!("`tag` holds `{bad}`")), "{err}");
+        }
     }
 
     /// At run a computed `tag` is split as a literal one is at parse: a
@@ -1292,6 +1301,13 @@ mod tests {
         let err = format!("{:#}", halves("app@sha256:00").expect_err("digest"));
         assert!(
             err.contains(r#"`tag` "${read://app:ref}" resolved to "app@sha256:00""#),
+            "{err}"
+        );
+        // Empty: nothing to drop, so not the literal's "drop it" advice.
+        let err = format!("{:#}", halves("").expect_err("empty"));
+        assert!(
+            err.contains(r#"`tag` "${read://app:ref}" resolved to "", which names no repository"#)
+                && !err.contains("drop it"),
             "{err}"
         );
     }

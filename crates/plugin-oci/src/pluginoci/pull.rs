@@ -454,6 +454,12 @@ impl ManagedDriver for Driver {
         let raw = def.src.raw();
         let src = req.request.resolve(&def.src).context("resolve `ref`")?;
         let src = src.as_ref();
+        // Named here rather than by the registry client, whose error for an
+        // image called "" says nothing about which field or producer wrote it.
+        anyhow::ensure!(
+            !src.trim().is_empty(),
+            "`ref` {raw:?} resolved to {src:?}, which names no image"
+        );
         // Parse warned on a literal ref pulled with credentials into a shared
         // cache; a computed one has a value only now.
         if hcore::template::has_deferred_ref(raw)
@@ -958,7 +964,7 @@ mod tests {
                 && err.contains("a label, never a selector"),
             "{err}"
         );
-        for bad in ["${src://app:x}", "alpine:${TAG}"] {
+        for bad in ["${src://app:x}", "alpine:${TAG}", "alpine:${resource:cpu}"] {
             let err = format!("{:#}", parse_ref(bad).await.err().expect("refused"));
             assert!(
                 err.contains("`ref` holds") && err.contains("//base:alpine"),
@@ -995,5 +1001,41 @@ mod tests {
             "{:?}",
             reg.requests()
         );
+    }
+
+    /// A computed ref that resolves to nothing fails naming the field and its
+    /// text, before any registry is asked for an image called "".
+    #[tokio::test]
+    async fn a_read_ref_resolving_to_nothing_fails_naming_ref() {
+        use crate::pluginoci::testfake::{Sandbox, run_request};
+        let def = parse(
+            "//base:alpine",
+            cfg(&[("ref", Value::String("${read://infra:base}".to_string()))]),
+        )
+        .await
+        .target_def;
+        let sbx = Sandbox::new("base");
+        let rid = "req".to_string();
+        for value in ["", " \n"] {
+            let mut req = run_request(&rid, "hashin", &def, &sbx, &[]);
+            req.request.deferred = std::collections::BTreeMap::from([(
+                "${read://infra:base}".to_string(),
+                hplugin::driver::DeferredValue::Ready(value.to_string()),
+            )]);
+            let err = format!(
+                "{:#}",
+                Driver::new()
+                    .run(req, &StdCancellationToken::new())
+                    .await
+                    .err()
+                    .expect("an empty ref must fail")
+            );
+            assert!(
+                err.contains(&format!(
+                    "`ref` \"${{read://infra:base}}\" resolved to {value:?}"
+                )),
+                "{value:?}: {err}"
+            );
+        }
     }
 }
