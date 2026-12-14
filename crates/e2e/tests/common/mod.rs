@@ -25,10 +25,10 @@ pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
 
 /// The plugins whose presenters and BUILD functions a [`Workspace`] configures
 /// beside auth's (D7, D3): a workspace presenting through aws, gcp, gh,
-/// kubernetes or docker, or calling `heph.aws.*` or `heph.gh.*`, names these
-/// plugin entries, so the harness does too. `oci` here is its presenters
-/// only: `heph.auth.oidc("github_actions")` is `heph.gh.actions_id_token`
-/// (D7).
+/// kubernetes or docker, or calling `heph.aws.*`, `heph.gcp.*`, `heph.gh.*`,
+/// `heph.k8s.*` or `heph.oci.docker`, names these plugin entries, so the
+/// harness does too. `oci` here is its presenter and its function only:
+/// `heph.auth.oidc("github_actions")` is `heph.gh.actions_id_token` (D7).
 pub type PresenterPlugin = (
     &'static str,
     fn() -> Vec<Arc<dyn CredentialPresenter>>,
@@ -58,7 +58,7 @@ pub const PRESENTER_PLUGINS: [PresenterPlugin; 5] = [
     (
         "oci",
         hplugin_oci::pluginoci::credential::presenters,
-        |_| vec![],
+        hplugin_oci::pluginoci::credential::functions,
     ),
 ];
 

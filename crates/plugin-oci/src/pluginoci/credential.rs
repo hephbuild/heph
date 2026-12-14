@@ -2,14 +2,18 @@
 //! protocol, `oci.docker`.
 //!
 //! A credential presents it with `helper = {"presenter": "oci.docker",
-//! "registries": [...]}` (or `heph.auth.docker(...)`); the rest of that dict is
-//! this presenter's config, which it checks itself. A workspace that does not
-//! configure the `oci` plugin is refused at parse, naming the component.
+//! "registries": [...]}` (or `heph.oci.docker(...)`, the plugin's one BUILD
+//! function); the rest of that dict is this presenter's config, which it
+//! checks itself. A workspace that does not configure the `oci` plugin is
+//! refused at parse, naming the component.
 //!
 //! A token-only source (`bearer`) needs the helper's `username`, the name the
 //! registry takes the token under: without it the kind check refuses the
 //! source at parse (the presenter's `requires`).
 
+use hcore::htvalue::Value;
+use hcore::htvalue::signature::{Param, ParamType};
+use hplugin::credential::declare::{self, presentation_ty};
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_fields, is_write, json_line, no_deferred, path_string,
     require, strings,
@@ -18,12 +22,61 @@ use hplugin::credential::{
     AcceptedField, CheckRequest, Claim, CredentialPresenter, HelperFieldType, PresentRequest,
     PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
 };
+use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Every presenter the oci plugin provides.
 pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
     vec![Arc::new(Docker)]
+}
+
+/// The oci plugin's BUILD functions, named `plugin` (its configured name):
+/// `heph.oci.docker`. Pure: it reads only its arguments.
+pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
+    vec![declare::pure_fn_positional(
+        plugin,
+        "docker",
+        vec![Param::required("registries", declare::strs())],
+        vec![Param::optional("username", ParamType::String, Value::Null())],
+        presentation_ty(),
+        "Present the credential through the **Docker credential-helper** protocol: \
+         heph writes a `DOCKER_CONFIG` directory whose `credHelpers` names each \
+         registry, and prepends the directory holding a `docker-credential-heph` \
+         shim to `PATH`. This is the only presentation that touches `PATH`, because \
+         Docker resolves a helper by executable name. `username` is the name a \
+         token-only credential is answered under, the registry's own convention \
+         (`oauth2accesstoken` for Artifact Registry, `x-access-token` for ghcr.io, \
+         `AWS` for ECR); the material's own username wins. Without it the material \
+         must hold one, and a token-only source is refused at parse.",
+        docker,
+    )]
+}
+
+/// `heph.oci.docker(registries, username = None)`: the `oci.docker` helper
+/// for `registries`. `username` is set only when passed, so a declaration
+/// without it keeps its resolution key.
+fn docker(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    let func = format!("heph.{plugin}.docker");
+    let registries = declare::positional_strings(args, &func, "`registries`")?;
+    let mut helper = HashMap::from([
+        (
+            "presenter".to_string(),
+            Value::String(COMPONENT.to_string()),
+        ),
+        (
+            "registries".to_string(),
+            Value::List(registries.into_iter().map(Value::String).collect()),
+        ),
+    ]);
+    if let Some(username) = declare::opt_string(args, &func, "username")? {
+        helper.insert("username".to_string(), Value::String(username));
+    }
+    Ok(Value::Map(HashMap::from([(
+        "helper".to_string(),
+        Value::Map(helper),
+    )])))
 }
 
 /// The executable name Docker resolves `credHelpers: {…: "heph"}` to; the host
@@ -59,7 +112,7 @@ struct DockerConfig {
 
 /// The `requires` hint for material with no username: what to set instead.
 const USERNAME_HINT: &str = "A registry takes a token as the password of basic auth, under a \
-     username of its own convention: pass it as `username = \"…\"` to `heph.auth.docker` (the \
+     username of its own convention: pass it as `username = \"…\"` to `heph.oci.docker` (the \
      helper's `username`), e.g. `oauth2accesstoken` for Artifact Registry, `x-access-token` for \
      ghcr.io, `AWS` for ECR";
 

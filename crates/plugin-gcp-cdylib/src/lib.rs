@@ -2,8 +2,9 @@
 //!
 //! Exports a single stabby `create` entry that hands back the plugin's
 //! credential presenter (`gcp`, executable-sourced external-account
-//! credentials) as an ABI-stable handle, and its BUILD function
-//! (`heph.gcp.access_token`). No provider, no driver, no hook. The host
+//! credentials) as an ABI-stable handle, and its BUILD functions
+//! (`heph.gcp.access_token`, `heph.gcp.token_env`,
+//! `heph.gcp.workload_identity`). No provider, no driver, no hook. The host
 //! registers the presenter exactly as a builtin's, under the same declaration
 //! and render checks.
 //!

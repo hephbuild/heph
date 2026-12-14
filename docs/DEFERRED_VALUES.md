@@ -21,7 +21,7 @@ target(
     name    = "aws",
     driver  = "auth.credential",
     sources = [heph.gh.actions_id_token(audience = WIF,
-                                        present = heph.auth.aws_web_identity(
+                                        present = heph.aws.web_identity(
                                             role = "${read://infra/aws:role-arn}"))],
 )
 ```

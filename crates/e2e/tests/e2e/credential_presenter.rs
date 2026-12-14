@@ -2,8 +2,9 @@
 //! checked against what it declared before a byte is written, and the helper
 //! shims a presentation puts on `PATH` come after the target's own tools.
 //!
-//! The first test drives `Engine::present_through` with a presenter the test
-//! registers under a plugin of its own, so the presenter can render anything
+//! The first test takes a run's steps (`Engine::presenter`, then `render`
+//! against `Engine::presenter_reservations`, then `write_rendered`) with a
+//! presenter the test registers under a plugin of its own, so it can render anything
 //! at all — exactly what a third-party plugin could. The other two go through
 //! a real run with the builtin Docker presenter, whose shim is the one name a
 //! presentation puts on `PATH`.
@@ -51,6 +52,17 @@ impl CredentialPresenter for Echo {
         }
         Ok(serde_json::from_value(rendered)?)
     }
+}
+
+/// One presenter call as a run's presentation takes it: look the component
+/// up, render (checked against every presenter's reservations), then write.
+fn present(
+    engine: &heph::engine::Engine,
+    req: &PresentRequest,
+) -> anyhow::Result<heph::engine::credential_presenter::PresentedCall> {
+    let presenter = engine.presenter(COMPONENT)?;
+    let rendered = presenter.render(engine.presenter_reservations(), req)?;
+    presenter.write_rendered(req, rendered)
 }
 
 /// A presentation request for `dir`, rendering `rendered`.
@@ -112,7 +124,7 @@ async fn a_presenter_writing_an_undeclared_key_or_path_is_refused() -> anyhow::R
         "files": {"token": b"s3cret".to_vec()},
         "sections": [{"claims": ["p"], "entries": [["token_key", "v"]]}],
     });
-    let call = engine.present_through(COMPONENT, &request(dir.path(), &declared))?;
+    let call = present(engine, &request(dir.path(), &declared))?;
     assert_eq!(
         call.env.get("ECHO_TOKEN").map(String::as_str),
         Some("s3cret")
@@ -202,9 +214,7 @@ async fn a_presenter_writing_an_undeclared_key_or_path_is_refused() -> anyhow::R
             .as_object_mut()
             .expect("files is an object")
             .insert("token".to_string(), serde_json::json!([120]));
-        let err = engine
-            .present_through(COMPONENT, &request(&dir, &rendered))
-            .expect_err(row);
+        let err = present(engine, &request(&dir, &rendered)).expect_err(row);
         let msg = format!("{err:#}");
         assert!(
             msg.contains(names),
@@ -231,7 +241,7 @@ const DOCKER_CREDENTIAL: &str = r#"
 target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"token\":\"reg-material\"}'"],
            fields = {"token": "token"})],
-       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))
 "#;
 
 /// The target's tools lead `PATH`, the presentation's shim directory comes
@@ -314,11 +324,14 @@ async fn a_presentation_whose_plugin_is_not_configured_is_refused_naming_it() ->
         .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
         .build()?;
     let marker = ws.dir.path().join("acquired");
+    // Each presentation is the dict its plugin's function returns
+    // (`heph.aws.process()`, `heph.oci.docker([...])`): without the plugin
+    // the function is unknown at evaluation, and the dict reaches the check.
     let rows = [
-        ("aws", "heph.auth.aws_process()", "aws", "aws"),
+        ("aws", r#"{"helper": {"presenter": "aws"}}"#, "aws", "aws"),
         (
             "docker",
-            r#"heph.auth.docker(["ghcr.io"])"#,
+            r#"{"helper": {"presenter": "oci.docker", "registries": ["ghcr.io"]}}"#,
             "oci.docker",
             "oci",
         ),
@@ -375,5 +388,56 @@ target(name = "{name}", driver = "bash", out = "o.txt", cache = False,
         }
         assert!(!marker.exists(), "{present}: nothing acquired");
     }
+    Ok(())
+}
+
+/// D7's other half: a configured plugin that lacks the named component is
+/// the registry's typed [`UnknownPresenter`], naming the component, refused
+/// at the consumer's def before anything is acquired.
+///
+/// [`UnknownPresenter`]: heph::engine::credential_presenter::UnknownPresenter
+#[tokio::test]
+async fn a_presenter_its_configured_plugin_lacks_is_unknown() -> anyhow::Result<()> {
+    use heph::engine::credential_presenter::{PresenterPluginMissing, UnknownPresenter};
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .build()?;
+    let marker = ws.dir.path().join("acquired");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "touch {marker}; printf '{{\"token\":\"t\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"helper": {{"presenter": "auth.nope"}}}})
+"#,
+            marker = marker.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["true > o.txt"])
+"#,
+    );
+    let Err(e) = Arc::clone(&ws.engine)
+        .get_def(ws.engine.new_state(), &heph::htaddr::parse_addr("//app:a")?)
+        .await
+    else {
+        panic!("//app:a's def must be refused");
+    };
+    assert!(
+        hcore::hmemoizer::find::<PresenterPluginMissing>(&e).is_none(),
+        "the auth plugin is configured: {e:?}"
+    );
+    let unknown = hcore::hmemoizer::find::<UnknownPresenter>(&e)
+        .unwrap_or_else(|| panic!("a typed UnknownPresenter: {e:?}"));
+    assert_eq!(unknown.component, "auth.nope");
+    let msg = format!("{e:#}");
+    assert!(msg.contains("`auth.nope`"), "{msg}");
+    assert!(!marker.exists(), "nothing acquired");
     Ok(())
 }

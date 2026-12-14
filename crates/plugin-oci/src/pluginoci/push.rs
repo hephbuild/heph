@@ -61,7 +61,7 @@ struct OciPushSpec {
     /// certificate validation off.
     insecure: bool,
     /// Credentials to push with, as `credential` target addresses presented
-    /// with `heph.auth.docker([...])`. When set, the registry is authenticated
+    /// with `heph.oci.docker([...])`. When set, the registry is authenticated
     /// with these only — never with the host's own docker login — and a
     /// registry none of them covers is an error. When empty, the host's docker
     /// config is used, as the docker CLI would.

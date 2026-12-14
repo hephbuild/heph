@@ -212,7 +212,7 @@ impl Fixture {
 
 /// O12, option B for GKE, presented through the `gcp` helper presenter: an
 /// executable-sourced external account whose executable is the heph helper
-/// (`heph.auth.gcp(...)` is the token-file snapshot of the same document,
+/// (`heph.gcp.workload_identity(...)` is the token-file snapshot of the same document,
 /// which does not refresh). That presentation takes a subject token (`id_token`; a bearer access token is refused by
 /// kind, I14), so the source is a fake `gcloud auth print-identity-token`,
 /// a raw token with a source `ttl`. The fake `gke-gcloud-auth-plugin`, a tool
@@ -275,7 +275,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
 }
 
 /// Option B for EKS. `heph.aws.sso_profile` over a fake `aws` (`configure
-/// export-credentials`), presented as its default `heph.auth.aws_process`
+/// export-credentials`), presented as its default `heph.aws.process`
 /// profile: an `AWS_CONFIG_FILE` whose `credential_process` is the heph
 /// helper. The consumer runs the same fake `aws` as `aws eks get-token`, which
 /// reads that config as the SDK does, runs the process and signs with the

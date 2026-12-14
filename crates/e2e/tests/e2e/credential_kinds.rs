@@ -124,7 +124,7 @@ target(name = "c", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "echo > {ran}; printf '{{\"token\":\"t\"}}'"],
                       fields = {{"token": "token"}}),
                   heph.auth.env(["GITHUB_TOKEN"])],
-       present = heph.auth.git(["github.com"]))
+       present = heph.gh.git(["github.com"]))
 "#,
             ran = ran.display()
         ),

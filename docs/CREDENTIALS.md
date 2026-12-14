@@ -44,7 +44,7 @@ federated role in another region would otherwise compute the same input hash and
 serve each other's artifacts.
 
 The profile a *presentation* names is the exception, because it points the other
-way: `heph.auth.aws_process(profile = "ecr")` writes `[profile ecr]` into a
+way: `heph.aws.process(profile = "ecr")` writes `[profile ecr]` into a
 config heph generates, and the consumer's own hashed command selects it
 (`aws --profile ecr`). The name is a handle for one of the target's credentials.
 Which account sits behind it is that credential's identity, which the contract
@@ -54,7 +54,7 @@ above already keeps out of the output. What stays a selector is a profile in the
 **How far the vocabulary enforces it.** A presentation accepts exactly three
 keys, so `present = {"region": …}` is rejected outright. A content-selecting
 *value* is not caught: `present = {"env": {"AWS_REGION": "eu-west-1"}}` parses,
-because it is the same shape `heph.auth.aws_web_identity` uses to carry a role
+because it is the same shape `heph.aws.web_identity` uses to carry a role
 ARN — and a role ARN is a handle, not a selector. Nothing from the outside tells
 those apart.
 
@@ -118,7 +118,7 @@ aws = target(
         # refresh, so heph contains no AWS code at all — not even the exchange.
         # A `gh` plugin function: the workspace lists `gh` in `plugins:`.
         heph.gh.actions_id_token(audience = "sts.amazonaws.com",
-                                 present = heph.auth.aws_web_identity(
+                                 present = heph.aws.web_identity(
                                      role = "arn:aws:iam::123456789012:role/deployer")),
 
         # Laptop. Probe: `aws` is on PATH. Login: the vendor's own SSO flow,
@@ -130,7 +130,7 @@ aws = target(
                                   "session_token": "SessionToken"},
                        expires = "Expiration",
                        login   = [["aws", "sso", "login", "--profile", "acme"]],
-                       present = heph.auth.aws_process()),
+                       present = heph.aws.process()),
     ],
 )
 
@@ -176,7 +176,7 @@ ecr = target(
     driver  = "auth.credential",
     sources = [
         heph.gh.actions_id_token(audience = "sts.amazonaws.com",
-                                 present = heph.auth.aws_web_identity(
+                                 present = heph.aws.web_identity(
                                      role = "arn:aws:iam::111111111111:role/ecr-push",
                                      profile = "ecr")),
         # The repository commits tools/aws/config: an `sso-session` block and
@@ -190,7 +190,7 @@ ecr = target(
                        expires = "Expiration",
                        env     = {"AWS_CONFIG_FILE": "${workspace}/tools/aws/config"},
                        login   = [["aws", "sso", "login", "--sso-session", "corp"]],
-                       present = heph.auth.aws_process(profile = "ecr")),
+                       present = heph.aws.process(profile = "ecr")),
     ],
 )
 # `env` (profile "env", default = True) is declared the same way.
@@ -632,7 +632,7 @@ heph.auth.exec(
     kind    = "aws",
     login   = [["aws", "sso", "login", "--profile", "main"]],
     tools   = ["//tools:aws"],
-    present = heph.auth.aws_process(profile = "main"),  # unless `present` is given
+    present = heph.aws.process(profile = "main"),  # unless `present` is given
 )
 ```
 
@@ -641,7 +641,7 @@ Amazon ECR's registry password. The token lives 12 hours and the CLI reports
 no expiry, so the ttl re-acquires an hour early. `registry`
 (`<account>.dkr.ecr.<region>.amazonaws.com`) supplies `--region`; any other
 host is refused. It presents nothing of its own: present it on the credential
-with `heph.auth.docker([...])`, and give the AWS identity it runs as with
+with `heph.oci.docker([...])`, and give the AWS identity it runs as with
 `credentials = [<aws credential>]`. With `registry =
 "111111111111.dkr.ecr.eu-west-1.amazonaws.com"`:
 
@@ -754,8 +754,9 @@ Present the credential through a helper (`{"helper": {"presenter": "gcp",
 by default), and a deploy that outlives the material keeps working: the plugin
 asks the helper again, and the host re-runs the CLI in the credential's kept
 sandbox, with `HOME`, and answers with fresh material (D29). A snapshot
-presentation (an environment variable, a token file, `heph.auth.gcp(...)`'s
-file-sourced external account) does not refresh.
+presentation (an environment variable, a token file,
+`heph.gcp.workload_identity(...)`'s file-sourced external account) does not
+refresh.
 
 The `gcp` presentations carry a *subject token* for workload identity
 federation, so their source must yield `id_token` (the CI source,
@@ -770,7 +771,7 @@ gcp = target(
     name    = "gcp",
     driver  = "auth.credential",
     sources = [
-        heph.gh.actions_id_token(present = heph.auth.gcp(audience = …, impersonate = …)),
+        heph.gh.actions_id_token(present = heph.gcp.workload_identity(audience = …, impersonate = …)),
         heph.gcp.access_token(tool = "//tools:gcloud", present = heph.gcp.token_env()),
     ],
 )
@@ -822,12 +823,11 @@ the `heph.auth.*` source it stands for:
 | `heph.gh.cli_token(tool, bin = "gh", hostname = None)` | `heph.auth.exec([bin, "auth", "token"], tools = [tool])`, `login` `gh auth login`; `--hostname` on both when given | `bearer`, no expiry: never written to disk | wherever `bin` runs |
 | `heph.gh.job_token()` | `heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")` | `bearer` | `when = "env:GITHUB_ACTIONS"` |
 | `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"}, expires = {"jwt_exp": "value"})` | `id_token`, read from the job's environment: never written to disk. It expires at the JWT's `exp` | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
-| `heph.gh.present(hosts = "github.com")` | a presentation: exactly `heph.auth.github(hosts)`, `GH_TOKEN` and the `git` helper | — | — |
+| `heph.gh.present(hosts = "github.com")` | a presentation: `GH_TOKEN` and the `git` helper | — | — |
+| `heph.gh.git(hosts)` | a presentation: the `git` helper for `hosts` | — | — |
 
-`heph.gh.present` is a second spelling of `heph.auth.github`, which stays in
-`auth`: its presentation is part of its source's resolution key, so routing it
-elsewhere would move every key it made. The two return the same presentation
-and key alike.
+`heph.gh.present` replaced `heph.auth.github` and returns the presentation it
+returned, so a key made with the old spelling is the key the new one makes.
 
 `heph.auth.oidc("github_actions", …)`, and `heph.auth.oidc(…)` with no
 provider, is `heph.gh.actions_id_token(…)`: the function calls it through the
@@ -1354,19 +1354,29 @@ by name.
 |---|---|---|
 | `auth.template` | `auth` (builtin) | `env` and `files` templates |
 | `auth.netrc` | `auth` (builtin) | `heph.auth.netrc`'s merged netrc |
-| `gh.git` | `gh` | the git credential helper, `heph.auth.git`, and the helper half of `heph.auth.github` |
-| `aws` | `aws` | the AWS credential process, `heph.auth.aws_process` and `aws_web_identity`, and the per-consumer merge of every AWS credential into one config |
+| `gh.git` | `gh` | the git credential helper, `heph.gh.git`, and the helper half of `heph.gh.present` |
+| `aws` | `aws` | the AWS credential process, `heph.aws.process` and `web_identity`, and the per-consumer merge of every AWS credential into one config |
 | `gcp` | `gcp` | the executable credential source of an `external_account` file |
 | `k8s.kubernetes` | `k8s` | the client-go `ExecCredential` |
-| `oci.docker` | `oci` | the Docker credential helper, `heph.auth.docker` |
+| `oci.docker` | `oci` | the Docker credential helper, `heph.oci.docker` |
 
-`auth` keeps only the two generic presenters. `heph.auth.git` and
-`heph.auth.github` (a `GH_TOKEN` template plus `gh.git`) now need the `gh`
-plugin configured, like the `oci`, `aws`, `gcp` and `k8s` presets need
-theirs. The `heph.auth.*` vendor presets themselves stay in `auth` for now:
-they write `{"presenter": "<component>", …}` and nothing else of the vendor.
-`heph.gh.present()` returns the same presentation as `heph.auth.github`, so
-the two spellings key alike.
+`auth` keeps only the two generic presenters. Each vendor preset is a BUILD
+function of the plugin that owns its presenter, and needs that plugin
+configured. They left `heph.auth` with no forward, so a BUILD file still
+calling an old name fails as an unknown function:
+
+| Was | Is |
+|---|---|
+| `heph.auth.aws_process` | `heph.aws.process` |
+| `heph.auth.aws_web_identity` | `heph.aws.web_identity` |
+| `heph.auth.gcp` | `heph.gcp.workload_identity` |
+| `heph.auth.github` | `heph.gh.present` |
+| `heph.auth.git` | `heph.gh.git` |
+| `heph.auth.docker` | `heph.oci.docker` |
+
+Signatures and returned presentations are unchanged, so a credential's key
+does not move. `heph.auth.azure_workload` stays in `auth` until an `azure`
+plugin exists.
 
 **A presenter checks its own config.** `check` runs on each presentation's
 slice of a declaration when the credential is parsed, before anything is
@@ -1401,13 +1411,13 @@ entry. Everything else does, and the entry is the plugin's cdylib manifest
 |---|---|
 | `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, `azure_workload`, an `env`/`files` presentation | nothing (builtin `auth`) |
 | `heph.auth.oidc("github_actions")`, or `heph.auth.oidc()` with no provider | `gh` |
-| `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`; `heph.auth.git`, `heph.auth.github`, a `helper` naming `"gh.git"` | `gh` |
+| `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; a `helper` naming `"gh.git"` | `gh` |
 | `heph.aws.sso_profile`, `heph.aws.ecr_login` | `aws` |
-| `heph.auth.aws_process`, `heph.auth.aws_web_identity`, a `helper` naming `"aws"` (and so `sso_profile`'s default presentation) | `aws` |
+| `heph.aws.process`, `heph.aws.web_identity`, a `helper` naming `"aws"` (and so `sso_profile`'s default presentation) | `aws` |
 | `heph.gcp.access_token`, `heph.gcp.token_env` | `gcp` |
-| `heph.auth.gcp`, a `helper` naming `"gcp"` | `gcp` |
+| `heph.gcp.workload_identity`, a `helper` naming `"gcp"` | `gcp` |
 | `heph.k8s.exec_credential`, a `helper` naming `"k8s.kubernetes"` | `k8s` |
-| `heph.auth.docker`, a `helper` naming `"oci.docker"` | `oci` |
+| `heph.oci.docker`, a `helper` naming `"oci.docker"` | `oci` |
 
 A missing function's plugin fails the BUILD file at evaluation (the message is
 under "Vendor functions"); a missing presenter's plugin fails the consumer
@@ -1831,7 +1841,7 @@ ghcr = target(
     # An `env` source names each field after its variable, lowercased: this
     # yields `username` and `password`, which the docker helper answers with.
     sources = [heph.auth.env(["USERNAME", "PASSWORD"])],
-    present = heph.auth.docker(["ghcr.io"]),
+    present = heph.oci.docker(["ghcr.io"]),
 )
 
 target(name = "base", driver = "oci.pull", ref = "ghcr.io/acme/base@sha256:…", credentials = [ghcr])
@@ -1898,15 +1908,15 @@ The answer is sent as basic auth, which is how a registry takes a token: as the
 password, under a username the registry chooses. ghcr.io and GitLab accept any
 name, Google Artifact Registry wants `oauth2accesstoken`, ECR wants `AWS`, and
 Docker Hub wants your account name. A token source cannot know that name, so
-the presentation supplies it: `heph.auth.docker(registries, username = None)`.
+the presentation supplies it: `heph.oci.docker(registries, username = None)`.
 The material's own `username` wins, since it is the identity's; `username`
 stands in for one the material lacks:
 
 ```python
 # Artifact Registry: a gcloud access token, under `oauth2accesstoken`.
-present = heph.auth.docker(["europe-docker.pkg.dev"], username = "oauth2accesstoken")
+present = heph.oci.docker(["europe-docker.pkg.dev"], username = "oauth2accesstoken")
 # ghcr.io: a GitHub token, under any name.
-present = heph.auth.docker(["ghcr.io"], username = "x-access-token")
+present = heph.oci.docker(["ghcr.io"], username = "x-access-token")
 ```
 
 **Without `username`, the presentation accepts only `basic` material** (a
@@ -1942,7 +1952,7 @@ The two attributes are exclusive, and setting both is refused at parse. With
 registry. Two credentials covering one registry are also refused. Falling back
 would let a typo in a declaration run the request as someone else.
 
-The registry must be listed in `heph.auth.docker([...])`. Scheme, path and the
+The registry must be listed in `heph.oci.docker([...])`. Scheme, path and the
 Docker Hub aliases (`docker.io`, `index.docker.io`, `registry-1.docker.io`) are
 normalized, so `["docker.io"]` covers `alpine`. A credential presented as plain
 `env` is not consulted, and the error names it.

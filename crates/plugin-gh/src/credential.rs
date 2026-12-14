@@ -2,7 +2,7 @@
 //!
 //! The presenter speaks the git credential-helper protocol, `gh.git`. A
 //! credential presents it with `helper = {"presenter": "gh.git", "hosts":
-//! [...]}` (or `heph.auth.git(...)` / `heph.auth.github(...)`); a workspace
+//! [...]}` (or `heph.gh.git(...)` / `heph.gh.present(...)`); a workspace
 //! that does not configure the `gh` plugin is refused at parse, naming the
 //! component.
 //!
@@ -349,8 +349,8 @@ pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
     Ok(Value::Map(out))
 }
 
-/// `heph.gh.present`: `GH_TOKEN` plus a git credential helper for `hosts`,
-/// the same presentation `heph.auth.github` returns.
+/// `heph.gh.present`: `GH_TOKEN` plus a git credential helper for `hosts`.
+/// It replaced `heph.auth.github`, whose presentation it always was (G7).
 pub fn present(args: &FnArgs) -> anyhow::Result<Value> {
     let hosts = match args.named.get("hosts") {
         None | Some(Value::Null()) => vec![s("github.com")],
@@ -428,12 +428,40 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
             "present",
             vec![Param::optional("hosts", declare::strs(), s("github.com"))],
             presentation_ty(),
-            "Present a GitHub token as `GH_TOKEN` and a git credential helper for \
-             `hosts`, so `gh`, `git` and `go mod download` over HTTPS authenticate. \
-             The same presentation as `heph.auth.github`.",
+            "Present a GitHub token as both `GH_TOKEN` and a git credential helper for \
+             `hosts`, so `gh`, `git` and `go mod download` over HTTPS all authenticate \
+             without any further wiring. The git half is what gives private Go modules a \
+             credential path at all.",
             |_, args| present(args),
         ),
+        declare::pure_fn_positional(
+            plugin,
+            "git",
+            vec![Param::required("hosts", declare::strs())],
+            vec![],
+            presentation_ty(),
+            "Present the credential through the **git credential-helper** protocol, \
+             injected via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / \
+             `GIT_CONFIG_VALUE_n`. No gitconfig is written and the developer's own is \
+             never touched.",
+            git,
+        ),
     ]
+}
+
+/// `heph.gh.git(hosts)`: the `gh.git` helper for `hosts`, and nothing else.
+fn git(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    let hosts = declare::positional_strings(args, &format!("heph.{plugin}.git"), "`hosts`")?;
+    Ok(Value::Map(HashMap::from([(
+        "helper".to_string(),
+        Value::Map(HashMap::from([
+            ("presenter".to_string(), s(COMPONENT)),
+            (
+                "hosts".to_string(),
+                Value::List(hosts.into_iter().map(Value::String).collect()),
+            ),
+        ])),
+    )])))
 }
 
 #[cfg(test)]
@@ -572,13 +600,51 @@ mod function_tests {
         );
     }
 
+    /// Moved here from `heph.auth.git` (G7), unchanged but for the name: the
+    /// `gh.git` helper for the hosts, which the presenter's own check takes.
+    #[test]
+    fn git_is_the_git_helper_for_its_hosts() {
+        use hplugin::credential::declare::testing::{call_with, canonical};
+        let def = functions("gh")
+            .into_iter()
+            .find(|d| d.name == "git")
+            .expect("heph.gh.git");
+        let got = call_with(&def, vec![s("git.corp.example")], &[]).expect("call");
+        assert_eq!(
+            canonical(&got),
+            serde_json::json!({"helper": {"presenter": "gh.git", "hosts": ["git.corp.example"]}})
+        );
+        hplugin::credential::kit::testing::check(
+            &Git,
+            serde_json::json!({"hosts": ["git.corp.example"]}),
+            &[],
+            &[],
+        )
+        .expect("the presenter takes it");
+
+        let missing = call_with(&def, vec![], &[]).expect_err("hosts is required");
+        assert!(format!("{missing:#}").contains("hosts"), "{missing:#}");
+        let empty = call_with(&def, vec![Value::List(vec![])], &[]).expect_err("empty hosts");
+        assert!(
+            format!("{empty:#}").contains("must not be empty"),
+            "{empty:#}"
+        );
+    }
+
     #[test]
     fn every_return_matches_its_declared_type() {
-        let cases: [(&str, FnArgs); 4] = [
+        let cases: [(&str, FnArgs); 5] = [
             ("cli_token", args(&[("tool", s("//t:gh"))])),
             ("job_token", args(&[])),
             ("actions_id_token", args(&[("audience", s("a"))])),
             ("present", args(&[])),
+            (
+                "git",
+                FnArgs {
+                    positional: vec![s("github.com")],
+                    named: HashMap::new(),
+                },
+            ),
         ];
         let defs = functions("gh");
         for (name, a) in cases {

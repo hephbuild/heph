@@ -20,7 +20,7 @@
 //!
 //! A declared credential reaches this driver the way it reaches any other: as a
 //! [`CredentialMount`] the host already acquired. The presentation read here is
-//! the Docker helper one (`present = heph.auth.docker([...])`) — a generated
+//! the Docker helper one (`present = heph.oci.docker([...])`) — a generated
 //! `DOCKER_CONFIG` whose `credHelpers` name `heph`, and the
 //! `docker-credential-heph` shim on the mount's `path_prefix`. The shim is
 //! called exactly as the docker CLI would call it, so the pinned-source and
@@ -237,7 +237,7 @@ fn select<'m>(
             let mut msg = format!(
                 "no declared credential covers registry {registry:?}. A target that names \
                  `credentials` authenticates with those only — never with the host's own docker \
-                 login — so list {registry:?} in a credential's `heph.auth.docker([...])` \
+                 login — so list {registry:?} in a credential's `heph.oci.docker([...])` \
                  presentation, or add a credential that does"
             );
             if !without_config.is_empty() {
@@ -263,7 +263,7 @@ fn select<'m>(
 /// A registry host as a Docker config keys it, reduced to one spelling.
 ///
 /// A config key may carry a scheme and a path (`https://index.docker.io/v1/`),
-/// and Docker Hub answers to three hostnames. Without this, `heph.auth.docker(
+/// and Docker Hub answers to three hostnames. Without this, `heph.oci.docker(
 /// ["docker.io"])` would not cover `alpine`, which `oci_client` resolves to
 /// `index.docker.io`.
 fn normalize_registry(s: &str) -> String {
@@ -435,7 +435,7 @@ pub(crate) mod tests {
     use hmodel::htaddr::parse_addr;
 
     /// A presented credential the way the host writes one for
-    /// `heph.auth.docker(registries)`: a `DOCKER_CONFIG` naming `heph`, and a
+    /// `heph.oci.docker(registries)`: a `DOCKER_CONFIG` naming `heph`, and a
     /// `docker-credential-heph` on the mount's `path_prefix`. The shim here is a
     /// script answering with `answer` and recording what it was asked.
     pub(crate) struct Presented {

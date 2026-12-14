@@ -1,18 +1,20 @@
 //! `heph.aws.*`: the aws plugin's BUILD functions (D3).
 //!
-//! Each expands to the `heph.auth.exec(...)` source an author would write by
-//! hand over the AWS CLI, taken from a tool target the workspace declares
-//! (I3: heph runs the declared program, never a host `aws`). They hold
+//! The sources (`sso_profile`, `ecr_login`) each expand to the
+//! `heph.auth.exec(...)` source an author would write by hand over the AWS
+//! CLI, taken from a tool target the workspace declares (I3: heph runs the
+//! declared program, never a host `aws`). The presentations (`process`,
+//! `web_identity`) expand to the dict an author would write for this plugin's
+//! `aws` presenter, or the web-identity variables the AWS SDKs read. They hold
 //! AWS's conventions, and nothing else: the argv, the field names, ECR's
-//! `AWS` username. Pure: they read only their arguments.
+//! `AWS` username, the variable names. Pure: they read only their arguments.
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
-    ExecSource, common_params, exec_source_ty, opt_string, pure_fn, req_string,
+    ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn, req_string,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
-use std::collections::HashMap;
 
 /// The CLI's name in its tool, by default.
 const BIN: &str = "aws";
@@ -38,7 +40,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              export-credentials --profile <profile> --format process` from the `tool` target \
              and yields kind `aws` (`access_key_id`, `secret_access_key`, `session_token`, \
              expiring at `Expiration`). `heph auth login` runs `<bin> sso login --profile \
-             <profile>`. Presented by default as `heph.auth.aws_process(profile = <profile>)`; \
+             <profile>`. Presented by default as `heph.aws.process(profile = <profile>)`; \
              `present` replaces that. `bin` (default `aws`) is the CLI's file name in the tool; \
              `ttl` bounds material that reports no expiry. It is exactly the \
              `heph.auth.exec(...)` written out in docs/CREDENTIALS.md.",
@@ -59,12 +61,133 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              password the CLI's output. With `registry` \
              (`<account>.dkr.ecr.<region>.amazonaws.com`), it passes `--region <region>`. \
              Give the AWS identity it runs as with `credentials = [<aws credential>]`, and \
-             present it with `heph.auth.docker([...])` on the credential. `ttl` (default `11h`) \
+             present it with `heph.oci.docker([...])` on the credential. `ttl` (default `11h`) \
              re-acquires before the 12-hour token ends. It is exactly the \
              `heph.auth.exec(...)` written out in docs/CREDENTIALS.md.",
             ecr_login,
         ),
+        pure_fn(
+            plugin,
+            "process",
+            profile_params(),
+            presentation_ty(),
+            "Present the credential as an AWS **credential process**: heph writes a \
+             config file naming `heph __auth-helper aws <addr>` as a profile's \
+             `credential_process`, and points `AWS_CONFIG_FILE` at it. The only AWS \
+             shape that survives expiry mid-run, because the SDK re-invokes the helper \
+             whenever it needs a fresh credential. Without `profile` it is \
+             `[default]`. With `profile = \"ecr\"` it is `[profile ecr]`, which the \
+             target selects with `aws --profile ecr`; `default = True` makes it \
+             `[default]` too, which is how to choose what a tool naming no profile \
+             uses. `AWS_PROFILE` is always presented: `default` when some credential \
+             is `[default]`, otherwise a name no section has, so a tool naming no \
+             profile fails rather than reach an ambient identity. Every AWS \
+             credential on one target shares one generated file, so a target can use \
+             one account per profile.",
+            |_, args| {
+                let mut helper = vec![("presenter", s(crate::PLUGIN))];
+                helper.extend(profile_fields(args));
+                Ok(map(vec![("helper", map(helper))]))
+            },
+        ),
+        pure_fn(
+            plugin,
+            "web_identity",
+            {
+                let mut p = vec![
+                    Param::required("role", ParamType::String),
+                    Param::optional("session_name", ParamType::String, s("heph")),
+                ];
+                p.extend(profile_params());
+                p
+            },
+            presentation_ty(),
+            "Present an OIDC token as an AWS web identity: a `0600` token file plus \
+             `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN` and \
+             `AWS_ROLE_SESSION_NAME`. heph performs **no token exchange** — the AWS \
+             SDK does it, and re-reads the token file on every refresh, so a long \
+             build is fine as long as something keeps the file current. \
+             Without `profile` it expands to exactly `{\"files\": {\"token\": \
+             \"${id_token}\"}, \"env\": {...three variables...}}`. With `profile` \
+             the three become a `[profile <name>]` section (`role_arn`, \
+             `web_identity_token_file`, `role_session_name`) in the target's one \
+             generated AWS config instead, so the CI half of a credential can carry \
+             the same profile as its `heph.aws.process(profile = …)` laptop half.",
+            web_identity,
+        ),
     ]
+}
+
+/// `profile` and `default`, which both presentation functions take.
+fn profile_params() -> Vec<Param> {
+    vec![
+        Param::optional("profile", ParamType::String, Value::Null()),
+        Param::optional("default", ParamType::Bool, Value::Bool(false)),
+    ]
+}
+
+/// The helper fields `profile` and `default` set, when the author passed them.
+fn profile_fields(args: &FnArgs) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    if let Some(p) = nonempty(args, "profile") {
+        out.push(("profile", s(p)));
+    }
+    if let Some(d @ Value::Bool(true)) = args.named.get("default") {
+        out.push(("default", d.clone()));
+    }
+    out
+}
+
+/// A string argument, `None` when absent or empty.
+fn nonempty(args: &FnArgs, name: &str) -> Option<String> {
+    match args.named.get(name) {
+        Some(Value::String(v)) if !v.is_empty() => Some(v.clone()),
+        _ => None,
+    }
+}
+
+fn s(v: impl Into<String>) -> Value {
+    Value::String(v.into())
+}
+
+fn map(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+fn web_identity(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    let func = display(plugin, "web_identity");
+    let role = req_string(args, &func, "role")?;
+    let session = nonempty(args, "session_name").unwrap_or_else(|| "heph".to_string());
+    let token = (
+        "files",
+        map(vec![(crate::AWS_WEB_IDENTITY_TOKEN_FILE, s("${id_token}"))]),
+    );
+    if nonempty(args, "profile").is_some() {
+        let mut helper = vec![
+            ("presenter", s(crate::PLUGIN)),
+            ("role", s(role)),
+            ("session_name", s(session)),
+        ];
+        helper.extend(profile_fields(args));
+        return Ok(map(vec![token, ("helper", map(helper))]));
+    }
+    if matches!(args.named.get("default"), Some(Value::Bool(true))) {
+        anyhow::bail!(
+            "{func}: `default = True` needs a `profile` — without one the role is \
+             presented through the environment, which every tool already uses"
+        );
+    }
+    Ok(map(vec![
+        token,
+        (
+            "env",
+            map(vec![
+                ("AWS_WEB_IDENTITY_TOKEN_FILE", s("${file:token}")),
+                ("AWS_ROLE_ARN", s(role)),
+                ("AWS_ROLE_SESSION_NAME", s(session)),
+            ]),
+        ),
+    ]))
 }
 
 fn with_common(mut own: Vec<Param>) -> Vec<Param> {
@@ -104,18 +227,15 @@ fn sso_profile(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     Ok(source.build())
 }
 
-/// `heph.auth.aws_process(profile = <profile>)`.
+/// `heph.aws.process(profile = <profile>)`.
 fn aws_process(profile: &str) -> Value {
-    Value::Map(HashMap::from([(
-        "helper".to_string(),
-        Value::Map(HashMap::from([
-            (
-                "presenter".to_string(),
-                Value::String(crate::PLUGIN.to_string()),
-            ),
-            ("profile".to_string(), Value::String(profile.to_string())),
-        ])),
-    )]))
+    map(vec![(
+        "helper",
+        map(vec![
+            ("presenter", s(crate::PLUGIN)),
+            ("profile", s(profile)),
+        ]),
+    )])
 }
 
 fn ecr_login(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {

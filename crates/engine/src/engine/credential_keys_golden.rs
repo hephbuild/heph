@@ -38,8 +38,9 @@ pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
 }
 
 /// `heph.<plugin>.<name>(...)`, from a sealed registry holding `auth`'s
-/// functions and `gh`'s: `heph.auth.oidc("github_actions")` calls
-/// `heph.gh.actions_id_token` through it (D7).
+/// functions and the vendor plugins' (`gh`, `aws`, `gcp`, `oci`):
+/// `heph.auth.oidc("github_actions")` calls `heph.gh.actions_id_token`
+/// through it (D7).
 pub(super) fn call_fn(
     plugin: &str,
     name: &str,
@@ -57,6 +58,15 @@ pub(super) fn call_fn(
     registry
         .insert("gh", hplugin_gh::credential::functions("gh"))
         .expect("gh functions");
+    registry
+        .insert("aws", hplugin_aws::functions::functions("aws"))
+        .expect("aws functions");
+    registry
+        .insert("gcp", hplugin_gcp::functions::functions("gcp"))
+        .expect("gcp functions");
+    registry
+        .insert("oci", hplugin_oci::pluginoci::credential::functions("oci"))
+        .expect("oci functions");
     let registry = Arc::new(registry);
     slot.seal(&registry);
     let f = registry
@@ -256,45 +266,35 @@ fn oidc_github_actions_maps_to_the_gh_http_source() {
     assert_eq!(key_of(&gh), key_of(&by_hand));
 }
 
-/// Q1 (b): `heph.gh.present()` is `heph.auth.github()`, so a credential
-/// that switches spelling keeps its key.
-#[test]
-fn gh_present_keys_like_auth_github() {
-    let gh = call_fn("gh", "present", vec![], &[]);
-    let auth = call("github", vec![], &[]);
-    assert_eq!(gh, auth);
-    assert_eq!(
-        key_of(&with_present(exec_source(), gh)),
-        key_of(&with_present(exec_source(), auth))
-    );
-}
-
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
 /// bytes, and so does every kind of literal presentation.
 #[test]
 fn golden_keys_for_every_preset_and_kind() {
     let presets: Vec<(&str, Value)> = vec![
-        ("aws_process", call("aws_process", vec![], &[])),
+        ("aws_process", call_fn("aws", "process", vec![], &[])),
         (
             "aws_process_profile",
-            call(
-                "aws_process",
+            call_fn(
+                "aws",
+                "process",
                 vec![],
                 &[("profile", s("ecr")), ("default", Value::Bool(true))],
             ),
         ),
         (
             "aws_web_identity",
-            call(
-                "aws_web_identity",
+            call_fn(
+                "aws",
+                "web_identity",
                 vec![],
                 &[("role", s("arn:aws:iam::1:role/deployer"))],
             ),
         ),
         (
             "gcp",
-            call(
+            call_fn(
                 "gcp",
+                "workload_identity",
                 vec![],
                 &[
                     ("audience", s("//iam.googleapis.com/projects/1/pool")),
@@ -310,9 +310,15 @@ fn golden_keys_for_every_preset_and_kind() {
                 &[("client_id", s("cid")), ("tenant_id", s("tid"))],
             ),
         ),
-        ("github", call("github", vec![], &[])),
-        ("docker", call("docker", vec![list(&["ghcr.io"])], &[])),
-        ("git", call("git", vec![list(&["github.com"])], &[])),
+        ("github", call_fn("gh", "present", vec![], &[])),
+        (
+            "docker",
+            call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
+        ),
+        (
+            "git",
+            call_fn("gh", "git", vec![list(&["github.com"])], &[]),
+        ),
         ("netrc", call("netrc", vec![list(&["example.com"])], &[])),
         (
             "kubernetes_template",
@@ -626,7 +632,7 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                     ("tools", list(&["//tools:aws"])),
                     (
                         "present",
-                        call("aws_process", vec![], &[("profile", s("main"))]),
+                        call_fn("aws", "process", vec![], &[("profile", s("main"))]),
                     ),
                 ],
             ),

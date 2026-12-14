@@ -57,7 +57,87 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              presentation written out in docs/CREDENTIALS.md.",
             |_, _| Ok(token_env()),
         ),
+        pure_fn(
+            plugin,
+            "workload_identity",
+            vec![
+                Param::required("audience", ParamType::String),
+                Param::optional("impersonate", ParamType::String, Value::Null()),
+            ],
+            presentation_ty(),
+            "Present an OIDC token as Google **workload identity federation**: a \
+             `0600` token file plus the `external_account` document ADC consumers know \
+             how to use, pointed at by both `GOOGLE_APPLICATION_CREDENTIALS` and \
+             `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. Setting the override as well as \
+             the ADC variable is what collapses gcloud's two independent logins into \
+             one credential. `audience` is the full pool-provider audience \
+             (`//iam.googleapis.com/projects/…`); pass `impersonate` when the service \
+             does not accept a federated identity directly — Cloud Run, kubectl from \
+             inside GKE and HCP Terraform all require it.",
+            workload_identity,
+        ),
     ]
+}
+
+/// `heph.gcp.workload_identity(...)`: the token file, the `external_account`
+/// document over it, and the two variables naming the document.
+fn workload_identity(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    let func = format!("heph.{plugin}.workload_identity");
+    let audience = req_string(args, &func, "audience")?;
+    let impersonate = match args.named.get("impersonate") {
+        Some(Value::String(v)) if !v.is_empty() => Some(v.as_str()),
+        _ => None,
+    };
+    let s = |v: &str| Value::String(v.to_string());
+    let map = |pairs: Vec<(&str, Value)>| {
+        Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    };
+    Ok(map(vec![
+        (
+            "files",
+            map(vec![
+                ("token", s("${id_token}")),
+                ("adc", s(&external_account(&audience, impersonate))),
+            ]),
+        ),
+        (
+            "env",
+            map(vec![
+                ("GOOGLE_APPLICATION_CREDENTIALS", s("${file:adc}")),
+                ("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", s("${file:adc}")),
+            ]),
+        ),
+    ]))
+}
+
+/// The `external_account` document `heph.gcp.workload_identity` writes.
+///
+/// The file-sourced form, rather than the URL-sourced one Google's own Action
+/// writes: heph already holds the token and does not need to hand a caller a live
+/// minting endpoint plus its bearer token.
+///
+/// Written out as a function with a test rather than inline, because it is the one
+/// expansion most likely to be wrong if hand-typed and the failure is a message
+/// from inside Google's SDK.
+fn external_account(audience: &str, impersonate: Option<&str>) -> String {
+    let mut doc = serde_json::json!({
+        "type": "external_account",
+        "audience": audience,
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "token_url": "https://sts.googleapis.com/v1/token",
+        "credential_source": { "file": "${file:token}" },
+    });
+    if let Some(sa) = impersonate
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert(
+            "service_account_impersonation_url".to_string(),
+            serde_json::Value::String(format!(
+                "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:generateAccessToken"
+            )),
+        );
+    }
+    doc.to_string()
 }
 
 /// `heph.gcp.token_env()`: the access token as a file gcloud reads and a

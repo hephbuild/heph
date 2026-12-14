@@ -296,3 +296,85 @@ fn the_check_refuses_an_unknown_key_and_a_deferred_value() {
     .expect_err("deferred registry");
     assert!(format!("{err:#}").contains("`registries`"), "{err:#}");
 }
+
+/// Moved here from `heph.auth.docker` (G7), unchanged but for the name: the
+/// `oci.docker` helper for the registries, which the presenter's own check
+/// takes.
+#[test]
+fn docker_function_is_the_helper_for_its_registries() {
+    use hcore::htvalue::Value;
+    use hplugin::credential::declare::testing::{call_with, canonical};
+    let def = functions("oci")
+        .into_iter()
+        .find(|d| d.name == "docker")
+        .expect("heph.oci.docker");
+    assert!(!def.doc.is_empty());
+    let got = call_with(
+        &def,
+        vec![Value::List(vec![Value::String("ghcr.io".to_string())])],
+        &[],
+    )
+    .expect("call");
+    assert_eq!(
+        canonical(&got),
+        serde_json::json!({"helper": {"presenter": "oci.docker", "registries": ["ghcr.io"]}})
+    );
+    testing::check(
+        &Docker,
+        serde_json::json!({"registries": ["ghcr.io"]}),
+        &[],
+        &[],
+    )
+    .expect("the presenter takes it");
+
+    let missing = call_with(&def, vec![], &[]).expect_err("registries is required");
+    assert!(format!("{missing:#}").contains("registries"), "{missing:#}");
+    let empty = call_with(&def, vec![Value::List(vec![])], &[]).expect_err("empty registries");
+    assert!(
+        format!("{empty:#}").contains("must not be empty"),
+        "{empty:#}"
+    );
+}
+
+/// `username` reaches the helper only when passed, so a declaration without
+/// it keeps the helper dict, and so the resolution key, it had; with it, the
+/// presenter's own check takes the helper.
+#[test]
+fn docker_function_sets_username_only_when_passed() {
+    use hcore::htvalue::Value;
+    use hplugin::credential::declare::testing::{call_with, canonical};
+    let def = functions("oci")
+        .into_iter()
+        .find(|d| d.name == "docker")
+        .expect("heph.oci.docker");
+    let registries = || vec![Value::List(vec![Value::String("ghcr.io".to_string())])];
+    let bare = canonical(&call_with(&def, registries(), &[]).expect("call"));
+    let null = canonical(&call_with(&def, registries(), &[("username", Value::Null())]).expect("call"));
+    assert_eq!(null, bare);
+    let named = canonical(
+        &call_with(
+            &def,
+            registries(),
+            &[("username", Value::String("oauth2accesstoken".to_string()))],
+        )
+        .expect("call"),
+    );
+    assert_eq!(
+        named,
+        serde_json::json!({"helper": {
+            "presenter": "oci.docker",
+            "registries": ["ghcr.io"],
+            "username": "oauth2accesstoken",
+        }})
+    );
+    testing::check(
+        &Docker,
+        serde_json::json!({"registries": ["ghcr.io"], "username": "oauth2accesstoken"}),
+        &[],
+        &[],
+    )
+    .expect("the presenter takes it");
+    let empty = call_with(&def, registries(), &[("username", Value::String(String::new()))])
+        .expect_err("an empty username");
+    assert!(format!("{empty:#}").contains("`username`"), "{empty:#}");
+}

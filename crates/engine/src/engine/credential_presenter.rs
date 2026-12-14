@@ -211,18 +211,6 @@ impl RegisteredPresenter {
         }
     }
 
-    /// Render one credential's presentation and write it:
-    /// [`render`](Self::render), then [`write_rendered`](Self::write_rendered).
-    /// Nothing is written when the check refuses.
-    pub fn present(
-        &self,
-        res: &Reservations,
-        req: &PresentRequest,
-    ) -> anyhow::Result<PresentedCall> {
-        let rendered = self.render(res, req)?;
-        self.write_rendered(req, rendered)
-    }
-
     /// Write what [`render`](Self::render) returned for `req`: files at
     /// `0600` under `req.dir` (or the declared `subdir`), then shims into
     /// [`SHIM_DIR`] calling back `req.helper`.
@@ -533,17 +521,10 @@ impl crate::engine::Engine {
         self.presenters.components()
     }
 
-    /// The host step of one presenter call, as a presentation takes it:
-    /// look `component` up, render `req` through it, check what it rendered
-    /// against its declaration, and write it under `req.dir`. The callback
-    /// argv for a helper shim is `req.helper`.
-    pub fn present_through(
-        &self,
-        component: &str,
-        req: &PresentRequest,
-    ) -> anyhow::Result<PresentedCall> {
-        self.presenter(component)?
-            .present(self.presenters.reservations(), req)
+    /// What every registered presenter reserved together: each
+    /// [`render`](RegisteredPresenter::render) is checked against it.
+    pub fn presenter_reservations(&self) -> &Reservations {
+        self.presenters.reservations()
     }
 }
 

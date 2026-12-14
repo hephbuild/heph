@@ -6,6 +6,7 @@
 use super::*;
 use hplugin::credential::declare::testing::{assert_pure_across_environments, call, canonical};
 use serde_json::json;
+use std::collections::HashMap;
 
 /// A function, its arguments, and what its refusal must say.
 type Refusal<'a> = (&'a str, &'a [(&'a str, Value)], &'a str);
@@ -252,6 +253,11 @@ fn convenience_functions_are_pure() {
                     ),
                 ],
             ),
+            ("process", vec![("profile", s("ecr"))]),
+            (
+                "web_identity",
+                vec![("role", s("arn:aws:iam::123:role/deployer"))],
+            ),
         ] {
             let v = expand(name, &args).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             out.insert(name.to_string(), v);
@@ -263,4 +269,129 @@ fn convenience_functions_are_pure() {
         assert_eq!(rendered, every, "every function is rendered");
         serde_json::Value::Object(out)
     });
+}
+
+/// A function, its arguments, and the dict it must return.
+type Expansion<'a> = (&'a str, Vec<(&'a str, Value)>, serde_json::Value);
+
+/// The presentation functions, moved here from `heph.auth` (G7): each returns
+/// the dict an author could write by hand, unchanged but for the name.
+#[test]
+fn process_and_web_identity_expand_to_the_documented_presentations() -> anyhow::Result<()> {
+    let role = s("arn:aws:iam::123:role/deployer");
+    let cases: Vec<Expansion<'_>> = vec![
+        ("process", vec![], json!({"helper": {"presenter": "aws"}})),
+        (
+            "process",
+            vec![("profile", s("ecr")), ("default", Value::Bool(true))],
+            json!({"helper": {"presenter": "aws", "profile": "ecr", "default": true}}),
+        ),
+        // An empty `profile` is no profile, as `heph.auth.aws_process` had it.
+        (
+            "process",
+            vec![("profile", s(""))],
+            json!({"helper": {"presenter": "aws"}}),
+        ),
+        (
+            "web_identity",
+            vec![("role", role.clone())],
+            json!({
+                "files": {"token": "${id_token}"},
+                "env": {
+                    "AWS_WEB_IDENTITY_TOKEN_FILE": "${file:token}",
+                    "AWS_ROLE_ARN": "arn:aws:iam::123:role/deployer",
+                    "AWS_ROLE_SESSION_NAME": "heph",
+                },
+            }),
+        ),
+        // With a `profile`, the role moves out of the environment and into
+        // the target's one AWS config: three variables can name one role per
+        // target, a profile section one role per profile.
+        (
+            "web_identity",
+            vec![
+                ("role", role.clone()),
+                ("profile", s("ecr")),
+                ("session_name", s("ci")),
+                ("default", Value::Bool(true)),
+            ],
+            json!({
+                "files": {"token": "${id_token}"},
+                "helper": {
+                    "presenter": "aws",
+                    "profile": "ecr",
+                    "default": true,
+                    "role": "arn:aws:iam::123:role/deployer",
+                    "session_name": "ci",
+                },
+            }),
+        ),
+    ];
+    for (name, args, want) in cases {
+        assert_eq!(expand(name, &args)?, want, "{name} {args:?}");
+    }
+    Ok(())
+}
+
+/// Every helper the presentation functions write passes this plugin's own
+/// parse-time check, beside the files they present.
+#[test]
+fn the_presentations_pass_the_presenters_check() -> anyhow::Result<()> {
+    let role = s("arn:aws:iam::123:role/deployer");
+    let cases: Vec<(&str, Vec<(&str, Value)>)> = vec![
+        ("process", vec![]),
+        (
+            "process",
+            vec![("profile", s("ecr")), ("default", Value::Bool(true))],
+        ),
+        (
+            "web_identity",
+            vec![("role", role.clone()), ("profile", s("ecr"))],
+        ),
+    ];
+    for (name, args) in cases {
+        let got = expand(name, &args)?;
+        let mut config = got["helper"].clone();
+        let presenter = config
+            .as_object_mut()
+            .and_then(|o| o.remove("presenter"))
+            .unwrap_or_else(|| panic!("{name}: no presenter"));
+        assert_eq!(presenter, crate::PLUGIN);
+        let files: Vec<(&str, &str)> = got
+            .get("files")
+            .and_then(|f| f.as_object())
+            .map(|f| {
+                f.iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str().unwrap_or_default()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        hplugin::credential::kit::testing::check(&crate::Aws, config, &[], &files)
+            .unwrap_or_else(|e| panic!("{name} {args:?}: {e:#}"));
+    }
+    Ok(())
+}
+
+/// `default` alone is the environment form already, so it is refused rather
+/// than silently ignored; a missing `role` is refused at BUILD evaluation.
+#[test]
+fn web_identity_refuses_default_without_a_profile_and_a_missing_role() {
+    let cases: &[Refusal<'_>] = &[
+        (
+            "web_identity",
+            &[
+                ("role", s("arn:aws:iam::123:role/deployer")),
+                ("default", Value::Bool(true)),
+            ],
+            "heph.aws.web_identity: `default = True` needs a `profile`",
+        ),
+        ("web_identity", &[], "role"),
+    ];
+    for (name, args, want) in cases {
+        let err = expand(name, args).expect_err(name);
+        assert!(
+            format!("{err:#}").contains(want),
+            "{name} {args:?}: {err:#}"
+        );
+    }
 }

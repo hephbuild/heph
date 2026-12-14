@@ -129,14 +129,67 @@ fn convenience_functions_are_pure() {
         let v = expand("access_token", &[("tool", s("//tools:gcloud"))])
             .unwrap_or_else(|e| panic!("access_token: {e:#}"));
         let p = expand("token_env", &[]).unwrap_or_else(|e| panic!("token_env: {e:#}"));
+        let w = expand(
+            "workload_identity",
+            &[("audience", s("//a")), ("impersonate", s("sa@p.iam"))],
+        )
+        .unwrap_or_else(|e| panic!("workload_identity: {e:#}"));
         let every: Vec<String> = functions("gcp").into_iter().map(|d| d.name).collect();
         assert_eq!(
             every,
-            ["access_token", "token_env"],
+            ["access_token", "token_env", "workload_identity"],
             "every function is rendered"
         );
-        json!({ "access_token": v, "token_env": p })
+        json!({ "access_token": v, "token_env": p, "workload_identity": w })
     });
+}
+
+/// Moved here from `heph.auth.gcp` (G7), unchanged but for the name: the
+/// token file, the `external_account` document over it, and both variables
+/// naming the document.
+#[test]
+fn workload_identity_presents_the_token_and_the_external_account_document() -> anyhow::Result<()> {
+    let got = expand(
+        "workload_identity",
+        &[("audience", s("//iam.googleapis.com/projects/1/x"))],
+    )?;
+    assert_eq!(
+        got,
+        json!({
+            "files": {
+                "token": "${id_token}",
+                "adc": external_account("//iam.googleapis.com/projects/1/x", None),
+            },
+            "env": {
+                "GOOGLE_APPLICATION_CREDENTIALS": "${file:adc}",
+                "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": "${file:adc}",
+            },
+        })
+    );
+    let err = expand("workload_identity", &[]).expect_err("audience is required");
+    assert!(format!("{err:#}").contains("audience"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn the_document_is_the_file_sourced_external_account_form() {
+    let doc: serde_json::Value =
+        serde_json::from_str(&external_account("//iam.googleapis.com/x", None))
+            .expect("valid json");
+    assert_eq!(doc["type"], "external_account");
+    assert_eq!(doc["audience"], "//iam.googleapis.com/x");
+    assert_eq!(doc["token_url"], "https://sts.googleapis.com/v1/token");
+    assert_eq!(doc["credential_source"]["file"], "${file:token}");
+    // Absent without `impersonate`: adding it unconditionally would change
+    // which identity the credential ends up being.
+    assert!(doc.get("service_account_impersonation_url").is_none());
+
+    let imp: serde_json::Value =
+        serde_json::from_str(&external_account("//a", Some("sa@p.iam"))).expect("json");
+    assert_eq!(
+        imp["service_account_impersonation_url"],
+        "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam:generateAccessToken"
+    );
 }
 
 /// D3: `token_env` is the template docs/CREDENTIALS.md writes out: the token

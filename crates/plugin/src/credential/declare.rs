@@ -237,6 +237,20 @@ pub fn req_string(args: &FnArgs, func: &str, name: &str) -> anyhow::Result<Strin
     opt_string(args, func, name)?.ok_or_else(|| anyhow::anyhow!("{func}: `{name}` is required"))
 }
 
+/// The first positional argument, one string or a list of them, which must
+/// not be empty. `what` names it in an error (e.g. "`hosts`").
+pub fn positional_strings(args: &FnArgs, func: &str, what: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context as _;
+    let Some(v) = args.positional.first() else {
+        anyhow::bail!("{func}: {what} is required")
+    };
+    let out = Vec::<String>::from_spec_value(v).with_context(|| format!("credential {what}"))?;
+    if out.is_empty() {
+        anyhow::bail!("{func}: {what} must not be empty");
+    }
+    Ok(out)
+}
+
 /// The pure body of a vendor function: the plugin's name (as configured) and
 /// the call's arguments, already checked against the signature, in; the
 /// declaration out.
@@ -259,6 +273,19 @@ impl PluginFn for PureFn {
 pub fn pure_fn(
     plugin: &str,
     name: &str,
+    named: Vec<Param>,
+    returns: ParamType,
+    doc: impl Into<String>,
+    call: PureCall,
+) -> PluginFnDef {
+    pure_fn_positional(plugin, name, vec![], named, returns, doc, call)
+}
+
+/// [`pure_fn`] with `positional` parameters before the named ones.
+pub fn pure_fn_positional(
+    plugin: &str,
+    name: &str,
+    positional: Vec<Param>,
     mut named: Vec<Param>,
     returns: ParamType,
     doc: impl Into<String>,
@@ -268,7 +295,7 @@ pub fn pure_fn(
     PluginFnDef {
         name: name.to_string(),
         signature: FnSignature {
-            positional: vec![],
+            positional,
             named,
             variadic: None,
             returns,
@@ -290,10 +317,19 @@ pub mod testing {
     /// Call `def` as the host does: arguments checked against its signature
     /// (defaults filled in), the value checked against its return type.
     pub fn call(def: &PluginFnDef, named: &[(&str, Value)]) -> anyhow::Result<Value> {
+        call_with(def, vec![], named)
+    }
+
+    /// [`call`] with positional arguments.
+    pub fn call_with(
+        def: &PluginFnDef,
+        positional: Vec<Value>,
+        named: &[(&str, Value)],
+    ) -> anyhow::Result<Value> {
         let display = format!("heph.test.{}", def.name);
         let (positional, named) = def.signature.validate_args(
             &display,
-            vec![],
+            positional,
             named
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))

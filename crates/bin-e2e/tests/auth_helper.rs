@@ -94,14 +94,14 @@ target(
     name    = "cred",
     driver  = "auth.credential",
     sources = {chain},
-    present = heph.auth.git(["git.example"]),
+    present = heph.gh.git(["git.example"]),
 )
 
 target(
     name    = "dcred",
     driver  = "auth.credential",
     sources = {chain},
-    present = heph.auth.docker(["git.example"]),
+    present = {DOCKER},
 )
 
 target(
@@ -115,9 +115,17 @@ target(
 "#,
         out = out.display(),
         hold = if hold { "1" } else { "" },
+        DOCKER = DOCKER,
         script = script.display(),
     )
 }
+
+/// The Docker presentation, through the `oci` cdylib's BUILD function.
+const DOCKER: &str = r#"heph.oci.docker(["git.example"])"#;
+/// What [`DOCKER`] returns, spelled as a dict: with no `oci` plugin the
+/// function does not exist, and the dict still reaches D7's refusal.
+const DOCKER_DICT: &str =
+    r#"{"helper": {"presenter": "oci.docker", "registries": ["git.example"]}}"#;
 
 /// The source [`answers`] acquires from: an hour-long token.
 const EXPIRING: &str = r#"heph.auth.exec(
@@ -163,12 +171,16 @@ fn answers(ws: &Workspace, dist: &Dist) -> PathBuf {
 fn a_dlopened_presenter_renders_a_helper_response() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
-    // `gh` only, so the refusal is `oci`'s.
+    // `gh` only, so the refusal is `oci`'s. `heph.oci.docker` would fail as
+    // an unknown plugin at evaluation; its dict reaches the presenter check.
     configure_plugins(&ws, &dist, &["gh"]);
     let out = ws.root().join("answers");
     std::fs::create_dir_all(&out).expect("answers dir");
-    ws.write("auth/BUILD", &fixture(&ws, &out, EXPIRING, false))
-        .expect("write BUILD");
+    ws.write(
+        "auth/BUILD",
+        &fixture(&ws, &out, EXPIRING, false).replace(DOCKER, DOCKER_DICT),
+    )
+    .expect("write BUILD");
 
     let refused = ws.run(&dist, &["run", "//auth:answers"]).expect("run");
     assert_eq!(refused.status.code(), Some(1), "{}", describe(&refused));

@@ -3,7 +3,7 @@
 //! (D5: the per-consumer merge is this presenter's).
 //!
 //! A credential presents it with `helper = {"presenter": "aws", ...}` (or
-//! `heph.auth.aws_process(...)`); the rest of that dict is this presenter's
+//! `heph.aws.process(...)`); the rest of that dict is this presenter's
 //! config, which it checks itself. A workspace that does not configure the
 //! `aws` plugin is refused at parse, naming the component.
 
@@ -36,7 +36,7 @@ pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
 pub const AWS_DEFAULT_PROFILE: &str = "default";
 
 /// The presented file a web identity (`role`) reads its token from:
-/// `files = {"token": …}`, which `heph.auth.aws_web_identity` writes.
+/// `files = {"token": …}`, which `heph.aws.web_identity` writes.
 pub const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "token";
 
 /// The file name of a consumer's generated AWS config, directly under its
@@ -315,7 +315,7 @@ impl CredentialPresenter for Aws {
             anyhow::bail!(
                 "an aws web-identity helper (`role`) reads its token from the presented file \
                  `{AWS_WEB_IDENTITY_TOKEN_FILE}` — add `files = {{\"{AWS_WEB_IDENTITY_TOKEN_FILE}\": \
-                 \"${{id_token}}\"}}`, or use `heph.auth.aws_web_identity`"
+                 \"${{id_token}}\"}}`, or use `heph.aws.web_identity`"
             );
         }
         Ok(cfg

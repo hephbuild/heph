@@ -2,7 +2,7 @@
 //! from its declaration, against what every presenter call of its
 //! presentation reads.
 
-use super::keys_golden::{call, list, map, s};
+use super::keys_golden::{call, call_fn, list, map, s};
 use super::*;
 use crate::engine::cache_test_support::addr;
 use crate::engine::engine::PluginParts;
@@ -76,13 +76,13 @@ fn check(engine: &Engine, sources: Vec<Value>, present: Value) -> anyhow::Result
 
 /// T-K, every row the parse-time check answers. A `s3://` cache row is the
 /// bootstrap's (stage 6), and git stands in for the `github` row's
-/// presenter: `heph.auth.github` is a template plus the git helper.
+/// presenter: `heph.gh.present` is a template plus the git helper.
 #[test]
 fn kind_matching() {
     use Verdict::{Accepted, Refused};
     let (engine, _dir) = test_engine();
-    let aws = || call("aws_process", vec![], &[]);
-    let git = || call("git", vec![list(&["github.com"])], &[]);
+    let aws = || call_fn("aws", "process", vec![], &[]);
+    let git = || call_fn("gh", "git", vec![list(&["github.com"])], &[]);
     let kubernetes = map(&[
         ("helper", s("k8s.kubernetes")),
         (
@@ -120,7 +120,7 @@ fn kind_matching() {
         (
             "env(GITHUB_TOKEN) to github",
             vec![call("env", vec![list(&["GITHUB_TOKEN"])], &[])],
-            call("github", vec![], &[]),
+            call_fn("gh", "present", vec![], &[]),
             Refused(1, "env(GITHUB_TOKEN)", vec!["token"]),
         ),
         (
@@ -132,13 +132,14 @@ fn kind_matching() {
         (
             "a raw file (value) to docker",
             vec![call("file", vec![s("~/.svc/token")], &[])],
-            call("docker", vec![list(&["ghcr.io"])], &[]),
+            call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
             Refused(1, "file(~/.svc/token)", vec!["username"]),
         ),
         (
             "a raw file (value) to docker, under a configured username",
             vec![call("file", vec![s("~/.svc/token")], &[])],
-            call(
+            call_fn(
+                "oci",
                 "docker",
                 vec![list(&["ghcr.io"])],
                 &[("username", s("x-access-token"))],
@@ -159,8 +160,9 @@ fn kind_matching() {
         (
             "oidc to aws_web_identity",
             vec![oidc()],
-            call(
-                "aws_web_identity",
+            call_fn(
+                "aws",
+                "web_identity",
                 vec![],
                 &[("role", s("arn:aws:iam::1:role/deployer"))],
             ),
@@ -169,13 +171,13 @@ fn kind_matching() {
         (
             "username and password to docker",
             vec![exec_fields(&["username", "password"])],
-            call("docker", vec![list(&["ghcr.io"])], &[]),
+            call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
             Accepted,
         ),
         (
             "token and password to docker",
             vec![exec_fields(&["token", "password"])],
-            call("docker", vec![list(&["ghcr.io"])], &[]),
+            call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
             Refused(1, "exec(sh)", vec!["username"]),
         ),
         (
@@ -231,7 +233,7 @@ fn kind_matching() {
                 vec![list(&["GITHUB_TOKEN"])],
                 &[("kind", s("bearer"))],
             )],
-            call("github", vec![], &[]),
+            call_fn("gh", "present", vec![], &[]),
             Accepted,
         ),
         (
@@ -312,7 +314,7 @@ fn a_kind_refusal_names_what_was_yielded_and_what_is_accepted() {
     let e = check(
         &engine,
         vec![call("env", vec![list(&["GITHUB_TOKEN"])], &[])],
-        call("git", vec![list(&["github.com"])], &[]),
+        call_fn("gh", "git", vec![list(&["github.com"])], &[]),
     )
     .expect_err("refused");
     let k = e.downcast_ref::<KindMismatch>().expect("a KindMismatch");
@@ -340,7 +342,7 @@ fn a_bearer_token_to_docker_needs_a_username() {
     let e = check(
         &engine,
         token(),
-        call("docker", vec![list(&["ghcr.io"])], &[]),
+        call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
     )
     .expect_err("refused");
     let k = e.downcast_ref::<KindMismatch>().expect("a KindMismatch");
@@ -359,7 +361,8 @@ fn a_bearer_token_to_docker_needs_a_username() {
     check(
         &engine,
         token(),
-        call(
+        call_fn(
+            "oci",
             "docker",
             vec![list(&["ghcr.io"])],
             &[("username", s("oauth2accesstoken"))],

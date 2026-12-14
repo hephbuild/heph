@@ -329,18 +329,25 @@ echo done > o.txt""")
     /// the test (R-D8), so for the rest of the test the timer runs no source.
     /// `fresh` does not exist yet, so its token, `t2`, lives [`HELPER_TTL`]
     /// seconds too.
+    ///
+    /// The store can be empty for a moment: on a loaded machine the timer can
+    /// fire after `t1` left its usable window, and its store read then deletes
+    /// `t1` before the source writes `t2`. A poll in that gap waits on.
     async fn after_timer_refresh(&self) -> anyhow::Result<(String, String, u64)> {
         let deadline = tokio::time::Instant::now() + BOUND;
         loop {
-            let entry = self.entry()?;
-            if entry.1 != "t1" {
+            let mut all = entries_of(&self.ws, CRED)?;
+            anyhow::ensure!(all.len() <= 1, "at most one store entry, not {all:?}");
+            if let Some(entry) = all.pop()
+                && entry.1 != "t1"
+            {
                 anyhow::ensure!(entry.1 == "t2", "the timer's token: {entry:?}");
                 anyhow::ensure!(runs(&self.counter) == 2, "one timer run");
                 return Ok(entry);
             }
             anyhow::ensure!(
                 tokio::time::Instant::now() < deadline,
-                "the run's timer never refreshed: {entry:?}, {} source runs",
+                "the run's timer never refreshed: {} source runs",
                 runs(&self.counter)
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -874,7 +881,7 @@ async fn a_nested_helper_presentation_refreshes_under_its_first_fetch_key() -> a
 target(name = "c", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "{inner}"], fields = {{"token": "token"}},
                                  expires = "exp")],
-       present = heph.auth.git(["{HOST}"]))
+       present = heph.gh.git(["{HOST}"]))
 target(name = "o", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "{outer}"], fields = {{"token": "token"}},
                                  credentials = ["//auth:b0", "{CRED}"])],

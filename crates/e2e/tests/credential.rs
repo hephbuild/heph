@@ -223,7 +223,7 @@ async fn configuration_has_nowhere_to_hide_in_a_presentation() -> anyhow::Result
 ///
 /// The vocabulary stops a *key* like `region` (the test above). It does not stop
 /// a content-selecting *value* — `present = {"env": {"AWS_REGION": "eu-west-1"}}`
-/// is accepted, and by design: the same shape is how `heph.auth.aws_web_identity`
+/// is accepted, and by design: the same shape is how `heph.aws.web_identity`
 /// carries a role ARN, which is a handle rather than a selector, and heph cannot
 /// tell those apart from the outside.
 ///
@@ -1496,7 +1496,7 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"aws-material\",\"s\":\"x\"}'"],
            fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process())"#,
+       present = heph.aws.process())"#,
     );
     ws.write_build_file("app", &cat_target("AWS_CONFIG_FILE"));
     let cfg = common::artifact_string(&*ws.run("//app:a").await?);
@@ -1560,7 +1560,7 @@ async fn two_aws_credentials_are_two_profiles_in_one_config() -> anyhow::Result<
 target(name = "ecr", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"ecr-material\",\"s\":\"x\"}'"],
            fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process(profile = "ecr"))
+       present = heph.aws.process(profile = "ecr"))
 target(name = "env", driver = "auth.credential",
        sources = [heph.auth.env(["HEPH_E2E_AWS_JWT"])],
        present = {"files": {"token": "${heph_e2e_aws_jwt}"},
@@ -1631,10 +1631,10 @@ async fn two_aws_credentials_claiming_one_profile_are_refused() -> anyhow::Resul
         r#"
 target(name = "a", driver = "auth.credential",
        sources = [heph.auth.exec(["false"], fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process(profile = "shared"))
+       present = heph.aws.process(profile = "shared"))
 target(name = "b", driver = "auth.credential",
        sources = [heph.auth.exec(["false"], fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process(profile = "shared"))
+       present = heph.aws.process(profile = "shared"))
 "#,
     );
     ws.write_build_file(
@@ -1730,7 +1730,7 @@ async fn an_exec_source_env_colliding_with_a_credential_it_names_is_refused() ->
 target(name = "aws", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"src-material\",\"s\":\"x\"}'"],
            fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process())
+       present = heph.aws.process())
 target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "echo '{\"t\":\"x\"}'"],
            fields = {"token": "t"},
@@ -1803,7 +1803,7 @@ async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result
         "auth",
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf registry-material"])],
-       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))"#,
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
     ws.write_build_file(
         "app",
@@ -1879,7 +1879,7 @@ async fn a_bearer_token_answers_docker_under_the_configured_username() -> anyhow
         &format!(
             r#"target(name = "t", driver = "auth.credential",
        sources = [{BEARER_SOURCE}],
-       present = heph.auth.docker(["registry.example"], username = "oauth2accesstoken"))"#
+       present = heph.oci.docker(["registry.example"], username = "oauth2accesstoken"))"#
         ),
     );
     ws.write_build_file(
@@ -1947,7 +1947,7 @@ async fn a_bearer_token_to_docker_without_a_username_is_refused_before_the_run()
        sources = [heph.auth.exec(
            ["sh", "-c", "touch '{acquired}'; printf '{{\"token\":\"ya29-material\"}}'"],
            fields = {{"token": "token"}})],
-       present = heph.auth.docker(["registry.example"]))"#,
+       present = heph.oci.docker(["registry.example"]))"#,
             acquired = acquired.display(),
         ),
     );
@@ -1986,7 +1986,7 @@ async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
         "auth",
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf git-material"])],
-       present = heph.auth.git(["git.corp.example"]))"#,
+       present = heph.gh.git(["git.corp.example"]))"#,
     );
     ws.write_build_file(
         "app",
