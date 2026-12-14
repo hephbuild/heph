@@ -64,6 +64,7 @@ mod host_paths;
 mod http_fetch;
 mod http_fetch_retry;
 mod inspect_failure;
+mod inspect_retry;
 mod json_field_costs;
 mod label_select;
 mod listed_facts;
