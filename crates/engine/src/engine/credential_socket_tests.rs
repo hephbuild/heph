@@ -24,6 +24,11 @@ impl HelperHost for FakeHost {
 
     fn respond(&self, _component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         self.responded.fetch_add(1, Ordering::SeqCst);
+        // This fake presenter's protocol has one write word, answered with
+        // nothing, as a read-only helper answers a write.
+        if req.operation.as_deref() == Some("store") {
+            return Ok(Vec::new());
+        }
         let token = req
             .material
             .fields
@@ -384,6 +389,26 @@ async fn the_request_body_reaches_the_presenter() {
             .expect("served"),
         "answer:m:host=h\n"
     );
+}
+
+/// G12: a write operation is the presenter's to answer. The socket forwards
+/// it with its body like any other, and passes the presenter's (empty) answer
+/// through.
+#[tokio::test]
+async fn a_write_operation_is_forwarded_to_the_presenter() {
+    let root = short_root();
+    let host = Arc::new(FakeHost::default());
+    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
+    let token = socket.add(entry("reads", Arc::default(), material("m", None)));
+    let path = socket.path().to_path_buf();
+    let out = tokio::task::spawn_blocking(move || {
+        ask(&path, &token, "reads", Some("store"), &b"host=h\n"[..])
+    })
+    .await
+    .expect("join")
+    .expect("answered");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(host.responded.load(Ordering::SeqCst), 1);
 }
 
 /// Lapsed material is refreshed once, from the chosen source, and the refresh

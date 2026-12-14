@@ -1,25 +1,26 @@
-//! `heph __auth-helper` — one hidden subcommand wearing five protocol hats.
+//! `heph __auth-helper` — one hidden subcommand that speaks whichever
+//! credential-helper protocol the presenter it names speaks.
 //!
 //! A tool that supports a *credential helper* asks for a credential whenever it
 //! needs one, instead of being handed a snapshot at spawn. That is the only
 //! presentation that survives an expiry mid-run, and it is why it is the preferred
 //! one: a three-hour `terraform apply` under a one-hour token simply works.
 //!
-//! Each hat is a **third-party grammar heph must produce byte-exactly**, and a
-//! wrong field name is a silent failure inside somebody else's SDK. The grammars
+//! Each protocol is a **third-party grammar heph must produce byte-exactly**, and
+//! a wrong field name is a silent failure inside somebody else's SDK. The grammars
 //! are presenters, each with a pinned conformance test in its plugin; the answer
 //! is rendered by the main heph process that ran the target, which holds the
 //! material (D6). This process is a thin client: it forwards the calling tool's
 //! operation and stdin to the run's helper socket and passes the answer through
 //! to stdout, byte for byte. It loads no engine, no plugin and no workspace, and
-//! holds no material.
+//! holds no material. Every operation is forwarded, writes included: whether an
+//! operation writes, and what a write is answered with, is the presenter's call.
 //!
 //! # Why it is parsed before the argument parser
 //!
-//! Its argv and its stdin belong to the *calling tool*. Docker appends `get`,
-//! git appends `get`/`store`/`erase`, and both write a request on stdin — none of
-//! which is heph's CLI grammar. Parsing it as flags would misread the caller's
-//! own protocol.
+//! Its argv and its stdin belong to the *calling tool*, which appends its own
+//! operation word and may write a request on stdin — none of which is heph's
+//! CLI grammar. Parsing it as flags would misread the caller's own protocol.
 
 use anyhow::Context as _;
 use std::io::Write as _;
@@ -27,18 +28,19 @@ use std::path::PathBuf;
 
 /// A parsed `__auth-helper` invocation.
 pub struct Invocation {
-    pub dialect: String,
+    /// The presenter component that answers, e.g. `oci.docker`.
+    pub presenter: String,
     /// `--socket`: the run's helper socket.
     pub socket: Option<PathBuf>,
     /// `--token`: which of that run's credentials this helper asks for.
     pub token: Option<String>,
     /// `--pin`: what an older heph wrote. Recognized only to be refused.
     pub pin: Option<PathBuf>,
-    /// Whatever the calling tool appended — `get`, `store`, `erase`.
+    /// Whatever operation word the calling tool appended, if any.
     pub operation: Option<String>,
 }
 
-/// Recognize `heph __auth-helper <dialect> --socket <path> --token <t> [op]`.
+/// Recognize `heph __auth-helper <presenter> --socket <path> --token <t> [op]`.
 ///
 /// A pure prefix match on `args_os`, like the exec-runner subcommands: nothing
 /// here may pull in logging, a runtime, clap or the TUI, because this process is
@@ -49,9 +51,9 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Invoc
     if it.next()?.to_str()? != crate::engine::credential::AUTH_HELPER_SUBCOMMAND {
         return None;
     }
-    let dialect = it.next()?.to_str()?.to_string();
+    let presenter = it.next()?.to_str()?.to_string();
     let mut inv = Invocation {
-        dialect,
+        presenter,
         socket: None,
         token: None,
         pin: None,
@@ -83,10 +85,10 @@ pub fn run(inv: Invocation) -> ! {
     let code = match written {
         Ok(()) => 0,
         Err(e) => {
-            // stderr, always: stdout is the protocol. Every one of these dialects
-            // reads stdout as a document, so a diagnostic there is a parse error
+            // stderr, always: stdout is the protocol. A calling tool reads
+            // stdout as a document, so a diagnostic there is a parse error
             // inside the calling tool rather than a message anyone sees.
-            eprintln!("heph auth helper ({}): {e:#}", inv.dialect);
+            eprintln!("heph auth helper ({}): {e:#}", inv.presenter);
             1
         }
     };
@@ -119,21 +121,13 @@ fn target(inv: &Invocation) -> anyhow::Result<(&std::path::Path, &str)> {
 
 fn answer(inv: &Invocation, stdin: impl std::io::Read) -> anyhow::Result<Vec<u8>> {
     let (socket, token) = target(inv)?;
-    // `store` and `erase` are the write half of the Docker and git protocols.
-    // heph's credential store is not a place a tool may write to — the material
-    // comes from a declared chain, and accepting a write would let a tool
-    // silently substitute an identity — so they succeed and do nothing, which is
-    // what the protocols specify for a read-only helper. The request is drained
-    // so the calling tool never sees a broken pipe.
-    if matches!(inv.operation.as_deref(), Some("store" | "erase")) {
-        std::io::copy(&mut stdin.take(1 << 20), &mut std::io::sink())
-            .context("drain the calling tool's request")?;
-        return Ok(Vec::new());
-    }
+    // Every operation goes to the presenter, writes included: which words of
+    // its protocol write, and that a write changes nothing, is the presenter's
+    // to say, not this client's.
     crate::engine::credential_socket::ask(
         socket,
         token,
-        &inv.dialect,
+        &inv.presenter,
         inv.operation.as_deref(),
         stdin,
     )
@@ -158,7 +152,7 @@ mod tests {
             "--token",
             "abc",
         ]);
-        assert_eq!(inv.dialect, "aws");
+        assert_eq!(inv.presenter, "aws");
         assert_eq!(
             inv.socket.as_deref(),
             Some(std::path::Path::new("/tmp/heph-501/cred-1-0.sock"))
@@ -181,7 +175,7 @@ mod tests {
         let inv = parsed(&[
             "heph",
             "__auth-helper",
-            "docker",
+            "oci.docker",
             "--socket",
             "/s",
             "--token",
@@ -199,7 +193,7 @@ mod tests {
         let both = parsed(&[
             "heph",
             "__auth-helper",
-            "git",
+            "gh.git",
             "--socket",
             "/s",
             "--token",
@@ -211,38 +205,40 @@ mod tests {
         let err = answer(&both, std::io::empty()).expect_err("both refused");
         assert!(format!("{err:#}").contains("mutually exclusive"), "{err:#}");
 
-        let pin = parsed(&["heph", "__auth-helper", "git", "--pin", "/p", "get"]);
+        let pin = parsed(&["heph", "__auth-helper", "gh.git", "--pin", "/p", "get"]);
         let err = answer(&pin, std::io::empty()).expect_err("a pin refused");
         assert!(format!("{err:#}").contains("--socket"), "{err:#}");
 
-        let neither = parsed(&["heph", "__auth-helper", "git", "get"]);
+        let neither = parsed(&["heph", "__auth-helper", "gh.git", "get"]);
         let err = answer(&neither, std::io::empty()).expect_err("neither refused");
         assert!(format!("{err:#}").contains("missing --socket"), "{err:#}");
 
-        let no_token = parsed(&["heph", "__auth-helper", "git", "--socket", "/s", "get"]);
+        let no_token = parsed(&["heph", "__auth-helper", "gh.git", "--socket", "/s", "get"]);
         let err = answer(&no_token, std::io::empty()).expect_err("no token refused");
         assert!(format!("{err:#}").contains("--token"), "{err:#}");
     }
 
-    /// A tool asking heph to *write* a credential must not be able to substitute
-    /// an identity. Both protocols specify a no-op for a read-only helper.
+    /// G12: the client decides nothing about an operation. A write word goes to
+    /// the socket like any other, so the presenter is the one that answers it;
+    /// a bogus socket proves the client tried to reach it rather than answering
+    /// on its own.
     #[test]
-    fn store_and_erase_succeed_and_change_nothing() {
+    fn a_write_operation_is_forwarded_to_the_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("gone.sock");
         for op in ["store", "erase"] {
             let inv = parsed(&[
                 "heph",
                 "__auth-helper",
-                "git",
+                "gh.git",
                 "--socket",
-                "/nonexistent.sock",
+                &socket.to_string_lossy(),
                 "--token",
                 "t",
                 op,
             ]);
-            // Returns before reaching the socket, which is why a bogus path is
-            // harmless here; the request is drained.
-            let out = answer(&inv, &b"protocol=https\nhost=h\n\n"[..]).expect("no-op");
-            assert!(out.is_empty());
+            let err = answer(&inv, &b"protocol=https\nhost=h\n\n"[..]).expect_err("forwarded");
+            assert!(format!("{err:#}").contains("has finished"), "{op}: {err:#}");
         }
     }
 
@@ -254,7 +250,7 @@ mod tests {
         let inv = parsed(&[
             "heph",
             "__auth-helper",
-            "git",
+            "gh.git",
             "--socket",
             &dir.path().join("gone.sock").to_string_lossy(),
             "--token",
