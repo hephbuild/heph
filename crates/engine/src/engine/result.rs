@@ -3158,6 +3158,7 @@ fn result_end_event(
                 rs.record_took_down(root, &addr_str);
             }
             crate::engine::event::BuildEventKind::ResultEnd {
+                retry: None,
                 addr: addr.clone(),
                 error: Some(message),
                 upstream_of: d.upstream_of,
@@ -3177,6 +3178,7 @@ fn result_end_event(
             }
         }
         None => crate::engine::event::BuildEventKind::ResultEnd {
+            retry: None,
             cancelled: false,
             duplicate: false,
             addr: addr.clone(),

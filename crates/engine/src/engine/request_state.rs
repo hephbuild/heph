@@ -3848,6 +3848,7 @@ mod tests {
                 addr: "//a:b".into(),
             },
             |error: Option<crate::engine::event::ErrorDetail>| BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 left_behind: None,

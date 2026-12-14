@@ -247,6 +247,14 @@ pub struct BuildState {
     /// Families the selection skipped, unbuilt (`FamiliesSkipped`): the
     /// summary's `N families skipped`, absent at 0.
     families_skipped: usize,
+    /// Targets that needed retries (`ResultEnd.retry` past one attempt),
+    /// passed or failed, counted once each as `completed` is: the summary's
+    /// `N targets needed retries`, absent at 0.
+    retried: usize,
+    /// Running targets an attempt of which failed retryably
+    /// (`ExecuteRetry`), until their `ExecuteEnd`: the spotlight's
+    /// `retrying (attempt 2 of 4, 429)`. Bounded by what runs now.
+    retrying: HashMap<String, String>,
     /// Server timestamp of the first event seen — the run's start anchor for the
     /// header's elapsed clock. `None` until any event lands.
     started_at_ms: Option<u64>,
@@ -347,6 +355,31 @@ enum Outcome {
     /// An attached session whose process went away without recording its
     /// end: nothing says how it went, so never a success.
     Lost,
+}
+
+/// The most columns [`retry_line`] keeps of a retryable mark's detail.
+const RETRY_WHY_MAX: usize = 40;
+
+/// What a retry says of the attempt about to run (engine-retry D13):
+/// `retrying (attempt 2 of 4, 429)`. Why the last one failed, shortened: an
+/// HTTP status is its code alone, a timeout `timed out`, anything else its
+/// detail, or its kind when it has none, on one line and within
+/// [`RETRY_WHY_MAX`] columns. `kind` is a plain string, an unknown one shown
+/// as it is.
+pub fn retry_line(attempt: u32, max_attempts: u32, kind: &str, detail: &str) -> String {
+    use crate::tui::text::clean_inline;
+    let detail = clean_inline(detail.trim());
+    let why = match (kind, detail.as_ref()) {
+        ("timeout", _) => std::borrow::Cow::Borrowed("timed out"),
+        (kind, "") => clean_inline(kind),
+        (_, detail) => crate::tui::text::cut_right(detail, RETRY_WHY_MAX),
+    };
+    format!("retrying (attempt {attempt} of {max_attempts}, {why})")
+}
+
+/// What a pass after a retry says: `ok after 3 attempts`.
+pub fn ok_after_line(attempts: u32) -> String {
+    format!("ok after {attempts} attempts")
 }
 
 /// The finished line's split of the failed count, from
@@ -585,9 +618,16 @@ impl BuildState {
                 timed_out,
                 cancelled,
                 duplicate,
+                retry,
                 ..
             } => {
                 let key = end_key.as_deref().unwrap_or_default();
+                // Its runs are over: a lost `ExecuteEnd` leaves no stale
+                // "retrying" behind.
+                self.retrying.remove(key);
+                if was_in_flight && retry.as_ref().is_some_and(|r| r.retried()) {
+                    self.retried += 1;
+                }
                 // A root failure — one no dependency caused — takes the
                 // spotlight until a newer one does. Collateral ones never do,
                 // nor a stop: Ctrl-C is not a failure to explain, nor an end
@@ -681,10 +721,24 @@ impl BuildState {
                 // the row in the Waiting tab for the rest of the run.
                 self.end_admission_wait(addr);
             }
-            BuildEventKind::ExecuteEnd { error, .. } => {
+            BuildEventKind::ExecuteEnd { addr, error } => {
+                self.retrying.remove(addr);
                 if error.is_none() {
                     self.executed += 1;
                 }
+            }
+            BuildEventKind::ExecuteRetry {
+                addr,
+                attempt,
+                max_attempts,
+                kind,
+                detail,
+                ..
+            } => {
+                self.retrying.insert(
+                    addr.clone(),
+                    retry_line(*attempt, *max_attempts, kind, detail),
+                );
             }
             BuildEventKind::AdmissionWaitStart {
                 addr,
@@ -946,10 +1000,15 @@ impl BuildState {
         // Split in the same scope as the count it splits.
         let tabs = self.dash.counts(scope);
         let split = failure_split_text((tabs.failed, tabs.dep_failed));
-        match self.families_skipped_text() {
-            Some(families) => format!("{done} · {cached} · {failed}{split} · {families}"),
-            None => format!("{done} · {cached} · {failed}{split}"),
+        let mut out = format!("{done} · {cached} · {failed}{split}");
+        for tail in [self.families_skipped_text(), self.retried_text()]
+            .into_iter()
+            .flatten()
+        {
+            out.push_str(" · ");
+            out.push_str(&tail);
         }
+        out
     }
 
     /// `N families skipped` (`1 family skipped`), the summary's count of the
@@ -960,6 +1019,23 @@ impl BuildState {
             1 => Some("1 family skipped".to_owned()),
             n => Some(format!("{n} families skipped")),
         }
+    }
+
+    /// `N targets needed retries` (`1 target needed retries`): the
+    /// summary's count of the targets that took more than one attempt,
+    /// passed or failed; `None` when none did.
+    pub fn retried_text(&self) -> Option<String> {
+        match self.retried {
+            0 => None,
+            1 => Some("1 target needed retries".to_owned()),
+            n => Some(format!("{n} targets needed retries")),
+        }
+    }
+
+    /// What the spotlight says of a running target an attempt of which
+    /// failed retryably: `retrying (attempt 2 of 4, 429)`.
+    pub fn retrying(&self, addr: &str) -> Option<&str> {
+        self.retrying.get(addr).map(String::as_str)
     }
 
     /// Drop `addr`'s announced admission wait, if any.
@@ -1029,10 +1105,11 @@ impl BuildState {
             }
             None => String::new(),
         };
-        let families = self
-            .families_skipped_text()
+        let families: String = [self.families_skipped_text(), self.retried_text()]
+            .into_iter()
+            .flatten()
             .map(|f| format!(", {f}"))
-            .unwrap_or_default();
+            .collect();
         format!(
             "{matched}done {}, err {}, running {}, cache {} hit / {} miss{families}",
             self.completed,
@@ -3253,6 +3330,31 @@ impl CIAppView for CiProgressView {
                     }
                 }
             }
+            // A retry is what a reader must explain (a slow target, a flaky
+            // upstream): one line each, and one for a pass after it. The
+            // failed attempt's own log stays in the run's log.
+            BuildEventKind::ExecuteRetry {
+                addr,
+                attempt,
+                max_attempts,
+                kind,
+                detail,
+                ..
+            } => {
+                tracing::info!(
+                    "{} · {}",
+                    crate::tui::text::clean_inline(addr),
+                    retry_line(*attempt, *max_attempts, kind, detail)
+                );
+            }
+            BuildEventKind::ResultEnd {
+                addr,
+                error: None,
+                retry: Some(retry),
+                ..
+            } if retry.retried() => {
+                tracing::info!("✓ {addr} · {}", ok_after_line(retry.attempts));
+            }
             // A root failure's block, the moment it fails: a CI log otherwise
             // says why only once the whole build is over. A collateral
             // failure and a stop print nothing — the root's block explains
@@ -3276,6 +3378,8 @@ impl CIAppView for CiProgressView {
                 duplicate: false,
                 left_behind,
                 failure,
+                // The record's box says the attempts (`failure.retry`).
+                retry: _,
             } if !self.failures_printed.contains(addr) => {
                 self.failures_printed.insert(addr.clone());
                 // The record's box, the one the end of the run would have
@@ -3396,11 +3500,17 @@ impl CIAppView for CiProgressView {
         // summary would have.
         let mut totals =
             crate::tui::failure_report::totals_line(&self.culprits, self.skipped_printed.len());
-        if !summary && let Some(families) = self.core.state.families_skipped_text() {
-            if !totals.is_empty() {
-                totals.push_str(" · ");
+        if !summary {
+            let state = &self.core.state;
+            for tail in [state.families_skipped_text(), state.retried_text()]
+                .into_iter()
+                .flatten()
+            {
+                if !totals.is_empty() {
+                    totals.push_str(" · ");
+                }
+                totals.push_str(&tail);
             }
-            totals.push_str(&families);
         }
         if !totals.is_empty() {
             self.print_line(&totals);
@@ -3649,6 +3759,7 @@ mod tests {
     }
     fn result_end(addr: &str, error: Option<String>) -> BuildEventKind {
         BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,
@@ -5048,6 +5159,7 @@ mod tests {
         tail: Option<&str>,
     ) -> BuildEventKind {
         BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,
@@ -5478,6 +5590,7 @@ mod tests {
     #[test]
     fn ci_view_live_block_carries_the_box_rows() {
         let end = BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,
@@ -5712,6 +5825,7 @@ mod tests {
     #[test]
     fn ci_view_live_block_words_and_sanitizing() {
         let timed_out = BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,
@@ -5750,6 +5864,7 @@ mod tests {
         );
 
         let no_status = BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,
@@ -7202,6 +7317,7 @@ mod tests {
                 });
             }
             ev(BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -7323,6 +7439,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// D13: the retry line names the attempt about to run of how many, and
+    /// why the last one failed, shortened: a status alone, a timeout as
+    /// such, a long detail cut, a control byte gone, an empty detail its
+    /// kind. A pass after it says how many attempts it took.
+    #[test]
+    fn retry_line() {
+        assert_eq!(
+            super::retry_line(2, 4, "http_status", "429"),
+            "retrying (attempt 2 of 4, 429)"
+        );
+        assert_eq!(
+            super::retry_line(3, 4, "timeout", "1s"),
+            "retrying (attempt 3 of 4, timed out)"
+        );
+        assert_eq!(
+            super::retry_line(2, 2, "transport", ""),
+            "retrying (attempt 2 of 2, transport)"
+        );
+        let long = super::retry_line(2, 3, "log_match", &format!("a\x1b{}", "x".repeat(80)));
+        assert!(!long.contains('\x1b'), "{long}");
+        assert!(long.ends_with("…)"), "{long}");
+        assert!(long.chars().count() < 70, "{long}");
+        assert_eq!(super::ok_after_line(3), "ok after 3 attempts");
     }
 
     /// The full screens' title and the line count the same done figure and

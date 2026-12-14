@@ -71,6 +71,7 @@ fn events() -> Vec<BuildEvent> {
         ev(
             5,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -94,6 +95,7 @@ fn big_event() -> BuildEvent {
     BuildEvent {
         at_unix_ms: 1,
         kind: BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,

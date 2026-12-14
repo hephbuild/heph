@@ -445,6 +445,9 @@ impl Tally {
                 // report reads the tail from.
                 failure,
                 duplicate,
+                // The job summary names the failure, not how many attempts
+                // it took.
+                retry: _,
             } => {
                 // Rows are keyed by `ResultStart`'s string, the same
                 // canonical form.
@@ -493,6 +496,9 @@ impl Tally {
                     self.counters.executed = self.counters.executed.saturating_add(1);
                 }
             }
+
+            // The target is still executing; the report names its end only.
+            BuildEventKind::ExecuteRetry { .. } => {}
 
             BuildEventKind::ScratchPrepareStart { addr, .. } => {
                 self.start_phase(addr, Phase::ScratchPrepare, ev.at_unix_ms);
@@ -1102,6 +1108,7 @@ mod tests {
         t.apply(&ev(
             end,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -1127,6 +1134,7 @@ mod tests {
         t.apply(&ev(
             10,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -1146,6 +1154,7 @@ mod tests {
             t.apply(&ev(
                 20,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -1206,6 +1215,7 @@ mod tests {
         ));
         let end =
             |addr: &str, upstream_of: Option<&str>, duplicate: bool| BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate,
                 upstream_file: Some("d/BUILD".into()),
@@ -1284,6 +1294,7 @@ mod tests {
             t.apply(&ev(
                 5,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -1955,6 +1966,7 @@ mod tests {
         t.apply(&ev(
             5,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -1980,6 +1992,7 @@ mod tests {
             t.apply(&ev(
                 0,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -2009,6 +2022,7 @@ mod tests {
             t.apply(&ev(
                 0,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -2037,6 +2051,7 @@ mod tests {
         t.apply(&ev(
             10,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -2090,6 +2105,7 @@ mod tests {
         t.apply(&ev(
             5_000,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,

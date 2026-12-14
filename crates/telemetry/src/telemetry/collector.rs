@@ -535,6 +535,7 @@ mod tests {
         c.observe_event(&BuildEventKind::LocalCacheMiss { addr: addr() });
         // Unrelated events must not move any counter.
         c.observe_event(&BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,

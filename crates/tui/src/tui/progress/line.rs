@@ -737,6 +737,7 @@ mod tests {
         v.apply(&at(
             10,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -809,6 +810,7 @@ mod tests {
         const HOME: &str = "/home/u/.heph";
         let fail =
             |addr: &str, error: String, upstream_of: Option<&str>| BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -868,6 +870,7 @@ mod tests {
         cancelled: bool,
     ) -> hcore::events::BuildEventKind {
         hcore::events::BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,

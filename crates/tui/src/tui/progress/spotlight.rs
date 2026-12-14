@@ -405,11 +405,16 @@ impl BuildState {
             }
             SpotRef::Run(addr) => {
                 let start = self.dash.open_since(addr)?;
+                let ran = elapsed(now_ms.saturating_sub(start));
                 Some(Spot {
                     icon: "▶",
                     style: Style::default().fg(Color::Cyan),
                     name: clean_inline(addr).into_owned(),
-                    detail: elapsed(now_ms.saturating_sub(start)),
+                    // An attempt of it failed retryably: which one runs now.
+                    detail: match self.retrying(addr) {
+                        Some(retrying) => format!("{ran} · {retrying}"),
+                        None => ran,
+                    },
                 })
             }
         }

@@ -650,7 +650,15 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         exit,
         log,
         credential_walk,
+        retry,
     } = &mut rec;
+    // A retryable mark's detail is the driver's text (a failed request, a
+    // matched line): it may quote what the run printed.
+    if let Some(retry) = retry {
+        for a in &mut retry.attempts_detail {
+            a.detail = clean(&a.detail);
+        }
+    }
     // A source's label, why it was skipped and its fix are facts the probe
     // states (a variable's name, a path, a program), never a value; a probe
     // that errored says its error, so each is scrubbed all the same.

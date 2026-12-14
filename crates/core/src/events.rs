@@ -465,6 +465,36 @@ pub enum BuildEventKind {
         /// `None` from a host that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<Box<FailureRecord>>,
+        /// What retrying did (engine-retry D13): on a success after a retry,
+        /// and on a failure that was retryable, the same data as
+        /// `failure.retry`. Absent on a first-try success, on a cache hit, on
+        /// a failure that was never retryable, and from a host that predates
+        /// retries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry: Option<Box<crate::failure::RetryData>>,
+    },
+    /// An attempt of a running target failed retryably, and the engine runs
+    /// it again after `backoff_ms` (engine-retry D13). One per retry, between
+    /// the target's `ExecuteStart` and its `ExecuteEnd`; the attempt that
+    /// failed leaves no other trace. An older consumer reads it as
+    /// [`BuildEventKind::Unknown`].
+    ExecuteRetry {
+        addr: String,
+        /// The attempt about to run: 2 for the first retry.
+        attempt: u32,
+        /// "Attempt n of M"'s `M`.
+        max_attempts: u32,
+        /// Why the failed attempt was worth another (`http_status`,
+        /// `transport`, `log_match`, `timeout`, `other`): a plain string, an
+        /// unknown one opaque.
+        kind: String,
+        /// What the attempt header says after the kind: a status (`429`), the
+        /// matched pattern, the failed request.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+        /// The wait before the next attempt.
+        #[serde(default)]
+        backoff_ms: u64,
     },
     ExecuteStart {
         addr: String,
@@ -1446,6 +1476,7 @@ pub mod test_support {
             log_not_streamed: false,
         };
         let end = |addr: &str| BuildEventKind::ResultEnd {
+            retry: None,
             left_behind: None,
             failure: None,
             addr: self::addr(addr),
@@ -1624,9 +1655,11 @@ mod tests {
                 duplicate,
                 left_behind,
                 failure,
+                retry,
             } => {
                 assert_eq!(addr, addr_of("//a:x"));
                 assert!(failure.is_none(), "an older host sends no record");
+                assert!(retry.is_none(), "an older host sends no retry");
                 assert!(!cancelled, "an older host's stop reads as a failure");
                 assert!(!duplicate, "an older host's end is the one announcing it");
                 assert_eq!(error.as_deref(), Some("boom"));
@@ -1699,6 +1732,7 @@ mod tests {
             let ev = BuildEvent {
                 at_unix_ms: 1,
                 kind: BuildEventKind::ResultEnd {
+                    retry: None,
                     left_behind: None,
                     addr: addr.clone(),
                     error: Some("boom".to_owned()),
@@ -2335,6 +2369,7 @@ mod tests {
         let ev = BuildEvent {
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
+                retry: None,
                 left_behind: None,
                 failure: None,
                 duplicate: false,
@@ -2394,6 +2429,7 @@ mod tests {
         let ev = BuildEvent {
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
+                retry: None,
                 left_behind: None,
                 failure: None,
                 duplicate: true,
@@ -2805,6 +2841,7 @@ mod tests {
         let end = BuildEvent {
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
+                retry: None,
                 left_behind: None,
                 duplicate: false,
                 addr: addr_of("//a:x"),
