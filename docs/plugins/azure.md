@@ -17,9 +17,14 @@ calls `heph.azure.*`, or has an Azure cache in `caches:`, adds its manifest to
 
 ```yaml
 plugins:
-  - url: https://…/heph-azure-plugin.json   # or `path:` to a local manifest
-    checksum: sha256:…                       # pins the manifest; the manifest pins the cdylib
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-azure-plugin.json
+    checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
+
+It is not built into heph. `<version>` is a heph release, and the
+`checksum` is the content of the `heph-azure-plugin.json.sha256` asset that
+release publishes beside the manifest. A local build is named with `path:` to
+its manifest instead of `url:`.
 
 `heph tool plugins` lists it once it loads, with `heph.azure.workload` and the
 cache schemes it serves (`--json`: `cache_backends[].schemes`), and `heph
@@ -241,7 +246,13 @@ unsigned, and the error gives the `az://` form:
 
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
 
-Without the plugin, such a URI is a plain HTTP cache, as any `https://` one is.
+Without the plugin, such a URI is a plain HTTP cache, as any `https://` one
+is: nothing refuses it up front, its requests go out unsigned, and a
+container that is not public answers 403 (or 401) at the first lookup. The
+cache is then turned off for the run with an `authentication failed` warning
+that says the cache has no `credential:` and points at the plugin's scheme.
+Configure the plugin, or write the cache as `az://`.
+<!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_https_refusal_hints_at_a_plugin_scheme -->
 
 ### Who signs: the environment
 

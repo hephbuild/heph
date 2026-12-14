@@ -504,8 +504,18 @@ fn elapsed_ms() -> u64 {
 /// chain: it is the kind, not a cause, and the backend's own words say the
 /// same thing.
 ///
+/// An `https://` cache with no `credential:` ([`unsigned_https`]) is sent
+/// unsigned, so a refusal may be a store that wants signing: the warning
+/// ends with [`UNSIGNED_HTTPS_HINT`]. A plugin that claims its store's hosts
+/// refuses such a URI at startup, but only once it is configured.
+///
 /// [`auth_remedy`]: ConfiguredCache::auth_remedy
-pub(crate) fn auth_warning(cache: &str, e: &anyhow::Error, remedy: Option<&str>) -> String {
+pub(crate) fn auth_warning(
+    cache: &str,
+    e: &anyhow::Error,
+    remedy: Option<&str>,
+    unsigned_https: bool,
+) -> String {
     let (reason, condensed) = match refusal_reason(e) {
         Some(reason) => (reason, true),
         None => one_line(&chain_without_marker(e)),
@@ -523,8 +533,27 @@ pub(crate) fn auth_warning(cache: &str, e: &anyhow::Error, remedy: Option<&str>)
         msg.push_str(remedy);
         msg.push('`');
     }
+    if unsigned_https {
+        msg.push_str(UNSIGNED_HTTPS_HINT);
+    }
     msg
 }
+
+/// Whether `def`'s requests go out unsigned over `https://`: core's own HTTP
+/// backend with no `credential:`.
+fn unsigned_https(def: &RemoteCacheDef) -> bool {
+    def.credential.is_none()
+        && def
+            .uri
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
+/// The end of [`auth_warning`] for an `https://` cache sent unsigned.
+const UNSIGNED_HTTPS_HINT: &str = " The cache has no `credential:`, so its requests are \
+    unsigned: if its host is a cloud object store, write the URI on the scheme the store's \
+    plugin serves and add that plugin to `plugins:` (`heph tool plugins` lists the schemes \
+    each configured plugin serves)";
 
 /// Longest error text a warning carries, in chars. A response body the
 /// reason parser does not recognize (a proxy's HTML page) can be kilobytes.
@@ -843,7 +872,12 @@ impl ConfiguredCache {
                     cache = %self.def.name,
                     op,
                     "{}",
-                    auth_warning(&self.def.name, e, self.auth_remedy()),
+                    auth_warning(
+                        &self.def.name,
+                        e,
+                        self.auth_remedy(),
+                        unsigned_https(&self.def)
+                    ),
                 );
                 debug!(
                     cache = %self.def.name,
@@ -3599,13 +3633,13 @@ mod tests {
         )
         .context("open remote object k");
         assert_eq!(
-            auth_warning("main", &e, None),
+            auth_warning("main", &e, None, false),
             "remote cache \"main\": authentication failed (open remote object k: \
              authentication failed: token file unreadable); builds continue without it \
              for the rest of this run.",
         );
         assert_eq!(
-            auth_warning("main", &e, Some("az login")),
+            auth_warning("main", &e, Some("az login"), false),
             "remote cache \"main\": authentication failed (open remote object k: \
              authentication failed: token file unreadable); builds continue without it \
              for the rest of this run. To sign in again, run `az login`",
@@ -3616,13 +3650,52 @@ mod tests {
         let page = format!("<html>\n<body>{}</body>\n</html>", "denied ".repeat(100));
         let e = BackendFailure::auth(anyhow::anyhow!(page).context("authentication failed"))
             .context("open remote object k");
-        let msg = auth_warning("main", &e, None);
+        let msg = auth_warning("main", &e, None, false);
         assert!(!msg.contains('\n'), "{msg}");
         assert!(msg.contains("…); builds continue"), "{msg}");
         assert!(
             msg.contains("(HEPH_LOG=debug shows the full error)"),
             "{msg}"
         );
+    }
+
+    /// A 401/403 on an `https://` cache sent unsigned may be a cloud store's
+    /// own host with its plugin not configured (nothing refused it at
+    /// startup): the warning says so, naming no store.
+    #[test]
+    fn an_unsigned_https_refusal_hints_at_a_plugin_scheme() {
+        let e =
+            BackendFailure::auth(anyhow::anyhow!("403 Forbidden")).context("open remote object k");
+        let msg = auth_warning("main", &e, None, true);
+        assert!(
+            msg.starts_with("remote cache \"main\": authentication failed ("),
+            "{msg}"
+        );
+        assert!(
+            msg.ends_with(
+                "for the rest of this run. The cache has no `credential:`, so its requests \
+                 are unsigned: if its host is a cloud object store, write the URI on the \
+                 scheme the store's plugin serves and add that plugin to `plugins:` (`heph \
+                 tool plugins` lists the schemes each configured plugin serves)"
+            ),
+            "{msg}"
+        );
+        assert!(!auth_warning("main", &e, None, false).contains("credential:"));
+
+        // Only core's HTTP backend over `https://`, with no credential.
+        let cache = |uri: &str, credential: bool| RemoteCacheDef {
+            credential: credential.then(|| hmodel::htaddr::parse_addr("//auth:c").expect("addr")),
+            ..def("main", uri, true, false)
+        };
+        for (def, want) in [
+            (cache("https://store.example/c", false), true),
+            (cache("HTTPS://store.example/c", false), true),
+            (cache("https://store.example/c", true), false),
+            (cache("http://store.example/c", false), false),
+            (cache("blob://c/p", false), false),
+        ] {
+            assert_eq!(unsigned_https(&def), want, "{}", def.uri);
+        }
     }
 
     #[test]
