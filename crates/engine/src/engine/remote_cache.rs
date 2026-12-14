@@ -367,12 +367,18 @@ pub struct RemoteCacheDef {
     pub credential: Option<Addr>,
 }
 
+/// Every key [`RemoteCacheDef::backend_options`] can hand a backend: a
+/// backend's https host rewrite may name no other option, since a cache could
+/// never be written with it.
+pub(crate) const BACKEND_OPTION_KEYS: [&str; 2] = ["endpoint", "region"];
+
 impl RemoteCacheDef {
     /// The options a plugin backend gets, by key: each of the cache's
     /// backend settings that is set, under its `.hephconfig` key. Opaque to
     /// core; the backend parses them and refuses a key it does not take.
     pub fn backend_options(&self) -> std::collections::BTreeMap<String, String> {
-        [("endpoint", &self.endpoint), ("region", &self.region)]
+        let [endpoint, region] = BACKEND_OPTION_KEYS;
+        [(endpoint, &self.endpoint), (region, &self.region)]
             .into_iter()
             .filter_map(|(key, value)| Some((key.to_owned(), value.clone()?)))
             .collect()
