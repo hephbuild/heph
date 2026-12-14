@@ -210,7 +210,7 @@ impl Fixture {
     }
 }
 
-/// O12, option B for GKE, presented through the `gcp` helper dialect: an
+/// O12, option B for GKE, presented through the `gcp` helper presenter: an
 /// executable-sourced external account whose executable is the heph helper
 /// (`heph.auth.gcp(...)` is the token-file snapshot of the same document,
 /// which does not refresh). That presentation takes a subject token (`id_token`; a bearer access token is refused by
@@ -255,7 +255,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
        sources = [heph.auth.exec(["gcloud", "auth", "print-identity-token"],
                                  kind = "id_token", ttl = "{FIRST_LIFETIME_SECS}s",
                                  tools = ["//tools:gcloud"])],
-       present = {{"helper": {{"dialect": "gcp",
+       present = {{"helper": {{"presenter": "gcp",
                              "audience": "//iam.googleapis.com/projects/1/x"}}}})
 "#
         ),

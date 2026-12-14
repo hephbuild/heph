@@ -56,7 +56,7 @@ fn exec_credential(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     Ok(Value::Map(HashMap::from([
         (
             "helper".to_string(),
-            Value::String("kubernetes".to_string()),
+            Value::String(format!("{}.kubernetes", crate::PLUGIN)),
         ),
         (
             "files".to_string(),

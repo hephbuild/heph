@@ -50,7 +50,7 @@ fn sso_profile_expands_to_the_documented_exec_source() -> anyhow::Result<()> {
             "yields": "aws",
             "login": [["aws", "sso", "login", "--profile", "main"]],
             "tools": ["//tools:aws"],
-            "present": {"helper": {"dialect": "aws", "profile": "main"}},
+            "present": {"helper": {"presenter": "aws", "profile": "main"}},
         })
     );
     Ok(())

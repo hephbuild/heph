@@ -48,12 +48,12 @@ fn rendered(user: &str, command: &str, args: &[&str]) -> anyhow::Result<serde_ya
     Ok(serde_yaml::from_str(&text)?)
 }
 
-/// The presentation: the `kubernetes` helper, one users-only kubeconfig, and
-/// its path in `KUBECONFIG`.
+/// The presentation: the `k8s.kubernetes` helper, one users-only kubeconfig,
+/// and its path in `KUBECONFIG`.
 #[test]
 fn exec_credential_presents_a_users_only_kubeconfig() -> anyhow::Result<()> {
     let got = expand(&[("user", s("oidc"))])?;
-    assert_eq!(got["helper"], "kubernetes");
+    assert_eq!(got["helper"], "k8s.kubernetes");
     assert_eq!(got["env"], json!({"KUBECONFIG": "${file:kubeconfig}"}));
     let custom = expand(&[("user", s("oidc")), ("env", s("KUBECONFIG_USERS"))])?;
     assert_eq!(

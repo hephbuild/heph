@@ -109,7 +109,10 @@ fn aws_process(profile: &str) -> Value {
     Value::Map(HashMap::from([(
         "helper".to_string(),
         Value::Map(HashMap::from([
-            ("dialect".to_string(), Value::String("aws".to_string())),
+            (
+                "presenter".to_string(),
+                Value::String(crate::PLUGIN.to_string()),
+            ),
             ("profile".to_string(), Value::String(profile.to_string())),
         ])),
     )]))

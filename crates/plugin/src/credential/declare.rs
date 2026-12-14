@@ -49,12 +49,15 @@ pub fn strs() -> ParamType {
 
 /// The shape of a presentation, as a vendor function's `present` argument
 /// and return type. Looser than `auth`'s own type on purpose: it names the
-/// four keys and leaves each helper's settings to `auth`'s parser, so a
-/// helper setting `auth` adds later is not refused here first.
+/// four keys, and `helper` is a presenter component or a dict naming one
+/// under `presenter` beside that presenter's config. The config's keys are
+/// the presenter's, which checks them when the credential is parsed, so a
+/// setting a presenter adds later is not refused here first.
 pub fn presentation_ty() -> ParamType {
     let setting = ParamType::union(vec![
         ParamType::String,
         ParamType::Bool,
+        ParamType::Int,
         ParamType::list(ParamType::String),
     ]);
     ParamType::strukt(vec![

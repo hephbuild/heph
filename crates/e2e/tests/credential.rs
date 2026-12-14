@@ -1362,7 +1362,7 @@ async fn id_token_with_exp_refreshes_the_web_identity_file() -> anyhow::Result<(
     let _job = actions_job(port);
     let ws = actions_id_token_workspace(
         r#"{"files": {"token": "${id_token}"},
-                  "helper": {"dialect": "aws", "profile": "ci", "default": True,
+                  "helper": {"presenter": "aws", "profile": "ci", "default": True,
                              "role": "arn:aws:iam::222:role/deployer",
                              "session_name": "ci"}}"#,
     );

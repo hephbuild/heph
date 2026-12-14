@@ -410,7 +410,7 @@ fn a_helper_after_its_run_fails_on_stderr_and_writes_nothing_to_stdout() {
     let ws = Workspace::new().expect("workspace");
     let out = answers(&ws, &dist);
     let argv = std::fs::read_to_string(out.join("git.argv")).expect("argv");
-    // `<heph> __auth-helper git --socket <path> --token <token>`
+    // `<heph> __auth-helper gh.git --socket <path> --token <token>`
     let args: Vec<&str> = argv.lines().skip(1).collect();
     let socket = args
         .iter()

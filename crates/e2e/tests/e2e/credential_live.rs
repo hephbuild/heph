@@ -9,7 +9,7 @@
 //! points at the run's socket. In-process, the helper subcommand cannot be
 //! executed (the current exe is this test binary), so the target writes the
 //! helper's argv to a file and waits, and the test asks the socket itself,
-//! as `heph __auth-helper git` would.
+//! as `heph __auth-helper gh.git` would.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -106,7 +106,7 @@ async fn wait_for(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-/// The socket and token a git helper value (`!<exe> __auth-helper git
+/// The socket and token a git helper value (`!<exe> __auth-helper gh.git
 /// --socket <path> --token <token>`, shell-quoted) names.
 fn helper_args(value: &str) -> anyhow::Result<(PathBuf, String)> {
     let words: Vec<String> = value
@@ -132,7 +132,7 @@ async fn ask_git(socket: PathBuf, token: String) -> anyhow::Result<String> {
         heph::engine::credential_socket::ask(
             &socket,
             &token,
-            "git",
+            "gh.git",
             Some("get"),
             format!("protocol=https\nhost={HOST}\n\n").as_bytes(),
         )
@@ -262,7 +262,7 @@ impl HelperRun {
                 r#"target(name = "c", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "{script}"], fields = {{"token": "token"}},
                                  expires = "exp")],
-       present = {{"helper": {{"dialect": "git", "hosts": ["{HOST}"]}},
+       present = {{"helper": {{"presenter": "gh.git", "hosts": ["{HOST}"]}},
                   "files": {{"tok": "${{token}}"}},
                   "env": {{"TOK": "${{file:tok}}"}}}})
 "#,
