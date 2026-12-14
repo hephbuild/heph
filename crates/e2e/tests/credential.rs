@@ -1158,7 +1158,7 @@ target(name = "ecr", driver = "auth.credential",
 target(name = "env", driver = "auth.credential",
        sources = [heph.auth.env(["HEPH_E2E_AWS_JWT"])],
        present = {"files": {"token": "${heph_e2e_aws_jwt}"},
-                  "helper": {"dialect": "aws", "profile": "env", "default": True,
+                  "helper": {"presenter": "aws", "profile": "env", "default": True,
                              "role": "arn:aws:iam::222:role/deployer",
                              "session_name": "ci"}})
 "#,
@@ -1357,7 +1357,7 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
         "auth",
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf gcp-material"])],
-       present = {"helper": {"dialect": "gcp",
+       present = {"helper": {"presenter": "gcp",
                              "audience": "//iam.googleapis.com/projects/1/x",
                              "impersonate": "d@p.iam.gserviceaccount.com"}})"#,
     );
@@ -1445,11 +1445,11 @@ async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
         value.starts_with('!'),
         "a git helper argv is `!<cmd>`: {out}"
     );
-    assert!(value.contains("__auth-helper git"), "{out}");
+    assert!(value.contains("__auth-helper gh.git"), "{out}");
     Ok(())
 }
 
-/// The kubernetes dialect writes no document of its own: the author templates the
+/// The `k8s.kubernetes` presenter writes no document of its own: the author templates the
 /// kubeconfig and places the callback with `${helper:command}` / `${helper:args}`.
 #[tokio::test]
 async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> anyhow::Result<()> {
@@ -1458,7 +1458,7 @@ async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> 
         "auth",
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf k8s-material"])],
-       present = {"helper": "kubernetes",
+       present = {"helper": "k8s.kubernetes",
                   "files":  {"kubeconfig": "command: ${helper:command}\nargs: ${helper:args}\n"},
                   "env":    {"KUBECONFIG": "${file:kubeconfig}"}})"#,
     );
