@@ -26,7 +26,7 @@ fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Val
     call(&def(name), named).map(|v| canonical(&v))
 }
 
-/// D3: the expansion is the `heph.auth.exec(...)` docs/CREDENTIALS.md writes
+/// D3: the expansion is the `heph.auth.exec(...)` docs/plugins/aws.md writes
 /// out, field for field: argv, field map, expiry key, kind, login, tool and
 /// the default presentation. The engine's golden test holds its key to the
 /// hand-written call's.

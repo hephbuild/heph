@@ -39,7 +39,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
          one. Its path is put in `env` (default `KUBECONFIG`); list the cluster artifact \
          after it (`KUBECONFIG=$KUBECONFIG:cluster.yaml`) and kubectl merges the two. The \
          credential must yield a token. GKE and EKS use their vendors' own kubeconfigs \
-         instead (docs/CREDENTIALS.md).",
+         instead (docs/plugins/k8s.md).",
         exec_credential,
     )]
 }

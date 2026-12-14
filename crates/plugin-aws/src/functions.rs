@@ -43,7 +43,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              <profile>`. Presented by default as `heph.aws.process(profile = <profile>)`; \
              `present` replaces that. `bin` (default `aws`) is the CLI's file name in the tool; \
              `ttl` bounds material that reports no expiry. It is exactly the \
-             `heph.auth.exec(...)` written out in docs/CREDENTIALS.md.",
+             `heph.auth.exec(...)` written out in docs/plugins/aws.md.",
             sso_profile,
         ),
         pure_fn(
@@ -63,7 +63,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              Give the AWS identity it runs as with `credentials = [<aws credential>]`, and \
              present it with `heph.oci.docker([...])` on the credential. `ttl` (default `11h`) \
              re-acquires before the 12-hour token ends. It is exactly the \
-             `heph.auth.exec(...)` written out in docs/CREDENTIALS.md.",
+             `heph.auth.exec(...)` written out in docs/plugins/aws.md.",
             ecr_login,
         ),
         pure_fn(

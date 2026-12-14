@@ -297,7 +297,7 @@ pub(crate) fn vendor_call(
 }
 
 /// D3: a vendor function expands to the `heph.auth.exec(...)` an author
-/// would write by hand (docs/CREDENTIALS.md writes each one out), "and so does
+/// would write by hand (each docs/plugins/<plugin>.md writes them out), "and so does
 /// its key": the dicts are equal and the resolution keys are the same bytes.
 #[test]
 fn vendor_functions_key_as_the_hand_written_exec() {
@@ -410,7 +410,7 @@ fn vendor_functions_key_as_the_hand_written_exec() {
 }
 
 /// D3: `heph.gcp.token_env()` is the template presentation
-/// docs/CREDENTIALS.md writes out, and a source presenting it keys as one
+/// docs/plugins/gcp.md writes out, and a source presenting it keys as one
 /// presenting the template by hand. The key is pinned: moving it re-acquires
 /// every credential that presents it.
 #[test]

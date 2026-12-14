@@ -54,7 +54,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              `GOOGLE_OAUTH_ACCESS_TOKEN` (Terraform's google provider). A snapshot: the \
              token is written once, when the target starts, and is not refreshed while it \
              runs, so a run that outlives the token fails. It is exactly the template \
-             presentation written out in docs/CREDENTIALS.md.",
+             presentation written out in docs/plugins/gcp.md.",
             |_, _| Ok(token_env()),
         ),
         pure_fn(
@@ -194,7 +194,7 @@ fn access_token_def(plugin: &str) -> PluginFnDef {
          says when to ask again. `heph auth login` runs `<bin> auth login`. `bin` (default \
          `gcloud`) is the CLI's file name in the tool; `ttl` (default `45m`) bounds a token \
          whose expiry is missing. It is exactly the `heph.auth.exec(...)` written out in \
-         docs/CREDENTIALS.md.",
+         docs/plugins/gcp.md.",
         access_token,
     )
 }

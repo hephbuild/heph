@@ -104,7 +104,27 @@ Why a target rather than a field on the consumer: identical reasoning to
 about which role to assume; the address gives packages, visibility and
 `heph query revdeps` for free; and `heph auth status` has something to enumerate.
 
+## Plugins
+
+This page is the model and the builtin `auth` plugin. Each vendor's sources,
+presenters and BUILD functions are its plugin's, and so is the page on how to
+use them in a real setup:
+
+| Plugin | Manifest | Provides | Page |
+|---|---|---|---|
+| `aws` | `heph-aws-plugin` | the `aws` presenter and kind; `heph.aws.sso_profile`, `ecr_login`, `process`, `web_identity` | [docs/plugins/aws.md](plugins/aws.md) |
+| `gcp` | `heph-gcp-plugin` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
+| `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
+| `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
+| `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `github_actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
+
+Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
+`plugins:`").
+
 ## What an author writes
+
+An example, using the `gh` and `aws` plugins' functions ([gh](plugins/gh.md),
+[aws](plugins/aws.md)):
 
 ```python
 # //auth/BUILD
@@ -160,83 +180,9 @@ syntax:
 - **heph does not reimplement Okta.** On the laptop it drives `aws sso login`,
   whose browser hop already lands on the corporate identity provider.
 
-### Two AWS accounts on one target
-
-Each AWS credential presents as a named profile, and every AWS credential on a
-target is written into **one** generated config, so `AWS_CONFIG_FILE` is set
-once. Both presets take `profile` (and `default = True`, to be `[default]` as
-well). The CI half writes a web-identity section (`role_arn`,
-`web_identity_token_file`, `role_session_name`) into the same file, so the
-target works the same under OIDC as on a laptop.
-
-```python
-# //auth/BUILD
-ecr = target(
-    name    = "ecr",
-    driver  = "auth.credential",
-    sources = [
-        heph.gh.actions_id_token(audience = "sts.amazonaws.com",
-                                 present = heph.aws.web_identity(
-                                     role = "arn:aws:iam::111111111111:role/ecr-push",
-                                     profile = "ecr")),
-        # The repository commits tools/aws/config: an `sso-session` block and
-        # one profile per account. Nobody writes profiles into ~/.aws, and the
-        # SSO session cache under ~/.aws/sso/cache is the CLI's own, shared.
-        heph.auth.exec(["aws", "configure", "export-credentials",
-                        "--profile", "ecr", "--format", "process"],
-                       fields  = {"access_key_id": "AccessKeyId",
-                                  "secret_access_key": "SecretAccessKey",
-                                  "session_token": "SessionToken"},
-                       expires = "Expiration",
-                       env     = {"AWS_CONFIG_FILE": "${workspace}/tools/aws/config"},
-                       login   = [["aws", "sso", "login", "--sso-session", "corp"]],
-                       present = heph.aws.process(profile = "ecr")),
-    ],
-)
-# `env` (profile "env", default = True) is declared the same way.
-
-# //svc/BUILD
-target(
-    name        = "push",
-    driver      = "bash",
-    credentials = [ecr, env],
-    tools       = [terraform],
-    env         = {"AWS_REGION": "eu-west-1"},
-    # provider "aws" { alias = "ecr"  profile = "ecr" }, and the default
-    # provider on `[default]`, which is the `env` credential.
-    run         = "terraform apply -auto-approve",
-    cache       = False,
-)
-```
-
-With named profiles only, a tool must name its profile: `aws --profile ecr`,
-or `profile` on a Terraform provider. `cat "$AWS_CONFIG_FILE"` inside the target
-shows each section under a comment naming its credential's address.
-
-Rules:
-
-- Every source of one credential presents the same AWS profiles. A CI source on
-  `[profile ecr]` beside a laptop source on `[default]` is refused when the
-  credential is parsed, because one target would select a different section in
-  each environment.
-- Two credentials on one target may not claim one profile (`[default]`
-  included). That is refused when the target's credentials are resolved, across
-  every source's presentation, so a clash only the laptop source would hit fails
-  in CI too.
-- A credential that presents an AWS identity through `env` (`AWS_ROLE_ARN`,
-  `AWS_ACCESS_KEY_ID` and the like, which `aws_web_identity` without `profile`
-  does) counts as `[default]`. It may not share a target with any other AWS
-  credential: SDKs read those variables before any profile, so `aws --profile
-  ecr` would use its identity. Give both credentials a `profile`.
-- An `aws` helper may not present those variables in its own `env`.
-- `AWS_PROFILE` is always set: `default` when some credential is `[default]`,
-  otherwise `heph:no-default`, a name no section has, so a tool that names no
-  profile fails rather than reach an identity nothing declared.
-- `AWS_SHARED_CREDENTIALS_FILE` points at an empty file beside the config, so
-  `~/.aws/credentials` cannot shadow a section.
-- Instance metadata (IMDS) on a cloud runner is not blocked. A tool that names
-  no profile and ignores `AWS_PROFILE` can still reach the runner's role, so
-  name the profile.
+Several credentials of one vendor on one target, such as two AWS accounts each
+on its own profile, follow that vendor's presenter's rules: see
+[Two AWS accounts on one target](plugins/aws.md#two-aws-accounts-on-one-target).
 
 ## The chain
 
@@ -518,11 +464,11 @@ but `gh.git` needs `password` (spelled token or password or value); it accepts b
 
 What a presenter reads can depend on its config, and so can the kinds it
 accepts: `oci.docker` reads a `username` from the material unless the
-presentation sets one (see "Registry drivers"), so a token-only source
-fits it only with `username`. A field a presenter could take from its config
-carries a hint, and the refusal ends with it (`… it accepts basic. A registry
-takes a token as the password of basic auth, under a username of its own
-convention: pass it as `username = "…"` …`).
+presentation sets one ([docs/plugins/oci.md](plugins/oci.md#hephocidocker-and-the-ocidocker-presenter)),
+so a token-only source fits it only with `username`. A field a presenter
+could take from its config carries a hint, and the refusal ends with it
+(`… it accepts basic. A registry takes a token as the password of basic auth,
+under a username of its own convention: pass it as `username = "…"` …`).
 
 This is a **hard break**: a declaration whose fallback source never matched its
 presenter used to work wherever an earlier source won, and now fails
@@ -621,8 +567,9 @@ The functions heph's own plugins ship are the next section.
 
 ### Vendor functions
 
-The `aws`, `gcp`, `k8s` and `gh` plugins ship these. Each is written out
-below as the source or presentation it returns. A CLI comes from a tool target
+The `aws`, `gcp`, `k8s`, `oci` and `gh` plugins ship these. Each plugin's page
+writes every one out as the source or presentation it returns (see
+"Plugins"). A CLI comes from a tool target
 you declare (`tools`, one address or a list), never from the host. A function needs its plugin's entry
 in `plugins:` in `.hephconfig` (see "What to list in `plugins:`"); without it
 the BUILD file is refused at evaluation, naming the plugin and saying to add
@@ -641,215 +588,13 @@ name in the tools (`run[0]` and each default `login` argv's first word). An empt
 string is refused for `bin` and for every other optional text argument, rather
 than read as "not given".
 
-**`heph.aws.sso_profile(profile, tool, bin = "aws", ttl = None)`**: an AWS SSO
-(IAM Identity Center) profile. With `profile = "main"`, `tool =
-"//tools:aws"`:
-
-```python
-heph.auth.exec(
-    ["aws", "configure", "export-credentials", "--profile", "main", "--format", "process"],
-    fields  = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
-               "session_token": "SessionToken"},
-    expires = "Expiration",
-    kind    = "aws",
-    login   = [["aws", "sso", "login", "--profile", "main"]],
-    tools   = ["//tools:aws"],
-    present = heph.aws.process(profile = "main"),  # unless `present` is given
-)
-```
-
-**`heph.aws.ecr_login(tool, registry = None, bin = "aws", ttl = "11h")`**:
-Amazon ECR's registry password. The token lives 12 hours and the CLI reports
-no expiry, so the ttl re-acquires an hour early. `registry`
-(`<account>.dkr.ecr.<region>.amazonaws.com`) supplies `--region`; any other
-host is refused. It presents nothing of its own: present it on the credential
-with `heph.oci.docker([...])`, and give the AWS identity it runs as with
-`credentials = [<aws credential>]`. With `registry =
-"111111111111.dkr.ecr.eu-west-1.amazonaws.com"`:
-
-```python
-heph.auth.exec(
-    ["aws", "ecr", "get-login-password", "--region", "eu-west-1"],
-    fields = {"username": heph.auth.literal("AWS")},
-    kind   = "basic",   # the raw output is the password
-    ttl    = "11h",
-    tools  = ["//tools:aws"],
-)
-```
-
-**`heph.gcp.access_token(tool, bin = "gcloud", ttl = "45m")`**: gcloud's own
-login as a bearer token. It reads `gcloud config config-helper --format=json`
-rather than `gcloud auth print-access-token`, which prints a cached token with
-no expiry. gcloud hands back a cached token until shortly before it ends, so a
-fixed age would overstate its life. config-helper reports the real end
-(`credential.token_expiry`, the key kubectl's old gcp auth provider read), and
-the ttl applies only when that is missing:
-
-```python
-heph.auth.exec(
-    ["gcloud", "config", "config-helper", "--format=json"],
-    fields  = {"token": "credential.access_token"},
-    expires = "credential.token_expiry",
-    kind    = "bearer",
-    ttl     = "45m",
-    login   = [["gcloud", "auth", "login"]],
-    tools   = ["//tools:gcloud"],
-)
-```
-
-**`heph.gcp.token_env()`** is a presentation, not a source: put it in
-`present`. It hands an OAuth access token (kind `bearer`, what
-`heph.gcp.access_token` yields) to the tools that read one as such:
-
-```python
-{
-    "files": {"access-token": "${token}"},
-    "env":   {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:access-token}",
-              "GOOGLE_OAUTH_ACCESS_TOKEN":       "${token}"},
-}
-```
-
-- `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` is gcloud's `auth/access_token_file`
-  property (every property `<section>/<name>` is also
-  `CLOUDSDK_<SECTION>_<NAME>`): gcloud uses the token in that file and
-  ignores the active account. So `gcloud` itself, and every tool that asks
-  gcloud for its token (`gke-gcloud-auth-plugin` by default, see "GKE and
-  EKS use no function" below), runs as the credential.
-- `GOOGLE_OAUTH_ACCESS_TOKEN` is the Terraform (and OpenTofu) google
-  provider's `access_token`, which it prefers to `credentials`. The Google
-  client libraries' Application Default Credentials do not read it.
-
-It reads `${token}` and nothing else, so a source that yields an `id_token`
-or an `aws` key pair is refused by kind (I14).
-
-**The variable is a snapshot; the file is not.** Both are written when the
-target starts, from material at least the skew margin (`min(60s,
-lifetime/2)`) from its end. The file is then rewritten ahead of expiry (see
-"Refresh ahead" under "Presentation"), so a `gcloud` command started late in
-a long run reads a live token. The variable is handed over once: the
-Terraform google provider reads it when it starts and says it cannot renew
-these tokens. A gcloud token lives an hour and `config-helper` can hand back
-one minted up to an hour ago, so a Terraform apply can get anywhere from
-about a minute to an hour. One that runs past it fails with an expired token.
-For that, use a presentation that calls back (see "GKE and EKS use no
-function"), or the CI path.
-
-**`heph.k8s.exec_credential(user, env = "KUBECONFIG")`** is a presentation,
-not a source: put it in a credential's `present`. It is for clusters with no
-vendor exec plugin (generic OIDC, Rancher, on-prem), and the credential must
-yield a token. It presents a kubeconfig holding only the user, whose `exec`
-calls back into heph, and puts its path in `env`:
-
-```python
-{
-    "helper": "k8s.kubernetes",
-    "files":  {"kubeconfig": """apiVersion: v1
-kind: Config
-users:
-- name: "<user>"
-  user:
-    exec:
-      apiVersion: client.authentication.k8s.io/v1beta1
-      command: ${helper:command}
-      args: ${helper:args}
-      interactiveMode: Never
-"""},
-    "env":    {"KUBECONFIG": "${file:kubeconfig}"},
-}
-```
-
-The cluster (server, CA, the context naming `<user>`) is not a credential. It
-stays an artifact the consumer lists after the presented file,
-`KUBECONFIG="$KUBECONFIG:$SRC_CLUSTER" kubectl ...`, and kubectl merges the
-two. The user's name is written as a quoted string, so any text is safe.
-
-**GKE and EKS use no function.** Their vendors' kubeconfigs already name an
-exec plugin (`gke-gcloud-auth-plugin`, `aws eks get-token`). Produce that
-kubeconfig with a target (`gcloud container clusters get-credentials`, `aws eks
-update-kubeconfig`): it holds no secret, so it is an artifact (see "Does the
-produced file hold a secret?"). Give the consumer the plugin's CLI as a tool and
-the gcp or aws credential in `credentials`, and the vendor plugin reads that
-presentation.
-
-Present the credential through a helper (`{"helper": {"presenter": "gcp",
-"audience": …}}`, or the `aws_process` profile `heph.aws.sso_profile` presents
-by default), and a deploy that outlives the material keeps working: the plugin
-asks the helper again, and the host re-runs the CLI in the credential's kept
-sandbox, with `HOME`, and answers with fresh material (D29). A snapshot
-presentation (an environment variable, a token file,
-`heph.gcp.workload_identity(...)`'s file-sourced external account) does not
-refresh.
-
-The `gcp` presentations carry a *subject token* for workload identity
-federation, so their source must yield `id_token` (the CI source,
-`heph.gh.actions_id_token`, does). `heph.gcp.access_token` yields `bearer`,
-and a credential that pairs it with a `gcp` presentation is refused by kind.
-On a laptop, present the access token with `heph.gcp.token_env()`, and give
-the consumer `gcloud` as a tool beside `gke-gcloud-auth-plugin`: the plugin
-asks gcloud, and gcloud reads the presented token file.
-
-```python
-gcp = target(
-    name    = "gcp",
-    driver  = "auth.credential",
-    sources = [
-        heph.gh.actions_id_token(present = heph.gcp.workload_identity(audience = …, impersonate = …)),
-        heph.gcp.access_token(tool = "//tools:gcloud", present = heph.gcp.token_env()),
-    ],
-)
-# the deploy: tools = ["//tools:kubectl", "//tools:gcloud", "//tools:gke-gcloud-auth-plugin"]
-```
-
-The laptop half is a **snapshot**: the token the target starts with is the
-one it has (see `heph.gcp.token_env` above for how long that is). A rollout
-that outlives it fails with an expired token, where the CI half, a helper,
-refreshes. A laptop deploy that must outlast the token can skip
-`gke-gcloud-auth-plugin`: present the same `heph.gcp.access_token` through
-`heph.k8s.exec_credential(user)`, named after the user in the cluster
-kubeconfig, and list the presented kubeconfig first in `KUBECONFIG`. kubectl
-then calls the heph helper, and the host re-runs gcloud in the kept sandbox
-when the token lapses. That path relies on GKE accepting the access token as
-a bearer, which is what `gke-gcloud-auth-plugin` itself hands kubectl; no
-test here runs it against GKE.
-
-What the real plugins need, as far as their sources say (O12; the tests run
-fakes, not the vendors' binaries):
-
-- `gke-gcloud-auth-plugin` asks `gcloud` for the token by default, and reads
-  Application Default Credentials only with
-  `--use_application_default_credentials`. So in the default mode the
-  consumer carries `gcloud` as a tool too, and gcloud finds the presented
-  external account through `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. The plugin
-  reads `CLOUDSDK_CONFIG` and `CLOUDSDK_ACTIVE_CONFIG_NAME` itself, but not
-  `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`.
-- Its token cache, `gke_gcloud_auth_plugin_cache`, is written beside the
-  kubeconfig, best effort: a directory it cannot write is ignored, so the
-  plugin needs no writable `HOME` for it. Whether gcloud itself needs one in a
-  sandbox has not been checked.
-- `aws eks get-token` signs with the SDK's credential chain, which runs the
-  presented profile's `credential_process`.
-
-`crates/bin-e2e/tests/credential_vendor.rs` runs both end to end, with fake
-CLIs and the shipped `gcp` and `aws` plugins: the plugin's second call, made
-after the first material lapsed, gets the material of the CLI's second run, in
-the kept sandbox. It also runs the laptop GKE path, `heph.gcp.access_token`
-with `heph.gcp.token_env()`, where a fake gcloud honours
-`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one's `auth/access_token_file`
-does.
-
-**GitHub's functions** are the `gh` plugin's. Each returns the same dict as
-the `heph.auth.*` source it stands for:
-
-| Function | Expands to | Yields | Applies |
-|---|---|---|---|
-| `heph.gh.cli_token(tool, bin = "gh", hostname = None)` | `heph.auth.exec([bin, "auth", "token"], tools = [tool])`, `login` `gh auth login`; `--hostname` on both when given | `bearer`, no expiry: never written to disk | wherever `bin` runs |
-| `heph.gh.job_token()` | `heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")` | `bearer` | `when = "env:GITHUB_ACTIONS"` |
-| `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"}, expires = {"jwt_exp": "value"})` | `id_token`, read from the job's environment: never written to disk. It expires at the JWT's `exp` | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
-| `heph.gh.present(hosts = "github.com")` | a presentation: `GH_TOKEN` and the `git` helper | — | — |
-| `heph.gh.git(hosts)` | a presentation: the `git` helper for `hosts` | — | — |
-
-`heph.gh.present` replaced `heph.auth.github` and returns the presentation it
-returned, so a key made with the old spelling is the key the new one makes.
+| Plugin | Its functions, written out |
+|---|---|
+| `aws` | [`sso_profile`, `ecr_login`, `process`, `web_identity`](plugins/aws.md#credentials) |
+| `gcp` | [`access_token`, `token_env`, `workload_identity`](plugins/gcp.md#credentials) |
+| `k8s` | [`exec_credential`](plugins/k8s.md#credentials), and why GKE and EKS need none |
+| `oci` | [`docker`](plugins/oci.md#credentials) |
+| `gh` | [`cli_token`, `job_token`, `actions_id_token`, `present`, `git`](plugins/gh.md#credentials) |
 
 **`heph.auth.oidc(provider, …)`'s provider is optional.** Named, `"generic"` is
 auth's own (a token named by `HEPH_OIDC_TOKEN` or `HEPH_OIDC_TOKEN_FILE`);
@@ -857,8 +602,8 @@ every other name is an identity-token provider a plugin declares
 (`IdTokenProvider`: a name, one of the plugin's own functions, and when it is
 available; see below), and
 `heph.auth.oidc` calls that function through the function registry with the
-same arguments. The `gh` plugin declares `github_actions` as
-`heph.gh.actions_id_token`. A plugin declaring a provider whose function it
+same arguments. The `gh` plugin, for example, declares `github_actions` as
+`heph.gh.actions_id_token` (see [gh](plugins/gh.md#the-github_actions-identity-token-provider)). A plugin declaring a provider whose function it
 does not export, or a name another plugin declared, is refused when it
 registers. A name no configured plugin declares fails at BUILD evaluation:
 
@@ -921,10 +666,7 @@ that picks `generic` is keyed as `heph.auth.oidc("generic", …)` is.
 
 A hand-written `{"kind": "oidc"}` dict cannot call a plugin, so one naming
 any provider but `generic`, or none, is refused at parse and pointed at
-`heph.auth.oidc(...)`. The mapping moved the `github_actions` source's
-resolution key once: it is the `http` request's now. The token was minted
-from the job's environment and never stored, so nothing re-acquires that was
-not already minted every run.
+`heph.auth.oidc(...)`.
 
 ## Sources with dependencies
 
@@ -1353,13 +1095,13 @@ One hidden subcommand, answering for whichever presenter the presentation
 names. Each protocol is a third-party grammar heph must produce byte-exactly,
 so each presenter has a pinned conformance test.
 
-| Presenter | How it is presented | Wire shape |
-|---|---|---|
-| `aws` | one config file per target, one section per AWS credential (`[default]`, or `[profile <name>]` with `profile`) naming the helper as its `credential_process`, plus `AWS_CONFIG_FILE`. With `role`, the section is a web identity instead and nothing calls back | JSON on stdout: `Version` (must be 1), `AccessKeyId`, `SecretAccessKey`, `SessionToken`, RFC 3339 `Expiration` |
-| `gcp` | an `external_account` file whose `credential_source.executable` names the helper, plus `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1` | JSON on stdout: `version`, `success`, `token_type`, the token, `expiration_time` |
-| `oci.docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at a `docker-credential-heph` shim | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = the material's own, else the helper's `username` |
-| `gh.git` | `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, so no gitconfig is written and the developer's own is never touched | `key=value` lines terminated by a blank line, including `password_expiry_utc` |
-| `k8s.kubernetes` | heph writes no document: the author templates the kubeconfig and places the argv with `${helper:command}` and `${helper:args}` | the client-go `ExecCredential` object |
+| Presenter | How it is presented, and its wire shape |
+|---|---|
+| `aws` | [docs/plugins/aws.md](plugins/aws.md#the-aws-presenter-and-the-aws-kind) |
+| `gcp` | [docs/plugins/gcp.md](plugins/gcp.md#the-gcp-presenter) |
+| `oci.docker` | [docs/plugins/oci.md](plugins/oci.md#hephocidocker-and-the-ocidocker-presenter) |
+| `gh.git` | [docs/plugins/gh.md](plugins/gh.md#the-ghgit-presenter) |
+| `k8s.kubernetes` | [docs/plugins/k8s.md](plugins/k8s.md#the-k8skubernetes-presenter) |
 
 Each presenter belongs to the plugin that owns its format, and needs that
 plugin in `.hephconfig` (see "Sources and presenters are plugin components").
@@ -1368,16 +1110,6 @@ so the two cannot disagree. Before presenters were named, a helper named a
 *dialect* (`"dialect": "docker"`); the dialects are gone, and the old
 shorthands are now the components above: `"docker"` is `"oci.docker"`,
 `"git"` is `"gh.git"`, `"kubernetes"` is `"k8s.kubernetes"`.
-
-Two wrinkles worth knowing before they surprise someone: `oci.docker` is the
-only presentation that touches `PATH`, because Docker resolves a helper by
-executable name — its shim directory comes right after the target's own tools,
-so a declared tool of the same name wins; and `gh.git` deliberately writes no
-file.
-
-The `gcp` variable is not optional decoration — no Google SDK will run an
-executable credential source without it, and forgetting it by hand produces an
-error from inside the SDK rather than from heph.
 
 ### Template vocabulary
 
@@ -1478,8 +1210,9 @@ without knowing what they mean:
   through it, in the same presentation or on another credential of the
   consumer.
 
-The AWS rules under "Two AWS accounts on one target" are the `aws` plugin's
-claims; nothing in the host or in `auth` knows them.
+The AWS rules under [Two AWS accounts on one target](plugins/aws.md#two-aws-accounts-on-one-target)
+are the `aws` plugin's claims, for example; nothing in the host or in `auth`
+knows them.
 
 ### What to list in `plugins:`
 
@@ -1490,14 +1223,12 @@ entry. Everything else does, and the entry is the plugin's cdylib manifest
 | You write | Needs the entry for |
 |---|---|
 | `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, `azure_workload`, an `env`/`files` presentation | nothing (builtin `auth`) |
-| `heph.auth.oidc("github_actions")`, `when = "ci:github_actions"` | `gh` |
-| `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; a `helper` naming `"gh.git"` | `gh` |
-| `heph.aws.sso_profile`, `heph.aws.ecr_login` | `aws` |
-| `heph.aws.process`, `heph.aws.web_identity`, a `helper` naming `"aws"` (and so `sso_profile`'s default presentation) | `aws` |
-| `heph.gcp.access_token`, `heph.gcp.token_env` | `gcp` |
-| `heph.gcp.workload_identity`, a `helper` naming `"gcp"` | `gcp` |
-| `heph.k8s.exec_credential`, a `helper` naming `"k8s.kubernetes"` | `k8s` |
-| `heph.oci.docker`, a `helper` naming `"oci.docker"` | `oci` |
+| `heph.<plugin>.<fn>(...)` | `<plugin>` |
+| a `helper` naming `"<plugin>"` or `"<plugin>.<local>"` | `<plugin>` |
+| `when = "ci:<name>"`, `heph.auth.oidc("<name>")` | the plugin that registers the CI detector or identity-token provider `<name>` |
+
+The table under "Plugins" says which plugin provides what, and each plugin's
+page starts with its entry.
 
 A missing function's plugin fails the BUILD file at evaluation (the message is
 under "Vendor functions"); a missing presenter's plugin fails the consumer
@@ -1505,10 +1236,8 @@ before anything is acquired (below). `heph inspect functions` lists the
 functions of every plugin the workspace configures.
 
 **A presentation needs its plugin configured.** The host does not link the
-vendor presenters. `aws`, `gcp` and `k8s` ship as cdylibs of their own
-(`heph-aws-plugin`, `heph-gcp-plugin`, `heph-k8s-plugin`, beside the
-`heph-oci-plugin` and `heph-gh-plugin` assets), and the `oci` cdylib carries
-`oci.docker` beside its drivers. A workspace that presents through one adds
+vendor presenters: each ships in its plugin's cdylib (the manifests are listed
+under "Plugins"). A workspace that presents through one adds
 that plugin's entry to `plugins:` in `.hephconfig`. Without it, a consumer of
 the credential is refused before anything is probed or acquired, naming the
 plugin:
@@ -1908,153 +1637,14 @@ cache "shared": acquired lazily, at the cache's first remote lookup`; its
 `not_bootstrapped`, `fetching`, `enabled` or `disabled`. `explain` runs no
 build, so it always reports `not_bootstrapped`.
 
-## Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
+## Drivers that read a presentation in-process
 
-These speak the registry protocol in-process rather than spawning a tool, so
-they cannot simply inherit a presented environment. Instead they read the one
-presentation a registry client already understands, the Docker helper:
-
-```python
-ghcr = target(
-    name    = "ghcr",
-    driver  = "auth.credential",
-    # An `env` source names each field after its variable, lowercased: this
-    # yields `username` and `password`, which the docker helper answers with.
-    sources = [heph.auth.env(["USERNAME", "PASSWORD"])],
-    present = heph.oci.docker(["ghcr.io"]),
-)
-
-target(name = "base", driver = "oci.pull", ref = "ghcr.io/acme/base@sha256:…", credentials = [ghcr])
-target(name = "push", driver = "oci.push", image = ":img", ref = "ghcr.io/acme/app:1.2", credentials = [ghcr])
-# Fails unless the reference resolves; writes `exists.ref`, pinned by digest.
-target(name = "exists", driver = "oci.exists", ref = "${read://app:push}", credentials = [ghcr])
-# Points more tags, in the same repository, at the image `ref` names.
-target(name = "release", driver = "oci.tag", ref = "${read://app:push}", tags = ["latest"], credentials = [ghcr])
-```
-
-`oci.exists` and `oci.tag` act on the registry as it is when they run, so
-neither is cached: both run every time they are requested, and `oci.exists` is
-a check, not a cache gate. Each writes `<name>.ref` as the pinned
-`registry/repository@digest`, where `oci.push` writes the `registry/repository:tag`
-it pushed to.
-
-`oci.exists` counts an image as missing only when the registry says it is
-unknown (a 404, `MANIFEST_UNKNOWN` or `NAME_UNKNOWN`), and its error quotes the
-registry's answer. A 401 or a 403 is an error of its own. The token exchange
-runs before any manifest request, so a credential the registry's token endpoint
-refuses is an error that names the registry, not an anonymous request that
-comes back as "missing". A registry that challenges with Basic has no exchange:
-it checks the credential on the manifest request, which then fails with a 401,
-also an error. One case no client can tell apart: a registry that hides private
-repositories behind a 404 answers an identity that may not read the image
-exactly as it answers for an image that is not there.
-
-`oci.tag` needs push access. It pushes the manifest's own bytes back under each
-tag, so every tag resolves to the digest `ref` did, and a multi-platform list
-is retagged whole. A tag that already exists is moved, silently; one that
-already points at the image is checked with a `HEAD` and not written, so a
-re-run costs the registry reads, not writes. The tags are not moved atomically:
-each is its own request, so a failure partway leaves the earlier ones moved.
-The error names them, and a re-run moves the rest.
-
-`oci.push` and `oci.tag` retry a request the registry turns away for now
-(HTTP 429 or an envelope coded `TOOMANYREQUESTS`; 502, 503 or 504) up to six
-times, with jittered waits growing from 0.5s to 8s; a 500 is not retried. A
-retried blob upload starts over. A registry that meters writes tightly (ECR
-allows about 10 manifest writes a second per account and region, and every
-push and tag writes at least one) can still turn a large batch of them away.
-Cap how many run at once with a custom pool, on the push targets and the tag
-targets alike:
-
-```yaml
-# .hephconfig
-resources:
-  registry_write: 4
-```
-
-```python
-target(name = "push", driver = "oci.push", image = ":image", ref = "registry.io/me/app:${image_hashout}",
-       resources = {"registry_write": 1})
-target(name = "release", driver = "oci.tag", ref = "${read://app:push}", tags = ["latest"],
-       resources = {"registry_write": 1})
-```
-
-The driver reads `credHelpers` from the mount's `DOCKER_CONFIG` and calls the
-`docker-credential-heph` shim the same way the docker CLI would. The pinned
-source and the refresh rules therefore apply exactly as they do for any other
-consumer.
-
-The answer is sent as basic auth, which is how a registry takes a token: as the
-password, under a username the registry chooses. ghcr.io and GitLab accept any
-name, Google Artifact Registry wants `oauth2accesstoken`, ECR wants `AWS`, and
-Docker Hub wants your account name. A token source cannot know that name, so
-the presentation supplies it: `heph.oci.docker(registries, username = None)`.
-The material's own `username` wins, since it is the identity's; `username`
-stands in for one the material lacks:
-
-```python
-# Artifact Registry: a gcloud access token, under `oauth2accesstoken`.
-present = heph.oci.docker(["europe-docker.pkg.dev"], username = "oauth2accesstoken")
-# ghcr.io: a GitHub token, under any name.
-present = heph.oci.docker(["ghcr.io"], username = "x-access-token")
-```
-
-**Without `username`, the presentation accepts only `basic` material** (a
-`username` and a password or token), so a token-only (`bearer`) source is
-refused at parse by the kind check, and the refusal says to pass `username`.
-A source whose yield is known only at acquire is refused there, before
-anything is presented. The docker CLI's `<token>` marker (an OAuth refresh
-token to exchange) is never answered implicitly: sent as-is, a bearer token
-skips the registry's token exchange, which registries reject for a personal
-access token. Ask for it with `username = "<token>"`.
-
-The declared path always authenticates with basic auth. `ambient_credentials`
-turns a Docker `identitytoken` into a bearer token, as the ambient lookup always
-has.
-
-**Three modes, chosen in the BUILD file:**
-
-| The target sets | It authenticates as |
-|---|---|
-| nothing (the default) | anonymous |
-| `credentials = [...]` | those credentials only |
-| `ambient_credentials = True` | the host's own Docker config (`~/.docker/config.json`, its `credsStore`/`credHelpers`, podman's `auth.json`), and anonymous for a registry it has nothing for |
-
-The default is anonymous, not the host's login. An identity nobody declared is
-not one heph should pick up by itself, and the same BUILD file would otherwise
-make different requests on a laptop and on a runner. `ambient_credentials` is
-the opt-in for a developer who wants their own `docker login`. It is visible in
-the BUILD file, where a reviewer sees it. A failed anonymous request says it was
-anonymous, and names both attributes.
-
-The two attributes are exclusive, and setting both is refused at parse. With
-`credentials`, a registry none of them covers is an error that names the
-registry. Two credentials covering one registry are also refused. Falling back
-would let a typo in a declaration run the request as someone else.
-
-The registry must be listed in `heph.oci.docker([...])`. Scheme, path and the
-Docker Hub aliases (`docker.io`, `index.docker.io`, `registry-1.docker.io`) are
-normalized, so `["docker.io"]` covers `alpine`. A credential presented as plain
-`env` is not consulted, and the error names it.
-
-`oci.pull` is cacheable, so the rule under "Two more places the naive reading
-breaks" applies directly. Its default is cache on for both tiers, so an
-unpinned credential-gated pull meets all three conditions of the residual risk
-on its own. The tag resolves against the caller's identity, and a registry that
-filters a tag by permission, such as an Artifactory or Nexus virtual repository,
-can serve one identity's image to another through the shared remote. The driver
-warns at parse. Pin by `@sha256:`, or set `cache = False`.
-
-A digest-pinned gated pull is remote-cached like any other. Anyone who can read
-the remote cache can read the image, so pinning restores reproducibility, not
-access control.
-
-`oci.docker_build` does not take `credentials` yet. Its `docker buildx` reads
-`DOCKER_CONFIG` for more than auth: contexts, builder instances, and on Docker
-Desktop the `cli-plugins` directory that buildx itself lives in. Pointing it at
-a generated directory would break the build rather than authenticate it. A
-private base image goes through `oci.pull(layout = True, credentials = [...])`
-and `bases`, which is also the hermetic way to take one.
+A driver that speaks its protocol in-process, rather than spawning a tool,
+cannot simply inherit a presented environment. It reads the one presentation
+its kind of client already understands. The `oci` plugin's registry drivers
+(`oci.pull`, `oci.push`, `oci.exists`, `oci.tag`) read the Docker helper: see
+[Registry drivers](plugins/oci.md#registry-drivers-ocipull-ocipush-ociexists-and-ocitag).
+The builtin `http_fetch` reads a netrc, below.
 
 ## `http_fetch`
 
@@ -2329,7 +1919,8 @@ forced under each and compare — which is a short CI script rather than a flag.
   the same reason.
 - **Two credentials claiming one AWS profile** on the same consumer are refused
   too. Two AWS credentials with *different* profiles are not: they share one
-  generated config, and both carry the same `AWS_CONFIG_FILE`.
+  generated config, and both carry the same `AWS_CONFIG_FILE` (see
+  [aws](plugins/aws.md#two-aws-accounts-on-one-target)).
 - **Two `heph.auth.netrc` credentials claiming one machine** are refused the same
   way. With different machines they share one generated netrc, and both carry
   the same `NETRC`.

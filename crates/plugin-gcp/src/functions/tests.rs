@@ -26,7 +26,7 @@ fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Val
     call(&def(name), named).map(|v| canonical(&v))
 }
 
-/// D3: the expansion is the `heph.auth.exec(...)` docs/CREDENTIALS.md writes
+/// D3: the expansion is the `heph.auth.exec(...)` docs/plugins/gcp.md writes
 /// out: `config-helper`'s JSON, the token and its reported expiry, kind
 /// `bearer`, and the `45m` ttl that bounds a token whose expiry is missing.
 #[test]
@@ -192,7 +192,7 @@ fn the_document_is_the_file_sourced_external_account_form() {
     );
 }
 
-/// D3: `token_env` is the template docs/CREDENTIALS.md writes out: the token
+/// D3: `token_env` is the template docs/plugins/gcp.md writes out: the token
 /// in a file gcloud reads through `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, and in
 /// `GOOGLE_OAUTH_ACCESS_TOKEN`. No helper: nothing calls back for a fresh
 /// token, so it is a snapshot.
