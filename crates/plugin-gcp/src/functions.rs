@@ -51,10 +51,11 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              the way gcloud and Terraform read one: the token in a 0600 file named by \
              `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` (gcloud's `auth/access_token_file`, so gcloud, \
              and `gke-gcloud-auth-plugin` through it, use the token), and in \
-             `GOOGLE_OAUTH_ACCESS_TOKEN` (Terraform's google provider). A snapshot: the \
-             token is written once, when the target starts, and is not refreshed while it \
-             runs, so a run that outlives the token fails. It is exactly the template \
-             presentation written out in docs/plugins/gcp.md.",
+             `GOOGLE_OAUTH_ACCESS_TOKEN` (Terraform's google provider). The file is rewritten \
+             ahead of the token's expiry for as long as the run lasts, and gcloud re-reads \
+             it; the variable is a snapshot, handed over once, so Terraform keeps the token \
+             it started with. It is exactly the template presentation written out in \
+             docs/plugins/gcp.md.",
             |_, _| Ok(token_env()),
         ),
         pure_fn(

@@ -15,9 +15,14 @@ to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://…/heph-gcp-plugin.json   # or `path:` to a local manifest
-    checksum: sha256:…                     # pins the manifest; the manifest pins the cdylib
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-gcp-plugin.json
+    checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
+
+It is not built into heph. `<version>` is a heph release, and the
+`checksum` is the content of the `heph-gcp-plugin.json.sha256` asset that
+release publishes beside the manifest. A local build is named with `path:` to
+its manifest instead of `url:`.
 
 `heph tool plugins` lists it once it loads, with its functions
 (`heph.gcp.access_token`, …), and `heph inspect functions` prints each one's
@@ -81,8 +86,8 @@ Other ways:
 | `{"helper": {"presenter": "gcp", "audience": …, "impersonate": …}}` | the same two, plus `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1` | `gcp-adc.json`, an `external_account` document whose `credential_source.executable` runs `heph __auth-helper gcp`, so the SDK asks for a fresh subject token whenever it needs one |
 
 The two `external_account` forms differ only in where the subject token comes
-from. The file form is a snapshot of the token the run started with, rewritten
-ahead of expiry like any presented file; the helper form calls back. Both
+from. The file form holds the token the run started with and is rewritten
+ahead of its expiry, like any presented file; the helper form calls back. Both
 exchange the token at `https://sts.googleapis.com/v1/token` themselves (heph
 performs no exchange), and with `impersonate` both name
 `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/<impersonate>:generateAccessToken`.

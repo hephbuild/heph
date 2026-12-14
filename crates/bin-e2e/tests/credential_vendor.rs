@@ -10,7 +10,9 @@
 //! spec's `a_mid_run_helper_refresh_works` row ("the GKE and EKS step 6
 //! case"): each test below makes two calls, the second after the first
 //! material has lapsed. The last test is GKE on a laptop through
-//! `heph.gcp.token_env()`, a snapshot: one call, and no refresh.
+//! `heph.gcp.token_env()`, which calls nothing back: one call, inside the
+//! token's life. That file's refresh ahead is
+//! `crates/e2e/tests/e2e/credential_refresh_ahead.rs`'s.
 //!
 //! Here rather than in `crates/e2e` because the helper is a process: the
 //! presentation names `std::env::current_exe()`, which in-process is the test
@@ -212,8 +214,9 @@ impl Fixture {
 
 /// O12, option B for GKE, presented through the `gcp` helper presenter: an
 /// executable-sourced external account whose executable is the heph helper
-/// (`heph.gcp.workload_identity(...)` is the token-file snapshot of the same document,
-/// which does not refresh). That presentation takes a subject token (`id_token`; a bearer access token is refused by
+/// (`heph.gcp.workload_identity(...)` is the same document over a token file,
+/// which calls nothing back: heph rewrites the file ahead of the token's
+/// expiry instead). That presentation takes a subject token (`id_token`; a bearer access token is refused by
 /// kind, I14), so the source is a fake `gcloud auth print-identity-token`,
 /// a raw token with a source `ttl`. The fake `gke-gcloud-auth-plugin`, a tool
 /// of the consumer, reads the document as Google's auth library does (through
@@ -329,9 +332,12 @@ esac
 /// not consulted. So the plugin's `ExecCredential` carries the token the
 /// credential's fetch minted, and so does `GOOGLE_OAUTH_ACCESS_TOKEN`.
 ///
-/// A snapshot: nothing calls back, so the token is the one presented when
-/// the target started, and gcloud ran once, at the fetch, with `HOME`. The
-/// token file is gone once the run ends.
+/// Nothing calls back, and the token outlives the run, so no refresh ahead
+/// comes due: the token is the one presented when the target started, and
+/// gcloud ran once, at the fetch, with `HOME`. (A run that nears the token's
+/// expiry gets the file rewritten: `crates/e2e`'s
+/// `token_env_file_is_refreshed_ahead_during_a_long_run`.) The token file is
+/// gone once the run ends.
 #[test]
 fn gke_option_b_with_access_token_and_token_env() {
     let dist = Dist::locate();
@@ -405,6 +411,6 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
     assert_eq!(
         homes,
         [home],
-        "gcloud minted once, at the fetch, with HOME: a snapshot is not refreshed"
+        "gcloud minted once, at the fetch, with HOME: no refresh came due"
     );
 }

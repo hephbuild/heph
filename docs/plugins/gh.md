@@ -19,9 +19,14 @@ manifest to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://…/heph-gh-plugin.json   # or `path:` to a local manifest
-    checksum: sha256:…                    # pins the manifest; the manifest pins the cdylib
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-gh-plugin.json
+    checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
+
+It is not built into heph. `<version>` is a heph release, and the
+`checksum` is the content of the `heph-gh-plugin.json.sha256` asset that
+release publishes beside the manifest. A local build is named with `path:` to
+its manifest instead of `url:`.
 
 `heph tool plugins` lists it once it loads, with its functions
 (`heph.gh.cli_token`, …), and `heph inspect functions` prints each one's
@@ -46,21 +51,13 @@ The builtin `nix` driver gives the same pinned CLIs on all three platforms
 
 ```python
 # //tools/BUILD
-target(
-    name     = "gh",
-    driver   = "nix",
-    nixpkgs  = "github:NixOS/nixpkgs/<pinned commit>",
-    packages = ["pkgs.gh"],
-    programs = ["gh"],    # one output, `gh`: what `tool` and `tools` name
-)
+NIXPKGS = "github:NixOS/nixpkgs/<pinned commit>"
 
-target(
-    name     = "git",
-    driver   = "nix",
-    nixpkgs  = "github:NixOS/nixpkgs/<pinned commit>",
-    packages = ["pkgs.git"],
-    programs = ["git"],
-)
+# One output each, `gh` and `git`: what `tools` names.
+target(name = "gh", driver = "nix", nixpkgs = NIXPKGS,
+       packages = ["pkgs.gh"], programs = ["gh"])
+target(name = "git", driver = "nix", nixpkgs = NIXPKGS,
+       packages = ["pkgs.git"], programs = ["git"])
 ```
 
 Other ways:

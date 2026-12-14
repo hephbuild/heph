@@ -121,6 +121,15 @@ use them in a real setup:
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
 `plugins:`").
 
+**Upgrading.** What heph used to serve itself and a plugin now serves needs
+that plugin's entry in `plugins:`:
+
+- A vendor preset (`heph.auth.aws_process`, `heph.auth.gcp`,
+  `heph.auth.github`, `heph.auth.git`, `heph.auth.docker`, …) is a function of
+  the vendor's plugin. The old `heph.auth.*` name has no forward and fails as
+  an unknown function; "Presenters", under "Sources and presenters are plugin
+  components", maps each old name to the new one.
+
 ## What an author writes
 
 An example, using the `gh` and `aws` plugins' functions ([gh](plugins/gh.md),
@@ -1172,10 +1181,16 @@ by name.
 | `k8s.kubernetes` | `k8s` | the client-go `ExecCredential` |
 | `oci.docker` | `oci` | the Docker credential helper, `heph.oci.docker` |
 
+A presenter is named like any component: `<plugin>.<local>`, or the bare
+plugin name when the plugin registers it with no local name. `aws` and `gcp`
+each have one presenter and leave it unnamed, so a `helper` names it `"aws"`
+or `"gcp"`; `gh`, `k8s` and `oci` name theirs after the format they write.
+
 `auth` keeps only the two generic presenters. Each vendor preset is a BUILD
 function of the plugin that owns its presenter, and needs that plugin
 configured. They left `heph.auth` with no forward, so a BUILD file still
-calling an old name fails as an unknown function:
+calling an old name fails as an unknown function
+(`` heph.auth.aws_process: plugin "auth" has no function "aws_process"; available: … ``):
 
 | Was | Is |
 |---|---|

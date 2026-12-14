@@ -16,9 +16,14 @@ The plugin ships as its own cdylib, `heph-k8s-plugin`. A workspace that calls
 
 ```yaml
 plugins:
-  - url: https://…/heph-k8s-plugin.json   # or `path:` to a local manifest
-    checksum: sha256:…                     # pins the manifest; the manifest pins the cdylib
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-k8s-plugin.json
+    checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
+
+It is not built into heph. `<version>` is a heph release, and the
+`checksum` is the content of the `heph-k8s-plugin.json.sha256` asset that
+release publishes beside the manifest. A local build is named with `path:` to
+its manifest instead of `url:`.
 
 `heph tool plugins` lists it once it loads, with `heph.k8s.exec_credential`,
 and `heph inspect functions` prints the function's documentation. A GKE or EKS
@@ -172,10 +177,13 @@ Present the credential through a helper (`{"helper": {"presenter": "gcp",
 "audience": …}}`, or the `aws_process` profile `heph.aws.sso_profile` presents
 by default), and a deploy that outlives the material keeps working: the plugin
 asks the helper again, and the host re-runs the CLI in the credential's kept
-sandbox, with `HOME`, and answers with fresh material (D29). A snapshot
-presentation (an environment variable, a token file,
+sandbox, with `HOME`, and answers with fresh material (D29). A token file
+(`heph.gcp.token_env()`'s, or the subject token under
 `heph.gcp.workload_identity(...)`'s file-sourced external account) does not
-refresh.
+call back; heph rewrites it ahead of the material's expiry instead (see
+[Refresh ahead](../CREDENTIALS.md#refresh-ahead-files-rewritten-before-they-expire)),
+which a plugin sees when it reads the file again for its next token. An
+environment variable is a snapshot and is never refreshed.
 
 The `gcp` presentations need a source that yields `id_token` (see
 [the `gcp` page](gcp.md#hephgcpworkload_identity)). On a laptop, present the
@@ -195,10 +203,16 @@ gcp = target(
 # the deploy: tools = ["//tools:kubectl", "//tools:gcloud", "//tools:gke-gcloud-auth-plugin"]
 ```
 
-The laptop half is a **snapshot**: the token the target starts with is the
-one it has (see [`heph.gcp.token_env`](gcp.md#hephgcptoken_env) for how long
-that is). A rollout that outlives it fails with an expired token, where the CI
-half, a helper, refreshes. A laptop deploy that must outlast the token can skip
+The laptop half does not call back, but its token file is rewritten ahead of
+the token's expiry for as long as the run lasts (see
+[`heph.gcp.token_env`](gcp.md#hephgcptoken_env)). When kubectl's token lapses,
+`gke-gcloud-auth-plugin` asks gcloud again, and gcloud reads the rewritten
+file. Only `GOOGLE_OAUTH_ACCESS_TOKEN` stays the token the target started
+with. The tests cover the pieces apart (gcloud reading the rewritten file
+mid-run; the plugin reading the presented file once), not a rollout that
+outlives a token through the real plugin. A runner that pins the file stops
+the rewrite (see [Refresh ahead](../CREDENTIALS.md#refresh-ahead-files-rewritten-before-they-expire)).
+A laptop deploy that should not depend on either can skip
 `gke-gcloud-auth-plugin`: present the same `heph.gcp.access_token` through
 `heph.k8s.exec_credential(user)`, named after the user in the cluster
 kubeconfig, and list the presented kubeconfig first in `KUBECONFIG`. kubectl
@@ -366,8 +380,9 @@ target(
 )
 ```
 
-The laptop half is a snapshot (see [GKE and EKS use no function](#gke-and-eks-use-no-function)):
-a deploy that must outlast gcloud's token goes through
+The laptop half's token file is rewritten ahead of expiry, and the plugin
+reads it again through gcloud (see [GKE and EKS use no function](#gke-and-eks-use-no-function));
+a deploy whose runner pins presented files goes through
 [A vendor kubeconfig with heph's user first](#a-vendor-kubeconfig-with-hephs-user-first)
 instead. The tests run each half on its own, not this chain of the two.
 
@@ -437,7 +452,9 @@ define a name wins**. A presented kubeconfig listed first therefore replaces
 the user of the same name in any kubeconfig after it, a vendor's included,
 while the cluster and context still come from the later file.
 
-The use: a laptop GKE deploy that must outlast gcloud's token. Present
+The use: a laptop GKE deploy without `gke-gcloud-auth-plugin`, or whose
+runner pins presented files, so that refresh ahead cannot rewrite the token
+file (the presented kubeconfig holds no token, so pinning it costs nothing). Present
 `heph.gcp.access_token` through `exec_credential`, named after the user
 `get-credentials` writes (`gke_<project>_<location>_<cluster>`). kubectl then
 calls heph's helper instead of `gke-gcloud-auth-plugin`, and the run re-runs
@@ -561,8 +578,10 @@ is for `kustomize build` with a newer kustomize than kubectl embeds.
   the presented file is missing from the list.
 - `error: You must be logged in to the server (Unauthorized)`: kubectl sent a
   token and the API server refused it. For an OIDC token, check the issuer and
-  audience the server trusts against the token's; for GKE on the snapshot
-  path, the token expired mid-run (see
+  audience the server trusts against the token's. For GKE through
+  `heph.gcp.token_env()` mid-run, the token file was not rewritten: a
+  `credential_refresh` event (`snapshot_only`, `failed`, `cannot_refresh`) in
+  the run's events says why (a runner that pins the file, a failed source; see
   [A vendor kubeconfig with heph's user first](#a-vendor-kubeconfig-with-hephs-user-first)).
 - `The config profile (heph:no-default) could not be found`, from `aws eks
   get-token`: the target has several AWS credentials and none is

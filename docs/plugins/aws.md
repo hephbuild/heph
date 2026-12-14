@@ -17,9 +17,14 @@ to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://…/heph-aws-plugin.json   # or `path:` to a local manifest
-    checksum: sha256:…                     # pins the manifest; the manifest pins the cdylib
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-aws-plugin.json
+    checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
+
+It is not built into heph. `<version>` is a heph release, and the
+`checksum` is the content of the `heph-aws-plugin.json.sha256` asset that
+release publishes beside the manifest. A local build is named with `path:` to
+its manifest instead of `url:`.
 
 `heph tool plugins` lists it once it loads, with its functions
 (`heph.aws.sso_profile`, …), and `heph inspect functions` prints each one's
@@ -40,13 +45,11 @@ The builtin `nix` driver gives the same pinned CLI on all three platforms
 
 ```python
 # //tools/BUILD
-target(
-    name     = "aws",
-    driver   = "nix",
-    nixpkgs  = "github:NixOS/nixpkgs/<pinned commit>",
-    packages = ["pkgs.awscli2"],
-    programs = ["aws"],   # one output, `aws`: what `tool` and `tools` name
-)
+NIXPKGS = "github:NixOS/nixpkgs/<pinned commit>"
+
+# One output, `aws`: what `tools` names.
+target(name = "aws", driver = "nix", nixpkgs = NIXPKGS,
+       packages = ["pkgs.awscli2"], programs = ["aws"])
 ```
 
 Other ways:
@@ -424,7 +427,7 @@ target(
     driver      = "bash",
     credentials = ["//auth:aws"],
     tools       = ["//tools:aws", "//tools:kubectl"],   # kubectl runs `aws eks get-token`
-    deps        = {"kubeconfig": ":kubeconfig"},
+    deps        = {"kubeconfig": ":kubeconfig", "manifests": [glob("manifests/*.yaml")]},
     run         = "kubectl --kubeconfig $SRC_KUBECONFIG apply -f manifests/",
     cache       = False,
 )

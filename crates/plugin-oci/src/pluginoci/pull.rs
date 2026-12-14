@@ -99,8 +99,8 @@ struct OciPullSpec {
     /// Credentials to pull with, as `credential` target addresses presented
     /// with `heph.oci.docker([...])`. When set, the registry is authenticated
     /// with these only — never with the host's own docker login — and a
-    /// registry none of them covers is an error. When empty, the host's docker
-    /// config is used, as the docker CLI would.
+    /// registry none of them covers is an error. When empty, the pull is
+    /// anonymous unless `ambient_credentials` is set.
     ///
     /// Not an input: nothing about a credential reaches the cache key. So a
     /// credential-gated pull is only as cacheable as its `ref` is

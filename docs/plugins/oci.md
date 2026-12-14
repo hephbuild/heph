@@ -16,9 +16,14 @@ its manifest to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://…/heph-oci-plugin.json   # or `path:` to a local manifest
-    checksum: sha256:…                     # pins the manifest; the manifest pins the cdylib
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-oci-plugin.json
+    checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
+
+It is not built into heph. `<version>` is a heph release, and the
+`checksum` is the content of the `heph-oci-plugin.json.sha256` asset that
+release publishes beside the manifest. A local build is named with `path:` to
+its manifest instead of `url:`.
 
 `heph tool plugins` lists it once it loads, with `heph.oci.docker`, and
 `heph inspect functions` prints the function's documentation.
@@ -387,8 +392,14 @@ identity is for. A target naming no `credentials` is anonymous;
 ### The docker CLI, crane, skopeo and podman
 
 Each reads the same `DOCKER_CONFIG`. Keep a CLI target to one docker-presenting
-credential that lists every registry the command talks to. Registry targets
-act on live state, so they are `cache = False`.
+credential that lists every registry the command talks to. The registry
+drivers pick a credential per registry, but a CLI sees one variable: each
+`heph.oci.docker` credential renders its own `DOCKER_CONFIG`, nothing merges
+them, and a `bash`/`exec` target with two fails when it starts (`` credential
+//auth:b presents `DOCKER_CONFIG`, but this target already sets it ``).
+Registry targets act on live state, so they are `cache = False`.
+
+<!-- untested: two docker credentials on one CLI target; the refusal is the exec driver's credential env check (crates/plugin-exec/src/pluginexec/mod.rs) -->
 
 <!-- tested (the shim and config.json a CLI reads): crates/e2e/tests/credential.rs::the_docker_helper_writes_a_shim_and_puts_it_on_path -->
 ```python
