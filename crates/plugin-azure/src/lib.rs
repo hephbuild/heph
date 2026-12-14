@@ -83,7 +83,7 @@ pub const AZ_LOGIN: &str = "az login";
 const STORE: &str = "MicrosoftAzure";
 
 /// Every cache backend this plugin provides.
-pub fn backends() -> Vec<Arc<dyn CacheBackendFactory>> {
+pub fn cache_backends() -> Vec<Arc<dyn CacheBackendFactory>> {
     vec![Arc::new(Azure::default())]
 }
 

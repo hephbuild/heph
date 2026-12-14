@@ -103,7 +103,7 @@ pub fn https_hosts() -> Vec<HttpsHost> {
 pub const S3_AUTH_ERROR_CODES: &[&str] = &["ExpiredToken", "InvalidToken", "TokenRefreshRequired"];
 
 /// Every cache backend this plugin provides.
-pub fn backends() -> Vec<Arc<dyn CacheBackendFactory>> {
+pub fn cache_backends() -> Vec<Arc<dyn CacheBackendFactory>> {
     vec![Arc::new(S3Backend)]
 }
 

@@ -59,7 +59,7 @@ const GCLOUD_LOGIN: &str = "gcloud auth application-default login";
 const GCLOUD_ADC: &str = ".config/gcloud/application_default_credentials.json";
 
 /// Every cache backend this plugin provides.
-pub fn backends() -> Vec<Arc<dyn CacheBackendFactory>> {
+pub fn cache_backends() -> Vec<Arc<dyn CacheBackendFactory>> {
     vec![Arc::new(GcsBackend)]
 }
 

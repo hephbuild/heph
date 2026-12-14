@@ -33,7 +33,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// additive minors, and there was no version check to read them.
 ///
 /// 0.26.0 (a break): remote cache backends cross the seam. `PluginComponents`
-/// gains `backends` (`NamedBackend`: a `StableCacheBackend` under its local
+/// gains `cache_backends` (`NamedBackend`: a `StableCacheBackend` under its local
 /// name), a layout change, so `MIN_PLUGIN_ABI` rises to 0.26.0 and every
 /// plugin must be rebuilt. The handle has three frozen methods: a synchronous
 /// `call` (`BACKEND_DECLARATION`, `BACKEND_CLOSE`), an `open` future that

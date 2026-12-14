@@ -5,7 +5,7 @@
 //!
 //! ```ignore
 //! PluginComponents {
-//!     backends: named_backends(my_plugin::backends()),
+//!     cache_backends: named_cache_backends(my_plugin::cache_backends()),
 //!     ..PluginComponents::empty()
 //! }
 //! ```
@@ -68,10 +68,10 @@ fn decode<T: DeserializeOwned>(req: &[u8], what: &str) -> anyhow::Result<T> {
 }
 
 /// The plugin's backend kinds, each under the local name it reports.
-pub fn named_backends(
-    backends: impl IntoIterator<Item = Arc<dyn CacheBackendFactory>>,
+pub fn named_cache_backends(
+    cache_backends: impl IntoIterator<Item = Arc<dyn CacheBackendFactory>>,
 ) -> SVec<NamedBackend> {
-    backends
+    cache_backends
         .into_iter()
         .map(|b| NamedBackend {
             name: b.name().into(),

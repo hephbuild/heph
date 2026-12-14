@@ -45,7 +45,7 @@ impl std::fmt::Debug for RegisteredBackend {
 
 /// Every registered backend, by scheme.
 #[derive(Debug, Default)]
-pub(crate) struct BackendRegistry {
+pub(crate) struct CacheBackendRegistry {
     by_scheme: HashMap<String, Arc<RegisteredBackend>>,
     /// The backends that claim an `https://` host, for [`Self::claim_https`].
     claiming: Vec<Arc<RegisteredBackend>>,
@@ -250,7 +250,7 @@ fn valid_scheme(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+.-".contains(c))
 }
 
-impl BackendRegistry {
+impl CacheBackendRegistry {
     /// Name and check one plugin's backends without registering any: each
     /// becomes `<plugin>.<local>` via `resolve`, its declaration is read once,
     /// and a scheme core serves, one malformed, or one already taken (in this
@@ -374,7 +374,7 @@ pub(crate) struct RemoteCacheSlot {
     defs: Vec<RemoteCacheDef>,
     home: PathBuf,
     allow_http: bool,
-    pub(crate) backends: BackendRegistry,
+    pub(crate) cache_backends: CacheBackendRegistry,
     /// Every registered material kind, which a cache's credential is
     /// checked against (I14). Kept in step with the presenters' as plugins
     /// register.
@@ -390,7 +390,7 @@ impl RemoteCacheSlot {
             defs,
             home,
             allow_http,
-            backends: BackendRegistry::default(),
+            cache_backends: CacheBackendRegistry::default(),
             kinds: Vec::new(),
         }
     }
@@ -416,7 +416,7 @@ impl RemoteCacheSlot {
             &self.defs,
             self.home.clone(),
             self.allow_http,
-            &self.backends,
+            &self.cache_backends,
             &self.kinds,
             missing,
         )
@@ -433,7 +433,7 @@ impl RemoteCacheSlot {
     fn first_missing(&self) -> Option<MissingCacheBackend> {
         self.defs.iter().find_map(|def| {
             def.plugin_scheme()
-                .filter(|s| self.backends.get(s).is_none())
+                .filter(|s| self.cache_backends.get(s).is_none())
                 .map(|scheme| MissingCacheBackend {
                     cache: def.name.clone(),
                     scheme,
@@ -447,7 +447,7 @@ impl RemoteCacheSlot {
     pub(crate) fn kind_labels(&self) -> Vec<String> {
         self.defs
             .iter()
-            .map(|def| match self.backends.get(&def.scheme()) {
+            .map(|def| match self.cache_backends.get(&def.scheme()) {
                 Some(registered) => registered.decl.kind_label.clone(),
                 None => def.backend_kind().to_owned(),
             })
@@ -485,7 +485,7 @@ impl From<Arc<RemoteCacheSet>> for RemoteCacheSlot {
             defs: Vec::new(),
             home: PathBuf::new(),
             allow_http: false,
-            backends: BackendRegistry::default(),
+            cache_backends: CacheBackendRegistry::default(),
             kinds: Vec::new(),
         }
     }
@@ -535,7 +535,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_scheme_two_plugins_declare_is_refused_naming_both() {
-        let mut reg = BackendRegistry::default();
+        let mut reg = CacheBackendRegistry::default();
         let first = reg
             .prepare("alpha", vec![decl("store", &["blob"])], named("alpha"))
             .expect("first");
@@ -569,7 +569,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_scheme_declared_twice_by_one_plugin_is_refused() {
-        let reg = BackendRegistry::default();
+        let reg = CacheBackendRegistry::default();
         let err = reg
             .prepare(
                 "alpha",
@@ -585,7 +585,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_core_or_malformed_scheme_is_refused() {
-        let reg = BackendRegistry::default();
+        let reg = CacheBackendRegistry::default();
         for bad in [&["file"][..], &["https"], &["S3"], &["s3://"], &[]] {
             assert!(
                 reg.prepare("alpha", vec![decl("store", bad)], named("alpha"))
@@ -717,8 +717,8 @@ pub(crate) mod tests {
         )
     }
 
-    fn registry(plugins: Vec<(&str, Arc<dyn CacheBackendFactory>)>) -> BackendRegistry {
-        let mut reg = BackendRegistry::default();
+    fn registry(plugins: Vec<(&str, Arc<dyn CacheBackendFactory>)>) -> CacheBackendRegistry {
+        let mut reg = CacheBackendRegistry::default();
         for (plugin, factory) in plugins {
             let prepared = reg
                 .prepare(plugin, vec![factory], named(plugin))
@@ -728,7 +728,7 @@ pub(crate) mod tests {
         reg
     }
 
-    fn build(reg: &BackendRegistry, uri: &str) -> anyhow::Result<Arc<RemoteCacheSet>> {
+    fn build(reg: &CacheBackendRegistry, uri: &str) -> anyhow::Result<Arc<RemoteCacheSet>> {
         let dir = tempfile::tempdir().expect("tempdir");
         RemoteCacheSet::build(
             &[RemoteCacheDef {
@@ -859,7 +859,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_malformed_https_host_claim_is_refused() {
-        let reg = BackendRegistry::default();
+        let reg = CacheBackendRegistry::default();
         let bad = [
             ("a bad suffix", claims("blob", "Store.Example", Vec::new())),
             (

@@ -2498,7 +2498,7 @@ mod tests {
     #[test]
     fn a_cache_kind_must_fit_its_scheme() {
         use crate::engine::cache_backend_registry::tests::DeclOnly;
-        use crate::engine::cache_backend_registry::{BackendRegistry, MissingBackend};
+        use crate::engine::cache_backend_registry::{CacheBackendRegistry, MissingBackend};
         use crate::engine::{RemoteCacheDef, RemoteCacheSet};
 
         // The kinds the host would hold: auth's, and a key pair a vendor
@@ -2512,13 +2512,13 @@ mod tests {
                 &["session_token"],
             ),
         ];
-        let mut backends = BackendRegistry::default();
+        let mut cache_backends = CacheBackendRegistry::default();
         for (plugin, schemes, accepts) in [
             ("aws", &["s3", "s3a"][..], vec!["aws".to_owned()]),
             ("gcp", &["gs"][..], vec!["bearer".to_owned()]),
             ("azure", &["az", "abfss"][..], vec!["bearer".to_owned()]),
         ] {
-            let prepared = backends
+            let prepared = cache_backends
                 .prepare(
                     plugin,
                     vec![Arc::new(DeclOnly {
@@ -2529,7 +2529,7 @@ mod tests {
                     |local| Ok(format!("{plugin}.{local}")),
                 )
                 .expect("prepare");
-            backends.insert(prepared);
+            cache_backends.insert(prepared);
         }
 
         let aws = material(&[("access_key_id", "A"), ("secret_access_key", "S")]);
@@ -2566,7 +2566,7 @@ mod tests {
                 }],
                 home.path().to_path_buf(),
                 false,
-                &backends,
+                &cache_backends,
                 &kinds,
                 MissingBackend::Fail,
             )

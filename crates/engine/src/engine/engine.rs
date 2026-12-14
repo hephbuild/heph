@@ -119,15 +119,15 @@ pub struct PluginParts {
     /// Credential source kinds, each reachable as `<plugin>.<local>`.
     pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
     /// Remote cache backends, each serving the URI schemes it declares.
-    pub backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    pub cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
 }
 
 impl PluginParts {
-    pub fn with_backends(
+    pub fn with_cache_backends(
         mut self,
-        backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+        cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
     ) -> Self {
-        self.backends.extend(backends);
+        self.cache_backends.extend(cache_backends);
         self
     }
 
@@ -1592,18 +1592,18 @@ impl Engine {
             presenters,
             credential_decl,
             sources,
-            backends,
+            cache_backends,
         } = parts;
-        if !backends.is_empty() && self.remote_caches.is_finished() {
+        if !cache_backends.is_empty() && self.remote_caches.is_finished() {
             anyhow::bail!(
                 "{source} registered a cache backend after the engine built its remote caches; \
                  every plugin must be registered before the first remote cache use"
             );
         }
-        let backends = self
+        let cache_backends = self
             .remote_caches
-            .backends
-            .prepare(name, backends, |local| {
+            .cache_backends
+            .prepare(name, cache_backends, |local| {
                 resolve_component_name(name, local, "cache backend")
             })
             .with_context(|| format!("registering the cache backends of {source}"))?;
@@ -1714,7 +1714,7 @@ impl Engine {
                 .collect(),
             runners: runners.iter().map(|r| r.name().to_string()).collect(),
             hooks: hooks.len(),
-            cache_backends: backends
+            cache_backends: cache_backends
                 .iter()
                 .map(|b| CacheBackendInfo {
                     name: b.component.clone(),
@@ -1764,7 +1764,7 @@ impl Engine {
         self.hooks.extend(hooks);
         self.presenters.insert(presenters);
         self.remote_caches.kinds = self.presenters.kinds().to_vec();
-        self.remote_caches.backends.insert(backends);
+        self.remote_caches.cache_backends.insert(cache_backends);
         self.credential_sources.extend(credential_sources);
         self.plugins.insert(name.to_string(), info);
         Ok(())
@@ -2575,7 +2575,7 @@ mod tests {
             use crate::engine::cache_backend_registry::tests::DeclOnly;
             let (_root, mut e) = engine();
             e.register_plugin("objs", |_| {
-                Ok(PluginParts::default().with_backends(vec![
+                Ok(PluginParts::default().with_cache_backends(vec![
                     Arc::new(DeclOnly {
                         name: "",
                         schemes: vec!["objs".to_owned(), "objs2".to_owned()],

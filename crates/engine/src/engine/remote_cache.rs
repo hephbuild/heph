@@ -59,7 +59,7 @@
 
 use crate::engine::Engine;
 use crate::engine::cache_backend_registry::{
-    BackendRegistry, CORE_SCHEMES, MissingBackend, MissingCacheBackend,
+    CORE_SCHEMES, CacheBackendRegistry, MissingBackend, MissingCacheBackend,
 };
 use crate::engine::cache_codec::{self, local_entry_name_of_remote, remote_entry_name};
 use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState};
@@ -1200,13 +1200,13 @@ impl RemoteCacheSet {
             defs,
             home,
             false,
-            &BackendRegistry::default(),
+            &CacheBackendRegistry::default(),
             &[],
             MissingBackend::Fail,
         )
     }
 
-    /// [`Self::new`] over the registered plugin `backends`;
+    /// [`Self::new`] over the registered plugin `cache_backends`;
     /// `allow_http_for_tests` lifts the plaintext-HTTP block on `http://`
     /// caches (see [`StoreOptions::allow_http`]).
     ///
@@ -1221,7 +1221,7 @@ impl RemoteCacheSet {
         defs: &[RemoteCacheDef],
         home: PathBuf,
         allow_http_for_tests: bool,
-        backends: &BackendRegistry,
+        cache_backends: &CacheBackendRegistry,
         kinds: &[MaterialKindDecl],
         missing: MissingBackend,
     ) -> anyhow::Result<Arc<Self>> {
@@ -1249,7 +1249,7 @@ impl RemoteCacheSet {
         for def in defs {
             let cache_env_prefix = cache_env_prefix(&def.name);
             let plugin = def.plugin_scheme().map(|s| {
-                let registered = backends.get(&s);
+                let registered = cache_backends.get(&s);
                 (s, registered)
             });
             match plugin {
@@ -1305,7 +1305,7 @@ impl RemoteCacheSet {
             // An `https://` host a plugin's store answers on would be read
             // unsigned: refused, with the URI that plugin writes it as.
             if let Ok(url) = url::Url::parse(&def.uri)
-                && let Some(refused) = backends.claim_https(&def.uri, &url)
+                && let Some(refused) = cache_backends.claim_https(&def.uri, &url)
             {
                 return Err(anyhow::Error::new(refused))
                     .with_context(|| format!("configure remote cache `{}`", def.name));
@@ -5782,9 +5782,9 @@ mod tests {
 
     /// A registry with one plugin, `alpha`, declaring `schemes` through a
     /// backend that cannot open.
-    fn registry_of(schemes: &[&str]) -> BackendRegistry {
+    fn registry_of(schemes: &[&str]) -> CacheBackendRegistry {
         use crate::engine::cache_backend_registry::tests::DeclOnly;
-        let mut reg = BackendRegistry::default();
+        let mut reg = CacheBackendRegistry::default();
         let prepared = reg
             .prepare(
                 "alpha",
@@ -5809,7 +5809,7 @@ mod tests {
             &[def("ci", "Blob://bucket/x", true, true)],
             dir.path().to_path_buf(),
             false,
-            &BackendRegistry::default(),
+            &CacheBackendRegistry::default(),
             &[],
             MissingBackend::Fail,
         )
@@ -5836,7 +5836,7 @@ mod tests {
             ],
             dir.path().to_path_buf(),
             false,
-            &BackendRegistry::default(),
+            &CacheBackendRegistry::default(),
             &[],
             MissingBackend::Skip,
         )

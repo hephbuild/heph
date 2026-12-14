@@ -75,7 +75,7 @@ pub struct LoadedComponents {
     pub sources: Vec<std::sync::Arc<dyn hplugin::credential::source::CredentialSource>>,
     /// Remote cache backend kinds, each with the declaration it reported at
     /// load.
-    pub backends: Vec<std::sync::Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    pub cache_backends: Vec<std::sync::Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
 }
 
 /// The text a create entry that fails stabby's structural check gets: the
@@ -398,7 +398,7 @@ pub fn load(
         presenters,
         credential_decl,
         sources,
-        backends,
+        cache_backends,
         meta,
     } = comps;
     // A create that failed (an error, or a panic the SDK caught) says so in
@@ -465,8 +465,8 @@ pub fn load(
         })
         .collect();
     let mut host_backends: Vec<std::sync::Arc<dyn hplugin::cache_backend::CacheBackendFactory>> =
-        Vec::with_capacity(backends.len());
-    for nb in backends {
+        Vec::with_capacity(cache_backends.len());
+    for nb in cache_backends {
         let backend = crate::backend::PluginBackend::new(name, nb.name.to_string(), nb.backend)
             .with_context(|| format!("loading plugin {name:?}"))?;
         host_backends.push(std::sync::Arc::new(backend));
@@ -480,7 +480,7 @@ pub fn load(
         presenters: host_presenters,
         credential_decl,
         sources: host_sources,
-        backends: host_backends,
+        cache_backends: host_backends,
     })
 }
 
@@ -1677,7 +1677,7 @@ mod tests {
     }
 
     /// `abi_lane_0_26`: this host loads the 0.26 lane (cache backends) and
-    /// nothing else. A 0.25 plugin's component bundle has no `backends`
+    /// nothing else. A 0.25 plugin's component bundle has no `cache_backends`
     /// field, and a 0.27 one is a break this host cannot know. And the other
     /// way: a 0.25 host's lane refuses this ABI, so an old heph never
     /// misreads a 0.26 plugin's bundle.

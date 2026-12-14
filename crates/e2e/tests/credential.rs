@@ -6108,7 +6108,8 @@ fn engine_with_cache(
     })?;
     if aws {
         engine.register_plugin(hplugin_aws::PLUGIN, |_| {
-            Ok(heph::engine::PluginParts::default().with_backends(hplugin_aws::backends()))
+            Ok(heph::engine::PluginParts::default()
+                .with_cache_backends(hplugin_aws::cache_backends()))
         })?;
     }
     engine.finish_remote_caches(heph::engine::MissingBackend::Fail)?;

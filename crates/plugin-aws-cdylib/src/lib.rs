@@ -16,7 +16,7 @@
 
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
 use plugin_sdk::stabby::{
-    CreateConfig, create_entry, make_plugin_functions, named_backends, named_presenters,
+    CreateConfig, create_entry, make_plugin_functions, named_cache_backends, named_presenters,
 };
 
 /// Stable ABI create entry. `#[stabby::export]` emits the type-report symbols the
@@ -41,7 +41,7 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         presenters: named_presenters(hplugin_aws::presenters()),
         functions,
         function_handle: function_handle.into(),
-        backends: named_backends(hplugin_aws::backends()),
+        cache_backends: named_cache_backends(hplugin_aws::cache_backends()),
         ..PluginComponents::empty()
     })
 }
