@@ -3387,8 +3387,12 @@ async fn unconfirmed_group(
                  process group in"
                     .to_string(),
             ),
+            // The remedy rides the detail: the engine's hint quotes it, and
+            // knows nothing of runners.
             GroupWitness::Runner => Some(
-                "the runner does not report whether the target's processes have exited".to_string(),
+                "the runner does not report whether the target's processes have exited: use a \
+                 session runner, which does, or drop the runner"
+                    .to_string(),
             ),
         }
     })

@@ -202,16 +202,17 @@ impl RetryState {
                      target turns retrying on"
                 )
             }
+            // The remedy is the driver's to give, in its detail: only it
+            // knows what could have confirmed its processes gone.
             RetryOutcome::StillRunning => {
                 let why = last
                     .and_then(|a| a.still_running.as_deref())
                     .filter(|d| !d.is_empty())
-                    .map(|d| format!(" ({d})"))
+                    .map(|d| format!(": {d}"))
                     .unwrap_or_default();
                 format!(
-                    "the failure would have been retried{why}, but heph retries only once every \
-                     process the run started has exited: use a runner that confirms it (a \
-                     session runner), or drop the runner"
+                    "the failure would have been retried, but processes from the failed attempt \
+                     may still be running{why}"
                 )
             }
             RetryOutcome::PassedAfterRetry
@@ -693,11 +694,13 @@ mod tests {
     }
 
     /// A still-running attempt's record carries why it was not retried, as
-    /// its detail, and its failure a hint on what would let heph retry it.
+    /// its detail, and its failure a hint quoting it: the driver's detail
+    /// says what would let heph retry it.
     #[test]
     fn still_running_detail_reaches_the_record_and_a_hint() {
         let why = "`retry_on_log` matched `flaky`, but the runner does not report whether the \
-                   target's processes have exited";
+                   target's processes have exited: use a session runner, which does, or drop \
+                   the runner";
         let state = RetryState {
             policy: Some(enabled(3)),
             outcome: Some(RetryOutcome::StillRunning),
@@ -718,7 +721,12 @@ mod tests {
         };
         assert_eq!((only.kind.as_deref(), only.detail.as_str()), (None, why));
         let hint = state.hint().expect("a hint");
-        assert!(hint.text.contains(why), "{}", hint.text);
-        assert!(hint.text.contains("session runner"), "{}", hint.text);
+        assert_eq!(
+            hint.text,
+            format!(
+                "the failure would have been retried, but processes from the failed attempt may \
+                 still be running: {why}"
+            )
+        );
     }
 }

@@ -327,6 +327,13 @@ async fn retry_on_log_under_a_runner_without_confirmation_is_still_running() {
     assert!(retryable(&err).is_none(), "{err:#}");
     let mark = hplugin::error::still_running(&err).expect("marked still running");
     assert!(mark.detail.contains("`flaky`"), "{}", mark.detail);
+    // The remedy is exec's to give; the engine's hint only quotes it.
+    assert!(
+        mark.detail
+            .ends_with("use a session runner, which does, or drop the runner"),
+        "{}",
+        mark.detail
+    );
 
     // An agent runner that wrote nothing: not confirmed either.
     let sock = tempfile::tempdir().expect("tempdir");

@@ -903,8 +903,8 @@ async fn still_running_is_not_retried() -> anyhow::Result<()> {
     let data = run.retried();
     assert_eq!(data.outcome, "still_running");
     assert_eq!(data.attempts, 1);
-    // Why it was not retried reaches the record, and a hint says what
-    // would let heph retry it.
+    // Why it was not retried reaches the record, and a hint quotes it (the
+    // driver's detail says what would let heph retry it).
     assert_eq!(kinds(&data), [(None, "injected")]);
     let hints: Vec<_> = run
         .failure()
@@ -915,9 +915,8 @@ async fn still_running_is_not_retried() -> anyhow::Result<()> {
         .map(|h| h.text.as_str())
         .collect();
     assert!(
-        hints
-            .iter()
-            .any(|h| h.contains("would have been retried (injected)") && h.contains("runner")),
+        hints.iter().any(|h| h.contains("would have been retried")
+            && h.ends_with("may still be running: injected")),
         "{hints:?}"
     );
     let text = crate::common::failure_text(run.failure());
