@@ -5556,6 +5556,7 @@ dependencies = [
  "docker_credential",
  "driver-support",
  "execrunner",
+ "fastrand",
  "fetch",
  "flate2",
  "futures",

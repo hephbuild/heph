@@ -37,6 +37,7 @@ pub mod platform;
 pub mod pull;
 pub mod push;
 pub mod registry;
+mod retry;
 pub mod runner;
 pub mod tag;
 

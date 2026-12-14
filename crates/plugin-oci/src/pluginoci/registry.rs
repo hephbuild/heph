@@ -17,12 +17,14 @@
 //! `oci_tag`).
 
 use anyhow::Context as _;
+use hcore::hasync::Cancellable;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::manifest::OciImageIndex;
 use oci_client::{Client, Reference};
 
 use super::archive::{self, Blob, Layout};
 use super::auth::RegistryCredentials;
+use super::retry::{GaveUp, Retry, with_retry};
 
 /// A blob as one request body, without copying a file-backed blob onto the heap.
 ///
@@ -386,15 +388,22 @@ fn manifest_media_type(raw: &[u8]) -> anyhow::Result<String> {
 /// manifests are already in the repository, which is why a tag can only be
 /// added in the repository the image is in.
 ///
-/// A tag that already exists is moved, silently. The tags move one `PUT` at a
-/// time, so a failure partway leaves the earlier ones moved: the error names
-/// them, and a re-run moves the rest (pointing a tag where it already points
-/// is a no-op).
+/// A tag that already exists is moved, silently, and one that already points
+/// at the manifest is left alone: `oci_tag` runs every time, and the writes are
+/// what a registry rate-limits hardest (ECR's `PutImage`), so a re-run writes
+/// only what changed. The tags move one `PUT` at a time, so a failure partway
+/// leaves the earlier ones moved: the error names them, and a re-run moves the
+/// rest.
+///
+/// Every request a registry turns away for now (a rate limit, an unavailable
+/// gateway) is retried as `retry` says; see [`super::retry`].
 pub(crate) async fn tag(
     reference: &str,
     tags: &[String],
     insecure: bool,
     creds: &RegistryCredentials<'_>,
+    retry: &Retry,
+    ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<String> {
     let reference: Reference = reference
         .parse()
@@ -413,15 +422,16 @@ pub(crate) async fn tag(
     )
     .await?;
 
-    let (raw, digest) = match client
-        .pull_manifest_raw(&reference, &auth, MANIFEST_TYPES)
-        .await
-    {
+    let pulled = with_retry(retry, ctoken, "pull manifest", || {
+        client.pull_manifest_raw(&reference, &auth, MANIFEST_TYPES)
+    })
+    .await;
+    let (raw, digest) = match pulled {
         Ok(found) => found,
-        Err(e) if is_not_found(&e) => anyhow::bail!(
+        Err(e) if e.downcast_ref().is_some_and(is_not_found) => anyhow::bail!(
             "{reference} is not in the registry, so there is nothing to tag: push it first ({e})"
         ),
-        Err(e) => return Err(e).with_context(|| format!("pull the manifest of {reference}")),
+        Err(e) => return Err(e.context(format!("pull the manifest of {reference}"))),
     };
     let media_type =
         manifest_media_type(&raw).with_context(|| format!("read the manifest of {reference}"))?;
@@ -429,25 +439,67 @@ pub(crate) async fn tag(
         .parse()
         .with_context(|| format!("manifest media type {media_type:?}"))?;
 
-    let mut moved: Vec<&str> = Vec::with_capacity(tags.len());
+    // The tags that point at `digest` now, moved or already there.
+    let mut done: Vec<&str> = Vec::with_capacity(tags.len());
     for tag in tags {
         let dest: Reference = format!("{}/{}:{tag}", reference.registry(), reference.repository())
             .parse()
             .with_context(|| format!("build the reference for tag {tag:?}"))?;
-        client
-            .push_manifest_raw(&dest, raw.clone(), Clone::clone(&content_type))
+        let context = || {
+            if done.is_empty() {
+                format!("move tag {tag} to {digest}")
+            } else {
+                format!(
+                    "move tag {tag} to {digest} (already moved: {}; a re-run moves the rest)",
+                    done.join(", ")
+                )
+            }
+        };
+        if points_at(&client, &dest, &auth, &digest, retry, ctoken)
             .await
-            .with_context(|| {
-                let moved = if moved.is_empty() {
-                    "none".to_string()
-                } else {
-                    moved.join(", ")
-                };
-                format!("point {dest} at {digest}; already moved: {moved} (a re-run is idempotent)")
-            })?;
-        moved.push(tag);
+            .with_context(context)?
+        {
+            tracing::debug!(%dest, %digest, "tag already points at the manifest; not written");
+            done.push(tag);
+            continue;
+        }
+        with_retry(retry, ctoken, "push manifest", || {
+            client.push_manifest_raw(&dest, raw.clone(), Clone::clone(&content_type))
+        })
+        .await
+        .with_context(context)?;
+        done.push(tag);
     }
     Ok(pinned_ref(&reference, &digest))
+}
+
+/// Whether `dest` already resolves to `digest`, read off the registry's
+/// `Docker-Content-Digest` (a `HEAD`, which registries meter far more loosely
+/// than a write). Not there, or an answer that does not settle it: `false`, and
+/// the write goes ahead and speaks for itself. Rate-limited on every attempt:
+/// an error, since the write would only be turned away the same way.
+async fn points_at(
+    client: &Client,
+    dest: &Reference,
+    auth: &oci_client::secrets::RegistryAuth,
+    digest: &str,
+    retry: &Retry,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<bool> {
+    match with_retry(retry, ctoken, "check tag", || {
+        client.fetch_manifest_digest(dest, auth)
+    })
+    .await
+    {
+        Ok(current) => Ok(current == digest),
+        Err(e) if e.is::<GaveUp>() => Err(e.context(format!("check where {dest} points"))),
+        Err(e) => {
+            if !e.downcast_ref().is_some_and(is_not_found) {
+                tracing::debug!(%dest, error = ?e, "could not read where the tag points; writing it");
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// What a pull resolved to, beyond the bytes.
@@ -645,7 +697,7 @@ async fn pull_one(
 #[cfg(test)]
 pub(crate) mod testreg {
     use sha2::Digest as _;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::io::{BufRead as _, Read as _, Write as _};
     use std::sync::{Arc, Mutex};
 
@@ -687,6 +739,9 @@ pub(crate) mod testreg {
         manifests: BTreeMap<(String, String), (String, Vec<u8>)>,
         /// `(repo, tag)` a `PUT` is refused on, as an immutable tag is.
         immutable: BTreeSet<(String, String)>,
+        /// The statuses the next manifest `PUT`s are turned away with, in
+        /// order, before any is written.
+        turned_away: VecDeque<&'static str>,
         requests: Vec<Request>,
         /// The `scope` of every `/token` request, decoded.
         scopes: Vec<String>,
@@ -757,6 +812,17 @@ pub(crate) mod testreg {
                 .expect("lock")
                 .immutable
                 .insert((repo.to_string(), tag.to_string()));
+        }
+
+        /// Turn the next manifest `PUT`s away, one per status, in order (e.g.
+        /// `"429 Too Many Requests"`), with the body ECR sends a throttled
+        /// `PutImage`; the `PUT`s after them are served.
+        pub(crate) fn turn_away_puts(&self, statuses: &[&'static str]) {
+            self.state
+                .lock()
+                .expect("lock")
+                .turned_away
+                .extend(statuses);
         }
 
         pub(crate) fn host(&self) -> String {
@@ -923,7 +989,17 @@ pub(crate) mod testreg {
                 .and_then(|p| p.split_once("/manifests/"))
             {
                 let key = (repo.to_string(), reference.to_string());
+                let turned_away = if method == "PUT" {
+                    s.turned_away.pop_front()
+                } else {
+                    None
+                };
                 match method.as_str() {
+                    "PUT" if turned_away.is_some() => (
+                        turned_away.unwrap_or_default(),
+                        br#"{"errors":[{"code":"TOOMANYREQUESTS","message":"Rate exceeded"}]}"#
+                            .to_vec(),
+                    ),
                     "PUT" if s.immutable.contains(&key) => {
                         ("400 Bad Request", envelope("TAG_INVALID"))
                     }
@@ -1368,6 +1444,8 @@ mod tests {
                 &[tag.to_string()],
                 true,
                 &RegistryCredentials::None,
+                &Retry::REGISTRY,
+                &hcore::hasync::StdCancellationToken::new(),
             )
             .await
             .unwrap_or_else(|e| panic!("{source}: {e:#}"));
