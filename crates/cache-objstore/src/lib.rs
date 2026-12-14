@@ -44,7 +44,9 @@ pub use client::{
 };
 pub use env::SchemeEnv;
 pub use object_store;
-pub use plugin_support::{ClassifiedBuilder, build_auth_classified, env_prefixes, material_error};
+pub use plugin_support::{
+    ClassifiedBuilder, MaterialCredential, build_auth_classified, env_prefixes, material_error,
+};
 
 #[cfg(test)]
 mod tests;

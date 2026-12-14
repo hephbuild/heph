@@ -22,8 +22,8 @@
 use anyhow::Context as _;
 use async_trait::async_trait;
 use cache_objstore::{
-    ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts, classified_builder,
-    config_on, ensure_rustls_provider_installed, env_prefixes, material_error, retry_config,
+    MaterialCredential, ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts,
+    classified_builder, config_on, ensure_rustls_provider_installed, env_prefixes, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
@@ -31,10 +31,10 @@ use hplugin::cache_backend::{
 use hplugin::credential::Material;
 #[cfg(test)]
 use object_store::ObjectStore;
+use object_store::ObjectStoreScheme;
 use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
 #[cfg(test)]
 use object_store::path::Path as ObjPath;
-use object_store::{CredentialProvider, ObjectStoreScheme};
 use std::sync::Arc;
 use url::Url;
 
@@ -195,7 +195,11 @@ pub fn open_backend(
         // The cache's credential is its only identity, and the host owns its
         // remedy.
         let store = builder
-            .with_credentials(Arc::new(ContextCredential(ctx)))
+            .with_credentials(Arc::new(MaterialCredential::new(
+                ctx,
+                STORE,
+                azure_credential,
+            )))
             .build()
             .with_context(|| format!("build Azure store for {uri}"))?;
         return Ok(ObjStoreBackend::new(
@@ -247,36 +251,12 @@ pub fn azure_cli_login_remedy(builder: &MicrosoftAzureBuilder) -> Option<&'stati
     cli.then_some(AZ_LOGIN)
 }
 
-/// The cache credential's bearer token, asked of the host on each request
-/// the store signs: the host keeps the material and refreshes it in place, so
-/// a token it renewed is the one the next request carries.
-struct ContextCredential(Arc<dyn BackendContext>);
-
-impl std::fmt::Debug for ContextCredential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ContextCredential")
-    }
-}
-
-#[async_trait]
-impl CredentialProvider for ContextCredential {
-    type Credential = AzureCredential;
-
-    async fn get_credential(&self) -> cache_objstore::object_store::Result<Arc<AzureCredential>> {
-        // A refusal the host typed stays a refusal, so the cache is turned
-        // off with the remedy rather than retried.
-        let material = self
-            .0
-            .material()
-            .await
-            .map_err(|e| material_error(STORE, e))?;
-        bearer_token(&material)
-            .map(|token| Arc::new(AzureCredential::BearerToken(token.to_owned())))
-            .map_err(|e| cache_objstore::object_store::Error::Generic {
-                store: STORE,
-                source: e.into(),
-            })
-    }
+/// The cache credential's bearer token as the store's credential, asked of
+/// the host on each request the store signs: the host keeps the material and
+/// refreshes it in place, so a token it renewed is the one the next request
+/// carries.
+fn azure_credential(material: &Material) -> anyhow::Result<AzureCredential> {
+    bearer_token(material).map(|token| AzureCredential::BearerToken(token.to_owned()))
 }
 
 /// The `token` of `material`, the one kind this backend accepts. Names the

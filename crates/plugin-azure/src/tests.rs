@@ -336,6 +336,12 @@ fn endpoint_or_region_on_an_azure_scheme_is_rejected() {
             .err()
             .expect("region on an Azure cache must not be accepted");
         assert!(format!("{err:#}").contains("`region`"), "{err:#}");
+
+        // Any option at all: the backend takes none.
+        let err = open_backend(&with(&uri, "account", "acct"), no_ctx())
+            .err()
+            .expect("no option is accepted");
+        assert!(format!("{err:#}").contains("`account`"), "{err:#}");
     }
 }
 
@@ -690,8 +696,9 @@ async fn the_hosts_material_failure_keeps_its_kind() {
     assert_eq!(served.load(Ordering::Relaxed), 0, "sent unsigned");
 }
 
-/// Material of another kind is not a refusal: it names what it yielded, and
-/// no request is sent.
+/// Material of another kind is a credential that will never sign, an auth
+/// failure as on every backend: it names what it yielded, and no request is
+/// sent.
 #[tokio::test]
 async fn material_of_another_kind_is_refused_naming_its_fields() {
     let (endpoint, served, _) = canned_http_server("200 OK", "").await;
@@ -705,7 +712,7 @@ async fn material_of_another_kind_is_refused_naming_its_fields() {
         .read_small("k")
         .await
         .expect_err("aws material");
-    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Other, "{e:#}");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
     let msg = format!("{e:#}");
     assert!(
         msg.contains("access_key_id") && msg.contains("bearer"),

@@ -1,7 +1,7 @@
 use super::fake_gcs::FakeGcs;
 use super::*;
 use cache_objstore::object_store::gcp::GcpCredentialProvider;
-use cache_objstore::object_store::{ObjectStore, RetryConfig};
+use cache_objstore::object_store::{CredentialProvider, ObjectStore, RetryConfig};
 use cache_objstore::{auth_classifying, no_transient_source};
 use hplugin::cache_backend::{CacheBackend, FailureKind};
 use hplugin::credential::Material;
@@ -564,6 +564,14 @@ fn the_most_specific_namespace_takes_the_store_alone() {
     let other = store_debug(&request("gs://a/p", "HEPH_CACHE_OTHER_", &vars));
     assert!(other.contains("token-kind") && other.contains("kind.invalid"));
     assert!(!other.contains("token-ambient"));
+}
+
+/// `source` as an object_store GCS error.
+fn gcs_error(source: Box<dyn std::error::Error + Send + Sync>) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "GCS",
+        source,
+    }
 }
 
 /// A GCS backend whose credential provider fails with `err`, behind

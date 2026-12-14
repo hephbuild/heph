@@ -23,13 +23,13 @@
 use anyhow::Context;
 use async_trait::async_trait;
 use cache_objstore::{
-    AuthError, NegotiatingConnector, ObjStoreBackend, SchemeEnv, build_auth_classified,
-    classified_builder, config_on, env_prefixes, material_error, retry_config,
+    MaterialCredential, NegotiatingConnector, ObjStoreBackend, SchemeEnv, build_auth_classified,
+    classified_builder, config_on, env_prefixes, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, OpenRequest, Opened,
 };
-use object_store::CredentialProvider;
+use hplugin::credential::Material;
 use object_store::gcp::{
     GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey,
 };
@@ -187,7 +187,11 @@ fn open_gcs(
         // The cache's credential is its only identity: no ADC, no
         // external_account check, and no gcloud remedy (the host has its own).
         let store = builder
-            .with_credentials(Arc::new(ContextGcpProvider(ctx)))
+            .with_credentials(Arc::new(MaterialCredential::new(
+                ctx,
+                "GCS",
+                gcp_credential,
+            )))
             .build()
             .with_context(|| format!("build GCS store for {uri}"))?;
         return Ok((
@@ -292,46 +296,15 @@ fn read_adc_type(path: &Path) -> Option<String> {
     json.get("type")?.as_str().map(str::to_owned)
 }
 
-/// A credentialed cache's signer: the cache credential's bearer token, asked
-/// of the host on every request (the host caches and refreshes it).
-struct ContextGcpProvider(Arc<dyn BackendContext>);
-
-impl std::fmt::Debug for ContextGcpProvider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ContextGcpProvider")
-    }
-}
-
-#[async_trait]
-impl CredentialProvider for ContextGcpProvider {
-    type Credential = GcpCredential;
-
-    async fn get_credential(&self) -> object_store::Result<Arc<GcpCredential>> {
-        // The host's own verdict on why there is no material is kept: a
-        // refusal stays a refusal, anything else stays retryable.
-        let material = self
-            .0
-            .material()
-            .await
-            .map_err(|e| material_error("GCS", e))?;
-        match material.fields.get("token") {
-            Some(token) => Ok(Arc::new(GcpCredential {
-                bearer: token.clone(),
-            })),
-            // Core checks the kind before material reaches a backend; a
-            // credential without a token is refused here all the same.
-            None => Err(gcs_error(Box::new(AuthError::new(
-                "the cache credential has no bearer material (`token`)".into(),
-            )))),
-        }
-    }
-}
-
-/// `source` as an object_store GCS error.
-fn gcs_error(source: Box<dyn std::error::Error + Send + Sync>) -> object_store::Error {
-    object_store::Error::Generic {
-        store: "GCS",
-        source,
+/// A credentialed cache's signer: the cache credential's bearer `token`.
+/// Core checks the kind before material reaches a backend; a credential
+/// without a token is refused here all the same.
+fn gcp_credential(material: &Material) -> anyhow::Result<GcpCredential> {
+    match material.field(&["token"]) {
+        Some(token) => Ok(GcpCredential {
+            bearer: token.to_owned(),
+        }),
+        None => anyhow::bail!("the cache credential has no bearer material (`token`)"),
     }
 }
 
