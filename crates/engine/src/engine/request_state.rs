@@ -3557,6 +3557,31 @@ mod tests {
         Ok(())
     }
 
+    /// An addr's retry data goes to the first `ResultEnd` that asks for it: a
+    /// second end of the same addr in the request (a cache hit after the
+    /// retried run) carries none, and another addr's data is untouched.
+    #[tokio::test]
+    async fn retry_data_is_taken_by_the_first_result_end() -> anyhow::Result<()> {
+        use crate::engine::execute_retry::{RetryOutcome, RetryState};
+        let (_tmp, engine) = test_engine()?;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let rs = engine.new_state_with_events(true, Some(tx));
+        let retry = RetryState {
+            policy: Some(hplugin::retry::RetryPolicy::resolve(None, None)),
+            outcome: Some(RetryOutcome::PassedAfterRetry),
+            ..RetryState::default()
+        };
+        let (a, b) = (addr("a"), addr("b"));
+        rs.record_retried(&a, &retry);
+        rs.record_retried(&b, &retry);
+
+        let first = rs.take_retried(&a).expect("the first end reports it");
+        assert_eq!(first.outcome, "passed_after_retry");
+        assert_eq!(rs.take_retried(&a), None, "a later end of the same addr");
+        assert!(rs.take_retried(&b).is_some(), "another addr's data stays");
+        Ok(())
+    }
+
     /// A failure recorded while the graph was still growing is handed out
     /// with the complete graph's shortest path, not the one known when it
     /// was recorded (CQ-M3): a shorter edge resolving later moves it, so
