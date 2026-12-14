@@ -45,6 +45,17 @@ impl Ws {
     /// `//p:t` on the fault driver, running `script` with `retry`.
     /// `{count}` in `script` is the counter file's path.
     fn new(script: &str, retry: &str, faults: DriverFaults) -> anyhow::Result<Self> {
+        Self::timed(script, retry, None, faults)
+    }
+
+    /// [`new`](Self::new), with the target's `timeout`.
+    fn timed(
+        script: &str,
+        retry: &str,
+        timeout: Option<&str>,
+        faults: DriverFaults,
+    ) -> anyhow::Result<Self> {
+        let timeout = timeout.map_or_else(String::new, |t| format!("timeout = {t:?},"));
         let dir = hcore::fsutil::tempdir()?;
         let count = tempfile::tempdir()?;
         let script = script.replace("{count}", &count.path().join("n").display().to_string());
@@ -60,6 +71,7 @@ target(
     run = "{script}",
     out = "out.txt",
     retry = {retry},
+    {timeout}
 )
 "#
             ),
@@ -157,6 +169,29 @@ async fn slot_log_keeps_every_attempt() -> anyhow::Result<()> {
             header(1, 3),
             header(2, 3),
         )
+    );
+    Ok(())
+}
+
+/// Two exec attempts that each print a line and run past a 1s timeout, both
+/// stopped within the grace: the first is retried, the second is the final
+/// failure. The slot's `log.txt` holds each attempt's line exactly once,
+/// the first closed by its `timeout` header.
+#[tokio::test]
+async fn timed_out_attempt_logged_once() -> anyhow::Result<()> {
+    let ws = Ws::timed(
+        &format!("{COUNT}; echo attempt-output-$n; sleep 30; echo out-$n > $OUT"),
+        &fast(1),
+        Some("1s"),
+        DriverFaults::new(),
+    )?;
+    let err = ws.run().await.expect_err("both attempts time out");
+    assert_eq!(ws.faults.runs(), 2, "{err:#}");
+    assert_eq!(ws.attempts(), 2);
+    let log = crate::failure_slot::slot_log(&ws.engine, "//p:t").expect("the slot's log.txt");
+    assert_eq!(
+        log,
+        "attempt-output-1\n── attempt 1 of 2: timeout: 1s ──\nattempt-output-2\n"
     );
     Ok(())
 }
