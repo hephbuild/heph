@@ -89,6 +89,7 @@ mod remote_cache;
 mod resources;
 mod result_outputs;
 mod retry;
+mod retry_fuse;
 mod retry_hash;
 mod retry_locks;
 mod retry_log;

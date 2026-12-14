@@ -1163,7 +1163,7 @@ impl Engine {
         let sandbox_dir = lease.dir().to_path_buf();
 
         hcore::hmemoizer::set_phase("execute:sandbox_remove");
-        lease.prepare().await?;
+        lease.prepare(self).await?;
 
         // Presented *inside* the sandbox lease, so the files land under a
         // directory this run owns and its teardown deletes them whatever the
@@ -1722,9 +1722,15 @@ impl<'l> SandboxLease<'l> {
         }
     }
 
-    async fn prepare(&self) -> anyhow::Result<()> {
+    async fn prepare(&self, engine: &Engine) -> anyhow::Result<()> {
         match *self {
             Self::PerAddr { dir, generation } => {
+                // The FUSE upper layer too, when the run goes through the
+                // mount: a predecessor's writes (a retried attempt's, one
+                // abandoned after its timeout) live there, and the mount
+                // would show them to this run. Under the same claim, so a
+                // stale one declines it (engine-retry D8).
+                let upper = engine.fuse_upper(dir);
                 // Stale cleanup only — the driver bridge owns the create step
                 // because it may redirect this path into a FUSE mount (v2
                 // single-mount mode). Creating here would waste an inode and
@@ -1737,7 +1743,11 @@ impl<'l> SandboxLease<'l> {
                 // successor's live sandbox.
                 let owned = dir.to_path_buf();
                 sync_fs_op_on_thread(move || {
-                    crate::engine::sandbox_cleaner::generation::remove_stale(&owned, generation)
+                    crate::engine::sandbox_cleaner::generation::remove_stale_with_upper(
+                        &owned,
+                        upper.as_deref(),
+                        generation,
+                    )
                 })
                 .await
                 .with_context(|| format!("remove stale sandbox dir {}", dir.display()))
