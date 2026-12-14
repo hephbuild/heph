@@ -72,6 +72,7 @@ fn sh(script: &str) -> ExecRequest {
         env: vec![(OsString::from("XR_ENV"), OsString::from("from-request"))],
         cwd: PathBuf::from("/"),
         ctty: false,
+        report: None,
     }
 }
 
@@ -599,8 +600,39 @@ fn a_disconnect_reports_the_group_confirmed_empty() {
     );
 }
 
+/// A request from a client that predates the report names none, even when the
+/// spawning side armed one: the agent still kills and confirms the group, and
+/// says so in its reply, but writes no report file.
+#[test]
+fn a_request_without_a_report_field_gets_no_report() {
+    let agent = Agent::start();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pidfile = dir.path().join("bg");
+    let out = capture();
+    let devnull = std::fs::File::open("/dev/null").expect("/dev/null");
+    let mut req = sh(&format!(
+        "sleep 300 & echo $! > {}; exit 3",
+        pidfile.display()
+    ));
+    let report = arm_report(&agent, &mut req);
+    req.report = None;
+    let reply = exec_via_agent_reply(
+        &agent.socket,
+        &req,
+        [devnull.as_fd(), out.as_fd(), out.as_fd()],
+    )
+    .expect("exec via agent");
+    assert_eq!(reply.outcome, ExecOutcome::Exited(3));
+    assert!(reply.group_confirmed_empty, "{reply:?}");
+    assert!(
+        !report.group_confirmed_empty(),
+        "no report field, no report written"
+    );
+}
+
 /// Arm a report as the spawning side does for this agent's client, and name
-/// it in `req` as the client forwards it.
+/// it in `req` as the client sends it: the request's own field, not its
+/// environment.
 fn arm_report(agent: &Agent, req: &mut ExecRequest) -> AgentReport {
     let mut env = vec![(
         OsString::from(SOCK_ENV),
@@ -609,8 +641,11 @@ fn arm_report(agent: &Agent, req: &mut ExecRequest) -> AgentReport {
     let report = AgentReport::arm(&mut env)
         .expect("an agent client")
         .expect("report file");
-    req.env
-        .extend(env.into_iter().filter(|(k, _)| k == REPORT_ENV));
+    req.report = env
+        .into_iter()
+        .find(|(k, _)| k == REPORT_ENV)
+        .map(|(_, v)| PathBuf::from(v));
+    assert!(req.report.is_some(), "arm names the report");
     report
 }
 

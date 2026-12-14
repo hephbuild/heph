@@ -598,8 +598,11 @@ every target, whether or not the target has a retry policy: the cost is one
 
 The agent then **writes the verdict itself** to the file `HEPH_RUNNER_REPORT`
 names. That is a per-spawn path in the socket's private directory, set on the
-client's environment after the runner prepared the spec, and stripped by the
-client and again by the agent, so it reaches no target and no hash. The agent
+client's environment after the runner prepared the spec, so it reaches no
+hash. The client takes it out of the environment it forwards and sends the
+path in a field of its own at the end of the request, so it reaches no target
+either: an agent that predates the field stops reading before it and runs the
+target without a report, which reads as not confirmed. The agent
 writes the file rather than the client because a stopped run's client is
 killed before it could hear a reply. The agent opens the file without
 `create`, so a late verdict for a run heph already dropped leaves nothing

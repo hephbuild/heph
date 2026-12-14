@@ -63,8 +63,9 @@ use std::sync::Arc;
 /// Environment variable carrying the agent socket path to the client.
 ///
 /// One of exactly three control values that ride the environment, with
-/// [`PATH_SUFFIX_ENV`] and [`REPORT_ENV`]. Everything else — cwd, the ctty flag, argv — travels in
-/// the request frame, so the agent's strip is exact keys rather than a prefix
+/// [`PATH_SUFFIX_ENV`] and [`REPORT_ENV`]; the client forwards none of them but
+/// [`PATH_SUFFIX_ENV`]. Everything else — cwd, the ctty flag, argv, the report
+/// path — travels in the request frame, so the agent's strip is exact keys rather than a prefix
 /// scan. A prefix scan would silently rob a target of a legitimately-named
 /// variable, and the target's environment would then differ from the one its
 /// cache key describes.
@@ -86,9 +87,11 @@ pub const PATH_SUFFIX_ENV: &str = "HEPH_RUNNER_PATH_SUFFIX";
 ///
 /// Set by the spawning side ([`crate::spawn_io_with_path`]) on the client's own
 /// environment, after the runner prepared the spec: a per-spawn path, so it
-/// must reach no hash and no target. The client forwards it in the request
-/// like the rest of its environment, and the agent takes it out before the
-/// target's environment is built, as it does [`SOCK_ENV`].
+/// must reach no hash and no target. The client takes it out of the
+/// environment it forwards, as it does [`SOCK_ENV`], and sends the path in
+/// [`ExecRequest::report`] instead: an agent that predates the report ignores
+/// that field, where it would have passed an environment entry on to the
+/// target. The agent strips the key as well, in case a client ever forwards it.
 ///
 /// The agent writes the file itself rather than replying and leaving it to
 /// the client, because the client may be gone: a cancelled or timed-out run's
@@ -132,6 +135,14 @@ pub struct ExecRequest {
     /// Make the passed stdin the target's controlling terminal — the `--shell`
     /// path. Mirrors `proc_exec::Spec::ctty`.
     pub ctty: bool,
+    /// The file the agent writes its verdict on the target's group to
+    /// ([`AgentReport`]), when the spawning side armed one.
+    ///
+    /// On the wire it is the last field, present only when set. Additive both
+    /// ways: an older agent decodes the request up to `ctty` and never looks
+    /// past it, and an older client's request ends there, which reads as no
+    /// report.
+    pub report: Option<PathBuf>,
 }
 
 /// How the target ended.
@@ -257,16 +268,16 @@ impl AgentReport {
     }
 }
 
-/// The report file a request names under [`REPORT_ENV`], when it is one this
-/// agent may write: a `report-` file directly in `report_dir`, the agent's
-/// socket directory, where [`AgentReport::arm`] creates it. Anything else is
-/// not written; the group then reads as not confirmed.
-fn report_path(env: &[(OsString, OsString)], report_dir: &Path) -> Option<PathBuf> {
-    let path = PathBuf::from(&env.iter().find(|(k, _)| k == REPORT_ENV)?.1);
-    let named = path
+/// The report file a request names ([`ExecRequest::report`]), when it is one
+/// this agent may write: a `report-` file directly in `report_dir`, the
+/// agent's socket directory, where [`AgentReport::arm`] creates it. Anything
+/// else is not written; the group then reads as not confirmed.
+fn report_path(named: Option<&Path>, report_dir: &Path) -> Option<PathBuf> {
+    let path = named?;
+    let prefixed = path
         .file_name()
         .is_some_and(|n| n.as_bytes().starts_with(REPORT_PREFIX.as_bytes()));
-    (named && path.parent() == Some(report_dir)).then_some(path)
+    (prefixed && path.parent() == Some(report_dir)).then(|| path.to_path_buf())
 }
 
 /// Write the agent's verdict on a target's group where [`report_path`] said.
@@ -344,10 +355,16 @@ impl ExecRequest {
         }
         put_bytes(&mut out, self.cwd.as_os_str().as_bytes());
         out.push(u8::from(self.ctty));
+        if let Some(report) = &self.report {
+            put_bytes(&mut out, report.as_os_str().as_bytes());
+        }
         out
     }
 
-    pub fn decode(mut r: impl Read) -> std::io::Result<Self> {
+    /// One request frame's body. Takes the whole body rather than a reader
+    /// because the last field, [`report`](Self::report), is optional: it is
+    /// there when bytes remain after `ctty`.
+    pub fn decode(mut r: &[u8]) -> std::io::Result<Self> {
         let program = PathBuf::from(OsString::from_vec(take_bytes(&mut r)?));
         let argc = take_u32(&mut r)?;
         let mut args = Vec::with_capacity(argc.min(1024) as usize);
@@ -364,12 +381,18 @@ impl ExecRequest {
         let cwd = PathBuf::from(OsString::from_vec(take_bytes(&mut r)?));
         let mut ctty = [0u8; 1];
         r.read_exact(&mut ctty)?;
+        let report = if r.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(OsString::from_vec(take_bytes(&mut r)?)))
+        };
         Ok(Self {
             program,
             args,
             env,
             cwd,
             ctty: ctty[0] != 0,
+            report,
         })
     }
 }
@@ -544,9 +567,17 @@ fn client_request(argv: Vec<OsString>) -> anyhow::Result<ExecRequest> {
     let program = it
         .next()
         .ok_or_else(|| anyhow::anyhow!("{CLIENT_SUBCOMMAND}: no program after `--`"))?;
-    // `REPORT_ENV` rides along: the agent writes it, and strips it.
+    // `REPORT_ENV` leaves the environment for its own field, which an older
+    // agent ignores rather than handing on to the target.
+    let mut report = None;
     let env = std::env::vars_os()
-        .filter(|(k, _)| k != SOCK_ENV)
+        .filter(|(k, v)| {
+            if k == REPORT_ENV {
+                report = Some(PathBuf::from(v));
+                return false;
+            }
+            k != SOCK_ENV
+        })
         .collect::<Vec<_>>();
     Ok(ExecRequest {
         program: PathBuf::from(program),
@@ -554,6 +585,7 @@ fn client_request(argv: Vec<OsString>) -> anyhow::Result<ExecRequest> {
         env,
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
         ctty: false,
+        report,
     })
 }
 
@@ -1126,8 +1158,8 @@ async fn handle_conn(
 /// list both sides legitimately contribute to — the target's entries (its
 /// tools, then anything it declared) lead, the environment's follow; and
 /// [`PATH_SUFFIX_ENV`], what heph supplies, which goes behind both.
-/// [`REPORT_ENV`] names the file this agent writes its group verdict to, and
-/// reaches no target.
+/// [`REPORT_ENV`] reaches no target either; the client already took it out
+/// (the path travels in [`ExecRequest::report`]).
 fn agent_environment(request: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
     let control = |k: &OsString| k == SOCK_ENV || k == PATH_SUFFIX_ENV || k == REPORT_ENV;
     let find = |key: &str| {
@@ -1168,8 +1200,7 @@ async fn run_one(
 ) -> anyhow::Result<ExecReply> {
     let body = read_frame(conn).map_err(|e| anyhow::anyhow!("read exec request: {e}"))?;
     let req = ExecRequest::decode(&body[..]).map_err(|e| anyhow::anyhow!("decode request: {e}"))?;
-    // Read before the environment is built, which strips it.
-    let report = report_path(&req.env, report_dir);
+    let report = report_path(req.report.as_deref(), report_dir);
 
     let [stdin, stdout, stderr] = fds;
     // Built rather than hand-rolled: `Spec`'s `pre_exec` already does the
@@ -1359,6 +1390,7 @@ mod tests {
             env: vec![(OsString::from("K"), OsString::from("V"))],
             cwd: PathBuf::from("/sandbox"),
             ctty: true,
+            report: None,
         }
     }
 
@@ -1367,6 +1399,36 @@ mod tests {
         let r = req();
         let decoded = ExecRequest::decode(&r.encode()[..]).expect("decode");
         assert_eq!(decoded, r);
+        let r = ExecRequest {
+            report: Some(PathBuf::from("/run/heph-501/report-x1")),
+            ..req()
+        };
+        assert_eq!(ExecRequest::decode(&r.encode()[..]).expect("decode"), r);
+    }
+
+    /// The report path is a trailing field, so a request with one is a request
+    /// without one plus bytes after it. An agent that predates the field reads
+    /// exactly the fields before it and stops (its decoder never checked for
+    /// trailing bytes): it sees the same request, and the path reaches no
+    /// target. A request from a client that predates it reads as no report.
+    #[test]
+    fn the_report_field_is_invisible_to_an_older_agent() {
+        let without = req();
+        let with = ExecRequest {
+            report: Some(PathBuf::from("/run/heph-501/report-x1")),
+            ..req()
+        };
+        let old = without.encode();
+        let new = with.encode();
+        assert!(new.len() > old.len());
+        assert!(
+            new.starts_with(&old),
+            "the older agent's fields come first, unchanged"
+        );
+        assert_eq!(ExecRequest::decode(&old[..]).expect("decode").report, None);
+
+        let err = ExecRequest::decode(&new[..new.len() - 1]).expect_err("a cut report field");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     /// argv and env are `OsString` all the way through the wire format for one
@@ -1394,6 +1456,7 @@ mod tests {
             env: vec![],
             cwd: PathBuf::from("/"),
             ctty: false,
+            report: None,
         };
         assert_eq!(ExecRequest::decode(&r.encode()[..]).expect("decode"), r);
     }
@@ -1450,7 +1513,12 @@ mod tests {
             dir.path().join("a.sock").into_os_string(),
         )];
         let report = AgentReport::arm(&mut env).expect("agent").expect("armed");
-        let named = report_path(&env, dir.path()).expect("the agent accepts it");
+        let armed = env
+            .iter()
+            .find(|(k, _)| k == REPORT_ENV)
+            .map(|(_, v)| PathBuf::from(v))
+            .expect("named in the client's environment");
+        let named = report_path(Some(&armed), dir.path()).expect("the agent accepts it");
         assert_eq!(named, report.path());
         assert!(!report.group_confirmed_empty(), "nothing written yet");
 
@@ -1484,9 +1552,9 @@ mod tests {
     #[test]
     fn the_agent_writes_only_its_own_report_files() {
         let dir = Path::new("/run/heph-501");
-        let named = |p: &str| vec![(OsString::from(REPORT_ENV), OsString::from(p))];
+        let named = |p: &'static str| Some(Path::new(p));
         assert_eq!(
-            report_path(&named("/run/heph-501/report-x1"), dir),
+            report_path(named("/run/heph-501/report-x1"), dir),
             Some(PathBuf::from("/run/heph-501/report-x1"))
         );
         for p in [
@@ -1497,13 +1565,13 @@ mod tests {
             "report-x1",
             "",
         ] {
-            assert_eq!(report_path(&named(p), dir), None, "{p:?}");
+            assert_eq!(report_path(named(p), dir), None, "{p:?}");
         }
-        assert_eq!(report_path(&[], dir), None);
+        assert_eq!(report_path(None, dir), None);
     }
 
-    /// The report variable is the client's alone: the agent never passes it
-    /// on to a target.
+    /// The report variable is the client's alone: should one reach the agent,
+    /// it never passes it on to a target.
     #[test]
     fn the_agent_strips_the_report_variable() {
         let env = agent_environment(vec![(
@@ -1529,18 +1597,19 @@ mod tests {
     }
 
     /// The client strips the socket path, so the target's environment is
-    /// exactly what its cache key describes. The report path rides on to the
-    /// agent, which writes it and strips it in turn
-    /// (`the_agent_strips_the_report_variable`).
+    /// exactly what its cache key describes. It strips the report path too,
+    /// and sends it in the request's own field: in the environment, an agent
+    /// that predates the report would hand it on to the target.
     #[test]
-    fn the_client_strips_the_socket_variable() {
+    fn the_client_strips_the_socket_and_report_variables() {
         // SAFETY: single-threaded test.
         unsafe { std::env::set_var(SOCK_ENV, "/tmp/whatever.sock") };
         // SAFETY: as above.
         unsafe { std::env::set_var(REPORT_ENV, "/tmp/whatever-report") };
         let r = client_request(vec![OsString::from("/bin/true")]).expect("request");
         assert!(!r.env.iter().any(|(k, _)| k == SOCK_ENV));
-        assert!(r.env.iter().any(|(k, _)| k == REPORT_ENV));
+        assert!(!r.env.iter().any(|(k, _)| k == REPORT_ENV));
+        assert_eq!(r.report, Some(PathBuf::from("/tmp/whatever-report")));
         // SAFETY: as above.
         unsafe { std::env::remove_var(SOCK_ENV) };
         // SAFETY: as above.
