@@ -697,6 +697,80 @@ async fn readmission_keeps_its_place() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A cancel while the retry waits for re-admission (the one `sandbox` slot
+/// taken by another target in the meantime) ends the retrier promptly as a
+/// cancellation, and leaves nothing behind: its queued request leaves the
+/// pool, the other target finishes, and the retrier's own addr builds again
+/// at once, so neither its execute lock nor a slot is still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_readmission() -> anyhow::Result<()> {
+    let ws = tempfile::tempdir()?;
+    let root = ws.path();
+    write_build(
+        root,
+        "p",
+        &format!(
+            "{}{}",
+            target("r", "fault", "r", &format!("retry = {SHORT_BACKOFF},")),
+            target("w", "wait", "w", ""),
+        ),
+    );
+    let faults = retry_once_gated();
+    let waiters = Arc::new(DriverFaults::new().named("wait").gate([1]));
+    let engine = engine(root, &faults, 4, 1, |e| {
+        let w = Arc::clone(&waiters);
+        e.register_managed_driver(move |_| Box::new(FaultDriver::new(w)))
+    })?;
+
+    let rs_r = engine.new_state();
+    let mut r = spawn_build(&engine, &rs_r, "//p:r");
+    started("the first attempt", &faults, 1, &mut r).await;
+    let mut w = spawn_build(&engine, &engine.new_state(), "//p:w");
+    snapshot_until(&engine, "w queued", |s| s.main.queued == 1).await;
+
+    // The slot goes to w, which was waiting; the retry then asks again and
+    // queues behind it.
+    faults.open(1);
+    started("w", &waiters, 1, &mut w).await;
+    snapshot_until(&engine, "the retry queued for re-admission", |s| {
+        s.main.queued == 1 && held(s, PoolName::SANDBOX) == 1
+    })
+    .await;
+    assert_eq!(faults.runs(), 1, "the retry has not been admitted");
+
+    rs_r.ctoken().cancel();
+    let cancelled = Instant::now();
+    let err = match finish("the cancelled retrier", r, DEADLINE).await {
+        Ok(out) => panic!("a retrier cancelled in its re-admission passed: {out:?}"),
+        Err(e) => e,
+    };
+    assert!(
+        cancelled.elapsed() < Duration::from_secs(10),
+        "a cancel in the re-admission ends it at once, not once a slot frees: {:?}",
+        cancelled.elapsed()
+    );
+    assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+    let state = retry_state(&err);
+    assert_eq!(state.outcome, Some(RetryOutcome::Cancelled), "{state:?}");
+    assert_eq!(state.attempts.len(), 1, "{state:?}");
+    snapshot_until(&engine, "the retry's request gone from the queue", |s| {
+        s.main.queued == 0
+    })
+    .await;
+
+    waiters.open(1);
+    assert_eq!(finish("w", w, DEADLINE).await?, "w");
+    snapshot_until(&engine, "the pool empty", |s| {
+        held(s, PoolName::SANDBOX) == 0 && held(s, PoolName::CPU) == 0
+    })
+    .await;
+    // The retrier's addr again, in a new request: its execute lock and the
+    // slot are free, so it runs (and passes, past the fault plan).
+    assert_eq!(build(&engine, "//p:r").await?, "r");
+    assert_eq!(faults.runs(), 2);
+    Ok(())
+}
+
 /// A credential whose first acquisition lapses a few seconds later and whose
 /// later ones live ten minutes. Each acquisition appends a line to `counter`
 /// and yields the token `v<n>`; the first writes its absolute expiry, in unix
@@ -716,7 +790,7 @@ target(name = "t", driver = "auth.credential",
 }
 
 /// Wait until the wall clock is past the unix timestamp written to `expiry`.
-async fn wait_past_expiry(expiry: &Path) -> anyhow::Result<()> {
+pub(crate) async fn wait_past_expiry(expiry: &Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let written = std::fs::read_to_string(expiry)
         .with_context(|| format!("read the expiry the first acquisition wrote to {expiry:?}"))?;

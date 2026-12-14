@@ -69,6 +69,7 @@ pub struct DriverFaults {
     runs: AtomicUsize,
     shell_runs: AtomicUsize,
     leftovers: parking_lot::Mutex<Vec<bool>>,
+    rendered: parking_lot::Mutex<Vec<std::collections::BTreeMap<String, String>>>,
     parses: AtomicUsize,
     parses_seeing_retry: AtomicUsize,
 }
@@ -86,6 +87,7 @@ impl Default for DriverFaults {
             runs: AtomicUsize::new(0),
             shell_runs: AtomicUsize::new(0),
             leftovers: parking_lot::Mutex::new(Vec::new()),
+            rendered: parking_lot::Mutex::new(Vec::new()),
             parses: AtomicUsize::new(0),
             parses_seeing_retry: AtomicUsize::new(0),
         }
@@ -170,6 +172,13 @@ impl DriverFaults {
         self.leftovers.lock().clone()
     }
 
+    /// For each run, in order, the deferred values the host rendered for it
+    /// (`RunRequest::deferred`'s ready ones), keyed by the field's raw text:
+    /// what a test reads to see what each attempt was handed.
+    pub fn rendered(&self) -> Vec<std::collections::BTreeMap<String, String>> {
+        self.rendered.lock().clone()
+    }
+
     /// Resolves once `n` runs (of either kind) have started.
     pub async fn started(&self, n: usize) {
         let mut rx = self.started.subscribe();
@@ -202,6 +211,16 @@ impl FaultDriver {
     ) -> anyhow::Result<Fault> {
         let n = counter.fetch_add(1, Ordering::SeqCst);
         let fault = self.faults.plan.get(n).cloned().unwrap_or(Fault::Pass);
+        self.faults.rendered.lock().push(
+            req.request
+                .deferred
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    hplugin::driver::DeferredValue::Ready(s) => Some((k.clone(), s.clone())),
+                    _ => None,
+                })
+                .collect(),
+        );
         if let Some(name) = &self.faults.leave_file {
             let path = req.sandbox_dir.join(name);
             self.faults.leftovers.lock().push(path.exists());

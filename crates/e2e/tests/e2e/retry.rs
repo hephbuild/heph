@@ -63,12 +63,23 @@ impl Ws {
         faults: DriverFaults,
         setup: impl FnOnce(&mut Engine),
     ) -> anyhow::Result<Self> {
+        Self::configured(build, faults, |_| {}, setup)
+    }
+
+    /// [`with`](Self::with), with `config` adjusting the engine's
+    /// configuration first (`--keep-failed-sandboxes`, the pools).
+    fn configured(
+        build: &str,
+        faults: DriverFaults,
+        config: impl FnOnce(&mut Config),
+        setup: impl FnOnce(&mut Engine),
+    ) -> anyhow::Result<Self> {
         let dir = hcore::fsutil::tempdir()?;
         let pkg = dir.path().join("p");
         std::fs::create_dir_all(&pkg)?;
         std::fs::write(pkg.join("BUILD"), build)?;
         let faults = Arc::new(faults);
-        let engine = engine(dir.path(), &faults, setup)?;
+        let engine = engine(dir.path(), &faults, config, setup)?;
         Ok(Self {
             engine,
             faults,
@@ -161,9 +172,12 @@ async fn alongside<R, T>(
 fn engine(
     root: &Path,
     faults: &Arc<DriverFaults>,
+    config: impl FnOnce(&mut Config),
     setup: impl FnOnce(&mut Engine),
 ) -> anyhow::Result<Arc<Engine>> {
-    let mut e = Engine::new(Config::for_tests(root.to_path_buf()))?;
+    let mut cfg = Config::for_tests(root.to_path_buf());
+    config(&mut cfg);
+    let mut e = Engine::new(cfg)?;
     let r = root.to_path_buf();
     e.register_provider(move |init| {
         Box::new(pluginbuildfile::Provider::new(
@@ -911,5 +925,187 @@ async fn still_running_is_not_retried() -> anyhow::Result<()> {
         text.contains("a still-running failure, injected by the fault driver"),
         "{text}"
     );
+    Ok(())
+}
+
+/// Everything `run` says of `//p:t`'s failure: its error and every failure
+/// recorded for it.
+fn failure_words(run: &Run) -> String {
+    let mut text = format!("{:#}", run.err());
+    for f in &run.failures {
+        text.push('\n');
+        text.push_str(&crate::common::failure_text(f));
+    }
+    text
+}
+
+/// A driver's advertised retry default goes through the check a BUILD
+/// file's does: an invalid one fails the target before it runs, naming the
+/// driver as its source.
+#[tokio::test]
+async fn invalid_driver_default_fails_the_target() -> anyhow::Result<()> {
+    let ws = Ws::new(
+        &ok_target(""),
+        DriverFaults::new().retry_default(RetrySpec::retries(RetrySpec::MAX_RETRIES + 1)),
+    )?;
+    let run = ws.run("//p:t").await;
+    let text = failure_words(&run);
+    assert!(
+        text.contains("the retry default driver `fault` advertises is invalid"),
+        "{text}"
+    );
+    assert!(text.contains("at most 100"), "{text}");
+    assert_eq!(ws.faults.runs(), 0, "an invalid policy runs nothing");
+    Ok(())
+}
+
+/// A credential that fetches once, lapses during the first attempt, and then
+/// fails to fetch: the retry's acquisition fails, which is final
+/// (`not_retryable`, one attempt recorded of the policy's four). The error
+/// names the credential, and the failure slot keeps the first attempt's log,
+/// which ran and wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credential_fetch_fails_on_attempt_two() -> anyhow::Result<()> {
+    let ws = Ws::new(
+        &format!(
+            r#"
+target(
+    name = "t",
+    driver = "fault",
+    run = "echo attempt-one-marker; printf '%s' \"$T\" > $OUT",
+    out = "out.txt",
+    credentials = ["//auth:t"],
+    retry = {FAST},
+)
+"#
+        ),
+        DriverFaults::new().plan([transport()]).gate([1]),
+    )?;
+    let counter = ws.path("acquisitions");
+    let expiry = ws.path("expiry");
+    std::fs::create_dir_all(ws.path("auth"))?;
+    std::fs::write(
+        ws.path("auth/BUILD"),
+        format!(
+            r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{c}'; n=$(($(wc -l < '{c}'))); if [ \"$n\" = 1 ]; then e=$(($(date +%s)+3)); echo $e > '{e}'; printf '{{\"token\":\"v1\",\"expires\":\"%s\"}}' \"$e\"; else echo 'token endpoint down' >&2; exit 1; fi"],
+           fields = {{"token": "token"}}, expires = "expires")],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            c = counter.display(),
+            e = expiry.display(),
+        ),
+    )?;
+
+    let lapse = async {
+        ws.faults.started(1).await;
+        crate::retry_locks::wait_past_expiry(&expiry)
+            .await
+            .expect("the first acquisition's expiry");
+        ws.faults.open(1);
+    };
+    let (run, lapsed) = alongside(ws.run("//p:t"), lapse).await;
+    assert!(lapsed.is_some(), "attempt 1 never started: {:?}", run.res);
+    assert_eq!(
+        ws.faults.runs(),
+        1,
+        "no attempt runs without its credential"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter)?.lines().count(),
+        2,
+        "fetched for each attempt"
+    );
+
+    let data = run.retried();
+    assert_eq!(data.outcome, "not_retryable");
+    assert_eq!((data.attempts, data.max_attempts), (1, 4));
+    assert_eq!(kinds(&data), [(Some("transport"), "injected")]);
+
+    let text = failure_words(&run);
+    assert!(
+        text.contains("//auth:t"),
+        "the error names the credential: {text}"
+    );
+
+    let log = crate::failure_slot::slot_log(&ws.engine, "//p:t").unwrap_or_default();
+    assert!(
+        log.contains("attempt-one-marker"),
+        "the slot keeps the attempt that ran: {log:?}"
+    );
+    assert_eq!(
+        data.attempts_detail[0].log_offset,
+        Some(0),
+        "the attempt's offset points into the slot's log"
+    );
+    Ok(())
+}
+
+/// `${resource:cpu}` is rendered for each attempt from that attempt's own
+/// reservation, and handed to its run. (The allotment is a function of the
+/// declaration and the pool's capacity, both fixed within one engine, so
+/// both attempts are granted the same 2 cpus: what this proves is that the
+/// retry is handed a freshly rendered value, not that it can differ.)
+#[tokio::test]
+async fn resource_substituted_per_attempt() -> anyhow::Result<()> {
+    let ws = Ws::configured(
+        &target(
+            "echo $N > $OUT",
+            FAST,
+            r#"env = {"N": "${resource:cpu}"}, resources = {"cpu": 2},"#,
+        ),
+        DriverFaults::new().plan([transport(), Fault::Pass]),
+        |cfg| cfg.parallelism = Some(4),
+        |_| {},
+    )?;
+    assert_eq!(ws.run("//p:t").await.output(), "2");
+    assert_eq!(ws.faults.runs(), 2);
+    let rendered = ws.faults.rendered();
+    assert_eq!(rendered.len(), 2, "{rendered:?}");
+    for (n, values) in rendered.iter().enumerate() {
+        assert_eq!(
+            values.get("${resource:cpu}").map(String::as_str),
+            Some("2"),
+            "attempt {}: {values:?}",
+            n + 1
+        );
+    }
+    Ok(())
+}
+
+/// `--keep-failed-sandboxes` keeps the final attempt's sandbox only: a
+/// retried attempt's is still reclaimed (the next attempt finds it clean),
+/// and the kept one is the last attempt's.
+#[tokio::test]
+async fn keep_failed_sandboxes_keeps_only_the_final() -> anyhow::Result<()> {
+    let ws = Ws::configured(
+        &ok_target(FAST),
+        DriverFaults::new()
+            .plan([transport(), Fault::Plain])
+            .leave_file("left-by-an-attempt"),
+        |cfg| cfg.keep_failed_sandboxes = true,
+        |_| {},
+    )?;
+    let run = ws.run("//p:t").await;
+    assert_eq!(ws.faults.runs(), 2, "{:#}", run.err());
+    assert_eq!(
+        ws.faults.leftovers(),
+        [false, false],
+        "the retried attempt's sandbox was reclaimed despite the flag"
+    );
+    let sandbox = crate::failure_slot::sandbox_dir(&ws.engine, "p", "t");
+    assert!(
+        sandbox.join("left-by-an-attempt").exists(),
+        "the final attempt's sandbox is kept: {}",
+        sandbox.display()
+    );
+    let text = crate::failure_slot::render(&run.failures);
+    assert!(
+        text.contains(&format!("  sandbox: {} (kept)\n", sandbox.display())),
+        "the failure box says where: {text}"
+    );
+    assert_eq!(run.retried().outcome, "not_retryable");
     Ok(())
 }
