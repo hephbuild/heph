@@ -905,6 +905,11 @@ impl RunLog {
     /// unlinked with it, so no earlier attempt reaches the cache. `None`
     /// when the passing attempt wrote nothing. `file` is the finalized live
     /// file. Blocking.
+    ///
+    /// The copy is created under the state lock the guard's drop takes, and
+    /// not at all once the guard dropped: run on a blocking job that
+    /// outlives a cancelled caller, it would otherwise create the copy after
+    /// the guard's cleanup ran, and nothing would ever unlink it.
     pub(crate) fn passing_attempt(&self, file: &File) -> io::Result<Option<PathBuf>> {
         use std::io::{Read as _, Seek as _};
         let start = self.attempt_start();
@@ -915,12 +920,20 @@ impl RunLog {
         let mut copy = self.path.clone().into_os_string();
         copy.push(".attempt");
         let copy = PathBuf::from(copy);
-        let mut to = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&copy)?;
-        // Recorded first, so the guard unlinks a partial copy too.
-        self.state().attempt_copy = Some(copy.clone());
+        let mut to = {
+            let mut st = self.state();
+            if st.abandoned {
+                return Ok(None);
+            }
+            let to = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&copy)?;
+            // Recorded with the create, so the guard unlinks a partial copy
+            // too.
+            st.attempt_copy = Some(copy.clone());
+            to
+        };
         let mut from = file;
         from.seek(io::SeekFrom::Start(start))?;
         io::copy(&mut from.take(len - start), &mut to)?;
@@ -2102,6 +2115,24 @@ mod tests {
         drop(guard);
         assert!(!copy.exists(), "the guard unlinks the copy");
         assert!(!log.path().exists());
+    }
+
+    /// A copy asked for once the guard dropped (the run cancelled while its
+    /// blocking job waited) is never made: nothing would unlink it.
+    #[test]
+    fn passing_attempt_after_the_guard_dropped_leaves_no_copy() {
+        let (_home, logs) = logs();
+        let (log, guard) = logs.create();
+        log.write_chunk(Stream::Stdout, b"failed\n", None);
+        log.end_attempt("── attempt 1 of 2: other ──\n", None, &[]);
+        log.write_chunk(Stream::Stdout, b"passed\n", None);
+        let file = log.take_file().expect("file");
+        drop(guard);
+        let copy = log.passing_attempt(&file).expect("no error");
+        assert_eq!(copy, None);
+        let mut path = log.path().to_path_buf().into_os_string();
+        path.push(".attempt");
+        assert!(!PathBuf::from(path).exists(), "no copy left behind");
     }
 
     /// A run dropped while its log is imported: the guard unlinked the live
