@@ -143,6 +143,13 @@ fn check_https_hosts<'a>(
                 other.component
             );
         }
+        if claimed.rewrites.is_empty() {
+            anyhow::bail!(
+                "cache backend `{component}` claims the https host `{suffix}` with no rewrite, \
+                 so it claims no host under it; a rewrite's host pattern says which hosts are \
+                 the store's"
+            );
+        }
         for rule in &claimed.rewrites {
             if !https_host::valid_host_pattern(&rule.host) {
                 anyhow::bail!(
@@ -861,27 +868,28 @@ pub(crate) mod tests {
             "{msg}"
         );
 
-        // A claimed host no rule rewrites, or one with no path to rewrite:
-        // still refused, naming the backend's scheme.
-        for uri in ["https://store.example/c", "https://acct.store.example"] {
-            let err = build(&reg, uri).err().expect("still claimed");
-            let typed = err.downcast_ref::<CloudHostUri>().expect("typed");
-            assert_eq!(typed.rewrite, None, "{uri}");
-            assert!(
-                format!("{err:#}").contains("`blob://<bucket>/<path>`"),
-                "{err:#}"
-            );
-        }
+        // A store host with no path to rewrite: still refused, naming the
+        // backend's scheme.
+        let uri = "https://acct.store.example";
+        let err = build(&reg, uri).err().expect("still claimed");
+        let typed = err.downcast_ref::<CloudHostUri>().expect("typed");
+        assert_eq!(typed.rewrite, None, "{uri}");
+        assert!(
+            format!("{err:#}").contains("`blob://<bucket>/<path>`"),
+            "{err:#}"
+        );
     }
 
-    /// A host no backend claims, or a lookalike off the label boundary, is
-    /// an HTTP cache, as without the plugin.
+    /// A host no backend claims, a lookalike off the label boundary, or a
+    /// host under a claimed suffix that none of its patterns matches (the
+    /// provider's other services) is an HTTP cache, as without the plugin.
     #[test]
     fn an_unclaimed_host_is_an_http_cache() {
         let reg = registry(vec![("alpha", blob_backend())]);
         for uri in [
             "https://cache.example.com/repo",
             "https://acct.notstore.example/c/r",
+            "https://store.example/c",
         ] {
             let set = build(&reg, uri).unwrap_or_else(|e| panic!("{uri}: {e:#}"));
             assert_eq!(set.writable_backends().len(), 1, "{uri}");
@@ -895,7 +903,7 @@ pub(crate) mod tests {
         let narrow = claims(
             "deep",
             "eu.store.example",
-            vec![rewrite("*", "deep://{first}/{rest}", &[])],
+            vec![rewrite("**", "deep://{first}/{rest}", &[])],
         );
         for plugins in [
             vec![("alpha", blob_backend()), ("beta", Arc::clone(&narrow))],
@@ -923,7 +931,11 @@ pub(crate) mod tests {
         let err = reg
             .prepare(
                 "beta",
-                vec![claims("other", "store.example", Vec::new())],
+                vec![claims(
+                    "other",
+                    "store.example",
+                    vec![rewrite("*", "other://{first}", &[])],
+                )],
                 named("beta"),
             )
             .expect_err("duplicate suffix");
@@ -946,6 +958,10 @@ pub(crate) mod tests {
                 claims("blob", "store..example", Vec::new()),
             ),
             ("an empty suffix", claims("blob", "", Vec::new())),
+            (
+                "a suffix with no rewrite",
+                claims("blob", "store.example", Vec::new()),
+            ),
             (
                 "a malformed pattern",
                 claims(
@@ -1013,11 +1029,11 @@ pub(crate) mod tests {
                     https_hosts: vec![
                         HttpsHost {
                             suffix: "store.example".into(),
-                            rewrites: Vec::new(),
+                            rewrites: vec![rewrite("*", "blob://{first}", &[])],
                         },
                         HttpsHost {
                             suffix: "store.example".into(),
-                            rewrites: Vec::new(),
+                            rewrites: vec![rewrite("*", "blob://{first}", &[])],
                         },
                     ],
                 }),

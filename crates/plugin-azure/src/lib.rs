@@ -154,7 +154,7 @@ pub fn declaration() -> BackendDecl {
             .map(|suffix| HttpsHost {
                 suffix: (*suffix).to_owned(),
                 rewrites: vec![HostRewrite {
-                    host: "*".to_owned(),
+                    host: "**".to_owned(),
                     uri: HTTPS_REWRITE.to_owned(),
                     options: Default::default(),
                 }],

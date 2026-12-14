@@ -13,27 +13,38 @@ use std::collections::BTreeMap;
 
 /// An `https://` host suffix a backend claims, and how a URI on it is
 /// written on the backend's own scheme.
+///
+/// A host is claimed only when it falls under [`suffix`](Self::suffix)
+/// **and** one of the [`rewrites`](Self::rewrites)' host patterns matches
+/// it whole. Every other host under the suffix (another service of the same
+/// provider: an API gateway, a load balancer) is not the store's, and stays
+/// a plain HTTP cache. A suffix with no rewrite claims no host.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HttpsHost {
-    /// The host suffix claimed, lower case, matched on a label boundary:
-    /// `example.com` claims `example.com` and `a.example.com`, never
-    /// `anexample.com`. When two backends' suffixes both match, the longer
-    /// one claims the host.
+    /// The host suffix, lower case, matched on a label boundary:
+    /// `example.com` covers `example.com` and `a.example.com`, never
+    /// `anexample.com`. When two suffixes both claim a host, within a
+    /// backend or across backends, the longer one claims it.
     pub suffix: String,
-    /// How a URI on a claimed host is written, tried in order: the first
-    /// whose [`host`](HostRewrite::host) pattern matches the whole host
-    /// applies. When none does, the URI is still refused, naming only the
-    /// backend's first scheme.
+    /// The store's hosts under the suffix and how a URI on each is written,
+    /// tried in order: the first whose [`host`](HostRewrite::host) pattern
+    /// matches the whole host applies. When its `uri` cannot be rendered
+    /// (no path to take a bucket from), the URI is still refused, naming
+    /// only the backend's first scheme.
     pub rewrites: Vec<HostRewrite>,
 }
 
 /// One way of writing a claimed host's URI on the backend's scheme.
 ///
 /// [`host`](Self::host) is a pattern over the whole host: literal text,
-/// `*` for any run of characters (possibly empty), and `{name}` for a
-/// non-empty run captured as `name`. A capture takes as much as it can, so
-/// `{bucket}.s3.*` captures `a.b` from `a.b.s3.x.example.com`.
+/// `*` for a run within one label (possibly empty, never a `.`), `**` for
+/// any run of characters (possibly empty, across labels), and `{name}` for
+/// a non-empty run captured as `name` (across labels, so a dotted bucket
+/// stays whole). A capture takes as much as it can, so `{bucket}.st.**`
+/// captures `a.b` from `a.b.st.x.example.com`. `*` keeps a pattern to the
+/// shape it names: `st-*.example.com` matches `st-eu.example.com`, never
+/// `st-lb.eu.other.example.com`.
 ///
 /// [`uri`](Self::uri) and each [`options`](Self::options) value are
 /// templates over the captures and four placeholders:
@@ -85,13 +96,29 @@ pub fn host_under(host: &str, suffix: &str) -> bool {
             .is_some_and(|head| head.is_empty() || head.ends_with('.'))
 }
 
+impl HttpsHost {
+    /// The first rule whose pattern matches the whole of `host` (lower case,
+    /// unqualified), with its captures; `None` when this suffix does not
+    /// claim `host`.
+    fn rule_for<'a>(&'a self, host: &'a str) -> Option<(&'a HostRewrite, Vec<(&'a str, &'a str)>)> {
+        if !host_under(host, &self.suffix) {
+            return None;
+        }
+        self.rewrites
+            .iter()
+            .find_map(|r| Some((r, match_host(&r.host, host)?)))
+    }
+}
+
 impl BackendDecl {
     /// The longest of this backend's [`https_hosts`](Self::https_hosts)
-    /// suffixes that claims `host` (lower case), if any.
+    /// suffixes that claims `host` (lower case), if any: one the host falls
+    /// under and one of whose rewrites' patterns matches it.
     pub fn https_suffix(&self, host: &str) -> Option<&HttpsHost> {
+        let host = unqualified(host);
         self.https_hosts
             .iter()
-            .filter(|h| host_under(host, &h.suffix))
+            .filter(|h| h.rule_for(host).is_some())
             .max_by_key(|h| h.suffix.len())
     }
 
@@ -102,6 +129,7 @@ impl BackendDecl {
     pub fn claim_https(&self, host: &str, path: &str) -> Option<HostClaim> {
         let host = unqualified(host);
         let claimed = self.https_suffix(host)?;
+        let (rule, captures) = claimed.rule_for(host)?;
         let scheme = self.schemes.first()?.clone();
         let path = path.trim_start_matches('/');
         let (first, rest) = path.split_once('/').unwrap_or((path, ""));
@@ -110,13 +138,6 @@ impl BackendDecl {
             scheme,
             rewrite: None,
             options: BTreeMap::new(),
-        };
-        let Some((rule, captures)) = claimed
-            .rewrites
-            .iter()
-            .find_map(|r| Some((r, match_host(&r.host, host)?)))
-        else {
-            return Some(claim);
         };
         let vars = Vars {
             captures: &captures,
@@ -149,7 +170,7 @@ impl HostRewrite {
             .iter()
             .filter_map(|p| match p {
                 Piece::Capture(name) => Some((*name, "x")),
-                Piece::Literal(_) | Piece::Any => None,
+                Piece::Literal(_) | Piece::Label | Piece::Any => None,
             })
             .collect();
         let vars = Vars {
@@ -211,13 +232,16 @@ impl Vars<'_> {
 #[derive(Debug, PartialEq, Eq)]
 enum Piece<'a> {
     Literal(&'a str),
-    /// `*`: any run, possibly empty.
+    /// `*`: a run within one label, possibly empty.
+    Label,
+    /// `**`: any run, possibly empty.
     Any,
     /// `{name}`: a non-empty run, captured.
     Capture(&'a str),
 }
 
-/// `pattern` split into its pieces; `None` when a `{` is not closed.
+/// `pattern` split into its pieces; `None` when a `{` is not closed or a
+/// run of `*` is longer than two.
 fn pieces(pattern: &str) -> Option<Vec<Piece<'_>>> {
     let mut out = Vec::new();
     let mut rest = pattern;
@@ -228,8 +252,14 @@ fn pieces(pattern: &str) -> Option<Vec<Piece<'_>>> {
             rest = rest.get(next..)?;
             continue;
         }
-        if let Some(after) = rest.strip_prefix('*') {
+        if let Some(after) = rest.strip_prefix("**") {
+            if after.starts_with('*') {
+                return None;
+            }
             out.push(Piece::Any);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('*') {
+            out.push(Piece::Label);
             rest = after;
         } else {
             let close = rest.find('}')?;
@@ -240,8 +270,8 @@ fn pieces(pattern: &str) -> Option<Vec<Piece<'_>>> {
     Some(out)
 }
 
-/// Whether `pattern` is well formed: every `{` closed, every capture named
-/// with `[a-z_]+` and not a placeholder's name.
+/// Whether `pattern` is well formed: every `{` closed, no run of more than
+/// two `*`, every capture named with `[a-z_]+` and not a placeholder's name.
 pub fn valid_host_pattern(pattern: &str) -> bool {
     pieces(pattern).is_some_and(|ps| {
         ps.iter().all(|p| match p {
@@ -250,7 +280,7 @@ pub fn valid_host_pattern(pattern: &str) -> bool {
                     && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
                     && !["host", "path", "first", "rest"].contains(name)
             }
-            Piece::Literal(_) | Piece::Any => true,
+            Piece::Literal(_) | Piece::Label | Piece::Any => true,
         })
     })
 }
@@ -277,9 +307,14 @@ fn match_from<'a>(
         Piece::Literal(lit) => text
             .strip_prefix(lit)
             .is_some_and(|after| match_from(tail, after, captures)),
-        Piece::Any | Piece::Capture(_) => {
+        Piece::Label | Piece::Any | Piece::Capture(_) => {
             let min = usize::from(matches!(piece, Piece::Capture(_)));
-            for end in (min..=text.len()).rev() {
+            // `*` stops at the label's end; the others may cross a dot.
+            let max = match piece {
+                Piece::Label => text.find('.').unwrap_or(text.len()),
+                _ => text.len(),
+            };
+            for end in (min..=max).rev() {
                 let (Some(run), Some(after)) = (text.get(..end), text.get(end..)) else {
                     continue;
                 };
@@ -325,14 +360,14 @@ mod tests {
             HttpsHost {
                 suffix: "store.example".into(),
                 rewrites: vec![
-                    rewrite("api*.store.example", "blob://{first}/{rest}", &[]),
-                    rewrite("{bucket}.api.*", "blob://{bucket}/{path}", &[]),
+                    rewrite("api.**", "blob://{first}/{rest}", &[]),
+                    rewrite("{bucket}.api.**", "blob://{bucket}/{path}", &[]),
                 ],
             },
             HttpsHost {
                 suffix: "compat.example".into(),
                 rewrites: vec![rewrite(
-                    "*",
+                    "**",
                     "blob://{first}/{rest}",
                     &[("endpoint", "https://{host}")],
                 )],
@@ -384,9 +419,21 @@ mod tests {
         assert_eq!(c.rewrite.as_deref(), Some("blob://my.bkt/p/q"));
         let c = d.claim_https("bkt.api.store.example", "").unwrap();
         assert_eq!(c.rewrite.as_deref(), Some("blob://bkt"));
-        // Claimed, no rule matches.
-        let c = d.claim_https("other.store.example", "/b/k").unwrap();
-        assert_eq!((c.rewrite, c.options.len()), (None, 0));
+    }
+
+    /// A host under a suffix that none of its rewrites' patterns matches is
+    /// not the store's: it is not claimed, so it stays a plain HTTP cache.
+    #[test]
+    fn a_host_no_pattern_matches_is_not_claimed() {
+        let d = fixture();
+        assert_eq!(d.claim_https("other.store.example", "/b/k"), None);
+        assert_eq!(d.claim_https("store.example", "/b/k"), None);
+        assert_eq!(d.https_suffix("other.store.example."), None);
+        let none = decl(vec![HttpsHost {
+            suffix: "store.example".into(),
+            rewrites: vec![],
+        }]);
+        assert_eq!(none.claim_https("api.store.example", "/b"), None);
     }
 
     #[test]
@@ -409,22 +456,29 @@ mod tests {
         let d = decl(vec![
             HttpsHost {
                 suffix: "example".into(),
-                rewrites: vec![],
+                rewrites: vec![rewrite("**", "blobx://{first}", &[])],
             },
             HttpsHost {
                 suffix: "deep.example".into(),
-                rewrites: vec![rewrite("*", "blob://{first}", &[])],
+                rewrites: vec![rewrite("a.**", "blob://{first}", &[])],
             },
         ]);
         let c = d.claim_https("a.deep.example", "/b").unwrap();
         assert_eq!(c.suffix, "deep.example");
         assert_eq!(c.rewrite.as_deref(), Some("blob://b"));
+        // The longer suffix does not claim what its patterns do not match;
+        // the shorter one still does.
+        let c = d.claim_https("b.deep.example", "/b").unwrap();
+        assert_eq!(c.suffix, "example");
+        assert_eq!(c.rewrite.as_deref(), Some("blobx://b"));
     }
 
     #[test]
     fn patterns_are_checked() {
         assert!(valid_host_pattern("{bucket}.s-*.example"));
         assert!(valid_host_pattern("*"));
+        assert!(valid_host_pattern("**"));
+        assert!(!valid_host_pattern("***.example"));
         assert!(!valid_host_pattern("{bucket.example"));
         assert!(!valid_host_pattern("{}.example"));
         assert!(!valid_host_pattern("{Bucket}.example"));
@@ -437,6 +491,24 @@ mod tests {
             Some(vec![("b", "1-2"), ("c", "3")])
         );
         assert_eq!(match_host("a", "ab"), None);
+    }
+
+    /// `*` stays within one label; `**` and a capture cross dots.
+    #[test]
+    fn a_single_star_never_crosses_a_label() {
+        assert_eq!(match_host("st-*.example", "st-eu-1.example"), Some(vec![]));
+        assert_eq!(match_host("st-*.example", "st-.example"), Some(vec![]));
+        assert_eq!(match_host("st-*.example", "st-lb-1.eu.lb.example"), None);
+        assert_eq!(match_host("*", "a.b"), None);
+        assert_eq!(match_host("*", "ab"), Some(vec![]));
+        assert_eq!(match_host("**", "a.b"), Some(vec![]));
+        assert_eq!(match_host("a.*.c", "a.b.c"), Some(vec![]));
+        assert_eq!(match_host("a.*.c", "a.b.x.c"), None);
+        assert_eq!(match_host("a.**.c", "a.b.x.c"), Some(vec![]));
+        assert_eq!(
+            match_host("{bucket}.st.**", "my.b.st.eu.example"),
+            Some(vec![("bucket", "my.b")])
+        );
     }
 
     #[test]

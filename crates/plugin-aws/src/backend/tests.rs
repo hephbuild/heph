@@ -110,6 +110,24 @@ fn its_https_hosts_rewrite_onto_s3() {
             Some("s3://bucket/x"),
             None,
         ),
+        (
+            "s3-external-1.amazonaws.com",
+            "/bucket/x",
+            Some("s3://bucket/x"),
+            None,
+        ),
+        (
+            "s3-fips.dualstack.us-east-1.amazonaws.com",
+            "/bucket/x",
+            Some("s3://bucket/x"),
+            None,
+        ),
+        (
+            "s3.dualstack.eu-west-1.amazonaws.com",
+            "/bucket/x",
+            Some("s3://bucket/x"),
+            None,
+        ),
         // A fully qualified host (trailing dot) is the same host.
         (
             "s3cache.s3.amazonaws.com.",
@@ -117,8 +135,8 @@ fn its_https_hosts_rewrite_onto_s3() {
             Some("s3://s3cache/x"),
             None,
         ),
-        // Not a bucket host: nothing to rewrite onto, still claimed.
-        ("api.execute-api.amazonaws.com", "/p", None, None),
+        // An S3 host with no bucket in the path: nothing to rewrite onto,
+        // still claimed.
         ("s3.amazonaws.com", "/", None, None),
         (
             "acct.r2.cloudflarestorage.com",
@@ -135,6 +153,30 @@ fn its_https_hosts_rewrite_onto_s3() {
     }
     assert_eq!(decl.claim_https("notamazonaws.com", "/b"), None);
     assert_eq!(decl.claim_https("example.com", "/b"), None);
+}
+
+/// Every other `amazonaws.com` host is another AWS service, not S3: it is
+/// not claimed, so it stays a plain HTTP cache.
+#[test]
+fn its_https_claim_leaves_other_aws_hosts_alone() {
+    let decl = S3Backend.declaration();
+    for host in [
+        // API Gateway, regional and with an id starting `s3`.
+        "abc123defg.execute-api.us-east-1.amazonaws.com",
+        "s3x7k2abcd.execute-api.eu-west-1.amazonaws.com",
+        "api.execute-api.amazonaws.com",
+        // An application load balancer, one named like S3's legacy
+        // dash-region host included.
+        "my-alb-1234567890.us-east-1.elb.amazonaws.com",
+        "internal-cache-1234567890.eu-west-1.elb.amazonaws.com",
+        "s3-cache-1234567890.us-east-1.elb.amazonaws.com",
+        "s3-fips-1234567890.us-east-1.elb.amazonaws.com",
+        // A non-S3 regional service.
+        "sqs.us-east-1.amazonaws.com",
+        "amazonaws.com",
+    ] {
+        assert_eq!(decl.claim_https(host, "/bucket/k"), None, "{host}");
+    }
 }
 
 /// An option outside `endpoint`/`region` is refused, naming it: dropped, it

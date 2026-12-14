@@ -495,12 +495,18 @@ it unsigned), and the error gives the `s3://` form:
 
 | Written as | Write it as |
 |---|---|
-| `https://s3.<region>.amazonaws.com/<bucket>/<path>` (path style) | `s3://<bucket>/<path>` |
+| `https://s3.<region>.amazonaws.com/<bucket>/<path>`, `https://s3-<region>.amazonaws.com/<bucket>/<path>`, `https://s3-fips.<region>.amazonaws.com/<bucket>/<path>` (path style) | `s3://<bucket>/<path>` |
 | `https://<bucket>.s3.<region>.amazonaws.com/<path>`, `https://<bucket>.s3-<region>.amazonaws.com/<path>` (virtual-hosted) | `s3://<bucket>/<path>` |
-| any other `*.amazonaws.com` host | refused, with `s3://<bucket>/<path>` as the shape to use |
+| an S3 host with no bucket in the path (`https://s3.amazonaws.com/`) | refused, with `s3://<bucket>/<path>` as the shape to use |
 | `https://<account>.r2.cloudflarestorage.com/<bucket>/<path>` | `s3://<bucket>/<path>` with `endpoint: https://<account>.r2.cloudflarestorage.com` |
 
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
+
+Only S3's hosts are claimed. Any other `amazonaws.com` host, such as an API
+Gateway (`*.execute-api.<region>.amazonaws.com`) or a load balancer
+(`*.elb.amazonaws.com`) serving a cache, is another AWS service and stays a
+plain HTTP cache, even a load balancer whose name starts with `s3-`.
+<!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::another_service_under_a_claimed_suffix_stays_an_http_cache -->
 
 The rewrite keeps the bucket and the path, not the region: add `region:`.
 Without the plugin configured, such a URI is a plain HTTP cache, as any

@@ -384,14 +384,8 @@ async fn a_cloud_store_host_behind_https_is_refused_by_its_plugin() {
             Some("s3://bucket/prefix"),
             &[],
         ),
-        // Not a bucket host: nothing to rewrite onto, still refused.
-        (
-            "https://api.execute-api.amazonaws.com/p",
-            "aws.s3",
-            "s3",
-            None,
-            &[],
-        ),
+        // An S3 host with no bucket: nothing to rewrite onto, still refused.
+        ("https://s3.amazonaws.com/", "aws.s3", "s3", None, &[]),
         (
             "https://acct.r2.cloudflarestorage.com/bucket/repo",
             "aws.s3",
@@ -475,4 +469,23 @@ async fn the_gcs_host_behind_https_stays_an_http_cache() {
     .expect("engine");
     bare.finish_remote_caches(heph::engine::MissingBackend::Fail)
         .expect("no plugin claims the host: a plain HTTP cache");
+}
+
+/// A host under a claimed suffix that is not the store's (another AWS
+/// service: an API gateway, a load balancer, a regional API) is a plain HTTP
+/// cache with the cloud plugins configured.
+#[tokio::test]
+async fn another_service_under_a_claimed_suffix_stays_an_http_cache() {
+    let root = tempfile::tempdir().expect("root");
+    for uri in [
+        "https://abc123defg.execute-api.us-east-1.amazonaws.com/prod/cache",
+        "https://my-alb-1234567890.us-east-1.elb.amazonaws.com/cache",
+        "https://s3-cache-1234567890.us-east-1.elb.amazonaws.com/cache",
+        "https://sqs.us-east-1.amazonaws.com/cache",
+    ] {
+        let e = engine_with_cloud_plugins(root.path(), uri);
+        e.finish_remote_caches(heph::engine::MissingBackend::Fail)
+            .unwrap_or_else(|err| panic!("{uri}: an HTTP cache: {err:#}"));
+        assert!(!e.remote_caches().is_empty(), "{uri}");
+    }
 }
