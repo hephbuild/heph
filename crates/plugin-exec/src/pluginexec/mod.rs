@@ -3241,8 +3241,11 @@ impl Driver {
         // nothing it started is still running: the same confirmation a
         // `retry_on_log` match needs, so the same witness gives it, and a
         // run it cannot confirm is marked `StillRunning`. A real
-        // cancellation is never retried and ignores the mark. A `--shell`
-        // is never retried either, and is the user's to end.
+        // cancellation (Ctrl-C, `--fail-fast`) is never retried and would
+        // ignore the mark, so it skips the check: waiting up to the agent's
+        // report there only delays the stop. The token tells them apart, its
+        // first cancel deciding. A `--shell` is never retried either, and is
+        // the user's to end.
         if ctoken.is_cancelled() {
             let log = if writes_log {
                 log_response(&output_log_path)
@@ -3252,7 +3255,7 @@ impl Driver {
                 vec![]
             };
             let mut cancelled = anyhow::anyhow!("cancelled");
-            if !shell {
+            if !shell && ctoken.timed_out() {
                 let witness = GroupWitness::of(def.runner.is_some(), &spawned_as);
                 // The agent's client was killed after its grace, while the
                 // agent may still be giving the target its own and then

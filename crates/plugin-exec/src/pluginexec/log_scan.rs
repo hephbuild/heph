@@ -57,7 +57,10 @@ impl LogPatterns {
         self.sources.get(index).map_or("", String::as_str)
     }
 
-    /// The lowest index of a pattern matching `line`.
+    /// The lowest index of a pattern matching `line`. Every line takes one
+    /// `is_match` pass of the whole set, whatever the pattern count; the
+    /// overlapping `matches` pass that names the index runs on a matching
+    /// line only, which ends the scan, so at most once per run.
     fn first_match(&self, line: &[u8]) -> Option<usize> {
         if !self.set.is_match(line) {
             return None;

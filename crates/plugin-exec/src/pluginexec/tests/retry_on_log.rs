@@ -397,6 +397,18 @@ async fn stopped_run(
     under: Under,
     started: &std::path::Path,
 ) -> anyhow::Error {
+    stopped_run_by(script, request_id, under, started, true).await
+}
+
+/// [`stopped_run`], stopped as timed out or, with `timed_out` false, as a
+/// user's Ctrl-C or `--fail-fast` stops it.
+async fn stopped_run_by(
+    script: &str,
+    request_id: &'static str,
+    under: Under,
+    started: &std::path::Path,
+    timed_out: bool,
+) -> anyhow::Error {
     let mut config = HashMap::from([("run".to_string(), strs(&["/bin/sh", "-c", script]))]);
     let agent_socket = match under {
         Under::Nothing => None,
@@ -420,7 +432,11 @@ async fn stopped_run(
         while !started.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        ctoken.cancel();
+        if timed_out {
+            ctoken.cancel_timed_out();
+        } else {
+            ctoken.cancel();
+        }
     }));
     let (result, _root) = run_def_until(&def, RunStdio::Captured, request_id, &ctoken).await;
     stopper.abort();
@@ -515,5 +531,31 @@ async fn a_stopped_run_under_an_agent_is_confirmed_by_its_report() {
         mark.detail.contains("agent did not confirm"),
         "{}",
         mark.detail
+    );
+}
+
+/// A user's stop (Ctrl-C, `--fail-fast`) is never retried, so it does not
+/// wait for the agent's report: a silent agent, which a timeout waits on for
+/// the whole report window and then marks `StillRunning`, leaves a plain stop
+/// unmarked and prompt.
+#[tokio::test]
+async fn a_plain_stop_under_an_agent_does_not_wait_for_its_report() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let started = root.path().join("started");
+    let began = std::time::Instant::now();
+    let err = stopped_run_by(
+        &format!(": > '{}'; sleep 300", started.display()),
+        "stopped-agent-plain",
+        Under::Agent(root.path().join("a.sock")),
+        &started,
+        false,
+    )
+    .await;
+    assert!(hplugin::error::still_running(&err).is_none(), "{err:#}");
+    let report_window = proc_exec::CANCEL_GRACE + LEFTOVER_KILL_WITHIN + AGENT_REPORT_SLACK;
+    assert!(
+        began.elapsed() < report_window,
+        "a plain stop took {:?}, the agent's whole report window is {report_window:?}",
+        began.elapsed()
     );
 }
