@@ -295,7 +295,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
             literal_ty(),
             "A fixed value in a `file` or `exec` source's `fields`, inserted as written \
              rather than read from the source's output: `fields = {\"token\": \"Token\", \
-             \"username\": heph.auth.literal(\"AWS\")}`. Not material: it is not \
+             \"username\": heph.auth.literal(\"deploy\")}`. Not material: it is not \
              redacted, and it is part of the resolution key.",
             |args| {
                 let value = match args.positional.first() {
@@ -314,8 +314,8 @@ pub fn definitions() -> Vec<PluginFnDef> {
             vec![Param::required("names", strs())],
             vec![],
             "A source reading host environment variables. Probes that each is set. \
-             Yields one material field per name, lowercased: `env([\"GITHUB_TOKEN\"])` \
-             yields `${github_token}`.",
+             Yields one material field per name, lowercased: `env([\"API_TOKEN\"])` \
+             yields `${api_token}`.",
             |args| {
                 let names = positional_strings(args, "env", "`names`")?;
                 let mut out = HashMap::from([
@@ -382,8 +382,8 @@ pub fn definitions() -> Vec<PluginFnDef> {
              acquiring from it fails, and `--force` runs them regardless. `env` sets \
              variables for the command and its `login` — the command's environment, \
              not a presentation — and `${workspace}` in a value is the workspace \
-             root, so `env = {\"AWS_CONFIG_FILE\": \"${workspace}/aws/config\"}` points \
-             the CLI at a config the repository commits. `PATH` is refused: the probe \
+             root, so `env = {\"TOOL_CONFIG\": \"${workspace}/tool/config\"}` points \
+             the tool at a config the repository commits. `PATH` is refused: the probe \
              looks the program up on this host's. `timeout` (default `5m`) stops a \
              command that has not exited by then and fails the source with \
              \"`<program>` timed out after <timeout>\"; it reaches no key. A command \
@@ -421,8 +421,8 @@ pub fn definitions() -> Vec<PluginFnDef> {
              copied into the credential store. Probes that every path exists. Each is \
              reachable as `${file:<name>}`. `env` is a shorthand for the presentation, \
              which is what a passthrough almost always needs: \
-             `passthrough(paths = {\"config\": \"~/.config/gcloud\"}, env = \
-             {\"CLOUDSDK_CONFIG\": \"${file:config}\"})`. No product names: the author \
+             `passthrough(paths = {\"config\": \"~/.config/tool\"}, env = \
+             {\"TOOL_CONFIG\": \"${file:config}\"})`. No product names: the author \
              says which path.",
             |args| {
                 let Some(paths) = args
