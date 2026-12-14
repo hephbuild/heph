@@ -68,7 +68,16 @@ fn the_check_needs_an_audience() {
     );
     let claims = testing::check(&Gcp, serde_json::json!({"audience": "aud"}), &[], &[])
         .expect("an audience");
-    assert!(claims.is_empty());
+    // Whatever the audience: a process has one application default
+    // credential, so every presentation claims the same key.
+    let other = testing::check(&Gcp, serde_json::json!({"audience": "other"}), &[], &[])
+        .expect("an audience");
+    assert_eq!(claims, [adc_claim()]);
+    assert_eq!(claims, other);
+    // A template naming the ADC itself claims it too.
+    let env_claim = Gcp.declaration().env_claim.expect("an env claim");
+    assert_eq!(env_claim.claim, Some(adc_claim()));
+    assert_eq!(env_claim.names, GCP_ADC_ENV);
 }
 
 /// What the auth plugin's helper derive used to refuse for gcp: an unknown

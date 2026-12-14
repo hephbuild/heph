@@ -10,7 +10,7 @@ use hplugin::credential::kit::{
     shell_join, strings,
 };
 use hplugin::credential::{
-    CheckRequest, Claim, CredentialPresenter, PresentRequest, PresenterDecl, Rendered,
+    CheckRequest, Claim, CredentialPresenter, EnvClaim, PresentRequest, PresenterDecl, Rendered,
     RespondRequest,
 };
 use std::collections::BTreeMap;
@@ -50,6 +50,26 @@ struct GcpConfig {
     impersonate: Option<String>,
 }
 
+/// The variables that name a process's one application default credential.
+const GCP_ADC_ENV: &[&str] = &[
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+];
+
+/// The claim every presentation of an application default credential
+/// makes: a process has one, so two credentials of one consumer cannot both
+/// be it, and there is nothing to merge them into.
+fn adc_claim() -> Claim {
+    Claim {
+        key: "adc".to_string(),
+        label: "the Google application default credential".to_string(),
+        clash: "both present the Google application default credential \
+                (GOOGLE_APPLICATION_CREDENTIALS), and a process has one — split the target, or \
+                drop one of them"
+            .to_string(),
+    }
+}
+
 /// GCP executable-sourced external-account credentials.
 #[derive(Debug)]
 pub struct Gcp;
@@ -70,12 +90,22 @@ impl CredentialPresenter for Gcp {
             accepts: vec![accepts("token", GCP_TOKEN, true)],
             responds: true,
             content_selectors: strings(GCP_CONTENT_SELECTORS),
+            // A template presentation naming the ADC document itself
+            // (`heph.gcp.workload_identity`) is the same one credential.
+            env_claim: Some(EnvClaim {
+                names: strings(GCP_ADC_ENV),
+                claim: Some(adc_claim()),
+                why: "it names the process's one application default credential, which the \
+                      `gcp` helper's document is too"
+                    .to_string(),
+            }),
             ..PresenterDecl::default()
         }
     }
 
     /// The document names the pool provider the token is presented for, so
-    /// a presentation without one cannot be rendered.
+    /// a presentation without one cannot be rendered. It claims the
+    /// application default credential ([`adc_claim`]).
     fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: GcpConfig = decode_config(PLUGIN, &req.config)?;
         no_deferred(PLUGIN, &req.config, &[])?;
@@ -85,7 +115,7 @@ impl CredentialPresenter for Gcp {
                  provider this token is presented for"
             );
         }
-        Ok(Vec::new())
+        Ok(vec![adc_claim()])
     }
 
     fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
