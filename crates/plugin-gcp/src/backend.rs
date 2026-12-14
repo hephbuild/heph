@@ -29,7 +29,7 @@ use cache_objstore::object_store::path::Path as ObjPath;
 use cache_objstore::object_store::{self, CredentialProvider};
 use cache_objstore::{
     AuthError, NegotiatingConnector, ObjStoreBackend, SchemeEnv, build_auth_classified, config_on,
-    env_prefixes, material_error, reject_endpoint_and_region, retry_config,
+    env_prefixes, material_error, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, OpenRequest, Opened,
@@ -78,6 +78,10 @@ impl CacheBackendFactory for GcsBackend {
             accepts: vec!["bearer".to_owned()],
             env_namespace: GCS_ENV_PREFIX.to_owned(),
             kind_label: "gcs".to_owned(),
+            // None: `https://storage.googleapis.com/<bucket>/…` has always
+            // been a plain HTTP cache (a public bucket read unsigned), and
+            // claiming the host would refuse a config that works today.
+            https_hosts: Vec::new(),
         }
     }
 
@@ -142,7 +146,9 @@ fn open_gcs(
 ) -> anyhow::Result<(ObjStoreBackend, Option<&'static str>)> {
     let uri = req.uri.as_str();
     let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
-    reject_endpoint_and_region(req)?;
+    // No cache option: `endpoint` or `region` would point the cache
+    // somewhere its config does not say.
+    req.take_only_options(&[])?;
     let prefixes = env_prefixes(req, GCS_ENV_PREFIX);
     let genv = SchemeEnv::split::<GoogleConfigKey>(&prefixes, req.env.iter().cloned())?;
     // Ambient: what object_store's own `from_env` reads, from the handed

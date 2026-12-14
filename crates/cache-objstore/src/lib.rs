@@ -20,7 +20,7 @@
 //! - [`SchemeEnv`]: how a store's environment is split between heph's own
 //!   namespaces and the ambient one.
 //! - What every backend plugin builds the same way: [`env_prefixes`],
-//!   [`reject_endpoint_and_region`], [`material_error`] and
+//!   [`material_error`] and
 //!   [`build_auth_classified`].
 //!
 //! `object_store` is re-exported so a backend builds its store against the same
@@ -43,10 +43,7 @@ pub use client::{
 };
 pub use env::SchemeEnv;
 pub use object_store;
-pub use plugin_support::{
-    ClassifiedBuilder, build_auth_classified, env_prefixes, material_error,
-    reject_endpoint_and_region,
-};
+pub use plugin_support::{ClassifiedBuilder, build_auth_classified, env_prefixes, material_error};
 
 #[cfg(test)]
 mod tests;

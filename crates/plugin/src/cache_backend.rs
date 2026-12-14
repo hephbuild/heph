@@ -18,12 +18,16 @@
 //! [`BackendContext::material`], and goes back on the op's failure unchanged.
 //! The kind is typed end to end, never inferred from an error's text.
 
+pub mod https_host;
 pub mod wire;
+
+pub use https_host::{HostClaim, HostRewrite, HttpsHost};
 
 use crate::credential::Material;
 #[cfg(doc)]
 use crate::credential::source::MaterialKindDecl;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -42,6 +46,10 @@ pub struct BackendDecl {
     pub env_namespace: String,
     /// Its label in telemetry and diagnostics (`s3`).
     pub kind_label: String,
+    /// The `https://` hosts its store answers on. The host refuses an
+    /// `https://` cache on one of them, which a plain HTTP cache would reach
+    /// unsigned, and names the URI on this backend's scheme instead.
+    pub https_hosts: Vec<HttpsHost>,
 }
 
 /// One configured cache, as the host opens it. A missing field reads as its
@@ -53,9 +61,11 @@ pub struct OpenRequest {
     pub uri: String,
     /// The most requests in flight at once.
     pub concurrency: usize,
-    /// A service to talk to instead of the vendor's default.
-    pub endpoint: Option<String>,
-    pub region: Option<String>,
+    /// The cache's backend settings, by key, as `.hephconfig` wrote them
+    /// (`caches.<name>.endpoint` is the option `endpoint`). Opaque to the
+    /// host: the backend parses them, and refuses a key it does not take
+    /// ([`OpenRequest::take_only_options`]).
+    pub options: BTreeMap<String, String>,
     /// This cache's own environment namespace (`HEPH_CACHE_<NAME>_`).
     pub cache_env_prefix: String,
     /// The environment the backend reads, handed by the host: a plugin reads
@@ -73,8 +83,7 @@ impl std::fmt::Debug for OpenRequest {
         f.debug_struct("OpenRequest")
             .field("uri", &self.uri)
             .field("concurrency", &self.concurrency)
-            .field("endpoint", &self.endpoint)
-            .field("region", &self.region)
+            .field("options", &self.options)
             .field("cache_env_prefix", &self.cache_env_prefix)
             .field(
                 "env",
@@ -82,6 +91,33 @@ impl std::fmt::Debug for OpenRequest {
             )
             .field("credentialed", &self.credentialed)
             .finish()
+    }
+}
+
+impl OpenRequest {
+    /// The option `key`, when the cache sets it.
+    pub fn option(&self, key: &str) -> Option<&str> {
+        self.options.get(key).map(String::as_str)
+    }
+
+    /// Refuse an option outside `known`, naming it. Silently dropping one
+    /// would leave a cache pointed somewhere else than its config says, with
+    /// nothing in the output saying so.
+    pub fn take_only_options(&self, known: &[&str]) -> anyhow::Result<()> {
+        let Some(key) = self.options.keys().find(|k| !known.contains(&k.as_str())) else {
+            return Ok(());
+        };
+        if known.is_empty() {
+            anyhow::bail!(
+                "`{key}` is not a setting of the backend that serves {}: it takes none",
+                self.uri
+            )
+        }
+        anyhow::bail!(
+            "`{key}` is not a setting of the backend that serves {}: it takes `{}`",
+            self.uri,
+            known.join("`, `")
+        )
     }
 }
 
@@ -288,6 +324,34 @@ mod tests {
             .expect("the marker is a typed link");
         assert_eq!(marker.kind(), FailureKind::Auth);
         assert_eq!(format!("{:#}", marker.inner()), "refreshing: token expired");
+    }
+
+    #[test]
+    fn an_option_the_backend_does_not_take_is_refused_by_name() {
+        let req = |keys: &[&str]| OpenRequest {
+            uri: "blob://b/p".to_owned(),
+            options: keys
+                .iter()
+                .map(|k| ((*k).to_owned(), "v".to_owned()))
+                .collect(),
+            ..OpenRequest::default()
+        };
+        req(&[]).take_only_options(&[]).expect("none set");
+        req(&["endpoint"])
+            .take_only_options(&["endpoint", "region"])
+            .expect("known");
+        let err = req(&["endpoint", "zone"])
+            .take_only_options(&["endpoint"])
+            .expect_err("zone refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("`zone`") && msg.contains("blob://b/p"),
+            "{msg}"
+        );
+        assert!(msg.contains("takes `endpoint`"), "{msg}");
+        let err = req(&["region"]).take_only_options(&[]).expect_err("none");
+        assert!(err.to_string().contains("it takes none"), "{err}");
+        assert_eq!(req(&["endpoint"]).option("endpoint"), Some("v"));
     }
 
     #[test]

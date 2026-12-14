@@ -257,7 +257,15 @@ skipped in silence.
   `open`'s request (`OpenRequest`) carries the host's whole process
   environment in `env`, its non-UTF-8 pairs left out: a backend reads no
   environment of its own, so whatever secrets the host's environment holds
-  reach every backend plugin it opens. Every request and reply struct
+  reach every backend plugin it opens. Its `options` is an opaque
+  string map of the cache's backend settings (`.hephconfig`'s `endpoint`
+  and `region` reach it as the options `endpoint` and `region`); a backend
+  refuses a key it does not know. The declaration (`BackendDecl`) carries
+  `https_hosts`: the host suffixes the backend's store answers on behind
+  `https://`, each with rewrite rules (a host pattern, a URI template on
+  one of the backend's schemes, option templates), so the host refuses a
+  plain HTTP cache on such a host with the URI the backend writes it as.
+  Every request and reply struct
   (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
   as its default, so a field added in a patch decodes at both ends.
   Requests are serde-JSON of `hplugin::cache_backend::wire`; replies a

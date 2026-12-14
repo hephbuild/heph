@@ -342,8 +342,8 @@ fn sweep_clock(dir: &Path) -> Option<std::time::SystemTime> {
 
 /// One cache entry from `caches:` — name plus URI, permissions, and request cap.
 ///
-/// Credentials are not part of it: they come from the environment — the ambient
-/// cloud variables, heph's per-kind `HEPH_S3_*` namespace, or this cache's own
+/// Credentials are not part of it: they come from the cache's `credential`, or
+/// the environment — the backend's own namespace, or this cache's own
 /// `HEPH_CACHE_<NAME>_*` namespace, which is why `name` is load-bearing beyond
 /// diagnostics.
 /// Plain data so it can live in [`crate::engine::Config`] (Clone/Debug/PartialEq).
@@ -355,10 +355,11 @@ pub struct RemoteCacheDef {
     pub write: bool,
     /// Max in-flight requests to this cache (object_store `LimitStore`).
     pub concurrency: usize,
-    /// Base URL of an S3-compatible service to talk to instead of AWS. `s3://`
-    /// caches only — see [`StoreOptions`].
+    /// `caches.<name>.endpoint`: passed to the plugin's backend as the
+    /// option `endpoint` ([`Self::backend_options`]). Core's own schemes
+    /// take none — see [`StoreOptions`].
     pub endpoint: Option<String>,
-    /// Region to sign S3 requests for. `s3://` caches only.
+    /// `caches.<name>.region`: as `endpoint`, the option `region`.
     pub region: Option<String>,
     /// The credential whose material signs this cache's requests, in place of
     /// the environment. Fetched lazily at the cache's first remote lookup; see
@@ -367,6 +368,16 @@ pub struct RemoteCacheDef {
 }
 
 impl RemoteCacheDef {
+    /// The options a plugin backend gets, by key: each of the cache's
+    /// backend settings that is set, under its `.hephconfig` key. Opaque to
+    /// core; the backend parses them and refuses a key it does not take.
+    pub fn backend_options(&self) -> std::collections::BTreeMap<String, String> {
+        [("endpoint", &self.endpoint), ("region", &self.region)]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_owned(), value.clone()?)))
+            .collect()
+    }
+
     /// Coarse kind of core's own backend for the URI scheme — `http`, `file`,
     /// `memory`, or `other` for a scheme core does not serve (a plugin
     /// backend's kind is its declaration's `kind_label`; see
@@ -1253,8 +1264,7 @@ impl RemoteCacheSet {
                         hplugin::cache_backend::OpenRequest {
                             uri: def.uri.clone(),
                             concurrency: def.concurrency,
-                            endpoint: def.endpoint.clone(),
-                            region: def.region.clone(),
+                            options: def.backend_options(),
                             cache_env_prefix,
                             // A plugin reads no process environment of its
                             // own: the host hands it the whole of it, so a
@@ -1291,6 +1301,14 @@ impl RemoteCacheSet {
                     }
                 }
                 None => {}
+            }
+            // An `https://` host a plugin's store answers on would be read
+            // unsigned: refused, with the URI that plugin writes it as.
+            if let Ok(url) = url::Url::parse(&def.uri)
+                && let Some(refused) = backends.claim_https(&def.uri, &url)
+            {
+                return Err(anyhow::Error::new(refused))
+                    .with_context(|| format!("configure remote cache `{}`", def.name));
             }
             // Core's own backend: `http(s)://` signs with a bearer token or a
             // username and password, `file://` and `memory://` with nothing.

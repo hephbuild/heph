@@ -5,12 +5,17 @@
 //! ([`CORE_SCHEMES`]) and refuses a plugin that claims one. The engine knows no
 //! backend by name: a scheme no plugin declares is [`MissingCacheBackend`] at
 //! startup (D23), whatever the scheme is.
+//!
+//! A backend also declares the `https://` hosts its store answers on (G9);
+//! an `https://` cache on one of them is refused as [`CloudHostUri`], with
+//! the URI the backend writes it as. The engine knows no such host itself:
+//! with the plugin absent, the URI is a plain HTTP cache.
 
 use crate::engine::{RemoteCacheDef, RemoteCacheSet};
 use anyhow::Context;
-use hplugin::cache_backend::{BackendDecl, CacheBackendFactory};
+use hplugin::cache_backend::{BackendDecl, CacheBackendFactory, https_host};
 use hplugin::credential::source::MaterialKindDecl;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -42,6 +47,125 @@ impl std::fmt::Debug for RegisteredBackend {
 #[derive(Debug, Default)]
 pub(crate) struct BackendRegistry {
     by_scheme: HashMap<String, Arc<RegisteredBackend>>,
+    /// The backends that claim an `https://` host, for [`Self::claim_https`].
+    claiming: Vec<Arc<RegisteredBackend>>,
+}
+
+/// A cache URI on `https://` whose host a registered backend claims
+/// ([`BackendDecl::https_hosts`]): read as a plain HTTP cache it would reach
+/// that backend's store unsigned, so it is refused, with the URI the backend
+/// writes it as. Typed so a caller can tell it from a URI that does not
+/// parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudHostUri {
+    /// The cache URI as written.
+    pub uri: String,
+    /// The backend component that claims the host (`<plugin>.<local>`).
+    pub component: String,
+    /// The backend's scheme the URI belongs on, without `://`.
+    pub scheme: String,
+    /// The cache URI on [`scheme`](Self::scheme), when the URI says enough
+    /// to write it.
+    pub rewrite: Option<String>,
+    /// The cache options the rewrite needs, as `.hephconfig` keys.
+    pub options: BTreeMap<String, String>,
+}
+
+impl std::fmt::Display for CloudHostUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "remote cache uri {} is a cloud object store's own host over https://, which a \
+             plain HTTP cache would reach without signing: write it as ",
+            self.uri
+        )?;
+        match &self.rewrite {
+            Some(rewrite) => write!(f, "`{rewrite}`")?,
+            None => write!(f, "`{}://<bucket>/<path>`", self.scheme)?,
+        }
+        for (i, (key, value)) in self.options.iter().enumerate() {
+            let sep = if i == 0 { " with" } else { "," };
+            write!(f, "{sep} `{key}: {value}`")?;
+        }
+        write!(
+            f,
+            ", which the cache backend `{}` serves (`heph tool plugins` lists the schemes each \
+             configured plugin serves)",
+            self.component
+        )
+    }
+}
+
+impl std::error::Error for CloudHostUri {}
+
+/// Whether `suffix` is a host suffix a backend may claim: lower-case labels
+/// of `[a-z0-9-]`, dot-separated, none empty.
+fn valid_host_suffix(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// Refuse a backend's malformed `https_hosts`, or a suffix another backend
+/// (in `others`) already claims.
+fn check_https_hosts<'a>(
+    component: &str,
+    decl: &BackendDecl,
+    others: impl Iterator<Item = &'a RegisteredBackend> + Clone,
+) -> anyhow::Result<()> {
+    for (i, claimed) in decl.https_hosts.iter().enumerate() {
+        let suffix = &claimed.suffix;
+        if !valid_host_suffix(suffix) {
+            anyhow::bail!(
+                "cache backend `{component}` claims the https host suffix {suffix:?}; a suffix \
+                 is lower-case host labels"
+            );
+        }
+        if decl.https_hosts.iter().take(i).any(|h| h.suffix == *suffix) {
+            anyhow::bail!("cache backend `{component}` claims the https host `{suffix}` twice");
+        }
+        if let Some(other) = others
+            .clone()
+            .find(|b| b.decl.https_hosts.iter().any(|h| h.suffix == *suffix))
+        {
+            anyhow::bail!(
+                "cache backends `{}` and `{component}` both claim the https host `{suffix}`; \
+                 configure only one of their plugins",
+                other.component
+            );
+        }
+        for rule in &claimed.rewrites {
+            if !https_host::valid_host_pattern(&rule.host) {
+                anyhow::bail!(
+                    "cache backend `{component}` rewrites the host pattern {:?}, which is \
+                     malformed",
+                    rule.host
+                );
+            }
+            let own = decl.schemes.iter().any(|s| {
+                rule.uri
+                    .strip_prefix(s.as_str())
+                    .is_some_and(|r| r.starts_with("://"))
+            });
+            if !own {
+                anyhow::bail!(
+                    "cache backend `{component}` rewrites https://{suffix} onto {:?}, which is \
+                     not on a scheme it serves",
+                    rule.uri
+                );
+            }
+            if rule.options.keys().any(String::is_empty) {
+                anyhow::bail!(
+                    "cache backend `{component}` rewrites https://{suffix} with an unnamed option"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Two plugins declare the same cache scheme.
@@ -174,6 +298,11 @@ impl BackendRegistry {
                     .with_context(|| format!("registering the cache backend `{component}`"));
                 }
             }
+            check_https_hosts(
+                &component,
+                &decl,
+                out.iter().chain(self.claiming.iter().map(Arc::as_ref)),
+            )?;
             out.push(RegisteredBackend {
                 plugin: plugin.to_owned(),
                 component,
@@ -191,12 +320,40 @@ impl BackendRegistry {
             for scheme in &b.decl.schemes {
                 self.by_scheme.insert(scheme.clone(), Arc::clone(&b));
             }
+            if !b.decl.https_hosts.is_empty() {
+                self.claiming.push(b);
+            }
         }
     }
 
     /// The backend that serves `scheme` (lower case).
     pub(crate) fn get(&self, scheme: &str) -> Option<&Arc<RegisteredBackend>> {
         self.by_scheme.get(scheme)
+    }
+
+    /// The refusal of the `https://` cache `uri` when a registered backend
+    /// claims its host: the backend whose claimed suffix is longest says
+    /// what the URI is written as. `None` for a host no backend claims, a
+    /// plain HTTP cache — whatever store answers there, when its plugin is
+    /// not configured.
+    pub(crate) fn claim_https(&self, uri: &str, url: &url::Url) -> Option<CloudHostUri> {
+        if url.scheme() != "https" {
+            return None;
+        }
+        let host = url.host_str()?.to_ascii_lowercase();
+        let (backend, _) = self
+            .claiming
+            .iter()
+            .filter_map(|b| Some((b, b.decl.https_suffix(&host)?.suffix.len())))
+            .max_by_key(|(_, len)| *len)?;
+        let claim = backend.decl.claim_https(&host, url.path())?;
+        Some(CloudHostUri {
+            uri: uri.to_owned(),
+            component: backend.component.clone(),
+            scheme: claim.scheme,
+            rewrite: claim.rewrite,
+            options: claim.options,
+        })
     }
 }
 
@@ -337,7 +494,7 @@ impl From<Arc<RemoteCacheSet>> for RemoteCacheSlot {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use hplugin::cache_backend::{BackendContext, OpenRequest, Opened};
+    use hplugin::cache_backend::{BackendContext, HostRewrite, HttpsHost, OpenRequest, Opened};
 
     /// A factory that declares `schemes`, accepting `accepts`, and opens
     /// nothing.
@@ -496,5 +653,274 @@ pub(crate) mod tests {
             "{err:#}"
         );
         assert!(slot.finish(MissingBackend::Skip).is_ok());
+    }
+
+    /// A factory on `schemes` that claims `https_hosts`, and opens nothing.
+    struct Claims {
+        schemes: Vec<String>,
+        https_hosts: Vec<HttpsHost>,
+    }
+
+    #[async_trait::async_trait]
+    impl CacheBackendFactory for Claims {
+        fn name(&self) -> &str {
+            "store"
+        }
+        fn declaration(&self) -> BackendDecl {
+            BackendDecl {
+                schemes: self.schemes.clone(),
+                https_hosts: self.https_hosts.clone(),
+                ..Default::default()
+            }
+        }
+        async fn open(&self, _: Arc<dyn BackendContext>, _: OpenRequest) -> anyhow::Result<Opened> {
+            anyhow::bail!("not openable")
+        }
+    }
+
+    fn rewrite(host: &str, uri: &str, options: &[(&str, &str)]) -> HostRewrite {
+        HostRewrite {
+            host: host.to_owned(),
+            uri: uri.to_owned(),
+            options: options
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn claims(
+        scheme: &str,
+        suffix: &str,
+        rewrites: Vec<HostRewrite>,
+    ) -> Arc<dyn CacheBackendFactory> {
+        Arc::new(Claims {
+            schemes: vec![scheme.to_owned()],
+            https_hosts: vec![HttpsHost {
+                suffix: suffix.to_owned(),
+                rewrites,
+            }],
+        })
+    }
+
+    /// The `blob` backend claiming `store.example`: `{acct}.store.example/<c>/…`
+    /// is `blob://<c>/…` with the endpoint the account's host.
+    fn blob_backend() -> Arc<dyn CacheBackendFactory> {
+        claims(
+            "blob",
+            "store.example",
+            vec![rewrite(
+                "{acct}.store.example",
+                "blob://{first}/{rest}",
+                &[("endpoint", "https://{host}"), ("account", "{acct}")],
+            )],
+        )
+    }
+
+    fn registry(plugins: Vec<(&str, Arc<dyn CacheBackendFactory>)>) -> BackendRegistry {
+        let mut reg = BackendRegistry::default();
+        for (plugin, factory) in plugins {
+            let prepared = reg
+                .prepare(plugin, vec![factory], named(plugin))
+                .expect("prepare");
+            reg.insert(prepared);
+        }
+        reg
+    }
+
+    fn build(reg: &BackendRegistry, uri: &str) -> anyhow::Result<Arc<RemoteCacheSet>> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        RemoteCacheSet::build(
+            &[RemoteCacheDef {
+                name: "ci".into(),
+                uri: uri.into(),
+                read: true,
+                write: true,
+                concurrency: hconfig::DEFAULT_CACHE_CONCURRENCY,
+                endpoint: None,
+                region: None,
+                credential: None,
+            }],
+            dir.path().to_path_buf(),
+            false,
+            reg,
+            &[],
+            MissingBackend::Fail,
+        )
+    }
+
+    /// G9: an `https://` cache on a host a backend claims is refused at
+    /// startup, typed, with the URI and options that backend writes it as.
+    #[test]
+    fn a_claimed_https_host_is_refused_with_the_backends_rewrite() {
+        let reg = registry(vec![("alpha", blob_backend())]);
+        let uri = "https://acct.store.example/container/repo/";
+        let err = build(&reg, uri).err().expect("a claimed host is refused");
+        let typed = err
+            .downcast_ref::<CloudHostUri>()
+            .unwrap_or_else(|| panic!("typed: {err:#}"));
+        assert_eq!(
+            typed,
+            &CloudHostUri {
+                uri: uri.into(),
+                component: "alpha.store".into(),
+                scheme: "blob".into(),
+                rewrite: Some("blob://container/repo".into()),
+                options: BTreeMap::from([
+                    ("account".into(), "acct".into()),
+                    ("endpoint".into(), "https://acct.store.example".into()),
+                ]),
+            }
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("configure remote cache `ci`"), "{msg}");
+        assert!(
+            msg.contains(
+                "write it as `blob://container/repo` with `account: acct`, `endpoint: \
+                 https://acct.store.example`, which the cache backend `alpha.store` serves"
+            ),
+            "{msg}"
+        );
+
+        // A claimed host no rule rewrites, or one with no path to rewrite:
+        // still refused, naming the backend's scheme.
+        for uri in ["https://store.example/c", "https://acct.store.example"] {
+            let err = build(&reg, uri).err().expect("still claimed");
+            let typed = err.downcast_ref::<CloudHostUri>().expect("typed");
+            assert_eq!(typed.rewrite, None, "{uri}");
+            assert!(
+                format!("{err:#}").contains("`blob://<bucket>/<path>`"),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// A host no backend claims, or a lookalike off the label boundary, is
+    /// an HTTP cache, as without the plugin.
+    #[test]
+    fn an_unclaimed_host_is_an_http_cache() {
+        let reg = registry(vec![("alpha", blob_backend())]);
+        for uri in [
+            "https://cache.example.com/repo",
+            "https://acct.notstore.example/c/r",
+        ] {
+            let set = build(&reg, uri).unwrap_or_else(|e| panic!("{uri}: {e:#}"));
+            assert_eq!(set.writable_backends().len(), 1, "{uri}");
+        }
+    }
+
+    /// The longest claimed suffix wins across backends, whichever plugin
+    /// registered first.
+    #[test]
+    fn the_longest_claimed_suffix_wins_across_backends() {
+        let narrow = claims(
+            "deep",
+            "eu.store.example",
+            vec![rewrite("*", "deep://{first}/{rest}", &[])],
+        );
+        for plugins in [
+            vec![("alpha", blob_backend()), ("beta", Arc::clone(&narrow))],
+            vec![("beta", Arc::clone(&narrow)), ("alpha", blob_backend())],
+        ] {
+            let reg = registry(plugins);
+            let err = build(&reg, "https://acct.eu.store.example/c/r")
+                .err()
+                .expect("claimed");
+            let typed = err.downcast_ref::<CloudHostUri>().expect("typed");
+            assert_eq!(typed.component, "beta.store");
+            assert_eq!(typed.rewrite.as_deref(), Some("deep://c/r"));
+            // The wider suffix still claims what the narrower one does not.
+            let err = build(&reg, "https://acct.store.example/c/r")
+                .err()
+                .expect("claimed");
+            let typed = err.downcast_ref::<CloudHostUri>().expect("typed");
+            assert_eq!(typed.component, "alpha.store");
+        }
+    }
+
+    #[test]
+    fn a_suffix_two_plugins_claim_is_refused() {
+        let reg = registry(vec![("alpha", blob_backend())]);
+        let err = reg
+            .prepare(
+                "beta",
+                vec![claims("other", "store.example", Vec::new())],
+                named("beta"),
+            )
+            .expect_err("duplicate suffix");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(
+                "`alpha.store` and `beta.store` both claim the https host `store.example`"
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_https_host_claim_is_refused() {
+        let reg = BackendRegistry::default();
+        let bad = [
+            ("a bad suffix", claims("blob", "Store.Example", Vec::new())),
+            (
+                "an empty label",
+                claims("blob", "store..example", Vec::new()),
+            ),
+            ("an empty suffix", claims("blob", "", Vec::new())),
+            (
+                "a malformed pattern",
+                claims(
+                    "blob",
+                    "store.example",
+                    vec![rewrite("{acct.store.example", "blob://{first}", &[])],
+                ),
+            ),
+            (
+                "a foreign scheme",
+                claims(
+                    "blob",
+                    "store.example",
+                    vec![rewrite("*", "https://{host}/{path}", &[])],
+                ),
+            ),
+            (
+                "a scheme prefix only",
+                claims(
+                    "blob",
+                    "store.example",
+                    vec![rewrite("*", "blobby://{first}", &[])],
+                ),
+            ),
+            (
+                "an unnamed option",
+                claims(
+                    "blob",
+                    "store.example",
+                    vec![rewrite("*", "blob://{first}", &[("", "x")])],
+                ),
+            ),
+            (
+                "a suffix claimed twice",
+                Arc::new(Claims {
+                    schemes: vec!["blob".into()],
+                    https_hosts: vec![
+                        HttpsHost {
+                            suffix: "store.example".into(),
+                            rewrites: Vec::new(),
+                        },
+                        HttpsHost {
+                            suffix: "store.example".into(),
+                            rewrites: Vec::new(),
+                        },
+                    ],
+                }),
+            ),
+        ];
+        for (what, factory) in bad {
+            assert!(
+                reg.prepare("alpha", vec![factory], named("alpha")).is_err(),
+                "{what} accepted"
+            );
+        }
     }
 }

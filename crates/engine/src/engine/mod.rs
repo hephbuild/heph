@@ -31,7 +31,9 @@ pub mod diag;
 pub mod execrunner_host;
 pub use approval::{ApprovalHandler, ApprovalNotice, ApprovalRequest, read_notice_from_store};
 pub(crate) mod cache_backend_registry;
-pub use cache_backend_registry::{DuplicateBackendScheme, MissingBackend, MissingCacheBackend};
+pub use cache_backend_registry::{
+    CloudHostUri, DuplicateBackendScheme, MissingBackend, MissingCacheBackend,
+};
 pub mod cache_credential;
 pub mod codegen_lock;
 pub mod credential;

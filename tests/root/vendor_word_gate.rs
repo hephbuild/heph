@@ -55,13 +55,6 @@ const GENERIC: &[&str] = &[
     "",
 ];
 
-/// Files outside this gate for now, each with the stage that brings it in.
-const NOT_YET: &[(&str, &str)] = &[(
-    "crates/engine/src/engine/remote_cache",
-    "remote cache backends leave core in cred/5, which extends this gate to \
-     remote_cache*.rs",
-)];
-
 /// Vendors, vendor products and the kinds named after them (compared in lower
 /// case, as whole words or identifier segments).
 const WORDS: &[&str] = &[
@@ -408,9 +401,6 @@ fn generic_crates_name_no_vendor() {
     let mut scanned = 0;
     for (rel, file) in &found {
         let rel_s = rel.to_string_lossy().replace('\\', "/");
-        if NOT_YET.iter().any(|(p, _)| rel_s.starts_with(p)) {
-            continue;
-        }
         scanned += 1;
         let mut check = |n: usize, what: &str, text: &str| {
             for w in named_words(text) {
