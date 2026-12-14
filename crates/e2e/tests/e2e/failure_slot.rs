@@ -33,7 +33,7 @@ pub(crate) async fn failures(
     Ok(rs.take_failures())
 }
 
-fn slot_log(engine: &Engine, addr: &str) -> Option<String> {
+pub(crate) fn slot_log(engine: &Engine, addr: &str) -> Option<String> {
     let addr = parse_addr(addr).expect("addr");
     let slots = engine.failure_slots();
     slots.read(&addr)?;

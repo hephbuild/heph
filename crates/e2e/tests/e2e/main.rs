@@ -90,6 +90,7 @@ mod resources;
 mod result_outputs;
 mod retry;
 mod retry_locks;
+mod retry_log;
 mod run_json;
 mod run_log;
 mod run_timeout;
