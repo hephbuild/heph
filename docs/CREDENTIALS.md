@@ -720,7 +720,7 @@ calls back into heph, and puts its path in `env`:
 
 ```python
 {
-    "helper": "kubernetes",
+    "helper": "k8s.kubernetes",
     "files":  {"kubeconfig": """apiVersion: v1
 kind: Config
 users:
@@ -749,7 +749,7 @@ produced file hold a secret?"). Give the consumer the plugin's CLI as a tool and
 the gcp or aws credential in `credentials`, and the vendor plugin reads that
 presentation.
 
-Present the credential through a helper (`{"helper": {"dialect": "gcp",
+Present the credential through a helper (`{"helper": {"presenter": "gcp",
 "audience": …}}`, or the `aws_process` profile `heph.aws.sso_profile` presents
 by default), and a deploy that outlives the material keeps working: the plugin
 asks the helper again, and the host re-runs the CLI in the credential's kept
@@ -1338,6 +1338,15 @@ preset), with two exceptions. A presentation with a `helper` (`aws_process`,
 helper started naming its presenter component, so those credentials
 re-acquire once after the upgrade; and `heph.auth.oidc("github_actions")`'s
 key moved once when it became the `gh` plugin's `http` request.
+
+**A source receives the registered kinds typed.** A material kind is a
+component a plugin declares (see "Material kinds"), so a source that declares
+its yield by name (`kind = "aws"`) looks it up among the kinds registered in
+this workspace. The host hands them over as an argument, not inside the
+source's config: `CredentialSource::yields(config, kinds)` at parse, and
+`SourceContext::kinds()` while probing and acquiring. None of it reaches the
+source's resolution key, and a kind no configured plugin declares is refused
+by name.
 
 **Presenters.** Each wire format belongs to the plugin that owns the format:
 

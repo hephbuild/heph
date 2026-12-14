@@ -130,6 +130,10 @@ const CRED4: &str = "moves to its plugin in cred/4";
 /// registers in cred/4 (plugin-gh's `github_actions`); the markers with no
 /// plugin home go.
 const CRED4_CI: &str = "CI markers and the CI OIDC provider: registered components in cred/4";
+/// `heph.auth.oidc("github_actions")` forwards to `heph.gh.actions_id_token`
+/// so a declaration written before the move still parses (D7).
+const CRED4_OIDC_LEGACY: &str =
+    "cred/4 de-vendoring: the heph.auth.oidc(\"github_actions\") legacy forward";
 
 /// Mentions that stay, by file and word: `(file, word, mentions, reason)`.
 ///
@@ -150,6 +154,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     ("crates/plugin/src/credential.rs", "netrc", 3, NETRC),
     ("crates/plugin/src/credential/kit.rs", "netrc", 12, NETRC),
+    ("crates/plugin/src/credential/declare.rs", "netrc", 1, NETRC),
     ("crates/plugin/src/driver.rs", "netrc", 1, NETRC),
     ("crates/plugin-abi/src/convert.rs", "netrc", 4, NETRC),
     (
@@ -289,13 +294,20 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         CRED4,
     ),
-    // `oidc("github_actions")` and `when = "ci:<provider>"`.
+    // `oidc("github_actions")`, forwarded to the `gh` plugin.
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "github_actions",
         3,
         CRED4_CI,
     ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "actions_id_token",
+        1,
+        CRED4_OIDC_LEGACY,
+    ),
+    // `when = "ci:<provider>"`'s markers.
     (
         "crates/builtins/src/plugincredential/source.rs",
         "github",
@@ -329,24 +341,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/builtins/src/plugincredential/source.rs",
         "jenkins",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/sources.rs",
-        "github",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/sources.rs",
-        "github_actions",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/sources.rs",
-        "actions_id_token",
         2,
         CRED4_CI,
     ),
