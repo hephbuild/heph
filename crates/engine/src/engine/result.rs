@@ -3189,7 +3189,7 @@ fn result_end_event(
         None => crate::engine::event::BuildEventKind::ResultEnd {
             // Only a target that passed after a retry has one; a cache hit
             // and a first-try pass never do.
-            retry: rs.retried(addr),
+            retry: rs.take_retried(addr),
             cancelled: false,
             duplicate: false,
             addr: addr.clone(),

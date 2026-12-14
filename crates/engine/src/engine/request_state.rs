@@ -2012,9 +2012,11 @@ impl RequestState {
     }
 
     /// What retrying did to `addr`, when it passed after a retry
-    /// ([`record_retried`](Self::record_retried)).
-    pub(crate) fn retried(&self, addr: &Addr) -> Option<Box<hcore::failure::RetryData>> {
-        self.data.retried.get()?.lock().get(addr).cloned()
+    /// ([`record_retried`](Self::record_retried)). Taken: the first
+    /// `ResultEnd` after the run reports it, and a later one in the request
+    /// (a cache hit of the same addr) carries nothing stale.
+    pub(crate) fn take_retried(&self, addr: &Addr) -> Option<Box<hcore::failure::RetryData>> {
+        self.data.retried.get()?.lock().remove(addr)
     }
 
     /// What `root` took down, as [`record_took_down`](Self::record_took_down)
