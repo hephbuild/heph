@@ -84,7 +84,8 @@ reach the policy.
 source (`target`, `driver` or `engine`); `--json` gives
 `{addr, state, enabled, max_retries, max_attempts, backoff, driver,
 driver_default, note}`, each resolved field as `{value, source}`. Nothing is
-built.
+built. It does not say whether the target's runner lets a failure be
+retried: see [Nothing still running](#nothing-still-running).
 
 The policy is resolved only when an attempt fails retryably. A run that
 passes, or fails for good, pays nothing for it.
@@ -190,6 +191,11 @@ failure needed it (see [Resolution](#resolution-target-driver-engine)). So:
 
 The value is a name, not a closed set: a newer heph may add one.
 
+A pass after a retry is reported once per request. The request keeps its
+block by addr, and the first `ResultEnd` for that addr in the request takes
+it. A later `ResultEnd` for the same addr in the same request (a cache hit,
+for example) carries no block.
+
 Attempts are numbered "attempt n of M" everywhere, where `M = max_retries +
 1`. Each entry of `attempts_detail` is `{kind, detail, duration_ms,
 backoff_ms, queue_wait_ms, log_offset}`. `kind` is `http_status`,
@@ -230,6 +236,14 @@ its `: `). `heph log -f` follows the attempts as they run.
 
 A failed attempt that will be retried does no `in_place` write-back and fills
 no failure slot. Only the final failure does.
+
+One final failure fills its slot without the execute lock: a retry that
+fails to take its scratch slots, credentials, execute lock or admission
+again. The lock is not held at that point. If another process's passing run
+cleared the slot in the meantime, this fill lands after it, and `heph inspect
+failure` shows a failure older than that pass until the target's next run
+clears it. This is accepted: taking the lock again only to write a failure
+would make a failed acquisition wait on the lock it just failed to get.
 
 ## A worked example
 
@@ -328,6 +342,9 @@ from a clean directory.
   the runner. Only a **session runner's agent** can confirm it: on every
   failed exit, and on a stop, the agent kills, reaps and confirms its own
   group, and reports it. A wrap runner or a plugin runner never confirms it.
+- The agent kills that group for **every** target that fails or is
+  cancelled, with or without a retry policy. A target that leaves a
+  background process running on purpose inside a session runner loses it.
 
 Which runs end `still_running` instead of being retried:
 
@@ -344,8 +361,26 @@ has exited: use a runner that confirms it (a session runner), or drop the
 runner". The part in brackets is the driver's reason, also the attempt's
 `detail` in the record.
 
+`heph inspect retry` cannot see which runner will confirm the group. It
+shows the resolved policy only. A `retry_on_log` target under a wrap runner
+or a plugin runner shows as enabled there, but each matched failure ends
+`still_running`.
+
 A user's stop (Ctrl-C, `--fail-fast`) is never retried, so `exec` skips the
-check and does not wait for an agent's report then.
+check and does not wait for an agent's report then. A timed-out attempt
+under a session runner does wait for the report, up to about 5s: the 2s
+cancel grace, 2s for the agent to kill the group, and 1s of slack. The first
+cancel of the run decides which case applies. A user's stop that lands after
+a timeout has already cancelled the run therefore waits too, at most those
+5s.
+
+**Known gap: a timed-out run of another driver is retried unconfirmed.** The
+engine retries any attempt that timed out and stopped within the grace,
+unless its driver marks it `still_running`. Only `exec`/`bash` check the
+group first. A driver that spawns processes through `execrunner` without a
+process group of their own (plugin-go's tools, for example) is retried
+without confirming that those processes have exited. Closing this is a
+follow-up.
 
 **A zombie on Linux keeps the group non-empty.** A killed process stays in
 its group as a zombie until its parent reaps it. When that parent is a pid 1
