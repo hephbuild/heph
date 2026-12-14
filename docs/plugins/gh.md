@@ -107,7 +107,7 @@ Other ways:
 | Presentation | Environment | Files |
 |---|---|---|
 | `heph.gh.present(hosts)` | `GH_TOKEN` (the token), plus the `git` helper's variables below | none |
-| `heph.gh.git(hosts)` | `GIT_CONFIG_COUNT` (one per host), `GIT_CONFIG_KEY_<n>` = `credential.https://<host>.helper`, `GIT_CONFIG_VALUE_<n>` = `!<heph> __auth-helper gh.git --socket … --token …` | none |
+| `heph.gh.git(hosts)` | `GIT_CONFIG_COUNT` (one per host, across every `gh.git` credential of the target), `GIT_CONFIG_KEY_<n>` = `credential.https://<host>.helper`, `GIT_CONFIG_VALUE_<n>` = `!<heph> __auth-helper gh.git --socket … --token …` | none |
 | `heph.auth.netrc(["api.github.com"], login = "x-access-token")` | `NETRC` | a `0600` netrc, gone with the sandbox |
 
 No gitconfig is written, and the developer's own is never read or touched:
@@ -318,6 +318,31 @@ target(
 ```
 
 `heph auth login //auth:ghe` runs `gh auth login --hostname github.acme.com`.
+
+### Two hosts on one target
+
+A target that fetches from github.com and from a GitHub Enterprise server
+names both credentials. git reads one `GIT_CONFIG_COUNT`, so heph merges
+every `gh.git` credential of the target into one indexed set, in host order,
+and each host's helper calls back for the credential that listed it:
+
+<!-- tested: crates/e2e/tests/credential.rs::two_git_credentials_for_two_hosts_share_one_git_config -->
+```python
+target(name = "dotcom", driver = "auth.credential",
+       sources = [heph.gh.cli_token(tools = "//tools:gh")],
+       present = heph.gh.git(["github.com"]))
+target(name = "ghe", driver = "auth.credential",
+       sources = [heph.gh.cli_token(tools = "//tools:gh", hostname = "github.acme.com")],
+       present = heph.gh.git(["github.acme.com"]))
+
+target(name = "fetch", driver = "bash", cache = False,
+       credentials = ["//auth:dotcom", "//auth:ghe"],
+       run = "git clone https://github.com/acme/a && git clone https://github.acme.com/acme/b")
+```
+
+One host listed by two credentials of one target is refused at parse, naming
+both: git asks one helper per host, and which identity answers is not the
+target's to guess. Hosts compare case-insensitively.
 
 ### A private release asset
 

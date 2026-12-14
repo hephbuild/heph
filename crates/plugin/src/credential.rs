@@ -272,8 +272,9 @@ pub struct PresenterDecl {
     /// each.
     pub files: Vec<String>,
     /// A subdirectory of the presentation directory the presenter's files go
-    /// into instead (e.g. a tool whose config variable names a directory).
-    /// One of its own [`owned_names`](Self::owned_names).
+    /// into instead (e.g. a tool whose config variable names a directory),
+    /// and of the consumer's directory its [`merged_files`](Self::merged_files)
+    /// go into. One of its own [`owned_names`](Self::owned_names).
     pub subdir: Option<String>,
     /// Keys of the config sections it hands its [`merge`](CredentialPresenter::merge).
     pub config_keys: Vec<String>,
@@ -281,6 +282,14 @@ pub struct PresenterDecl {
     pub merged_files: Vec<String>,
     /// Helper shims the host writes for it, by executable name.
     pub shims: Vec<String>,
+    /// Helper shims named once per credential: each `<name>` here is
+    /// rendered as [`credential_shim`]`(name, credential)`, which the host
+    /// checks against the credential presented. For a tool that resolves a
+    /// helper by executable name from one document merged across a
+    /// consumer's credentials: the document names each credential's own
+    /// shim, so every request reaches the credential that declared it.
+    #[serde(default)]
+    pub credential_shims: Vec<String>,
     /// The material fields it reads.
     pub accepts: Vec<AcceptedField>,
     /// Whether it answers helper requests ([`CredentialPresenter::respond`]).
@@ -1188,6 +1197,17 @@ fn check_case_collisions<'a>(
     Ok(())
 }
 
+/// The executable name a [`credential_shims`](PresenterDecl::credential_shims)
+/// `name` takes for `credential` (its address): `<name>-<tag>`, the tag 12
+/// hex digits of a hash of the address. Two credentials of one consumer get
+/// two names, so a document merged across them can point each entry at its
+/// own credential's shim. A function of the address alone: the presenter
+/// renders it, the host checks it, and a driver may recompute it.
+pub fn credential_shim(name: &str, credential: &str) -> String {
+    let h = xxhash_rust::xxh3::xxh3_64(credential.as_bytes());
+    format!("{name}-{:012x}", h >> 16)
+}
+
 /// Check a presenter's declaration at registration (D20, E7), against every
 /// registered presenter's reservations, its own included.
 pub fn check_declaration(
@@ -1223,6 +1243,7 @@ pub fn check_declaration(
         .iter()
         .chain(&decl.merged_files)
         .chain(&decl.shims)
+        .chain(&decl.credential_shims)
         .chain(&decl.subdir)
     {
         validate_file_name(name)
@@ -1245,7 +1266,15 @@ pub fn check_declaration(
         res,
         Some(component),
     )?;
-    check_case_collisions(component, decl.shims.iter().map(String::as_str), res, None)?;
+    check_case_collisions(
+        component,
+        decl.shims
+            .iter()
+            .chain(&decl.credential_shims)
+            .map(String::as_str),
+        res,
+        None,
+    )?;
     check_helper_fields(component, &decl.helper_fields)
 }
 
@@ -1282,12 +1311,37 @@ fn check_helper_fields(component: &str, fields: &[HelperField]) -> anyhow::Resul
 
 /// Check what a presenter rendered against its declaration, before anything
 /// is written (D20). A templated presenter's names are checked against the
-/// reserved sets instead.
+/// reserved sets instead. No credential is known here, so a
+/// [`credential_shims`](PresenterDecl::credential_shims) shim is refused:
+/// [`check_presented`] checks a render for one credential.
 pub fn check_rendered(
     component: &str,
     decl: &PresenterDecl,
     res: &Reservations,
     rendered: &Rendered,
+) -> anyhow::Result<()> {
+    check_rendered_as(component, decl, res, rendered, None)
+}
+
+/// [`check_rendered`] for a render of `credential` (its address): a
+/// [`credential_shims`](PresenterDecl::credential_shims) shim must be the
+/// one [`credential_shim`] names for it.
+pub fn check_presented(
+    component: &str,
+    decl: &PresenterDecl,
+    res: &Reservations,
+    rendered: &Rendered,
+    credential: &str,
+) -> anyhow::Result<()> {
+    check_rendered_as(component, decl, res, rendered, Some(credential))
+}
+
+fn check_rendered_as(
+    component: &str,
+    decl: &PresenterDecl,
+    res: &Reservations,
+    rendered: &Rendered,
+    credential: Option<&str>,
 ) -> anyhow::Result<()> {
     let size: usize = rendered.files.values().map(Vec::len).sum::<usize>()
         + rendered
@@ -1326,7 +1380,8 @@ pub fn check_rendered(
         Some(component),
     )?;
     for shim in &rendered.shims {
-        if !decl.shims.contains(shim) {
+        let own = |name: &String| credential.is_some_and(|c| *shim == credential_shim(name, c));
+        if !decl.shims.contains(shim) && !decl.credential_shims.iter().any(own) {
             anyhow::bail!(
                 "presenter `{component}` asked for the helper shim `{shim}`, which it does not \
                  declare"
@@ -1584,6 +1639,45 @@ mod tests {
             err_text(check_rendered("p.x", &decl, &res(), &r))
                 .contains(&RENDERED_MAX_BYTES.to_string())
         );
+    }
+
+    /// A per-credential shim is the one its name takes for the credential
+    /// presented, and no other: not the bare name, not another credential's,
+    /// not with no credential known.
+    #[test]
+    fn a_credential_shim_is_the_presented_credentials_own() {
+        let decl = PresenterDecl {
+            credential_shims: vec!["tool-helper".to_string()],
+            ..PresenterDecl::default()
+        };
+        let shim = |name: String| Rendered {
+            shims: vec![name],
+            ..Rendered::default()
+        };
+        let a = credential_shim("tool-helper", "//auth:a");
+        let b = credential_shim("tool-helper", "//auth:b");
+        assert_ne!(a, b);
+        assert!(a.starts_with("tool-helper-"), "{a}");
+        assert_eq!(a.len(), "tool-helper-".len() + 12, "{a}");
+        assert_eq!(a, credential_shim("tool-helper", "//auth:a"), "stable");
+        assert!(check_presented("p.x", &decl, &res(), &shim(a.clone()), "//auth:a").is_ok());
+        for (row, name, credential) in [
+            ("another credential's", b.clone(), Some("//auth:a")),
+            ("the bare name", "tool-helper".to_string(), Some("//auth:a")),
+            ("no credential known", a.clone(), None),
+        ] {
+            let r = match credential {
+                Some(c) => check_presented("p.x", &decl, &res(), &shim(name), c),
+                None => check_rendered("p.x", &decl, &res(), &shim(name)),
+            };
+            assert!(err_text(r).contains("does not declare"), "{row}");
+        }
+        // Its name is a file name like any shim's.
+        let bad = PresenterDecl {
+            credential_shims: vec!["a/b".to_string()],
+            ..PresenterDecl::default()
+        };
+        assert!(check_declaration("p.x", &bad, &res()).is_err());
     }
 
     #[test]

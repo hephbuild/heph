@@ -85,23 +85,45 @@ Other ways:
 
 | Presentation | Environment | Files (`0600`, gone with the sandbox) |
 |---|---|---|
-| `heph.k8s.exec_credential(user)` | `KUBECONFIG` (or the variable `env` names): the file's path | `kubeconfig`: a `Config` holding only `users: [<user>]`, whose `exec` runs `<heph> __auth-helper k8s.kubernetes --socket <run socket> --token <t>` |
+| `heph.k8s.exec_credential(user)` | `KUBECONFIG`: the file's path, one per target | `kubernetes/kubeconfig`, generated: a `Config` holding only `users`, one per `exec_credential` credential of the target, each `exec` running `<heph> __auth-helper k8s.kubernetes --socket <run socket> --token <t>` for its own credential |
 | a vendor kubeconfig (GKE, EKS) | what the `gcp` or `aws` presentation sets (see [gcp](gcp.md#credentials), [aws](aws.md#what-the-target-sees)) | none from this plugin: the kubeconfig is a dep, an ordinary output |
 
-`${helper:command}` is the absolute path of the running `heph`, and
-`${helper:args}` renders as a YAML flow sequence (a JSON array). The rendered
-user looks like this:
+The command is the absolute path of the running `heph`. The file is JSON,
+which kubectl reads as it reads YAML, so every name and argument is a quoted
+string whatever it holds. `cat "$KUBECONFIG"` inside the target shows the
+users it holds:
 
-```yaml
-users:
-- name: "onprem-deployer"
-  user:
-    exec:
-      apiVersion: client.authentication.k8s.io/v1beta1
-      command: /nix/store/…/bin/heph
-      args: ["__auth-helper", "k8s.kubernetes", "--socket", "/…/helper.sock", "--token", "…"]
-      interactiveMode: Never
+```json
+{
+  "apiVersion": "v1",
+  "kind": "Config",
+  "users": [
+    {
+      "name": "onprem-deployer",
+      "user": {
+        "exec": {
+          "apiVersion": "client.authentication.k8s.io/v1beta1",
+          "args": ["__auth-helper", "k8s.kubernetes", "--socket", "/…/helper.sock", "--token", "…"],
+          "command": "/nix/store/…/bin/heph",
+          "interactiveMode": "Never"
+        }
+      }
+    }
+  ]
+}
 ```
+
+A target that names several `exec_credential` credentials gets **one**
+`KUBECONFIG`: heph merges every credential's user into this file, in name
+order, each `exec` calling back for its own credential. Two of the target's
+credentials naming one `user` are refused when the target is parsed, naming
+both credentials and the user: kubectl takes the first definition of a name,
+so one identity would silently lose (see
+[Two clusters on one target](#two-clusters-on-one-target)).
+
+<!-- tested: crates/e2e/tests/credential.rs::two_kubernetes_credentials_share_one_kubeconfig, crates/e2e/tests/credential.rs::two_kubernetes_credentials_for_one_user_are_refused, crates/plugin-k8s/src/tests.rs::two_credentials_merge_into_one_kubeconfig -->
+
+
 
 Each time kubectl (or helm, or any client-go program) needs a token, it runs
 that argv. The helper is a thin client: it asks the run that started the
@@ -125,40 +147,33 @@ reads every file in the list and merges them.
 
 ### `heph.k8s.exec_credential`
 
-**`heph.k8s.exec_credential(user, env = "KUBECONFIG")`** is a presentation,
-not a source: put it in a credential's `present`. It is for clusters with no
-vendor exec plugin (generic OIDC, Rancher, on-prem), and the credential must
-yield a token. It presents a kubeconfig holding only the user, whose `exec`
-calls back into heph, and puts its path in `env`:
+**`heph.k8s.exec_credential(user)`** is a presentation, not a source: put it
+in a credential's `present`. It is for clusters with no vendor exec plugin
+(generic OIDC, Rancher, on-prem), and the credential must yield a token. It
+names the `k8s.kubernetes` presenter and the kubeconfig user:
 
 ```python
-{
-    "helper": "k8s.kubernetes",
-    "files":  {"kubeconfig": """apiVersion: v1
-kind: Config
-users:
-- name: "<user>"
-  user:
-    exec:
-      apiVersion: client.authentication.k8s.io/v1beta1
-      command: ${helper:command}
-      args: ${helper:args}
-      interactiveMode: Never
-"""},
-    "env":    {"KUBECONFIG": "${file:kubeconfig}"},
-}
+{"helper": {"presenter": "k8s.kubernetes", "user": "<user>"}}
 ```
+
+heph writes the users-only kubeconfig for each consumer, with this user's
+`exec` calling back into heph, and puts its path in `KUBECONFIG` (see
+[What the target sees](#what-the-target-sees)). The `user` is claimed: every
+source of one credential presents the same `user`, and two credentials of one
+target cannot present one.
 
 The cluster (server, CA, the context naming `<user>`) is not a credential. It
 stays an artifact the consumer lists after the presented file,
 `KUBECONFIG="$KUBECONFIG:$SRC_CLUSTER" kubectl ...`, and kubectl merges the
-two. The user's name is written as a quoted string, so any text is safe.
+two.
 
 ### The `k8s.kubernetes` presenter
 
 | Presenter | How it is presented | Wire shape |
 |---|---|---|
-| `k8s.kubernetes` | heph writes no document: the author templates the kubeconfig and places the argv with `${helper:command}` and `${helper:args}` | the client-go `ExecCredential` object |
+| `k8s.kubernetes` | with a `user` (`exec_credential`): one users-only kubeconfig per target, merged across its credentials, named by `KUBECONFIG`. With none (`helper = "k8s.kubernetes"`): heph writes no document, and the author templates the kubeconfig and places the argv with `${helper:command}` and `${helper:args}` | the client-go `ExecCredential` object |
+
+`user` is the only key it reads.
 
 Before presenters were named, this was the `"kubernetes"` dialect; a helper
 now names `"k8s.kubernetes"`.
@@ -324,6 +339,70 @@ heph auth status                    # which source applies here
 heph auth explain //auth:onprem     # each source, why it was skipped, which won, what it yields
 heph run //k8s/onprem:pods
 ```
+
+### Two clusters on one target
+
+A target that talks to two clusters (promote an image from staging to prod,
+compare two clusters' state) names both credentials. Each presents its own
+user, and heph writes one kubeconfig holding both, so `KUBECONFIG` stays one
+file. The committed clusters' file defines one context per cluster, each
+naming its cluster's user, and the target picks one per command with
+`--context`.
+
+<!-- tested (the merged kubeconfig and the refusal; no real kubectl): crates/e2e/tests/credential.rs::two_kubernetes_credentials_share_one_kubeconfig, crates/e2e/tests/credential.rs::two_kubernetes_credentials_for_one_user_are_refused -->
+```python
+# //auth/BUILD
+staging = target(
+    name    = "staging",
+    driver  = "auth.credential",
+    sources = [heph.gh.actions_id_token(audience = "staging-k8s")],
+    present = heph.k8s.exec_credential(user = "staging-deployer"),
+)
+prod = target(
+    name    = "prod",
+    driver  = "auth.credential",
+    sources = [heph.gh.actions_id_token(audience = "prod-k8s")],
+    present = heph.k8s.exec_credential(user = "prod-deployer"),
+)
+```
+
+```yaml
+# //k8s/clusters.yaml: committed; no secret in it
+apiVersion: v1
+kind: Config
+clusters:
+- name: staging
+  cluster: {server: "https://k8s.staging.example.com:6443", certificate-authority-data: LS0t…}
+- name: prod
+  cluster: {server: "https://k8s.prod.example.com:6443", certificate-authority-data: LS0t…}
+contexts:
+- name: staging
+  context: {cluster: staging, user: staging-deployer}
+- name: prod
+  context: {cluster: prod, user: prod-deployer}
+```
+
+```python
+# //k8s/BUILD
+target(
+    name        = "promote",
+    driver      = "bash",
+    credentials = ["//auth:staging", "//auth:prod"],
+    tools       = ["//tools:kubectl"],
+    deps        = {"clusters": [glob("clusters.yaml")]},
+    run         = 'export KUBECONFIG="$KUBECONFIG:$SRC_CLUSTERS"\n'
+                  + "IMAGE=$(kubectl --context staging -n api get deploy/api -o jsonpath='{.spec.template.spec.containers[0].image}')\n"
+                  + 'kubectl --context prod -n api set image deploy/api api="$IMAGE"',
+    cache       = False,
+)
+```
+
+The `user` names must differ: two credentials naming one user are refused,
+naming both, before anything is acquired. The same works with two GKE or EKS
+clusters whose users heph presents
+([A vendor kubeconfig with heph's user first](#a-vendor-kubeconfig-with-hephs-user-first)):
+name each `exec_credential` after its cluster's user, and list the presented
+file first.
 
 ### GKE
 
@@ -547,20 +626,24 @@ is for `kustomize build` with a newer kustomize than kubectl embeds.
   `` credential //auth:onprem presents through `k8s.kubernetes`, the `k8s` plugin's presenter, and this workspace does not configure the `k8s` plugin: add its entry (`path:` or `url:` of its manifest) to `plugins:` in `.hephconfig` ``.
   Nothing is acquired first.
   <!-- tested: crates/e2e/tests/e2e/credential_presenter.rs::a_presentation_whose_plugin_is_not_configured_is_refused_naming_it -->
-- `` a `kubernetes` helper writes no document of its own, so nothing calls back into heph unless the kubeconfig you present places it — put `${helper:command}` and `${helper:args}` in the `exec` stanza of the user you present ``:
-  a hand-written presentation names the helper but no file or variable places
-  the callback. Use `heph.k8s.exec_credential`, which writes it.
+- `` a `kubernetes` helper with no `user` writes no document of its own, so nothing calls back into heph unless the kubeconfig you present places it — name the kubeconfig user (`heph.k8s.exec_credential(user = …)`), or put `${helper:command}` and `${helper:args}` in the `exec` stanza of the user you present ``:
+  a hand-written presentation names the helper but no `user`, and no file or
+  variable places the callback. Use `heph.k8s.exec_credential`, which names
+  the user.
   <!-- tested: crates/plugin-k8s/src/tests.rs::the_check_needs_the_callback_placed -->
-- `` presenter `k8s.kubernetes` takes no config, but the helper names `audience` ``:
+- `` presenter `k8s.kubernetes` reads only `user`, but the helper names `audience` ``:
   the helper is `"k8s.kubernetes"` (a string), or `{"presenter":
-  "k8s.kubernetes"}` with no other key. An `audience` or `hosts` is another
-  presenter's.
-  <!-- tested: crates/plugin-k8s/src/tests.rs::the_check_refuses_any_config_key -->
+  "k8s.kubernetes", "user": …}` with no other key. An `audience` or `hosts` is
+  another presenter's.
+  <!-- tested: crates/plugin-k8s/src/tests.rs::the_check_refuses_a_bad_config -->
+- `` //app:deploy declares both //auth:ci and //auth:dev, and both present the kubeconfig user `deployer` — kubectl takes the first file's user of a name, so one identity would silently lose: give one of them another `user` ``:
+  two credentials of one target name one `user`. Rename one, and its context
+  in the clusters' file.
+  <!-- tested: crates/e2e/tests/credential.rs::two_kubernetes_credentials_for_one_user_are_refused -->
 - `` credential //auth:onprem: source 2 (env(K8S_TOKEN)) yields no single kind (fields: k8s_token), but `k8s.kubernetes` needs `token` (spelled token or id_token or value); it accepts … ``:
   the source yields no token. Give it `kind = "bearer"`, or a field map naming
   `token`.
-- `` heph.k8s.exec_credential: `env` must be an environment variable name, got "…" `` and
-  `` heph.k8s.exec_credential: `user` must not be empty ``, at evaluation.
+- `` heph.k8s.exec_credential: `user` must not be empty ``, at evaluation.
   <!-- tested: crates/plugin-k8s/src/functions/tests.rs::bad_arguments_are_refused_naming_the_function -->
 - From kubectl, `getting credentials: exec: executable gke-gcloud-auth-plugin not found`
   (or `aws`, or `gcloud` from inside the plugin), followed by `It looks like you

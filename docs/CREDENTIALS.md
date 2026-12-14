@@ -1226,7 +1226,8 @@ without knowing what they mean:
   consumer.
 
 The AWS rules under [Two AWS accounts on one target](plugins/aws.md#two-aws-accounts-on-one-target)
-are the `aws` plugin's claims, for example; nothing in the host or in `auth`
+are the `aws` plugin's claims, for example, `oci.docker` claims each
+registry it lists and `gh.git` each host; nothing in the host or in `auth`
 knows them.
 
 ### What to list in `plugins:`
@@ -1939,6 +1940,19 @@ forced under each and compare — which is a short CI script rather than a flag.
 - **Two `heph.auth.netrc` credentials claiming one machine** are refused the same
   way. With different machines they share one generated netrc, and both carry
   the same `NETRC`.
+- **Two `heph.oci.docker` credentials claiming one registry** are refused the
+  same way. With different registries they share one generated
+  `DOCKER_CONFIG`, whose `credHelpers` sends each registry to its own
+  credential's `docker-credential-heph-<id>` shim (see
+  [oci](plugins/oci.md#what-the-target-sees)).
+- **Two `heph.gh.git` credentials claiming one host** are refused the same
+  way. With different hosts (github.com and a GitHub Enterprise server) they
+  share one indexed `GIT_CONFIG_*` set, which sends each host to its own
+  credential's helper (see [gh](plugins/gh.md#two-hosts-on-one-target)).
+- **Two `heph.k8s.exec_credential` credentials claiming one kubeconfig user**
+  are refused the same way. With different users (two clusters) they share
+  one generated users-only kubeconfig, and both carry the same `KUBECONFIG`
+  (see [k8s](plugins/k8s.md#two-clusters-on-one-target)).
 - **A credential named in `deps` or `tools`** is refused, located at that option:
   it would be run as an input and the target would run without the identity.
   `heph run //auth:c` is refused too: a credential is acquired for the targets

@@ -4491,18 +4491,20 @@ impl RunFiles {
         }
         let dir = merge_dir.unwrap_or_default();
         for m in merged {
+            // Where `finish_presented_keeping` merged it.
+            let doc_dir = m.presenter.files_dir(&dir);
             let files = m
                 .files
                 .into_iter()
                 .map(|(name, body)| {
-                    let path = dir.join(&name);
+                    let path = doc_dir.join(&name);
                     state.on_disk.insert(path.clone(), body);
                     (name, path)
                 })
                 .collect();
             state.merged.push(MergedDoc {
                 presenter: m.presenter,
-                dir: dir.clone(),
+                dir: doc_dir,
                 contributors: m
                     .contributors
                     .iter()
@@ -4732,10 +4734,12 @@ fn finish_presented_keeping(
             }
         }
         let presenter = presenters.get(component)?;
+        // Under the presenter's own subdirectory, when it declares one: a
+        // tool whose variable names a directory reads that directory alone.
         let out = presenter.merge_and_write(
             presenters.reservations(),
             &MergeRequest {
-                dir: dir.clone(),
+                dir: presenter.files_dir(&dir),
                 parts,
             },
         )?;

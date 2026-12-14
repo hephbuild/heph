@@ -5273,6 +5273,7 @@ dependencies = [
  "smart-default",
  "tempfile",
  "tokio",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -5584,7 +5585,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "core",
- "model",
  "plugin",
  "serde_json",
  "serde_yaml",

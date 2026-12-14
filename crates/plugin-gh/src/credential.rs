@@ -31,9 +31,9 @@ use hplugin::credential::kit::{
     strings,
 };
 use hplugin::credential::{
-    Availability, CheckRequest, CiDetector, Claim, CredentialPresenter, EnvName, HelperFieldType,
-    IdTokenProvider, PluginCredentialDecl, PresentRequest, PresenterDecl, Rendered, RespondRequest,
-    UnmatchedRequest,
+    Availability, CheckRequest, CiDetector, Claim, ConfigSection, CredentialPresenter, EnvName,
+    HelperFieldType, IdTokenProvider, MergeRequest, Merged, PluginCredentialDecl, PresentRequest,
+    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
 use percent_encoding::utf8_percent_encode;
@@ -80,9 +80,38 @@ struct GitConfig {
 }
 
 /// The git credential-helper protocol, injected through `GIT_CONFIG_*` so no
-/// gitconfig is written and the developer's own is never touched.
+/// gitconfig is written and the developer's own is never touched. The set is
+/// merged across one consumer's `gh.git` credentials, since git reads one
+/// `GIT_CONFIG_COUNT`.
 #[derive(Debug)]
 pub struct Git;
+
+/// A section's entries: the host as listed, and the helper value it names.
+const HOST_ENTRY: &str = "host";
+const HELPER_ENTRY: &str = "helper";
+
+/// What two credentials of one consumer are compared by: the host, lowercased,
+/// since a host name is case-insensitive (and `respond` matches it so).
+fn host_claim(host: &str) -> String {
+    host.to_ascii_lowercase()
+}
+
+/// The sentence for one host presented by two credentials, read after
+/// "… declares both A and B, and".
+fn host_clash(host: &str) -> String {
+    format!(
+        "both present the git host `{host}` — git asks one helper per host, so drop `{host}` \
+         from one of them"
+    )
+}
+
+fn section_entry<'a>(s: &'a ConfigSection, key: &str) -> anyhow::Result<&'a str> {
+    s.entries
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("a git config section has no `{key}`"))
+}
 
 /// The `protocol` and `host` of a git credential request, which is `key=value`
 /// lines up to a blank line or EOF, each ended by LF or CRLF.
@@ -136,6 +165,7 @@ impl CredentialPresenter for Git {
                 EnvName::Indexed("GIT_CONFIG_VALUE_".to_string()),
             ],
             env_prefixes: strings(&["GIT_CONFIG_"]),
+            config_keys: strings(&[HOST_ENTRY, HELPER_ENTRY]),
             accepts: vec![
                 accepts("password", GIT_PASSWORD, true),
                 accepts("username", USERNAME, false),
@@ -148,6 +178,8 @@ impl CredentialPresenter for Git {
     }
 
     /// A helper with no host matches no fetch; no field renders a template.
+    /// Each host is claimed: two credentials of one consumer presenting one
+    /// host are refused, naming both, since git asks one helper per host.
     fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: GitConfig = decode_config(COMPONENT, &req.config)?;
         no_deferred(COMPONENT, &req.config, &[])?;
@@ -157,28 +189,90 @@ impl CredentialPresenter for Git {
                  config with no host matches no fetch"
             );
         }
-        Ok(Vec::new())
+        Ok(cfg
+            .hosts
+            .iter()
+            .map(|h| {
+                let key = host_claim(h);
+                Claim {
+                    clash: host_clash(&key),
+                    label: key.clone(),
+                    key,
+                }
+            })
+            .collect())
     }
 
-    /// Through the environment rather than a gitconfig: it avoids generating a
-    /// file, avoids any chance of touching the developer's real one, and the
-    /// settings vanish with the process.
+    /// One section per host, naming this credential's helper; the
+    /// `GIT_CONFIG_*` set itself is the merge's.
     fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: GitConfig = decode_config(COMPONENT, &req.config)?;
         let call = helper_call(req, "git")?;
         let helper_value = format!("!{}", shell_join(&call.command, &call.args));
-        let mut env =
-            BTreeMap::from([("GIT_CONFIG_COUNT".to_string(), cfg.hosts.len().to_string())]);
-        for (i, host) in cfg.hosts.iter().enumerate() {
+        let sections = cfg
+            .hosts
+            .iter()
+            .map(|h| ConfigSection {
+                claims: vec![host_claim(h)],
+                entries: vec![
+                    (HOST_ENTRY.to_string(), h.clone()),
+                    (HELPER_ENTRY.to_string(), helper_value.clone()),
+                ],
+            })
+            .collect();
+        Ok(Rendered {
+            sections,
+            ..Rendered::default()
+        })
+    }
+
+    /// One indexed `GIT_CONFIG_*` set per consumer, because git reads one
+    /// `GIT_CONFIG_COUNT`: every `gh.git` credential's hosts, in host order,
+    /// each pointing at its own credential's helper. Through the environment
+    /// rather than a gitconfig: it avoids generating a file, avoids any chance
+    /// of touching the developer's real one, and the settings vanish with the
+    /// process.
+    ///
+    /// A host two credentials present is refused, naming both: git asks one
+    /// helper per host, so one identity would silently lose.
+    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+        let mut by_host: BTreeMap<&str, (&str, &str, &str)> = BTreeMap::new();
+        for part in &req.parts {
+            for s in &part.sections {
+                let Some(claim) = s.claims.first() else {
+                    anyhow::bail!("a git config section of {} claims no host", part.credential);
+                };
+                let entry = (
+                    part.credential.as_str(),
+                    section_entry(s, HOST_ENTRY)?,
+                    section_entry(s, HELPER_ENTRY)?,
+                );
+                match by_host.get(claim.as_str()) {
+                    Some((other, ..)) if *other != part.credential => {
+                        anyhow::bail!("{other} and {} {}", part.credential, host_clash(claim))
+                    }
+                    // One credential listing a host twice: the first spelling.
+                    Some(_) => {}
+                    None => {
+                        by_host.insert(claim, entry);
+                    }
+                }
+            }
+        }
+        if by_host.is_empty() {
+            return Ok(Merged::default());
+        }
+        let mut env = BTreeMap::from([("GIT_CONFIG_COUNT".to_string(), by_host.len().to_string())]);
+        for (i, (_, host, helper)) in by_host.values().enumerate() {
             env.insert(
                 format!("GIT_CONFIG_KEY_{i}"),
                 format!("credential.https://{host}.helper"),
             );
-            env.insert(format!("GIT_CONFIG_VALUE_{i}"), helper_value.clone());
+            env.insert(format!("GIT_CONFIG_VALUE_{i}"), (*helper).to_string());
         }
-        Ok(Rendered {
+        Ok(Merged {
             env,
-            ..Rendered::default()
+            ..Merged::default()
         })
     }
 

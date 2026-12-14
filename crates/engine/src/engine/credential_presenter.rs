@@ -20,7 +20,7 @@ use hcore::htvalue::signature::ParamType;
 use hplugin::credential::{
     AcceptedField, CheckRequest, Claim, CredentialPresenter, IdTokenProvider, Material,
     MergeRequest, Merged, PluginCredentialDecl, PresentRequest, PresenterDecl, Rendered,
-    Reservations, RespondRequest, check_declaration, check_merged, check_rendered, guarded,
+    Reservations, RespondRequest, check_declaration, check_merged, check_presented, guarded,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -192,18 +192,19 @@ impl RegisteredPresenter {
     }
 
     /// Render one credential's presentation without writing anything:
-    /// guarded `present`, then [`check_rendered`] against `res` (D25, R-D3).
+    /// guarded `present`, then [`check_presented`] against `res` (D25, R-D3).
     /// No IO, so a rewrite can call it under the run's file mutex, and
     /// qualification can call it with dummy material.
     pub fn render(&self, res: &Reservations, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let component = self.component.as_str();
         let rendered: Rendered = guarded(component, || self.presenter.present(req))?;
-        check_rendered(component, &self.decl, res, &rendered)?;
+        check_presented(component, &self.decl, res, &rendered, &req.credential)?;
         Ok(rendered)
     }
 
     /// The directory this presenter's files land in under a credential's
-    /// presentation directory `dir`: `dir` itself, or the declared `subdir`.
+    /// presentation directory `dir`, and its merged files under a consumer's:
+    /// `dir` itself, or the declared `subdir`.
     pub fn files_dir(&self, dir: &Path) -> PathBuf {
         match &self.decl.subdir {
             Some(sub) => dir.join(sub),

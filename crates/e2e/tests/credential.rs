@@ -2063,9 +2063,10 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
     Ok(())
 }
 
-/// The Docker helper writes a `credHelpers` config, a `docker-credential-heph`
-/// shim, and puts the shim's directory on `PATH` — which is the only presentation
-/// that touches `PATH`, because Docker resolves a helper by executable name.
+/// The Docker helper writes a `credHelpers` config, a per-credential
+/// `docker-credential-heph-<id>` shim, and puts the shim's directory on `PATH` —
+/// which is the only presentation that touches `PATH`, because Docker resolves a
+/// helper by executable name.
 #[tokio::test]
 async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2075,19 +2076,104 @@ async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result
        sources = [heph.auth.exec(["sh", "-c", "printf registry-material"])],
        present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
+    let shim = hplugin::credential::credential_shim("docker-credential-heph", "//auth:t");
     ws.write_build_file(
         "app",
-        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+        &format!(
+            r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:t"],
        run = ["cat \"$DOCKER_CONFIG/config.json\" > o.txt",
               # resolvable by name, and executable
-              "command -v docker-credential-heph > /dev/null",
-              "test -x \"$(command -v docker-credential-heph)\""])"#,
+              "command -v {shim} > /dev/null",
+              "test -x \"$(command -v {shim})\""])"#
+        ),
     );
     let doc: serde_json::Value =
         serde_json::from_str(&common::artifact_string(&*ws.run("//app:a").await?))
             .expect("valid json");
-    assert_eq!(doc["credHelpers"]["ghcr.io"], "heph");
+    assert_eq!(
+        doc["credHelpers"]["ghcr.io"],
+        hplugin::credential::credential_shim("heph", "//auth:t")
+    );
+    Ok(())
+}
+
+/// Two credentials presented through `oci.docker` for different registries
+/// reach a `docker`-shaped consumer as one `DOCKER_CONFIG`, whose
+/// `credHelpers` names both registries: Docker reads one config, which holds
+/// any number of them (pull from GHCR, push to ECR).
+#[tokio::test]
+async fn two_docker_credentials_for_two_registries_share_one_config() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ghcr", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ghcr-material"])],
+       present = heph.oci.docker(["ghcr.io"]))
+target(name = "ecr", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ecr-material"])],
+       present = heph.oci.docker(["123456789012.dkr.ecr.eu-west-1.amazonaws.com"]))
+"#,
+    );
+    let shim = |addr| hplugin::credential::credential_shim("docker-credential-heph", addr);
+    let (ghcr_shim, ecr_shim) = (shim("//auth:ghcr"), shim("//auth:ecr"));
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:ghcr", "//auth:ecr"],
+       run = ["cat \"$DOCKER_CONFIG/config.json\" > o.txt",
+              # each credential's own shim, both on PATH
+              "test -x \"$(command -v {ghcr_shim})\"",
+              "test -x \"$(command -v {ecr_shim})\""])"#
+        ),
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&common::artifact_string(&*ws.run("//app:a").await?))
+            .expect("valid json");
+    let helper = |addr| hplugin::credential::credential_shim("heph", addr);
+    assert_eq!(
+        doc,
+        serde_json::json!({"credHelpers": {
+            "ghcr.io": helper("//auth:ghcr"),
+            "123456789012.dkr.ecr.eu-west-1.amazonaws.com": helper("//auth:ecr"),
+        }}),
+    );
+    Ok(())
+}
+
+/// One registry presented by two credentials is a real conflict: Docker asks
+/// one helper for it, and which identity answers is not the target's to
+/// guess. The refusal names both credentials and the registry.
+#[tokio::test]
+async fn two_docker_credentials_for_one_registry_are_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ci", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ci-material"])],
+       present = heph.oci.docker(["ghcr.io", "quay.io"]))
+target(name = "dev", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf dev-material"])],
+       present = heph.oci.docker(["https://GHCR.io/"]))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", cache = False,
+       credentials = ["//auth:ci", "//auth:dev"])"#,
+    );
+    let err = match ws.run("//app:a").await {
+        Ok(_) => panic!("one registry from two credentials must be refused"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("declares both //auth:ci and //auth:dev"),
+        "{err}"
+    );
+    assert!(err.contains("`ghcr.io`"), "{err}");
     Ok(())
 }
 
@@ -2281,6 +2367,84 @@ async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Two credentials presented through `gh.git` for two hosts (github.com and a
+/// GitHub Enterprise host) reach one consumer as one indexed `GIT_CONFIG_*`
+/// set: git reads one count, so the hosts are merged, in host order, each
+/// pointing at its own credential's helper.
+#[tokio::test]
+async fn two_git_credentials_for_two_hosts_share_one_git_config() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "dotcom", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf dotcom-material"])],
+       present = heph.gh.git(["github.com"]))
+target(name = "ghe", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ghe-material"])],
+       present = heph.gh.git(["ghe.corp.example"]))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:dotcom", "//auth:ghe"],
+       run = ["printf '%s|%s|%s|%s|%s' \"$GIT_CONFIG_COUNT\" \"$GIT_CONFIG_KEY_0\" \"$GIT_CONFIG_VALUE_0\" \"$GIT_CONFIG_KEY_1\" \"$GIT_CONFIG_VALUE_1\" > o.txt"])"#,
+    );
+    let out = common::artifact_string(&*ws.run("//app:a").await?);
+    let parts: Vec<&str> = out.split('|').collect();
+    assert_eq!(parts.len(), 5, "{out}");
+    assert_eq!(parts[0], "2", "{out}");
+    assert_eq!(
+        parts[1], "credential.https://ghe.corp.example.helper",
+        "{out}"
+    );
+    assert_eq!(parts[3], "credential.https://github.com.helper", "{out}");
+    for value in [parts[2], parts[4]] {
+        assert!(value.starts_with('!'), "{out}");
+        assert!(value.contains("__auth-helper gh.git"), "{out}");
+    }
+    assert_ne!(
+        parts[2], parts[4],
+        "each host calls back for its own credential: {out}"
+    );
+    Ok(())
+}
+
+/// One host presented by two credentials is a real conflict: git asks one
+/// helper per host, and which identity answers is not the target's to guess.
+/// The refusal names both credentials and the host.
+#[tokio::test]
+async fn two_git_credentials_for_one_host_are_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ci", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ci-material"])],
+       present = heph.gh.git(["github.com", "ghe.corp.example"]))
+target(name = "dev", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf dev-material"])],
+       present = heph.gh.git(["GitHub.com"]))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", cache = False,
+       credentials = ["//auth:ci", "//auth:dev"])"#,
+    );
+    let err = match ws.run("//app:a").await {
+        Ok(_) => panic!("one host from two credentials must be refused"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("declares both //auth:ci and //auth:dev"),
+        "{err}"
+    );
+    assert!(err.contains("`github.com`"), "{err}");
+    Ok(())
+}
+
 /// The `k8s.kubernetes` presenter writes no document of its own: the author templates the
 /// kubeconfig and places the callback with `${helper:command}` / `${helper:args}`.
 #[tokio::test]
@@ -2300,6 +2464,106 @@ async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> 
     assert!(out.contains("__auth-helper"), "{out}");
     assert!(out.contains("kubernetes"), "{out}");
     assert!(out.contains("--socket"), "{out}");
+    Ok(())
+}
+
+/// Two credentials presented through `heph.k8s.exec_credential` (two
+/// clusters' users) reach one consumer as one users-only kubeconfig in the
+/// presenter's own subdirectory, holding both users, each `exec` calling back
+/// for its own credential, and one `KUBECONFIG` naming it: what a target
+/// lists the clusters' file after (`KUBECONFIG=$KUBECONFIG:clusters.yaml`).
+#[tokio::test]
+async fn two_kubernetes_credentials_share_one_kubeconfig() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "staging", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf staging-token"], kind = "bearer")],
+       present = heph.k8s.exec_credential(user = "staging-deployer"))
+target(name = "prod", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf prod-token"], kind = "bearer")],
+       present = heph.k8s.exec_credential(user = "prod-deployer"))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:staging", "//auth:prod"],
+       run = ["printf '%s\n' \"$KUBECONFIG\" > o.txt", "cat \"$KUBECONFIG\" >> o.txt"])"#,
+    );
+    let out = common::artifact_string(&*ws.run("//app:a").await?);
+    let (path, body) = out.split_once('\n').context("a path line")?;
+    assert!(
+        path.starts_with('/') && path.ends_with("/kubernetes/kubeconfig") && !path.contains(':'),
+        "one absolute path, in the presenter's subdirectory: {path}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(body).context("a JSON kubeconfig")?;
+    assert_eq!(doc["apiVersion"], "v1", "{doc}");
+    assert_eq!(doc["kind"], "Config", "{doc}");
+    assert!(doc.get("clusters").is_none() && doc.get("contexts").is_none());
+    let users = doc["users"].as_array().context("a users list")?;
+    let names: Vec<&str> = users.iter().filter_map(|u| u["name"].as_str()).collect();
+    assert_eq!(names, ["prod-deployer", "staging-deployer"], "{doc}");
+    let mut argvs = Vec::new();
+    for u in users {
+        let exec = &u["user"]["exec"];
+        assert_eq!(exec["apiVersion"], "client.authentication.k8s.io/v1beta1");
+        assert_eq!(exec["interactiveMode"], "Never");
+        assert!(
+            exec["command"].as_str().is_some_and(|c| c.starts_with('/')),
+            "an absolute path: {exec}"
+        );
+        let args: Vec<&str> = exec["args"]
+            .as_array()
+            .context("an args list")?
+            .iter()
+            .filter_map(|a| a.as_str())
+            .collect();
+        assert!(args.contains(&"__auth-helper"), "{exec}");
+        assert!(args.contains(&"k8s.kubernetes"), "{exec}");
+        assert!(args.contains(&"--socket"), "{exec}");
+        argvs.push(args);
+    }
+    assert_ne!(
+        argvs[0], argvs[1],
+        "each user calls back for its own credential: {doc}"
+    );
+    Ok(())
+}
+
+/// One kubeconfig user presented by two credentials is a real conflict:
+/// kubectl takes the first definition of a name, and which identity answers
+/// is not the target's to guess. The refusal names both credentials and the
+/// user, before anything is acquired.
+#[tokio::test]
+async fn two_kubernetes_credentials_for_one_user_are_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ci", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ci-token"], kind = "bearer")],
+       present = heph.k8s.exec_credential(user = "deployer"))
+target(name = "dev", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf dev-token"], kind = "bearer")],
+       present = heph.k8s.exec_credential(user = "deployer"))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", cache = False,
+       credentials = ["//auth:ci", "//auth:dev"])"#,
+    );
+    let err = match ws.run("//app:a").await {
+        Ok(_) => panic!("one user from two credentials must be refused"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("declares both //auth:ci and //auth:dev"),
+        "{err}"
+    );
+    assert!(err.contains("kubeconfig user `deployer`"), "{err}");
     Ok(())
 }
 

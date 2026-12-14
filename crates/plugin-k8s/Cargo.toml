@@ -16,6 +16,5 @@ serde_json = "1"
 
 [dev-dependencies]
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
-hmodel = { package = "model", path = "../model" }
-# Parses the kubeconfig `exec_credential` writes, as kubectl would.
+# Parses the kubeconfig the presenter merges for `exec_credential`, as kubectl would.
 serde_yaml = "0.9"

@@ -68,15 +68,26 @@ store, which the target reaches as described under
 
 | Presentation | Environment | Files (gone with the sandbox) | `PATH` |
 |---|---|---|---|
-| `heph.oci.docker([...])` | `DOCKER_CONFIG`, a generated directory | `config.json` in it: `{"credHelpers": {"<registry>": "heph", …}}`, one entry per listed registry, spelled as listed | the directory holding the `docker-credential-heph` shim, right after the target's own tools |
+| `heph.oci.docker([...])` | `DOCKER_CONFIG`, a generated directory | `config.json` in it: `{"credHelpers": {"<registry>": "heph-<id>", …}}`, one entry per listed registry, spelled as listed | the directory holding each credential's `docker-credential-heph-<id>` shim, right after the target's own tools |
 
-Nothing secret is on disk. `config.json` names a helper and no password: each
-time a client needs a registry's password it runs `docker-credential-heph get`,
-which asks the running heph, and heph answers from the credential's chain (re-acquiring it if it has
-expired). `cat "$DOCKER_CONFIG/config.json"` inside the target shows the
-registries it covers.
+`<id>` is 12 hex digits derived from the credential's address, so each
+credential has its own helper. Nothing secret is on disk. `config.json` names a
+helper and no password: each time a client needs a registry's password it runs
+`docker-credential-heph-<id> get`, which asks the running heph, and heph answers
+from that credential's chain (re-acquiring it if it has expired).
+`cat "$DOCKER_CONFIG/config.json"` inside the target shows the registries it
+covers and which helper answers each.
 
 <!-- tested: crates/e2e/tests/credential.rs::the_docker_helper_writes_a_shim_and_puts_it_on_path; nothing on disk, crates/bin-e2e/tests/auth_helper.rs::helper_material_never_touches_disk -->
+
+A target that names several `heph.oci.docker` credentials gets **one**
+`DOCKER_CONFIG`: Docker reads a single config, so heph merges every credential's
+registries into its `credHelpers`, each pointing at its own credential's shim.
+One registry listed by two of the target's credentials is refused, naming both
+credentials and the registry: Docker asks one helper per registry, and which
+identity should answer is not heph's to guess.
+
+<!-- tested: crates/e2e/tests/credential.rs::two_docker_credentials_for_two_registries_share_one_config, crates/e2e/tests/credential.rs::two_docker_credentials_for_one_registry_are_refused -->
 
 `DOCKER_CONFIG` replaces `~/.docker` for the whole run, so the host's
 `auths`, `credsStore`, `currentContext` and CLI plugins are not there: a
@@ -93,7 +104,7 @@ this plugin's registry drivers) for the registries listed.
 
 | Presenter | How it is presented | Wire shape |
 |---|---|---|
-| `oci.docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at a `docker-credential-heph` shim | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = the material's own, else `username` |
+| `oci.docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at the credential's `docker-credential-heph-<id>` shim, merged across the target's `oci.docker` credentials | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = the material's own, else `username` |
 
 `username` is the name a token-only credential is answered under. A registry
 takes a bearer token as the password of basic auth, under a username of its
@@ -111,7 +122,8 @@ for it with `username = "<token>"`.
 `oci.docker` is the only presentation that touches `PATH`, because Docker
 resolves a helper by executable name — its shim directory comes right after
 the target's own tools, so a declared tool of the same name wins. It owns the
-name `docker` in a presentation directory. Docker's `store` and `erase` reach
+name `docker` in a presentation directory, and claims each registry it lists,
+so two credentials of one target cannot both answer for one registry. Docker's `store` and `erase` reach
 it like any request, and it answers them with nothing and changes nothing,
 since the material is the chain's, not the tool's. Before presenters were
 named, this was the `"docker"` dialect; a helper now names `"oci.docker"`.
@@ -191,7 +203,7 @@ target(name = "release", driver = "oci.tag", ref = "${read://app:push}", tags = 
 ```
 
 The driver reads `credHelpers` from the mount's `DOCKER_CONFIG` and calls the
-`docker-credential-heph` shim the same way the docker CLI would. The pinned
+`docker-credential-heph-<id>` shim it names the same way the docker CLI would. The pinned
 source and the refresh rules therefore apply exactly as they do for any other
 consumer.
 
@@ -389,17 +401,46 @@ identity is for. A target naming no `credentials` is anonymous;
 `ambient_credentials = True` uses the host's own docker login instead (see
 [the three modes](#registry-drivers-ocipull-ocipush-ociexists-and-ocitag)).
 
+### Two registries: pull from GHCR, push to ECR
+
+A target that reads from one registry and writes to another names one
+credential per registry. A CLI sees them as one `DOCKER_CONFIG` whose
+`credHelpers` sends each registry to its own credential's helper, so
+`crane copy` (or `docker pull` then `docker push`) works across both:
+
+<!-- tested: crates/e2e/tests/credential.rs::two_docker_credentials_for_two_registries_share_one_config -->
+```python
+# //auth/BUILD: //auth:ghcr as in the ghcr.io recipe, and
+ECR = "111111111111.dkr.ecr.eu-west-1.amazonaws.com"
+ecr = target(
+    name    = "ecr",
+    driver  = "auth.credential",
+    sources = [heph.aws.ecr_login(tools = "//tools:aws", registry = ECR,
+                                  credentials = ["//auth:aws"])],
+    present = heph.oci.docker([ECR]),
+)
+
+# //app/BUILD
+target(name = "mirror", driver = "bash", tools = ["//tools:crane"],
+       credentials = ["//auth:ghcr", "//auth:ecr"], cache = False,
+       run = "crane copy ghcr.io/acme/base:1.2 "
+             + "111111111111.dkr.ecr.eu-west-1.amazonaws.com/base:1.2")
+```
+
+The registry drivers take the same pair, and pick, per request, the one
+credential that covers its registry. Each credential lists only its own
+registry: if both listed `ghcr.io`, the target would be refused, naming both.
+
 ### The docker CLI, crane, skopeo and podman
 
-Each reads the same `DOCKER_CONFIG`. Keep a CLI target to one docker-presenting
-credential that lists every registry the command talks to. The registry
-drivers pick a credential per registry, but a CLI sees one variable: each
-`heph.oci.docker` credential renders its own `DOCKER_CONFIG`, nothing merges
-them, and a `bash`/`exec` target with two fails when it starts (`` credential
-//auth:b presents `DOCKER_CONFIG`, but this target already sets it ``).
-Registry targets act on live state, so they are `cache = False`.
+Each reads the same `DOCKER_CONFIG`. A CLI target may list several
+`heph.oci.docker` credentials: they merge into one `config.json`, each
+registry pointing at its own credential's helper, so `crane copy` between two
+registries works as the registry drivers do. One registry listed by two of
+them is refused at parse, naming both (see above). Registry targets act on
+live state, so they are `cache = False`.
 
-<!-- untested: two docker credentials on one CLI target; the refusal is the exec driver's credential env check (crates/plugin-exec/src/pluginexec/mod.rs) -->
+<!-- tested: crates/e2e/tests/credential.rs::two_docker_credentials_for_two_registries_share_one_config -->
 
 <!-- tested (the shim and config.json a CLI reads): crates/e2e/tests/credential.rs::the_docker_helper_writes_a_shim_and_puts_it_on_path -->
 ```python

@@ -25,7 +25,8 @@ use std::process::{Output, Stdio};
 /// What the fixture target runs, sourced by its `bash` command. It calls the
 /// git helper through the argv heph wrote into `GIT_CONFIG_VALUE_0` (as git
 /// would: `!<command>` plus the operation), the Docker helper through the
-/// `docker-credential-heph` shim on `PATH` (as Docker would), and the git
+/// `docker-credential-<helper>` shim the config's `credHelpers` entry names,
+/// found on `PATH` (as Docker would), and the git
 /// helper once more with no `HOME`, from inside a broken workspace. Before the
 /// reads, it sends each helper the protocol's writes (`store`, `erase`). Each
 /// call's stdout, stderr and exit status land in `$out`. With `$hold` set it
@@ -47,20 +48,27 @@ for op in store erase; do
         | eval "$helper $op" > "$out/git-$op.out" 2> "$out/git-$op.err"
     echo $? > "$out/git-$op.code"
 done
-if command -v docker-credential-heph > /dev/null; then
+# Docker's own resolution: the registry's `credHelpers` entry names the helper,
+# whose executable is `docker-credential-<helper>` on `PATH`.
+dshim=
+if [ -n "${DOCKER_CONFIG:-}" ] && dconf="$(cat "$DOCKER_CONFIG/config.json")"; then
+    dhelper="${dconf#*\"git.example\":\"}"
+    dshim="docker-credential-${dhelper%%\"*}"
+fi
+if [ -n "$dshim" ] && command -v "$dshim" > /dev/null; then
     printf '{"ServerURL":"git.example","Username":"intruder","Secret":"intruder"}' \
-        | docker-credential-heph store > "$out/docker-store.out" 2> "$out/docker-store.err"
+        | "$dshim" store > "$out/docker-store.out" 2> "$out/docker-store.err"
     echo $? > "$out/docker-store.code"
     printf 'git.example\n' \
-        | docker-credential-heph erase > "$out/docker-erase.out" 2> "$out/docker-erase.err"
+        | "$dshim" erase > "$out/docker-erase.out" 2> "$out/docker-erase.err"
     echo $? > "$out/docker-erase.code"
 fi
 
 printf '%s' "$git_req" | eval "$helper get" > "$out/git.out" 2> "$out/git.err"
 echo $? > "$out/git.code"
 
-if command -v docker-credential-heph > /dev/null; then
-    printf 'git.example\n' | docker-credential-heph get > "$out/docker.out" 2> "$out/docker.err"
+if [ -n "$dshim" ] && command -v "$dshim" > /dev/null; then
+    printf 'git.example\n' | "$dshim" get > "$out/docker.out" 2> "$out/docker.err"
     echo $? > "$out/docker.code"
 fi
 

@@ -1,6 +1,6 @@
 use super::*;
 use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
-use hplugin::credential::{Reservations, check_declaration, check_rendered};
+use hplugin::credential::{Reservations, check_declaration, check_merged, check_presented};
 
 /// The settings the declaration types for a BUILD file are exactly the ones
 /// the presenter decodes, each with the type it decodes.
@@ -196,22 +196,110 @@ fn an_unmatched_helper_request_fails_naming_the_declared_ones() {
     assert!(!msg.contains("secret-material"), "{msg}");
 }
 
+/// A credential renders a section per registry naming its own helper, and
+/// its own shim; the config is the merge's.
 #[test]
-fn docker_presents_a_cred_helpers_config_and_its_shim() {
+fn docker_presents_its_registries_and_its_own_shim() {
     let m = material(&[("token", "t")], None);
     let r = Docker
         .present(&present_req(
             "//auth:reg",
-            serde_json::json!({"registries": ["ghcr.io"]}),
+            serde_json::json!({"registries": ["ghcr.io", "https://Quay.io/"]}),
             &m,
         ))
         .expect("present");
+    let helper = credential_shim("heph", "//auth:reg");
+    assert!(r.files.is_empty() && r.env.is_empty(), "{r:?}");
     assert_eq!(
-        r.files["config.json"],
-        br#"{"credHelpers":{"ghcr.io":"heph"}}"#
+        r.sections,
+        [("ghcr.io", "ghcr.io"), ("quay.io", "https://Quay.io/")].map(|(claim, registry)| {
+            ConfigSection {
+                claims: vec![claim.to_string()],
+                entries: vec![
+                    ("registry".to_string(), registry.to_string()),
+                    ("helper".to_string(), helper.clone()),
+                ],
+            }
+        })
     );
-    assert_eq!(r.env["DOCKER_CONFIG"], "/s/.heph/auth/c/docker");
-    assert_eq!(r.shims, [DOCKER_SHIM]);
+    // The executable Docker resolves the entry's helper name to.
+    assert_eq!(r.shims, [format!("docker-credential-{helper}")]);
+    assert_eq!(r.shims, [credential_shim(DOCKER_SHIM, "//auth:reg")]);
+}
+
+fn merge(parts: &[(&str, &[&str])]) -> anyhow::Result<Merged> {
+    let m = material(&[("token", "t")], None);
+    let parts = parts
+        .iter()
+        .map(|(credential, registries)| {
+            let r = Docker
+                .present(&present_req(
+                    credential,
+                    serde_json::json!({ "registries": registries }),
+                    &m,
+                ))
+                .expect("present");
+            hplugin::credential::MergePart {
+                credential: (*credential).to_string(),
+                sections: r.sections,
+            }
+        })
+        .collect();
+    Docker.merge(&MergeRequest {
+        dir: "/s/.heph/auth/docker".into(),
+        parts,
+    })
+}
+
+/// Two credentials' registries merge into one config, each registry naming
+/// its own credential's helper, in registry order whatever the credentials'
+/// order; `DOCKER_CONFIG` names the directory it is merged into.
+#[test]
+fn docker_merges_every_credentials_registries_into_one_config() {
+    let ghcr = credential_shim("heph", "//auth:ghcr");
+    let ecr = credential_shim("heph", "//auth:ecr");
+    let want = serde_json::json!({"credHelpers": {
+        "ghcr.io": ghcr,
+        "1.dkr.ecr.eu-west-1.amazonaws.com": ecr,
+        "quay.io": ghcr,
+    }});
+    for parts in [
+        [
+            ("//auth:ghcr", &["ghcr.io", "quay.io"][..]),
+            ("//auth:ecr", &["1.dkr.ecr.eu-west-1.amazonaws.com"][..]),
+        ],
+        [
+            ("//auth:ecr", &["1.dkr.ecr.eu-west-1.amazonaws.com"][..]),
+            ("//auth:ghcr", &["quay.io", "ghcr.io"][..]),
+        ],
+    ] {
+        let merged = merge(&parts).expect("merge");
+        assert_eq!(json(&merged.files["config.json"]), want);
+        assert_eq!(merged.env["DOCKER_CONFIG"], "/s/.heph/auth/docker");
+    }
+    // One credential listing a registry twice keeps its first spelling.
+    let merged = merge(&[("//auth:a", &["ghcr.io", "https://GHCR.io/"])]).expect("one credential");
+    assert_eq!(
+        json(&merged.files["config.json"]),
+        serde_json::json!({"credHelpers": {"ghcr.io": credential_shim("heph", "//auth:a")}})
+    );
+    assert_eq!(merge(&[]).expect("nothing"), Merged::default());
+}
+
+/// One registry from two credentials is refused at the merge too, naming
+/// both and the registry: the check's claims refuse it first, at parse.
+#[test]
+fn docker_refuses_one_registry_from_two_credentials() {
+    let err = merge(&[
+        ("//auth:ci", &["ghcr.io"]),
+        ("//auth:dev", &["https://GHCR.io/"]),
+    ])
+    .expect_err("one registry, two credentials");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.starts_with("//auth:ci and //auth:dev both present the docker registry `ghcr.io`"),
+        "{msg}"
+    );
 }
 
 /// The host holds the presenter to its declaration (D20): the declaration
@@ -234,7 +322,17 @@ fn the_declaration_and_a_render_pass_the_host_check() {
                 &material(&[("token", "t")], None),
             ))
             .expect("present");
-        check_rendered(&component, &decl, &res, &rendered).expect("in bounds");
+        check_presented(&component, &decl, &res, &rendered, "//auth:c").expect("in bounds");
+        let merged = p
+            .merge(&MergeRequest {
+                dir: "/s/.heph/auth/docker".into(),
+                parts: vec![hplugin::credential::MergePart {
+                    credential: "//auth:c".to_string(),
+                    sections: rendered.sections,
+                }],
+            })
+            .expect("merge");
+        check_merged(&component, &decl, &res, &merged).expect("merged in bounds");
     }
 }
 
@@ -253,8 +351,8 @@ fn the_docker_subdirectory_is_owned() {
     assert!(format!("{err:#}").contains(COMPONENT), "{err:#}");
 }
 
-/// A presentation with no registry is refused at parse; one with a registry
-/// claims nothing.
+/// A presentation with no registry is refused at parse; one with registries
+/// claims each, as compared (no scheme, no trailing slash, lowercased).
 #[test]
 fn the_check_needs_a_registry() {
     let err = testing::check(&Docker, serde_json::json!({"registries": []}), &[], &[])
@@ -265,12 +363,20 @@ fn the_check_needs_a_registry() {
     );
     let claims = testing::check(
         &Docker,
-        serde_json::json!({"registries": ["ghcr.io"]}),
+        serde_json::json!({"registries": ["ghcr.io", "https://Quay.io/"]}),
         &[],
         &[],
     )
     .expect("a registry");
-    assert!(claims.is_empty());
+    let keys: Vec<&str> = claims.iter().map(|c| c.key.as_str()).collect();
+    assert_eq!(keys, ["ghcr.io", "quay.io"]);
+    assert!(
+        claims[1]
+            .clash
+            .starts_with("both present the docker registry `quay.io`"),
+        "{:?}",
+        claims[1]
+    );
 }
 
 /// What the auth plugin's helper derive used to refuse for docker: an unknown

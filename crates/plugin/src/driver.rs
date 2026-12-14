@@ -1752,7 +1752,9 @@ pub struct CredentialMount {
     ///
     /// Only the Docker credential-helper protocol needs this, because Docker
     /// resolves a helper by executable name and nothing else will find a
-    /// `docker-credential-heph` shim.
+    /// credential's `docker-credential-heph-<id>` shim. Each credential's
+    /// mount lists the directory holding its own shim, while its
+    /// `DOCKER_CONFIG` is the target's one merged config.
     pub path_prefix: Vec<std::path::PathBuf>,
     /// Every material value this target's output must be scrubbed of.
     ///

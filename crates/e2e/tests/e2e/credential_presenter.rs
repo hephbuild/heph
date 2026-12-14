@@ -250,16 +250,19 @@ target(name = "t", driver = "auth.credential",
 async fn presentation_shims_come_after_the_targets_tools() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file("auth", DOCKER_CREDENTIAL);
+    let shim = hplugin::credential::credential_shim("docker-credential-heph", "//auth:t");
     ws.write_build_file(
         "app",
-        r#"
+        &format!(
+            r#"
 target(name = "tool", driver = "bash", out = "mytool",
        run = ["printf '#!/bin/sh\necho tool\n' > mytool", "chmod +x mytool"])
 target(name = "a", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:t"],
-       tools = {"t": ["//app:tool"]},
-       run = ["printf '%s\n%s\n%s\n' \"$PATH\" \"$TOOL_T\" \"$(command -v docker-credential-heph)\" > o.txt"])
-"#,
+       tools = {{"t": ["//app:tool"]}},
+       run = ["printf '%s\n%s\n%s\n' \"$PATH\" \"$TOOL_T\" \"$(command -v {shim})\" > o.txt"])
+"#
+        ),
     );
     let out = crate::common::artifact_string(&*ws.run("//app:a").await?);
     let mut lines = out.lines();
@@ -292,18 +295,21 @@ target(name = "a", driver = "bash", out = "o.txt", cache = False,
 async fn a_shim_named_like_a_declared_tool_loses_to_the_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file("auth", DOCKER_CREDENTIAL);
+    let shim = hplugin::credential::credential_shim("docker-credential-heph", "//auth:t");
     ws.write_build_file(
         "app",
-        r#"
-target(name = "helper", driver = "bash", out = "docker-credential-heph",
-       run = ["printf '#!/bin/sh\ncat >/dev/null\necho from-the-tool\n' > docker-credential-heph",
-              "chmod +x docker-credential-heph"])
+        &format!(
+            r#"
+target(name = "helper", driver = "bash", out = "{shim}",
+       run = ["printf '#!/bin/sh\ncat >/dev/null\necho from-the-tool\n' > {shim}",
+              "chmod +x {shim}"])
 target(name = "a", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:t"],
-       tools = {"h": ["//app:helper"]},
+       tools = {{"h": ["//app:helper"]}},
        run = ["test -f \"$DOCKER_CONFIG/config.json\"",
-              "echo ghcr.io | docker-credential-heph get > o.txt"])
-"#,
+              "echo ghcr.io | {shim} get > o.txt"])
+"#
+        ),
     );
     let out = crate::common::artifact_string(&*ws.run("//app:a").await?);
     assert_eq!(out.trim(), "from-the-tool");

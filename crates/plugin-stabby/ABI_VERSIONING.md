@@ -264,8 +264,14 @@ skipped in silence.
   `CheckRequest` in, the `Vec<Claim>` the presentation makes on a consumer
   out), synchronous. The declaration (`PresenterDecl`) carries what the
   presenter renders (`env`, `files`, `subdir`, `config_keys`,
-  `merged_files`, `shims`, `accepts`, `responds`, `reads_request`,
-  `templated`) and what its plugin declares through it: the material
+  `merged_files`, `shims`, `credential_shims`, `accepts`, `responds`,
+  `reads_request`, `templated`) and what its plugin declares through it.
+  A `credential_shims` name is written per credential as
+  `hplugin::credential::credential_shim(name, address)` (`<name>-<12 hex>`),
+  which the host checks the render against, so a document merged across
+  one consumer's credentials can point each entry at its own credential's
+  shim; a presenter with a `subdir` has its `merged_files` written there,
+  once per consumer (`oci.docker`'s `docker/config.json`). And the material
   `kinds` it knows, `content_selectors`, `env_prefixes` and `owned_names`
   it reserves, and its claim rules (`uniform_claims`, `env_claim`). It
   also carries `helper_fields`: the settings a helper naming the presenter
