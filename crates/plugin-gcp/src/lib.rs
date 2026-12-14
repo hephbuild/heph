@@ -1,9 +1,10 @@
 //! The gcp plugin's credential presenter: GCP executable-sourced
 //! external-account credentials.
 //!
-//! `heph.auth.gcp(...)` and a `helper` with `dialect = "gcp"` keep their names
-//! (D7): the auth plugin maps the dialect to this presenter, and a workspace
-//! that does not configure the `gcp` plugin is refused at parse, naming it.
+//! A credential presents it with `helper = {"presenter": "gcp", ...}` (or
+//! `heph.auth.gcp(...)`); the rest of that dict is this presenter's config,
+//! which it checks itself. A workspace that does not configure the `gcp`
+//! plugin is refused at parse, naming the component.
 
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_call, json_line, no_deferred, path_string, require,

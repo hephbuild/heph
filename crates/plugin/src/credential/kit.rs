@@ -119,7 +119,7 @@ pub fn render(
         Some("helper") => {
             let helper = ctx.helper.ok_or_else(|| {
                 unknown(format!(
-                    "`${{helper:{}}}` needs a `helper` dialect on this presentation",
+                    "`${{helper:{}}}` needs a `helper` on this presentation",
                     r.arg
                 ))
             })?;
@@ -363,9 +363,8 @@ pub fn is_write(req: &RespondRequest) -> bool {
 pub fn require<'a>(m: &'a Material, names: &[&str], what: &str) -> anyhow::Result<&'a str> {
     m.field(names).ok_or_else(|| {
         anyhow::anyhow!(
-            "this credential has no {what} — the {} dialect needs a field named one of {}; this \
+            "this credential has no {what} — its presenter needs a field named one of {}; this \
              source yields {}",
-            what,
             names.join(", "),
             if m.fields.is_empty() {
                 "nothing".to_string()
