@@ -1539,10 +1539,13 @@ ignore them (`` `endpoint` is not a setting of the backend that serves …: it
 takes none ``). heph's own schemes take neither.
 
 **A plugin may claim its store's `https://` hosts.** A backend declares the
-host suffixes its store answers on, and how a URI on one is written on its
-scheme. With that plugin configured, a cache on such a host is refused when
-the engine starts, since a plain HTTP cache would reach it without signing,
-and the error gives the rewritten URI:
+host suffixes its store answers on, the patterns of the store's hosts under
+each, and how a URI on one is written on its scheme. A host is claimed only
+when one of those patterns matches it: another service under the same suffix
+(an API gateway or a load balancer under `amazonaws.com`) stays a plain HTTP
+cache. With that plugin configured, a cache on a claimed host is refused
+when the engine starts, since a plain HTTP cache would reach it without
+signing, and the error gives the rewritten URI:
 
 ```
 remote cache uri https://<bucket>.s3.<region>.amazonaws.com/<path> is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `s3://<bucket>/<path>`, which the cache backend `aws.s3` serves (`heph tool plugins` lists the schemes each configured plugin serves; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)

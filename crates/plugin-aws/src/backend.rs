@@ -66,9 +66,11 @@ pub const REGION: &str = "region";
 pub const OPTIONS: &[&str] = &[ENDPOINT, REGION];
 
 /// The `https://` hosts S3's store answers on, each written on `s3://`:
-/// - AWS, path style (`s3.<region>.amazonaws.com/<bucket>/…`) and
-///   virtual-hosted (`<bucket>.s3[.-]<region>.amazonaws.com/…`); any other
-///   `amazonaws.com` host is claimed too, with no rewrite;
+/// - AWS, path style (`s3[.-]<region>.amazonaws.com/<bucket>/…`, and
+///   `s3-fips.…`) and virtual-hosted
+///   (`<bucket>.s3[.-]<region>.amazonaws.com/…`). Only these are claimed:
+///   any other `amazonaws.com` host (an API gateway, a load balancer, even
+///   one named `s3-…`) is another service, and stays a plain HTTP cache;
 /// - Cloudflare R2 (`<account>.r2.cloudflarestorage.com/<bucket>/…`), which
 ///   needs the account host as the cache's `endpoint`.
 pub fn https_hosts() -> Vec<HttpsHost> {
@@ -83,17 +85,23 @@ pub fn https_hosts() -> Vec<HttpsHost> {
     vec![
         HttpsHost {
             suffix: "amazonaws.com".to_owned(),
-            // Virtual-hosted first: a bucket named `s3…` would match the
-            // path style's `s3*` too, and lose its name to the path.
+            // Virtual-hosted first: a bucket named `s3` would match the path
+            // style's `s3.**` too, and lose its name to the path.
             rewrites: vec![
-                rewrite("{bucket}.s3.*", "s3://{bucket}/{path}", false),
-                rewrite("{bucket}.s3-*", "s3://{bucket}/{path}", false),
-                rewrite("s3*", "s3://{first}/{rest}", false),
+                rewrite("{bucket}.s3.**", "s3://{bucket}/{path}", false),
+                rewrite("{bucket}.s3-**", "s3://{bucket}/{path}", false),
+                rewrite("s3.**", "s3://{first}/{rest}", false),
+                rewrite("s3-fips.**", "s3://{first}/{rest}", false),
+                // The legacy dash-region host is one label
+                // (`s3-us-west-2.amazonaws.com`): `*` stops at it, so a
+                // load balancer named `s3-…` (`s3-x-1.<region>.elb.…`) is
+                // not taken for it.
+                rewrite("s3-*.amazonaws.com", "s3://{first}/{rest}", false),
             ],
         },
         HttpsHost {
             suffix: "r2.cloudflarestorage.com".to_owned(),
-            rewrites: vec![rewrite("*", "s3://{first}/{rest}", true)],
+            rewrites: vec![rewrite("**", "s3://{first}/{rest}", true)],
         },
     ]
 }
