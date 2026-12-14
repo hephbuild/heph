@@ -61,7 +61,9 @@ impl<'a> Declared<'a> {
         };
         let kind = kinds.iter().find(|k| k.name == name).ok_or_else(|| {
             anyhow::anyhow!(
-                "unknown material kind {name:?} — a source's `kind` is one of {}",
+                "unknown material kind {name:?} — a source's `kind` is one of {} (a plugin \
+                 declares its own kinds: add its entry to `plugins:`; `heph tool plugins` lists \
+                 the configured plugins)",
                 text_kinds(kinds)
             )
         })?;
@@ -304,7 +306,7 @@ impl When {
                 "ci" => Self::Ci,
                 "interactive" => Self::Interactive,
                 other => anyhow::bail!(
-                    "unknown `when` value {other:?} — the vocabulary is `ci`, `ci:<provider>`, \
+                    "unknown `when` value {other:?} — the vocabulary is `ci`, `ci:<name>`, \
                      `interactive`, `env:NAME`, `os:linux`, `os:darwin`. It is deliberately a \
                      fixed list rather than an expression language"
                 ),
@@ -316,7 +318,7 @@ impl When {
                 anyhow::bail!("unknown `when = \"os:{other}\"` — heph supports linux and darwin")
             }
             Some(_) => anyhow::bail!(
-                "unknown `when` value {s:?} — the vocabulary is `ci`, `ci:<provider>`, \
+                "unknown `when` value {s:?} — the vocabulary is `ci`, `ci:<name>`, \
                  `interactive`, `env:NAME`, `os:linux`, `os:darwin`"
             ),
         })
@@ -1449,10 +1451,15 @@ impl SourceDecl {
                 // which `heph.auth.oidc` calls; a hand-written dict cannot, so
                 // it is pointed at the function (G8).
                 if !OIDC_PROVIDERS.contains(&provider.as_str()) {
+                    let (named, call) = if provider.is_empty() {
+                        ("names none".to_owned(), "\"<provider>\"".to_owned())
+                    } else {
+                        (format!("not {provider:?}"), format!("{provider:?}"))
+                    };
                     anyhow::bail!(
                         "an inline `oidc` source names `provider = \"generic\"` (a token named \
-                         by variable or file), not {provider:?}: a provider a plugin registers \
-                         is its function, which `heph.auth.oidc({provider:?})` calls"
+                         by variable or file), {named}: a provider a plugin registers is its \
+                         function, which `heph.auth.oidc({call})` calls"
                     );
                 }
                 let audience = m
@@ -2353,9 +2360,15 @@ mod tests {
                 .expect("exec");
             format!("{:#}", source.yields(&config, &kinds).expect_err("refused"))
         };
+        let unknown = exec("Bearer", None);
         assert!(
-            exec("Bearer", None).contains("unknown material kind \"Bearer\""),
+            unknown.contains("unknown material kind \"Bearer\""),
             "case-sensitive"
+        );
+        // A kind of an unconfigured plugin's: the remedy is its entry.
+        assert!(
+            unknown.contains("`plugins:`") && unknown.contains("`heph tool plugins`"),
+            "{unknown}"
         );
         assert!(exec("files", None).contains("yields fields"));
         assert!(
@@ -2622,21 +2635,29 @@ mod tests {
     /// the function and the plugin entry.
     #[test]
     fn an_inline_oidc_with_a_plugin_provider_points_at_the_function() {
-        for (pairs, provider) in [
+        for (pairs, named, call) in [
             (
                 vec![("kind", s("oidc")), ("provider", s("fixture_ci"))],
-                "fixture_ci",
+                "not \"fixture_ci\"",
+                "heph.auth.oidc(\"fixture_ci\")",
             ),
-            (vec![("kind", s("oidc"))], ""),
-            (vec![("kind", s("oidc")), ("audience", s("a"))], ""),
+            // No provider says so, rather than quoting an empty one.
+            (
+                vec![("kind", s("oidc"))],
+                "names none",
+                "heph.auth.oidc(\"<provider>\")",
+            ),
+            (
+                vec![("kind", s("oidc")), ("audience", s("a"))],
+                "names none",
+                "heph.auth.oidc(\"<provider>\")",
+            ),
         ] {
             let msg = parse_err(&pairs);
-            for want in [
-                format!("heph.auth.oidc({provider:?})"),
-                "provider = \"generic\"".to_string(),
-            ] {
-                assert!(msg.contains(&want), "{want:?} missing from: {msg}");
+            for want in [named, call, "provider = \"generic\""] {
+                assert!(msg.contains(want), "{want:?} missing from: {msg}");
             }
+            assert!(!msg.contains("\"\""), "an empty name quoted: {msg}");
         }
     }
 

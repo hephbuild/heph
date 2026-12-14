@@ -117,8 +117,9 @@ tempfile = "3.27"
 [dev-dependencies]
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
 # The vendor presenters (D7), which the credential tests register beside auth's;
-# gh's also for `heph.gh.actions_id_token`, which `heph.auth.oidc("github_actions")`
-# calls (D7), for the golden keys.
+# gh's also for the `github_actions` identity-token provider it declares, whose
+# `heph.gh.actions_id_token` `heph.auth.oidc("github_actions")` calls (G8), for
+# the golden keys.
 hplugin-aws = { package = "plugin-aws", path = "../plugin-aws" }
 hplugin-gcp = { package = "plugin-gcp", path = "../plugin-gcp" }
 hplugin-gh = { package = "plugin-gh", path = "../plugin-gh" }

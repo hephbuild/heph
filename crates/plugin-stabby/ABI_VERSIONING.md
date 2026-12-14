@@ -284,7 +284,12 @@ skipped in silence.
   or not (empty bytes for none; undecodable bytes fail the load): its
   `ci_detectors` (`CiDetector`: name, variable, optional value) and
   `id_token_providers` (`IdTokenProvider`: name, the plugin function that
-  mints for it). The host refuses a clash with any registered
+  mints for it, and `available`, the rules under which a bare
+  `heph.auth.oidc(audience = …)` may pick it: each `{"env": [names],
+  "files": [{"path": "/abs"} | {"env": "VAR"}]}`, both lists optional; a
+  serde default, empty meaning "only when named", so the JSON stays
+  readable both ways and the layout, hence the ABI version, is unchanged).
+  The host refuses a clash with any registered
   declaration, whichever loaded first. Source methods
   `SOURCE_YIELDS` (1, synchronous, at parse; the request is
   `[config, kinds]`, the source's config and every registered
