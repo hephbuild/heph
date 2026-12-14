@@ -260,6 +260,12 @@ pub(crate) fn compact_as(
     if let Some(u) = downcast_chain_ref::<crate::engine::invoke::InvocationInUse>(e) {
         diagnostic.hints.push(u.hint());
     }
+    // A retryable failure nothing asked to retry: how to (engine-retry I4).
+    if let Some(h) = downcast_chain_ref::<crate::engine::execute_retry::RetryState>(e)
+        .and_then(crate::engine::execute_retry::RetryState::hint)
+    {
+        diagnostic.hints.push(h);
+    }
     // A credential loop: how to break it.
     if let Some(l) = downcast_chain_ref::<crate::engine::credential::CredentialLoop>(e) {
         diagnostic.hints.push(l.hint());

@@ -1088,7 +1088,7 @@ impl Engine {
                     inputs,
                     hashin: String::new(),
                     scratch,
-                    credentials,
+                    credentials: &credentials,
                     deferred,
                     wrapper: req.wrapper,
                     shell: req.shell,

@@ -664,11 +664,39 @@ impl SandboxTeardown {
     /// mount, as the FUSE bridge's own cleanup job does for a passing run,
     /// and under the same generation check as `dir`: a successor of this addr
     /// reuses the same upper path.
-    pub fn reclaim(mut self, fuse_upper: Option<PathBuf>) {
+    pub fn reclaim(self, fuse_upper: Option<PathBuf>) {
+        self.reclaim_notifying(fuse_upper, None);
+    }
+
+    /// [`reclaim`](Self::reclaim), for a run that waits for it: the returned
+    /// receiver resolves once the removal has run (it removed, declined,
+    /// failed or panicked) and the `sandbox` slot it carried is back, or once
+    /// it is dropped unrun (a closed lane). Either way nothing of this
+    /// removal is left to run. Dropping the receiver does not stop the
+    /// removal.
+    ///
+    /// A retried attempt awaits it before it releases the execute lock
+    /// (engine-retry I2): the generation check is per process, so a removal
+    /// still queued when another process takes the lock could delete that
+    /// process's live sandbox.
+    pub fn reclaim_awaitable(
+        self,
+        fuse_upper: Option<PathBuf>,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, removed) = tokio::sync::oneshot::channel();
+        self.reclaim_notifying(fuse_upper, Some(done));
+        removed
+    }
+
+    fn reclaim_notifying(
+        mut self,
+        fuse_upper: Option<PathBuf>,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
         self.armed = false;
         self.job = None;
         let Some(upper) = fuse_upper else {
-            self.enqueue_reclaim();
+            self.enqueue_reclaim(done);
             return;
         };
         let dir = self.dir.clone();
@@ -685,37 +713,61 @@ impl SandboxTeardown {
         enqueue(
             Lane::Reclaim,
             format!("reclaim {}", self.dir.display()),
-            releasing(
-                generation::guarded(self.dir.clone(), self.generation, job),
-                self.slot.take(),
-                std::mem::take(&mut self.hold),
-                self.removals.take(),
+            notifying(
+                releasing(
+                    generation::guarded(self.dir.clone(), self.generation, job),
+                    self.slot.take(),
+                    std::mem::take(&mut self.hold),
+                    self.removals.take(),
+                ),
+                done,
             ),
             Arc::clone(&self.pending),
         );
     }
 
-    fn enqueue_reclaim(&mut self) {
+    fn enqueue_reclaim(&mut self, done: Option<tokio::sync::oneshot::Sender<()>>) {
         let (dir, generation) = (self.dir.clone(), self.generation);
         let label = format!("reclaim {}", dir.display());
         enqueue(
             Lane::Reclaim,
             label,
-            releasing(
-                Box::new(move || generation::remove_stale(&dir, generation)),
-                self.slot.take(),
-                std::mem::take(&mut self.hold),
-                self.removals.take(),
+            notifying(
+                releasing(
+                    Box::new(move || generation::remove_stale(&dir, generation)),
+                    self.slot.take(),
+                    std::mem::take(&mut self.hold),
+                    self.removals.take(),
+                ),
+                done,
             ),
             Arc::clone(&self.pending),
         );
     }
 }
 
+/// `job`, telling `done` once it has run, the slot `releasing` gave it back
+/// included. An unwind or a job dropped unrun drops `done` instead, which its
+/// receiver reads as the same "nothing left to run".
+fn notifying(
+    job: SandboxCleanupJob,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+) -> SandboxCleanupJob {
+    let Some(done) = done else {
+        return job;
+    };
+    Box::new(move || {
+        let removed = job();
+        // The waiter may be gone (its execute was cancelled): nothing to tell.
+        let _unheard = done.send(());
+        removed
+    })
+}
+
 impl Drop for SandboxTeardown {
     fn drop(&mut self) {
         if self.armed {
-            self.enqueue_reclaim();
+            self.enqueue_reclaim(None);
         }
     }
 }

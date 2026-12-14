@@ -43,7 +43,7 @@ struct InvalEntry {
     name: OsString,
 }
 
-const TTL: Duration = Duration::from_secs(1);
+const TTL: Duration = crate::ENTRY_TTL;
 const BLOCK_SIZE: u32 = 4096;
 /// Physical mode for files in the upper layer. Always FUSE-process-writable
 /// so subsequent FUSE write ops can reopen the file with `O_WRONLY`

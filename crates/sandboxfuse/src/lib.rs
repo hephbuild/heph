@@ -26,6 +26,13 @@ pub use support::{FuseSupport, support_check};
 /// blob's seekable zstd frame size, so a chunk decodes exactly one frame.
 pub const COMPRESSED_READ_CHUNK: usize = 1 << 20;
 
+/// How long the kernel may keep an entry or attribute the mount replied with:
+/// after a removal it can show a deleted file for up to this long. The engine
+/// waits at least this long between a retried attempt's sandbox reclaim and
+/// the next attempt's run (engine-retry D8). Defined here, beside the stub,
+/// so a build without FUSE support reads the same value.
+pub const ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(all(unix, feature = "fuse-sandbox"))]
 mod chunk_cache;
 

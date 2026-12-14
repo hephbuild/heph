@@ -6984,6 +6984,9 @@ impl Engine {
                         execute_guard: _execute_guard,
                         live_log: _live_log,
                         streamed,
+                        // What retrying did, for `ResultEnd` (engine-retry
+                        // D13; read by the next stage).
+                        retry: _retry,
                     } = engine
                         .clone()
                         .execute(
