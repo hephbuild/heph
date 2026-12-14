@@ -504,7 +504,12 @@ it unsigned), and the error gives the `s3://` form:
 
 The rewrite keeps the bucket and the path, not the region: add `region:`.
 Without the plugin configured, such a URI is a plain HTTP cache, as any
-`https://` one is.
+`https://` one is: nothing refuses it up front, its requests go out unsigned,
+and a bucket that is not public answers 403 at the first lookup. The cache is
+then turned off for the run with an `authentication failed` warning that says
+the cache has no `credential:` and points at the plugin's scheme. Configure
+the plugin, or write the cache as `s3://`.
+<!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_https_refusal_hints_at_a_plugin_scheme -->
 
 ### Who signs: the environment
 

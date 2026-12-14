@@ -528,7 +528,11 @@ either rather than ignoring it.
 **`https://storage.googleapis.com/…` stays a plain HTTP cache.** The plugin
 claims no `https://` host: a public bucket read over plain HTTP, unsigned,
 worked before the backend moved into the plugin and still does. A bucket that
-needs signing is written `gs://`.
+needs signing is written `gs://`. Over `https://`, with or without the plugin,
+nothing refuses it up front: its requests go out unsigned, the bucket answers
+403 at the first lookup, and the cache is turned off for the run with an
+`authentication failed` warning that says the cache has no `credential:` and
+points at the plugin's scheme.
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::the_gcs_host_behind_https_stays_an_http_cache -->
 
 ### Who signs: the environment

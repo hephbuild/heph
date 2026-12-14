@@ -130,6 +130,10 @@ that plugin's entry in `plugins:`:
   the vendor's plugin. The old `heph.auth.*` name has no forward and fails as
   an unknown function; "Presenters", under "Sources and presenters are plugin
   components", maps each old name to the new one.
+- An `s3://`, `gs://` or `az://` cache in `caches:` needs the `aws`, `gcp` or
+  `azure` plugin: heph serves no object store's scheme itself. Without it,
+  every command that uses the cache refuses to start (see "Who serves a
+  cache's scheme").
 
 ## What an author writes
 
@@ -1545,8 +1549,11 @@ remote cache uri https://<bucket>.s3.<region>.amazonaws.com/<path> is a cloud ob
 ```
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
 
-Without the plugin, the same URI is a plain HTTP cache. Each plugin's page
-lists the hosts it claims.
+Without the plugin, the same URI is a plain HTTP cache, sent unsigned. A
+401 or 403 on an `https://` cache with no `credential:` turns it off for the
+run with a warning that adds: if the host is a cloud object store, write the
+URI on the scheme its plugin serves and add that plugin to `plugins:`. Each
+plugin's page lists the hosts it claims.
 
 The caches are built once every plugin has registered. A cache whose scheme
 no configured plugin serves stops the command when the engine starts, with no
