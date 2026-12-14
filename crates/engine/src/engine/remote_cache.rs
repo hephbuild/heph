@@ -1263,7 +1263,7 @@ impl RemoteCacheSet {
                     // One cell, read by the backend through its context and
                     // settled by the engine, against what the backend accepts.
                     let credential =
-                        CacheCredentialCell::for_def(def, &registered.decl.accepts, kinds);
+                        CacheCredentialCell::for_def(def, &registered.decl.accepts, kinds)?;
                     let remedy: Arc<std::sync::OnceLock<String>> = Arc::default();
                     let backend = PluginCacheBackend::new(
                         Arc::clone(registered),
@@ -1322,7 +1322,7 @@ impl RemoteCacheSet {
                 "http" => HTTP_ACCEPTS,
                 _ => &[],
             };
-            let credential = CacheCredentialCell::for_def(def, accepts, kinds);
+            let credential = CacheCredentialCell::for_def(def, accepts, kinds)?;
             let backend = remote_cache_objstore::from_uri(
                 &def.uri,
                 def.concurrency,

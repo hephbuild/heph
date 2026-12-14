@@ -81,6 +81,19 @@ impl MaterialKindDecl {
         )
     }
 
+    /// `field` of `material`, under the first of its
+    /// [`spellings`](Self::spellings) the material holds: how a reader of a
+    /// kind's field sees what [`check`](Self::check) accepted.
+    pub fn field<'m>(
+        &self,
+        material: &'m crate::credential::Material,
+        field: &str,
+    ) -> Option<&'m str> {
+        self.spellings(field)
+            .find_map(|n| material.fields.get(n))
+            .map(String::as_str)
+    }
+
     /// Whether `material` is of this kind: it holds every required
     /// [`field`](Self::fields) under one of its [`spellings`](Self::spellings),
     /// or, for a kind of files, at least one file. `Err` names the first field
@@ -105,11 +118,16 @@ impl MaterialKindDecl {
 
     /// The kind a set of field names is structurally, when exactly one of
     /// `kinds` fits (D4: a legacy undeclared source is typed from its
-    /// fields). A kind fits when the set holds every field it requires; a
-    /// kind that requires none (files) never fits a field set.
+    /// fields). A kind fits when the set holds every field it requires,
+    /// under one of its [`spellings`](Self::spellings) as
+    /// [`check`](Self::check) reads it; a kind that requires none (files)
+    /// never fits a field set.
     pub fn infer<'k>(fields: &BTreeSet<String>, kinds: &'k [MaterialKindDecl]) -> Option<&'k str> {
         let mut fits = kinds.iter().filter(|k| {
-            !k.fields.is_empty() && k.fields.iter().all(|f| fields.contains(f.as_str()))
+            !k.fields.is_empty()
+                && k.fields
+                    .iter()
+                    .all(|f| k.spellings(f).any(|n| fields.contains(n)))
         });
         match (fits.next(), fits.next()) {
             (Some(one), None) => Some(one.name.as_str()),
@@ -519,6 +537,23 @@ mod tests {
         assert_eq!(bearer.check(&m(&[("token", "t")])), Ok(()));
         assert_eq!(basic.check(&m(&[("username", "u")])), Err("password"));
         assert_eq!(files.check(&pair), Err(FILES_KIND));
+
+        // What the check accepted, a reader and the inference see too.
+        assert_eq!(kind.field(&aliased, "key_id"), Some("a"));
+        assert_eq!(kind.field(&pair, "secret"), Some("s"));
+        assert_eq!(kind.field(&aliased, "session"), None);
+        assert_eq!(bearer.field(&aliased, "token"), None);
+        let kinds = [kind.clone(), bearer.clone(), basic.clone(), files];
+        let names = |set: &[&str]| set.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            MaterialKindDecl::infer(&names(&["KeyId", "Secret"]), &kinds),
+            Some("pair")
+        );
+        assert_eq!(
+            MaterialKindDecl::infer(&names(&["key_id", "Secret"]), &kinds),
+            Some("pair")
+        );
+        assert_eq!(MaterialKindDecl::infer(&names(&["KeyId"]), &kinds), None);
     }
 
     #[test]

@@ -65,7 +65,41 @@ impl Accepts {
     fn decl(&self, name: &str) -> Option<&MaterialKindDecl> {
         self.kinds.iter().find(|k| k.name == name)
     }
+
+    /// The first accepted kind no plugin registered, which no material can
+    /// fit.
+    pub(crate) fn unregistered(&self) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|n| self.decl(n).is_none())
+            .map(String::as_str)
+    }
 }
+
+/// A cache names a credential, and its backend accepts a material kind no
+/// configured plugin registers: no material could ever fit it. Raised when
+/// the remote caches are built, never at config parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnregisteredCacheKind {
+    /// The cache's name in `caches:`.
+    pub cache: String,
+    /// The accepted kind's name.
+    pub kind: String,
+}
+
+impl std::fmt::Display for UnregisteredCacheKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "remote cache `{}` takes `{}` credential material, a kind no configured plugin \
+             registers: add the plugin that declares it to `plugins:` in `.hephconfig` \
+             (`heph tool plugins` lists what each configured plugin provides)",
+            self.cache, self.kind
+        )
+    }
+}
+
+impl std::error::Error for UnregisteredCacheKind {}
 
 /// The material a cache's backend accepts did not come out of the credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,14 +200,17 @@ struct AuthorizingService {
 }
 
 /// The `Authorization` value for `material`, by `accepts`' order (the
-/// cell's, resolved from [`HTTP_ACCEPTS`]).
+/// cell's, resolved from [`HTTP_ACCEPTS`]). Each field is read under the
+/// spellings its registered kind declares, as the kind check read it.
 fn authorization(accepts: &Accepts, material: &Material) -> Option<String> {
-    match fit_kind(accepts, material).ok()? {
-        BEARER => Some(format!("Bearer {}", material.field(&["token"])?)),
+    let name = fit_kind(accepts, material).ok()?;
+    let kind = accepts.decl(name)?;
+    match name {
+        BEARER => Some(format!("Bearer {}", kind.field(material, "token")?)),
         BASIC => {
             use base64::Engine as _;
-            let username = material.field(&["username"])?;
-            let password = material.field(&["password"])?;
+            let username = kind.field(material, "username")?;
+            let password = kind.field(material, "password")?;
             Some(format!(
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
@@ -322,6 +359,20 @@ mod tests {
             Some("Basic dTpw".to_owned())
         );
         assert_eq!(authorization(&material(&[("id_token", "I")])), None);
+
+        // A field under a spelling its kind declares is read, as the kind
+        // check accepted it.
+        let aliased = Accepts::resolve(
+            HTTP_ACCEPTS,
+            &[
+                MaterialKindDecl::new(BEARER, &["token"], &[]).with_aliases("token", &["Token"]),
+                MaterialKindDecl::new(BASIC, &["username", "password"], &[]),
+            ],
+        );
+        assert_eq!(
+            super::authorization(&aliased, &material(&[("Token", "T")])),
+            Some("Bearer T".to_owned())
+        );
     }
 
     /// A mismatch names fields, never values.
