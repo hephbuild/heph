@@ -509,6 +509,7 @@ impl From<Arc<RemoteCacheSet>> for RemoteCacheSlot {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::engine::remote_cache_credential::UnregisteredCacheKind;
     use hplugin::cache_backend::{BackendContext, HostRewrite, HttpsHost, OpenRequest, Opened};
 
     /// A factory that declares `schemes`, accepting `accepts`, and opens
@@ -762,6 +763,57 @@ pub(crate) mod tests {
             &[],
             MissingBackend::Fail,
         )
+    }
+
+    /// A credentialed cache whose backend accepts a kind no plugin registered
+    /// is refused when the caches are built, typed and naming the kind: no
+    /// material could fit it. The same cache with the kinds registered, or
+    /// with no credential, builds.
+    #[test]
+    fn a_credentialed_cache_accepting_an_unregistered_kind_is_refused() {
+        let reg = CacheBackendRegistry::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let credential = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
+        let def = RemoteCacheDef {
+            name: "ci".into(),
+            uri: "https://cache.example/repo".into(),
+            read: true,
+            write: true,
+            concurrency: hconfig::DEFAULT_CACHE_CONCURRENCY,
+            endpoint: None,
+            region: None,
+            credential: Some(credential),
+        };
+        let build = |def: &RemoteCacheDef, kinds: &[MaterialKindDecl]| {
+            RemoteCacheSet::build(
+                std::slice::from_ref(def),
+                dir.path().to_path_buf(),
+                false,
+                &reg,
+                kinds,
+                MissingBackend::Fail,
+            )
+        };
+        let err = build(&def, &[]).err().expect("an unregistered kind");
+        assert_eq!(
+            err.downcast_ref::<UnregisteredCacheKind>(),
+            Some(&UnregisteredCacheKind {
+                cache: "ci".into(),
+                kind: "bearer".into(),
+            }),
+            "{err:#}"
+        );
+        assert!(format!("{err:#}").contains("`plugins:`"), "{err:#}");
+        let kinds = [
+            MaterialKindDecl::new("bearer", &["token"], &[]),
+            MaterialKindDecl::new("basic", &["username", "password"], &[]),
+        ];
+        assert!(build(&def, &kinds).is_ok());
+        let anonymous = RemoteCacheDef {
+            credential: None,
+            ..def.clone()
+        };
+        assert!(build(&anonymous, &[]).is_ok());
     }
 
     /// G9: an `https://` cache on a host a backend claims is refused at

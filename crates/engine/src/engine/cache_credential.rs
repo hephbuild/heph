@@ -23,7 +23,9 @@ use crate::engine::credential_store::{CredentialStore, store_stamp};
 use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::error::CycleError;
 use crate::engine::live_credential::{Held, Refresher, Remembered, SharedRefresh, refresh_shared};
-use crate::engine::remote_cache_credential::{Accepts, KindMismatch, fit_kind};
+use crate::engine::remote_cache_credential::{
+    Accepts, KindMismatch, UnregisteredCacheKind, fit_kind,
+};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hbuiltins::plugincredential::{DRIVER_NAME, parse_declaration};
@@ -330,14 +332,25 @@ impl CacheCredentialCell {
 
     /// The cell for `def`, when it names a credential; `accepts` is what its
     /// backend declares, by kind name, and `kinds` every registered kind.
+    /// Refused when an accepted kind is registered by no plugin: dropped, the
+    /// cache would turn away every credential with a mismatch that names no
+    /// cause.
     pub(crate) fn for_def<S: AsRef<str>>(
         def: &crate::engine::RemoteCacheDef,
         accepts: &[S],
         kinds: &[MaterialKindDecl],
-    ) -> Option<Arc<Self>> {
-        def.credential
-            .as_ref()
-            .map(|addr| Self::new(&def.name, addr, Accepts::resolve(accepts, kinds)))
+    ) -> Result<Option<Arc<Self>>, UnregisteredCacheKind> {
+        let Some(addr) = def.credential.as_ref() else {
+            return Ok(None);
+        };
+        let accepts = Accepts::resolve(accepts, kinds);
+        if let Some(kind) = accepts.unregistered() {
+            return Err(UnregisteredCacheKind {
+                cache: def.name.clone(),
+                kind: kind.to_owned(),
+            });
+        }
+        Ok(Some(Self::new(&def.name, addr, accepts)))
     }
 
     /// What the cache's backend accepts.
