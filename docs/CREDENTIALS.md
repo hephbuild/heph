@@ -1606,7 +1606,10 @@ Without the plugin, the same URI is a plain HTTP cache, sent unsigned. A
 401 or 403 on an `https://` cache with no `credential:` turns it off for the
 run with a warning that adds: if the host is a cloud object store, write the
 URI on the scheme its plugin serves and add that plugin to `plugins:`. Each
-plugin's page lists the hosts it claims.
+plugin's page lists the hosts it claims, and `heph tool plugins` shows them
+under each configured backend: one `https` line per suffix, with the
+patterns of the hosts under it that are claimed (`--json`:
+`cache_backends[].https_hosts[]`, each `{suffix, hosts}`).
 
 The caches are built once every plugin has registered. A cache whose scheme
 no configured plugin serves stops the command when the engine starts, with no

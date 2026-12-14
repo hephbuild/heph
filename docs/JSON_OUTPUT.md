@@ -687,11 +687,11 @@ sorted.
 | `drivers`, `runners` | its drivers and exec runners |
 | `functions` | its functions, as a source file calls them: `heph.<plugin>.<fn>` |
 | `hooks` | how many hooks it registered |
-| `cache_backends` | its remote cache backends, each `{name, schemes}`: `schemes` are the URI schemes it serves, without `://` (`["s3", "s3a"]`). A cache whose URI has one of them needs this plugin in `plugins:` |
+| `cache_backends` | its remote cache backends, each `{name, schemes, https_hosts}`: `schemes` are the URI schemes it serves, without `://` (`["s3", "s3a"]`). A cache whose URI has one of them needs this plugin in `plugins:`. `https_hosts` are the `https://` hosts it claims, each `{suffix, hosts}`: the host suffix, and the patterns (`*` a run within one label, `**` any run, `{name}` a non-empty one) of the hosts under it that are claimed. A cache on a claimed host is refused, naming the URI on the backend's scheme |
 | `presenters`, `sources` | its credential presenters and credential sources (see `docs/CREDENTIALS.md`) |
 
-`cache_backends`, `presenters` and `sources` were added in contract 2; a
-plugin with none has an empty list. The command works while a configured
+`cache_backends` (with its `https_hosts`), `presenters` and `sources` were
+added in contract 2; a plugin with none has an empty list. The command works while a configured
 cache's plugin is missing, which is when it is most wanted: it lists what is
 configured, and the missing scheme is in nobody's `schemes`.
 

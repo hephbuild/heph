@@ -706,6 +706,9 @@ tool gc	scratch_bytes_removed	number?	free	default
 tool gc	scratch_caches_removed	number?	free	default
 tool gc	stage_entries_removed	number	free	default
 tool plugins	cache_backends	[object]	free	default
+tool plugins	cache_backends[].https_hosts	[object]	free	default
+tool plugins	cache_backends[].https_hosts[].hosts	[string]	free	default
+tool plugins	cache_backends[].https_hosts[].suffix	string	free	default
 tool plugins	cache_backends[].name	string	free	default
 tool plugins	cache_backends[].schemes	[string]	free	default
 tool plugins	drivers	[string]	free	default

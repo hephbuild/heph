@@ -246,6 +246,9 @@ unsigned, and the error gives the `az://` form:
 
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
 
+`heph tool plugins` shows these suffixes under `azure`'s backend (`--json`:
+`cache_backends[].https_hosts`).
+
 Without the plugin, such a URI is a plain HTTP cache, as any `https://` one
 is: nothing refuses it up front, its requests go out unsigned, and a
 container that is not public answers 403 (or 401) at the first lookup. The

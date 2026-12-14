@@ -47,6 +47,20 @@ pub struct CacheBackendRow<'a> {
     name: &'a str,
     /// The URI schemes it serves, without `://` (`s3`, `gs`).
     schemes: &'a [String],
+    /// The `https://` hosts it claims: a cache on one is refused when the
+    /// engine starts, naming the URI on one of its schemes.
+    https_hosts: Vec<HttpsHostRow<'a>>,
+}
+
+/// One `https://` host suffix in [`CacheBackendRow::https_hosts`].
+#[derive(Debug, serde::Serialize, output::Shape)]
+pub struct HttpsHostRow<'a> {
+    /// The host suffix, matched on a label boundary (`example.com`).
+    suffix: &'a str,
+    /// The patterns of the hosts under the suffix it claims, over the whole
+    /// host: `*` is a run within one label, `**` any run, `{name}` a
+    /// non-empty one. Any other host under the suffix is a plain HTTP cache.
+    hosts: &'a [String],
 }
 
 impl<'a> From<&'a PluginInfo> for PluginRow<'a> {
@@ -65,6 +79,14 @@ impl<'a> From<&'a PluginInfo> for PluginRow<'a> {
                 .map(|b| CacheBackendRow {
                     name: &b.name,
                     schemes: &b.schemes,
+                    https_hosts: b
+                        .https_hosts
+                        .iter()
+                        .map(|h| HttpsHostRow {
+                            suffix: &h.suffix,
+                            hosts: &h.hosts,
+                        })
+                        .collect(),
                 })
                 .collect(),
             presenters: &p.presenters,
@@ -110,7 +132,8 @@ const KIND_WIDTH: usize = 9;
 
 /// One header line per plugin (its name and where it came from), then one
 /// indented line per component, under the full name it is reachable by; a
-/// cache backend's line ends with the schemes it serves.
+/// cache backend's line ends with the schemes it serves, and is followed by
+/// one line per `https://` host suffix it claims.
 fn render_text(plugins: &[&PluginInfo]) -> Vec<String> {
     let mut lines = Vec::new();
     for p in plugins {
@@ -133,6 +156,14 @@ fn render_text(plugins: &[&PluginInfo]) -> Vec<String> {
                 b.name,
                 schemes.join(", ")
             ));
+            for h in &b.https_hosts {
+                lines.push(format!(
+                    "  {:<KIND_WIDTH$}    https  {}  (under {})",
+                    "",
+                    h.hosts.join(", "),
+                    h.suffix
+                ));
+            }
         }
         let credentials = p
             .presenters
@@ -195,6 +226,19 @@ mod tests {
             cache_backends: vec![crate::engine::CacheBackendInfo {
                 name: "aws.s3".to_string(),
                 schemes: vec!["s3".to_string(), "s3a".to_string()],
+                https_hosts: vec![
+                    crate::engine::HttpsHostInfo {
+                        suffix: "store.example".to_string(),
+                        hosts: vec![
+                            "{bucket}.api.**".to_string(),
+                            "api-*.store.example".to_string(),
+                        ],
+                    },
+                    crate::engine::HttpsHostInfo {
+                        suffix: "compat.example".to_string(),
+                        hosts: vec!["**".to_string()],
+                    },
+                ],
             }],
             presenters: vec!["aws.config".to_string()],
             sources: vec!["aws.sso".to_string()],
@@ -214,6 +258,8 @@ mod tests {
                 "  source     auth.env",
                 "aws  (cdylib plugin /p/libaws.so (manifest /p/heph-aws.json))",
                 "  backend    aws.s3  (s3://, s3a://)",
+                "               https  {bucket}.api.**, api-*.store.example  (under store.example)",
+                "               https  **  (under compat.example)",
                 "  presenter  aws.config",
                 "  source     aws.sso",
                 "go  (cdylib plugin /p/libgo.so (manifest /p/heph-go.json))",
@@ -246,7 +292,14 @@ mod tests {
         assert_eq!(doc, before);
         assert_eq!(
             doc[1]["cache_backends"],
-            serde_json::json!([{"name": "aws.s3", "schemes": ["s3", "s3a"]}])
+            serde_json::json!([{
+                "name": "aws.s3",
+                "schemes": ["s3", "s3a"],
+                "https_hosts": [
+                    {"suffix": "store.example", "hosts": ["{bucket}.api.**", "api-*.store.example"]},
+                    {"suffix": "compat.example", "hosts": ["**"]},
+                ],
+            }])
         );
     }
 
