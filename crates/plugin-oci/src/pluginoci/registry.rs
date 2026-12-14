@@ -23,7 +23,7 @@ use oci_client::{Client, Reference};
 
 use super::archive::{self, Blob, Layout};
 use super::auth::RegistryCredentials;
-use super::retry::transient;
+use super::retry::{Transient, transient};
 
 /// A blob as one request body, without copying a file-backed blob onto the heap.
 ///
@@ -146,13 +146,14 @@ pub(crate) async fn push_layout(
         blobs.extend(manifest.layers.iter().map(|l| l.digest.clone()));
         for digest in blobs {
             // Present: nothing to upload. Not there, or an answer that does
-            // not settle it: upload, and let that answer speak. Turned away
-            // for now: an error, the run's to retry, since the upload would be
-            // turned away the same way.
+            // not settle it (a 5xx included): upload, and let that answer
+            // speak, marked by its own status. Rate limited: an error, the
+            // run's to retry, since the upload would be turned away the same
+            // way.
             match client.blob_exists(&reference, &digest).await {
                 Ok(true) => continue,
                 Ok(false) => {}
-                Err(e) if transient(&e).is_some() => {
+                Err(e) if transient(&e).is_some_and(Transient::is_rate_limit) => {
                     return Err(anyhow::Error::from(e)
                         .context(format!("check whether blob {digest} is there")));
                 }
@@ -483,9 +484,10 @@ pub(crate) async fn tag(
 
 /// Whether `dest` already resolves to `digest`, read off the registry's
 /// `Docker-Content-Digest` (a `HEAD`, which registries meter far more loosely
-/// than a write). Not there, or an answer that does not settle it: `false`, and
-/// the write goes ahead and speaks for itself. Turned away for now: an error,
-/// the run's to retry, since the write would only be turned away the same way.
+/// than a write). Not there, or an answer that does not settle it (a 5xx
+/// included): `false`, and the write goes ahead and speaks for itself. Rate
+/// limited: an error, the run's to retry, since the write would only be
+/// turned away the same way.
 async fn points_at(
     client: &Client,
     dest: &Reference,
@@ -494,7 +496,7 @@ async fn points_at(
 ) -> anyhow::Result<bool> {
     match client.fetch_manifest_digest(dest, auth).await {
         Ok(current) => Ok(current == digest),
-        Err(e) if transient(&e).is_some() => {
+        Err(e) if transient(&e).is_some_and(Transient::is_rate_limit) => {
             Err(anyhow::Error::from(e).context(format!("check where {dest} points")))
         }
         Err(e) => {
@@ -746,6 +748,9 @@ pub(crate) mod testreg {
         /// The statuses the next `PUT`s (blob or manifest) are turned away
         /// with, in order, before any is written.
         turned_away: VecDeque<&'static str>,
+        /// The statuses the next `HEAD`s (blob or manifest probes) are
+        /// answered with, in order.
+        heads_turned_away: VecDeque<&'static str>,
         /// `(repo, digest)` of every blob uploaded.
         blobs: BTreeSet<(String, String)>,
         /// Uploads opened, for each one's `Location`.
@@ -830,6 +835,16 @@ pub(crate) mod testreg {
                 .lock()
                 .expect("lock")
                 .turned_away
+                .extend(statuses);
+        }
+
+        /// Answer the next `HEAD`s with these statuses, one each, in order;
+        /// the `HEAD`s after them are served.
+        pub(crate) fn turn_away_heads(&self, statuses: &[&'static str]) {
+            self.state
+                .lock()
+                .expect("lock")
+                .heads_turned_away
                 .extend(statuses);
         }
 
@@ -992,6 +1007,10 @@ pub(crate) mod testreg {
                 }
             } else if path == "/v2/" {
                 ("200 OK", b"{}".to_vec())
+            } else if method == "HEAD"
+                && let Some(status) = s.heads_turned_away.pop_front()
+            {
+                (status, Vec::new())
             } else if method == "PUT"
                 && let Some(status) = s.turned_away.pop_front()
             {
@@ -1533,6 +1552,18 @@ mod tests {
             2,
             "nothing re-uploaded"
         );
+    }
+
+    /// A 5xx on a `HEAD` probe settles nothing: the push goes on to the
+    /// writes, which land.
+    #[tokio::test]
+    async fn a_probe_answered_5xx_goes_on_to_the_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (layout, digest) = one_image_layout(dir.path());
+        let reg = testreg::MockRegistry::start(None);
+        reg.turn_away_heads(&["500 Internal Server Error"; 4]);
+        assert_eq!(push_to(&reg, &layout, "1").await.expect("push"), digest);
+        assert!(reg.get("acme/app", "1").is_some());
     }
 
     /// Rate-limited: the error names the blob and leads with the rate limit

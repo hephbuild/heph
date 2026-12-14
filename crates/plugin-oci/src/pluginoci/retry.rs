@@ -70,7 +70,9 @@ impl Transient {
         }
     }
 
-    fn is_rate_limit(self) -> bool {
+    /// A rate limit: an answer the same request gets again until the window
+    /// passes, unlike a 5xx, which the next request may not.
+    pub(crate) fn is_rate_limit(self) -> bool {
         matches!(
             self,
             Transient::RateLimited | Transient::RateLimitedEnvelope
