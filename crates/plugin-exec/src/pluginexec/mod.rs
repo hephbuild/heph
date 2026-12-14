@@ -1,5 +1,6 @@
 mod entrypoint_mode;
 mod filterenv;
+mod log_scan;
 mod not_found;
 mod spec;
 
@@ -137,7 +138,22 @@ struct TargetDef {
     /// exec or bash def moves (pinned by `exec_def_hash_golden_populated`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<entrypoint_mode::EntrypointMode>,
+    /// `retry_on_log`, compiled at parse. **Absent from `Hash`** (I1): how
+    /// often a run is tried does not change what a passing run produces, as
+    /// with `timeout` and `resources`. Skipped when `None`, so no other def's
+    /// serialized form moves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_on_log: Option<Arc<log_scan::LogPatterns>>,
 }
+
+/// What `exec` and `bash` advertise for a target with `retry_on_log` (D1):
+/// on, every field from the engine's defaults. One `Arc` for every such def.
+static RETRY_ON_LOG_DEFAULT: std::sync::LazyLock<Arc<hplugin::provider::RetrySpec>> =
+    std::sync::LazyLock::new(|| Arc::new(hplugin::provider::RetrySpec::on()));
+
+/// How long a failed run's leftover processes get to die once `SIGKILL`ed,
+/// before the failure is reported without its retryable mark (I6).
+const LEFTOVER_KILL_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Hash for TargetDef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -1305,9 +1321,15 @@ impl SinkLoss {
 ///
 /// `log` is `None` under `log_capture`: the sinks *are* the log then, and the
 /// host scrubs them, so `needles` is `None` too.
+///
+/// `scan` is `retry_on_log`'s line scanner, fed the raw chunks before
+/// redaction (E2): one `Option` check per chunk when the option is unset.
+/// Returns its verdict, the index of the first pattern a line matched, once
+/// both streams end. When the caller drops this future on a drain timeout it
+/// finishes the scanner itself, so the partial last line still counts.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one tee over both streams: two sinks, two counters, and redaction"
+    reason = "one tee over both streams: two sinks, two counters, redaction and the log scan"
 )]
 async fn tee_output<'io>(
     reader: Option<proc_exec::OutputReader>,
@@ -1320,9 +1342,12 @@ async fn tee_output<'io>(
     stdout_bytes: &std::sync::atomic::AtomicUsize,
     stderr_bytes: &std::sync::atomic::AtomicUsize,
     needles: Option<Arc<redact::Needles>>,
-) {
+    mut scan: Option<&mut log_scan::LogScan>,
+) -> Option<usize> {
     use tokio::io::AsyncWriteExt;
-    let Some(mut reader) = reader else { return };
+    let Some(mut reader) = reader else {
+        return scan.and_then(log_scan::LogScan::finish);
+    };
     let mut absorbed = SinkCost::default();
     let (mut lost_stdout, mut lost_stderr) = (SinkLoss::default(), SinkLoss::default());
     // One redactor per stream, never one shared. The held-back tail is a
@@ -1365,6 +1390,16 @@ async fn tee_output<'io>(
             proc_exec::StreamId::Stderr => stderr_bytes,
         };
         bytes_counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+        // Matched on what the process wrote, before it is scrubbed (E2).
+        if let Some(scan) = scan.as_deref_mut() {
+            scan.push(
+                match stream {
+                    proc_exec::StreamId::Stdout => log_scan::Stream::Out,
+                    proc_exec::StreamId::Stderr => log_scan::Stream::Err,
+                },
+                &chunk,
+            );
+        }
         // Scrubbed before the log write — see `tee_stream`.
         let redactor = match stream {
             proc_exec::StreamId::Stdout => red_out.as_mut(),
@@ -1409,6 +1444,7 @@ async fn tee_output<'io>(
     absorbed.finish(addr);
     lost_stdout.finish(addr, "stdout");
     lost_stderr.finish(addr, "stderr");
+    scan.and_then(log_scan::LogScan::finish)
 }
 
 /// Cumulative time a target spent blocked while heph wrote the target's own
@@ -1514,15 +1550,17 @@ async fn pump_stdin_pty(
 /// spending it only lengthens the genuinely-stuck case, which is a bug you
 /// want to see.
 ///
-/// Returns `(waited, timed_out)`. `timeout` polls the inner future before the
-/// delay, so a drain that lands exactly on the deadline still counts as
-/// finished.
-async fn drain_bounded(io: impl std::future::Future<Output = ()>) -> (std::time::Duration, bool) {
+/// Returns `(waited, output)`, `output` being `None` when the deadline
+/// elapsed. `timeout` polls the inner future before the delay, so a drain
+/// that lands exactly on the deadline still counts as finished.
+async fn drain_bounded<T>(
+    io: impl std::future::Future<Output = T>,
+) -> (std::time::Duration, Option<T>) {
     let started = std::time::Instant::now();
-    let timed_out = tokio::time::timeout(proc_exec::DRAIN_DEADLINE, io)
+    let output = tokio::time::timeout(proc_exec::DRAIN_DEADLINE, io)
         .await
-        .is_err();
-    (started.elapsed(), timed_out)
+        .ok();
+    (started.elapsed(), output)
 }
 
 /// Pump bytes from an async source into a [`proc_exec::StdinPump`].
@@ -1861,6 +1899,21 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             origin: InputOrigin::Runner,
         });
 
+        // Compiled once here, never per run; refused on an entrypoint above.
+        let retry_on_log =
+            log_scan::LogPatterns::compile(spec.retry_on_log).with_context(|| {
+                format!(
+                    "the `{}` target {}",
+                    self.name,
+                    req.target_spec.addr.format()
+                )
+            })?;
+        // Advertised only with patterns: nothing else in a run marks a failure
+        // retryable, so a default without them would only mislead (D1).
+        let retry = retry_on_log
+            .is_some()
+            .then(|| Arc::clone(&RETRY_ON_LOG_DEFAULT));
+
         let def = TargetDef {
             run: spec.run,
             dep_group_inputs,
@@ -1877,6 +1930,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                 args: spec.args,
                 workdir: spec.workdir,
             }),
+            retry_on_log,
         };
 
         let hash = self.def_hash(&def, || {
@@ -1930,6 +1984,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                 resources: spec.resources,
                 // Same: the engine enforces it, and no hash sees it.
                 timeout: spec.timeout,
+                retry,
                 ..Default::default()
             },
         })
@@ -2656,6 +2711,16 @@ impl Driver {
         // driver writes and returns none of its own.
         let captured = !shell && matches!(options.stdio, hplugin::driver::RunStdio::Captured);
         let writes_log = captured && !log_capture;
+        // Never silently off (D7): parse refuses it on an entrypoint, and any
+        // other run whose output goes past the tee fails here, before it runs.
+        // A `--shell` is the user's own session and is not scanned.
+        if def.retry_on_log.is_some() && !shell && !captured {
+            anyhow::bail!(
+                "{} sets `retry_on_log`, but this run's output is not captured (it goes to the \
+                 caller's terminal), so there is nothing to match the patterns against",
+                rreq.target.addr.format()
+            );
+        }
         let output_log_path = req.sandbox_dir.join("log.txt");
         let output_log = writes_log
             .then(|| std::fs::File::create(&output_log_path).with_context(|| "create log file"))
@@ -2966,8 +3031,10 @@ impl Driver {
             },
             Pipes {
                 stdin: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'r>>,
-                /// Single tee over both streams — see [`tee_output`].
-                output: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'r>>,
+                /// Single tee over both streams — see [`tee_output`]. Its
+                /// output is `retry_on_log`'s verdict.
+                output:
+                    std::pin::Pin<Box<dyn std::future::Future<Output = Option<usize>> + Send + 'r>>,
             },
         }
 
@@ -2977,6 +3044,17 @@ impl Driver {
         let addr_str = rreq.target.addr.format();
         let stdout_bytes = std::sync::atomic::AtomicUsize::new(0);
         let stderr_bytes = std::sync::atomic::AtomicUsize::new(0);
+        // `retry_on_log`'s scanner, out here so it outlives the tee: a drain
+        // that times out drops the tee, and the scanner is finished below.
+        // A `--shell` is the user's own session, never retried: not scanned.
+        let mut log_scan = def
+            .retry_on_log
+            .as_ref()
+            .filter(|_| !shell)
+            .map(|p| log_scan::LogScan::new(Arc::clone(p)));
+        // The group the target leads (`setsid`): what a failed exit about to be
+        // marked retryable kills first (I6).
+        let pgid = handle.pid();
 
         let io_futures: IoFutures<'_> = if let Some(master) = pty_master {
             let read_fd = master.try_clone().context("dup pty master for read")?;
@@ -3028,6 +3106,7 @@ impl Driver {
                 &stdout_bytes,
                 &stderr_bytes,
                 needles.clone(),
+                log_scan.as_mut(),
             ));
             let stdin_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
                 match (rreq.stdin, stdin_pump) {
@@ -3070,7 +3149,9 @@ impl Driver {
         // drain residual IO before checking status; on cancellation
         // `wait_or_cancel` has already reaped the child, so we skip the drain
         // (the runtime may be tearing down) and surface `cancelled` below.
-        let wait_res = match io_futures {
+        // Moved into a value the match drops at its end, so the tee's borrow
+        // of `log_scan` ends here rather than at the end of the function.
+        let wait_res = match std::convert::identity(io_futures) {
             IoFutures::Pty { stdin, stdout } => {
                 let io = async {
                     tokio::join!(stdin, stdout);
@@ -3083,7 +3164,8 @@ impl Driver {
                         _ = stdin_cancel_tx.send(());
                         if !ctoken.is_cancelled() {
                             hcore::hmemoizer::set_phase("pluginexec:post_wait_io_drain");
-                            let (waited, timed_out) = drain_bounded(&mut io).await;
+                            let (waited, drained) = drain_bounded(&mut io).await;
+                            let timed_out = drained.is_none();
                             let pty_bytes = stdout_bytes.load(std::sync::atomic::Ordering::Relaxed);
                             if timed_out {
                                 tracing::warn!(
@@ -3121,7 +3203,8 @@ impl Driver {
                         _ = stdin_cancel_tx.send(());
                         if !ctoken.is_cancelled() {
                             hcore::hmemoizer::set_phase("pluginexec:post_wait_io_drain");
-                            let (waited, timed_out) = drain_bounded(&mut io).await;
+                            let (waited, drained) = drain_bounded(&mut io).await;
+                            let timed_out = drained.is_none();
                             let out_bytes = stdout_bytes.load(std::sync::atomic::Ordering::Relaxed);
                             let err_bytes = stderr_bytes.load(std::sync::atomic::Ordering::Relaxed);
                             if timed_out {
@@ -3185,7 +3268,16 @@ impl Driver {
             // read — a failed target's sandbox is reclaimed only at its next
             // run. A `--shell` session wrote none, and printed everything it
             // had to say.
-            let failed = anyhow::Error::new(hplugin::error::ProcessFailed::from_status(status));
+            let mut failed = anyhow::Error::new(hplugin::error::ProcessFailed::from_status(status));
+            // The tee is gone by now, dropped on a drain timeout or ended:
+            // `finish` matches the partial last line either way.
+            if let Some(scan) = log_scan.as_mut()
+                && let Some(index) = scan.finish()
+            {
+                let pattern = scan.patterns().source(index).to_string();
+                failed =
+                    mark_log_match(failed, pattern, pgid, def.runner.is_some(), &addr_str).await;
+            }
             let log = if writes_log {
                 log_response(&output_log_path)?.artifacts
             } else {
@@ -3201,6 +3293,41 @@ impl Driver {
             Ok(ManagedRunResponse::default())
         }
     }
+}
+
+/// `failed`, marked `Retryable { log_match, pattern }` once nothing the run
+/// started is still running (I6 case b): what is left of the group `pgid` is
+/// `SIGKILL`ed and the group is confirmed empty first, because the engine
+/// releases the execute lock before the next attempt, and another run may
+/// take it. Unconfirmed, the failure stays final and says why in a warning.
+///
+/// Under a runner the target may not be in `pgid` at all: an agent runner's
+/// lives in the agent's own group, out of this process's reach. Until the
+/// agent reports its group empty, such a failure is never marked.
+async fn mark_log_match(
+    failed: anyhow::Error,
+    pattern: String,
+    pgid: i32,
+    under_runner: bool,
+    addr: &str,
+) -> anyhow::Error {
+    let group_gone = tokio::task::spawn_blocking(move || {
+        hproc::process_supervisor::kill_group_until_empty(pgid, LEFTOVER_KILL_WITHIN)
+    })
+    .await
+    .unwrap_or(false);
+    if group_gone && !under_runner {
+        return hplugin::error::Retryable::new(hplugin::error::RetryableKind::LogMatch, pattern)
+            .mark(failed);
+    }
+    tracing::warn!(
+        addr,
+        pattern = pattern.as_str(),
+        under_runner,
+        "the output matched `retry_on_log`, but heph could not confirm that every process the \
+         run started has exited, so the failure is not retried"
+    );
+    failed
 }
 
 /// A run's response: its one `log.txt` artifact.
@@ -3337,6 +3464,9 @@ mod tests {
     /// `RunOptions` (cwd, base env, args, inherited stdio) and `--shell`'s args
     /// mode.
     mod run_options;
+
+    /// `retry_on_log`: the option, the mark, and the group kill before it.
+    mod retry_on_log;
 
     /// Captures `tracing` events emitted on the calling OS thread while the
     /// returned guard is alive. `#[tokio::test]`'s default `current_thread`
@@ -3513,8 +3643,11 @@ mod tests {
     /// knob, so a future divergence should fail here.
     #[tokio::test]
     async fn drain_bounded_reports_the_deadline_elapsing() {
-        let (waited, timed_out) = drain_bounded(std::future::pending::<()>()).await;
-        assert!(timed_out, "a drain that never finishes must be reported");
+        let (waited, output) = drain_bounded(std::future::pending::<()>()).await;
+        assert!(
+            output.is_none(),
+            "a drain that never finishes must be reported"
+        );
         assert!(
             waited >= proc_exec::DRAIN_DEADLINE,
             "waited {waited:?}, shorter than the shared deadline \
@@ -3525,8 +3658,8 @@ mod tests {
 
     #[tokio::test]
     async fn drain_bounded_stays_quiet_when_io_finishes_in_time() {
-        let (waited, timed_out) = drain_bounded(async {}).await;
-        assert!(!timed_out);
+        let (waited, output) = drain_bounded(async {}).await;
+        assert!(output.is_some());
         assert!(waited < proc_exec::DRAIN_DEADLINE, "waited {waited:?}");
     }
 
@@ -5314,6 +5447,11 @@ mod tests {
             ),
             ("support_files".to_string(), list(&["testdata/*.json"])),
             ("runner".to_string(), s("//tools/devenv:runner")),
+            // Never hashed (I1): set here, the goldens below prove it.
+            (
+                "retry_on_log".to_string(),
+                list(&["(?i)connection reset by peer", "TOOMANYREQUESTS"]),
+            ),
             // Named but unset, so the golden does not depend on the host env;
             // a set `pass_env` reaches the hash through the transitive literal
             // below instead.
