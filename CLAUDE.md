@@ -294,6 +294,24 @@ exit, so staging inputs, runner preparation and collecting outputs are not
 timed. A driver that does not arm it, every cdylib's included, is timed over
 its whole `run`.
 
+### Target retry
+
+`retry = True | False | <int> | {enabled, max_retries, backoff}` on a target
+runs it again when its driver marks the failure retryable
+(`hplugin::error::Retryable`: OCI and `http_fetch` on a 429/5xx, `exec`/`bash`
+on a `retry_on_log` match). The **engine** retries, in
+`crates/engine/src/engine/execute.rs`; the policy resolves field by field
+(target, the driver's `TargetDef.retry` default, the engine's), and `heph
+inspect retry <addr>` prints it with each field's source.
+
+Read `docs/RETRY.md` before touching it. The one thing to know going in:
+**nothing about retry reaches a hash** — the engine takes `retry` off the
+spec before any driver parses it, and a driver's default and `retry_on_log`
+stay off the def hash — and **each retry re-enters the execute from scratch
+with nothing held but the caller's revision lock**: sandbox reclaimed and
+awaited, then reservation, execute lock, credentials and scratch released,
+the backoff waited, and all of it acquired again in the usual order.
+
 ### The `template` driver
 
 `template(name, src, out, vars)` renders a declared template with declared
