@@ -52,8 +52,8 @@ fn is_auth(e: &anyhow::Error) -> bool {
 
 #[test]
 fn the_backend_declares_s3_and_aws_material() {
-    let backends = backends();
-    let [backend] = backends.as_slice() else {
+    let cache_backends = cache_backends();
+    let [backend] = cache_backends.as_slice() else {
         panic!("one backend");
     };
     assert_eq!(backend.name(), "s3");

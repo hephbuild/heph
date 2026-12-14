@@ -135,7 +135,7 @@ fn register_blob(e: &mut Engine, plugin: &str, objects: &Objects) -> Arc<Mutex<V
         opened: Arc::clone(&opened),
     };
     e.register_plugin(plugin, |_| {
-        Ok(PluginParts::default().with_backends(vec![Arc::new(factory)]))
+        Ok(PluginParts::default().with_cache_backends(vec![Arc::new(factory)]))
     })
     .expect("register the backend plugin");
     opened
@@ -303,7 +303,7 @@ async fn a_scheme_two_plugins_provide_is_refused_naming_both() {
     };
     let err = e
         .register_plugin("second", |_| {
-            Ok(PluginParts::default().with_backends(vec![Arc::new(factory)]))
+            Ok(PluginParts::default().with_cache_backends(vec![Arc::new(factory)]))
         })
         .expect_err("blob:// is taken");
     let dup = err
@@ -336,13 +336,13 @@ fn engine_with_cloud_plugins(root: &Path, uri: &str) -> Engine {
         ..Config::for_tests(root)
     })
     .expect("engine");
-    for (plugin, backends) in [
-        ("aws", hplugin_aws::backends()),
-        ("azure", hplugin_azure::backends()),
-        ("gcp", hplugin_gcp::backends()),
+    for (plugin, cache_backends) in [
+        ("aws", hplugin_aws::cache_backends()),
+        ("azure", hplugin_azure::cache_backends()),
+        ("gcp", hplugin_gcp::cache_backends()),
     ] {
         e.register_plugin(plugin, |_| {
-            Ok(PluginParts::default().with_backends(backends))
+            Ok(PluginParts::default().with_cache_backends(cache_backends))
         })
         .expect("register the cloud plugin");
     }

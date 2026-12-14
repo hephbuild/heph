@@ -674,7 +674,7 @@ pub struct PluginComponents {
     /// Credential source kinds the plugin exports (since 0.25.0).
     pub sources: SVec<NamedSource>,
     /// Remote cache backend kinds the plugin exports (since 0.26.0).
-    pub backends: SVec<NamedBackend>,
+    pub cache_backends: SVec<NamedBackend>,
     pub meta: SVec<u8>,
 }
 

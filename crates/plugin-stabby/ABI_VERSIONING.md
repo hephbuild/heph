@@ -242,7 +242,7 @@ skipped in silence.
 ## History of breaks
 
 - **0.26.0** (break, layout) — remote cache backends.
-  `PluginComponents` gains `backends` (`NamedBackend`: a
+  `PluginComponents` gains `cache_backends` (`NamedBackend`: a
   `StableCacheBackend` under its local name). Three frozen methods, each a
   dispatch on a method id: `call`, synchronous, for `BACKEND_DECLARATION`
   (1, read once at load) and `BACKEND_CLOSE` (2, so the host drops an

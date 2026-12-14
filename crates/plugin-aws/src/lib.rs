@@ -25,7 +25,7 @@ use std::sync::Arc;
 pub mod backend;
 pub mod functions;
 
-pub use backend::backends;
+pub use backend::cache_backends;
 
 /// This plugin's name: its presenter is the component `aws`, its `s3://`
 /// cache backend `aws.s3`.

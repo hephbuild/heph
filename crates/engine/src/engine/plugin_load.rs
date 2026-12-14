@@ -152,7 +152,7 @@ fn load_dylib_plugins(
                 presenters,
                 credential_decl,
                 sources,
-                backends,
+                cache_backends,
             } = hplugin_stabby::load_stable::load(
                 dylib,
                 &hplugin_abi::convert::CreateConfig::new(
@@ -183,7 +183,7 @@ fn load_dylib_plugins(
                 sources,
                 // Each behind the host wrapper; dispatched by scheme exactly
                 // as a builtin's.
-                backends,
+                cache_backends,
                 ..Default::default()
             };
             for (_local, drv) in drivers {

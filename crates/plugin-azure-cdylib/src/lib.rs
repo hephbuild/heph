@@ -11,7 +11,7 @@
 //! it, so this create cannot fail on the host.
 
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{CreateConfig, create_entry, named_backends};
+use plugin_sdk::stabby::{CreateConfig, create_entry, named_cache_backends};
 
 /// Stable ABI create entry. `#[stabby::export]` emits the type-report symbols the
 /// host's `get_stabbied` checks for ABI compatibility. The plugin exports no
@@ -30,7 +30,7 @@ plugin_sdk::export_host_entries!();
 
 fn build(_cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     Ok(PluginComponents {
-        backends: named_backends(hplugin_azure::backends()),
+        cache_backends: named_cache_backends(hplugin_azure::cache_backends()),
         ..PluginComponents::empty()
     })
 }

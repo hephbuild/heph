@@ -77,7 +77,7 @@ pub mod stabby {
     /// The shared stable-ABI contract (types crossing the cdylib boundary).
     pub use hplugin_stabby::abi;
 
-    pub use crate::backend::{make_dyn_backend, named_backends};
+    pub use crate::backend::{make_dyn_backend, named_cache_backends};
     pub use crate::credential::{
         encode_credential_decl, make_dyn_presenter, make_dyn_source, named_presenters,
         named_sources,

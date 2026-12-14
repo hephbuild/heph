@@ -1,6 +1,6 @@
 //! The gcp plugin: a credential presenter for GCP executable-sourced
 //! external-account credentials, and the `gs://` remote cache backend
-//! ([`backends`]).
+//! ([`cache_backends`]).
 //!
 //! A credential presents it with `helper = {"presenter": "gcp", ...}`; the
 //! rest of that dict is this presenter's config, which it checks itself. A
@@ -11,7 +11,7 @@
 
 mod backend;
 
-pub use backend::{ExternalAccountAdc, GCS_ENV_PREFIX, GcsBackend, backends, build};
+pub use backend::{ExternalAccountAdc, GCS_ENV_PREFIX, GcsBackend, build, cache_backends};
 
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_call, helper_fields, json_line, no_deferred, path_string,
