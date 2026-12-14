@@ -11,6 +11,7 @@
 //! the URI the backend writes it as. The engine knows no such host itself:
 //! with the plugin absent, the URI is a plain HTTP cache.
 
+use crate::engine::remote_cache::BACKEND_OPTION_KEYS;
 use crate::engine::{RemoteCacheDef, RemoteCacheSet};
 use anyhow::Context;
 use hplugin::cache_backend::{BackendDecl, CacheBackendFactory, https_host};
@@ -158,9 +159,23 @@ fn check_https_hosts<'a>(
                     rule.uri
                 );
             }
-            if rule.options.keys().any(String::is_empty) {
+            if let Some(template) = rule.unrenderable() {
                 anyhow::bail!(
-                    "cache backend `{component}` rewrites https://{suffix} with an unnamed option"
+                    "cache backend `{component}` rewrites https://{suffix} with the template \
+                     {template:?}, which names a placeholder its host pattern {:?} does not \
+                     capture",
+                    rule.host
+                );
+            }
+            if let Some(key) = rule
+                .options
+                .keys()
+                .find(|k| !BACKEND_OPTION_KEYS.contains(&k.as_str()))
+            {
+                anyhow::bail!(
+                    "cache backend `{component}` rewrites https://{suffix} with the option \
+                     {key:?}, which a cache cannot set (its options are {})",
+                    BACKEND_OPTION_KEYS.join(", ")
                 );
             }
         }
@@ -712,7 +727,7 @@ pub(crate) mod tests {
             vec![rewrite(
                 "{acct}.store.example",
                 "blob://{first}/{rest}",
-                &[("endpoint", "https://{host}"), ("account", "{acct}")],
+                &[("endpoint", "https://{host}"), ("region", "{acct}")],
             )],
         )
     }
@@ -767,8 +782,8 @@ pub(crate) mod tests {
                 scheme: "blob".into(),
                 rewrite: Some("blob://container/repo".into()),
                 options: BTreeMap::from([
-                    ("account".into(), "acct".into()),
                     ("endpoint".into(), "https://acct.store.example".into()),
+                    ("region".into(), "acct".into()),
                 ]),
             }
         );
@@ -776,8 +791,9 @@ pub(crate) mod tests {
         assert!(msg.contains("configure remote cache `ci`"), "{msg}");
         assert!(
             msg.contains(
-                "write it as `blob://container/repo` with `account: acct`, `endpoint: \
-                 https://acct.store.example`, which the cache backend `alpha.store` serves"
+                "write it as `blob://container/repo` with `endpoint: \
+                 https://acct.store.example`, `region: acct`, which the cache backend \
+                 `alpha.store` serves"
             ),
             "{msg}"
         );
@@ -897,6 +913,34 @@ pub(crate) mod tests {
                     "blob",
                     "store.example",
                     vec![rewrite("*", "blob://{first}", &[("", "x")])],
+                ),
+            ),
+            (
+                "an option no cache can set",
+                claims(
+                    "blob",
+                    "store.example",
+                    vec![rewrite("*", "blob://{first}", &[("account", "x")])],
+                ),
+            ),
+            (
+                "a uri naming a capture its pattern lacks",
+                claims(
+                    "blob",
+                    "store.example",
+                    vec![rewrite("*.store.example", "blob://{acct}/{path}", &[])],
+                ),
+            ),
+            (
+                "an option naming an unknown placeholder",
+                claims(
+                    "blob",
+                    "store.example",
+                    vec![rewrite(
+                        "*",
+                        "blob://{first}",
+                        &[("endpoint", "https://{hots}")],
+                    )],
                 ),
             ),
             (

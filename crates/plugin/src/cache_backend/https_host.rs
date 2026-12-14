@@ -137,6 +137,35 @@ impl BackendDecl {
     }
 }
 
+impl HostRewrite {
+    /// The first of this rule's templates (its `uri`, then each option
+    /// value) that could never render: it names a placeholder that is
+    /// neither one of the four nor captured by its own [`host`](Self::host)
+    /// pattern, or leaves a `{` open. `None` when every one renders. A
+    /// malformed pattern is [`valid_host_pattern`]'s to refuse.
+    pub fn unrenderable(&self) -> Option<&str> {
+        let pieces = pieces(&self.host)?;
+        let captures: Vec<(&str, &str)> = pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Capture(name) => Some((*name, "x")),
+                Piece::Literal(_) | Piece::Any => None,
+            })
+            .collect();
+        let vars = Vars {
+            captures: &captures,
+            host: "x.example",
+            path: "p/q",
+            first: "p",
+            rest: "q",
+        };
+        std::iter::once(&self.uri)
+            .chain(self.options.values())
+            .find(|t| vars.render(t).is_none())
+            .map(String::as_str)
+    }
+}
+
 /// What a template is rendered from.
 struct Vars<'a> {
     captures: &'a [(&'a str, &'a str)],
@@ -422,5 +451,23 @@ mod tests {
         assert_eq!(vars.render("x://{nope}"), None);
         assert_eq!(vars.render("x://{host"), None);
         assert_eq!(vars.render("x://{host}/{path}").as_deref(), Some("x://h/"));
+    }
+
+    /// A rule's templates are checked against its own pattern's captures: a
+    /// capture another rule makes, a typo or an open `{` never renders.
+    #[test]
+    fn a_rule_names_the_template_it_could_never_render() {
+        let ok = rewrite(
+            "{acct}.api.*",
+            "blob://{acct}/{first}/{rest}",
+            &[("endpoint", "https://{host}/{path}")],
+        );
+        assert_eq!(ok.unrenderable(), None);
+        let other = rewrite("api.*", "blob://{acct}/{path}", &[]);
+        assert_eq!(other.unrenderable(), Some("blob://{acct}/{path}"));
+        let open = rewrite("*", "blob://{first}", &[("endpoint", "https://{host")]);
+        assert_eq!(open.unrenderable(), Some("https://{host"));
+        let typo = rewrite("*", "blob://{frist}", &[]);
+        assert_eq!(typo.unrenderable(), Some("blob://{frist}"));
     }
 }
