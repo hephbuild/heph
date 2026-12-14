@@ -7466,6 +7466,159 @@ mod tests {
         assert_eq!(super::ok_after_line(3), "ok after 3 attempts");
     }
 
+    fn execute_retry(addr: &str, attempt: u32, kind: &str, detail: &str) -> BuildEventKind {
+        BuildEventKind::ExecuteRetry {
+            addr: addr.into(),
+            attempt,
+            max_attempts: 4,
+            kind: kind.into(),
+            detail: detail.into(),
+            backoff_ms: 100,
+        }
+    }
+
+    /// `addr`'s `ResultEnd` with `retry` past `attempts` attempts.
+    fn retried_end(addr: &str, error: Option<String>, attempts: u32) -> BuildEventKind {
+        let mut end = result_end(addr, error);
+        if let BuildEventKind::ResultEnd { retry, .. } = &mut end {
+            *retry = Some(Box::new(hcore::failure::RetryData {
+                outcome: "passed_after_retry".into(),
+                attempts,
+                max_attempts: 4,
+                attempts_detail: Vec::new(),
+            }));
+        }
+        end
+    }
+
+    /// D13: an `ExecuteRetry` says which attempt runs until the target's
+    /// `ExecuteEnd` or `ResultEnd`; a `ResultEnd` past one attempt counts
+    /// the target once, passed or failed, and one of a single attempt not
+    /// at all.
+    #[test]
+    fn retry_fold() {
+        let mut s = BuildState::new();
+        for (t, e) in [
+            matched(&["//r:a", "//r:b", "//r:c"], true),
+            result_start("//r:a"),
+            execute_start("//r:a"),
+            execute_retry("//r:a", 2, "http_status", "429"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.apply(&ev(t as u64, e));
+        }
+        assert_eq!(s.retrying("//r:a"), Some("retrying (attempt 2 of 4, 429)"));
+        // The next retry replaces it.
+        s.apply(&ev(4, execute_retry("//r:a", 3, "timeout", "")));
+        assert_eq!(
+            s.retrying("//r:a"),
+            Some("retrying (attempt 3 of 4, timed out)")
+        );
+        s.apply(&ev(5, retried_end("//r:a", None, 3)));
+        assert_eq!(s.retrying("//r:a"), None, "the end clears it");
+        assert_eq!(s.retried, 1);
+        // A second end of the same target is not counted again.
+        s.apply(&ev(6, retried_end("//r:a", None, 3)));
+        assert_eq!(s.retried, 1, "one target, counted once");
+
+        // An `ExecuteEnd` clears it too; a failure after retries counts.
+        for (t, e) in [
+            result_start("//r:b"),
+            execute_start("//r:b"),
+            execute_retry("//r:b", 2, "log_match", "flaky"),
+            BuildEventKind::ExecuteEnd {
+                addr: "//r:b".into(),
+                error: Some("boom".into()),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.apply(&ev(10 + t as u64, e));
+        }
+        assert_eq!(s.retrying("//r:b"), None, "ExecuteEnd clears it");
+        s.apply(&ev(20, retried_end("//r:b", Some("boom".into()), 4)));
+        assert_eq!(s.retried, 2, "a failure after retries counts");
+
+        // One attempt is no retry.
+        s.apply(&ev(21, result_start("//r:c")));
+        s.apply(&ev(22, retried_end("//r:c", None, 1)));
+        assert_eq!(s.retried, 2, "a single attempt is not counted");
+    }
+
+    /// D13: the CI log says each retry on its own line, and a pass after
+    /// retries once; a first-try pass says nothing of attempts.
+    #[test]
+    fn ci_view_logs_retries() {
+        let log = ci_view_log(&[
+            ev(0, matched(&["//r:a", "//r:b"], true)),
+            ev(1, result_start("//r:a")),
+            ev(2, execute_start("//r:a")),
+            ev(3, execute_retry("//r:a", 2, "http_status", "429")),
+            ev(4, execute_retry("//r:a", 3, "timeout", "1s")),
+            ev(5, retried_end("//r:a", None, 3)),
+            ev(6, result_start("//r:b")),
+            ev(7, result_end("//r:b", None)),
+        ]);
+        assert!(
+            log.contains("//r:a · retrying (attempt 2 of 4, 429)\n"),
+            "{log}"
+        );
+        assert!(
+            log.contains("//r:a · retrying (attempt 3 of 4, timed out)\n"),
+            "{log}"
+        );
+        assert!(log.contains("✓ //r:a · ok after 3 attempts\n"), "{log}");
+        assert_eq!(log.matches("attempts").count(), 1, "{log}");
+        assert!(!log.contains("//r:b"), "{log}");
+    }
+
+    /// D13: the targets that needed retries close both summaries, the
+    /// TUI's final line and the CI log's, and neither says anything of
+    /// none.
+    #[test]
+    fn retried_close_the_summaries_only_when_some() {
+        let run = |events: &[BuildEventKind]| {
+            let mut tui = TuiProgressView::new("L");
+            let mut ci = CiProgressView::new("L");
+            for (t, e) in events.iter().enumerate() {
+                tui.apply(&ev(t as u64, e.clone()));
+                ci.apply(&ev(t as u64, e.clone()));
+            }
+            (tui.final_line().expect("a final line"), ci.summary_line())
+        };
+        let (tui, ci) = run(&[
+            matched(&["//a:b"], true),
+            result_start("//a:b"),
+            result_end("//a:b", None),
+        ]);
+        assert!(!tui.contains("retr"), "{tui}");
+        assert!(!ci.contains("retr"), "{ci}");
+
+        let (tui, ci) = run(&[
+            matched(&["//a:b"], true),
+            result_start("//a:b"),
+            retried_end("//a:b", None, 2),
+        ]);
+        assert!(tui.ends_with("0 failed · 1 target needed retries"), "{tui}");
+        assert!(ci.ends_with("miss, 1 target needed retries"), "{ci}");
+
+        let (tui, ci) = run(&[
+            matched(&["//a:b", "//a:c"], true),
+            result_start("//a:b"),
+            result_start("//a:c"),
+            retried_end("//a:b", None, 2),
+            retried_end("//a:c", None, 3),
+        ]);
+        assert!(
+            tui.ends_with("0 failed · 2 targets needed retries"),
+            "{tui}"
+        );
+        assert!(ci.ends_with("miss, 2 targets needed retries"), "{ci}");
+    }
+
     /// The full screens' title and the line count the same done figure and
     /// total, `~` included, in either scope and before, during and after
     /// the matcher streams.

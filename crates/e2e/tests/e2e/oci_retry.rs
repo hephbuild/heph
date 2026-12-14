@@ -134,13 +134,24 @@ async fn turned_away_once_then_found(status: &'static str) -> anyhow::Result<()>
     let (host, heads) = registry(status, 1);
     let ws = workspace(&host, NO_WAIT);
 
-    let result = ws.run("//img:exists").await?;
+    let (result, retry) = crate::retry::run_retry(&ws.engine, "//img:exists").await;
     assert_eq!(
-        htestkit::artifact_string(&result),
+        htestkit::artifact_string(&*result?),
         format!("{host}/acme/app@{DIGEST}"),
         "{status}"
     );
     assert_eq!(heads.load(Ordering::SeqCst), 2, "{status}: two attempts");
+    let retry = retry.expect("retry data");
+    assert_eq!(retry.outcome, "passed_after_retry", "{status}");
+    assert_eq!(retry.attempts, 2, "{status}");
+    assert_eq!(
+        retry
+            .attempts_detail
+            .first()
+            .and_then(|a| a.kind.as_deref()),
+        Some("http_status"),
+        "{status}: {retry:?}"
+    );
     Ok(())
 }
 
@@ -164,11 +175,10 @@ async fn with_retry_off_a_500_is_final() -> anyhow::Result<()> {
     let (host, heads) = registry("500 Internal Server Error", 1);
     let ws = workspace(&host, "False");
 
-    let err = ws
-        .run("//img:exists")
-        .await
-        .err()
-        .expect("no retry: the target fails");
+    let (result, retry) = crate::retry::run_retry(&ws.engine, "//img:exists").await;
+    let err = result.err().expect("no retry: the target fails");
     assert_eq!(heads.load(Ordering::SeqCst), 1, "{err:#}");
+    let retry = retry.expect("retry data");
+    assert_eq!((retry.outcome.as_str(), retry.attempts), ("disabled", 1));
     Ok(())
 }

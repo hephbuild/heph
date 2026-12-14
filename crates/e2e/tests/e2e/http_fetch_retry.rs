@@ -9,12 +9,13 @@
 //! the engine runs it again under the driver's default policy (engine-retry
 //! D1). A 404 is final.
 //!
-//! The attempts are counted at the server: a run reports none outside the
-//! engine, and a failed one hands its caller a rendered record, not the
-//! retry state. A control with `retry = False` shows the second request is
-//! the engine's, not the HTTP client retrying on its own.
+//! The attempts are counted at the server, and read off the target's
+//! `ResultEnd.retry`: its outcome and why each attempt was retryable. A
+//! control with `retry = False` shows the second request is the engine's,
+//! not the HTTP client retrying on its own.
 
 use crate::common;
+use crate::retry::{kinds, run_retry};
 
 use common::Workspace;
 use std::io::{Read as _, Write as _};
@@ -98,12 +99,19 @@ async fn a_503_then_200_is_retried_and_passes() -> anyhow::Result<()> {
     let (url, hits) = serve(ANSWERS);
     let ws = workspace(&url, NO_WAIT);
 
-    let result = ws.run("//dl:f").await?;
-    assert_eq!(common::artifact_string(&result), "fetched");
+    let (result, retry) = run_retry(&ws.engine, "//dl:f").await;
+    assert_eq!(common::artifact_string(&*result?), "fetched");
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
         "one failed attempt, one passing"
+    );
+    let retry = retry.expect("retry data");
+    assert_eq!(retry.outcome, "passed_after_retry");
+    assert_eq!(retry.attempts, 2);
+    assert_eq!(
+        kinds(&retry),
+        [(Some("http_status"), "503 Service Unavailable"), (None, "")]
     );
     Ok(())
 }
@@ -116,12 +124,22 @@ async fn a_hangup_then_200_is_retried_and_passes() -> anyhow::Result<()> {
     let (url, hits) = serve(ANSWERS);
     let ws = workspace(&url, NO_WAIT);
 
-    let result = ws.run("//dl:f").await?;
-    assert_eq!(common::artifact_string(&result), "fetched");
+    let (result, retry) = run_retry(&ws.engine, "//dl:f").await;
+    assert_eq!(common::artifact_string(&*result?), "fetched");
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
         "one failed attempt, one passing"
+    );
+    let retry = retry.expect("retry data");
+    assert_eq!(retry.outcome, "passed_after_retry");
+    assert_eq!(
+        retry
+            .attempts_detail
+            .first()
+            .and_then(|a| a.kind.as_deref()),
+        Some("transport"),
+        "{retry:?}"
     );
     Ok(())
 }
@@ -133,13 +151,11 @@ async fn a_404_is_not_retried() -> anyhow::Result<()> {
     let (url, hits) = serve(ANSWERS);
     let ws = workspace(&url, NO_WAIT);
 
-    let err = ws
-        .run("//dl:f")
-        .await
-        .err()
-        .expect("a 404 fails the target");
+    let (result, retry) = run_retry(&ws.engine, "//dl:f").await;
+    let err = result.err().expect("a 404 fails the target");
     assert!(format!("{err:#}").contains("404"), "{err:#}");
     assert_eq!(hits.load(Ordering::SeqCst), 1, "a 404 is asked once");
+    assert_eq!(retry, None, "never retryable");
     Ok(())
 }
 
@@ -156,12 +172,11 @@ async fn with_retry_off_the_same_failures_are_final() -> anyhow::Result<()> {
     for answers in [STATUS, HANGUP] {
         let (url, hits) = serve(answers);
         let ws = workspace(&url, "False");
-        let err = ws
-            .run("//dl:f")
-            .await
-            .err()
-            .expect("no retry: the target fails");
+        let (result, retry) = run_retry(&ws.engine, "//dl:f").await;
+        let err = result.err().expect("no retry: the target fails");
         assert_eq!(hits.load(Ordering::SeqCst), 1, "{err:#}");
+        let retry = retry.expect("retry data");
+        assert_eq!((retry.outcome.as_str(), retry.attempts), ("disabled", 1));
     }
     Ok(())
 }
@@ -179,12 +194,19 @@ async fn a_refused_connect_is_retried_until_exhausted() -> anyhow::Result<()> {
     let ws = workspace(&url, r#"{"backoff": {"initial": "1s", "max": "1s"}}"#);
 
     let started = std::time::Instant::now();
-    let err = ws
-        .run("//dl:f")
-        .await
-        .err()
-        .expect("nothing listens: the target fails");
+    let (result, retry) = run_retry(&ws.engine, "//dl:f").await;
+    let err = result.err().expect("nothing listens: the target fails");
     let took = started.elapsed();
+    let retry = retry.expect("retry data");
+    assert_eq!(retry.outcome, "exhausted");
+    assert_eq!((retry.attempts, retry.max_attempts), (6, 6));
+    assert!(
+        retry
+            .attempts_detail
+            .iter()
+            .all(|a| a.kind.as_deref() == Some("transport")),
+        "{retry:?}"
+    );
     assert!(format!("{err:#}").contains("connect"), "{err:#}");
     assert!(
         took >= std::time::Duration::from_millis(2_500),

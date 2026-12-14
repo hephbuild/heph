@@ -770,11 +770,8 @@ target(
 /// failed run's process group empty, so it marks the failure still running
 /// rather than retryable (I6): one run, whatever `retry` and `retry_on_log`
 /// allow. The same target without the runner is retried, so it is the
-/// runner that stops it.
-///
-/// Counted by runs, not read off the outcome: a final failure reaches the
-/// caller as its recorded `TargetFailure`, which carries no `RetryState`
-/// (`ResultEnd.retry` will). exec's own test
+/// runner that stops it: counted by runs, and read off each `ResultEnd.retry`
+/// (`still_running` against `exhausted`). exec's own test
 /// (`retry_on_log_under_a_runner_without_confirmation_is_still_running`)
 /// checks the mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -821,16 +818,46 @@ JSON""",
         Ok(std::fs::read_to_string(runs(name))?.lines().count())
     };
 
+    let mut retry = std::collections::BTreeMap::new();
     for name in ["local", "wrapped"] {
-        if let Ok(out) = build(&engine, &format!("//xr:{name}")).await {
-            panic!("{name}: a target that exits 3 passed: {out:?}");
+        let addr = format!("//xr:{name}");
+        let (res, events) = within(
+            &addr,
+            DEADLINE,
+            crate::common::run_drain_events(
+                &engine,
+                &heph::htmatcher::Matcher::Addr(parse_addr(&addr)?),
+            ),
+        )
+        .await;
+        if let Ok(batch) = &res
+            && batch.errors.is_empty()
+        {
+            panic!("{name}: a target that exits 3 passed");
         }
+        let data = crate::retry::retry_of(&events, &[], &addr)
+            .unwrap_or_else(|| panic!("{name}: no retry data"));
+        retry.insert(name, data);
     }
     assert_eq!(
         count("local")?,
         2,
         "without the runner, the match is retried"
     );
+    assert_eq!(retry["local"].outcome, "exhausted");
+    assert_eq!(
+        (retry["local"].attempts, retry["local"].max_attempts),
+        (2, 2)
+    );
+    assert_eq!(
+        retry["local"]
+            .attempts_detail
+            .first()
+            .and_then(|a| a.kind.as_deref()),
+        Some("log_match")
+    );
     assert_eq!(count("wrapped")?, 1, "under the runner, never retried");
+    assert_eq!(retry["wrapped"].outcome, "still_running");
+    assert_eq!(retry["wrapped"].attempts, 1);
     Ok(())
 }

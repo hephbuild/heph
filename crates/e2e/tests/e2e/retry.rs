@@ -11,14 +11,15 @@
 //! table; the lock, pool, scratch, reclaim, credential and runner tests are
 //! in `retry_locks.rs`.
 //!
-//! A `RetryState` is not visible outside the engine yet, except on a
-//! cancelled run's error: a pass keeps it on `Executed`, and a failure's
-//! error is its `TargetFailure`, which keeps no chain. So outcomes are read
-//! off what they do: the driver's run count, the timing, the record's
-//! `timed_out`, and the `retry = True` hint only `no_policy` gets. The
-//! outcome names and per-attempt records are for the next stage's
-//! `ResultEnd.retry` / `FailureRecord.retry`.
+//! Outcomes are read typed, off `//p:t`'s `ResultEnd.retry` (D13), which a
+//! failure's `FailureRecord.retry` must match: the outcome name, the
+//! attempt counts and each attempt's kind, detail and backoff. Alongside,
+//! what they do: the driver's run count, the timing, the record's
+//! `timed_out`, and the `retry = True` hint only `no_policy` gets. A
+//! cancelled run's state is read off its error's chain.
 
+use hcore::failure::{AttemptData, RetryData};
+use heph::engine::event::{BuildEvent, BuildEventKind};
 use heph::engine::execute_retry::{RetryOutcome, RetryState};
 use heph::engine::fault_driver::{DriverFaults, Fault, FaultDriver};
 use heph::engine::{
@@ -84,7 +85,9 @@ impl Ws {
     }
 
     async fn run_with(&self, addr: &str, opts: &ResultOptions) -> Run {
-        let rs = self.engine.new_state();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Fail-fast, as `new_state`.
+        let rs = self.engine.new_state_with_events(true, Some(tx));
         let res = tokio::time::timeout(
             BOUND,
             Arc::clone(&self.engine).result_addr(
@@ -96,9 +99,16 @@ impl Ws {
         )
         .await
         .unwrap_or_else(|_| panic!("{addr} did not finish within {BOUND:?}"));
+        let failures = rs.take_failures();
+        crate::common::drain(rs).await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
         Run {
             res: res.map(|r| crate::common::artifact_string(&r).trim().to_string()),
-            failures: rs.take_failures(),
+            failures,
+            events,
         }
     }
 
@@ -121,6 +131,7 @@ impl Ws {
         let run = Run {
             res: res.map(|_| String::new()),
             failures: rs.take_failures(),
+            events: Vec::new(),
         };
         let Some(cancelled_at) = cancelled_at else {
             panic!("the run ended before the cancel: {:?}", run.res);
@@ -175,9 +186,81 @@ fn engine(
 struct Run {
     res: anyhow::Result<String>,
     failures: Vec<Arc<TargetFailure>>,
+    /// The request's events; empty for a cancelled run.
+    events: Vec<BuildEvent>,
+}
+
+/// `addr`'s one `ResultEnd.retry` in `events`; a failure recorded for it
+/// carries the same on its record.
+pub(crate) fn retry_of(
+    events: &[BuildEvent],
+    failures: &[Arc<TargetFailure>],
+    addr: &str,
+) -> Option<RetryData> {
+    let ends: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BuildEventKind::ResultEnd { addr: a, retry, .. } if a.format() == addr => {
+                Some(retry.as_deref().cloned())
+            }
+            _ => None,
+        })
+        .collect();
+    let [end] = ends.as_slice() else {
+        panic!("one ResultEnd for {addr}, got {}", ends.len());
+    };
+    for f in failures.iter().filter(|f| f.addr.format() == addr) {
+        assert_eq!(
+            f.record.retry.as_ref(),
+            end.as_ref(),
+            "the record's retry is the ResultEnd's"
+        );
+    }
+    end.clone()
+}
+
+/// Build `addr` on `engine`: its result, and its `ResultEnd.retry`.
+pub(crate) async fn run_retry(
+    engine: &Arc<Engine>,
+    addr: &str,
+) -> (
+    anyhow::Result<Arc<heph::engine::EResult>>,
+    Option<RetryData>,
+) {
+    let m = heph::htmatcher::Matcher::Addr(parse_addr(addr).expect("addr"));
+    let (res, events) = tokio::time::timeout(BOUND, crate::common::run_drain_events(engine, &m))
+        .await
+        .unwrap_or_else(|_| panic!("{addr} did not finish within {BOUND:?}"));
+    let retry = retry_of(&events, &[], addr);
+    let res = res.and_then(|mut batch| match batch.errors.pop() {
+        Some((_, e)) => Err(e),
+        None => batch
+            .ok
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("{addr}: no result")),
+    });
+    (res, retry)
+}
+
+/// Each attempt's kind and detail, oldest first.
+pub(crate) fn kinds(data: &RetryData) -> Vec<(Option<&str>, &str)> {
+    data.attempts_detail
+        .iter()
+        .map(|a: &AttemptData| (a.kind.as_deref(), a.detail.as_str()))
+        .collect()
 }
 
 impl Run {
+    /// `//p:t`'s retry data, which must be there.
+    fn retried(&self) -> RetryData {
+        retry_of(&self.events, &self.failures, "//p:t").expect("//p:t carries retry data")
+    }
+
+    /// `//p:t`'s retry data, if any.
+    fn retry_data(&self) -> Option<RetryData> {
+        retry_of(&self.events, &self.failures, "//p:t")
+    }
+
     fn output(self) -> String {
         match self.res {
             Ok(out) => out,
@@ -194,7 +277,7 @@ impl Run {
 
     /// What retrying did, off a cancelled run's chain. A failure's error is
     /// its `TargetFailure`, which keeps no chain (D7b): its retry state
-    /// reaches the caller only through the record, which is the next stage's.
+    /// reaches the caller through the record ([`Self::retried`]).
     fn retry(&self) -> Option<&RetryState> {
         hcore::hmemoizer::downcast_chain_ref::<RetryState>(self.err())
     }
@@ -272,8 +355,24 @@ async fn passes_on_a_later_attempt() -> anyhow::Result<()> {
         &ok_target(FAST),
         DriverFaults::new().plan([transport(), retryable(RetryableKind::HttpStatus)]),
     )?;
-    assert_eq!(ws.run("//p:t").await.output(), "ok");
+    let run = ws.run("//p:t").await;
+    let data = run.retried();
+    assert_eq!(run.output(), "ok");
     assert_eq!(ws.faults.runs(), 3, "two retries, then the pass");
+    assert_eq!(data.outcome, "passed_after_retry");
+    assert_eq!((data.attempts, data.max_attempts), (3, 4));
+    assert_eq!(
+        kinds(&data),
+        [
+            (Some("transport"), "injected"),
+            (Some("http_status"), "injected"),
+            (None, ""),
+        ]
+    );
+    assert!(
+        data.attempts_detail.iter().all(|a| a.backoff_ms == 0),
+        "a zero backoff: {data:?}"
+    );
     Ok(())
 }
 
@@ -286,6 +385,7 @@ async fn a_final_failure_runs_once() -> anyhow::Result<()> {
     let run = ws.run("//p:t").await;
     assert_eq!(ws.faults.runs(), 1, "{:#}", run.err());
     assert!(!run.says_retry_true(), "not retryable: nothing to turn on");
+    assert_eq!(run.retry_data(), None, "never retryable: nothing to say");
 
     let ws = Ws::new(
         &ok_target(FAST),
@@ -294,6 +394,10 @@ async fn a_final_failure_runs_once() -> anyhow::Result<()> {
     let run = ws.run("//p:t").await;
     assert_eq!(ws.faults.runs(), 2, "the unmarked failure ends it");
     assert!(!run.says_retry_true());
+    let data = run.retried();
+    assert_eq!(data.outcome, "not_retryable");
+    assert_eq!((data.attempts, data.max_attempts), (2, 4));
+    assert_eq!(kinds(&data), [(Some("transport"), "injected"), (None, "")]);
     Ok(())
 }
 
@@ -307,6 +411,10 @@ async fn retryable_without_policy_says_how() -> anyhow::Result<()> {
     )?;
     let run = ws.run("//p:t").await;
     assert_eq!(ws.faults.runs(), 1, "no policy, no retry");
+    let data = run.retried();
+    assert_eq!(data.outcome, "no_policy");
+    assert_eq!((data.attempts, data.max_attempts), (1, 1));
+    assert_eq!(kinds(&data), [(Some("http_status"), "injected")]);
     let hints: Vec<_> = run
         .failure()
         .record
@@ -343,8 +451,16 @@ async fn driver_default_and_opt_out() -> anyhow::Result<()> {
     };
 
     let ws = Ws::new(&ok_target(""), default())?;
-    assert_eq!(ws.run("//p:t").await.output(), "ok");
+    let run = ws.run("//p:t").await;
+    let data = run.retried();
+    assert_eq!(run.output(), "ok");
     assert_eq!(ws.faults.runs(), 2, "the driver's default retried it");
+    assert_eq!(data.outcome, "passed_after_retry");
+    assert_eq!(
+        (data.attempts, data.max_attempts),
+        (2, 3),
+        "the driver's max_retries"
+    );
 
     for off in ["False", r#"{"enabled": False}"#] {
         let ws = Ws::new(&ok_target(off), default())?;
@@ -353,18 +469,17 @@ async fn driver_default_and_opt_out() -> anyhow::Result<()> {
         // `disabled`, not `no_policy`: retrying was turned off, so the
         // failure does not suggest turning it on.
         assert!(!run.says_retry_true(), "retry = {off}");
+        let data = run.retried();
+        assert_eq!(data.outcome, "disabled", "retry = {off}");
+        assert_eq!(data.attempts, 1, "retry = {off}");
     }
     Ok(())
 }
 
 /// Every attempt failing retryably: `max_retries` 2 is three attempts, a
 /// backoff between each (jittered to at least half of its 1s), then
-/// `exhausted`.
-///
-/// The per-attempt records (`attempts`, why each was retryable, each
-/// backoff) ride the failure's chain, which its `TargetFailure` does not
-/// keep; they reach the caller with the next stage's `FailureRecord.retry`,
-/// and this test should read them there then.
+/// `exhausted`, every attempt recorded with why it was retryable and the
+/// backoff after it.
 #[tokio::test]
 async fn gives_up_after_max_retries() -> anyhow::Result<()> {
     let ws = Ws::new(
@@ -380,6 +495,16 @@ async fn gives_up_after_max_retries() -> anyhow::Result<()> {
         started.elapsed()
     );
     assert!(!run.says_retry_true(), "exhausted, not `no_policy`");
+    let data = run.retried();
+    assert_eq!(data.outcome, "exhausted");
+    assert_eq!((data.attempts, data.max_attempts), (3, 3));
+    assert_eq!(kinds(&data), [(Some("transport"), "injected"); 3]);
+    let backoffs: Vec<u64> = data.attempts_detail.iter().map(|a| a.backoff_ms).collect();
+    assert!(
+        // As waited: a timer may run a little late.
+        matches!(backoffs.as_slice(), [a, b, 0] if (500..2_000).contains(a) && (500..2_000).contains(b)),
+        "a jittered 1s wait after each but the last: {backoffs:?}"
+    );
     let text = crate::common::failure_text(run.failure());
     assert!(
         text.contains("a retryable failure, injected by the fault driver"),
@@ -586,8 +711,12 @@ async fn timeout_attempt_is_retried() -> anyhow::Result<()> {
         &target("echo ok > $OUT", FAST, r#"timeout = "1s","#),
         DriverFaults::new().plan([Fault::Hang, Fault::Pass]),
     )?;
-    assert_eq!(ws.run("//p:t").await.output(), "ok");
+    let run = ws.run("//p:t").await;
+    let data = run.retried();
+    assert_eq!(run.output(), "ok");
     assert_eq!(ws.faults.runs(), 2, "the timed-out attempt was run again");
+    assert_eq!(data.outcome, "passed_after_retry");
+    assert_eq!(kinds(&data), [(Some("timeout"), "1s"), (None, "")]);
     Ok(())
 }
 
@@ -614,6 +743,9 @@ async fn timeout_abandoned_is_not_retried() -> anyhow::Result<()> {
     let run = ws.run("//p:t").await;
     abandoned(&run);
     assert_eq!(ws.faults.runs(), 1, "an abandoned attempt is never retried");
+    // No retryable failure came before it, so no policy was ever resolved:
+    // nothing to report.
+    assert_eq!(run.retry_data(), None);
 
     let ws = Ws::with(
         &build,
@@ -623,6 +755,13 @@ async fn timeout_abandoned_is_not_retried() -> anyhow::Result<()> {
     let run = ws.run("//p:t").await;
     abandoned(&run);
     assert_eq!(ws.faults.runs(), 2, "retried once, then abandoned");
+    let data = run.retried();
+    assert_eq!(data.outcome, "abandoned");
+    assert_eq!((data.attempts, data.max_attempts), (2, 4));
+    assert_eq!(
+        data.attempts_detail.first().and_then(|a| a.kind.as_deref()),
+        Some("timeout")
+    );
     Ok(())
 }
 
@@ -656,6 +795,13 @@ async fn timeout_flag_false_when_final_failed_otherwise() -> anyhow::Result<()> 
     let run = ws.run("//p:t").await;
     assert_eq!(ws.faults.runs(), 2, "the timed-out attempt was retried");
     assert_eq!(run.failure().record.timed_out, None, "{:#}", run.err());
+    let data = run.retried();
+    assert_eq!(data.outcome, "not_retryable");
+    assert_eq!(
+        kinds(&data),
+        [(Some("timeout"), "1s"), (None, "")],
+        "attempt 1 timed out, the last failed otherwise"
+    );
     let text = crate::common::failure_text(run.failure());
     assert!(
         text.contains("a plain failure, injected by the fault driver")
@@ -737,6 +883,9 @@ async fn still_running_is_not_retried() -> anyhow::Result<()> {
     let run = ws.run("//p:t").await;
     assert_eq!(ws.faults.runs(), 1, "{:#}", run.err());
     assert!(!run.says_retry_true(), "still running, not `no_policy`");
+    let data = run.retried();
+    assert_eq!(data.outcome, "still_running");
+    assert_eq!(data.attempts, 1);
     let text = crate::common::failure_text(run.failure());
     assert!(
         text.contains("a still-running failure, injected by the fault driver"),
