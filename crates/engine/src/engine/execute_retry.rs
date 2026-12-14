@@ -163,6 +163,10 @@ pub(crate) struct Failed<'e> {
     pub stopped: bool,
     /// The attempt timed out and was abandoned after its grace.
     pub abandoned: bool,
+    /// The driver marked its own run error
+    /// [`StillRunning`](hplugin::error::StillRunning): it would have been
+    /// retryable, but something the run started may still be running (I6).
+    pub still_running: bool,
     /// The mark on the driver's own run error, the engine's timeout mark
     /// included; never one from preparing, staging or presenting (I3).
     pub mark: Option<&'e Retryable>,
@@ -171,8 +175,10 @@ pub(crate) struct Failed<'e> {
 }
 
 /// Decide a failed attempt, in the spec's order (D8): stopped, then
-/// abandoned, then retryable, then final. The policy is resolved, through
-/// `policy`, only when a retryable failure needs it (I4), and once.
+/// abandoned or still running, then retryable, then final. The policy is
+/// resolved, through `policy`, only when a failure that is or would have been
+/// retryable needs it (I4), and once: a still-running attempt resolves it so
+/// its record says "attempt n of M" like any other, and is never retried.
 pub(crate) fn decide(
     failed: &Failed<'_>,
     state: &mut RetryState,
@@ -183,6 +189,10 @@ pub(crate) fn decide(
     }
     if failed.abandoned {
         return Verdict::Final(RetryOutcome::Abandoned);
+    }
+    if failed.still_running {
+        state.policy.get_or_insert_with(policy);
+        return Verdict::Final(RetryOutcome::StillRunning);
     }
     if failed.mark.is_none() || failed.shell {
         return Verdict::Final(RetryOutcome::NotRetryable);
@@ -210,6 +220,7 @@ mod tests {
         Failed {
             stopped: false,
             abandoned: false,
+            still_running: false,
             mark,
             shell: false,
         }
@@ -262,6 +273,50 @@ mod tests {
         assert!(
             state.policy.is_none(),
             "nothing retryable was decided: the policy is never resolved (I4)"
+        );
+    }
+
+    /// A still-running attempt is final whatever its policy allows (I6), in
+    /// the abandoned slot: after a stop, before a mark and the shell. It
+    /// resolves the policy, so its record counts against M like any other.
+    #[test]
+    fn decide_still_running_is_final_in_the_abandoned_slot() {
+        let m = mark();
+        let still = |stopped, mark| Failed {
+            stopped,
+            still_running: true,
+            ..failed(mark)
+        };
+        let mut state = RetryState::default();
+        assert_eq!(
+            decide(&still(true, Some(&m)), &mut state, || unreachable!(
+                "a stop resolves nothing"
+            )),
+            Verdict::Stopped
+        );
+        record(&mut state);
+        assert_eq!(
+            decide(&still(false, Some(&m)), &mut state, || enabled(3)),
+            Verdict::Final(RetryOutcome::StillRunning),
+            "a policy with retries left never retries a still-running attempt"
+        );
+        assert_eq!(state.max_attempts(), 4, "the policy was resolved");
+        assert!(state.is_reportable());
+        let mut unmarked = RetryState::default();
+        assert_eq!(
+            decide(&still(false, None), &mut unmarked, || RetryPolicy::resolve(
+                None, None
+            )),
+            Verdict::Final(RetryOutcome::StillRunning),
+            "still running, not `not_retryable` nor `no_policy`"
+        );
+        let abandoned = Failed {
+            abandoned: true,
+            ..still(false, None)
+        };
+        assert_eq!(
+            decide(&abandoned, &mut RetryState::default(), || enabled(3)),
+            Verdict::Final(RetryOutcome::Abandoned)
         );
     }
 

@@ -368,6 +368,12 @@ impl Engine {
                     Ok((Err(e), _)) => run_mark(e),
                     Ok((Ok(_), _)) | Err(_) => None,
                 };
+                // Read off the same error only: the driver could not confirm
+                // that nothing the run started is still running (I6).
+                let still_running = matches!(
+                    &ran,
+                    Ok((Err(e), _)) if hplugin::error::still_running(e).is_some()
+                );
                 let run = ran.and_then(|(ran, _)| ran.stage(Boundary::Run, addr));
                 // End the live log while the sandbox still exists: a log the
                 // driver returned as an artifact is read from it.
@@ -387,7 +393,7 @@ impl Engine {
                         use crate::engine::execute_retry::{Failed, Verdict, decide};
                         // Every attempt is recorded once one failed
                         // retryably, so "attempt n of M" counts them all.
-                        if mark.is_some() || !retry.attempts.is_empty() {
+                        if mark.is_some() || still_running || !retry.attempts.is_empty() {
                             retry.attempts.push(AttemptRecord {
                                 retryable: mark.clone(),
                                 duration_ms: elapsed_ms(attempt_started),
@@ -399,6 +405,7 @@ impl Engine {
                             &Failed {
                                 stopped: attempt_stopped(&err, stop_decided, rs.ctoken()),
                                 abandoned: crate::engine::run_timeout::is_abandoned(&err),
+                                still_running,
                                 mark: mark.as_ref(),
                                 shell,
                             },
