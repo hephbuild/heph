@@ -9,6 +9,7 @@
 use crate::engine::{RemoteCacheDef, RemoteCacheSet};
 use anyhow::Context;
 use hplugin::cache_backend::{BackendDecl, CacheBackendFactory};
+use hplugin::credential::source::MaterialKindDecl;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -217,6 +218,10 @@ pub(crate) struct RemoteCacheSlot {
     home: PathBuf,
     allow_http: bool,
     pub(crate) backends: BackendRegistry,
+    /// Every registered material kind, which a cache's credential is
+    /// checked against (I14). Kept in step with the presenters' as plugins
+    /// register.
+    pub(crate) kinds: Vec<MaterialKindDecl>,
 }
 
 impl RemoteCacheSlot {
@@ -229,6 +234,7 @@ impl RemoteCacheSlot {
             home,
             allow_http,
             backends: BackendRegistry::default(),
+            kinds: Vec::new(),
         }
     }
 
@@ -254,6 +260,7 @@ impl RemoteCacheSlot {
             self.home.clone(),
             self.allow_http,
             &self.backends,
+            &self.kinds,
             missing,
         )
         .context("configure remote caches")?;
@@ -322,6 +329,7 @@ impl From<Arc<RemoteCacheSet>> for RemoteCacheSlot {
             home: PathBuf::new(),
             allow_http: false,
             backends: BackendRegistry::default(),
+            kinds: Vec::new(),
         }
     }
 }
@@ -336,7 +344,7 @@ pub(crate) mod tests {
     pub(crate) struct DeclOnly {
         pub(crate) name: &'static str,
         pub(crate) schemes: Vec<String>,
-        pub(crate) accepts: Vec<hplugin::credential::source::MaterialKind>,
+        pub(crate) accepts: Vec<String>,
     }
 
     #[async_trait::async_trait]

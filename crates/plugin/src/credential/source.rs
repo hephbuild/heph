@@ -93,11 +93,11 @@ impl MaterialKindDecl {
                 Ok(())
             };
         }
-        match self.fields.iter().find(|f| {
-            !self
-                .spellings(f)
-                .any(|n| material.fields.contains_key(n))
-        }) {
+        match self
+            .fields
+            .iter()
+            .find(|f| !self.spellings(f).any(|n| material.fields.contains_key(n)))
+        {
             Some(missing) => Err(missing.as_str()),
             None => Ok(()),
         }

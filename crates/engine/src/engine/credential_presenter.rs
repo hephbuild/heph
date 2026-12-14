@@ -404,6 +404,11 @@ impl PreparedPresenters {
     pub(crate) fn id_token_providers(&self) -> &[IdTokenProvider] {
         &self.id_token_providers
     }
+
+    /// Each prepared presenter's full component name.
+    pub(crate) fn components(&self) -> impl Iterator<Item = &str> {
+        self.presenters.iter().map(|p| p.component.as_str())
+    }
 }
 
 impl PreparedPresenters {

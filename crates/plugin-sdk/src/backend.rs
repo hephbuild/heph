@@ -354,7 +354,6 @@ mod tests {
     use super::*;
     use anyhow::Context as _;
     use hplugin::cache_backend::BackendDecl;
-    use hplugin::credential::source::MaterialKind;
     use hplugin_stabby::abi::StableCacheBackendDyn as _;
     use hplugin_stabby::backend::PluginBackend;
     use std::collections::BTreeMap;
@@ -452,7 +451,7 @@ mod tests {
         fn declaration(&self) -> BackendDecl {
             BackendDecl {
                 schemes: vec!["mem".to_owned(), "memx".to_owned()],
-                accepts: vec![MaterialKind::Bearer, MaterialKind::Basic],
+                accepts: vec!["bearer".to_owned(), "basic".to_owned()],
                 env_namespace: "HEPH_MEM_".to_owned(),
                 kind_label: "mem".to_owned(),
             }

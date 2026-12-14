@@ -51,7 +51,7 @@ fn the_backend_declares_s3_and_aws_material() {
     assert_eq!(backend.name(), "s3");
     let decl = backend.declaration();
     assert_eq!(decl.schemes, ["s3", "s3a"]);
-    assert_eq!(decl.accepts, [MaterialKind::Aws]);
+    assert_eq!(decl.accepts, [crate::AWS_KIND]);
     assert_eq!(decl.env_namespace, "HEPH_S3_");
     assert_eq!(decl.kind_label, "s3");
 }

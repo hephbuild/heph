@@ -28,11 +28,10 @@ use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
-use hplugin::credential::source::MaterialKind;
 use std::sync::Arc;
 use url::Url;
 
-use crate::{AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN};
+use crate::{AWS_ACCESS_KEY_ID, AWS_KIND, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN};
 
 /// The schemes this backend serves. `s3a` is Hadoop's spelling of the same
 /// store, which object_store reads as `s3`.
@@ -77,7 +76,7 @@ impl CacheBackendFactory for S3Backend {
     fn declaration(&self) -> BackendDecl {
         BackendDecl {
             schemes: S3_SCHEMES.iter().map(|s| (*s).to_owned()).collect(),
-            accepts: vec![MaterialKind::Aws],
+            accepts: vec![AWS_KIND.to_owned()],
             env_namespace: S3_ENV_PREFIX.to_owned(),
             kind_label: "s3".to_owned(),
         }
@@ -246,7 +245,7 @@ impl CredentialProvider for ContextAwsProvider {
 
 /// `material` as an S3 signing credential: `access_key_id` and
 /// `secret_access_key` with an optional `session_token`, each under any of
-/// the spellings [`MaterialKind::Aws`] accepts (PascalCase too, as the AWS
+/// the spellings the `aws` kind declares (PascalCase too, as the AWS
 /// CLI spells them) — the same ones the host checked the material against.
 /// Any other material is refused naming what is missing, never with a value.
 pub fn aws_credential(material: &Material) -> anyhow::Result<AwsCredential> {

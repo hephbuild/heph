@@ -31,9 +31,13 @@ use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
-use hplugin::credential::source::MaterialKind;
 use std::sync::Arc;
 use url::Url;
+
+/// The material kind this backend accepts, by the name auth registers it
+/// under, and its one field.
+const BEARER_KIND: &str = "bearer";
+const BEARER_TOKEN: &str = "token";
 
 /// This plugin's name, as its manifest entry spells it.
 pub const PLUGIN: &str = "azure";
@@ -118,7 +122,7 @@ impl CacheBackendFactory for Azure {
 pub fn declaration() -> BackendDecl {
     BackendDecl {
         schemes: SCHEMES.iter().map(|s| (*s).to_owned()).collect(),
-        accepts: vec![MaterialKind::Bearer],
+        accepts: vec![BEARER_KIND.to_owned()],
         env_namespace: AZURE_ENV_PREFIX.to_owned(),
         kind_label: KIND_LABEL.to_owned(),
     }
@@ -243,11 +247,7 @@ impl CredentialProvider for ContextCredential {
 /// The `token` of `material`, the one kind this backend accepts. Names the
 /// fields it did yield, never their values.
 pub fn bearer_token(material: &Material) -> anyhow::Result<&str> {
-    if let Some(token) = MaterialKind::Bearer
-        .fields()
-        .iter()
-        .find_map(|name| material.fields.get(*name))
-    {
+    if let Some(token) = material.field(&[BEARER_TOKEN]) {
         return Ok(token);
     }
     let yielded: Vec<&str> = material.fields.keys().map(String::as_str).collect();
