@@ -514,6 +514,31 @@ mod tests {
         );
     }
 
+    /// A user cancel of a first attempt whose driver could not confirm its
+    /// group gone (exec marks it `StillRunning`): a stop, nothing resolved,
+    /// so the failure carries no retry block (`with_retry` attaches only a
+    /// reportable state), marked retryable or not.
+    #[test]
+    fn decide_cancelled_still_running_first_attempt_reports_nothing() {
+        let m = mark();
+        for mark in [None, Some(&m)] {
+            let cancelled = Failed {
+                stopped: true,
+                still_running: true,
+                ..failed(mark)
+            };
+            let mut state = RetryState::default();
+            assert_eq!(
+                decide(&cancelled, &mut state, || unreachable!(
+                    "a stop resolves no policy"
+                )),
+                Verdict::Stopped
+            );
+            assert_eq!(state.policy, None, "{mark:?}");
+            assert!(!state.is_reportable(), "{mark:?}");
+        }
+    }
+
     #[test]
     fn decide_shell_never_retries() {
         let m = mark();

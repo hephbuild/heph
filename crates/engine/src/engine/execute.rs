@@ -411,11 +411,14 @@ impl Engine {
                         failed_attempt(err, stop_decided, rs.ctoken(), mark.as_ref(), shell);
                     // Every attempt is recorded once one failed
                     // retryably, or would have, so "attempt n of M" counts
-                    // them all.
-                    if mark.is_some()
-                        || failed.still_running
-                        || failed.abandoned
-                        || !retry.attempts.is_empty()
+                    // them all. A stopped first attempt starts no record,
+                    // whatever its marks say: a driver marks a cancelled
+                    // run it cannot confirm gone `StillRunning`, and a
+                    // plain cancel is no retry (`verdict` resolves no
+                    // policy for it either).
+                    if !retry.attempts.is_empty()
+                        || (!failed.stopped
+                            && (mark.is_some() || failed.still_running || failed.abandoned))
                     {
                         retry.attempts.push(AttemptRecord {
                             retryable: mark.clone(),
@@ -848,12 +851,47 @@ impl Engine {
                 {
                     Ok(held) => held,
                     Err(err) => {
-                        retry.outcome = Some(if hplugin::error::is_cancelled(&err) {
+                        let cancelled = hplugin::error::is_cancelled(&err);
+                        retry.outcome = Some(if cancelled {
                             RetryOutcome::Cancelled
                         } else {
                             RetryOutcome::NotRetryable
                         });
-                        return Err(with_retry(err, &mut retry));
+                        // The earlier attempts ran and wrote their log: the
+                        // failure keeps it in its slot, as a run's final
+                        // failure does, rather than losing it with the live
+                        // file's guard. A stop keeps nothing, as ever.
+                        let Some((log, _guard)) = live_log.take().filter(|_| !cancelled) else {
+                            return Err(with_retry(err, &mut retry));
+                        };
+                        let file = log.take_file();
+                        log.mark_ended();
+                        let slot = self
+                            .failure_slots
+                            .fill_live(
+                                crate::engine::failure_slot::Fill {
+                                    addr,
+                                    hashin,
+                                    // The last attempt's sandbox is reclaimed
+                                    // already: nothing to read a log from.
+                                    roots: Vec::new(),
+                                    err: &err,
+                                    lines: rs.log_tail_lines(),
+                                    material: outputs_are_material,
+                                    fixes: None,
+                                    keep_log: true,
+                                    scrub: rs.scrub_for(&[addr]),
+                                },
+                                file,
+                                log.earlier_attempts(),
+                            )
+                            .await;
+                        for (attempt, at) in retry.attempts.iter_mut().zip(&slot.attempt_offsets) {
+                            attempt.log_offset = Some(*at);
+                        }
+                        // The guard unlinks the live file once the slot is
+                        // in place, at the end of this arm.
+                        return Err(with_retry(err, &mut retry).context(slot));
                     }
                 };
               }
