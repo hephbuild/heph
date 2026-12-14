@@ -90,6 +90,33 @@ fn its_https_hosts_rewrite_onto_s3() {
             None,
         ),
         ("bucket.s3.amazonaws.com", "", Some("s3://bucket"), None),
+        // A bucket whose name starts with `s3` is still the virtual-hosted
+        // bucket, not the path style's first segment.
+        (
+            "s3cache.s3.us-east-1.amazonaws.com",
+            "/prefix/x",
+            Some("s3://s3cache/prefix/x"),
+            None,
+        ),
+        (
+            "s3cache.s3-eu-west-1.amazonaws.com",
+            "/x",
+            Some("s3://s3cache/x"),
+            None,
+        ),
+        (
+            "s3-eu-west-1.amazonaws.com",
+            "/bucket/x",
+            Some("s3://bucket/x"),
+            None,
+        ),
+        // A fully qualified host (trailing dot) is the same host.
+        (
+            "s3cache.s3.amazonaws.com.",
+            "/x",
+            Some("s3://s3cache/x"),
+            None,
+        ),
         // Not a bucket host: nothing to rewrite onto, still claimed.
         ("api.execute-api.amazonaws.com", "/p", None, None),
         ("s3.amazonaws.com", "/", None, None),
