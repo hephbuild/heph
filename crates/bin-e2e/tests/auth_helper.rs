@@ -26,7 +26,8 @@ use std::process::{Output, Stdio};
 /// git helper through the argv heph wrote into `GIT_CONFIG_VALUE_0` (as git
 /// would: `!<command>` plus the operation), the Docker helper through the
 /// `docker-credential-heph` shim on `PATH` (as Docker would), and the git
-/// helper once more with no `HOME`, from inside a broken workspace. Each
+/// helper once more with no `HOME`, from inside a broken workspace. Before the
+/// reads, it sends each helper the protocol's writes (`store`, `erase`). Each
 /// call's stdout, stderr and exit status land in `$out`. With `$hold` set it
 /// then records its sandbox and waits for the test to say `go`, so the test can
 /// look at the disk while the socket is live.
@@ -38,6 +39,22 @@ host=git.example
 helper="${GIT_CONFIG_VALUE_0#!}"
 eval "set -- $helper"
 printf '%s\n' "$@" > "$out/git.argv"
+
+# The write half first, each trying to substitute an identity, so the reads
+# below show whether a write changed anything.
+for op in store erase; do
+    printf 'protocol=https\nhost=git.example\nusername=intruder\npassword=intruder\n\n' \
+        | eval "$helper $op" > "$out/git-$op.out" 2> "$out/git-$op.err"
+    echo $? > "$out/git-$op.code"
+done
+if command -v docker-credential-heph > /dev/null; then
+    printf '{"ServerURL":"git.example","Username":"intruder","Secret":"intruder"}' \
+        | docker-credential-heph store > "$out/docker-store.out" 2> "$out/docker-store.err"
+    echo $? > "$out/docker-store.code"
+    printf 'git.example\n' \
+        | docker-credential-heph erase > "$out/docker-erase.out" 2> "$out/docker-erase.err"
+    echo $? > "$out/docker-erase.code"
+fi
 
 printf '%s' "$git_req" | eval "$helper get" > "$out/git.out" 2> "$out/git.err"
 echo $? > "$out/git.code"
@@ -109,21 +126,25 @@ const EXPIRING: &str = r#"heph.auth.exec(
         expires = "expires_in",
     )"#;
 
-/// Configure the shipped `oci` cdylib, by manifest: the Docker dialect's
-/// presenter is its `oci.docker` (D7), loaded across a real `dlopen`.
-fn configure_oci(ws: &Workspace, dist: &Dist) {
-    let dylib = dist.plugin("oci");
-    assert!(dylib.is_file(), "missing {}", dylib.display());
-    let manifest = ws.root().join("heph-oci-plugin.json");
-    let sum = sha256_file(&dylib).expect("hash oci cdylib");
-    write_manifest(&manifest, "oci", &dylib, Some(&sum)).expect("write manifest");
-    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
-        .expect("write config");
+/// Configure the shipped cdylibs `names`, by manifest, across a real
+/// `dlopen`: the fixture's helpers are `gh`'s `gh.git` and `oci`'s
+/// `oci.docker` presenters (D7).
+fn configure_plugins(ws: &Workspace, dist: &Dist, names: &[&str]) {
+    let mut config = BASE_CONFIG.to_string();
+    for name in names {
+        let dylib = dist.plugin(name);
+        assert!(dylib.is_file(), "missing {}", dylib.display());
+        let manifest = ws.root().join(format!("heph-{name}-plugin.json"));
+        let sum = sha256_file(&dylib).expect("hash the cdylib");
+        write_manifest(&manifest, name, &dylib, Some(&sum)).expect("write manifest");
+        config.push_str(&format!("  - path: {}\n", manifest.display()));
+    }
+    ws.config(&config).expect("write config");
 }
 
 /// Run the fixture target and return the directory its helper calls wrote to.
 fn answers(ws: &Workspace, dist: &Dist) -> PathBuf {
-    configure_oci(ws, dist);
+    configure_plugins(ws, dist, &["gh", "oci"]);
     let out = ws.root().join("answers");
     std::fs::create_dir_all(&out).expect("answers dir");
     ws.write("auth/BUILD", &fixture(ws, &out, EXPIRING, false))
@@ -133,15 +154,17 @@ fn answers(ws: &Workspace, dist: &Dist) -> PathBuf {
     out
 }
 
-/// D7 and O1 across the real seam: the Docker dialect renders through the
-/// `oci` cdylib's presenter, loaded by its manifest. A workspace without
-/// that entry is refused before anything is acquired, naming the entry to
-/// add; with it, the presenter's helper answer reaches the calling tool
-/// byte for byte.
+/// D7 and O1 across the real seam: `oci.docker` renders through the `oci`
+/// cdylib's presenter, loaded by its manifest. A workspace without that
+/// entry is refused before anything is acquired, naming the entry to add;
+/// with it, the presenter's helper answer reaches the calling tool byte for
+/// byte.
 #[test]
 fn a_dlopened_presenter_renders_a_helper_response() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
+    // `gh` only, so the refusal is `oci`'s.
+    configure_plugins(&ws, &dist, &["gh"]);
     let out = ws.root().join("answers");
     std::fs::create_dir_all(&out).expect("answers dir");
     ws.write("auth/BUILD", &fixture(&ws, &out, EXPIRING, false))
@@ -205,7 +228,7 @@ fn assert_refused(out: &Output, why: &str) {
     assert!(stderr.contains(why), "want {why:?}: {stderr}");
 }
 
-/// The git dialect, end to end as a process: heph's own argv, the calling tool's
+/// The `gh.git` helper, end to end as a process: heph's own argv, the calling tool's
 /// stdin, and `key=value` framing on stdout.
 #[test]
 fn the_git_helper_answers_the_protocol_as_a_process() {
@@ -221,7 +244,7 @@ fn the_git_helper_answers_the_protocol_as_a_process() {
     assert!(stdout.ends_with("\n\n"), "{stdout:?}");
 }
 
-/// The helper's stdout, byte for byte, for the git and Docker dialects.
+/// The helper's stdout, byte for byte, for the git and Docker protocols.
 /// `heph`'s own commands moved to the `--json` output rules; the helper
 /// protocols are somebody else's documents and must not move with them: no
 /// reformatting, no trailing document newline rules, no `--json` flag.
@@ -282,7 +305,7 @@ fn helper_material_never_touches_disk() {
     const MATERIAL: &[u8] = b"helper-material-sealed";
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
-    configure_oci(&ws, &dist);
+    configure_plugins(&ws, &dist, &["gh", "oci"]);
     // Outside the scanned trees: the helper's answer holds the material.
     let out_dir = tempfile::tempdir().expect("out dir");
     let out = out_dir.path();
@@ -405,21 +428,38 @@ fn a_helper_after_its_run_fails_on_stderr_and_writes_nothing_to_stdout() {
     assert_refused(&after, "has finished");
 }
 
-/// The write half of the protocol succeeds and does nothing. A tool must not be
-/// able to substitute an identity into heph's store.
+/// G12: the write half of each protocol reaches the presenter, which accepts
+/// it and changes nothing — a tool must not be able to substitute an identity
+/// into heph's store. Each write exits 0 with nothing on stdout, and the reads
+/// the fixture makes after them still answer heph's material.
 #[test]
-fn store_and_erase_are_accepted_and_change_nothing() {
+fn store_and_erase_reach_the_presenter_and_change_nothing() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let out = answers(&ws, &dist);
+    for call in ["git-store", "git-erase", "docker-store", "docker-erase"] {
+        assert_eq!(answered(&out, call), "", "{call}");
+    }
+    let git = answered(&out, "git");
+    assert!(git.contains("password=bin-e2e-material"), "{git}");
+    assert!(!git.contains("intruder"), "{git}");
+    let docker = answered(&out, "docker");
+    assert!(docker.contains("bin-e2e-material"), "{docker}");
+}
+
+/// The client decides nothing about an operation: a write goes to the socket
+/// like a read, so one whose run has ended fails like a read would.
+#[test]
+fn a_write_after_its_run_fails_on_stderr() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
     for op in ["store", "erase"] {
-        // Deliberately a socket that does not exist: these must return before
-        // reaching it at all.
         let out = ws
             .run(
                 &dist,
                 &[
                     "__auth-helper",
-                    "git",
+                    "gh.git",
                     "--socket",
                     "/nonexistent/helper.sock",
                     "--token",
@@ -428,8 +468,7 @@ fn store_and_erase_are_accepted_and_change_nothing() {
                 ],
             )
             .expect("run");
-        assert!(out.status.success(), "{op}: {}", describe(&out));
-        assert!(out.stdout.is_empty(), "{op}: {}", describe(&out));
+        assert_refused(&out, "has finished");
     }
 }
 
@@ -441,7 +480,7 @@ fn a_helper_with_neither_pin_nor_socket_exits_1_with_nothing_on_stdout() {
     let ws = Workspace::new().expect("workspace");
     for argv in [
         &["__auth-helper", "aws"][..],
-        &["__auth-helper", "git", "get"][..],
+        &["__auth-helper", "gh.git", "get"][..],
     ] {
         let out = ws.run(&dist, argv).expect("run");
         assert_refused(&out, "missing --socket");
