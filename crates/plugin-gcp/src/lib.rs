@@ -6,8 +6,8 @@
 //! that does not configure the `gcp` plugin is refused at parse, naming it.
 
 use hplugin::credential::kit::{
-    accepts, decode_config, exact, helper_call, json_line, path_string, require, shell_join,
-    strings,
+    accepts, decode_config, exact, helper_call, json_line, no_deferred, path_string, require,
+    shell_join, strings,
 };
 use hplugin::credential::{
     CheckRequest, Claim, CredentialPresenter, PresentRequest, PresenterDecl, Rendered,
@@ -42,9 +42,9 @@ const GCP_CONTENT_SELECTORS: &[&str] = &[
 ];
 
 /// The helper fields this presenter reads (the auth plugin's `helper`
-/// presentation). Unknown keys are ignored.
+/// presentation, minus its `presenter`). An unknown key is refused.
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct GcpConfig {
     audience: Option<String>,
     impersonate: Option<String>,
@@ -78,6 +78,7 @@ impl CredentialPresenter for Gcp {
     /// a presentation without one cannot be rendered.
     fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: GcpConfig = decode_config(PLUGIN, &req.config)?;
+        no_deferred(PLUGIN, &req.config, &[])?;
         if cfg.audience.is_none() {
             anyhow::bail!(
                 "the gcp credential helper needs an `audience` — the workload-identity pool \

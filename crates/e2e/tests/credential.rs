@@ -1104,6 +1104,42 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
     Ok(())
 }
 
+/// A target's one AWS credential is its default too, though it names a
+/// profile: a tool that names none (`aws ecr get-login-password`, a
+/// kubeconfig's `aws eks get-token`) reaches it with no `default = True`.
+#[tokio::test]
+async fn one_aws_credential_is_the_default_profile() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "ecr", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"ecr-material\",\"s\":\"x\"}'"],
+           fields = {"access_key_id": "a", "secret_access_key": "s"})],
+       present = {"helper": {"presenter": "aws", "profile": "ecr"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:ecr"],
+       run = ["cat \"$AWS_CONFIG_FILE\" > o.txt",
+              "test \"$AWS_PROFILE\" = default"])"#,
+    );
+    let cfg = common::artifact_string(&*ws.run("//app:a").await?);
+    let sections: Vec<&str> = cfg.lines().filter(|l| l.starts_with('[')).collect();
+    assert_eq!(sections, ["[default]", "[profile ecr]"], "{cfg}");
+    let helpers: Vec<&str> = cfg
+        .lines()
+        .filter(|l| l.starts_with("credential_process = "))
+        .collect();
+    assert_eq!(helpers.len(), 2, "{cfg}");
+    assert_eq!(
+        helpers.first(),
+        helpers.last(),
+        "one section under two names: {cfg}"
+    );
+    Ok(())
+}
+
 /// Two AWS accounts on one target: each credential is a profile in the one
 /// config the target sees. Both used to set `AWS_CONFIG_FILE`, and the run was
 /// refused. The CI half is a web identity in that same file, so a target using

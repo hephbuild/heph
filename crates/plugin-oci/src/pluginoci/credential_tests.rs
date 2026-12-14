@@ -3,7 +3,7 @@ use hplugin::credential::kit::testing::{self, json, material, present_req, respo
 use hplugin::credential::{Reservations, check_declaration, check_rendered};
 
 fn docker_cfg(registries: &[&str]) -> Option<serde_json::Value> {
-    Some(serde_json::json!({ "dialect": "Docker", "registries": registries }))
+    Some(serde_json::json!({ "registries": registries }))
 }
 
 fn is_unmatched(r: &anyhow::Result<Vec<u8>>) -> bool {
@@ -169,4 +169,28 @@ fn the_check_needs_a_registry() {
     )
     .expect("a registry");
     assert!(claims.is_empty());
+}
+
+/// What the auth plugin's helper derive used to refuse for docker: an unknown
+/// key, and a deferred value anywhere in the config.
+#[test]
+fn the_check_refuses_an_unknown_key_and_a_deferred_value() {
+    let err = testing::check(
+        &Docker,
+        serde_json::json!({"registries": ["ghcr.io"], "hosts": ["x"]}),
+        &[],
+        &[],
+    )
+    .expect_err("unknown key");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("oci.docker") && msg.contains("hosts"), "{msg}");
+
+    let err = testing::check(
+        &Docker,
+        serde_json::json!({"registries": ["${read://pkg:registry}"]}),
+        &[],
+        &[],
+    )
+    .expect_err("deferred registry");
+    assert!(format!("{err:#}").contains("`registries`"), "{err:#}");
 }

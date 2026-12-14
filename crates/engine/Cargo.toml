@@ -118,6 +118,7 @@ hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile"
 # The vendor presenters (D7), which the credential tests register beside auth's.
 hplugin-aws = { package = "plugin-aws", path = "../plugin-aws" }
 hplugin-gcp = { package = "plugin-gcp", path = "../plugin-gcp" }
+hplugin-gh = { package = "plugin-gh", path = "../plugin-gh" }
 hplugin-k8s = { package = "plugin-k8s", path = "../plugin-k8s" }
 hplugin-oci = { package = "plugin-oci", path = "../plugin-oci" }
 tempfile = "3"

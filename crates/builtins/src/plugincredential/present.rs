@@ -8,17 +8,18 @@
 //! > content** (a region, an account, a project, a profile in the ambient
 //! > config) is an ordinary hashed input on the consumer.
 //!
-//! The AWS helper's `profile` is a handle, not one of those: it names the
-//! section heph writes for this credential, and the consumer's own hashed
-//! command selects it.
+//! A helper's profile name (e.g. the AWS presenter's `profile`) is a handle,
+//! not one of those: it names the section heph writes for this credential, and
+//! the consumer's own hashed command selects it.
 //!
 //! heph cannot check that rule mechanically, and it is worth being precise about
-//! how far the vocabulary gets. Three keys, a closed set of helper dialects and a
-//! four-token template grammar mean a *key* like `region` is rejected outright —
-//! there is nowhere to put it. A content-selecting **value** is not caught:
-//! `{"env": {"AWS_REGION": "eu-west-1"}}` parses, because it is the same shape
-//! `heph.auth.aws_web_identity` uses to carry a role ARN, which is a handle
-//! rather than a selector. Nothing from the outside tells those apart.
+//! how far the vocabulary gets. Four keys and a small template grammar mean a
+//! *key* like `region` beside them is rejected outright — there is nowhere to
+//! put it; a helper's config is its presenter's, which refuses keys it does
+//! not read, and a presenter declares the variables that select content so the
+//! host refuses them. A content-selecting **value** in `env` under any other
+//! name is not caught: nothing from the outside tells it apart from a handle
+//! such as a role ARN.
 //!
 //! What keeps that sound is the contract rather than the parser: a target whose
 //! *output* depends on which identity ran it is not cacheable and says so with
@@ -27,296 +28,51 @@
 //! audit it owes in exchange is `heph auth explain` plus a documented rule, not a
 //! check. See `docs/CREDENTIALS.md`, "The rule that is easiest to get wrong".
 
+use anyhow::Context as _;
 use hcore::htvalue::Value;
-use hcore::htvalue::signature::ParamType;
+use hplugin::credential::kit::check_template;
 use hplugin::driver::Deferred;
 use hplugin::htspec::{FromSpecValue, SpecStruct};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-/// A callback protocol heph speaks on a tool's behalf.
+/// A helper presentation: the presenter that speaks a callback protocol on a
+/// tool's behalf, and its configuration.
 ///
-/// Each of these is a **third-party wire format with exactly one correct
-/// encoding**, which is the whole reason they are presets rather than something
-/// an author hand-rolls: getting a field name wrong is a silent failure inside
-/// somebody else's SDK. The set is closed because the number of such formats is
-/// small and known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum Dialect {
-    /// The AWS credential-process contract: a config file naming
-    /// `heph __auth-helper aws <addr>` as a profile's `credential_process`.
-    Aws,
-    /// GCP executable-sourced external-account credentials.
-    Gcp,
-    /// The Docker credential-helper protocol, via a `docker-credential-heph`
-    /// shim and a generated `DOCKER_CONFIG` directory.
-    Docker,
-    /// The git credential-helper protocol, injected through `GIT_CONFIG_*` so no
-    /// gitconfig is written and the developer's own is never touched.
-    Git,
-    /// The client-go `ExecCredential` object. Unlike the others heph writes no
-    /// document: the author templates the kubeconfig and places the argv with
-    /// `${helper:command}` and `${helper:args}`.
-    Kubernetes,
-}
-
-/// Decoded through [`Dialect::parse`] rather than `#[derive(SpecEnum)]`, so the
-/// name table and its message exist once: the same string is also parsed out of
-/// `heph __auth-helper <dialect>`'s argv, where there is no `Value` to decode.
-impl FromSpecValue for Dialect {
-    fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        Self::parse(&String::from_spec_value(v)?)
-    }
-
-    /// The spellings [`Dialect::parse`] accepts, from the same table.
-    fn spec_param_type() -> ParamType {
-        ParamType::one_of(Self::ALL.map(Self::as_str))
-    }
-}
-
-impl Dialect {
-    /// Every dialect. [`parse`](Self::parse) matches a string against these
-    /// [`as_str`](Self::as_str) spellings and the schema lists them, so the
-    /// accepted set and the documented one are the same list.
-    pub const ALL: [Self; 5] = [
-        Self::Aws,
-        Self::Gcp,
-        Self::Docker,
-        Self::Git,
-        Self::Kubernetes,
-    ];
-
-    pub fn parse(s: &str) -> anyhow::Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|d| d.as_str() == s)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown credential helper dialect {s:?} — expected one of {}. A helper is a \
-                     protocol heph speaks on a tool's behalf; for a tool that speaks none, use \
-                     `env` or `files`",
-                    Self::ALL.map(Self::as_str).join(", ")
-                )
-            })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Aws => "aws",
-            Self::Gcp => "gcp",
-            Self::Docker => "docker",
-            Self::Git => "git",
-            Self::Kubernetes => "kubernetes",
-        }
-    }
-
-    /// Whether heph generates the tool's configuration document itself.
-    ///
-    /// False only for [`Kubernetes`](Self::Kubernetes): a kubeconfig is not
-    /// purely a credential format — it also carries the cluster, which is the
-    /// author's — so heph supplies only the callback argv.
-    pub fn writes_a_document(self) -> bool {
-        !matches!(self, Self::Kubernetes)
-    }
-}
-
-/// A helper presentation: which dialect, and the handles that dialect needs.
+/// Each protocol is a **third-party wire format with exactly one correct
+/// encoding**, which is why it is a presenter in the plugin that owns the
+/// format rather than something an author hand-rolls. The auth plugin knows
+/// none of them: `presenter` names the component (`<plugin>` or
+/// `<plugin>.<name>`, as `heph tool plugins` lists it), and the rest of the
+/// dict is opaque here — it goes to that presenter as its config, which the
+/// presenter checks at parse.
 ///
-/// Every field here is a *handle* — which registries this credential covers,
-/// which git hosts, which workload-identity audience to present it as. None of
-/// them selects content, which is the test §2 of the design applies to
-/// everything on this side of the line.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default, SpecStruct)]
+/// Serialized flat, `{"presenter": …, <config keys, sorted>}`, which is what
+/// the resolution key covers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default)]
 pub struct Helper {
-    /// Which callback protocol heph speaks: `aws`, `gcp`, `docker`, `git` or
-    /// `kubernetes`.
-    pub dialect: Option<Dialect>,
-    /// Docker: registries this credential authenticates. Empty is an error —
-    /// a credHelpers map with no entries authenticates nothing.
-    pub registries: Vec<String>,
-    /// Git: hosts this credential authenticates.
-    pub hosts: Vec<String>,
-    /// GCP: the workload-identity-pool audience the token is presented for.
-    pub audience: Option<String>,
-    /// GCP: a service account to impersonate. Some Google services do not accept
-    /// a federated identity directly, which is why this exists at all.
-    pub impersonate: Option<String>,
-    /// AWS: the profile this credential is presented as, `[profile <name>]` in
-    /// the config file heph generates. Absent, it is `[default]`.
-    ///
-    /// A handle, not a selector: the consumer's own command names the profile
-    /// (`aws --profile ecr …`), and that command is hashed. Which account the
-    /// profile reaches is the credential's identity, which the contract already
-    /// keeps off every key. Every AWS credential on one target shares one
-    /// generated file, which is what lets a target use two accounts at once.
-    ///
-    /// This and the three fields below are left out of the serialization when
-    /// unset, so a declaration that uses none of them keeps the resolution key
-    /// (and the cached material) it had before they existed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    /// AWS: with `profile`, present this credential as `[default]` too, for a
-    /// tool that names no profile.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub default: bool,
-    /// AWS: present a web identity instead of a credential-process callback.
-    /// The profile assumes this role with the presented `token` file. heph
-    /// performs no token exchange; the AWS SDK does, and re-reads the file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<Deferred<String>>,
-    /// AWS: the web identity's session name. Only with `role`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_name: Option<String>,
+    /// The presenter component.
+    pub presenter: String,
+    /// Everything else the author wrote, for the presenter.
+    #[serde(flatten)]
+    pub config: BTreeMap<String, serde_json::Value>,
 }
 
-/// The section an AWS helper writes into the target's one generated config,
-/// for a credential presented as `[default]`.
-pub const AWS_DEFAULT_PROFILE: &str = "default";
+impl Helper {
+    /// The presenter's config: the dict without `presenter`.
+    pub fn config_value(&self) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.config
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    }
+}
 
 /// `${netrc:<field>}`, what `heph.auth.netrc` writes for its `login` and
 /// `password`, and why a value cannot be one netrc token: the template
 /// renderer's, which the SDK owns since presenters in several plugins share it.
 pub use hplugin::credential::kit::{NETRC_KIND, NetrcTokenProblem};
-
-/// The presented file an AWS web-identity helper (`role`) reads its token
-/// from: `files = {"token": …}`, which `heph.auth.aws_web_identity` writes.
-pub const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "token";
-
-/// How a template error in the aws helper's `role` names the field.
-const AWS_ROLE_FIELD: &str = "helper.role";
-
-/// The variables through which an AWS SDK picks an identity, or the files it
-/// finds one in.
-///
-/// A presentation whose `env` sets one presents an AWS identity as surely as
-/// an `aws` helper does, and it counts as `[default]`: SDKs read
-/// `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` before any profile, so
-/// `aws --profile ecr` beside one still assumes the variables' role. Beside
-/// an `aws` helper's own `env` each is refused, since the helper sets or
-/// overrides what these name.
-pub const AWS_IDENTITY_ENV: &[&str] = &[
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_ROLE_ARN",
-    "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_PROFILE",
-    "AWS_DEFAULT_PROFILE",
-    "AWS_CONFIG_FILE",
-    "AWS_SHARED_CREDENTIALS_FILE",
-];
-
-impl Helper {
-    pub fn dialect(&self) -> anyhow::Result<Dialect> {
-        self.dialect
-            .ok_or_else(|| anyhow::anyhow!("credential `helper` needs a `dialect`"))
-    }
-
-    /// The AWS config sections this helper claims: its `profile` (or
-    /// `default`), plus `default` when `default` is set. Empty for any other
-    /// dialect.
-    ///
-    /// Two credentials on one target may not claim the same section, which the
-    /// engine checks when it resolves the target's credentials.
-    pub fn aws_profiles(&self) -> impl Iterator<Item = &str> {
-        let aws = self.dialect == Some(Dialect::Aws);
-        let named = aws.then(|| self.profile.as_deref().unwrap_or(AWS_DEFAULT_PROFILE));
-        let also_default =
-            (aws && self.profile.is_some() && self.default).then_some(AWS_DEFAULT_PROFILE);
-        named.into_iter().chain(also_default)
-    }
-
-    /// The AWS-only fields, checked against the dialect and each other.
-    fn validate_aws(&self, files: &BTreeMap<String, Deferred<String>>) -> anyhow::Result<()> {
-        let set: Vec<&str> = [
-            ("profile", self.profile.is_some()),
-            ("default", self.default),
-            ("role", self.role.is_some()),
-            ("session_name", self.session_name.is_some()),
-        ]
-        .into_iter()
-        .filter_map(|(k, on)| on.then_some(k))
-        .collect();
-        if self.dialect != Some(Dialect::Aws) {
-            if let Some(k) = set.first() {
-                anyhow::bail!(
-                    "`{k}` is a field of the `aws` credential helper, and this helper speaks `{}`",
-                    self.dialect.map(Dialect::as_str).unwrap_or("?")
-                );
-            }
-            return Ok(());
-        }
-        if let Some(name) = &self.profile {
-            validate_aws_profile_name(name)?;
-        } else if self.default {
-            anyhow::bail!(
-                "the aws helper's `default = True` needs a `profile`: without one the credential \
-                 is already presented as `[default]`"
-            );
-        }
-        if let Some(session) = &self.session_name {
-            if self.role.is_none() {
-                anyhow::bail!(
-                    "the aws helper's `session_name` names a web-identity session, so it needs a \
-                     `role`"
-                );
-            }
-            validate_aws_session_name(session)?;
-        }
-        if self.role.is_some() && !files.contains_key(AWS_WEB_IDENTITY_TOKEN_FILE) {
-            anyhow::bail!(
-                "an aws web-identity helper (`role`) reads its token from the presented file \
-                 `{AWS_WEB_IDENTITY_TOKEN_FILE}` — add `files = {{\"{AWS_WEB_IDENTITY_TOKEN_FILE}\": \
-                 \"${{id_token}}\"}}`, or use `heph.auth.aws_web_identity`"
-            );
-        }
-        Ok(())
-    }
-}
-
-/// An AWS profile name heph writes into a config section header.
-///
-/// Letters, digits, `-`, `_` and `.`: every name a team uses, and nothing that
-/// could close the `[profile …]` header or start a new line in the generated
-/// file. `default` is refused because `[profile default]` and `[default]` are
-/// two spellings SDKs disagree about; the credential means `[default]`, which
-/// is what leaving `profile` out (or `default = True`) says.
-pub fn validate_aws_profile_name(name: &str) -> anyhow::Result<()> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        anyhow::bail!(
-            "AWS profile name {name:?} must be non-empty letters, digits, `-`, `_` or `.` — it \
-             becomes a `[profile {name}]` section header in the config heph generates"
-        );
-    }
-    if name == AWS_DEFAULT_PROFILE {
-        anyhow::bail!(
-            "AWS profile name `default`: leave `profile` out to present the credential as \
-             `[default]`, or pass `default = True` beside a named profile"
-        );
-    }
-    Ok(())
-}
-
-/// A web-identity session name, as STS accepts it: 2 to 64 ASCII letters,
-/// digits and `_+=,.@-`. Checked on the declaration, so a bad one is reported
-/// where it was written rather than by `AssumeRoleWithWebIdentity` inside a
-/// target.
-fn validate_aws_session_name(name: &str) -> anyhow::Result<()> {
-    let ok = (2..=64).contains(&name.len())
-        && name.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '=' | ',' | '.' | '@' | '-')
-        });
-    if !ok {
-        anyhow::bail!(
-            "the aws helper's `session_name` {name:?} must be 2 to 64 letters, digits or \
-             `_+=,.@-` — STS refuses any other role session name"
-        );
-    }
-    Ok(())
-}
 
 /// How material reaches the sandbox.
 ///
@@ -384,47 +140,16 @@ impl Presentation {
             && self.netrc.is_none()
     }
 
-    /// The AWS config sections this presentation claims on a target: its aws
-    /// helper's ([`Helper::aws_profiles`]), or `[default]` when its `env` sets
-    /// any of [`AWS_IDENTITY_ENV`], or none.
-    ///
-    /// An identity in the environment is `[default]` because that is what a
-    /// tool naming no profile uses, and what one naming a profile may still
-    /// use: SDKs read the role variables before any profile.
-    pub fn aws_profiles(&self) -> BTreeSet<&str> {
-        let helper: BTreeSet<&str> = self
-            .helper
-            .as_ref()
-            .map(|h| h.aws_profiles().collect())
-            .unwrap_or_default();
-        if !helper.is_empty() {
-            return helper;
-        }
-        if self.aws_identity_env().is_some() {
-            return BTreeSet::from([AWS_DEFAULT_PROFILE]);
-        }
-        BTreeSet::new()
-    }
-
-    /// The first variable of [`AWS_IDENTITY_ENV`] this presentation's `env`
-    /// sets, if any.
-    pub fn aws_identity_env(&self) -> Option<&str> {
-        self.env
-            .keys()
-            .map(String::as_str)
-            .find(|k| AWS_IDENTITY_ENV.contains(k))
-    }
-
     /// The presenter calls this presentation is rendered by, in order: the
     /// template presenter for `env`/`files`, then `netrc`, then the helper's
-    /// dialect (D7's legacy names, `auth.<dialect>` for now).
+    /// presenter.
     ///
     /// Each call carries the presenter's slice of the declaration and the
-    /// presentation's helper dialect, which the host turns into the callback
+    /// presentation's helper presenter, which the host turns into the callback
     /// argv every presenter of it renders `${helper:…}` from.
-    pub fn calls(&self) -> anyhow::Result<Vec<PresenterCall>> {
+    pub fn calls(&self) -> anyhow::Result<Vec<PresenterCall<'_>>> {
         use anyhow::Context as _;
-        let helper = self.helper.as_ref().map(Helper::dialect).transpose()?;
+        let helper = self.helper.as_ref().map(|h| h.presenter.as_str());
         let mut out = Vec::with_capacity(3);
         if !self.env.is_empty() || !self.files.is_empty() {
             out.push(PresenterCall {
@@ -440,10 +165,10 @@ impl Presentation {
                 helper,
             });
         }
-        if let (Some(h), Some(d)) = (&self.helper, helper) {
+        if let Some(h) = &self.helper {
             out.push(PresenterCall {
-                component: super::presenters::dialect_component(d),
-                config: serde_json::to_value(h).context("serialize the helper presentation")?,
+                component: &h.presenter,
+                config: h.config_value(),
                 helper,
             });
         }
@@ -455,16 +180,16 @@ impl Presentation {
 pub const NETRC_PRESENTER: &str = "auth.netrc";
 
 /// One presenter call of a [`Presentation`]: which presenter, its slice of the
-/// declaration, and the presentation's helper dialect.
+/// declaration, and the presentation's helper presenter.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PresenterCall {
-    /// `<plugin>.<local>`.
-    pub component: &'static str,
+pub struct PresenterCall<'a> {
+    /// `<plugin>` or `<plugin>.<local>`.
+    pub component: &'a str,
     /// Handed to the presenter as `PresentRequest::config`.
     pub config: serde_json::Value,
-    /// The presentation's helper dialect, if any: the host writes the pin and
-    /// passes the callback argv (`PresentRequest::helper`) to every call.
-    pub helper: Option<Dialect>,
+    /// The presentation's helper presenter, if any: the host passes the
+    /// callback argv (`PresentRequest::helper`), which names it, to every call.
+    pub helper: Option<&'a str>,
 }
 
 impl Presentation {
@@ -510,13 +235,8 @@ impl Presentation {
         for name in self.files.keys() {
             validate_file_name(name)?;
         }
-        // The aws helper's `role` is a template too: an ARN is configuration a
-        // Terraform output may own, so `${read://…}` reaches it like any `env`.
-        let role = self
-            .helper
-            .as_ref()
-            .and_then(|h| h.role.as_ref())
-            .map(|r| (AWS_ROLE_FIELD, r));
+        // The helper's config is its presenter's to check (its `check`, at
+        // parse): which of its fields are templates is the presenter's to say.
         let netrc = self
             .netrc
             .iter()
@@ -526,120 +246,9 @@ impl Presentation {
             .iter()
             .chain(self.files.iter())
             .map(|(k, v)| (k.as_str(), v))
-            .chain(role)
             .chain(netrc)
         {
-            for piece in hcore::template::parse(tmpl.raw())
-                .with_context_name(name)?
-                .iter()
-            {
-                let hcore::template::Piece::Ref(r) = piece else {
-                    continue;
-                };
-                match r.kind {
-                    // A bare `${name}` is a material field. Which fields exist
-                    // depends on which source wins, so it can only be checked at
-                    // acquisition — where the error names the credential, the
-                    // field and the source that produced the material.
-                    None => {}
-                    // A material field as one netrc token: checked at render,
-                    // like a bare `${name}`, plus its token rule.
-                    Some(NETRC_KIND) => {}
-                    Some("file") => {}
-                    // A deferred value: an ARN, an audience, a registry —
-                    // configuration whose owner is the Terraform that created it
-                    // rather than this BUILD file. The host resolves it before the
-                    // presentation is rendered, and folds the producer into *this
-                    // credential's* key.
-                    //
-                    // Note this is the one kind here that is not material: it is
-                    // read from a cached artifact, so it must be something you
-                    // would commit. A token is not — that is what makes it a
-                    // credential rather than configuration.
-                    Some("read") => {}
-                    Some("helper") => match r.arg {
-                        "command" | "args" => {}
-                        other => anyhow::bail!(
-                            "unknown template token `${{helper:{other}}}` in `{name}` — expected \
-                             `${{helper:command}}` (the heph binary) or `${{helper:args}}` (the \
-                             argv tail that selects a dialect and this credential)"
-                        ),
-                    },
-                    // `${src:}` is the sandbox path of an artifact, and a
-                    // credential has no sandbox — it is a declaration the host
-                    // reads, not a target that runs. Refused at the declaration
-                    // rather than left to resolve to nothing.
-                    // `${runtime_read:}` is kept out of the cache key, and what a
-                    // credential presents selects what its consumer may reach:
-                    // an identity is never a label.
-                    Some(hcore::template::RUNTIME_READ_KIND) => anyhow::bail!(
-                        "`{}` in `{name}`: a credential refuses `${{runtime_read://…}}`, which is \
-                         kept out of the cache key. What a credential presents selects what its \
-                         consumer reaches, and a runtime read is a label, never a selector: use \
-                         `${{read://…}}`",
-                        r.raw
-                    ),
-                    Some(hcore::template::SRC_KIND) => anyhow::bail!(
-                        "`{}` in `{name}`: a credential has no sandbox, so there is no path for \
-                         `${{src://…}}` to name. Use `${{read://…}}` for a producer's contents, \
-                         or take the artifact as an ordinary dep on the consumer",
-                        r.raw
-                    ),
-                    Some(other) => anyhow::bail!(
-                        "unknown template kind {other:?} in `{name}` — a presentation understands \
-                         `${{<field>}}` (material), `${{netrc:<field>}}` (material as one netrc \
-                         token), `${{file:<name>}}`, `${{helper:command}}`, \
-                         `${{helper:args}}` and `${{read://pkg:name}}` (a deferred value). Write a \
-                         literal `$` as `$$`"
-                    ),
-                }
-            }
-        }
-        if let Some(h) = &self.helper {
-            let dialect = h.dialect()?;
-            h.validate_aws(&self.files)?;
-            if dialect == Dialect::Aws
-                && let Some(var) = self.aws_identity_env()
-            {
-                anyhow::bail!(
-                    "`{var}` in `env` beside the `aws` helper: the helper presents this \
-                     credential as a section of the AWS config heph generates, and an SDK reads \
-                     `{var}` before (or instead of) that section, so the two would disagree about \
-                     the identity. Drop `{var}` from `env`"
-                );
-            }
-            match dialect {
-                Dialect::Docker if h.registries.is_empty() => anyhow::bail!(
-                    "the docker credential helper needs at least one entry in `registries` — a \
-                     credHelpers map with no entries authenticates nothing"
-                ),
-                Dialect::Git if h.hosts.is_empty() => anyhow::bail!(
-                    "the git credential helper needs at least one entry in `hosts` — a credential \
-                     config with no host matches no fetch"
-                ),
-                Dialect::Gcp if h.audience.is_none() => anyhow::bail!(
-                    "the gcp credential helper needs an `audience` — the workload-identity pool \
-                     provider this token is presented for"
-                ),
-                _ => {}
-            }
-            // The one dialect that writes no document is also the one that
-            // cannot be reached without the author placing the callback: a
-            // kubernetes helper with no `${helper:command}` anywhere is inert.
-            if !dialect.writes_a_document()
-                && !self
-                    .files
-                    .values()
-                    .chain(self.env.values())
-                    .any(|t| t.raw().contains("${helper:command}"))
-            {
-                anyhow::bail!(
-                    "a `kubernetes` helper writes no document of its own, so nothing calls back \
-                     into heph unless the kubeconfig you present places it — put \
-                     `${{helper:command}}` and `${{helper:args}}` in the `exec` stanza of the \
-                     user you present"
-                );
-            }
+            check_template(name, tmpl.raw())?;
         }
         if let Some(n) = &self.netrc {
             n.validate()?;
@@ -685,18 +294,6 @@ impl Netrc {
     }
 }
 
-/// `anyhow::Context` for a template parse, naming the field it came from.
-trait ContextName<T> {
-    fn with_context_name(self, name: &str) -> anyhow::Result<T>;
-}
-
-impl<T> ContextName<T> for anyhow::Result<T> {
-    fn with_context_name(self, name: &str) -> anyhow::Result<T> {
-        use anyhow::Context as _;
-        self.with_context(|| format!("in `{name}`"))
-    }
-}
-
 /// A presented file's name must be a single plain path component.
 pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
     let mut comps = std::path::Path::new(name).components();
@@ -712,28 +309,114 @@ pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `helper = "kubernetes"` — the shorthand for a dialect that needs no options —
-/// or the full dict, whose keys [`Helper`]'s derive owns.
+/// The key of a helper dict that names its presenter.
+pub const HELPER_PRESENTER_KEY: &str = "presenter";
+
+/// What a helper dict says instead of naming its presenter, when it says
+/// `dialect`: a key this plugin no longer reads, refused rather than ignored.
+const LEGACY_HELPER_KEY: &str = "dialect";
+
+/// `helper = "<component>"` — the shorthand for a presenter that needs no
+/// config — or `{"presenter": "<component>", …config}`.
 ///
-/// Shape dispatch rather than a union, for the reason `TargetSpecCache` gives:
-/// a map *commits* to the dict arm, so an unknown key inside it reports itself
-/// rather than being masked by a generic "expected string | map".
+/// Which keys the config holds is the presenter's to say: it checks them at
+/// parse, through the engine. Here the dict is only split and converted.
 fn parse_helper(v: &Value) -> anyhow::Result<Option<Helper>> {
+    let name_it = || {
+        format!(
+            "name the presenter component: `helper = {{\"{HELPER_PRESENTER_KEY}\": \
+             \"<plugin>.<name>\", …}}`; `heph tool plugins` lists them"
+        )
+    };
     let h = match v {
         Value::Null() => return Ok(None),
-        Value::String(s) => Helper {
-            dialect: Some(Dialect::parse(s)?),
-            ..Helper::default()
+        Value::String(_) => Helper {
+            presenter: String::from_spec_value(v).context("credential `present.helper`")?,
+            config: BTreeMap::new(),
         },
-        other => Helper::from_spec_value(other)
-            .map_err(|e| anyhow::anyhow!("{e:#}"))
-            .map_err(|e| {
-                anyhow::anyhow!("credential `present.helper` must be a dialect name or a dict: {e}")
-            })?,
+        Value::Map(m) => {
+            if m.contains_key(LEGACY_HELPER_KEY) {
+                anyhow::bail!(
+                    "credential `present.helper` takes no `{LEGACY_HELPER_KEY}`: {}",
+                    name_it()
+                );
+            }
+            let presenter = m
+                .get(HELPER_PRESENTER_KEY)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "credential `present.helper` needs a `{HELPER_PRESENTER_KEY}`: {}",
+                        name_it()
+                    )
+                })
+                .and_then(|p| {
+                    String::from_spec_value(p).with_context(|| {
+                        format!("credential `present.helper.{HELPER_PRESENTER_KEY}`")
+                    })
+                })?;
+            let config = m
+                .iter()
+                .filter(|(k, _)| k.as_str() != HELPER_PRESENTER_KEY)
+                .map(|(k, v)| {
+                    to_json(v)
+                        .with_context(|| format!("credential `present.helper.{k}`"))
+                        .map(|j| (k.clone(), j))
+                })
+                .collect::<anyhow::Result<_>>()?;
+            Helper { presenter, config }
+        }
+        other => anyhow::bail!(
+            "credential `present.helper` must be a presenter component or a dict, got {}",
+            other.render()
+        ),
     };
-    // A helper with no dialect is inert — nothing to speak.
-    h.dialect()?;
+    if h.presenter.is_empty() {
+        anyhow::bail!(
+            "credential `present.helper` names an empty presenter: {}",
+            name_it()
+        );
+    }
+    // `env`/`files` and `netrc` are rendered by these two already; a helper
+    // naming one would render the presentation twice.
+    for (own, key) in [
+        (hplugin::credential::TEMPLATE_PRESENTER, "`env`/`files`"),
+        (NETRC_PRESENTER, "`netrc`"),
+    ] {
+        if h.presenter == own {
+            anyhow::bail!(
+                "credential `present.helper` names `{own}`, which is what {key} render through: \
+                 write {key} instead"
+            );
+        }
+    }
     Ok(Some(h))
+}
+
+/// A BUILD value as the JSON a presenter decodes its config from.
+fn to_json(v: &Value) -> anyhow::Result<serde_json::Value> {
+    use serde_json::Value as J;
+    Ok(match v {
+        Value::Null() => J::Null,
+        Value::Bool(b) => J::Bool(*b),
+        Value::Int(i) => J::from(*i),
+        Value::Uint(u) => J::from(*u),
+        Value::Float(f) => J::Number(
+            serde_json::Number::from_f64(*f)
+                .ok_or_else(|| anyhow::anyhow!("{f} has no JSON form"))?,
+        ),
+        Value::String(s) => J::String(s.clone()),
+        Value::List(items) => J::Array(items.iter().map(to_json).collect::<anyhow::Result<_>>()?),
+        // A BUILD dict is a `HashMap`, and the resolution key covers this
+        // JSON: build the object from a sorted iterator, so its key order is
+        // the keys' order whatever serde_json's `preserve_order` is.
+        Value::Map(m) => J::Object(
+            m.iter()
+                .map(|(k, v)| Ok((k.clone(), to_json(v)?)))
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?
+                .into_iter()
+                .collect(),
+        ),
+    })
 }
 
 // `sources` is an ordered, heterogeneous list — a bare address or one of five
@@ -775,27 +458,18 @@ mod tests {
         Value::String(v.to_string())
     }
 
-    /// The schema is the parser's table: every listed dialect decodes to
-    /// itself, and a near-miss is refused by both.
-    #[test]
-    fn dialect_schema_is_exactly_the_parsed_spellings() {
-        let ty = Dialect::spec_param_type();
-        assert_eq!(
-            ty,
-            ParamType::one_of(["aws", "gcp", "docker", "git", "kubernetes"])
-        );
-        for l in ty.literals() {
-            let d = Dialect::from_spec_value(&s(l)).expect("listed dialect parses");
-            assert_eq!(d.as_str(), l);
-        }
-        for near_miss in ["k8s", "Docker", ""] {
-            assert!(!ty.matches(&s(near_miss)));
-            Dialect::parse(near_miss).expect_err("near-miss refused");
+    fn helper(presenter: &str, config: &[(&str, serde_json::Value)]) -> Helper {
+        Helper {
+            presenter: presenter.to_string(),
+            config: config
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
         }
     }
 
     /// D7: a presentation is the template presenter, then netrc, then its
-    /// helper's `auth.<dialect>`, each with its slice of the declaration.
+    /// helper's presenter, each with its slice of the declaration.
     #[test]
     fn a_presentation_maps_to_its_presenter_calls_in_order() {
         let p = Presentation {
@@ -805,17 +479,16 @@ mod tests {
                 login: Deferred::new("${netrc:u}"),
                 password: Deferred::new("${netrc:p}"),
             }),
-            helper: Some(Helper {
-                dialect: Some(Dialect::Git),
-                hosts: vec!["github.com".to_string()],
-                ..Helper::default()
-            }),
+            helper: Some(helper(
+                "x.proto",
+                &[("hosts", serde_json::json!(["github.com"]))],
+            )),
             ..Presentation::default()
         };
         let calls = p.calls().expect("calls");
         let names: Vec<&str> = calls.iter().map(|c| c.component).collect();
-        assert_eq!(names, ["auth.template", "auth.netrc", "auth.git"]);
-        assert!(calls.iter().all(|c| c.helper == Some(Dialect::Git)));
+        assert_eq!(names, ["auth.template", "auth.netrc", "x.proto"]);
+        assert!(calls.iter().all(|c| c.helper == Some("x.proto")));
         assert_eq!(
             calls.first().map(|c| &c.config),
             Some(&serde_json::json!({"env": {"KUBECONFIG": "${file:kc}"}, "files": {}}))
@@ -829,19 +502,17 @@ mod tests {
             Some(&serde_json::json!(["github.com"]))
         );
 
-        // A helper alone is one call, to the component of the plugin that owns
-        // its dialect's format (D7); nothing at all is none.
+        // A helper alone is one call, to the component it names, with an
+        // empty config when it has none; nothing at all is none.
         let only = Presentation {
-            helper: Some(Helper {
-                dialect: Some(Dialect::Kubernetes),
-                ..Helper::default()
-            }),
+            helper: Some(helper("y", &[])),
             ..Presentation::default()
         };
         let calls = only.calls().expect("calls");
+        assert_eq!(calls.iter().map(|c| c.component).collect::<Vec<_>>(), ["y"]);
         assert_eq!(
-            calls.iter().map(|c| c.component).collect::<Vec<_>>(),
-            ["k8s.kubernetes"]
+            calls.first().map(|c| &c.config),
+            Some(&serde_json::json!({}))
         );
         assert!(Presentation::default().calls().expect("calls").is_empty());
     }
@@ -902,20 +573,8 @@ mod tests {
             format!("{err:#}").contains("does not accept one"),
             "{err:#}"
         );
-
-        // Nor is a helper handle.
-        let err = Presentation::parse(&map(&[(
-            "helper",
-            map(&[
-                ("dialect", s("gcp")),
-                ("audience", s("${read://infra:wif}")),
-            ]),
-        )]))
-        .expect_err("a helper handle is not a template");
-        assert!(
-            format!("{err:#}").contains("does not accept one"),
-            "{err:#}"
-        );
+        // A helper's handles are its presenter's to refuse
+        // (`kit::no_deferred`, in its `check`).
     }
 
     #[test]
@@ -946,32 +605,6 @@ mod tests {
     }
 
     #[test]
-    fn the_helper_shorthand_is_a_dialect_name() {
-        let p = Presentation::parse(&map(&[
-            ("helper", s("kubernetes")),
-            (
-                "files",
-                map(&[("kubeconfig", s("command: ${helper:command}"))]),
-            ),
-        ]))
-        .expect("parse");
-        assert_eq!(p.helper.and_then(|h| h.dialect), Some(Dialect::Kubernetes));
-    }
-
-    #[test]
-    fn a_kubernetes_helper_that_places_no_callback_is_inert_and_says_so() {
-        let err = Presentation::parse(&map(&[("helper", s("kubernetes"))])).expect_err("must fail");
-        assert!(format!("{err:#}").contains("${helper:command}"), "{err:#}");
-    }
-
-    #[test]
-    fn a_docker_helper_with_no_registries_authenticates_nothing() {
-        let err = Presentation::parse(&map(&[("helper", map(&[("dialect", s("docker"))]))]))
-            .expect_err("must fail");
-        assert!(format!("{err:#}").contains("registries"), "{err:#}");
-    }
-
-    #[test]
     fn a_file_name_that_escapes_the_credential_directory_is_rejected() {
         for bad in ["../leak", "a/b", "/tmp/leak", "..", "."] {
             let err = Presentation::parse(&map(&[("files", map(&[(bad, s("${token}"))]))]))
@@ -987,235 +620,131 @@ mod tests {
         assert!(format!("{err:#}").contains("presents nothing"), "{err:#}");
     }
 
-    fn aws_helper(pairs: &[(&str, Value)]) -> Value {
-        let mut h = vec![("dialect", s("aws"))];
-        h.extend(pairs.iter().cloned());
-        map(&[("helper", map(&h))])
-    }
-
-    fn profiles(p: &Presentation) -> Vec<&str> {
-        p.helper
-            .as_ref()
-            .map(|h| h.aws_profiles().collect())
-            .unwrap_or_default()
-    }
-
-    /// Which `[…]` sections an aws helper claims: the one it names, `default`
-    /// when it names none, and `default` beside its own when asked. Two
-    /// credentials on one target are refused for claiming the same one.
+    /// G1: the dict names its presenter, and everything else is that
+    /// presenter's config — opaque here, and serialized flat with sorted keys,
+    /// which is what the resolution key covers.
     #[test]
-    fn an_aws_helper_claims_its_profile_or_default() {
-        let bare = Presentation::parse(&map(&[("helper", s("aws"))])).expect("parse");
-        assert_eq!(profiles(&bare), ["default"]);
-
-        let named = Presentation::parse(&aws_helper(&[("profile", s("ecr"))])).expect("parse");
-        assert_eq!(profiles(&named), ["ecr"]);
-
-        let both = Presentation::parse(&aws_helper(&[
-            ("profile", s("ecr")),
-            ("default", Value::Bool(true)),
-        ]))
-        .expect("parse");
-        assert_eq!(profiles(&both), ["ecr", "default"]);
-
-        // Any other dialect claims none.
-        let gcp = Presentation::parse(&map(&[(
+    fn a_helper_names_its_presenter_and_the_rest_is_its_config() {
+        let p = Presentation::parse(&map(&[(
             "helper",
-            map(&[("dialect", s("gcp")), ("audience", s("//x"))]),
+            map(&[
+                ("presenter", s("x.proto")),
+                ("zone", s("b")),
+                ("hosts", Value::List(vec![s("h.example")])),
+                ("on", Value::Bool(true)),
+            ]),
         )]))
         .expect("parse");
-        assert!(profiles(&gcp).is_empty());
+        let h = p.helper.expect("a helper");
+        assert_eq!(h.presenter, "x.proto");
+        assert_eq!(
+            h.config_value(),
+            serde_json::json!({"hosts": ["h.example"], "on": true, "zone": "b"})
+        );
+        assert_eq!(
+            serde_json::to_string(&h).expect("serialize"),
+            r#"{"presenter":"x.proto","hosts":["h.example"],"on":true,"zone":"b"}"#
+        );
+        // A deferred value in the config is the presenter's to accept or
+        // refuse (its `check`): auth cannot tell a template from a handle.
+        Presentation::parse(&map(&[(
+            "helper",
+            map(&[("presenter", s("x")), ("arn", s("${read://infra:a}"))]),
+        )]))
+        .expect("opaque to auth");
     }
 
-    /// Each AWS field outside its rule is refused at the declaration, naming
-    /// the field: a near-miss that parsed would surface as an SDK error inside
-    /// someone's target instead.
+    /// A nested dict in a helper's config serializes with sorted keys
+    /// whatever order the BUILD map iterates in: the resolution key covers it.
     #[test]
-    fn aws_helper_fields_are_checked_against_the_dialect_and_each_other() {
-        let token = ("files", map(&[("token", s("${id_token}"))]));
+    fn a_nested_helper_dict_serializes_in_key_order() {
+        let keys: Vec<String> = (0..32).map(|i| format!("k{i:02}")).collect();
+        let nested = |order: &mut dyn Iterator<Item = &String>| {
+            let mut m = std::collections::HashMap::new();
+            for k in order {
+                m.insert(k.clone(), map(&[("z", s("1")), ("a", s(k))]));
+            }
+            Value::Map(m)
+        };
+        let key_of = |inner: Value| {
+            let p = Presentation::parse(&map(&[(
+                "helper",
+                map(&[("presenter", s("x.proto")), ("opts", inner)]),
+            )]))
+            .expect("parse");
+            serde_json::to_string(&p.helper.expect("a helper")).expect("serialize")
+        };
+        let forward = key_of(nested(&mut keys.iter()));
+        let backward = key_of(nested(&mut keys.iter().rev()));
+        assert_eq!(forward, backward);
+        let sorted_inner: String = keys
+            .iter()
+            .map(|k| format!(r#""{k}":{{"a":"{k}","z":"1"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            forward,
+            format!(r#"{{"presenter":"x.proto","opts":{{{sorted_inner}}}}}"#)
+        );
+    }
+
+    /// The string shorthand is a component with no config.
+    #[test]
+    fn the_helper_shorthand_is_a_presenter_component() {
+        let p = Presentation::parse(&map(&[("helper", s("x.proto"))])).expect("parse");
+        let h = p.helper.expect("a helper");
+        assert_eq!(h.presenter, "x.proto");
+        assert!(h.config.is_empty());
+    }
+
+    /// A helper that names no presenter is refused generically: a leftover
+    /// `dialect` says to name the component and where they are listed, and
+    /// maps nothing.
+    #[test]
+    fn a_helper_without_a_presenter_is_refused() {
         let cases: Vec<(&str, Value, &str)> = vec![
             (
-                "profile on another dialect",
-                map(&[(
-                    "helper",
-                    map(&[
-                        ("dialect", s("git")),
-                        ("hosts", Value::List(vec![s("github.com")])),
-                        ("profile", s("ecr")),
-                    ]),
-                )]),
-                "`profile` is a field of the `aws`",
+                "a leftover dialect",
+                map(&[("dialect", s("x")), ("hosts", Value::List(vec![]))]),
+                "takes no `dialect`",
             ),
             (
-                "default without a profile",
-                aws_helper(&[("default", Value::Bool(true))]),
-                "needs a `profile`",
+                "no presenter",
+                map(&[("hosts", Value::List(vec![]))]),
+                "needs a `presenter`",
+            ),
+            ("an empty one", s(""), "empty presenter"),
+            (
+                "a list",
+                Value::List(vec![s("x")]),
+                "a presenter component or a dict",
             ),
             (
-                "session name without a role",
-                aws_helper(&[("session_name", s("ci"))]),
-                "needs a `role`",
-            ),
-            (
-                "role without a token file",
-                aws_helper(&[("role", s("arn:aws:iam::1:role/r"))]),
-                "presented file `token`",
-            ),
-            (
-                "the name `default`",
-                aws_helper(&[("profile", s("default"))]),
-                "leave `profile` out",
-            ),
-            (
-                "a name that closes the header",
-                aws_helper(&[("profile", s("a]\n[evil"))]),
-                "section header",
-            ),
-            (
-                "an empty name",
-                aws_helper(&[("profile", s(""))]),
-                "non-empty",
-            ),
-            (
-                "a name with a space",
-                aws_helper(&[("profile", s("my profile"))]),
-                "section header",
-            ),
-            (
-                "a non-ASCII name",
-                aws_helper(&[("profile", s("prød"))]),
-                "section header",
+                "a deferred one",
+                map(&[("presenter", s("${read://p:n}"))]),
+                "does not accept one",
             ),
         ];
         for (what, v, want) in cases {
-            let err = Presentation::parse(&v).expect_err(what);
-            assert!(format!("{err:#}").contains(want), "{what}: {err:#}");
-        }
-
-        // The web-identity form parses with its token file, and its role is a
-        // template like any `env` value: a Terraform output may own the ARN.
-        let Value::Map(mut m) = aws_helper(&[
-            ("profile", s("ecr")),
-            ("role", s("${read://infra:role-arn}")),
-            ("session_name", s("ci")),
-        ]) else {
-            panic!("a map");
-        };
-        m.insert(token.0.to_string(), token.1.clone());
-        let p = Presentation::parse(&Value::Map(m)).expect("web identity parses");
-        let h = p.helper.expect("helper");
-        assert_eq!(
-            h.role.as_ref().map(|r| r.raw()),
-            Some("${read://infra:role-arn}")
-        );
-
-        // A typo'd template kind in the role is caught where `env`'s would be.
-        let Value::Map(mut m) = aws_helper(&[("role", s("${fiel:token}"))]) else {
-            panic!("a map");
-        };
-        m.insert(token.0.to_string(), token.1);
-        let err = Presentation::parse(&Value::Map(m)).expect_err("unknown kind");
-        assert!(format!("{err:#}").contains("helper.role"), "{err:#}");
-    }
-
-    /// An AWS identity in the environment is `[default]`: it is what a tool
-    /// naming no profile uses, and SDKs read the role variables before any
-    /// profile. A presentation of anything else claims no AWS section.
-    #[test]
-    fn an_aws_identity_in_the_environment_claims_default() {
-        // `heph.auth.aws_web_identity()` without a profile.
-        let web_identity = Presentation::parse(&map(&[
-            ("files", map(&[("token", s("${id_token}"))])),
-            (
-                "env",
-                map(&[
-                    ("AWS_WEB_IDENTITY_TOKEN_FILE", s("${file:token}")),
-                    ("AWS_ROLE_ARN", s("arn:aws:iam::1:role/r")),
-                    ("AWS_ROLE_SESSION_NAME", s("heph")),
-                ]),
-            ),
-        ]))
-        .expect("parse");
-        assert_eq!(
-            web_identity.aws_profiles(),
-            BTreeSet::from([AWS_DEFAULT_PROFILE])
-        );
-
-        let keys = Presentation::parse(&map(&[(
-            "env",
-            map(&[("AWS_ACCESS_KEY_ID", s("${access_key_id}"))]),
-        )]))
-        .expect("parse");
-        assert_eq!(keys.aws_profiles(), BTreeSet::from([AWS_DEFAULT_PROFILE]));
-
-        // A region selects content; it is no identity.
-        let other = Presentation::parse(&map(&[(
-            "env",
-            map(&[("TOKEN", s("${token}")), ("AWS_REGION", s("eu-west-1"))]),
-        )]))
-        .expect("parse");
-        assert!(other.aws_profiles().is_empty());
-
-        // A helper's own claim is the presentation's.
-        let named = Presentation::parse(&aws_helper(&[("profile", s("ecr"))])).expect("parse");
-        assert_eq!(named.aws_profiles(), BTreeSet::from(["ecr"]));
-    }
-
-    /// An aws helper beside an AWS identity variable in its own `env` would
-    /// present two identities the SDK picks between by its own precedence.
-    #[test]
-    fn an_aws_helper_beside_an_aws_identity_variable_is_refused() {
-        for &var in AWS_IDENTITY_ENV {
-            let Value::Map(mut m) = aws_helper(&[]) else {
-                panic!("a map");
-            };
-            m.insert("env".to_string(), map(&[(var, s("x"))]));
-            let err = Presentation::parse(&Value::Map(m)).expect_err(var);
+            let err = Presentation::parse(&map(&[("helper", v)])).expect_err(what);
             let msg = format!("{err:#}");
-            assert!(
-                msg.contains(&format!("`{var}` in `env` beside the `aws`")),
-                "{msg}"
-            );
+            assert!(msg.contains(want), "{what}: {msg}");
+            if what != "a deferred one" && what != "a list" {
+                assert!(msg.contains("`heph tool plugins`"), "{what}: {msg}");
+            }
         }
-        // Configuration beside it is not an identity.
-        let Value::Map(mut m) = aws_helper(&[]) else {
-            panic!("a map");
-        };
-        m.insert("env".to_string(), map(&[("AWS_REGION", s("eu-west-1"))]));
-        Presentation::parse(&Value::Map(m)).expect("a region beside the helper");
     }
 
-    /// STS's role session name grammar, `[\w+=,.@-]{2,64}`, checked on the
-    /// declaration.
+    /// `env`/`files` and `netrc` already render through auth's own two
+    /// presenters; a helper naming one is refused rather than rendered twice.
     #[test]
-    fn an_aws_session_name_is_checked_against_what_sts_accepts() {
-        let with_session = |name: &str| {
-            let Value::Map(mut m) = aws_helper(&[
-                ("role", s("arn:aws:iam::1:role/r")),
-                ("session_name", s(name)),
-            ]) else {
-                panic!("a map");
-            };
-            m.insert("files".to_string(), map(&[("token", s("${id_token}"))]));
-            Presentation::parse(&Value::Map(m))
-        };
-        let too_long = "a".repeat(65);
-        for bad in ["", "a", too_long.as_str(), "my session", "ci/main", "prød"] {
-            let err = with_session(bad).expect_err(bad);
+    fn a_helper_naming_auths_own_presenters_is_refused() {
+        for own in ["auth.template", "auth.netrc"] {
+            let err = Presentation::parse(&map(&[("helper", s(own))])).expect_err(own);
             assert!(
-                format!("{err:#}").contains("`session_name`"),
-                "{bad:?}: {err:#}"
+                format!("{err:#}").contains("render through"),
+                "{own}: {err:#}"
             );
-        }
-        let longest = "a".repeat(64);
-        for good in [
-            "ci",
-            "heph",
-            "a_b+c=d,e.f@g-h",
-            "GitHub-Run.42",
-            longest.as_str(),
-        ] {
-            with_session(good).unwrap_or_else(|e| panic!("{good:?}: {e:#}"));
         }
     }
 }

@@ -982,7 +982,7 @@ mod tests {
         .expect("parse");
         assert_eq!(
             serde_json::to_string(&d).expect("serialize"),
-            r#"{"kind":{"Exec":{"run":["aws"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":{"env":{},"files":{},"helper":{"dialect":"Aws","registries":[],"hosts":[],"audience":null,"impersonate":null}},"hint":null}"#
+            r#"{"kind":{"Exec":{"run":["aws"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":{"env":{},"files":{},"helper":{"presenter":"aws"}},"hint":null}"#
         );
     }
 

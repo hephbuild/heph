@@ -80,7 +80,6 @@ fn acquired(material: Material) -> Acquired {
 fn entry(component: &str, cell: Arc<CredentialCell>, held: Material) -> NewEntry {
     NewEntry {
         addr: hmodel::htaddr::parse_addr("//auth:cred").expect("addr"),
-        dialect: "git".to_string(),
         component: component.to_string(),
         config: serde_json::Value::Null,
         cell,
@@ -106,10 +105,10 @@ fn socket_files(root: &Path) -> Vec<PathBuf> {
 }
 
 /// The helper's side, off the runtime, as the helper process runs it.
-async fn ask_off_thread(path: &Path, token: &str, dialect: &str) -> anyhow::Result<String> {
-    let (path, token, dialect) = (path.to_path_buf(), token.to_string(), dialect.to_string());
+async fn ask_off_thread(path: &Path, token: &str, presenter: &str) -> anyhow::Result<String> {
+    let (path, token, presenter) = (path.to_path_buf(), token.to_string(), presenter.to_string());
     let out = tokio::task::spawn_blocking(move || {
-        ask(&path, &token, &dialect, Some("get"), &b"host=h\n"[..])
+        ask(&path, &token, &presenter, Some("get"), &b"host=h\n"[..])
     })
     .await
     .expect("join")?;
@@ -128,7 +127,7 @@ async fn socket_refuses_a_wrong_token_or_uid() {
     let token_a = a.add(entry("git", Arc::clone(&cell), material("secret-a", None)));
     let token_b = b.add(entry("git", cell, material("secret-b", None)));
 
-    for (what, token, dialect, why) in [
+    for (what, token, presenter, why) in [
         ("a wrong token", "0".repeat(token_a.len()), "git", "refused"),
         (
             "a token of another length",
@@ -143,13 +142,13 @@ async fn socket_refuses_a_wrong_token_or_uid() {
             "refused",
         ),
         (
-            "its token in another dialect",
+            "its token through another presenter",
             token_a.clone(),
-            "docker",
-            "not `docker`",
+            "oci.docker",
+            "not `oci.docker`",
         ),
     ] {
-        let err = ask_off_thread(a.path(), &token, dialect)
+        let err = ask_off_thread(a.path(), &token, presenter)
             .await
             .expect_err(what);
         let msg = format!("{err:#}");
@@ -380,7 +379,7 @@ async fn the_request_body_reaches_the_presenter() {
     let socket = HelperSocket::bind(root.path(), Arc::new(FakeHost::default())).expect("bind");
     let token = socket.add(entry("reads", Arc::default(), material("m", None)));
     assert_eq!(
-        ask_off_thread(socket.path(), &token, "git")
+        ask_off_thread(socket.path(), &token, "reads")
             .await
             .expect("served"),
         "answer:m:host=h\n"

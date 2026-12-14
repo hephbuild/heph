@@ -7,7 +7,7 @@
 //! naming it.
 
 use hplugin::credential::kit::{
-    accepts, decode_config, exact, is_write, json_line, path_string, require, strings,
+    accepts, decode_config, exact, is_write, json_line, no_deferred, path_string, require, strings,
 };
 use hplugin::credential::{
     CheckRequest, Claim, CredentialPresenter, PresentRequest, PresenterDecl, Rendered,
@@ -38,9 +38,9 @@ const USERNAME: &[&str] = &["username", "user"];
 const COMPONENT: &str = "oci.docker";
 
 /// The helper fields this presenter reads (the auth plugin's `helper`
-/// presentation). Unknown keys are ignored.
+/// presentation, minus its `presenter`). An unknown key is refused.
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct DockerConfig {
     registries: Vec<String>,
 }
@@ -87,6 +87,7 @@ impl CredentialPresenter for Docker {
     /// A credHelpers map with no registry authenticates nothing.
     fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
+        no_deferred(COMPONENT, &req.config, &[])?;
         if cfg.registries.is_empty() {
             anyhow::bail!(
                 "the docker credential helper needs at least one entry in `registries` — a \
