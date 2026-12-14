@@ -1,10 +1,10 @@
 //! The oci plugin's credential presenter: the Docker credential-helper
 //! protocol, `oci.docker`.
 //!
-//! `heph.auth.docker(...)` and a `helper` with `dialect = "docker"` keep their
-//! names (D7): the auth plugin maps the dialect to this presenter, and a
-//! workspace that does not configure the `oci` plugin is refused at parse,
-//! naming it.
+//! A credential presents it with `helper = {"presenter": "oci.docker",
+//! "registries": [...]}` (or `heph.auth.docker(...)`); the rest of that dict is
+//! this presenter's config, which it checks itself. A workspace that does not
+//! configure the `oci` plugin is refused at parse, naming the component.
 
 use hplugin::credential::kit::{
     accepts, decode_config, exact, is_write, json_line, no_deferred, path_string, require, strings,

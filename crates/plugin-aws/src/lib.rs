@@ -2,9 +2,10 @@
 //! or a web identity, as one section of the consumer's one generated AWS config
 //! (D5: the per-consumer merge is this presenter's).
 //!
-//! `heph.auth.aws(...)` and a `helper` with `dialect = "aws"` keep their names
-//! (D7): the auth plugin maps the dialect to this presenter, and a workspace
-//! that does not configure the `aws` plugin is refused at parse, naming it.
+//! A credential presents it with `helper = {"presenter": "aws", ...}` (or
+//! `heph.auth.aws_process(...)`); the rest of that dict is this presenter's
+//! config, which it checks itself. A workspace that does not configure the
+//! `aws` plugin is refused at parse, naming the component.
 
 use anyhow::Context as _;
 use hmodel::htpkg::PkgBuf;
