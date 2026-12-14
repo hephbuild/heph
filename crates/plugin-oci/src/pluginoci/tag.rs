@@ -42,8 +42,8 @@ use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3Default;
 
 use super::auth::RegistryCredentials;
-use super::retry::Retry;
 use super::{ref_output, registry, write_ref};
+use hcore::hasync::retry::Retry;
 
 /// Config for an `oci_tag` target.
 #[derive(Spec)]
@@ -185,15 +185,20 @@ fn resolved_tags(
 }
 
 /// Stateless: the registry client is built per run from the target's config.
-#[derive(Default)]
 pub struct Driver {
     retry: Retry,
+}
+
+impl Default for Driver {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Driver {
     pub fn new() -> Self {
         Driver {
-            retry: Retry::REGISTRY,
+            retry: super::retry::REGISTRY,
         }
     }
 
@@ -977,8 +982,9 @@ mod tests {
             FAST_RETRY.attempts as usize
         );
         let limited = err
-            .find("the registry rate-limited all 3 attempts")
+            .find("the registry rate-limited every attempt (HTTP 429)")
             .unwrap_or_else(|| panic!("{err}"));
+        assert!(err.contains("`resources` pool (3 attempts over "), "{err}");
         let raw = err.find("Rate exceeded").unwrap_or_else(|| panic!("{err}"));
         assert!(
             limited < raw,

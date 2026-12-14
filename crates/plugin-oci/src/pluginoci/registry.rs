@@ -24,7 +24,8 @@ use oci_client::{Client, Reference};
 
 use super::archive::{self, Blob, Layout};
 use super::auth::RegistryCredentials;
-use super::retry::{GaveUp, Retry, with_retry};
+use super::retry::{GaveUp, with_retry};
+use hcore::hasync::retry::Retry;
 
 /// A blob as one request body, without copying a file-backed blob onto the heap.
 ///
@@ -67,24 +68,33 @@ pub(super) fn blob_body(blob: &Blob) -> anyhow::Result<bytes::Bytes> {
 /// Registry answers a PATCH with a `Location` that refuses the next PATCH with
 /// 405, so every blob over one chunk failed to push. A monolithic upload never
 /// sends a second PATCH, and every registry must accept it.
+///
+/// A retry starts the upload over, POST included: the body is mapped once and
+/// shared by every attempt.
 async fn push_blob(
     client: &Client,
     reference: &Reference,
     blob: &Blob,
     digest: &str,
+    retry: &Retry,
+    ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<()> {
     let body = blob_body(blob)?;
-    if body.is_empty() {
-        // `push_blob` refuses an empty body (`PushNoDataError`). An empty stream
-        // with a declared size of 0 is the same POST and the closing PUT, with
-        // `Content-Length: 0` and nothing in between. The size is mandatory
-        // since oci-client 0.18: with `use_monolithic_push` it is the header.
-        client
-            .push_blob_stream(reference, futures::stream::empty(), digest, Some(0))
-            .await?;
-    } else {
-        client.push_blob(reference, body, digest).await?;
-    }
+    with_retry(retry, ctoken, "push blob", || async {
+        if body.is_empty() {
+            // `push_blob` refuses an empty body (`PushNoDataError`). An empty
+            // stream with a declared size of 0 is the same POST and the
+            // closing PUT, with `Content-Length: 0` and nothing in between.
+            // The size is mandatory since oci-client 0.18: with
+            // `use_monolithic_push` it is the header.
+            client
+                .push_blob_stream(reference, futures::stream::empty(), digest, Some(0))
+                .await
+        } else {
+            client.push_blob(reference, body.clone(), digest).await
+        }
+    })
+    .await?;
     Ok(())
 }
 
@@ -108,11 +118,16 @@ fn client(insecure: bool) -> Client {
 ///
 /// Returns the digest the registry filed it under — the same value `docker_build`'s
 /// `digest` output group carries, so a caller can compare them.
+///
+/// Every request a registry turns away for now (a rate limit, an unavailable
+/// gateway) is retried as `retry` says; see [`super::retry`].
 pub(crate) async fn push_layout(
     layout: &Layout,
     reference: &str,
     insecure: bool,
     creds: &RegistryCredentials<'_>,
+    retry: &Retry,
+    ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<String> {
     let reference: Reference = reference
         .parse()
@@ -140,16 +155,32 @@ pub(crate) async fn push_layout(
         let mut blobs = vec![manifest.config.digest.clone()];
         blobs.extend(manifest.layers.iter().map(|l| l.digest.clone()));
         for digest in blobs {
-            if client
-                .blob_exists(&reference, &digest)
-                .await
-                .unwrap_or(false)
-            {
-                continue;
+            // Present: nothing to upload. Not there, or an answer that does
+            // not settle it: upload, and let that answer speak. Rate-limited on
+            // every attempt: an error, since the upload would be turned away
+            // the same way.
+            let exists = with_retry(retry, ctoken, "check blob", || {
+                client.blob_exists(&reference, &digest)
+            })
+            .await;
+            match exists {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) if e.is::<GaveUp>() => {
+                    return Err(e.context(format!("check whether blob {digest} is there")));
+                }
+                Err(e) => tracing::debug!(%digest, error = ?e, "blob check failed; uploading"),
             }
-            push_blob(&client, &reference, layout.blob(&digest)?, &digest)
-                .await
-                .with_context(|| format!("push blob {digest}"))?;
+            push_blob(
+                &client,
+                &reference,
+                layout.blob(&digest)?,
+                &digest,
+                retry,
+                ctoken,
+            )
+            .await
+            .with_context(|| format!("push blob {digest}"))?;
         }
 
         // The layout's own bytes, not a re-serialization: a registry digests
@@ -157,19 +188,17 @@ pub(crate) async fn push_layout(
         // what buildx wrote (key order, spacing). Re-encoding gets
         // DIGEST_INVALID.
         let raw = layout.blob_bytes(digest)?;
-        client
-            .push_manifest_raw(
-                &reference,
-                raw.clone(),
-                manifest
-                    .media_type
-                    .clone()
-                    .unwrap_or_else(|| oci_client::manifest::OCI_IMAGE_MEDIA_TYPE.to_string())
-                    .parse()
-                    .context("manifest media type")?,
-            )
-            .await
-            .context("push image manifest")?;
+        let content_type = manifest
+            .media_type
+            .clone()
+            .unwrap_or_else(|| oci_client::manifest::OCI_IMAGE_MEDIA_TYPE.to_string())
+            .parse()
+            .context("manifest media type")?;
+        with_retry(retry, ctoken, "push manifest", || {
+            client.push_manifest_raw(&reference, raw.clone(), Clone::clone(&content_type))
+        })
+        .await
+        .context("push image manifest")?;
         entries.push((platform.clone(), digest.clone(), raw.len() as i64));
     }
 
@@ -190,10 +219,11 @@ pub(crate) async fn push_layout(
         .collect();
 
     let index = archive::oci_index(manifests);
-    client
-        .push_manifest_list(&reference, &auth, index)
-        .await
-        .context("push manifest list")
+    with_retry(retry, ctoken, "push manifest list", || {
+        client.push_manifest_list(&reference, &auth, index.clone())
+    })
+    .await
+    .context("push manifest list")
 }
 
 /// `<registry>/<repository>@<digest>` — the ref with its tag replaced by what
@@ -739,9 +769,13 @@ pub(crate) mod testreg {
         manifests: BTreeMap<(String, String), (String, Vec<u8>)>,
         /// `(repo, tag)` a `PUT` is refused on, as an immutable tag is.
         immutable: BTreeSet<(String, String)>,
-        /// The statuses the next manifest `PUT`s are turned away with, in
-        /// order, before any is written.
+        /// The statuses the next `PUT`s (blob or manifest) are turned away
+        /// with, in order, before any is written.
         turned_away: VecDeque<&'static str>,
+        /// `(repo, digest)` of every blob uploaded.
+        blobs: BTreeSet<(String, String)>,
+        /// Uploads opened, for each one's `Location`.
+        uploads: u64,
         requests: Vec<Request>,
         /// The `scope` of every `/token` request, decoded.
         scopes: Vec<String>,
@@ -814,9 +848,9 @@ pub(crate) mod testreg {
                 .insert((repo.to_string(), tag.to_string()));
         }
 
-        /// Turn the next manifest `PUT`s away, one per status, in order (e.g.
-        /// `"429 Too Many Requests"`), with the body ECR sends a throttled
-        /// `PutImage`; the `PUT`s after them are served.
+        /// Turn the next `PUT`s (blob or manifest) away, one per status, in
+        /// order (e.g. `"429 Too Many Requests"`), with the body ECR sends a
+        /// throttled `PutImage`; the `PUT`s after them are served.
         pub(crate) fn turn_away_puts(&self, statuses: &[&'static str]) {
             self.state
                 .lock()
@@ -984,22 +1018,45 @@ pub(crate) mod testreg {
                 }
             } else if path == "/v2/" {
                 ("200 OK", b"{}".to_vec())
+            } else if method == "PUT"
+                && let Some(status) = s.turned_away.pop_front()
+            {
+                (
+                    status,
+                    br#"{"errors":[{"code":"TOOMANYREQUESTS","message":"Rate exceeded"}]}"#
+                        .to_vec(),
+                )
+            } else if let Some((repo, rest)) = path
+                .strip_prefix("/v2/")
+                .and_then(|p| p.split_once("/blobs/"))
+            {
+                // Monolithic uploads only: POST opens one, PUT `?digest=`
+                // closes it with the whole body.
+                let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+                match method.as_str() {
+                    "POST" if rest == "uploads/" => {
+                        s.uploads += 1;
+                        headers.push(format!("Location: /v2/{repo}/blobs/uploads/{}", s.uploads));
+                        ("202 Accepted", Vec::new())
+                    }
+                    "PUT" if rest.starts_with("uploads/") => {
+                        let digest = query_param(query, "digest").expect("digest");
+                        assert_eq!(digest_of(&body), digest, "the body is the blob it names");
+                        s.blobs.insert((repo.to_string(), digest.clone()));
+                        headers.push(format!("Location: /v2/{repo}/blobs/{digest}"));
+                        ("201 Created", Vec::new())
+                    }
+                    "HEAD" if s.blobs.contains(&(repo.to_string(), rest.to_string())) => {
+                        ("200 OK", Vec::new())
+                    }
+                    _ => ("404 Not Found", envelope("BLOB_UNKNOWN")),
+                }
             } else if let Some((repo, reference)) = path
                 .strip_prefix("/v2/")
                 .and_then(|p| p.split_once("/manifests/"))
             {
                 let key = (repo.to_string(), reference.to_string());
-                let turned_away = if method == "PUT" {
-                    s.turned_away.pop_front()
-                } else {
-                    None
-                };
                 match method.as_str() {
-                    "PUT" if turned_away.is_some() => (
-                        turned_away.unwrap_or_default(),
-                        br#"{"errors":[{"code":"TOOMANYREQUESTS","message":"Rate exceeded"}]}"#
-                            .to_vec(),
-                    ),
                     "PUT" if s.immutable.contains(&key) => {
                         ("400 Bad Request", envelope("TAG_INVALID"))
                     }
@@ -1245,9 +1302,16 @@ mod tests {
             Blob::Bytes(data.clone()),
         ] {
             seen.lock().expect("log").clear();
-            push_blob(&client, &reference, &blob, &digest)
-                .await
-                .unwrap_or_else(|e| panic!("push {blob:?}: {e:#}"));
+            push_blob(
+                &client,
+                &reference,
+                &blob,
+                &digest,
+                &FAST_RETRY,
+                &hcore::hasync::StdCancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("push {blob:?}: {e:#}"));
 
             let seen = seen.lock().expect("log").clone();
             let carrying: Vec<_> = seen.iter().filter(|s| !s.body.is_empty()).collect();
@@ -1288,9 +1352,16 @@ mod tests {
 
         for blob in [Blob::File(path), Blob::Bytes(Vec::new())] {
             seen.lock().expect("log").clear();
-            push_blob(&client, &reference, &blob, &digest)
-                .await
-                .unwrap_or_else(|e| panic!("push {blob:?}: {e:#}"));
+            push_blob(
+                &client,
+                &reference,
+                &blob,
+                &digest,
+                &FAST_RETRY,
+                &hcore::hasync::StdCancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("push {blob:?}: {e:#}"));
             let methods: Vec<_> = seen
                 .lock()
                 .expect("log")
@@ -1424,6 +1495,105 @@ mod tests {
         assert!(manifest_media_type(br#"{"mediaType":1}"#).is_err());
     }
 
+    /// Three attempts, a millisecond or two apart.
+    const FAST_RETRY: Retry = Retry {
+        attempts: 3,
+        first: std::time::Duration::from_millis(1),
+        max: std::time::Duration::from_millis(2),
+    };
+
+    /// A one-image layout in `dir`: [`testreg::oci_manifest`] and its `{}`
+    /// config. Returns it with the manifest's digest.
+    fn one_image_layout(dir: &std::path::Path) -> (Layout, String) {
+        let manifest = testreg::oci_manifest();
+        let digest = testreg::digest_of(&manifest);
+        let index = archive::oci_index(vec![archive::image_manifest_entry(
+            digest.clone(),
+            manifest.len() as i64,
+            None,
+        )]);
+        let blobs = archive::Blobs::from([
+            (digest.clone(), Blob::Bytes(manifest)),
+            (testreg::digest_of(b"{}"), Blob::Bytes(b"{}".to_vec())),
+        ]);
+        let path = dir.join("img");
+        archive::write_layout_dir_blobs(&path, &index, &blobs).expect("write layout");
+        (Layout::read(&path).expect("read layout"), digest)
+    }
+
+    async fn push_to(
+        reg: &testreg::MockRegistry,
+        layout: &Layout,
+        tag: &str,
+    ) -> anyhow::Result<String> {
+        push_layout(
+            layout,
+            &format!("{}/acme/app:{tag}", reg.host()),
+            true,
+            &RegistryCredentials::None,
+            &FAST_RETRY,
+            &hcore::hasync::StdCancellationToken::new(),
+        )
+        .await
+    }
+
+    fn count(reg: &testreg::MockRegistry, line: &str) -> usize {
+        reg.requests()
+            .iter()
+            .filter(|r| r.starts_with(line))
+            .count()
+    }
+
+    /// A push the registry turns away for now is retried: a blob upload
+    /// starts over (a new POST), and a manifest write is sent again.
+    #[tokio::test]
+    async fn a_push_turned_away_for_now_is_retried() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (layout, digest) = one_image_layout(dir.path());
+        let reg = testreg::MockRegistry::start(None);
+
+        // The config blob's upload is turned away twice, then lands.
+        reg.turn_away_puts(&["429 Too Many Requests", "503 Service Unavailable"]);
+        assert_eq!(push_to(&reg, &layout, "1").await.expect("push"), digest);
+        assert_eq!(count(&reg, "POST /v2/acme/app/blobs/uploads/"), 3);
+        assert!(reg.get("acme/app", "1").is_some());
+
+        // The blob is there now: the manifest write is what is turned away.
+        reg.turn_away_puts(&["429 Too Many Requests", "429 Too Many Requests"]);
+        assert_eq!(push_to(&reg, &layout, "2").await.expect("push"), digest);
+        assert_eq!(count(&reg, "PUT /v2/acme/app/manifests/2"), 3);
+        assert_eq!(
+            count(&reg, "POST /v2/acme/app/blobs/uploads/"),
+            3,
+            "nothing re-uploaded"
+        );
+    }
+
+    /// Rate-limited on every attempt: the error names the blob and leads with
+    /// the rate limit, and stops at the policy's attempts.
+    #[tokio::test]
+    async fn a_push_rate_limited_on_every_attempt_says_so() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (layout, _) = one_image_layout(dir.path());
+        let reg = testreg::MockRegistry::start(None);
+        reg.turn_away_puts(&["429 Too Many Requests"; 10]);
+        let err = format!(
+            "{:#}",
+            push_to(&reg, &layout, "1").await.expect_err("limited")
+        );
+        assert!(
+            err.contains(&format!("push blob {}", testreg::digest_of(b"{}"))),
+            "{err}"
+        );
+        assert!(
+            err.contains("the registry rate-limited every attempt (HTTP 429)"),
+            "{err}"
+        );
+        assert!(err.contains("(3 attempts over "), "{err}");
+        assert_eq!(count(&reg, "POST /v2/acme/app/blobs/uploads/"), 3);
+        assert!(reg.get("acme/app", "1").is_none());
+    }
+
     /// A multi-platform list is retagged whole, as its own type, and a
     /// reference by digest works as well as one by tag.
     #[tokio::test]
@@ -1444,7 +1614,7 @@ mod tests {
                 &[tag.to_string()],
                 true,
                 &RegistryCredentials::None,
-                &Retry::REGISTRY,
+                &super::super::retry::REGISTRY,
                 &hcore::hasync::StdCancellationToken::new(),
             )
             .await

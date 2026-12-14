@@ -1093,6 +1093,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "enclose",
+ "fastrand",
  "futures",
  "libc",
  "model",
@@ -5556,7 +5557,6 @@ dependencies = [
  "docker_credential",
  "driver-support",
  "execrunner",
- "fastrand",
  "fetch",
  "flate2",
  "futures",
