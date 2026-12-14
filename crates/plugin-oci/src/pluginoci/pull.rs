@@ -214,9 +214,49 @@ fn unpinned_tag_warning(src: &str, addr: &str) -> String {
 }
 
 /// The run-time warning for a `ref` that is not digest-pinned: the digest it
-/// resolved to, as the `ref = "…"` line to paste into the target.
-fn resolved_ref_warning(src: &str, pinned_ref: &str) -> String {
-    format!("oci_pull: {src:?} resolves to a digest. Pin it with: ref = \"{pinned_ref}\"")
+/// resolved to, and where to put it.
+///
+/// `raw` is `ref` as the BUILD file wrote it, `src` its value. A literal is
+/// pinned in the target itself, as the `ref = "…"` line to paste. A computed
+/// ref (`${read://…}`) cannot be: hard-coding it would throw the producer
+/// away, so the pin goes into the target the reference reads.
+fn resolved_ref_warning(raw: &str, src: &str, pinned_ref: &str) -> String {
+    match hcore::template::first_deferred_ref(raw) {
+        None => {
+            format!("oci_pull: {src:?} resolves to a digest. Pin it with: ref = \"{pinned_ref}\"")
+        }
+        Some(r) => format!(
+            "oci_pull: `ref` {raw:?} resolved to {src:?}, a mutable tag, which resolves to the \
+             digest {pinned_ref:?}. Pin it where the ref is computed: make the target `{}` reads \
+             produce the digest, so `ref` resolves to {pinned_ref:?}",
+            r.raw
+        ),
+    }
+}
+
+/// The warning for an unpinned `ref` pulled with credentials into a cached
+/// target: the tag resolves against whichever identity ran it, and the cache
+/// key cannot see which identity that was, so a shared remote entry serves one
+/// identity's image to another.
+///
+/// `raw` and `src` as for [`resolved_ref_warning`]: a literal is warned on at
+/// parse, a computed ref only at run, once it has a value; the advice names
+/// where the pin goes.
+fn credentialed_cache_warning(raw: &str, src: &str) -> String {
+    match hcore::template::first_deferred_ref(raw) {
+        None => format!(
+            "oci_pull: {src:?} is pulled with credentials, so the tag resolves against \
+             whichever identity ran it, and the cache entry (remote included) is shared across \
+             identities; pin the ref by @sha256:digest, or set `cache = False`"
+        ),
+        Some(r) => format!(
+            "oci_pull: `ref` {raw:?} resolved to {src:?}, pulled with credentials, so the tag \
+             resolves against whichever identity ran it, and the cache entry (remote included) \
+             is shared across identities; pin it by @sha256:digest in the target `{}` reads, \
+             or set `cache = False`",
+            r.raw
+        ),
+    }
 }
 
 /// Stateless: the registry client is built per pull from the target's own
@@ -293,8 +333,9 @@ impl ManagedDriver for Driver {
         // `alpine@latest` (which is not a pin) still warns.
         //
         // A ref holding a `${read://…}` is known only at run, where the pull
-        // warns on what it resolved to (`resolved_ref_warning`); and its
-        // producer's content is in the key, so the key moves with the ref.
+        // warns on what it resolved to (`resolved_ref_warning`,
+        // `credentialed_cache_warning`); and its producer's content is in the
+        // key, so the key moves with the ref.
         let src_reads =
             hcore::template::check_field_kinds(&"ref", spec.src.raw(), &super::REF_KINDS)
                 .with_context(|| addr.format())?;
@@ -306,12 +347,7 @@ impl ManagedDriver for Driver {
             // which identity that was — so a shared remote entry serves one
             // identity's image to another.
             if (!spec.credentials.is_empty() || spec.ambient_credentials) && cache.enabled {
-                tracing::warn!(
-                    image = src,
-                    "oci_pull: {src:?} is pulled with credentials, so the tag resolves against \
-                     whichever identity ran it, and the cache entry (remote included) is shared \
-                     across identities; pin the ref by @sha256:digest, or set `cache = False`",
-                );
+                tracing::warn!(image = src, "{}", credentialed_cache_warning(src, src));
             }
         }
 
@@ -415,8 +451,18 @@ impl ManagedDriver for Driver {
             &req.sandbox_dir,
             ctoken,
         )?;
+        let raw = def.src.raw();
         let src = req.request.resolve(&def.src).context("resolve `ref`")?;
         let src = src.as_ref();
+        // Parse warned on a literal ref pulled with credentials into a shared
+        // cache; a computed one has a value only now.
+        if hcore::template::has_deferred_ref(raw)
+            && !is_digest_pinned(src)
+            && !matches!(creds, super::auth::RegistryCredentials::None)
+            && req.request.target.cache.enabled
+        {
+            tracing::warn!(image = src, "{}", credentialed_cache_warning(raw, src));
+        }
         let pulled =
             super::registry::pull_layout(src, &def.platform, def.insecure, &blob_dir, &creds)
                 .await
@@ -433,7 +479,8 @@ impl ManagedDriver for Driver {
         // The parse-time warning can only say *that* the ref is mutable — the
         // digest it currently points at is not known until the registry has been
         // asked. This is that answer, and it is the whole remedy: paste it back
-        // into `src` and the pull becomes reproducible.
+        // into `ref` (or, for a computed ref, into what its reference reads)
+        // and the pull becomes reproducible.
         //
         // Only on a real pull, so it does not nag on a cache hit, where nothing
         // was resolved and the recorded bytes are whatever the tag meant last.
@@ -442,7 +489,7 @@ impl ManagedDriver for Driver {
                 image = src,
                 resolved = pinned_ref,
                 "{}",
-                resolved_ref_warning(src, &pinned_ref)
+                resolved_ref_warning(raw, src, &pinned_ref)
             );
         }
 
@@ -530,10 +577,47 @@ mod tests {
     #[test]
     fn resolved_warning_prints_the_ref_line_to_paste() {
         let pinned = "docker.io/library/alpine@sha256:0123456789abcdef";
-        let msg = resolved_ref_warning("alpine:3.20", pinned);
+        let msg = resolved_ref_warning("alpine:3.20", "alpine:3.20", pinned);
         assert!(
             msg.ends_with(&format!("ref = \"{pinned}\"")),
             "no pasteable ref line: {msg}"
+        );
+    }
+
+    /// A computed ref is pinned where it is computed: hard-coding the value
+    /// into `ref` would throw the producer away, so the advice names the
+    /// reference whose target produces it, and offers no `ref = "…"` line.
+    #[test]
+    fn resolved_warning_for_a_computed_ref_names_the_producer() {
+        let pinned = "docker.io/library/alpine@sha256:0123456789abcdef";
+        let raw = "alpine:${read://base:version}";
+        let msg = resolved_ref_warning(raw, "alpine:3.20", pinned);
+        assert!(
+            msg.contains("the target `${read://base:version}` reads"),
+            "producer not named: {msg}"
+        );
+        assert!(msg.contains("\"alpine:3.20\""), "value not named: {msg}");
+        assert!(msg.contains(pinned), "digest not named: {msg}");
+        assert!(!msg.contains("ref = \""), "advises hard-coding: {msg}");
+    }
+
+    /// The credentials-and-cache warning, for a literal ref at parse and for a
+    /// computed one at run: both name the remedy, and the computed one says
+    /// the pin goes into the producer.
+    #[test]
+    fn credentialed_cache_warning_names_where_to_pin() {
+        let msg = credentialed_cache_warning("alpine:3.20", "alpine:3.20");
+        assert!(
+            msg.contains("pulled with credentials")
+                && msg.contains("pin the ref by @sha256:digest, or set `cache = False`"),
+            "{msg}"
+        );
+        let msg = credentialed_cache_warning("${read://base:ref}", "alpine:3.20");
+        assert!(
+            msg.contains("pulled with credentials")
+                && msg.contains("`ref` \"${read://base:ref}\" resolved to \"alpine:3.20\"")
+                && msg.contains("in the target `${read://base:ref}` reads, or set `cache = False`"),
+            "{msg}"
         );
     }
 
