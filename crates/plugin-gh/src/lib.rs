@@ -15,6 +15,8 @@
 //!   that URL. See `docs/GH_RELEASES.md`.
 //! - **The `asset_url` driver** ([`asset_url`]): one asset's API URL from a
 //!   release JSON.
+//! - **The `gh.git` presenter** ([`credential`]): a credential presented
+//!   through the git credential-helper protocol.
 //!
 //! The plugin's `options:` are one [`GhOptions`]: the hook's, under `hook:`.
 //! `release_asset` reads no option; its server is an argument of each call.
@@ -64,6 +66,7 @@
 pub mod asset_url;
 #[cfg(test)]
 mod comment_tests;
+pub mod credential;
 pub mod release;
 mod render;
 mod report;

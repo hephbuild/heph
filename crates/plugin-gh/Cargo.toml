@@ -40,6 +40,8 @@ percent-encoding = "2.3"
 harchive = { package = "archive", path = "../archive", default-features = false }
 
 [dev-dependencies]
+# The presenter fixtures (`hplugin::credential::kit::testing`).
+hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
 tempfile = "3"
 hcore = { package = "core", path = "../core", features = ["test-support"] }
 hmodel = { package = "model", path = "../model" }

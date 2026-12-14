@@ -18,10 +18,11 @@
 use std::sync::Arc;
 
 use hplugin::hook::Hook;
-use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, asset_url, release};
+use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, asset_url, credential, release};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedHook, PluginComponents};
 use plugin_sdk::stabby::{
     CreateConfig, create_entry, make_dyn_hook, make_plugin_functions, named_managed_driver,
+    named_presenters,
 };
 
 plugin_sdk::export_host_entries!();
@@ -70,6 +71,8 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         drivers,
         functions,
         function_handle: function_handle.into(),
+        // `gh.git`: a credential through the git credential-helper protocol.
+        presenters: named_presenters(credential::presenters()),
         ..PluginComponents::empty()
     })
 }
