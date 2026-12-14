@@ -1541,7 +1541,7 @@ the engine starts, since a plain HTTP cache would reach it without signing,
 and the error gives the rewritten URI:
 
 ```
-remote cache uri https://<bucket>.s3.<region>.amazonaws.com/<path> is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `s3://<bucket>/<path>`, which the cache backend `aws.s3` serves (`heph tool plugins` lists the schemes each configured plugin serves)
+remote cache uri https://<bucket>.s3.<region>.amazonaws.com/<path> is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `s3://<bucket>/<path>`, which the cache backend `aws.s3` serves (`heph tool plugins` lists the schemes each configured plugin serves; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
 ```
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
 
@@ -1553,7 +1553,7 @@ no configured plugin serves stops the command when the engine starts, with no
 flag to skip it; remove the cache from `caches:` to build without it:
 
 ```
-remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides)
+remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
 ```
 
 The commands that use no remote cache leave such a cache out with a warning

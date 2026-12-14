@@ -52,6 +52,10 @@ pub(crate) struct CacheBackendRegistry {
     claiming: Vec<Arc<RegisteredBackend>>,
 }
 
+/// Where the docs map each cache scheme to the plugin that serves it; the
+/// scheme errors below end with it.
+const WHO_SERVES_A_SCHEME: &str = "\"Who serves a cache's scheme\" in docs/CREDENTIALS.md";
+
 /// A cache URI on `https://` whose host a registered backend claims
 /// ([`BackendDecl::https_hosts`]): read as a plain HTTP cache it would reach
 /// that backend's store unsigned, so it is refused, with the URI the backend
@@ -91,7 +95,7 @@ impl std::fmt::Display for CloudHostUri {
         write!(
             f,
             ", which the cache backend `{}` serves (`heph tool plugins` lists the schemes each \
-             configured plugin serves)",
+             configured plugin serves; see {WHO_SERVES_A_SCHEME})",
             self.component
         )
     }
@@ -224,7 +228,7 @@ impl std::fmt::Display for MissingCacheBackend {
              provides: add the plugin that provides `{scheme}://` to `plugins:` in \
              `.hephconfig` (its environment variables are read by that plugin once it is \
              configured), or remove the cache `{cache}` from `caches:` (`heph tool plugins` \
-             lists what each configured plugin provides)",
+             lists what each configured plugin provides; see {WHO_SERVES_A_SCHEME})",
             cache = self.cache,
             scheme = self.scheme,
         )
@@ -625,7 +629,10 @@ pub(crate) mod tests {
         );
         assert!(msg.contains("remove the cache `ci`"), "{msg}");
         assert!(
-            msg.ends_with("(`heph tool plugins` lists what each configured plugin provides)"),
+            msg.ends_with(
+                "(`heph tool plugins` lists what each configured plugin provides; see \
+                 \"Who serves a cache's scheme\" in docs/CREDENTIALS.md)"
+            ),
             "{msg}"
         );
         assert_eq!(
@@ -847,6 +854,10 @@ pub(crate) mod tests {
                  https://acct.store.example`, `region: acct`, which the cache backend \
                  `alpha.store` serves"
             ),
+            "{msg}"
+        );
+        assert!(
+            msg.ends_with("see \"Who serves a cache's scheme\" in docs/CREDENTIALS.md)"),
             "{msg}"
         );
 

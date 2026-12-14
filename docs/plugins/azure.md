@@ -357,7 +357,7 @@ operation and the next target that misses locally fetches it again (see
 - The plugin is not configured, for a cache:
 
   ```
-  remote cache `shared` uses the scheme `az://`, which no configured plugin provides: add the plugin that provides `az://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides)
+  remote cache `shared` uses the scheme `az://`, which no configured plugin provides: add the plugin that provides `az://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
   ```
   <!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
 
