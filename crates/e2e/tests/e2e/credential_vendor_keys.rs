@@ -1,0 +1,484 @@
+//! Golden resolution keys of the vendor plugins' functions and presets (D3,
+//! D8, D21), moved out of the engine's unit tests so the generic engine does
+//! not depend on the vendor plugins (G11). The keys are the engine's own
+//! (`source_config_key`, then `resolution_key`), for `//auth:cred` in the
+//! workspace `/ws` with no parent credentials, and the tables below are the
+//! rows the engine pinned, byte for byte: a moved key is a forced re-acquire
+//! (and maybe a re-login) for every user on upgrade.
+//!
+//! The plumbing below may follow the code; the tables may not.
+#![expect(
+    clippy::panic,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use hcore::htvalue::Value;
+use hplugin::function::{FnArgs, FnCallContext, FnOutcome};
+use std::path::Path;
+use std::sync::Arc;
+
+pub(crate) fn s(v: &str) -> Value {
+    Value::String(v.to_string())
+}
+
+pub(crate) fn list(vs: &[&str]) -> Value {
+    Value::List(vs.iter().map(|v| s(v)).collect())
+}
+
+pub(crate) fn map(pairs: &[(&str, Value)]) -> Value {
+    Value::Map(
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    )
+}
+
+/// `heph.auth.<name>(...)`, as a BUILD file calls it.
+pub(crate) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> Value {
+    call_fn("auth", name, positional, named)
+}
+
+/// `heph.<plugin>.<name>(...)`, from a sealed registry holding `auth`'s
+/// functions and the vendor plugins' (`gh`, `aws`, `gcp`, `oci`), with the
+/// identity-token providers `gh`'s presenter declares, as the engine
+/// registers them: `heph.auth.oidc("github_actions")` calls
+/// `heph.gh.actions_id_token` through it (G8).
+pub(crate) fn call_fn(
+    plugin: &str,
+    name: &str,
+    positional: Vec<Value>,
+    named: &[(&str, Value)],
+) -> Value {
+    let slot = hplugin::function::FunctionSlot::new();
+    let mut registry = hplugin::function::FunctionRegistry::default();
+    registry
+        .insert(
+            "auth",
+            hbuiltins::plugincredential::functions::definitions(Arc::clone(&slot)),
+        )
+        .expect("auth functions");
+    let gh_providers = hplugin_gh::credential::credential_decl().id_token_providers;
+    registry
+        .insert_with("gh", hplugin_gh::credential::functions("gh"), &gh_providers)
+        .expect("gh functions");
+    registry
+        .insert("aws", hplugin_aws::functions::functions("aws"))
+        .expect("aws functions");
+    registry
+        .insert("gcp", hplugin_gcp::functions::functions("gcp"))
+        .expect("gcp functions");
+    registry
+        .insert("oci", hplugin_oci::pluginoci::credential::functions("oci"))
+        .expect("oci functions");
+    let registry = Arc::new(registry);
+    slot.seal(&registry);
+    let f = registry
+        .get(plugin, name)
+        .unwrap_or_else(|| panic!("no function heph.{plugin}.{name}"))
+        .func
+        .clone();
+    let args = FnArgs {
+        positional,
+        named: named
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    };
+    let out = futures::executor::block_on(async move {
+        f.call(
+            &FnCallContext {
+                pkg: "auth",
+                root: Path::new("/ws"),
+            },
+            args,
+        )
+        .await
+        .and_then(FnOutcome::into_value_only)
+    });
+    drop(registry);
+    out.unwrap_or_else(|e| panic!("heph.{plugin}.{name}: {e:#}"))
+}
+
+/// The key the store files a source's material under, for `//auth:cred` in
+/// the workspace `/ws` with no parent credentials.
+fn key_of(source: &Value) -> String {
+    let decl = hbuiltins::plugincredential::SourceDecl::parse(source)
+        .unwrap_or_else(|e| panic!("parse {source:?}: {e:#}"));
+    let config = hengine::engine::credential::source_config_key_for_tests(&decl, Path::new("/ws"))
+        .expect("source config key");
+    hengine::engine::credential_store::resolution_key("//auth:cred", &config, &[])
+}
+
+/// A source carrying a per-source presentation: what a preset reaches the key
+/// through.
+fn with_present(mut source: Value, present: Value) -> Value {
+    if let Value::Map(m) = &mut source {
+        m.insert("present".to_string(), present);
+    }
+    source
+}
+
+fn check(cases: Vec<(&'static str, Value)>, golden: &[(&str, &str)]) {
+    let got: Vec<(&str, String)> = cases.iter().map(|(n, v)| (*n, key_of(v))).collect();
+    let mismatched: Vec<String> = got
+        .iter()
+        .zip(golden.iter().map(Some).chain(std::iter::repeat(None)))
+        .filter(|((n, k), want)| *want != Some(&(*n, k.as_str())))
+        .map(|((n, k), _)| format!("(\"{n}\", \"{k}\"),"))
+        .collect();
+    assert!(
+        mismatched.is_empty() && got.len() == golden.len(),
+        "resolution keys moved; a moved key forces every user to re-acquire. Actual:\n{}",
+        got.iter()
+            .map(|(n, k)| format!("(\"{n}\", \"{k}\"),"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// `heph.auth.exec(["aws", "configure", "export-credentials", "--format",
+/// "process"])`, the source every preset row presents on.
+fn exec_source() -> Value {
+    call(
+        "exec",
+        vec![list(&[
+            "aws",
+            "configure",
+            "export-credentials",
+            "--format",
+            "process",
+        ])],
+        &[],
+    )
+}
+
+/// `heph.auth.literal(v)`.
+fn literal(v: &str) -> Value {
+    call("literal", vec![s(v)], &[])
+}
+
+/// D8: the vendor row of the engine's builtin source kinds keeps its key
+/// bytes: `oidc("github_actions")` reaches `heph.gh.actions_id_token`.
+#[test]
+fn vendor_source_resolution_keys_are_unchanged() {
+    let cases: Vec<(&str, Value)> = vec![(
+        "oidc_github_actions",
+        call(
+            "oidc",
+            vec![s("github_actions")],
+            &[("audience", s("sts.amazonaws.com"))],
+        ),
+    )];
+    check(cases, GOLDEN_SOURCES);
+}
+
+/// G8, D3: `heph.auth.oidc("github_actions", audience = a)` is
+/// `heph.gh.actions_id_token(audience = a)`, the function gh declares for the
+/// provider, and both are the `heph.auth.http`
+/// source a BUILD file could write by hand: one declaration, one key.
+#[test]
+fn oidc_github_actions_maps_to_the_gh_http_source() {
+    let aud = s("api://a b/$x");
+    let legacy = call(
+        "oidc",
+        vec![s("github_actions")],
+        &[("audience", aud.clone())],
+    );
+    let gh = call_fn("gh", "actions_id_token", vec![], &[("audience", aud)]);
+    let by_hand = call(
+        "http",
+        vec![s(
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api%3A%2F%2Fa%20b%2F%24x",
+        )],
+        &[
+            (
+                "headers",
+                map(&[("Authorization", s("Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"))]),
+            ),
+            ("fields", map(&[("id_token", s("value"))])),
+            ("expires", map(&[("jwt_exp", s("value"))])),
+            ("kind", s("id_token")),
+            ("when", s("env:GITHUB_ACTIONS")),
+            (
+                "hint",
+                s("add `permissions: { id-token: write }` to the job"),
+            ),
+        ],
+    );
+    assert_eq!(legacy, gh);
+    assert_eq!(key_of(&legacy), key_of(&by_hand));
+    assert_eq!(key_of(&gh), key_of(&by_hand));
+}
+
+/// D21: every vendor presentation preset, on a source, keeps its key bytes.
+#[test]
+fn golden_keys_for_every_vendor_preset() {
+    let presets: Vec<(&str, Value)> = vec![
+        ("aws_process", call_fn("aws", "process", vec![], &[])),
+        (
+            "aws_process_profile",
+            call_fn(
+                "aws",
+                "process",
+                vec![],
+                &[("profile", s("ecr")), ("default", Value::Bool(true))],
+            ),
+        ),
+        (
+            "aws_web_identity",
+            call_fn(
+                "aws",
+                "web_identity",
+                vec![],
+                &[("role", s("arn:aws:iam::1:role/deployer"))],
+            ),
+        ),
+        (
+            "gcp",
+            call_fn(
+                "gcp",
+                "workload_identity",
+                vec![],
+                &[
+                    ("audience", s("//iam.googleapis.com/projects/1/pool")),
+                    ("impersonate", s("sa@p.iam.gserviceaccount.com")),
+                ],
+            ),
+        ),
+        ("github", call_fn("gh", "present", vec![], &[])),
+        (
+            "docker",
+            call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
+        ),
+        (
+            "git",
+            call_fn("gh", "git", vec![list(&["github.com"])], &[]),
+        ),
+    ];
+    let cases = presets
+        .into_iter()
+        .map(|(n, p)| (n, with_present(exec_source(), p)))
+        .collect();
+    check(cases, GOLDEN_PRESETS);
+}
+
+/// `heph.<plugin>.<name>(...)` of a vendor plugin, as a BUILD file calls it:
+/// the arguments checked against its signature, defaults filled in.
+pub(crate) fn vendor_call(
+    defs: Vec<hplugin::function::PluginFnDef>,
+    name: &str,
+    named: &[(&str, Value)],
+) -> Value {
+    let d = defs
+        .into_iter()
+        .find(|d| d.name == name)
+        .unwrap_or_else(|| panic!("no vendor function {name}"));
+    let (positional, named) = d
+        .signature
+        .validate_args(
+            name,
+            vec![],
+            named
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+    futures::executor::block_on(d.func.call(
+        &FnCallContext {
+            pkg: "auth",
+            root: Path::new("/ws"),
+        },
+        FnArgs { positional, named },
+    ))
+    .and_then(FnOutcome::into_value_only)
+    .unwrap_or_else(|e| panic!("{name}: {e:#}"))
+}
+
+/// D3: a vendor function expands to the `heph.auth.exec(...)` an author
+/// would write by hand (docs/CREDENTIALS.md writes each one out), "and so does
+/// its key": the dicts are equal and the resolution keys are the same bytes.
+#[test]
+fn vendor_functions_key_as_the_hand_written_exec() {
+    let aws = || hplugin_aws::functions::functions("aws");
+    let cases: Vec<(&str, Value, Value)> = vec![
+        (
+            "aws.sso_profile",
+            vendor_call(
+                aws(),
+                "sso_profile",
+                &[("profile", s("main")), ("tool", s("//tools:aws"))],
+            ),
+            call(
+                "exec",
+                vec![list(&[
+                    "aws",
+                    "configure",
+                    "export-credentials",
+                    "--profile",
+                    "main",
+                    "--format",
+                    "process",
+                ])],
+                &[
+                    (
+                        "fields",
+                        map(&[
+                            ("access_key_id", s("AccessKeyId")),
+                            ("secret_access_key", s("SecretAccessKey")),
+                            ("session_token", s("SessionToken")),
+                        ]),
+                    ),
+                    ("expires", s("Expiration")),
+                    ("kind", s("aws")),
+                    (
+                        "login",
+                        Value::List(vec![list(&["aws", "sso", "login", "--profile", "main"])]),
+                    ),
+                    ("tools", list(&["//tools:aws"])),
+                    (
+                        "present",
+                        call_fn("aws", "process", vec![], &[("profile", s("main"))]),
+                    ),
+                ],
+            ),
+        ),
+        (
+            "aws.ecr_login",
+            vendor_call(
+                aws(),
+                "ecr_login",
+                &[
+                    ("tool", s("//tools:aws")),
+                    (
+                        "registry",
+                        s("111111111111.dkr.ecr.eu-west-1.amazonaws.com"),
+                    ),
+                ],
+            ),
+            call(
+                "exec",
+                vec![list(&[
+                    "aws",
+                    "ecr",
+                    "get-login-password",
+                    "--region",
+                    "eu-west-1",
+                ])],
+                &[
+                    ("fields", map(&[("username", literal("AWS"))])),
+                    ("kind", s("basic")),
+                    ("ttl", s("11h")),
+                    ("tools", list(&["//tools:aws"])),
+                ],
+            ),
+        ),
+        (
+            "gcp.access_token",
+            vendor_call(
+                hplugin_gcp::functions::functions("gcp"),
+                "access_token",
+                &[("tool", s("//tools:gcloud"))],
+            ),
+            call(
+                "exec",
+                vec![list(&[
+                    "gcloud",
+                    "config",
+                    "config-helper",
+                    "--format=json",
+                ])],
+                &[
+                    ("fields", map(&[("token", s("credential.access_token"))])),
+                    ("expires", s("credential.token_expiry")),
+                    ("kind", s("bearer")),
+                    ("ttl", s("45m")),
+                    (
+                        "login",
+                        Value::List(vec![list(&["gcloud", "auth", "login"])]),
+                    ),
+                    ("tools", list(&["//tools:gcloud"])),
+                ],
+            ),
+        ),
+    ];
+    for (name, vendor, by_hand) in cases {
+        assert_eq!(vendor, by_hand, "{name}: the expansion");
+        assert_eq!(key_of(&vendor), key_of(&by_hand), "{name}: the key");
+    }
+}
+
+/// D3: `heph.gcp.token_env()` is the template presentation
+/// docs/CREDENTIALS.md writes out, and a source presenting it keys as one
+/// presenting the template by hand. The key is pinned: moving it re-acquires
+/// every credential that presents it.
+#[test]
+fn gcp_token_env_keys_as_the_hand_written_template() {
+    let vendor = vendor_call(hplugin_gcp::functions::functions("gcp"), "token_env", &[]);
+    let by_hand = map(&[
+        ("files", map(&[("access-token", s("${token}"))])),
+        (
+            "env",
+            map(&[
+                ("GOOGLE_OAUTH_ACCESS_TOKEN", s("${token}")),
+                ("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", s("${file:access-token}")),
+            ]),
+        ),
+    ]);
+    assert_eq!(vendor, by_hand, "the expansion");
+    let access_token = || {
+        vendor_call(
+            hplugin_gcp::functions::functions("gcp"),
+            "access_token",
+            &[("tool", s("//tools:gcloud"))],
+        )
+    };
+    check(
+        vec![
+            ("gcp_token_env", with_present(access_token(), vendor)),
+            (
+                "gcp_token_env_by_hand",
+                with_present(access_token(), by_hand),
+            ),
+        ],
+        GOLDEN_VENDOR_PRESENTATIONS,
+    );
+}
+
+// Captured when `heph.gcp.token_env` was added (stage 4, U6).
+const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
+    ("gcp_token_env", "383780d271338e6a"),
+    ("gcp_token_env_by_hand", "383780d271338e6a"),
+];
+
+// Captured at 432ef87b4, before the presenter seam: the vendor row of the
+// engine's `GOLDEN_SOURCES`.
+const GOLDEN_SOURCES: &[(&str, &str)] = &[
+    // Moved once in stage 4 (D7, D21, Q7): `oidc("github_actions")` is now
+    // `heph.gh.actions_id_token`'s `http` source, so its declaration (and so
+    // its key) is the request itself. Was 6f2347c38ce69880. The material is
+    // minted from the job's environment and never stored (D22), so the move
+    // costs nothing beyond the mint every run does anyway.
+    //
+    // Moved again by refresh-ahead R-D11: the source now declares
+    // `expires = {"jwt_exp": "value"}`, which is part of the declaration and
+    // so of the key. Was e9e00ce01d424d15. Never stored (D22), so again
+    // nobody re-acquires anything they had.
+    ("oidc_github_actions", "bf4e48fc4f76803f"),
+];
+
+// Captured at 432ef87b4, before the presenter seam: the vendor rows of the
+// engine's `GOLDEN_PRESETS`. The presets that present through a helper moved
+// once, on purpose, when a helper started naming its presenter component
+// instead of a dialect (G1): `aws_process`, `aws_process_profile`, `github`,
+// `docker`, `git`.
+const GOLDEN_PRESETS: &[(&str, &str)] = &[
+    ("aws_process", "8ac381c2e2b60abb"),
+    ("aws_process_profile", "4729cb7cf79493d5"),
+    ("aws_web_identity", "124dff42b3fee873"),
+    ("gcp", "c813711f2b2d7d12"),
+    ("github", "ca541aedc018f6d4"),
+    ("docker", "2b5d7cd738bd5958"),
+    ("git", "c2ac6cd2a87ba66a"),
+];

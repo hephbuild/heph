@@ -12,8 +12,51 @@ use hbuiltins::plugincredential::{Helper, SourceKind};
 use hplugin::driver::Deferred;
 use std::os::unix::fs::MetadataExt as _;
 
-/// An engine with the builtin presenters and kubernetes' (a helper
-/// presenter that writes no document).
+/// The plugin the fixture helper presenter registers under.
+const FIXTURE_PLUGIN: &str = "acme";
+
+/// A helper presenter that writes no document of its own: the author's
+/// template places the callback (`${helper:command}`), as a kubeconfig's
+/// `exec` stanza does.
+#[derive(Debug)]
+struct FixtureHelper;
+
+impl hplugin::credential::CredentialPresenter for FixtureHelper {
+    fn name(&self) -> &str {
+        "helper"
+    }
+
+    fn declaration(&self) -> hplugin::credential::PresenterDecl {
+        hplugin::credential::PresenterDecl {
+            accepts: vec![hplugin::credential::kit::accepts(
+                "token",
+                &["token", "id_token", "value"],
+                true,
+            )],
+            responds: true,
+            ..hplugin::credential::PresenterDecl::default()
+        }
+    }
+
+    fn present(
+        &self,
+        _req: &hplugin::credential::PresentRequest,
+    ) -> anyhow::Result<hplugin::credential::Rendered> {
+        Ok(hplugin::credential::Rendered::default())
+    }
+
+    fn respond(&self, req: &hplugin::credential::RespondRequest) -> anyhow::Result<Vec<u8>> {
+        let token = hplugin::credential::kit::require(
+            &req.material,
+            &["token", "id_token", "value"],
+            "token",
+        )?;
+        Ok(token.as_bytes().to_vec())
+    }
+}
+
+/// An engine with the builtin presenters and a fixture helper presenter
+/// that writes no document.
 fn engine() -> (Arc<Engine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let _rt = crate::engine::test_rt_enter();
@@ -23,10 +66,10 @@ fn engine() -> (Arc<Engine>, tempfile::TempDir) {
     })
     .expect("engine");
     engine
-        .register_plugin(hplugin_k8s::PLUGIN, |_| {
-            Ok(PluginParts::default().with_presenters(hplugin_k8s::presenters()))
+        .register_plugin(FIXTURE_PLUGIN, |_| {
+            Ok(PluginParts::default().with_presenters(vec![Arc::new(FixtureHelper)]))
         })
-        .expect("register the kubernetes presenter");
+        .expect("register the fixture helper presenter");
     (Arc::new(engine), dir)
 }
 
@@ -66,7 +109,8 @@ fn templated(files: &[(&str, &str)]) -> Presentation {
     }
 }
 
-/// A kubeconfig that calls heph back: no material in it.
+/// A templated file (a kubeconfig, say) that calls heph back through the
+/// fixture helper: no material in it.
 fn kubeconfig(extra: &[(&str, &str)]) -> Presentation {
     let mut p = templated(extra);
     p.files.insert(
@@ -74,7 +118,7 @@ fn kubeconfig(extra: &[(&str, &str)]) -> Presentation {
         Deferred::new("command: ${helper:command}\nargs: ${helper:args}\n"),
     );
     p.helper = Some(Helper {
-        presenter: format!("{}.kubernetes", hplugin_k8s::PLUGIN),
+        presenter: format!("{FIXTURE_PLUGIN}.helper"),
         ..Helper::default()
     });
     p

@@ -4871,6 +4871,14 @@ fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String>
     Ok(key)
 }
 
+/// [`source_config_key`], for the golden keys a test crate outside this one
+/// pins (the vendor plugins' functions and presets): a pinned key is only
+/// worth anything computed by the code the store keys with.
+#[cfg(any(test, feature = "test-support"))]
+pub fn source_config_key_for_tests(source: &SourceDecl, root: &Path) -> anyhow::Result<String> {
+    source_config_key(source, root)
+}
+
 /// Where a run's presented credential files go: beside the workspace directory,
 /// never inside it. See the module docs — output collection walks the workspace
 /// directory and packs every regular file it finds.
@@ -5363,7 +5371,6 @@ mod tests {
     }
     use hbuiltins::plugincredential::presenters::NETRC_MERGED_NAME;
     use hplugin::driver::Deferred;
-    use hplugin_aws::{AWS_CONFIG_NAME, AWS_CREDENTIALS_NAME, AWS_NO_DEFAULT_PROFILE};
 
     /// I6: a runtime read's edge has a credential's flags (`hashed: false,
     /// runtime: false`) but not its annotation, so the predicate — and every
@@ -5600,67 +5607,21 @@ mod tests {
         .expect("register the auth presenters")
     }
 
-    /// The presenters of the auth plugin and of the aws plugin, whose merge
-    /// these tests exercise.
-    fn auth_presenters() -> PresenterRegistry {
-        PresenterRegistry::with_plugins([
-            (
-                "auth",
-                hbuiltins::plugincredential::presenters::presenters(),
-            ),
-            (hplugin_aws::PLUGIN, hplugin_aws::presenters()),
-        ])
-        .expect("register the auth and aws presenters")
-    }
-
+    /// Finish through the auth plugin's presenters, whose netrc merge these
+    /// tests exercise (each vendor plugin tests its own merge's document).
     fn finish(
         presented: Vec<Presented>,
         dir: impl FnOnce() -> anyhow::Result<PathBuf>,
     ) -> anyhow::Result<Vec<CredentialMount>> {
-        finish_presented(&auth_presenters(), presented, dir)
+        finish_presented(&builtin_presenters(), presented, dir)
     }
 
-    fn section(addr: &str, profile: Option<&str>, also_default: bool) -> Presented {
-        let addr = Addr::new(
-            hmodel::htpkg::PkgBuf::from("auth"),
-            addr.to_string(),
-            Default::default(),
-        );
-        // The profiles the aws presenter claims for this section: the named
-        // one, plus `default` when it is also the default (or alone).
-        let claims = match profile {
-            None => vec!["default".to_string()],
-            Some(p) if also_default => vec![p.to_string(), "default".to_string()],
-            Some(p) => vec![p.to_string()],
-        };
-        Presented {
-            mount: CredentialMount {
-                addr,
-                env: BTreeMap::new(),
-                path_prefix: vec![],
-                redact: vec![],
-                netrc: None,
-            },
-            sections: vec![(
-                hplugin_aws::PLUGIN.to_string(),
-                vec![ConfigSection {
-                    claims,
-                    entries: vec![(
-                        "credential_process".to_string(),
-                        format!("cb {}", profile.unwrap_or("default")),
-                    )],
-                }],
-            )],
-            qualifying: None,
-            snapshot_env: Default::default(),
-        }
-    }
-
-    /// The consumer's one AWS config: `[default]` first, then the named
-    /// profiles in name order whatever order the credentials came in, and every
-    /// AWS mount pointing at the same file.
+    /// The consumer's one merged document: written private, and every mount
+    /// that contributed a section, and only those, carries the environment
+    /// the merge returned. No section, no document and no directory asked
+    /// for.
     #[test]
-    fn every_aws_credential_of_a_target_lands_in_one_config() {
+    fn a_merged_document_reaches_every_contributor_and_no_other() {
         let root = tempfile::tempdir().expect("tempdir");
         let plain = Presented {
             mount: CredentialMount {
@@ -5680,100 +5641,37 @@ mod tests {
         };
         let mounts = finish(
             vec![
-                section("z", Some("zeta"), false),
+                netrc_presented("z", &["z.example"]),
                 plain,
-                section("e", Some("ecr"), true),
+                netrc_presented("e", &["e.example"]),
             ],
             || Ok(root.path().to_path_buf()),
         )
         .expect("merge");
-        let path = root.path().join(AWS_CONFIG_NAME);
-        let doc = std::fs::read_to_string(&path).expect("written");
-        // Each section under a comment naming its credential, so `cat
-        // "$AWS_CONFIG_FILE"` in a target says which account is which.
-        assert_eq!(
-            doc,
-            "# //auth:e\n[default]\ncredential_process = cb ecr\n\
-             # //auth:e\n[profile ecr]\ncredential_process = cb ecr\n\
-             # //auth:z\n[profile zeta]\ncredential_process = cb zeta\n"
-        );
+        let path = root.path().join(NETRC_MERGED_NAME);
         let want = path.to_string_lossy();
-        let creds = root.path().join(AWS_CREDENTIALS_NAME);
-        let want_creds = creds.to_string_lossy();
         for i in [0, 2] {
             let env = &mounts.get(i).expect("mount").env;
-            assert_eq!(env.get("AWS_CONFIG_FILE").map(String::as_str), Some(&*want));
-            assert_eq!(
-                env.get("AWS_SHARED_CREDENTIALS_FILE").map(String::as_str),
-                Some(&*want_creds)
-            );
-            assert_eq!(env.get("AWS_PROFILE").map(String::as_str), Some("default"));
+            assert_eq!(env.get(NETRC_ENV).map(String::as_str), Some(&*want));
         }
-        // Empty, so `~/.aws/credentials` cannot shadow a section; private like
-        // the config beside it.
-        assert_eq!(std::fs::read(&creds).expect("written"), b"");
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for f in [&path, &creds] {
-                let mode = std::fs::metadata(f).expect("stat").permissions().mode();
-                assert_eq!(mode & 0o777, 0o600, "{}", f.display());
-            }
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
         }
         let gh = &mounts.get(1).expect("mount").env;
-        assert!(!gh.contains_key("AWS_CONFIG_FILE"), "not an AWS credential");
-        assert!(!gh.contains_key("AWS_PROFILE"), "not an AWS credential");
+        assert!(!gh.contains_key(NETRC_ENV), "not a netrc credential");
+        assert_eq!(gh.get("GH_TOKEN").map(String::as_str), Some("t"));
 
-        // Several named profiles and no default: `AWS_PROFILE` names no
-        // section, so a tool that names none fails instead of reaching an
-        // ambient identity. (One credential alone is the default.)
-        let mounts = finish(
-            vec![
-                section("z", Some("zeta"), false),
-                section("y", Some("ypsilon"), false),
-            ],
-            || Ok(root.path().to_path_buf()),
-        )
-        .expect("merge");
-        assert_eq!(
-            mounts
-                .first()
-                .expect("mount")
-                .env
-                .get("AWS_PROFILE")
-                .map(String::as_str),
-            Some(AWS_NO_DEFAULT_PROFILE)
-        );
-
-        // The presentation-time backstop for a clash the declaration check
-        // could not see (a source's own `credentials`).
-        let err = finish(
-            vec![
-                section("a", Some("p"), false),
-                section("b", Some("p"), false),
-            ],
-            || Ok(root.path().to_path_buf()),
-        )
-        .expect_err("one profile, two credentials");
-        assert!(format!("{err:#}").contains("AWS profile `p`"), "{err:#}");
-        let err = finish(
-            vec![section("a", None, false), section("b", Some("p"), true)],
-            || Ok(root.path().to_path_buf()),
-        )
-        .expect_err("two `[default]`s");
-        assert!(
-            format!("{err:#}").contains("both present as `[default]`"),
-            "{err:#}"
-        );
-
-        // No AWS credential, no file and no directory asked for.
+        // No credential, no file and no directory asked for.
         let mounts = finish(vec![], || anyhow::bail!("must not be asked")).expect("none");
         assert!(mounts.is_empty());
     }
 
-    /// Credentials with no AWS section come back exactly as they went in, and
+    /// Credentials with no section come back exactly as they went in, and
     /// no directory is asked for.
     #[test]
-    fn credentials_with_no_aws_section_are_returned_unchanged() {
+    fn credentials_with_no_section_are_returned_unchanged() {
         let mount = |name: &str, var: &str| CredentialMount {
             addr: Addr::new(
                 hmodel::htpkg::PkgBuf::from("auth"),
@@ -5798,7 +5696,7 @@ mod tests {
                 .collect(),
             || anyhow::bail!("must not be asked"),
         )
-        .expect("no AWS section");
+        .expect("no section");
         assert_eq!(got, want);
     }
 
@@ -5922,31 +5820,34 @@ mod tests {
         );
     }
 
-    /// A variable the aws helper sets, already on the mount: the same value
-    /// is no conflict, a different one is refused rather than overwritten.
+    /// A variable a merge sets, already on the mount: the same value is no
+    /// conflict, a different one is refused rather than overwritten.
     #[test]
-    fn an_aws_variable_already_on_the_mount_must_agree() {
+    fn a_merged_variable_already_on_the_mount_must_agree() {
         let root = tempfile::tempdir().expect("tempdir");
         let with = |value: String| {
-            let mut p = section("e", Some("ecr"), false);
-            p.mount.env.insert("AWS_CONFIG_FILE".to_string(), value);
+            let mut p = netrc_presented("e", &["e.example"]);
+            p.mount.env.insert(NETRC_ENV.to_string(), value);
             p
         };
         let err = finish(vec![with("/elsewhere".to_string())], || {
             Ok(root.path().to_path_buf())
         })
-        .expect_err("another config");
-        assert!(format!("{err:#}").contains("`AWS_CONFIG_FILE`"), "{err:#}");
+        .expect_err("another netrc");
+        assert!(
+            format!("{err:#}").contains(&format!("`{NETRC_ENV}`")),
+            "{err:#}"
+        );
 
         let same = root
             .path()
-            .join(AWS_CONFIG_NAME)
+            .join(NETRC_MERGED_NAME)
             .to_string_lossy()
             .into_owned();
         let mounts = finish(vec![with(same.clone())], || Ok(root.path().to_path_buf()))
-            .expect("the same config");
+            .expect("the same netrc");
         assert_eq!(
-            mounts.first().expect("mount").env.get("AWS_CONFIG_FILE"),
+            mounts.first().expect("mount").env.get(NETRC_ENV),
             Some(&same)
         );
     }
