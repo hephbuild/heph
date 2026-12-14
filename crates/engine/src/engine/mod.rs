@@ -8,7 +8,8 @@ pub use engine::EngineFuse;
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::LocalCacheWriteHold;
 pub use engine::{
-    CacheBackendInfo, PluginDriver, PluginFactory, PluginInfo, PluginInit, PluginParts,
+    CacheBackendInfo, HttpsHostInfo, PluginDriver, PluginFactory, PluginInfo, PluginInit,
+    PluginParts,
 };
 pub mod config;
 pub use config::Config;

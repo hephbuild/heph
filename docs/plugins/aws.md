@@ -508,6 +508,10 @@ Gateway (`*.execute-api.<region>.amazonaws.com`) or a load balancer
 plain HTTP cache, even a load balancer whose name starts with `s3-`.
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::another_service_under_a_claimed_suffix_stays_an_http_cache -->
 
+`heph tool plugins` shows the claimed hosts under `aws.s3`, one line per
+suffix with the host patterns claimed under it (`--json`:
+`cache_backends[].https_hosts`).
+
 The rewrite keeps the bucket and the path, not the region: add `region:`.
 Without the plugin configured, such a URI is a plain HTTP cache, as any
 `https://` one is: nothing refuses it up front, its requests go out unsigned,

@@ -526,7 +526,9 @@ caches:
 either rather than ignoring it.
 
 **`https://storage.googleapis.com/…` stays a plain HTTP cache.** The plugin
-claims no `https://` host: a public bucket read over plain HTTP, unsigned,
+claims no `https://` host (`heph tool plugins` lists none under its backend,
+and `--json` has an empty `cache_backends[].https_hosts`): a public bucket
+read over plain HTTP, unsigned,
 worked before the backend moved into the plugin and still does. A bucket that
 needs signing is written `gs://`. Over `https://`, with or without the plugin,
 nothing refuses it up front: its requests go out unsigned, the bucket answers

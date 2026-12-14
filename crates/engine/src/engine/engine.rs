@@ -206,6 +206,21 @@ pub struct CacheBackendInfo {
     pub name: String,
     /// The URI schemes it serves, without `://`, as it declared them.
     pub schemes: Vec<String>,
+    /// The `https://` hosts it claims, as it declared them: a cache on one
+    /// is refused, naming the URI on [`schemes`](Self::schemes).
+    pub https_hosts: Vec<HttpsHostInfo>,
+}
+
+/// One `https://` host suffix in [`CacheBackendInfo::https_hosts`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HttpsHostInfo {
+    /// The host suffix, lower case, matched on a label boundary.
+    pub suffix: String,
+    /// The patterns of the hosts under [`suffix`](Self::suffix) it claims,
+    /// over the whole host: `*` is a run within one label, `**` any run,
+    /// `{name}` a non-empty one. A host
+    /// under the suffix that none matches is not claimed.
+    pub hosts: Vec<String>,
 }
 
 /// The name every provider/driver is reachable under: `<plugin>` when the
@@ -1678,6 +1693,15 @@ impl Engine {
                 .map(|b| CacheBackendInfo {
                     name: b.component.clone(),
                     schemes: b.decl.schemes.clone(),
+                    https_hosts: b
+                        .decl
+                        .https_hosts
+                        .iter()
+                        .map(|h| HttpsHostInfo {
+                            suffix: h.suffix.clone(),
+                            hosts: h.rewrites.iter().map(|r| r.host.clone()).collect(),
+                        })
+                        .collect(),
                 })
                 .collect(),
             presenters: presenters.components().map(str::to_owned).collect(),
