@@ -12,7 +12,6 @@ use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
     ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn, req_string,
 };
-use hplugin::credential::source::MaterialKind;
 use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::HashMap;
 
@@ -133,7 +132,7 @@ fn access_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let source = ExecSource::new([bin.as_str(), "config", "config-helper", "--format=json"])
         .field("token", TOKEN_PATH)
         .expires(EXPIRY_PATH)
-        .kind(MaterialKind::Bearer)
+        .kind("bearer")
         .login([bin.as_str(), "auth", "login"])
         .tool(&tool)
         .ttl(ttl)

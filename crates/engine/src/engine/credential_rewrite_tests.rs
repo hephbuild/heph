@@ -8,12 +8,12 @@ use crate::engine::credential_presenter::DUMMY_RENDERS;
 use crate::engine::engine::PluginParts;
 use hbuiltins::plugincredential::present::Netrc;
 use hbuiltins::plugincredential::presenters::NETRC_MERGED_NAME;
-use hbuiltins::plugincredential::{Dialect, Helper, SourceKind};
+use hbuiltins::plugincredential::{Helper, SourceKind};
 use hplugin::driver::Deferred;
 use std::os::unix::fs::MetadataExt as _;
 
-/// An engine with the builtin presenters and kubernetes' (a helper dialect
-/// that writes no document).
+/// An engine with the builtin presenters and kubernetes' (a helper
+/// presenter that writes no document).
 fn engine() -> (Arc<Engine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let _rt = crate::engine::test_rt_enter();
@@ -73,7 +73,7 @@ fn kubeconfig(extra: &[(&str, &str)]) -> Presentation {
         Deferred::new("command: ${helper:command}\nargs: ${helper:args}\n"),
     );
     p.helper = Some(Helper {
-        dialect: Some(Dialect::Kubernetes),
+        presenter: format!("{}.kubernetes", hplugin_k8s::PLUGIN),
         ..Helper::default()
     });
     p

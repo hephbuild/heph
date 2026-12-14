@@ -335,10 +335,13 @@ impl RegisteredPresenter {
         let render_with = |m: &Material| {
             #[cfg(test)]
             DUMMY_RENDERS.with(|n| n.set(n.get() + 1));
-            self.render(res, &PresentRequest {
-                material: m.clone(),
-                ..req.clone()
-            })
+            self.render(
+                res,
+                &PresentRequest {
+                    material: m.clone(),
+                    ..req.clone()
+                },
+            )
         };
         let [a, b] = dummies;
         match (render_with(a), render_with(b)) {

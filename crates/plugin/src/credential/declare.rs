@@ -18,7 +18,6 @@
 //! the function needs the caller at construction. The dict is small, and the
 //! tests above hold it equal to `auth`'s.
 
-use crate::credential::source::MaterialKind;
 use crate::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use crate::htspec::FromSpecValue;
 use async_trait::async_trait;
@@ -166,12 +165,12 @@ impl ExecSource {
         self
     }
 
-    /// The material kind the source yields (D4).
-    pub fn kind(mut self, kind: MaterialKind) -> Self {
-        self.out.insert(
-            "yields".to_string(),
-            Value::String(kind.as_str().to_string()),
-        );
+    /// The material kind the source yields (D4), by its registered name: the
+    /// host looks it up among the registered kinds when it checks the
+    /// credential.
+    pub fn kind(mut self, kind: &str) -> Self {
+        self.out
+            .insert("yields".to_string(), Value::String(kind.to_string()));
         self
     }
 

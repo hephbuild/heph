@@ -483,7 +483,7 @@ pub struct NamedPresenter {
 /// What a credential source calls back into the host for (since 0.25.0),
 /// `hplugin::credential::source::SourceContext` across the seam. Same frozen
 /// dispatch as [`StableCredentialPresenter`]: `call` for the synchronous
-/// lookups (`CONTEXT_ROOT`, `CONTEXT_ENV`), `invoke` for the ones that wait
+/// lookups (`CONTEXT_ROOT`, `CONTEXT_ENV`, `CONTEXT_KINDS`), `invoke` for the ones that wait
 /// (`CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`). A cdylib source never spawns a
 /// process of its own and never reads the process environment: both come
 /// from here, so a command runs through the host's exec runner (D25).
@@ -501,6 +501,8 @@ pub const CONTEXT_ENV: u32 = 2;
 pub const CONTEXT_RESOLVES: u32 = 3;
 /// `run_command(&CommandRequest)` → `CommandOutput`.
 pub const CONTEXT_RUN_COMMAND: u32 = 4;
+/// `kinds()`: empty request, every registered `MaterialKindDecl` as JSON.
+pub const CONTEXT_KINDS: u32 = 5;
 
 /// An owned, ABI-stable handle to the host's source context, handed into
 /// each `probe` / `acquire`.
@@ -511,7 +513,8 @@ pub type DynSourceContext =
 /// `hplugin::credential::source::CredentialSource` across the seam. `call` for
 /// `SOURCE_YIELDS` (synchronous, read at parse); `invoke` for `SOURCE_PROBE`
 /// and `SOURCE_ACQUIRE`, which get the host's context. Requests are the
-/// source's `config` as JSON; replies a [`crate::credential_wire`] envelope.
+/// source's `config` as JSON (with the registered kinds, for `yields`);
+/// replies a [`crate::credential_wire`] envelope.
 #[stabby::stabby]
 pub trait StableCredentialSource {
     extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8>;
@@ -523,7 +526,8 @@ pub trait StableCredentialSource {
     ) -> DynFuture<'a, SVec<u8>>;
 }
 
-/// `yields(&config)` → `Yield`.
+/// `yields(&config, kinds)` → `Yield`. The request is a JSON
+/// `[config, kinds]`, the registered kinds beside the config, never in it.
 pub const SOURCE_YIELDS: u32 = 1;
 /// `probe(ctx, &config)` → `ProbeOutcome`.
 pub const SOURCE_PROBE: u32 = 2;

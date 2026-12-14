@@ -30,7 +30,6 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
-use hplugin::credential::source::MaterialKind;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionSlot, PluginFn, PluginFnDef};
 use hplugin::htspec::FromSpecValue;
 use std::collections::HashMap;
@@ -191,15 +190,11 @@ fn copy_named(out: &mut HashMap<String, Value>, args: &FnArgs, keys: &[&str]) {
     }
 }
 
-/// The material kinds a text source may declare (D4): every kind but
-/// `files`, which a target or a passthrough yields.
+/// The material kind a text source declares (D4), by name. Which kinds exist
+/// is the registry's, which plugins fill: the host refuses a name no
+/// registered kind has when it checks the credential, not here.
 fn material_kind_ty() -> ParamType {
-    ParamType::one_of(
-        MaterialKind::ALL
-            .into_iter()
-            .filter(|k| *k != MaterialKind::Files)
-            .map(MaterialKind::as_str),
-    )
+    ParamType::String
 }
 
 /// A source constructor's `kind` (D4) and, where `with_ttl`, its `ttl`, put

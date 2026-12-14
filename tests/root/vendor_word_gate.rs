@@ -716,7 +716,7 @@ fn auth_surface_names_no_vendor() {
     use hbuiltins::plugincredential::{functions, presenters, sources};
 
     let mut items = Vec::new();
-    for f in functions::definitions() {
+    for f in functions::definitions(hplugin::function::FunctionSlot::new()) {
         let sig = &f.signature;
         for p in sig.positional.iter().chain(&sig.named).chain(&sig.variadic) {
             items.push(format!("parameter `{}` of `{}`", p.name, f.name));

@@ -55,8 +55,8 @@ use hplugin::credential::source::{
     ProbeOutcome, SourceContext, Yield, accepted_kinds, check_kind,
 };
 use hplugin::credential::{
-    ConfigSection, HelperCall, MergePart, MergeRequest, PresentRequest, TEMPLATE_PRESENTER,
-    UnknownPresentRef,
+    ConfigSection, HelperCall, MergePart, MergeRequest, PresentRequest, Reservations,
+    TEMPLATE_PRESENTER, UnknownPresentRef,
 };
 use hplugin::driver::CredentialMount;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2501,7 +2501,7 @@ impl Engine {
                 continue;
             };
             let yields = kind
-                .yields(&source.config()?)
+                .yields(&source.config()?, self.presenters.kinds())
                 .with_context(|| format!("credential {addr}: source `{component}`"))?;
             self.check_source_kind(addr, def, index, source, &yields)?;
         }
@@ -2576,11 +2576,11 @@ impl Engine {
         source: &SourceDecl,
     ) -> anyhow::Result<SourceKinds> {
         self.check_presenter_plugins(addr, def)?;
+        let kinds = self.presenters.kinds();
         let yields = match self.source_component(source)? {
-            Some((_, kind)) => kind.yields(&source.config()?)?,
+            Some((_, kind)) => kind.yields(&source.config()?, kinds)?,
             None => Yield::Deferred,
         };
-        let kinds = self.presenters.kinds();
         let kind = yields.kind(kinds).map(str::to_string);
         let presenters = def
             .presentation_for(source)?
@@ -3301,6 +3301,7 @@ impl Engine {
                 credentials: kept,
                 merged: finished.merged,
                 merge_dir: finished.merge_dir,
+                res: self.presenters.reservations().clone(),
             })
             .map(Arc::new);
             // A live hold per qualifying credential, the timer's; one a
@@ -4101,6 +4102,9 @@ struct RunFilesState {
     on_disk: BTreeMap<PathBuf, Vec<u8>>,
     /// Files a rename was refused for: never rewritten again.
     pinned: std::collections::BTreeSet<PathBuf>,
+    /// The registry's reservations as the run was presented: a re-render is
+    /// held to the same checks as the first render.
+    res: Reservations,
     /// Called between a file's write and its rename.
     #[cfg(test)]
     before_rename: Option<BeforeRename>,
@@ -4277,7 +4281,7 @@ impl RunFiles {
             };
             let mut rendered = call
                 .presenter
-                .render(&req)
+                .render(&state.res, &req)
                 .map_err(|e| e.context(failed(&call.presenter, None)))?;
             for (name, path) in &call.files {
                 let body = rendered
@@ -4331,10 +4335,13 @@ impl RunFiles {
                 .collect();
             let mut merged = doc
                 .presenter
-                .merge_render(&MergeRequest {
-                    dir: doc.dir.clone(),
-                    parts,
-                })
+                .merge_render(
+                    &state.res,
+                    &MergeRequest {
+                        dir: doc.dir.clone(),
+                        parts,
+                    },
+                )
                 .map_err(|e| e.context(failed(&doc.presenter, None)))?;
             for (name, path) in &doc.files {
                 let body = merged
@@ -4368,6 +4375,7 @@ impl RunFiles {
             mut credentials,
             merged,
             merge_dir,
+            res,
         } = presented;
         // A merged document is rewritten when some contributor's sections
         // of it qualify; then every contributor's sections of it are kept.
@@ -4389,7 +4397,10 @@ impl RunFiles {
         if merged.is_empty() && credentials.iter().all(|c| c.qualifying.is_none()) {
             return None;
         }
-        let mut state = RunFilesState::default();
+        let mut state = RunFilesState {
+            res,
+            ..RunFilesState::default()
+        };
         let mut index = vec![None; credentials.len()];
         for (i, c) in credentials.iter_mut().enumerate() {
             let contributes = merged.iter().any(|m| m.contributors.contains(&i));
@@ -4525,6 +4536,8 @@ struct Kept {
     merged: Vec<MergedOut>,
     /// Where the merges wrote, when anything merged.
     merge_dir: Option<PathBuf>,
+    /// The registry's reservations, a re-render's output is checked against.
+    res: Reservations,
 }
 
 /// One credential of a [`Kept`].
@@ -4918,6 +4931,10 @@ impl SourceContext for EngineSourceCtx<'_> {
 
     fn env(&self, name: &str) -> Option<String> {
         host_env(name)
+    }
+
+    fn kinds(&self) -> &[hplugin::credential::source::MaterialKindDecl] {
+        self.engine.presenters.kinds()
     }
 
     /// With `tools` on the declaration, `program` is looked up only in the

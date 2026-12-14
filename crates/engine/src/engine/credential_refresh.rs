@@ -1249,9 +1249,10 @@ impl crate::engine::Engine {
                     files: files.clone(),
                     helper: callback.clone(),
                 };
-                let rendered = presenter.render(&req)?;
+                let res = self.presenters.reservations();
+                let rendered = presenter.render(res, &req)?;
                 qualifying_files |= !presenter
-                    .qualify(&req, &rendered, &dummies, false)
+                    .qualify(res, &req, &rendered, &dummies, false)
                     .is_empty();
                 let files_dir = presenter.files_dir(&dir);
                 for name in rendered.files.keys() {

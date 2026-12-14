@@ -11,7 +11,6 @@ use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
     ExecSource, common_params, exec_source_ty, opt_string, pure_fn, req_string,
 };
-use hplugin::credential::source::MaterialKind;
 use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::HashMap;
 
@@ -96,7 +95,7 @@ fn sso_profile(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     .field("secret_access_key", "SecretAccessKey")
     .field("session_token", "SessionToken")
     .expires("Expiration")
-    .kind(MaterialKind::Aws)
+    .kind(crate::AWS_KIND)
     .login([bin.as_str(), "sso", "login", "--profile", profile.as_str()])
     .tool(&tool)
     .ttl(ttl)
@@ -133,7 +132,7 @@ fn ecr_login(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     }
     let source = ExecSource::new(run)
         .literal("username", "AWS")
-        .kind(MaterialKind::Basic)
+        .kind("basic")
         .tool(&tool)
         .ttl(ttl)
         .common(args);

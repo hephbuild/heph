@@ -9,10 +9,10 @@
 //!
 //! [`SourceDecl::config`]: super::SourceDecl::config
 
-use super::source::{env_fields, reads_raw, text_raw_field};
+use super::source::{Declared, env_fields, reads_raw, text_raw_field};
 use anyhow::Context as _;
 use hplugin::credential::source::{
-    Acquired, CommandRequest, CredentialSource, FieldMap, FieldRef, MaterialKind, ProbeOutcome,
+    Acquired, CommandRequest, CredentialSource, FieldMap, FieldRef, MaterialKindDecl, ProbeOutcome,
     SourceContext, Yield,
 };
 use hplugin::credential::{ExpiryNote, Material};
@@ -65,7 +65,7 @@ pub(super) fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
 pub struct TextShape<'a> {
     pub fields: &'a FieldMap,
     pub expires: Option<ExpiryAt<'a>>,
-    pub declared: Option<MaterialKind>,
+    pub declared: Option<Declared<'a>>,
 }
 
 /// Where a text source's expiry is: a JSON path to a duration or a timestamp
@@ -86,9 +86,9 @@ impl<'a> ExpiryAt<'a> {
     }
 }
 
-impl TextShape<'_> {
+impl<'a> TextShape<'a> {
     /// The field a raw text lands in, `None` when the text is JSON.
-    fn raw_field(&self) -> anyhow::Result<Option<&'static str>> {
+    fn raw_field(&self) -> anyhow::Result<Option<&'a str>> {
         text_raw_field(
             self.declared,
             self.fields,
@@ -135,7 +135,15 @@ struct Env;
 #[derive(Deserialize)]
 struct EnvConfig {
     names: Vec<String>,
-    yields: Option<MaterialKind>,
+    yields: Option<String>,
+}
+
+impl EnvConfig {
+    /// The material field each variable lands in, its declared kind looked
+    /// up among `kinds`.
+    fn fields(&self, kinds: &[MaterialKindDecl]) -> anyhow::Result<Vec<String>> {
+        env_fields(&self.names, Declared::find(self.yields.as_deref(), kinds)?)
+    }
 }
 
 #[async_trait::async_trait]
@@ -144,11 +152,13 @@ impl CredentialSource for Env {
         "env"
     }
 
-    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        config: &serde_json::Value,
+        kinds: &[MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         let cfg: EnvConfig = self::config("env", config)?;
-        Ok(Yield::Fields(
-            env_fields(&cfg.names, cfg.yields)?.into_iter().collect(),
-        ))
+        Ok(Yield::Fields(cfg.fields(kinds)?.into_iter().collect()))
     }
 
     async fn probe(
@@ -173,7 +183,7 @@ impl CredentialSource for Env {
     ) -> anyhow::Result<Acquired> {
         let cfg: EnvConfig = self::config("env", config)?;
         let mut fields = BTreeMap::new();
-        for (n, field) in cfg.names.iter().zip(env_fields(&cfg.names, cfg.yields)?) {
+        for (n, field) in cfg.names.iter().zip(cfg.fields(ctx.kinds())?) {
             let v = ctx
                 .env(n)
                 .ok_or_else(|| anyhow::anyhow!("{n} is unset — the probe said it was set"))?;
@@ -197,17 +207,17 @@ struct FileConfig {
     #[serde(default)]
     fields: FieldMap,
     expires: Option<String>,
-    yields: Option<MaterialKind>,
+    yields: Option<String>,
     ttl: Option<u64>,
 }
 
 impl FileConfig {
-    fn shape(&self) -> TextShape<'_> {
-        TextShape {
+    fn shape<'a>(&'a self, kinds: &'a [MaterialKindDecl]) -> anyhow::Result<TextShape<'a>> {
+        Ok(TextShape {
             fields: &self.fields,
             expires: self.expires.as_deref().map(ExpiryAt::Path),
-            declared: self.yields,
-        }
+            declared: Declared::find(self.yields.as_deref(), kinds)?,
+        })
     }
 }
 
@@ -217,9 +227,13 @@ impl CredentialSource for File {
         "file"
     }
 
-    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        config: &serde_json::Value,
+        kinds: &[MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         let cfg: FileConfig = self::config("file", config)?;
-        cfg.shape().yields()
+        cfg.shape(kinds)?.yields()
     }
 
     async fn probe(
@@ -244,7 +258,7 @@ impl CredentialSource for File {
         let cfg: FileConfig = self::config("file", config)?;
         let p = expand_home(ctx, &cfg.path);
         let body = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-        let material = material_from_text(&body, cfg.shape())?;
+        let material = material_from_text(&body, cfg.shape(ctx.kinds())?)?;
         Ok(Acquired::Material(fill_in_ttl(material, cfg.ttl)))
     }
 }
@@ -263,17 +277,17 @@ struct ExecConfig {
     #[serde(default)]
     env: BTreeMap<String, String>,
     timeout_ms: u64,
-    yields: Option<MaterialKind>,
+    yields: Option<String>,
     ttl: Option<u64>,
 }
 
 impl ExecConfig {
-    fn shape(&self) -> TextShape<'_> {
-        TextShape {
+    fn shape<'a>(&'a self, kinds: &'a [MaterialKindDecl]) -> anyhow::Result<TextShape<'a>> {
+        Ok(TextShape {
             fields: &self.fields,
             expires: self.expires.as_deref().map(ExpiryAt::Path),
-            declared: self.yields,
-        }
+            declared: Declared::find(self.yields.as_deref(), kinds)?,
+        })
     }
 }
 
@@ -283,9 +297,13 @@ impl CredentialSource for Exec {
         "exec"
     }
 
-    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        config: &serde_json::Value,
+        kinds: &[MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         let cfg: ExecConfig = self::config("exec", config)?;
-        cfg.shape().yields()
+        cfg.shape(kinds)?.yields()
     }
 
     async fn probe(
@@ -318,7 +336,7 @@ impl CredentialSource for Exec {
                 timeout: Duration::from_millis(cfg.timeout_ms),
             })
             .await?;
-        let material = material_from_stdout(&program, out.stdout, cfg.shape())?;
+        let material = material_from_stdout(&program, out.stdout, cfg.shape(ctx.kinds())?)?;
         Ok(Acquired::Material(fill_in_ttl(material, cfg.ttl)))
     }
 }
@@ -365,7 +383,7 @@ impl CredentialSource for Passthrough {
 
     /// Checked at acquire (E2, I14): what a passthrough exposes is whatever
     /// its tool's sign-in wrote, known once the paths are read.
-    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(&self, config: &serde_json::Value, _: &[MaterialKindDecl]) -> anyhow::Result<Yield> {
         let _cfg: PassthroughConfig = self::config("passthrough", config)?;
         Ok(Yield::Deferred)
     }
@@ -423,7 +441,7 @@ impl CredentialSource for Oidc {
         "oidc"
     }
 
-    fn yields(&self, _config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(&self, _: &serde_json::Value, _: &[MaterialKindDecl]) -> anyhow::Result<Yield> {
         Ok(Yield::Fields(BTreeSet::from(["id_token".to_string()])))
     }
 
@@ -478,7 +496,11 @@ fn mint_oidc_token(ctx: &dyn SourceContext, provider: &str) -> anyhow::Result<St
                 .map(|s| s.trim().to_string())
                 .with_context(|| format!("read {path}"))
         }
-        other => anyhow::bail!("unknown oidc provider {other:?}"),
+        other => anyhow::bail!(
+            "unknown oidc provider {other:?}: an `oidc` source mints only `generic`; a provider \
+             a plugin registers mints through its function, which `heph.auth.oidc({other:?})` \
+             calls"
+        ),
     }
 }
 
@@ -724,11 +746,18 @@ mod tests {
         }
     }
 
-    fn declared(fields: &FieldMap, kind: MaterialKind) -> TextShape<'_> {
+    /// The registered kinds these tests look a declared kind up among.
+    fn kinds() -> &'static [MaterialKindDecl] {
+        static KINDS: std::sync::LazyLock<Vec<MaterialKindDecl>> =
+            std::sync::LazyLock::new(super::super::source::test_kinds);
+        &KINDS
+    }
+
+    fn declared<'a>(fields: &'a FieldMap, kind: &str) -> TextShape<'a> {
         TextShape {
             fields,
             expires: None,
-            declared: Some(kind),
+            declared: Declared::find(Some(kind), kinds()).expect("known"),
         }
     }
 
@@ -792,10 +821,7 @@ mod tests {
     #[test]
     fn a_declared_kind_reads_raw_text_into_its_field() {
         let none = FieldMap::new();
-        for (kind, field) in [
-            (MaterialKind::Bearer, "token"),
-            (MaterialKind::IdToken, "id_token"),
-        ] {
+        for (kind, field) in [("bearer", "token"), ("id_token", "id_token")] {
             let m = material_from_text("  tok-123\n", declared(&none, kind)).expect("parse");
             assert_eq!(
                 m.fields,
@@ -803,18 +829,17 @@ mod tests {
                 "{kind}"
             );
             let y = declared(&none, kind).yields().expect("yields");
-            assert_eq!(y.kind(), Some(kind), "{kind}");
+            assert_eq!(y.kind(kinds()), Some(kind), "{kind}");
         }
         // basic with a literal username: the text is the password.
         let fields = FieldMap::from([("username".to_string(), literal("AWS"))]);
-        let m = material_from_text("pw\n", declared(&fields, MaterialKind::Basic)).expect("parse");
+        let m = material_from_text("pw\n", declared(&fields, "basic")).expect("parse");
         assert_eq!(m.fields.get("password").map(String::as_str), Some("pw"));
         assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
         assert!(!m.fields.contains_key("value"));
         // JSON paths that name the kind's field are read as JSON, as always.
         let fields = paths(&[("token", "t")]);
-        let m = material_from_text(r#"{"t":"x"}"#, declared(&fields, MaterialKind::Bearer))
-            .expect("parse");
+        let m = material_from_text(r#"{"t":"x"}"#, declared(&fields, "bearer")).expect("parse");
         assert_eq!(m.fields.get("token").map(String::as_str), Some("x"));
     }
 
@@ -1119,7 +1144,7 @@ mod tests {
         let shape = TextShape {
             fields: &fields,
             expires: Some(ExpiryAt::JwtExp("value")),
-            declared: Some(MaterialKind::IdToken),
+            declared: Declared::find(Some("id_token"), kinds()).expect("known"),
         };
         let at = now_secs() + 600;
         let token = jwt(&format!(r#"{{"exp":{at}}}"#));
@@ -1194,7 +1219,7 @@ mod tests {
         ]))
         .expect("parse");
         let cfg: ExecConfig = config("exec", &decl.config().expect("config")).expect("cfg");
-        let m = material_from_text(&token, cfg.shape()).expect("raw");
+        let m = material_from_text(&token, cfg.shape(kinds()).expect("shape")).expect("raw");
         assert_eq!(m.fields.get("id_token"), Some(&token));
         assert_eq!(m.expires_at, None, "an exec id_token gained an expiry");
 
@@ -1207,8 +1232,11 @@ mod tests {
         ]))
         .expect("parse");
         let cfg: ExecConfig = config("exec", &decl.config().expect("config")).expect("cfg");
-        let m =
-            material_from_text(&format!(r#"{{"value":"{token}"}}"#), cfg.shape()).expect("json");
+        let m = material_from_text(
+            &format!(r#"{{"value":"{token}"}}"#),
+            cfg.shape(kinds()).expect("shape"),
+        )
+        .expect("json");
         assert_eq!(m.expires_at, None, "an exec id_token gained an expiry");
 
         // The JWT form is refused on every text source but `http`.

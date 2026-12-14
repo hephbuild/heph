@@ -171,9 +171,9 @@ fn token_env_reads_only_the_bearer_token() -> anyhow::Result<()> {
         .into_iter()
         .map(|f| f.name)
         .collect();
+    // `token` is the auth plugin's `bearer` kind's one field, and no field
+    // of `id_token` or `aws`.
     assert_eq!(needs, ["token"]);
-    assert!(MaterialKind::Bearer.fields().contains(&"token"));
-    assert!(!MaterialKind::IdToken.fields().contains(&"token"));
     Ok(())
 }
 

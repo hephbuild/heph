@@ -23,10 +23,6 @@ use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
     self, ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn,
 };
-use hplugin::credential::source::MaterialKind;
-use hplugin::function::{FnArgs, PluginFnDef};
-use percent_encoding::utf8_percent_encode;
-use std::collections::HashMap;
 use hplugin::credential::kit::{
     accepts, decode_config, helper_call, helper_fields, is_write, no_deferred, require, shell_join,
     strings,
@@ -35,7 +31,10 @@ use hplugin::credential::{
     CheckRequest, Claim, CredentialPresenter, EnvName, HelperFieldType, PresentRequest,
     PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
 };
+use hplugin::function::{FnArgs, PluginFnDef};
+use percent_encoding::utf8_percent_encode;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Every presenter the gh plugin provides.
@@ -288,7 +287,7 @@ pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
     Ok(ExecSource::new(argv("token"))
         .tool(&tool)
         .login(argv("login"))
-        .kind(MaterialKind::Bearer)
+        .kind("bearer")
         .common(args)
         .build())
 }
@@ -298,7 +297,7 @@ pub fn job_token(args: &FnArgs) -> anyhow::Result<Value> {
     let mut out = HashMap::from([
         ("kind".to_string(), s("env")),
         ("names".to_string(), Value::List(vec![s(JOB_TOKEN_ENV)])),
-        ("yields".to_string(), s(MaterialKind::Bearer.as_str())),
+        ("yields".to_string(), s("bearer")),
     ]);
     apply_actions_common(&mut out, args, None);
     Ok(Value::Map(out))
@@ -344,7 +343,7 @@ pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
             "expires".to_string(),
             Value::Map(HashMap::from([("jwt_exp".to_string(), s("value"))])),
         ),
-        ("yields".to_string(), s(MaterialKind::IdToken.as_str())),
+        ("yields".to_string(), s("id_token")),
     ]);
     apply_actions_common(&mut out, args, Some(ID_TOKEN_HINT));
     Ok(Value::Map(out))
