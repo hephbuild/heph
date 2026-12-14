@@ -807,8 +807,7 @@ impl EProvider for Provider {
                         labels: p.labels.clone(),
                         transitive: p.transitive.clone(),
                         approval: p.approval.clone(),
-                        // `target(retry = …)` is parsed in a later stage.
-                        retry: None,
+                        retry: p.retry.clone(),
                         source: p.site.source.clone(),
                     },
                     // Beside the spec, never in it (I1).
