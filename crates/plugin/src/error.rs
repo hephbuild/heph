@@ -309,29 +309,53 @@ impl fmt::Display for FamilyUnbound {
 
 impl std::error::Error for FamilyUnbound {}
 
-/// A driver's schema declares an option named like a target's metadata
-/// ([`META_KEYS`](crate::provider::META_KEYS): `doc`, `params`, `attach`,
-/// `debug`). A provider carries those beside the spec and never hands them to
-/// a driver (I1), so the option could never be set: the engine refuses the
-/// driver when its plugin registers, rather than drop the value silently.
+/// A driver's schema declares an option named like a key every target
+/// reserves: its metadata ([`META_KEYS`](crate::provider::META_KEYS): `doc`,
+/// `params`, `attach`, `endpoints`), or its retry policy (`retry`). A provider
+/// carries those beside the driver's config and never hands them to a driver
+/// (I1), so the option could never be set: the engine refuses the driver when
+/// its plugin registers, rather than drop the value silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservedDriverOption {
     /// The driver's full name (`<plugin>` or `<plugin>.<local>`).
     pub driver: String,
     /// The option its schema declares.
     pub option: String,
+    /// What a target reserves the key for.
+    pub reserved_for: ReservedFor,
+}
+
+/// What a target reserves a [`ReservedDriverOption`]'s key for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservedFor {
+    /// The target's metadata, [`META_KEYS`](crate::provider::META_KEYS).
+    Metadata,
+    /// The target's own retry policy, `target(retry = …)`
+    /// ([`TargetSpec::retry`](crate::provider::TargetSpec::retry)).
+    Retry,
 }
 
 impl fmt::Display for ReservedDriverOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "driver {:?} declares an option `{}`, which every target reserves for its own \
-             metadata ({}) and never passes to a driver; rename the option",
-            self.driver,
-            self.option,
-            crate::provider::META_KEYS.join(", ")
-        )
+        match self.reserved_for {
+            ReservedFor::Metadata => write!(
+                f,
+                "driver {:?} declares an option `{}`, which every target reserves for its own \
+                 metadata ({}) and never passes to a driver; rename the option",
+                self.driver,
+                self.option,
+                crate::provider::META_KEYS.join(", ")
+            ),
+            ReservedFor::Retry => write!(
+                f,
+                "driver {:?} declares an option `{}`, which every target reserves for its own \
+                 retry policy (`target(retry = …)`, kept by the engine) and never passes to a \
+                 driver; rename the option in the driver's schema (e.g. `retries`), and to give \
+                 the driver's targets a default retry policy, set `TargetDef.retry` in its \
+                 `parse` instead",
+                self.driver, self.option,
+            ),
+        }
     }
 }
 

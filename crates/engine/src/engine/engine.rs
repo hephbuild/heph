@@ -198,6 +198,43 @@ fn resolve_component_name(plugin: &str, local: &str, kind: &str) -> anyhow::Resu
     Ok(component_name(plugin, local))
 }
 
+/// Refuses a driver `driver` whose schema declares an option named like a key
+/// every target reserves: its metadata ([`META_KEYS`]) or `retry`, the
+/// target's retry policy (D2). An option named `approval` is only warned
+/// about: `target()` has always consumed that key, so the option was already
+/// dead, and refusing it would break a driver that loads today for no gain.
+///
+/// [`META_KEYS`]: hplugin::provider::META_KEYS
+fn check_driver_options(
+    driver: &str,
+    fields: Vec<crate::engine::driver::DriverField>,
+) -> anyhow::Result<()> {
+    use hplugin::error::{ReservedDriverOption, ReservedFor};
+    for field in fields {
+        let reserved_for = match field.name.as_str() {
+            name if hplugin::provider::META_KEYS.contains(&name) => ReservedFor::Metadata,
+            "retry" => ReservedFor::Retry,
+            "approval" => {
+                warn!(
+                    driver,
+                    option = "approval",
+                    "the driver declares an option `approval`, which `target()` consumes as \
+                     the target's approval gate: the option can never be set; rename it"
+                );
+                continue;
+            }
+            _ => continue,
+        };
+        return Err(ReservedDriverOption {
+            driver: driver.to_owned(),
+            option: field.name,
+            reserved_for,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Checks a plugin name against the naming rule and the reserved set.
 pub fn validate_plugin_name(name: &str) -> anyhow::Result<()> {
     if RESERVED_PLUGIN_NAMES.contains(&name) {
@@ -1445,19 +1482,10 @@ impl Engine {
                 .name;
             let full = resolve_component_name(name, &local, "driver")?;
             // Every driver registers here, a cdylib's included: an option
-            // named like a target's metadata could never be set (I1).
-            if let Some(field) = driver
-                .schema()
-                .fields
-                .into_iter()
-                .find(|f| hplugin::provider::META_KEYS.contains(&f.name.as_str()))
-            {
-                return Err(hplugin::error::ReservedDriverOption {
-                    driver: full,
-                    option: field.name,
-                }
-                .into());
-            }
+            // named like a target's metadata or its retry policy could never
+            // be set (I1). `retry` is a load-time break for a driver that
+            // declares it, on purpose (the ABI changelog, 0.24.1).
+            check_driver_options(&full, driver.schema().fields)?;
             if resolved.iter().any(|d| d.name == full) {
                 anyhow::bail!(
                     "plugin {name:?} has two drivers named {full:?}; give each driver of one \
@@ -2039,6 +2067,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("{option}: not typed: {err:#}"));
                 assert_eq!(refused.driver, "mine", "{option}");
                 assert_eq!(refused.option, option);
+                assert_eq!(refused.reserved_for, hplugin::error::ReservedFor::Metadata);
                 assert!(!e.drivers_by_name.contains_key("mine"), "{option}");
             }
             let (_root, mut e) = engine();
@@ -2046,6 +2075,84 @@ mod tests {
                 Ok(PluginParts::default().with_driver(Box::new(OptionDriver("docs"))))
             })
             .expect("a near name is the driver's own");
+        }
+
+        /// D2: `target()` consumes `retry` as the target's retry policy, so a
+        /// driver option of that name could never be set. Registering such a
+        /// driver fails, typed, and the error names the driver, the option and
+        /// where to go instead (a renamed option, `TargetDef.retry` for a
+        /// default); nothing is registered.
+        #[tokio::test]
+        async fn retry_option_refused() {
+            let (_root, mut e) = engine();
+            let err = e
+                .register_plugin("mine", |_| {
+                    Ok(PluginParts::default().with_driver(Box::new(OptionDriver("retry"))))
+                })
+                .expect_err("retry is the target's");
+            let refused = hcore::hmemoizer::find::<hplugin::error::ReservedDriverOption>(&err)
+                .unwrap_or_else(|| panic!("not typed: {err:#}"));
+            assert_eq!(refused.driver, "mine");
+            assert_eq!(refused.option, "retry");
+            assert_eq!(refused.reserved_for, hplugin::error::ReservedFor::Retry);
+            assert!(!e.drivers_by_name.contains_key("mine"));
+            let text = format!("{err:#}");
+            for want in [
+                "driver \"mine\" declares an option `retry`",
+                "`target(retry = …)`",
+                "rename the option",
+                "`TargetDef.retry`",
+            ] {
+                assert!(text.contains(want), "{want}: {text}");
+            }
+
+            let (_root, mut e) = engine();
+            e.register_plugin("mine", |_| {
+                Ok(PluginParts::default().with_driver(Box::new(OptionDriver("retry_on_log"))))
+            })
+            .expect("a driver's own `retry_*` option is its own");
+        }
+
+        /// An option named `approval` was always dead (`target()` consumes the
+        /// key), and refusing it would break a driver that loads today: it
+        /// registers, with a warning naming the driver and the option.
+        #[tokio::test]
+        async fn approval_option_warns() {
+            #[derive(Clone, Default)]
+            struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+            impl std::io::Write for Captured {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0
+                        .lock()
+                        .map_err(|e| std::io::Error::other(e.to_string()))?
+                        .extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let log = Captured::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            let (_root, mut e) = engine();
+            tracing::subscriber::with_default(subscriber, || {
+                e.register_plugin("mine", |_| {
+                    Ok(PluginParts::default().with_driver(Box::new(OptionDriver("approval"))))
+                })
+            })
+            .expect("approval only warns");
+            assert!(e.drivers_by_name.contains_key("mine"));
+            let text = String::from_utf8_lossy(&log.0.lock().expect("log")).into_owned();
+            assert!(
+                text.contains("WARN") && text.contains("option `approval`"),
+                "{text}"
+            );
+            assert!(text.contains("driver=\"mine\""), "{text}");
         }
 
         #[tokio::test]
