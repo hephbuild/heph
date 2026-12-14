@@ -39,8 +39,8 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
 use hplugin::driver::targetdef::{Output, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse,
 };
 use hplugin::htspec::{Spec, TargetSpecCache};
 use std::hash::{Hash, Hasher};
@@ -54,8 +54,14 @@ use super::ws_path;
 struct OciPullSpec {
     /// Source image reference, e.g. `docker.io/library/alpine:3.20` or, pinned,
     /// `alpine@sha256:...`. Pin by digest for a reproducible pull.
+    ///
+    /// Deferrable: `${read://pkg:name}` is the contents of that target's single
+    /// output (a lockfile entry, say), and the producer's content reaches the
+    /// cache key. Not `${runtime_read://…}`: the ref selects what is pulled. A
+    /// computed ref is checked for a digest pin when it is pulled, not at
+    /// parse.
     #[spec(required, rename = "ref")]
-    src: String,
+    src: Deferred<String>,
     /// Write an OCI **layout directory** instead of a single archive file. This
     /// is the form `docker_build`'s `bases` consumes — buildx's `oci-layout://`
     /// build context reads a layout tree, not a tar.
@@ -145,7 +151,9 @@ impl PlatformSelect {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct OciPullDef {
-    src: String,
+    /// Unresolved: `Deferred` hashes and serializes as the text the BUILD file
+    /// wrote, so a literal ref keeps the def hash it had as a `String`.
+    src: Deferred<String>,
     /// Workspace-relative output archive (or layout directory) path.
     out: String,
     layout: bool,
@@ -283,23 +291,24 @@ impl ManagedDriver for Driver {
         // string) lie if the tag later moves — same tradeoff as an http_fetch
         // without sha256. A `@` alone is not enough; require a real digest so
         // `alpine@latest` (which is not a pin) still warns.
-        if !is_digest_pinned(&spec.src) {
-            tracing::warn!(
-                image = spec.src,
-                "{}",
-                unpinned_tag_warning(&spec.src, &addr.format())
-            );
+        //
+        // A ref holding a `${read://…}` is known only at run, where the pull
+        // warns on what it resolved to (`resolved_ref_warning`); and its
+        // producer's content is in the key, so the key moves with the ref.
+        let src_reads = super::check_reads("oci_pull", "ref", spec.src.raw())?;
+        let src = spec.src.raw();
+        if !src_reads && !is_digest_pinned(src) {
+            tracing::warn!(image = src, "{}", unpinned_tag_warning(src, &addr.format()));
             // The second axis of the same defect: behind a credential, a tag
             // resolves against the caller's identity, and the key cannot see
             // which identity that was — so a shared remote entry serves one
             // identity's image to another.
             if (!spec.credentials.is_empty() || spec.ambient_credentials) && cache.enabled {
                 tracing::warn!(
-                    image = spec.src,
-                    "oci_pull: {:?} is pulled with credentials, so the tag resolves against \
+                    image = src,
+                    "oci_pull: {src:?} is pulled with credentials, so the tag resolves against \
                      whichever identity ran it, and the cache entry (remote included) is shared \
                      across identities; pin the ref by @sha256:digest, or set `cache = False`",
-                    spec.src
                 );
             }
         }
@@ -404,11 +413,13 @@ impl ManagedDriver for Driver {
             &req.sandbox_dir,
             ctoken,
         )?;
+        let src = req.request.resolve(&def.src).context("resolve `ref`")?;
+        let src = src.as_ref();
         let pulled =
-            super::registry::pull_layout(&def.src, &def.platform, def.insecure, &blob_dir, &creds)
+            super::registry::pull_layout(src, &def.platform, def.insecure, &blob_dir, &creds)
                 .await
                 .map_err(|e| {
-                    let context = creds.failure_context(format!("pull image {}", def.src), &e);
+                    let context = creds.failure_context(format!("pull image {src}"), &e);
                     e.context(context)
                 })?;
         let super::registry::Pulled {
@@ -424,12 +435,12 @@ impl ManagedDriver for Driver {
         //
         // Only on a real pull, so it does not nag on a cache hit, where nothing
         // was resolved and the recorded bytes are whatever the tag meant last.
-        if !is_digest_pinned(&def.src) {
+        if !is_digest_pinned(src) {
             tracing::warn!(
-                image = def.src,
+                image = src,
                 resolved = pinned_ref,
                 "{}",
-                resolved_ref_warning(&def.src, &pinned_ref)
+                resolved_ref_warning(src, &pinned_ref)
             );
         }
 
@@ -799,5 +810,104 @@ mod tests {
         )
         .await;
         assert_ne!(a.target_def.hash, b.target_def.hash);
+    }
+
+    /// A literal `ref` hashes as it did when it was a plain string: pinned at
+    /// the commit before it became deferrable, so an upgrade moves no pull's
+    /// key.
+    #[tokio::test]
+    async fn a_literal_ref_keeps_its_def_hash() {
+        let resp = parse(
+            "//base:alpine",
+            cfg(&[
+                ("ref", Value::String(PINNED.to_string())),
+                (
+                    "platforms",
+                    Value::List(vec![Value::String("linux/amd64".to_string())]),
+                ),
+            ]),
+        )
+        .await;
+        assert_eq!(
+            String::from_utf8(resp.target_def.hash).expect("utf-8 hash"),
+            LITERAL_REF_DEF_HASH
+        );
+    }
+
+    /// Computed at 5e7708d51, before `ref` was deferrable.
+    const LITERAL_REF_DEF_HASH: &str = "5f059f3141a76841";
+
+    async fn parse_ref(src: &str) -> anyhow::Result<ParseResponse> {
+        Driver::new()
+            .parse(
+                parse_req(
+                    "//base:alpine",
+                    cfg(&[("ref", Value::String(src.to_string()))]),
+                ),
+                &StdCancellationToken::new(),
+            )
+            .await
+    }
+
+    /// `ref` takes `${read://…}`, beside text, and its text moves the def
+    /// hash; a runtime read, a sandbox path or anything else is refused,
+    /// naming the field.
+    #[tokio::test]
+    async fn ref_takes_reads_and_refuses_anything_else() {
+        let a = parse_ref("${read://infra:base}").await.expect("a read");
+        let b = parse_ref("reg.io/${read://infra:repo}@sha256:00")
+            .await
+            .expect("a read beside text");
+        assert_ne!(a.target_def.hash, b.target_def.hash);
+
+        let err = format!(
+            "{:#}",
+            parse_ref("${runtime_read://infra:base}")
+                .await
+                .err()
+                .expect("refused")
+        );
+        assert!(
+            err.contains("`ref` holds `${runtime_read://infra:base}`")
+                && err.contains("a label, never a selector"),
+            "{err}"
+        );
+        for bad in ["${src://app:x}", "alpine:${TAG}"] {
+            let err = format!("{:#}", parse_ref(bad).await.err().expect("refused"));
+            assert!(
+                err.contains("`ref` holds") && err.contains("oci_pull"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    /// At run the pull asks the registry for the resolved ref, never for the
+    /// reference text.
+    #[tokio::test]
+    async fn a_read_ref_is_resolved_at_run() {
+        use crate::pluginoci::registry::testreg::{MockRegistry, oci_manifest};
+        use crate::pluginoci::testfake::{Sandbox, run_request};
+        let reg = MockRegistry::start(None);
+        reg.put("acme/base", "1.0", &oci_manifest());
+        let mut config = cfg(&[("ref", Value::String("${read://infra:base}".to_string()))]);
+        config.insert("insecure".to_string(), Value::Bool(true));
+        let def = parse("//base:alpine", config).await.target_def;
+        let sbx = Sandbox::new("base");
+        let rid = "req".to_string();
+        let mut req = run_request(&rid, "hashin", &def, &sbx, &[]);
+        req.request.deferred = std::collections::BTreeMap::from([(
+            "${read://infra:base}".to_string(),
+            hplugin::driver::DeferredValue::Ready(format!("{}/acme/base:1.0", reg.host())),
+        )]);
+        // The mock serves manifests, not blobs: the pull gets as far as the
+        // config blob, which is past the point the ref was used.
+        let _ = Driver::new().run(req, &StdCancellationToken::new()).await;
+        assert!(
+            reg.requests()
+                .iter()
+                .any(|r| r.contains("/v2/acme/base/manifests/1.0")),
+            "{:?}",
+            reg.requests()
+        );
     }
 }

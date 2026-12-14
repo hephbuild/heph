@@ -135,6 +135,151 @@ pub(crate) fn refuse_runtime_read(
     Ok(())
 }
 
+/// Whether a value field takes `${runtime_read://…}` as well as
+/// `${read://…}`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RuntimeRead {
+    /// It does: the field is a label (a version stamped into an image, a
+    /// cache location that changes no output), and an artifact keeping the
+    /// value it was built with is what the author accepts by writing one.
+    Label,
+    /// It does not, for the reason given, which completes "because …".
+    Refused(&'static str),
+}
+
+/// Refuse, at parse, a deferred reference in `field` of `driver` that the
+/// field does not take. For a value field: one whose literal text is free
+/// (an env value, a build arg), so only the kinds heph owns are checked and
+/// everything else — `$$`, `${HOME}`, an unterminated `${` — stays the text
+/// it was before the field was deferrable, byte for byte.
+///
+/// `${read://…}` is always taken; `${runtime_read://…}` per `runtime_read`.
+/// The rest are refused, naming the field: `${src://…}` is a path into this
+/// run's sandbox, which nothing an OCI driver produces can use, and
+/// `${resource:…}` / `${endpoint:…}` belong to a run's allotment and its
+/// runner, which an output must not depend on.
+pub(crate) fn check_value_kinds(
+    driver: &str,
+    field: &str,
+    raw: &str,
+    runtime_read: RuntimeRead,
+) -> anyhow::Result<()> {
+    use hcore::template::{Piece, READ_KIND, RUNTIME_READ_KIND, SRC_KIND};
+    if !hcore::template::has_deferred_ref(raw) {
+        return Ok(());
+    }
+    for piece in hcore::template::parse(raw).with_context(|| format!("parse `{field}`"))? {
+        let Piece::Ref(r) = piece else { continue };
+        if !hcore::template::claims(r.kind, r.arg, hcore::template::DEFERRED_KINDS)
+            || hcore::template::claims(r.kind, r.arg, &[READ_KIND])
+        {
+            continue;
+        }
+        if hcore::template::claims(r.kind, r.arg, &[RUNTIME_READ_KIND]) {
+            match runtime_read {
+                RuntimeRead::Label => continue,
+                RuntimeRead::Refused(why) => anyhow::bail!(
+                    "`{field}` holds `{}`: {driver} refuses `${{runtime_read://…}}` there, which \
+                     is kept out of the cache key, because {why}. A runtime read is a label, \
+                     never a selector: use `${{read://pkg:name}}`",
+                    r.raw
+                ),
+            }
+        }
+        if hcore::template::claims(r.kind, r.arg, &[SRC_KIND]) {
+            anyhow::bail!(
+                "`{field}` holds `{}`: `${{src://…}}` is a path in this run's sandbox, which \
+                 means nothing in what {driver} produces. Use `${{read://pkg:name}}` for a \
+                 target's output",
+                r.raw
+            );
+        }
+        anyhow::bail!(
+            "`{field}` holds `{}`, which {driver} does not substitute: what it produces must not \
+             depend on the run's allotment or its runner. Use `${{read://pkg:name}}` for a \
+             target's output",
+            r.raw
+        );
+    }
+    Ok(())
+}
+
+/// [`check_value_kinds`] over every entry of a list field, each named by its
+/// index.
+pub(crate) fn check_value_list<'a>(
+    driver: &str,
+    field: &str,
+    values: impl IntoIterator<Item = &'a hplugin::driver::Deferred<String>>,
+    runtime_read: RuntimeRead,
+) -> anyhow::Result<()> {
+    for (i, v) in values.into_iter().enumerate() {
+        check_value_kinds(driver, &format!("{field}[{i}]"), v.raw(), runtime_read)?;
+    }
+    Ok(())
+}
+
+/// [`check_value_kinds`] over every value of a map field, each named by its
+/// key. Keys take no reference: the shared decoder refuses one there.
+pub(crate) fn check_value_map<'a>(
+    driver: &str,
+    field: &str,
+    values: impl IntoIterator<Item = (&'a String, &'a hplugin::driver::Deferred<String>)>,
+    runtime_read: RuntimeRead,
+) -> anyhow::Result<()> {
+    for (k, v) in values {
+        check_value_kinds(driver, &format!("{field}.{k}"), v.raw(), runtime_read)?;
+    }
+    Ok(())
+}
+
+/// Resolve every value of a deferred map at run, keys kept.
+pub(crate) fn resolve_map(
+    req: &hplugin::driver::RunRequest<'_, '_>,
+    field: &str,
+    map: &std::collections::BTreeMap<String, hplugin::driver::Deferred<String>>,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    map.iter()
+        .map(|(k, v)| {
+            let value = req
+                .resolve(v)
+                .with_context(|| format!("resolve `{field}.{k}`"))?;
+            Ok((k.clone(), value.into_owned()))
+        })
+        .collect()
+}
+
+/// Resolve every entry of a deferred list at run, in order.
+pub(crate) fn resolve_list(
+    req: &hplugin::driver::RunRequest<'_, '_>,
+    field: &str,
+    list: &[hplugin::driver::Deferred<String>],
+) -> anyhow::Result<Vec<String>> {
+    list.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let value = req
+                .resolve(v)
+                .with_context(|| format!("resolve `{field}[{i}]`"))?;
+            Ok(value.into_owned())
+        })
+        .collect()
+}
+
+/// Resolve an optional deferred value at run.
+pub(crate) fn resolve_opt(
+    req: &hplugin::driver::RunRequest<'_, '_>,
+    field: &str,
+    value: Option<&hplugin::driver::Deferred<String>>,
+) -> anyhow::Result<Option<String>> {
+    value
+        .map(|v| {
+            req.resolve(v)
+                .map(std::borrow::Cow::into_owned)
+                .with_context(|| format!("resolve `{field}`"))
+        })
+        .transpose()
+}
+
 /// The output file holding the reference a registry driver resolved, in the
 /// package dir: `<name>.ref`.
 pub(crate) fn ref_out_name(target_name: &str) -> String {
