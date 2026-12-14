@@ -390,6 +390,35 @@ async fn passes_on_a_later_attempt() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `cache = False` target that passes on its second attempt is not cached
+/// by the retry: a new request runs it again. The same target with the
+/// cache on is served from it, so the rerun's run is the cache setting's.
+#[tokio::test]
+async fn uncached_passes_after_retry_and_runs_again() -> anyhow::Result<()> {
+    let ws = Ws::new(
+        &target("echo ok > $OUT", FAST, "cache = False,"),
+        DriverFaults::new().plan([transport()]),
+    )?;
+    let run = ws.run("//p:t").await;
+    assert_eq!(run.retried().outcome, "passed_after_retry");
+    assert_eq!(run.output(), "ok");
+    assert_eq!(ws.faults.runs(), 2, "one retry, then the pass");
+    let rerun = ws.run("//p:t").await;
+    assert_eq!(rerun.retry_data(), None, "the rerun passes first time");
+    assert_eq!(rerun.output(), "ok");
+    assert_eq!(
+        ws.faults.runs(),
+        3,
+        "nothing cached: the new request runs it"
+    );
+
+    let ws = Ws::new(&ok_target(FAST), DriverFaults::new().plan([transport()]))?;
+    assert_eq!(ws.run("//p:t").await.output(), "ok");
+    assert_eq!(ws.run("//p:t").await.output(), "ok");
+    assert_eq!(ws.faults.runs(), 2, "cached: the new request reads it");
+    Ok(())
+}
+
 /// A failure the driver did not mark is final however many retries the
 /// target allows: one run. Once a failure was retryable, a later unmarked
 /// one ends it (`not_retryable`).

@@ -26,6 +26,7 @@
 
 use hcore::capacity::PoolSpec;
 use hcore::hmemoizer::downcast_chain_ref;
+use heph::engine::event::BuildEventKind;
 use heph::engine::execute_retry::{RetryOutcome, RetryState};
 use heph::engine::fault_driver::{DriverFaults, Fault, FaultDriver};
 use heph::engine::request_state::RequestState;
@@ -768,6 +769,144 @@ async fn cancel_during_readmission() -> anyhow::Result<()> {
     // slot are free, so it runs (and passes, past the fault plan).
     assert_eq!(build(&engine, "//p:r").await?, "r");
     assert_eq!(faults.runs(), 2);
+    Ok(())
+}
+
+/// Wait for `rx`'s announcement that `addr` waits on a contended scratch
+/// slot: past the engine's notice threshold (5s), so the wait is a real one.
+async fn scratch_wait_announced(
+    what: &str,
+    rx: &mut heph::engine::event::EventReceiver,
+    addr: &str,
+    build: &mut Build,
+) {
+    let announced = async {
+        while let Some(ev) = rx.recv().await {
+            if let BuildEventKind::ScratchLockWaitStart { addr: a, .. } = &ev.kind
+                && a == addr
+            {
+                return;
+            }
+        }
+        panic!("{what}: the event stream ended first");
+    };
+    racing(what, build, within(what, DEADLINE, announced)).await;
+}
+
+/// A cancel while the retry waits to take its scratch slot again (another
+/// target took it during the backoff) ends the retrier promptly as a
+/// cancellation, after one attempt, and leaves nothing held: the other target
+/// finishes and the retrier's addr builds again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_scratch_reacquire() -> anyhow::Result<()> {
+    // A second of backoff, jittered into its upper half: the other target,
+    // already queued on the slot, takes it before the retry asks again.
+    const ONE_SECOND: &str = r#"{"max_retries": 1, "backoff": {"initial": 1, "max": 1}}"#;
+    let ws = tempfile::tempdir()?;
+    let root = ws.path();
+    write_build(
+        root,
+        "p",
+        &format!(
+            "{SCRATCH}{}{}",
+            target(
+                "r",
+                "fault",
+                "r",
+                &format!(r#"scratch = ["//p:c"], retry = {ONE_SECOND},"#)
+            ),
+            target("o", "wait", "o", r#"scratch = ["//p:c"],"#),
+        ),
+    );
+    let faults = retry_once_gated();
+    let waiters = Arc::new(DriverFaults::new().named("wait").gate([1]));
+    let engine = engine(root, &faults, 4, 4, |e| {
+        let w = Arc::clone(&waiters);
+        e.register_managed_driver(move |_| Box::new(FaultDriver::new(w)))
+    })?;
+
+    let (tx_r, mut rx_r) = tokio::sync::mpsc::unbounded_channel();
+    let rs_r = engine.new_state_with_events(true, Some(tx_r));
+    let mut r = spawn_build(&engine, &rs_r, "//p:r");
+    started("the first attempt", &faults, 1, &mut r).await;
+    let (tx_o, mut rx_o) = tokio::sync::mpsc::unbounded_channel();
+    let mut o = spawn_build(
+        &engine,
+        &engine.new_state_with_events(true, Some(tx_o)),
+        "//p:o",
+    );
+    scratch_wait_announced("o queued on the slot", &mut rx_o, "//p:o", &mut o).await;
+
+    // The slot goes to o during the backoff; the retry then waits for it.
+    faults.open(1);
+    started("o", &waiters, 1, &mut o).await;
+    scratch_wait_announced("the retry waiting on the slot", &mut rx_r, "//p:r", &mut r).await;
+    assert_eq!(faults.runs(), 1, "the retry has not taken the slot");
+
+    rs_r.ctoken().cancel();
+    let cancelled = Instant::now();
+    let err = match finish("the cancelled retrier", r, DEADLINE).await {
+        Ok(out) => panic!("a retrier cancelled on its scratch slot passed: {out:?}"),
+        Err(e) => e,
+    };
+    assert!(
+        cancelled.elapsed() < Duration::from_secs(10),
+        "a cancel on the scratch slot ends it at once, not once the slot frees: {:?}",
+        cancelled.elapsed()
+    );
+    assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+    let state = retry_state(&err);
+    assert_eq!(state.outcome, Some(RetryOutcome::Cancelled), "{state:?}");
+    assert_eq!(state.attempts.len(), 1, "{state:?}");
+
+    waiters.open(1);
+    assert_eq!(finish("o", o, DEADLINE).await?, "o");
+    snapshot_until(&engine, "the pool empty", |s| {
+        held(s, PoolName::SANDBOX) == 0 && held(s, PoolName::CPU) == 0
+    })
+    .await;
+    // Its execute lock and the scratch slot are free: it runs, and passes.
+    assert_eq!(build(&engine, "//p:r").await?, "r");
+    assert_eq!(faults.runs(), 2);
+    Ok(())
+}
+
+/// A second request for an addr whose retry is in flight in the same engine
+/// does not run it again: it waits for the retrier and both see the retry's
+/// passing result. One execute, two attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_request_during_retry_shares_it() -> anyhow::Result<()> {
+    let ws = tempfile::tempdir()?;
+    let root = ws.path();
+    write_build(
+        root,
+        "p",
+        &target("r", "fault", "r", &format!("retry = {SHORT_BACKOFF},")),
+    );
+    let faults = Arc::new(
+        DriverFaults::new()
+            .plan([Fault::Retryable(RetryableKind::Transport)])
+            .gate([1, 2]),
+    );
+    let engine = engine(root, &faults, 4, 4, |_| Ok(()))?;
+
+    let mut first = spawn_build(&engine, &engine.new_state(), "//p:r");
+    started("the first attempt", &faults, 1, &mut first).await;
+    faults.open(1);
+    started("the retry", &faults, 2, &mut first).await;
+    // The retry is running, held at its gate.
+    let mut second = spawn_build(&engine, &engine.new_state(), "//p:r");
+    racing(
+        "the second request",
+        &mut second,
+        tokio::time::sleep(Duration::from_millis(500)),
+    )
+    .await;
+    assert_eq!(faults.runs(), 2, "the second request started a run");
+    faults.open(1);
+    assert_eq!(finish("the retrier", first, DEADLINE).await?, "r");
+    assert_eq!(finish("the second request", second, DEADLINE).await?, "r");
+    assert_eq!(faults.runs(), 2, "one execute: two attempts, no third run");
     Ok(())
 }
 
