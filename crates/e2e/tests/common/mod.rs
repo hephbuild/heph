@@ -16,7 +16,7 @@ use heph::pluginbuildfile;
 use heph::pluginexec;
 use heph::pluginhttp;
 use heph::pluginstatictarget;
-use hplugin::credential::CredentialPresenter;
+use hplugin::credential::{CredentialPresenter, PluginCredentialDecl};
 use hplugin::function::PluginFnDef;
 use htestkit::WorkspaceBuilder;
 use std::sync::Arc;
@@ -28,37 +28,45 @@ pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
 /// kubernetes or docker, or calling `heph.aws.*`, `heph.gcp.*`, `heph.gh.*`,
 /// `heph.k8s.*` or `heph.oci.docker`, names these plugin entries, so the
 /// harness does too. `oci` here is its presenter and its function only:
-/// `heph.auth.oidc("github_actions")` is `heph.gh.actions_id_token` (D7).
+/// `heph.auth.oidc("github_actions")` and `when = "ci:github_actions"` are
+/// the identity-token provider and CI detector `gh` declares as a plugin, not
+/// through its presenter (G8).
 pub type PresenterPlugin = (
     &'static str,
     fn() -> Vec<Arc<dyn CredentialPresenter>>,
     fn(&str) -> Vec<PluginFnDef>,
+    fn() -> PluginCredentialDecl,
 );
 pub const PRESENTER_PLUGINS: [PresenterPlugin; 5] = [
     (
         hplugin_aws::PLUGIN,
         hplugin_aws::presenters,
         hplugin_aws::functions::functions,
+        PluginCredentialDecl::default,
     ),
     (
         hplugin_gcp::PLUGIN,
         hplugin_gcp::presenters,
         hplugin_gcp::functions::functions,
+        PluginCredentialDecl::default,
     ),
     (
         "gh",
         hplugin_gh::credential::presenters,
         hplugin_gh::credential::functions,
+        hplugin_gh::credential::credential_decl,
     ),
     (
         hplugin_k8s::PLUGIN,
         hplugin_k8s::presenters,
         hplugin_k8s::functions::functions,
+        PluginCredentialDecl::default,
     ),
     (
         "oci",
         hplugin_oci::pluginoci::credential::presenters,
         hplugin_oci::pluginoci::credential::functions,
+        PluginCredentialDecl::default,
     ),
 ];
 
@@ -66,9 +74,7 @@ pub const PRESENTER_PLUGINS: [PresenterPlugin; 5] = [
 /// back, as the plugin's cdylib hands them to the host, so a call crosses the
 /// seam a real workspace's does.
 fn presenter_plugin_parts(
-    name: &str,
-    presenters: fn() -> Vec<Arc<dyn CredentialPresenter>>,
-    functions: fn(&str) -> Vec<PluginFnDef>,
+    (name, presenters, functions, credential_decl): PresenterPlugin,
 ) -> Result<PluginParts> {
     let (named, handle) = hplugin_sdk::stabby::make_plugin_functions(name, functions(name))?;
     let functions =
@@ -76,6 +82,7 @@ fn presenter_plugin_parts(
             .with_context(|| format!("the {name} plugin's functions across the ABI"))?;
     Ok(PluginParts::default()
         .with_presenters(presenters())
+        .with_credential_decl(credential_decl())
         .with_functions(functions))
 }
 
@@ -392,28 +399,24 @@ impl Workspace {
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .with_managed_driver(Box::new(pluginhttp::Driver))
             .with_driver(Box::new(heph::plugintemplate::Driver));
-        let builder =
-            PRESENTER_PLUGINS
-                .into_iter()
-                .fold(builder, |b, (name, presenters, functions)| {
-                    b.with_plugin(name, move |init| {
-                        let mut parts = presenter_plugin_parts(name, presenters, functions)?;
-                        // The runner is what the oci cdylib hands the host
-                        // through `NamedRunner`; in process it joins the
-                        // plugin's presenters, one plugin named `oci`.
-                        if oci_runner && name == "oci" {
-                            parts = parts.with_managed_driver(Box::new(
-                                hplugin_oci::pluginoci::runner::Driver::new(
-                                    init.home.to_path_buf(),
-                                ),
-                            ));
-                            parts.runners.push(Arc::new(
-                                hplugin_oci::pluginoci::exec_runner::OciRunner::new(),
-                            ));
-                        }
-                        Ok(parts)
-                    })
-                });
+        let builder = PRESENTER_PLUGINS.into_iter().fold(builder, |b, plugin| {
+            let name = plugin.0;
+            b.with_plugin(name, move |init| {
+                let mut parts = presenter_plugin_parts(plugin)?;
+                // The runner is what the oci cdylib hands the host
+                // through `NamedRunner`; in process it joins the
+                // plugin's presenters, one plugin named `oci`.
+                if oci_runner && name == "oci" {
+                    parts = parts.with_managed_driver(Box::new(
+                        hplugin_oci::pluginoci::runner::Driver::new(init.home.to_path_buf()),
+                    ));
+                    parts.runners.push(Arc::new(
+                        hplugin_oci::pluginoci::exec_runner::OciRunner::new(),
+                    ));
+                }
+                Ok(parts)
+            })
+        });
         let builder = if let Some((lower, upper)) = fake_fuse_dirs {
             builder.with_engine(move |e| e.set_fake_fuse_dirs(lower, upper))
         } else {
@@ -519,11 +522,10 @@ impl Workspace {
         engine
             .register_driver(|_| Box::new(heph::plugintemplate::Driver))
             .context("reopen: register template driver")?;
-        for (name, presenters, functions) in PRESENTER_PLUGINS {
+        for plugin in PRESENTER_PLUGINS {
+            let name = plugin.0;
             engine
-                .register_plugin(name, |_| {
-                    presenter_plugin_parts(name, presenters, functions)
-                })
+                .register_plugin(name, |_| presenter_plugin_parts(plugin))
                 .with_context(|| format!("reopen: register the {name} plugin"))?;
         }
         let engine = Arc::new(engine);

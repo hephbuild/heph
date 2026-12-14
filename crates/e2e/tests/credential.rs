@@ -35,25 +35,44 @@ fn expect_err<T>(r: anyhow::Result<T>, what: &str) -> anyhow::Error {
 /// Set a host variable for the duration of one test.
 ///
 /// The chain reads the *process* environment, which is what makes an `env` source
-/// mean anything — so a test that exercises one has to touch it. Restored on drop
-/// so a failure does not leak into another test.
-struct EnvVar(&'static str);
+/// mean anything — so a test that exercises one has to touch it. Restored to
+/// its previous value on drop, so a failure does not leak into another test and
+/// a variable the runner itself sets (`CI`, `GITHUB_ACTIONS` on GitHub) is put
+/// back.
+struct EnvVar(&'static str, Option<std::ffi::OsString>);
 
 impl EnvVar {
     fn set(name: &'static str, value: &str) -> Self {
-        // SAFETY: these tests run on their own variables, and each guard restores
-        // its own on drop.
+        let was = std::env::var_os(name);
+        // SAFETY: these tests run on their own variables, or hold the lock that
+        // serialises a shared one, and each guard restores its own on drop.
         unsafe { std::env::set_var(name, value) };
-        Self(name)
+        Self(name, was)
+    }
+
+    fn unset(name: &'static str) -> Self {
+        let was = std::env::var_os(name);
+        // SAFETY: see `set`.
+        unsafe { std::env::remove_var(name) };
+        Self(name, was)
     }
 }
 
 impl Drop for EnvVar {
     fn drop(&mut self) {
-        // SAFETY: see `set`.
-        unsafe { std::env::remove_var(self.0) };
+        match &self.1 {
+            // SAFETY: see `set`.
+            Some(v) => unsafe { std::env::set_var(self.0, v) },
+            // SAFETY: see `set`.
+            None => unsafe { std::env::remove_var(self.0) },
+        }
     }
 }
+
+/// Held by every test that sets or reads `CI` or `GITHUB_ACTIONS`, which
+/// GitHub sets on its runners: on threads of one process, one test's value
+/// would be another's.
+static CI_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Held by every test that sets the `generic` OIDC provider's variables. The
 /// provider reads `HEPH_OIDC_TOKEN` before `HEPH_OIDC_TOKEN_FILE`, so two such
@@ -478,6 +497,10 @@ target(name = "b", driver = "auth.credential",
 #[tokio::test]
 async fn the_first_applicable_source_wins_and_its_material_reaches_the_target() -> anyhow::Result<()>
 {
+    // The oidc source applies wherever `GITHUB_ACTIONS` is true and another
+    // test has pointed the job's token endpoint at its own server.
+    let _ci = CI_JOB.lock().await;
+    let _gha = EnvVar::unset("GITHUB_ACTIONS");
     let _guard = EnvVar::set("HEPH_E2E_CRED_TOKEN", "sekrit-token-value");
     let ws = Workspace::new();
     ws.write_build_file(
@@ -511,6 +534,9 @@ target(
 /// walk, with the fix attached to the line that failed.
 #[tokio::test]
 async fn a_chain_that_applies_nowhere_prints_the_walk_and_the_fix() -> anyhow::Result<()> {
+    // Its oidc source's `when` reads `GITHUB_ACTIONS`, which another test
+    // sets.
+    let _ci = CI_JOB.lock().await;
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
@@ -1079,6 +1105,107 @@ async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Res
     Ok(())
 }
 
+/// A bare `heph.auth.oidc(audience = …)` uses the one identity-token
+/// provider available here: with only `HEPH_OIDC_TOKEN` set (and the Actions
+/// variables explicitly unset, since GitHub's runners may set them), that is
+/// `generic`, although the `gh` plugin is configured.
+#[tokio::test]
+async fn a_bare_oidc_uses_the_one_available_provider() -> anyhow::Result<()> {
+    let _oidc = GENERIC_OIDC.lock().await;
+    let _job_env = ACTIONS_JOB.lock().await;
+    let _env = [
+        EnvVar::set("HEPH_OIDC_TOKEN", "jwt-from-the-environment"),
+        EnvVar::unset("HEPH_OIDC_TOKEN_FILE"),
+        EnvVar::unset("ACTIONS_ID_TOKEN_REQUEST_URL"),
+        EnvVar::unset("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+    ];
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc(audience = "sts.amazonaws.com")],
+       present = {"env": {"TOK": "${id_token}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:a").await?),
+        "jwt-from-the-environment"
+    );
+    Ok(())
+}
+
+/// With both `generic` and `github_actions` available, a bare
+/// `heph.auth.oidc(…)` picks neither: the walk records why on that source,
+/// naming both and how to choose, and stops there rather than fall through
+/// to the source below it, which would apply.
+#[tokio::test]
+async fn a_bare_oidc_with_several_providers_available_is_refused_naming_them() -> anyhow::Result<()>
+{
+    let _oidc = GENERIC_OIDC.lock().await;
+    let _job_env = ACTIONS_JOB.lock().await;
+    let _actions = actions_job(1);
+    let _env = [
+        EnvVar::set("HEPH_OIDC_TOKEN", "jwt-from-the-environment"),
+        EnvVar::set("HEPH_E2E_BARE_OIDC_FALLBACK", "fallback"),
+    ];
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [
+           heph.auth.oidc(audience = "sts.amazonaws.com",
+                          present = {"env": {"T": "${id_token}"}}),
+           heph.auth.env(["HEPH_E2E_BARE_OIDC_FALLBACK"]),
+       ],
+       present = {"env": {"T": "${heph_e2e_bare_oidc_fallback}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", out = [], cache = False,
+       credentials = ["//auth:t"])"#,
+    );
+    let rs = ws.engine.new_state();
+    let addr = heph::htaddr::parse_addr("//app:a")?;
+    let run = ws
+        .engine
+        .clone()
+        .result_addr(
+            rs.clone(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await;
+    assert!(run.is_err(), "no provider may be picked");
+    let failures = rs.take_failures();
+    let failure = failures.first().context("a recorded failure")?;
+    let walk = failure
+        .record
+        .credential_walk
+        .as_ref()
+        .with_context(|| format!("a typed walk: {:?}", failure.record))?;
+    assert!(walk.sources.iter().all(|s| !s.chosen), "{walk:?}");
+    let oidc = &walk.sources[0];
+    assert_eq!(oidc.source, "oidc(detect: generic, github_actions)");
+    let reason = oidc.skipped.as_deref().unwrap_or_default();
+    for want in [
+        "several identity-token providers are available here (`generic`, `github_actions`)",
+        "name one, as in `heph.auth.oidc(\"generic\", …)`, or `\"github_actions\"` in its place",
+    ] {
+        assert!(reason.contains(want), "{want:?} missing from: {reason}");
+    }
+    let lower = walk.sources[1].skipped.as_deref().unwrap_or_default();
+    assert!(
+        lower.starts_with("not reached: an earlier source could not choose"),
+        "{lower}"
+    );
+    Ok(())
+}
+
 /// A one-route stand-in for the GitHub Actions token endpoint: answers every
 /// request with `{"value": token}` and sends each request's head on the
 /// returned channel. The thread outlives the test, blocked on `accept`.
@@ -1390,18 +1517,24 @@ async fn id_token_with_exp_refreshes_the_web_identity_file() -> anyhow::Result<(
     Ok(())
 }
 
-/// D7: without the `gh` plugin the legacy name fails at BUILD evaluation,
-/// naming the function it is and the `.hephconfig` entry that supplies it,
-/// rather than at acquire time in CI.
-#[tokio::test]
-async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> anyhow::Result<()> {
-    // `common::Workspace` configures `gh`; this one does not.
-    let ws = htestkit::WorkspaceBuilder::new()?
+/// A workspace with the auth bundle and `bash`, and no `gh` plugin:
+/// `common::Workspace` configures `gh`.
+fn workspace_without_gh() -> anyhow::Result<htestkit::Workspace> {
+    htestkit::WorkspaceBuilder::new()?
         .with_provider(|init| common::buildfile_provider(init.root.to_path_buf(), init))
         .with_managed_driver(Box::new(
             heph::pluginexec::Driver::new_bash().with_host_path(),
         ))
-        .build()?;
+        .build()
+}
+
+/// G8: `github_actions` is an identity-token provider the `gh` plugin
+/// declares. Without the plugin, `heph.auth.oidc("github_actions")` fails at
+/// BUILD evaluation listing the providers there are and where the plugins
+/// are listed, rather than at acquire time in CI.
+#[tokio::test]
+async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> anyhow::Result<()> {
+    let ws = workspace_without_gh()?;
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
@@ -1416,12 +1549,149 @@ async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> a
     let err = expect_err(ws.run("//app:a").await, "no gh plugin");
     let msg = format!("{err:#}");
     for want in [
-        "heph.gh.actions_id_token",
-        "`gh` plugin",
-        "plugins:",
-        ".hephconfig",
+        "no configured plugin provides the identity-token provider \"github_actions\"",
+        "the providers are generic.",
+        "`heph tool plugins`",
     ] {
         assert!(msg.contains(want), "{want:?} missing from: {msg}");
+    }
+    Ok(())
+}
+
+/// `//auth:t` and `//app:a` printing what `//auth:t` presented as `T`: the
+/// first source, gated on `when`, presents `selected`; the fallback presents
+/// `$HEPH_E2E_CI_FALLBACK`.
+fn write_when_chain(ws: &htestkit::Workspace, when: &str) {
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(
+    name    = "t",
+    driver  = "auth.credential",
+    sources = [
+        heph.auth.env(["HEPH_E2E_CI_FALLBACK"], when = "{when}",
+                      present = {{"env": {{"T": "selected"}}}}),
+        heph.auth.env(["HEPH_E2E_CI_FALLBACK"]),
+    ],
+    present = {{"env": {{"T": "${{heph_e2e_ci_fallback}}"}}}},
+)
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+}
+
+/// What `//app:a` printed in a fresh workspace (so no acquisition carries
+/// over) whose chain's first source has `when`.
+async fn presented_under(when: &str) -> anyhow::Result<String> {
+    let ws = Workspace::new();
+    write_when_chain(&ws, when);
+    Ok(common::artifact_string(&*ws.run("//app:a").await?))
+}
+
+/// G8: `ci:github_actions` asks the detector the `gh` plugin registers,
+/// `GITHUB_ACTIONS=true` (ASCII case folded); anything else falls through
+/// to the next source.
+#[tokio::test]
+async fn ci_github_actions_asks_the_gh_plugins_detector() -> anyhow::Result<()> {
+    let _ci = CI_JOB.lock().await;
+    let _fallback = EnvVar::set("HEPH_E2E_CI_FALLBACK", "fallback");
+    // The conventional variable plays no part in `ci:<name>`.
+    let _conventional = EnvVar::set("CI", "true");
+    for (value, want) in [
+        (Some("true"), "selected"),
+        (Some("TRUE"), "selected"),
+        (Some("false"), "fallback"),
+        (Some("1"), "fallback"),
+        (None, "fallback"),
+    ] {
+        let _gha = match value {
+            Some(v) => EnvVar::set("GITHUB_ACTIONS", v),
+            None => EnvVar::unset("GITHUB_ACTIONS"),
+        };
+        assert_eq!(
+            presented_under("ci:github_actions").await?,
+            want,
+            "GITHUB_ACTIONS={value:?}"
+        );
+    }
+    Ok(())
+}
+
+/// G8: with no plugin registering it, `ci:github_actions` is refused when a
+/// consumer's def resolves the credential, before anything is probed, naming
+/// the detectors there are and where the plugins are listed — not skipped
+/// quietly in CI.
+#[tokio::test]
+async fn ci_github_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow::Result<()> {
+    let _fallback = EnvVar::set("HEPH_E2E_CI_UNREGISTERED", "x");
+    let ws = workspace_without_gh()?;
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_CI_UNREGISTERED"], when = "ci:github_actions"),
+                  heph.auth.env(["HEPH_E2E_CI_UNREGISTERED"])],
+       present = {"env": {"T": "${heph_e2e_ci_unregistered}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", out = [], cache = False,
+       credentials = ["//auth:t"])"#,
+    );
+    // The consumer's def resolves its credentials: nothing is probed yet.
+    let addr = heph::htaddr::parse_addr("//app:a")?;
+    let err = expect_err(
+        ws.engine
+            .clone()
+            .get_def(ws.engine.new_state(), &addr)
+            .await,
+        "an unregistered CI detector",
+    );
+    let msg = format!("{err:#}");
+    for want in [
+        "no registered CI detector `github_actions` (registered: none)",
+        "`heph tool plugins`",
+    ] {
+        assert!(msg.contains(want), "{want:?} missing from: {msg}");
+    }
+    Ok(())
+}
+
+/// G8: plain `ci` is the conventional `CI` — set, non-empty and not `false`
+/// in any case — or any registered detector.
+#[tokio::test]
+async fn plain_ci_follows_the_conventional_variable_or_a_detector() -> anyhow::Result<()> {
+    let _ci = CI_JOB.lock().await;
+    let _fallback = EnvVar::set("HEPH_E2E_CI_FALLBACK", "fallback");
+    for (ci, gha, want) in [
+        (Some("true"), None, "selected"),
+        (Some("1"), None, "selected"),
+        (Some("false"), None, "fallback"),
+        (Some("FALSE"), None, "fallback"),
+        (Some(""), None, "fallback"),
+        (None, None, "fallback"),
+        // gh's detector says CI where `CI` does not.
+        (None, Some("true"), "selected"),
+        (Some("false"), Some("true"), "selected"),
+    ] {
+        let _conventional = match ci {
+            Some(v) => EnvVar::set("CI", v),
+            None => EnvVar::unset("CI"),
+        };
+        let _gha = match gha {
+            Some(v) => EnvVar::set("GITHUB_ACTIONS", v),
+            None => EnvVar::unset("GITHUB_ACTIONS"),
+        };
+        assert_eq!(
+            presented_under("ci").await?,
+            want,
+            "CI={ci:?} GITHUB_ACTIONS={gha:?}"
+        );
     }
     Ok(())
 }

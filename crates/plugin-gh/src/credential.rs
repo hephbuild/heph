@@ -448,7 +448,8 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              `$ACTIONS_ID_TOKEN_REQUEST_TOKEN`, yielding `${id_token}`. Applies only \
              inside GitHub Actions; the job needs `permissions: { id-token: write }`. \
              It reads the job's environment, so its material is never written to disk. \
-             `heph.auth.oidc(\"github_actions\", …)` is this function.",
+             This plugin declares it as the `github_actions` identity-token provider, so \
+             `heph.auth.oidc(\"github_actions\", …)` calls it with the same arguments.",
             |_, args| actions_id_token(args),
         ),
         pure_fn(
@@ -518,6 +519,37 @@ mod function_tests {
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
         )
+    }
+
+    /// G8: the plugin's declaration registers `github_actions` as both a CI
+    /// detector (`GITHUB_ACTIONS=true`) and an identity-token provider, and
+    /// the provider's function is one this plugin exports, so the host's
+    /// registry takes it.
+    #[test]
+    fn github_actions_is_registered_as_a_ci_detector_and_an_id_token_provider() {
+        let decl = credential_decl();
+        assert_eq!(
+            decl.ci_detectors,
+            [CiDetector::new("github_actions", "GITHUB_ACTIONS").value("true")]
+        );
+        assert_eq!(
+            decl.id_token_providers,
+            [
+                IdTokenProvider::new("github_actions", "actions_id_token").available_when(
+                    Availability::env(&[
+                        "ACTIONS_ID_TOKEN_REQUEST_URL",
+                        "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+                    ])
+                )
+            ]
+        );
+        let mut reg = hplugin::function::FunctionRegistry::default();
+        reg.insert_with("gh", functions("gh"), &decl.id_token_providers)
+            .expect("the provider's function is exported");
+        assert_eq!(
+            reg.id_token_provider("github_actions"),
+            Some(("gh", "actions_id_token"))
+        );
     }
 
     #[test]

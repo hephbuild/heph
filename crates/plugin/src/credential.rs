@@ -1758,6 +1758,89 @@ mod tests {
         assert_eq!(names, ["a_kind", "pair"]);
     }
 
+    fn detecting(detectors: Vec<CiDetector>) -> PluginCredentialDecl {
+        PluginCredentialDecl {
+            ci_detectors: detectors,
+            ..PluginCredentialDecl::default()
+        }
+    }
+
+    fn plugins(decls: &[(&str, &PluginCredentialDecl)]) -> anyhow::Result<Reservations> {
+        let mut r = Reservations::default();
+        for (plugin, decl) in decls {
+            r.add_plugin(plugin, decl)?;
+        }
+        Ok(r)
+    }
+
+    /// G8: a CI detector has one owning plugin, a name `when = "ci:<name>"`
+    /// can spell, and a variable; the registered ones are listed by name. A
+    /// plugin declares them with no presenter.
+    #[test]
+    fn a_ci_detector_has_one_owner_and_a_usable_name() {
+        let a = detecting(vec![CiDetector::new("zeta_ci", "ZETA").value("true")]);
+        let e = err_text(plugins(&[
+            ("a", &a),
+            ("b", &detecting(vec![CiDetector::new("zeta_ci", "OTHER")])),
+        ]));
+        assert!(
+            e.contains(
+                "plugin `b` declares the CI detector `zeta_ci`, which plugin `a` already declares"
+            ),
+            "{e}"
+        );
+        let twice = detecting(vec![
+            CiDetector::new("zeta_ci", "ZETA"),
+            CiDetector::new("zeta_ci", "ZETA"),
+        ]);
+        let e = err_text(plugins(&[("a", &twice)]));
+        assert!(e.contains("which plugin `a` already declares"), "{e}");
+        for bad in [
+            CiDetector::new("", "X"),
+            CiDetector::new("a:b", "X"),
+            CiDetector::new("a_ci", ""),
+        ] {
+            let e = err_text(plugins(&[("x", &detecting(vec![bad.clone()]))]));
+            assert!(
+                e.contains("needs a name without `:` and a variable"),
+                "{bad:?}: {e}"
+            );
+        }
+        let r = plugins(&[
+            ("a", &a),
+            ("b", &detecting(vec![CiDetector::new("alpha_ci", "ALPHA")])),
+        ])
+        .expect("disjoint");
+        let names: Vec<&str> = r.ci_detectors().iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["alpha_ci", "zeta_ci"]);
+    }
+
+    /// G8: a detector with a value matches it with ASCII case folded; one
+    /// without matches any non-empty value.
+    #[test]
+    fn a_ci_detector_reads_its_variable() {
+        let env = |v: Option<&'static str>| move |_: &str| v.map(str::to_string);
+        let valued = CiDetector::new("x", "X").value("true");
+        for (v, want) in [
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some("1"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(valued.detects(&env(v)), want, "valued, {v:?}");
+        }
+        let any = CiDetector::new("x", "X");
+        for (v, want) in [
+            (Some("1"), true),
+            (Some("false"), true),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(any.detects(&env(v)), want, "any, {v:?}");
+        }
+    }
+
     struct Panics;
 
     impl CredentialPresenter for Panics {

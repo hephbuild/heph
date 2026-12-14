@@ -874,6 +874,96 @@ mod tests {
         assert!(format!("{err:#}").contains("twice"), "{err:#}");
     }
 
+    /// G8: an identity-token provider names one of its plugin's own
+    /// functions and has one owner. A refused insert leaves neither the
+    /// functions nor the providers behind.
+    #[test]
+    fn an_id_token_provider_is_refused_unless_its_plugin_exports_it_once() {
+        use crate::credential::IdTokenProvider;
+        let mut reg = FunctionRegistry::default();
+        let refused = |reg: &mut FunctionRegistry, plugin: &str, ps: &[IdTokenProvider]| {
+            let err = reg
+                .insert_with(plugin, vec![def("mint", "t")], ps)
+                .expect_err("refused");
+            assert!(reg.get(plugin, "mint").is_none(), "nothing was inserted");
+            format!("{err:#}")
+        };
+        let msg = refused(&mut reg, "a", &[IdTokenProvider::new("x_ci", "other")]);
+        assert!(
+            msg.contains("provider `x_ci` as its function \"other\", which it does not export"),
+            "{msg}"
+        );
+        let msg = refused(&mut reg, "a", &[IdTokenProvider::new("", "mint")]);
+        assert!(msg.contains("with no name"), "{msg}");
+        let twice = [
+            IdTokenProvider::new("x_ci", "mint"),
+            IdTokenProvider::new("x_ci", "mint"),
+        ];
+        let msg = refused(&mut reg, "a", &twice);
+        assert!(msg.contains("provider `x_ci` twice"), "{msg}");
+        // An availability rule is checked where the plugin registers.
+        use crate::credential::{Availability, FileCheck};
+        for (rule, want) in [
+            (
+                Availability::default(),
+                "needs at least one variable or file",
+            ),
+            (Availability::env(&[""]), "invalid variable \"\""),
+            (Availability::env(&["A=B"]), "invalid variable \"A=B\""),
+            (Availability::env(&["A\0"]), "invalid variable"),
+            (
+                Availability {
+                    env: vec![],
+                    files: vec![FileCheck::Path("rel/token".to_string())],
+                },
+                "path \"rel/token\" is not absolute",
+            ),
+            (
+                Availability {
+                    env: vec![],
+                    files: vec![FileCheck::Env(String::new())],
+                },
+                "invalid variable \"\"",
+            ),
+        ] {
+            let p = IdTokenProvider::new("x_ci", "mint").available_when(rule);
+            let msg = refused(&mut reg, "a", &[p]);
+            assert!(
+                msg.contains("identity-token provider `x_ci`") && msg.contains(want),
+                "{want}: {msg}"
+            );
+        }
+        assert_eq!(reg.id_token_providers().count(), 0);
+
+        reg.insert_with("a", vec![def("mint", "t")], &twice[..1])
+            .expect("insert");
+        assert_eq!(reg.id_token_provider("x_ci"), Some(("a", "mint")));
+        let msg = refused(&mut reg, "b", &twice[..1]);
+        assert!(
+            msg.contains("provider `x_ci`, which plugin \"a\" already provides"),
+            "{msg}"
+        );
+        assert_eq!(reg.id_token_providers().collect::<Vec<_>>(), ["x_ci"]);
+
+        // The registry keeps the whole declaration, availability included.
+        let rule = Availability::env(&["X_TOKEN"]);
+        reg.insert_with(
+            "c",
+            vec![def("mint", "t")],
+            &[IdTokenProvider::new("c_ci", "mint").available_when(rule.clone())],
+        )
+        .expect("insert");
+        let decls: Vec<_> = reg
+            .id_token_provider_decls()
+            .map(|(plugin, d)| (plugin, d.name.as_str(), d.available.clone()))
+            .collect();
+        assert_eq!(
+            decls,
+            [("c", "c_ci", vec![rule]), ("a", "x_ci", vec![])],
+            "sorted by provider name"
+        );
+    }
+
     /// The registry resolves by `(plugin, fn)`, and a miss names what exists.
     #[test]
     fn resolve_names_what_exists() {
