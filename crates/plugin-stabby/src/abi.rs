@@ -581,6 +581,11 @@ pub struct PluginComponents {
     /// Credential presenters the plugin exports (since 0.25.0). The host
     /// holds each to the declaration it reads at load, as it does a builtin.
     pub presenters: SVec<NamedPresenter>,
+    /// What the plugin declares about credentials as a whole, presenters or
+    /// not: serde-JSON of a `hplugin::credential::PluginCredentialDecl` (CI
+    /// detectors, identity-token providers), empty bytes for none (since
+    /// 0.25.0). Undecodable bytes fail the plugin's load.
+    pub credential_decl: SVec<u8>,
     /// Credential source kinds the plugin exports (since 0.25.0).
     pub sources: SVec<NamedSource>,
     pub meta: SVec<u8>,

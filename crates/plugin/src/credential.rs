@@ -445,6 +445,214 @@ pub fn helper_union<'a>(
     ParamType::union(names.chain(dicts).chain([any_helper()]).collect())
 }
 
+/// What a plugin declares about credentials as a whole, beside any presenter
+/// it has: a plugin with no presenter may declare these. The host reads it
+/// once, at registration, and refuses a clash with any registered plugin's,
+/// whichever registered first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCredentialDecl {
+    /// The CI systems the plugin recognizes, each the `<name>` of a source's
+    /// `when = "ci:<name>"`: each name once across every registered plugin.
+    #[serde(default)]
+    pub ci_detectors: Vec<CiDetector>,
+    /// The identity-token providers the plugin's functions mint for, by the
+    /// name a source-constructing function takes (the auth plugin's
+    /// `oidc("<name>")`, for example): each name once across every
+    /// registered plugin, and each function one the plugin registers.
+    #[serde(default)]
+    pub id_token_providers: Vec<IdTokenProvider>,
+}
+
+impl PluginCredentialDecl {
+    /// Whether it declares nothing.
+    pub fn is_empty(&self) -> bool {
+        self.ci_detectors.is_empty() && self.id_token_providers.is_empty()
+    }
+}
+
+/// A CI system a plugin recognizes by one environment variable the system
+/// sets on every job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiDetector {
+    /// The name `when = "ci:<name>"` uses.
+    pub name: String,
+    /// The variable the system sets.
+    pub env: String,
+    /// The value it holds, compared with ASCII case folded; `None` accepts
+    /// any non-empty value.
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+impl CiDetector {
+    /// A detector matching any non-empty `env`.
+    pub fn new(name: &str, env: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            env: env.to_string(),
+            value: None,
+        }
+    }
+
+    /// Match only when `env` holds `value`.
+    #[must_use]
+    pub fn value(mut self, value: &str) -> Self {
+        self.value = Some(value.to_string());
+        self
+    }
+
+    /// Whether this job runs in the system, reading the host environment
+    /// through `env` (the context the caller was handed).
+    pub fn detects(&self, env: &dyn Fn(&str) -> Option<String>) -> bool {
+        env(&self.env).is_some_and(|v| match &self.value {
+            Some(want) => v.eq_ignore_ascii_case(want),
+            None => !v.is_empty(),
+        })
+    }
+}
+
+/// An identity-token provider: `name` is minted by `function`, a function
+/// of the declaring plugin, called with the source constructor's arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdTokenProvider {
+    pub name: String,
+    /// The local name of the plugin function, `heph.<plugin>.<function>`.
+    pub function: String,
+    /// When a source constructor that names no provider may pick this one:
+    /// any rule that holds on the host makes it available. Empty, it is
+    /// used only when named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available: Vec<Availability>,
+}
+
+impl IdTokenProvider {
+    pub fn new(name: &str, function: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            function: function.to_string(),
+            available: Vec::new(),
+        }
+    }
+
+    /// Add one rule under which the provider is available.
+    #[must_use]
+    pub fn available_when(mut self, rule: Availability) -> Self {
+        self.available.push(rule);
+        self
+    }
+}
+
+/// One rule under which an identity-token provider is available on a host:
+/// every variable in `env` is set non-empty and every check in `files`
+/// passes. A rule checks nothing else, and reads only what it names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Availability {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileCheck>,
+}
+
+/// A file an [`Availability`] rule needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileCheck {
+    /// This absolute path exists.
+    Path(String),
+    /// This variable is set and names a path that exists.
+    Env(String),
+}
+
+impl Availability {
+    /// A rule that holds when every one of `names` is set.
+    pub fn env(names: &[&str]) -> Self {
+        Self {
+            env: names.iter().map(|n| (*n).to_string()).collect(),
+            files: Vec::new(),
+        }
+    }
+
+    /// Whether the rule holds, reading variables through `env` (empty is
+    /// unset, as the caller's reader decides) and paths through `exists`.
+    pub fn holds(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        exists: &dyn Fn(&std::path::Path) -> bool,
+    ) -> bool {
+        self.env
+            .iter()
+            .all(|n| env(n).is_some_and(|v| !v.is_empty()))
+            && self.files.iter().all(|f| match f {
+                FileCheck::Path(p) => exists(std::path::Path::new(p)),
+                FileCheck::Env(n) => env(n)
+                    .filter(|v| !v.is_empty())
+                    .is_some_and(|p| exists(std::path::Path::new(&p))),
+            })
+    }
+
+    /// What the rule needs, for a human: "`A` and `B` set".
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::with_capacity(2 + self.files.len());
+        if !self.env.is_empty() {
+            let names: Vec<String> = self.env.iter().map(|n| format!("`{n}`")).collect();
+            parts.push(format!("{} set", names.join(" and ")));
+        }
+        for f in &self.files {
+            parts.push(match f {
+                FileCheck::Path(p) => format!("`{p}` exists"),
+                FileCheck::Env(n) => format!("`{n}` names a file that exists"),
+            });
+        }
+        parts.join(" and ")
+    }
+
+    /// Refuse a rule that could never be read as written: one that needs
+    /// nothing (it would always hold), a variable name no environment can
+    /// hold, or a relative path (relative to nothing the host fixes).
+    pub fn check(&self) -> anyhow::Result<()> {
+        if self.env.is_empty() && self.files.is_empty() {
+            anyhow::bail!("an availability rule needs at least one variable or file");
+        }
+        let var = |n: &str| -> anyhow::Result<()> {
+            if n.is_empty() || n.contains('=') || n.contains('\0') {
+                anyhow::bail!("an availability rule names the invalid variable {n:?}");
+            }
+            Ok(())
+        };
+        for n in &self.env {
+            var(n)?;
+        }
+        for f in &self.files {
+            match f {
+                FileCheck::Env(n) => var(n)?,
+                FileCheck::Path(p) if !std::path::Path::new(p).is_absolute() => {
+                    anyhow::bail!("an availability rule's path {p:?} is not absolute")
+                }
+                FileCheck::Path(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether any of `rules` holds ([`Availability::holds`]).
+pub fn any_available(
+    rules: &[Availability],
+    env: &dyn Fn(&str) -> Option<String>,
+    exists: &dyn Fn(&std::path::Path) -> bool,
+) -> bool {
+    rules.iter().any(|r| r.holds(env, exists))
+}
+
+/// What any of `rules` needs, for a human: "`A` set, or `B` set".
+pub fn describe_availability(rules: &[Availability]) -> String {
+    rules
+        .iter()
+        .map(Availability::describe)
+        .collect::<Vec<_>>()
+        .join(", or ")
+}
+
 /// A key a presentation claims of its presenter on a consumer: two
 /// credentials of one consumer may not claim one key of one presenter. The
 /// host compares keys and nothing else; the presenter says what a clash
@@ -703,14 +911,17 @@ pub fn is_reserved_env_name(name: &str) -> bool {
 /// declared it: the union of every declaration's
 /// [`content_selectors`](PresenterDecl::content_selectors),
 /// [`env_prefixes`](PresenterDecl::env_prefixes),
-/// [`owned_names`](PresenterDecl::owned_names) and
-/// [`kinds`](PresenterDecl::kinds).
+/// [`owned_names`](PresenterDecl::owned_names),
+/// [`kinds`](PresenterDecl::kinds), and every plugin's
+/// [`ci_detectors`](PluginCredentialDecl::ci_detectors). Identity-token
+/// providers name plugin functions, so the function registry holds them
+/// ([`FunctionRegistry::id_token_provider`](crate::function::FunctionRegistry::id_token_provider)).
 ///
 /// Every check of a declaration or a render is against the whole set, so a
 /// reservation binds a presenter registered before the one that declared it
 /// as much as one registered after: the outcome does not depend on the order
 /// plugins load in.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reservations {
     /// Uppercased → as declared.
     selectors: BTreeMap<String, String>,
@@ -722,6 +933,10 @@ pub struct Reservations {
     kinds: Vec<source::MaterialKindDecl>,
     /// Kind name → the component that declared it.
     kind_owners: BTreeMap<String, String>,
+    /// Every CI detector, sorted by name.
+    ci_detectors: Vec<CiDetector>,
+    /// CI detector name → the plugin that declared it.
+    ci_detector_owners: BTreeMap<String, String>,
 }
 
 impl Reservations {
@@ -819,9 +1034,42 @@ impl Reservations {
         Ok(())
     }
 
+    /// Add what `plugin` declares as a whole. A CI detector another plugin
+    /// declares, or this one twice, is refused. Callers add to a copy and
+    /// keep it only on success: an error leaves this half-added.
+    pub fn add_plugin(&mut self, plugin: &str, decl: &PluginCredentialDecl) -> anyhow::Result<()> {
+        for d in &decl.ci_detectors {
+            if d.name.is_empty() || d.name.contains(':') || d.env.is_empty() {
+                anyhow::bail!(
+                    "plugin `{plugin}` declares the CI detector {:?} on {:?}: a detector needs a \
+                     name without `:` and a variable",
+                    d.name,
+                    d.env
+                );
+            }
+            if let Some(owner) = self.ci_detector_owners.get(&d.name) {
+                anyhow::bail!(
+                    "plugin `{plugin}` declares the CI detector `{}`, which plugin `{owner}` \
+                     already declares",
+                    d.name
+                );
+            }
+            self.ci_detector_owners
+                .insert(d.name.clone(), plugin.to_string());
+            let at = self.ci_detectors.partition_point(|c| c.name < d.name);
+            self.ci_detectors.insert(at, d.clone());
+        }
+        Ok(())
+    }
+
     /// Every registered material kind, sorted by name.
     pub fn kinds(&self) -> &[source::MaterialKindDecl] {
         &self.kinds
+    }
+
+    /// Every registered CI detector, sorted by name.
+    pub fn ci_detectors(&self) -> &[CiDetector] {
+        &self.ci_detectors
     }
 
     /// The content selector `name` is, as declared, compared with ASCII case
@@ -1724,5 +1972,71 @@ mod tests {
     fn an_unknown_expiry_note_fails_the_decode() {
         let entry = r#"{"fields":{},"files":{},"expires_at":1,"expiry_note":"from_the_future"}"#;
         assert!(serde_json::from_str::<Material>(entry).is_err());
+    }
+
+    /// A rule holds when every variable is set non-empty and every file
+    /// check passes; a provider is available when any rule holds.
+    #[test]
+    fn availability_is_all_of_a_rule_and_any_of_the_rules() {
+        let vars: BTreeMap<&str, &str> = [
+            ("A", "1"),
+            ("B", "2"),
+            ("EMPTY", ""),
+            ("FILE", "/present"),
+            ("GONE", "/absent"),
+        ]
+        .into();
+        let env = |n: &str| vars.get(n).map(|v| (*v).to_string());
+        let exists = |p: &std::path::Path| p == std::path::Path::new("/present");
+        let holds = |r: &Availability| r.holds(&env, &exists);
+
+        assert!(holds(&Availability::env(&["A", "B"])));
+        assert!(!holds(&Availability::env(&["A", "C"])), "all of a rule");
+        assert!(!holds(&Availability::env(&["EMPTY"])), "empty is unset");
+        let file = |f: FileCheck| Availability {
+            env: vec![],
+            files: vec![f],
+        };
+        assert!(holds(&file(FileCheck::Path("/present".into()))));
+        assert!(!holds(&file(FileCheck::Path("/absent".into()))));
+        assert!(holds(&file(FileCheck::Env("FILE".into()))));
+        assert!(
+            !holds(&file(FileCheck::Env("GONE".into()))),
+            "names a missing file"
+        );
+        assert!(!holds(&file(FileCheck::Env("C".into()))), "unset");
+        assert!(!holds(&file(FileCheck::Env("EMPTY".into()))), "empty");
+
+        let rules = [Availability::env(&["C"]), Availability::env(&["A"])];
+        assert!(any_available(&rules, &env, &exists), "any of the rules");
+        assert!(!any_available(&rules[..1], &env, &exists));
+        assert!(!any_available(&[], &env, &exists), "no rule: by name only");
+
+        let both = Availability {
+            env: vec!["A".into(), "B".into()],
+            files: vec![FileCheck::Path("/p".into()), FileCheck::Env("F".into())],
+        };
+        assert_eq!(
+            describe_availability(&[both, Availability::env(&["C"])]),
+            "`A` and `B` set and `/p` exists and `F` names a file that exists, or `C` set"
+        );
+    }
+
+    /// A declaration written before availability existed decodes with none,
+    /// and one with none encodes as it did.
+    #[test]
+    fn an_id_token_provider_without_availability_keeps_its_old_json() {
+        let old = r#"{"name":"x_ci","function":"mint"}"#;
+        let p: IdTokenProvider = serde_json::from_str(old).expect("decode");
+        assert_eq!(p, IdTokenProvider::new("x_ci", "mint"));
+        assert_eq!(serde_json::to_string(&p).expect("encode"), old);
+        let with = p.available_when(Availability {
+            env: vec!["A".into()],
+            files: vec![FileCheck::Env("F".into())],
+        });
+        assert_eq!(
+            serde_json::to_string(&with).expect("encode"),
+            r#"{"name":"x_ci","function":"mint","available":[{"env":["A"],"files":[{"env":"F"}]}]}"#
+        );
     }
 }

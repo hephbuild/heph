@@ -25,9 +25,18 @@ fn test_engine() -> (Engine, tempfile::TempDir) {
         (hplugin_k8s::PLUGIN, hplugin_k8s::presenters()),
         ("oci", hplugin_oci::pluginoci::credential::presenters()),
     ] {
+        // gh's presenter declares an identity-token provider naming one of
+        // its functions, so its functions register with it (G8).
+        let functions = if plugin == "gh" {
+            hplugin_gh::credential::functions(plugin)
+        } else {
+            Vec::new()
+        };
         engine
             .register_plugin(plugin, |_| {
-                Ok(PluginParts::default().with_presenters(presenters))
+                Ok(PluginParts::default()
+                    .with_presenters(presenters)
+                    .with_functions(functions))
             })
             .expect("register a presenter plugin");
     }

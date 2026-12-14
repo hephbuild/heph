@@ -47,6 +47,7 @@ fn cred(name: &str, present: Presentation) -> ResolvedCredential {
                 credentials: vec![],
                 present: None,
                 hint: None,
+                detected: None,
             }],
             present: Some(present),
             ttl: None,

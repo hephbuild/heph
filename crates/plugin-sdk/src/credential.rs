@@ -18,11 +18,13 @@
 //! nothing and reads no environment of its own.
 
 use crate::seam_panic;
+use anyhow::Context as _;
 use hplugin::credential::source::{
     CommandOutput, CommandRequest, CredentialSource, MaterialKindDecl, SourceContext,
 };
 use hplugin::credential::{
-    CheckRequest, CredentialPresenter, MergeRequest, PresentRequest, RespondRequest,
+    CheckRequest, CredentialPresenter, MergeRequest, PluginCredentialDecl, PresentRequest,
+    RespondRequest,
 };
 use hplugin_stabby::abi::{
     CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND,
@@ -53,6 +55,17 @@ fn reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
 
 fn decode<T: DeserializeOwned>(req: &[u8], what: &str) -> anyhow::Result<T> {
     serde_json::from_slice(req).map_err(|e| anyhow::anyhow!("decoding {what}'s request: {e}"))
+}
+
+/// What the plugin declares about credentials as a whole, as
+/// `PluginComponents.credential_decl` carries it. A plugin with no presenter
+/// may declare CI detectors and identity-token providers too.
+pub fn encode_credential_decl(decl: &PluginCredentialDecl) -> anyhow::Result<SVec<u8>> {
+    if decl.is_empty() {
+        return Ok(SVec::new());
+    }
+    let bytes = serde_json::to_vec(decl).context("encoding the plugin's credential declaration")?;
+    Ok(bytes.into_iter().collect())
 }
 
 /// The plugin's presenters, each under the local name it reports.
@@ -292,7 +305,6 @@ mod tests {
     //! same call made directly. The host end's own cases (a lookup inside its
     //! poll, a context kept past its call) are tested in `hplugin_stabby`.
     use super::*;
-    use anyhow::Context as _;
     use hplugin::credential::source::{Acquired, ProbeOutcome, Yield};
     use hplugin::credential::{
         AcceptedField, Claim, ConfigSection, EnvName, HelperCall, Material, MergePart, Merged,

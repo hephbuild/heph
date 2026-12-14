@@ -16,6 +16,7 @@
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
 use hplugin::credential::source::{FieldMap, FieldRef, MaterialKindDecl};
+use hplugin::credential::{Availability, CiDetector, FileCheck};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -283,9 +284,10 @@ fn field_map(v: &Value, what: &str) -> anyhow::Result<FieldMap> {
 /// nobody can audit.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum When {
-    /// Any CI provider heph can detect.
+    /// A CI job: the conventional `CI` variable says so, or a registered CI
+    /// detector matches.
     Ci,
-    /// One named CI provider (`ci:gitlab_ci`).
+    /// One CI system a registered detector recognizes (`ci:<name>`).
     CiProvider(String),
     /// A terminal is attached, so a human could answer a prompt.
     Interactive,
@@ -321,16 +323,26 @@ impl When {
     }
 
     /// `Some(reason)` when this `when` does not hold here, reading the host
-    /// environment through `env` (empty is unset).
-    pub fn unmet(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    /// environment through `env` (empty is unset) and recognizing CI systems
+    /// through the registered `detectors`.
+    pub fn unmet(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        detectors: &[CiDetector],
+    ) -> Option<String> {
         match self {
-            When::Ci => (detected_ci_provider(env).is_none())
-                .then(|| "not running in a CI provider heph recognizes".to_string()),
+            When::Ci => {
+                (!conventional_ci(env) && !detectors.iter().any(|d| d.detects(env))).then(|| {
+                    format!("not a CI job: `{CI_ENV}` is unset or false and no CI detector matches")
+                })
+            }
             When::CiProvider(p) => {
-                let got = detected_ci_provider(env);
-                (got != Some(p.as_str())).then(|| match got {
-                    Some(other) => format!("running in {other}, not {p}"),
-                    None => format!("not running in {p}"),
+                let Some(d) = detectors.iter().find(|d| d.name == *p) else {
+                    return Some(unknown_ci_detector(p, detectors));
+                };
+                (!d.detects(env)).then(|| match &d.value {
+                    Some(v) => format!("not running in {p}: `{}` is not {v:?}", d.env),
+                    None => format!("not running in {p}: `{}` is unset", d.env),
                 })
             }
             When::Interactive => (!std::io::IsTerminal::is_terminal(&std::io::stderr()))
@@ -358,24 +370,39 @@ impl When {
     }
 }
 
-/// Which CI provider a `when` names, and how heph recognizes it.
-///
-/// Detection is by the provider's own marker variable, never by a generic `CI`
-/// alone: `CI=true` is set by a dozen things including a developer's shell
-/// profile, and picking a source on it would be exactly the kind of accidental
-/// identity selection the chain exists to prevent.
-pub fn detected_ci_provider(env: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
-    const MARKERS: &[(&str, &str)] = &[
-        ("github_actions", "GITHUB_ACTIONS"),
-        ("gitlab_ci", "GITLAB_CI"),
-        ("buildkite", "BUILDKITE"),
-        ("circleci", "CIRCLECI"),
-        ("jenkins", "JENKINS_URL"),
-    ];
-    MARKERS
-        .iter()
-        .find(|(_, marker)| env(marker).is_some_and(|v| !v.is_empty()))
-        .map(|(name, _)| *name)
+/// The variable CI systems conventionally set on every job.
+pub const CI_ENV: &str = "CI";
+
+/// Whether the conventional [`CI_ENV`] says this is a CI job: set, non-empty
+/// and not `false` (ASCII case folded). Which system it is, the core does not
+/// know: `ci:<name>` asks a CI detector a plugin registered.
+pub fn conventional_ci(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    env(CI_ENV).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("false"))
+}
+
+/// `ci:<name>` names no registered CI detector.
+fn unknown_ci_detector(name: &str, detectors: &[CiDetector]) -> String {
+    let known: Vec<&str> = detectors.iter().map(|d| d.name.as_str()).collect();
+    let known = if known.is_empty() {
+        "none".to_string()
+    } else {
+        known.join(", ")
+    };
+    format!(
+        "no registered CI detector `{name}` (registered: {known}); a plugin registers one, and \
+         `heph tool plugins` lists the configured plugins"
+    )
+}
+
+/// The parse-time check of a `when`: a `ci:<name>` must name a registered
+/// detector.
+pub fn check_when(when: &When, detectors: &[CiDetector]) -> anyhow::Result<()> {
+    if let When::CiProvider(p) = when
+        && !detectors.iter().any(|d| d.name == *p)
+    {
+        anyhow::bail!("`when = \"ci:{p}\"`: {}", unknown_ci_detector(p, detectors));
+    }
+    Ok(())
 }
 
 /// One way to obtain material.
@@ -480,6 +507,11 @@ pub enum SourceKind {
     },
     /// A CI provider's OIDC endpoint. Yields `${id_token}`.
     Oidc { provider: String, audience: String },
+    /// A bare `heph.auth.oidc(...)`: the one candidate available on the
+    /// host is the source ([`SourceDecl::detect`], at fetch). None, or
+    /// several, and it is a skip ([`SourceDecl::undetected`]); it is never
+    /// probed or acquired itself.
+    Detect { candidates: Vec<Candidate> },
     /// One `GET` whose response is the credential, read as [`SourceKind::Exec`]
     /// reads stdout: a cloud metadata server, a local token endpoint.
     ///
@@ -716,8 +748,12 @@ impl InlineKind {
 pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The `provider` spellings an `oidc` source accepts; the parser checks against
-/// this list. GitHub Actions' minting is the `gh` plugin's (D7, I16).
+/// this list. Every other provider is a plugin's function (G8).
 pub(crate) const OIDC_PROVIDERS: &[&str] = &["generic"];
+
+/// The `provider` of the source a bare `heph.auth.oidc(...)` returns: it
+/// carries `candidates` and picks one at fetch ([`SourceKind::Detect`]).
+pub(crate) const OIDC_DETECT: &str = "detect";
 
 impl SourceKind {
     pub fn kind_name(&self) -> &'static str {
@@ -726,7 +762,7 @@ impl SourceKind {
             Self::File { .. } => "file",
             Self::Exec { .. } => "exec",
             Self::Passthrough { .. } => "passthrough",
-            Self::Oidc { .. } => "oidc",
+            Self::Oidc { .. } | Self::Detect { .. } => "oidc",
             Self::Http { .. } => "http",
             Self::Socket { .. } => "socket",
             Self::Target { .. } => "target",
@@ -751,9 +787,134 @@ pub struct SourceDecl {
     pub present: Option<Presentation>,
     /// Shown when this source's probe fails. Every kind ships a default.
     pub hint: Option<String>,
+    /// The identity-token provider this source was picked as, when it is a
+    /// [`SourceKind::Detect`]'s one available candidate
+    /// ([`SourceDecl::detect`]). Shown in the label; never serialized, so
+    /// the resolution key is the named source's.
+    #[serde(skip)]
+    pub detected: Option<String>,
+}
+
+/// One identity-token provider a [`SourceKind::Detect`] may pick: the source
+/// naming it would have been, and when the host makes it available.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Candidate {
+    pub provider: String,
+    pub available: Vec<Availability>,
+    pub source: SourceDecl,
+}
+
+/// Why a [`SourceKind::Detect`] picked no candidate on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undetected {
+    pub reason: String,
+    /// Several were available: the walk stops here rather than fall through
+    /// to a lower source, since the author's chain meant this one.
+    pub ambiguous: bool,
 }
 
 impl SourceDecl {
+    /// The sources this entry may stand for: itself, or each candidate of a
+    /// [`SourceKind::Detect`]. What the static checks hold every one of.
+    pub fn alternatives(&self) -> impl Iterator<Item = &SourceDecl> {
+        let (one, many) = match &self.kind {
+            SourceKind::Detect { candidates } => (None, candidates.as_slice()),
+            _ => (Some(self), &[][..]),
+        };
+        one.into_iter().chain(many.iter().map(|c| &c.source))
+    }
+
+    /// Whether this is a [`SourceKind::Detect`] no host has resolved.
+    pub fn is_detect(&self) -> bool {
+        matches!(self.kind, SourceKind::Detect { .. })
+    }
+
+    /// The candidates available on the host `env` and `exists` read.
+    fn available<'a>(
+        candidates: &'a [Candidate],
+        env: &dyn Fn(&str) -> Option<String>,
+        exists: &dyn Fn(&std::path::Path) -> bool,
+    ) -> impl Iterator<Item = &'a Candidate> {
+        candidates
+            .iter()
+            .filter(move |c| hplugin::credential::any_available(&c.available, env, exists))
+    }
+
+    /// A [`SourceKind::Detect`] with exactly one available candidate is that
+    /// candidate's source, tagged [`detected`](Self::detected); anything
+    /// else is returned unchanged.
+    pub fn detect(
+        self,
+        env: &dyn Fn(&str) -> Option<String>,
+        exists: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Self {
+        let picked = match &self.kind {
+            SourceKind::Detect { candidates } => {
+                let mut available = Self::available(candidates, env, exists);
+                match (available.next(), available.next()) {
+                    (Some(one), None) => Some(Self {
+                        detected: Some(one.provider.clone()),
+                        ..one.source.clone()
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        picked.unwrap_or(self)
+    }
+
+    /// Why a [`SourceKind::Detect`] picks no candidate here: none is
+    /// available (each listed with what it needs), or several are. `None`
+    /// for any other source, and for a detect with exactly one.
+    pub fn undetected(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        exists: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Option<Undetected> {
+        let SourceKind::Detect { candidates } = &self.kind else {
+            return None;
+        };
+        let available: Vec<&str> = Self::available(candidates, env, exists)
+            .map(|c| c.provider.as_str())
+            .collect();
+        match available.as_slice() {
+            [_] => None,
+            [] => Some(Undetected {
+                reason: format!(
+                    "no identity-token provider is available here: {}",
+                    candidates
+                        .iter()
+                        .map(|c| format!(
+                            "`{}` needs {}",
+                            c.provider,
+                            hplugin::credential::describe_availability(&c.available)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+                ambiguous: false,
+            }),
+            [first, others @ ..] => Some(Undetected {
+                reason: format!(
+                    "several identity-token providers are available here ({}), so heph will \
+                     not pick one: name one, as in `heph.auth.oidc(\"{first}\", …)`, or {} in \
+                     its place",
+                    available
+                        .iter()
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    others
+                        .iter()
+                        .map(|p| format!("`\"{p}\"`"))
+                        .collect::<Vec<_>>()
+                        .join(" or "),
+                ),
+                ambiguous: true,
+            }),
+        }
+    }
     /// The source component that probes and acquires this source
     /// (`<plugin>.<local>`), or `None` for a target, which core handles.
     pub fn component(&self) -> Option<&'static str> {
@@ -765,7 +926,9 @@ impl SourceDecl {
             SourceKind::Oidc { .. } => Some("auth.oidc"),
             SourceKind::Http { .. } => Some("auth.http"),
             SourceKind::Socket { .. } => Some("auth.socket"),
-            SourceKind::Target { .. } => None,
+            // No component probes it: the host resolves it to a candidate,
+            // or reports why it could not.
+            SourceKind::Target { .. } | SourceKind::Detect { .. } => None,
         }
     }
 
@@ -872,6 +1035,14 @@ impl SourceDecl {
 
     /// A one-line label for `heph auth status` / `heph auth explain`.
     pub fn label(&self) -> String {
+        let label = self.kind_label();
+        match &self.detected {
+            Some(provider) => format!("{label} (detected {provider})"),
+            None => label,
+        }
+    }
+
+    fn kind_label(&self) -> String {
         match &self.kind {
             SourceKind::Env { names, .. } => format!("env({})", names.join(",")),
             SourceKind::File { path, .. } => format!("file({path})"),
@@ -892,6 +1063,14 @@ impl SourceDecl {
                 format!("passthrough({})", names.join(","))
             }
             SourceKind::Oidc { provider, .. } => format!("oidc({provider})"),
+            SourceKind::Detect { candidates } => format!(
+                "oidc(detect: {})",
+                candidates
+                    .iter()
+                    .map(|c| c.provider.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             // No query: a label is printed by status, explain and every
             // failure, and a query is where a URL carries a key.
             SourceKind::Http { url, .. } => {
@@ -960,6 +1139,9 @@ impl SourceDecl {
             SourceKind::Oidc { provider, .. } => {
                 format!("no {provider} OIDC endpoint is present in this environment")
             }
+            SourceKind::Detect { .. } => "name the provider, as in `heph.auth.oidc(\"<name>\", \
+                                          …)`, or set what exactly one of them needs"
+                .to_string(),
             SourceKind::Http { .. } | SourceKind::Socket { .. } => {
                 let vars = super::requests::template_vars(self);
                 if vars.is_empty() {
@@ -999,6 +1181,7 @@ impl SourceDecl {
                 credentials: vec![],
                 present: None,
                 hint: None,
+                detected: None,
             }),
             Value::Map(m) => Self::parse_inline(m),
             other => anyhow::bail!(
@@ -1228,30 +1411,48 @@ impl SourceDecl {
                 SourceKind::Passthrough { paths, login }
             }
             InlineKind::Oidc => {
-                use super::functions::{LEGACY_FN, LEGACY_PLUGIN, LEGACY_PROVIDER};
                 let provider = m
                     .get("provider")
                     .map(|v| string(v, "provider"))
                     .transpose()?
                     .unwrap_or_default();
-                // D7: GitHub's minting is the `gh` plugin's now. The function
-                // `heph.auth.oidc` maps the legacy name onto it; a hand-written
-                // dict cannot, so it is pointed at the function.
-                if provider.is_empty() || provider == LEGACY_PROVIDER {
-                    anyhow::bail!(
-                        "an inline `oidc` source with provider {LEGACY_PROVIDER:?} (the old \
-                         default) is the `{LEGACY_PLUGIN}` plugin's \
-                         `heph.{LEGACY_PLUGIN}.{LEGACY_FN}`: write \
-                         `heph.auth.oidc({LEGACY_PROVIDER:?})` or \
-                         `heph.{LEGACY_PLUGIN}.{LEGACY_FN}(…)` instead, with the \
-                         `{LEGACY_PLUGIN}` plugin's entry in `plugins:` in `.hephconfig`; an \
-                         inline `oidc` source names `provider = \"generic\"`"
-                    );
+                if provider == OIDC_DETECT {
+                    reject(
+                        m,
+                        &[
+                            "kind",
+                            "when",
+                            "credentials",
+                            "present",
+                            "hint",
+                            "provider",
+                            "candidates",
+                        ],
+                        "oidc",
+                    )?;
+                    let candidates = parse_candidates(m.get("candidates").ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "a detecting `oidc` source needs `candidates`; `heph.auth.oidc(...)` \
+                             writes them"
+                        )
+                    })?)?;
+                    return Ok(Self {
+                        kind: SourceKind::Detect { candidates },
+                        when,
+                        credentials,
+                        present,
+                        hint,
+                        detected: None,
+                    });
                 }
+                // A provider a plugin registers is that plugin's function,
+                // which `heph.auth.oidc` calls; a hand-written dict cannot, so
+                // it is pointed at the function (G8).
                 if !OIDC_PROVIDERS.contains(&provider.as_str()) {
                     anyhow::bail!(
-                        "unknown oidc `provider` {provider:?} — the builtin knows `generic` (a \
-                         token named by variable or file)"
+                        "an inline `oidc` source names `provider = \"generic\"` (a token named \
+                         by variable or file), not {provider:?}: a provider a plugin registers \
+                         is its function, which `heph.auth.oidc({provider:?})` calls"
                     );
                 }
                 let audience = m
@@ -1381,8 +1582,98 @@ impl SourceDecl {
             credentials,
             present,
             hint,
+            detected: None,
         })
     }
+}
+
+/// A detecting `oidc` source's `candidates`: each one a provider, the rules
+/// under which it is available, and the inline source naming it would have
+/// been. Not a target, not another detecting source, each provider once.
+fn parse_candidates(v: &Value) -> anyhow::Result<Vec<Candidate>> {
+    let Value::List(items) = v else {
+        anyhow::bail!("a detecting `oidc` source's `candidates` must be a list, got {v:?}");
+    };
+    if items.is_empty() {
+        anyhow::bail!("a detecting `oidc` source needs at least one candidate");
+    }
+    let mut out: Vec<Candidate> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Map(m) = item else {
+            anyhow::bail!("an `oidc` candidate must be a dict, got {item:?}");
+        };
+        reject(m, &["provider", "available", "source"], "oidc candidate")?;
+        let provider = string(
+            m.get("provider")
+                .ok_or_else(|| anyhow::anyhow!("an `oidc` candidate needs a `provider`"))?,
+            "provider",
+        )?;
+        if out.iter().any(|c| c.provider == provider) {
+            anyhow::bail!("the `oidc` candidate `{provider}` is listed twice");
+        }
+        let available = match m.get("available") {
+            Some(Value::List(rules)) if !rules.is_empty() => rules
+                .iter()
+                .map(parse_availability)
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map_err(|e| anyhow::anyhow!("the `oidc` candidate `{provider}`: {e:#}"))?,
+            _ => anyhow::bail!(
+                "the `oidc` candidate `{provider}` needs `available`, a non-empty list of rules"
+            ),
+        };
+        let source = match m.get("source") {
+            Some(s @ Value::Map(_)) => SourceDecl::parse(s)
+                .map_err(|e| anyhow::anyhow!("the `oidc` candidate `{provider}`: {e:#}"))?,
+            _ => anyhow::bail!("the `oidc` candidate `{provider}` needs an inline `source`"),
+        };
+        if source.is_detect() {
+            anyhow::bail!("the `oidc` candidate `{provider}` may not itself detect a provider");
+        }
+        out.push(Candidate {
+            provider,
+            available,
+            source,
+        });
+    }
+    Ok(out)
+}
+
+/// One availability rule, as [`Availability`]'s JSON: `env`, a list of
+/// names, and `files`, a list of `{"path": …}` or `{"env": …}`.
+fn parse_availability(v: &Value) -> anyhow::Result<Availability> {
+    let Value::Map(m) = v else {
+        anyhow::bail!("an availability rule must be a dict, got {v:?}");
+    };
+    reject(m, &["env", "files"], "availability rule")?;
+    let env = m
+        .get("env")
+        .map(|v| strings(v, "env"))
+        .transpose()?
+        .unwrap_or_default();
+    let files = match m.get("files") {
+        None => Vec::new(),
+        Some(Value::List(fs)) => fs
+            .iter()
+            .map(|f| match f {
+                Value::Map(fm) if fm.len() == 1 => match (fm.get("path"), fm.get("env")) {
+                    (Some(p), None) => Ok(FileCheck::Path(string(p, "path")?)),
+                    (None, Some(e)) => Ok(FileCheck::Env(string(e, "env")?)),
+                    _ => anyhow::bail!("a file check is `{{\"path\": …}}` or `{{\"env\": …}}`"),
+                },
+                other => {
+                    anyhow::bail!(
+                        "a file check is `{{\"path\": …}}` or `{{\"env\": …}}`, got {other:?}"
+                    )
+                }
+            })
+            .collect::<anyhow::Result<_>>()?,
+        Some(other) => {
+            anyhow::bail!("an availability rule's `files` must be a list, got {other:?}")
+        }
+    };
+    let rule = Availability { env, files };
+    rule.check()?;
+    Ok(rule)
 }
 
 /// The one template token an `exec` source's `env` values understand.
@@ -2330,21 +2621,95 @@ mod tests {
     /// provider (and the old default, no provider) is refused, pointing at
     /// the function and the plugin entry.
     #[test]
-    fn an_inline_github_actions_oidc_points_at_the_gh_function() {
-        for pairs in [
-            vec![("kind", s("oidc")), ("provider", s("github_actions"))],
-            vec![("kind", s("oidc"))],
-            vec![("kind", s("oidc")), ("audience", s("a"))],
+    fn an_inline_oidc_with_a_plugin_provider_points_at_the_function() {
+        for (pairs, provider) in [
+            (
+                vec![("kind", s("oidc")), ("provider", s("fixture_ci"))],
+                "fixture_ci",
+            ),
+            (vec![("kind", s("oidc"))], ""),
+            (vec![("kind", s("oidc")), ("audience", s("a"))], ""),
         ] {
             let msg = parse_err(&pairs);
             for want in [
-                "heph.gh.actions_id_token",
-                "heph.auth.oidc(\"github_actions\")",
-                "plugins:",
-                "provider = \"generic\"",
+                format!("heph.auth.oidc({provider:?})"),
+                "provider = \"generic\"".to_string(),
             ] {
-                assert!(msg.contains(want), "{want:?} missing from: {msg}");
+                assert!(msg.contains(&want), "{want:?} missing from: {msg}");
             }
+        }
+    }
+
+    /// A detecting `oidc` dict (what a bare `heph.auth.oidc(...)` writes)
+    /// parses with its candidates, and is refused with a nested detecting
+    /// candidate, a target candidate, a provider listed twice, no rule, an
+    /// empty rule, or no candidate at all.
+    #[test]
+    fn a_detecting_oidc_source_refuses_malformed_candidates() {
+        let rule = |var: &str| map(&[("env", Value::List(vec![s(var)]))]);
+        let generic = map(&[("kind", s("oidc")), ("provider", s("generic"))]);
+        let cand = |p: &str, rules: Vec<Value>, source: Value| {
+            map(&[
+                ("provider", s(p)),
+                ("available", Value::List(rules)),
+                ("source", source),
+            ])
+        };
+        let detect = |cs: Vec<Value>| {
+            map(&[
+                ("kind", s("oidc")),
+                ("provider", s("detect")),
+                ("candidates", Value::List(cs)),
+            ])
+        };
+        let file_rule = map(&[("files", Value::List(vec![map(&[("env", s("TOKEN_FILE"))])]))]);
+        let ok = SourceDecl::parse(&detect(vec![
+            cand("generic", vec![rule("A"), file_rule], generic.clone()),
+            cand("other", vec![rule("B")], generic.clone()),
+        ]))
+        .expect("parses");
+        let SourceKind::Detect { candidates } = &ok.kind else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(
+            candidates[0].available[1].files,
+            [FileCheck::Env("TOKEN_FILE".to_string())]
+        );
+        assert_eq!(ok.alternatives().count(), 2);
+
+        let nested = detect(vec![cand("generic", vec![rule("A")], generic.clone())]);
+        for (source, want) in [
+            (
+                detect(vec![cand("inner", vec![rule("A")], nested)]),
+                "may not itself detect a provider",
+            ),
+            (
+                detect(vec![cand("t", vec![rule("A")], s("//p:t"))]),
+                "needs an inline `source`",
+            ),
+            (
+                detect(vec![
+                    cand("generic", vec![rule("A")], generic.clone()),
+                    cand("generic", vec![rule("B")], generic.clone()),
+                ]),
+                "`generic` is listed twice",
+            ),
+            (
+                detect(vec![cand("generic", vec![], generic.clone())]),
+                "needs `available`, a non-empty list",
+            ),
+            (
+                detect(vec![cand("generic", vec![map(&[])], generic.clone())]),
+                "needs at least one variable or file",
+            ),
+            (detect(vec![]), "needs at least one candidate"),
+            (
+                map(&[("kind", s("oidc")), ("provider", s("detect"))]),
+                "needs `candidates`",
+            ),
+        ] {
+            let msg = format!("{:#}", SourceDecl::parse(&source).expect_err(want));
+            assert!(msg.contains(want), "{want:?} missing from: {msg}");
         }
     }
 
@@ -2384,8 +2749,8 @@ mod tests {
     fn the_when_vocabulary_is_closed() {
         assert_eq!(When::parse("ci").expect("parse"), When::Ci);
         assert_eq!(
-            When::parse("ci:github_actions").expect("parse"),
-            When::CiProvider("github_actions".to_string())
+            When::parse("ci:fixture_ci").expect("parse"),
+            When::CiProvider("fixture_ci".to_string())
         );
         assert_eq!(
             When::parse("env:CI_JOB").expect("parse"),
@@ -2400,15 +2765,90 @@ mod tests {
         drop(When::parse("os:windows").expect_err("not a supported target"));
     }
 
+    /// The fixture detectors a plugin would register: one matching any
+    /// non-empty value, one matching only `true`.
+    fn detectors() -> Vec<CiDetector> {
+        vec![
+            CiDetector::new("any_ci", "ANY_CI_MARK"),
+            CiDetector::new("fixture_ci", "FIXTURE_CI").value("true"),
+        ]
+    }
+
+    fn env_of(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        |n: &str| {
+            vars.iter()
+                .find(|(k, _)| *k == n)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    /// G8: `when = "ci"` is the conventional `CI` (set, non-empty, not
+    /// `false` in any case) or any registered detector.
     #[test]
-    fn ci_detection_needs_a_providers_own_marker() {
-        let none = |_n: &str| None;
-        assert_eq!(detected_ci_provider(&none), None);
-        // A bare `CI=true` is not a provider: a shell profile sets it.
-        let generic = |n: &str| (n == "CI").then(|| "true".to_string());
-        assert_eq!(detected_ci_provider(&generic), None);
-        let gha = |n: &str| (n == "GITHUB_ACTIONS").then(|| "true".to_string());
-        assert_eq!(detected_ci_provider(&gha), Some("github_actions"));
+    fn plain_ci_follows_the_conventional_variable_or_any_detector() {
+        let d = detectors();
+        let unmet = |vars| When::Ci.unmet(&env_of(vars), &d);
+        assert!(unmet(&[]).is_some());
+        assert!(unmet(&[("CI", "true")]).is_none());
+        assert!(unmet(&[("CI", "1")]).is_none());
+        assert!(unmet(&[("CI", "")]).is_some());
+        assert!(unmet(&[("CI", "false")]).is_some());
+        assert!(unmet(&[("CI", "FALSE")]).is_some());
+        // A detector stands in for `CI`.
+        assert!(unmet(&[("ANY_CI_MARK", "x")]).is_none());
+        assert!(unmet(&[("FIXTURE_CI", "TRUE")]).is_none());
+        assert!(unmet(&[("FIXTURE_CI", "1")]).is_some());
+        // No detector registered: only `CI`.
+        assert!(
+            When::Ci
+                .unmet(&env_of(&[("ANY_CI_MARK", "x")]), &[])
+                .is_some()
+        );
+    }
+
+    /// G8: `ci:<name>` holds when that detector matches, never on `CI`
+    /// alone; a name no plugin registered is refused at parse and skipped
+    /// with the same text at probe.
+    #[test]
+    fn a_named_ci_asks_its_registered_detector() {
+        let d = detectors();
+        let named = When::CiProvider("fixture_ci".to_string());
+        assert!(
+            named
+                .unmet(&env_of(&[("FIXTURE_CI", "true")]), &d)
+                .is_none()
+        );
+        let reason = named
+            .unmet(&env_of(&[("FIXTURE_CI", "false")]), &d)
+            .expect("unmet");
+        assert!(reason.contains("FIXTURE_CI"), "{reason}");
+        assert!(named.unmet(&env_of(&[("CI", "true")]), &d).is_some());
+        // The other detector does not answer for this one.
+        assert!(named.unmet(&env_of(&[("ANY_CI_MARK", "x")]), &d).is_some());
+        check_when(&named, &d).expect("registered");
+
+        let unknown = When::CiProvider("nope_ci".to_string());
+        let err = format!("{:#}", check_when(&unknown, &d).expect_err("unregistered"));
+        assert!(
+            err.contains("no registered CI detector `nope_ci`")
+                && err.contains("any_ci, fixture_ci"),
+            "{err}"
+        );
+        let err = format!(
+            "{:#}",
+            check_when(&unknown, &[]).expect_err("none registered")
+        );
+        assert!(err.contains("(registered: none)"), "{err}");
+        let reason = unknown
+            .unmet(&env_of(&[("CI", "true")]), &d)
+            .expect("unmet");
+        assert!(
+            reason.contains("no registered CI detector `nope_ci`"),
+            "{reason}"
+        );
+        // Every other `when` passes the parse-time check.
+        check_when(&When::Ci, &[]).expect("plain ci");
+        check_when(&When::Env("X".to_string()), &[]).expect("env");
     }
 
     #[test]
@@ -2456,6 +2896,7 @@ mod tests {
                 credentials: vec![],
                 present: None,
                 hint: None,
+                detected: None,
             };
             assert!(
                 !d.default_hint(false).is_empty(),
@@ -2487,6 +2928,7 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: None,
+            detected: None,
         };
         let host = exec("vault", None).default_hint(false);
         assert_eq!(
@@ -2527,6 +2969,7 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: None,
+            detected: None,
         };
         assert!(!d.default_hint(false).contains("heph auth login"));
         assert!(

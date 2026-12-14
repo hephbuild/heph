@@ -126,14 +126,6 @@ const OIDC: &str = "OIDC: a standard, the auth plugin's generic source";
 /// `heph.auth.azure_workload`, the last vendor preset in `heph.auth`: it has
 /// no plugin to move to until plugin-azure exists.
 const CRED5_AZURE: &str = "moves to plugin-azure in cred/5";
-/// CI detection and the CI OIDC providers become components a plugin
-/// registers in cred/4 (plugin-gh's `github_actions`); the markers with no
-/// plugin home go.
-const CRED4_CI: &str = "CI markers and the CI OIDC provider: registered components in cred/4";
-/// `heph.auth.oidc("github_actions")` forwards to `heph.gh.actions_id_token`
-/// so a declaration written before the move still parses (D7).
-const CRED4_OIDC_LEGACY: &str =
-    "cred/4 de-vendoring: the heph.auth.oidc(\"github_actions\") legacy forward";
 
 /// Mentions that stay, by file and word: `(file, word, mentions, reason)`.
 ///
@@ -187,89 +179,27 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "oidc",
-        10,
+        34,
         OIDC,
     ),
     (
         "crates/builtins/src/plugincredential/source.rs",
         "oidc",
-        22,
+        41,
         OIDC,
     ),
     (
         "crates/builtins/src/plugincredential/sources.rs",
         "oidc",
-        39,
+        27,
         OIDC,
     ),
     // `heph.auth.azure_workload` and its text.
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "azure",
-        1,
+        11,
         CRED5_AZURE,
-    ),
-    // `oidc("github_actions")`, forwarded to the `gh` plugin.
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "github_actions",
-        3,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "actions_id_token",
-        1,
-        CRED4_OIDC_LEGACY,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "github",
-        1,
-        CRED4_OIDC_LEGACY,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "gh",
-        1,
-        CRED4_OIDC_LEGACY,
-    ),
-    // `when = "ci:<provider>"`'s markers.
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "github",
-        6,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "github_actions",
-        6,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "gitlab",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "buildkite",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "circleci",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "jenkins",
-        2,
-        CRED4_CI,
     ),
 ];
 
@@ -282,6 +212,10 @@ const ALLOWED_IMPORTS: &[(&str, &str)] = &[
     ),
     (
         "functions::definitions",
+        "registering the builtin auth plugin",
+    ),
+    (
+        "functions::credential_decl",
         "registering the builtin auth plugin",
     ),
     (
@@ -326,6 +260,11 @@ const ALLOWED_IMPORTS: &[(&str, &str)] = &[
         "present::validate_file_name",
         "the presentation-file name rule the host applies to a producer target's \
          output groups, shared with the presenters so the two cannot disagree",
+    ),
+    (
+        "source::check_when",
+        "the parse-time check that a source's `when = \"ci:<name>\"` names a CI \
+         detector a plugin registered; the engine hands it the registered ones",
     ),
     (
         "sources::parse_expiry",

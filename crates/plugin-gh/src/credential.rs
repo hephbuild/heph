@@ -11,7 +11,10 @@
 //! plugin ships no source of its own: every token comes from a user-declared
 //! tool (`cli_token`), the job's environment (`job_token`), or one HTTP
 //! request to the Actions OIDC endpoint (`actions_id_token`, I11, I16).
-//! `heph.auth.oidc("github_actions", …)` maps to `actions_id_token` (D7).
+//! The plugin registers GitHub Actions as a CI detector and as an
+//! identity-token provider (G8), so `when = "ci:github_actions"` and
+//! `heph.auth.oidc("github_actions", …)` (which calls `actions_id_token`)
+//! work with this plugin configured, and nowhere else.
 //!
 //! Each returns the same dict the matching `heph.auth.*` constructor returns
 //! for the same declaration, so it keys exactly like a hand-written source.
@@ -28,8 +31,9 @@ use hplugin::credential::kit::{
     strings,
 };
 use hplugin::credential::{
-    CheckRequest, Claim, CredentialPresenter, EnvName, HelperFieldType, PresentRequest,
-    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
+    Availability, CheckRequest, CiDetector, Claim, CredentialPresenter, EnvName, HelperFieldType,
+    IdTokenProvider, PluginCredentialDecl, PresentRequest, PresenterDecl, Rendered, RespondRequest,
+    UnmatchedRequest,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
 use percent_encoding::utf8_percent_encode;
@@ -40,6 +44,22 @@ use std::sync::Arc;
 /// Every presenter the gh plugin provides.
 pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
     vec![Arc::new(Git)]
+}
+
+/// What the gh plugin declares as a whole (G8): GitHub Actions sets
+/// `GITHUB_ACTIONS=true` in every job, so `when = "ci:github_actions"`
+/// detects it, and `heph.auth.oidc("github_actions")` is `actions_id_token`.
+/// A bare `heph.auth.oidc(...)` picks it where the job can mint a token:
+/// GitHub sets both request variables only for a job granted
+/// `id-token: write`.
+pub fn credential_decl() -> PluginCredentialDecl {
+    PluginCredentialDecl {
+        ci_detectors: vec![CiDetector::new(ACTIONS_NAME, ACTIONS_ENV).value("true")],
+        id_token_providers: vec![
+            IdTokenProvider::new(ACTIONS_NAME, ACTIONS_ID_TOKEN_FN)
+                .available_when(Availability::env(&[ID_TOKEN_URL_ENV, ID_TOKEN_BEARER_ENV])),
+        ],
+    }
 }
 
 /// The component name a decode error names.
@@ -214,6 +234,14 @@ impl CredentialPresenter for Git {
 /// The variable GitHub Actions sets in every job, and what each function's
 /// default `when` names.
 pub const ACTIONS_ENV: &str = "GITHUB_ACTIONS";
+
+/// The name GitHub Actions is registered under, both as a CI detector
+/// (`when = "ci:github_actions"`) and as an identity-token provider
+/// (`heph.auth.oidc("github_actions")`), G8.
+pub const ACTIONS_NAME: &str = "github_actions";
+
+/// The function minting the Actions identity token.
+pub const ACTIONS_ID_TOKEN_FN: &str = "actions_id_token";
 
 /// The job's token variable.
 pub const JOB_TOKEN_ENV: &str = "GITHUB_TOKEN";
@@ -408,7 +436,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
         ),
         pure_fn(
             plugin,
-            "actions_id_token",
+            ACTIONS_ID_TOKEN_FN,
             with_common(vec![Param::optional(
                 "audience",
                 ParamType::String,

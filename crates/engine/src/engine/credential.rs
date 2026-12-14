@@ -448,6 +448,10 @@ struct Skip {
     reason: String,
     /// See [`WalkStep::sign_in_repairs`].
     sign_in_repairs: bool,
+    /// The walk ends here: no lower source is tried. A source that could
+    /// not choose among several alternatives available here, which the
+    /// author must settle rather than the chain.
+    stops: bool,
 }
 
 impl Skip {
@@ -456,6 +460,7 @@ impl Skip {
         Self {
             reason,
             sign_in_repairs: false,
+            stops: false,
         }
     }
 }
@@ -1292,7 +1297,7 @@ impl Engine {
                 .into());
             }
 
-            let def = parse_declaration(&spec)
+            let def = parse_for_fetch(&spec)
                 .with_context(|| format!("{consumer} references credential {addr}"))?;
             // I14: what each source yields against what its presentation
             // reads, before anything is acquired. A defect of the
@@ -1364,7 +1369,7 @@ impl Engine {
         if spec.driver != DRIVER_NAME {
             anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
         }
-        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
         // A nested or delegated credential, or a sign-in, reaches here without
         // a consumer's `resolve_credentials`: the same check, before any lock.
         self.check_declared_kinds(addr, &def)?;
@@ -1782,7 +1787,7 @@ impl Engine {
                     continue;
                 }
                 let cred_def =
-                    parse_declaration(&spec).with_context(|| format!("credential {cred_addr}"))?;
+                    parse_for_fetch(&spec).with_context(|| format!("credential {cred_addr}"))?;
                 // After an unknown key, the chain is not the acquire's: what
                 // it finds under it says nothing, so everything prepares.
                 let got = self
@@ -2154,7 +2159,7 @@ impl Engine {
         held: Acquired,
     ) -> anyhow::Result<Arc<crate::engine::live_credential::LiveCredential>> {
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
-        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
         Ok(crate::engine::live_credential::LiveCredential::new(
             self,
             addr,
@@ -2248,7 +2253,7 @@ impl Engine {
     ) -> anyhow::Result<Rerun> {
         let rs = self.new_state();
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
-        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
         let source = match (
             def.sources.get(source_index),
             kept.sources.get(source_index),
@@ -2383,6 +2388,7 @@ impl Engine {
     ) -> anyhow::Result<Vec<WalkStep>> {
         let mut out = Vec::with_capacity(def.sources.len());
         let mut chosen = false;
+        let mut stopped = false;
         for (index, source) in def.sources.iter().enumerate() {
             // The default hint offers a sign-in only when the skip's typed
             // `sign_in_repairs` says one repairs it.
@@ -2402,6 +2408,20 @@ impl Engine {
                 });
                 continue;
             }
+            if stopped {
+                out.push(WalkStep {
+                    index,
+                    label: source.label(),
+                    skipped: Some(
+                        "not reached: an earlier source could not choose among the \
+                         alternatives available here"
+                            .to_string(),
+                    ),
+                    hint: hint(false),
+                    sign_in_repairs: false,
+                });
+                continue;
+            }
             let skip = match self.probe_source(rs, addr, source).await {
                 Ok(skip) => skip,
                 // A probe that did not answer said nothing about whether its
@@ -2415,6 +2435,7 @@ impl Engine {
                 Err(e) => Some(Skip::because(format!("{e:#}"))),
             };
             chosen |= skip.is_none();
+            stopped |= skip.as_ref().is_some_and(|s| s.stops);
             let sign_in_repairs = skip.as_ref().is_some_and(|s| s.sign_in_repairs);
             out.push(WalkStep {
                 index,
@@ -2435,9 +2456,19 @@ impl Engine {
         source: &SourceDecl,
     ) -> anyhow::Result<Option<Skip>> {
         if let Some(when) = &source.when
-            && let Some(reason) = when.unmet(&host_env)
+            && let Some(reason) =
+                when.unmet(&host_env, self.presenters.reservations().ci_detectors())
         {
             return Ok(Some(Skip::because(reason)));
+        }
+        // A source still choosing among alternatives found none, or several,
+        // available here ([`parse_for_fetch`] replaced it otherwise).
+        if let Some(u) = source.undetected(&host_env, &|p: &Path| p.exists()) {
+            return Ok(Some(Skip {
+                reason: u.reason,
+                sign_in_repairs: false,
+                stops: u.ambiguous,
+            }));
         }
         // A target has no cheap probe — you cannot ask "is this applicable
         // here?" of a target without running it — so it is selected by `when`
@@ -2465,6 +2496,7 @@ impl Engine {
                 } => Some(Skip {
                     reason,
                     sign_in_repairs,
+                    stops: false,
                 }),
             },
         )
@@ -2476,6 +2508,15 @@ impl Engine {
         &'s self,
         source: &SourceDecl,
     ) -> anyhow::Result<Option<(&'static str, &'s Arc<dyn CredentialSource>)>> {
+        if source.is_detect() {
+            // `component` is `None` for it as for a target, and treating it
+            // as one would select it unprobed.
+            anyhow::bail!(
+                "the source {} still chooses among alternatives; it is never probed or \
+                 acquired itself",
+                source.label()
+            );
+        }
         let Some(component) = source.component() else {
             return Ok(None);
         };
@@ -2496,26 +2537,43 @@ impl Engine {
     /// presenter that asks for it ([`check_uniform`]).
     pub fn check_declared_kinds(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
         self.check_presenter_plugins(addr, def)?;
-        for (index, source) in def.sources.iter().enumerate() {
-            let Some((component, kind)) = self.source_component(source)? else {
-                continue;
-            };
-            let yields = kind
-                .yields(&source.config()?, self.presenters.kinds())
-                .with_context(|| format!("credential {addr}: source `{component}`"))?;
-            self.check_source_kind(addr, def, index, source, &yields)?;
+        // A source choosing among alternatives is held to each one's checks:
+        // any of them may be the source on some host.
+        for (index, entry) in def.sources.iter().enumerate() {
+            if let Some(when) = &entry.when {
+                hbuiltins::plugincredential::source::check_when(
+                    when,
+                    self.presenters.reservations().ci_detectors(),
+                )
+                .with_context(|| format!("credential {addr}: source {}", index + 1))?;
+            }
+            for source in entry.alternatives() {
+                if let Some(when) = &source.when {
+                    hbuiltins::plugincredential::source::check_when(
+                        when,
+                        self.presenters.reservations().ci_detectors(),
+                    )
+                    .with_context(|| format!("credential {addr}: source {}", index + 1))?;
+                }
+                let Some((component, kind)) = self.source_component(source)? else {
+                    continue;
+                };
+                let yields = kind
+                    .yields(&source.config()?, self.presenters.kinds())
+                    .with_context(|| format!("credential {addr}: source `{component}`"))?;
+                self.check_source_kind(addr, def, index, source, &yields)?;
+            }
         }
 
         let credential = addr.format();
         let claims_of = |p: &Presentation| PresentationClaims::of(&self.presenters, &credential, p);
         let own = def.present.as_ref().map(claims_of).transpose()?;
-        let overrides = def
-            .sources
-            .iter()
+        let all = || def.sources.iter().flat_map(SourceDecl::alternatives);
+        let overrides = all()
             .map(|s| s.present.as_ref().map(claims_of).transpose())
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut sources = Vec::with_capacity(def.sources.len());
-        for (source, over) in def.sources.iter().zip(&overrides) {
+        let mut sources = Vec::with_capacity(overrides.len());
+        for (source, over) in all().zip(&overrides) {
             // A source with neither is refused by `presentation_for` below.
             let Some(claims) = over.as_ref().or(own.as_ref()) else {
                 def.presentation_for(source)?;
@@ -2532,10 +2590,12 @@ impl Engine {
     /// [`PresenterPluginMissing`] naming the entry to add. A configured plugin
     /// that lacks the component is the kind check's [`UnknownPresenter`].
     pub fn check_presenter_plugins(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
-        let presentations = def
-            .present
-            .iter()
-            .chain(def.sources.iter().filter_map(|s| s.present.as_ref()));
+        let presentations = def.present.iter().chain(
+            def.sources
+                .iter()
+                .flat_map(SourceDecl::alternatives)
+                .filter_map(|s| s.present.as_ref()),
+        );
         for present in presentations {
             for call in present.calls()? {
                 if self.presenter(call.component).is_ok() {
@@ -2576,6 +2636,9 @@ impl Engine {
         source: &SourceDecl,
     ) -> anyhow::Result<SourceKinds> {
         self.check_presenter_plugins(addr, def)?;
+        // A source that found no single alternative here is shown as its
+        // first: every alternative passed the same checks.
+        let source = source.alternatives().next().unwrap_or(source);
         let kinds = self.presenters.kinds();
         let yields = match self.source_component(source)? {
             Some((_, kind)) => kind.yields(&source.config()?, kinds)?,
@@ -2985,7 +3048,7 @@ impl Engine {
         for (i, cred) in source.credentials.iter().enumerate() {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let cred_spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
-            let cred_def = parse_declaration(&cred_spec)?;
+            let cred_def = parse_for_fetch(&cred_spec)?;
             // `chain` already holds every one of the source's credential keys,
             // this one's included; acquiring under it would key this
             // credential apart from the fetch `acquire_source` just made, and
@@ -4841,6 +4904,17 @@ fn host_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// A credential's declaration as a fetch reads it: parsed, then each source
+/// that picks among alternatives resolved against this host
+/// ([`CredentialDef::detect_providers`], through [`host_env`]). Every
+/// fetch-time reader (the walk, the acquire, `heph auth`) goes through here,
+/// so they all see one chain. What the host offers chooses a source and
+/// reaches no key: the def hash covers the declaration, and the resolution
+/// key of a picked source is the one naming it would have.
+pub fn parse_for_fetch(spec: &hplugin::provider::TargetSpec) -> anyhow::Result<CredentialDef> {
+    Ok(parse_declaration(spec)?.detect_providers(&host_env, &|p: &Path| p.exists()))
+}
+
 /// How long a source's probe may take before it fails the walk (I8, O11,
 /// [`ProbeTimedOut`]). Long enough for a runner's first preparation in a
 /// request, short enough that a hung probe never stalls the chain.
@@ -5156,7 +5230,7 @@ mod tests {
     use hbuiltins::plugincredential::sources::env_field_name;
 
     fn when_unmet(when: &When) -> Option<String> {
-        when.unmet(&host_env)
+        when.unmet(&host_env, &[])
     }
 
     /// R-D6: a publish replaces the cell's material only with a later expiry,
@@ -5899,6 +5973,7 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: None,
+            detected: None,
         };
         let with_env = exec(BTreeMap::from([(
             "AWS_CONFIG_FILE".to_string(),
@@ -5920,6 +5995,7 @@ mod tests {
                 credentials: vec![],
                 present: None,
                 hint: None,
+                detected: None,
             },
         ] {
             let want = serde_json::to_string(&plain).expect("serialize");
@@ -5956,6 +6032,7 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: None,
+            detected: None,
         };
         let root = Path::new("/ws");
         let key = |tools: &[&str]| source_config_key(&exec(tools), root).expect("key");

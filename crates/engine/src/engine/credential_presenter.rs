@@ -18,9 +18,9 @@ use crate::engine::credential_store::write_private_file;
 use anyhow::Context as _;
 use hcore::htvalue::signature::ParamType;
 use hplugin::credential::{
-    AcceptedField, CheckRequest, Claim, CredentialPresenter, Material, MergeRequest, Merged,
-    PresentRequest, PresenterDecl, Rendered, Reservations, RespondRequest, check_declaration,
-    check_merged, check_rendered, guarded,
+    AcceptedField, CheckRequest, Claim, CredentialPresenter, IdTokenProvider, Material,
+    MergeRequest, Merged, PluginCredentialDecl, PresentRequest, PresenterDecl, Rendered,
+    Reservations, RespondRequest, check_declaration, check_merged, check_rendered, guarded,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -390,7 +390,19 @@ pub struct PresenterRegistry {
 #[derive(Debug)]
 pub(crate) struct PreparedPresenters {
     presenters: Vec<RegisteredPresenter>,
-    res: Reservations,
+    /// `None` for a plugin with no presenters and no plugin declaration: the
+    /// registry's stand.
+    res: Option<Reservations>,
+    /// The identity-token providers the plugin declares.
+    id_token_providers: Vec<IdTokenProvider>,
+}
+
+impl PreparedPresenters {
+    /// Every identity-token provider the plugin declares, for the function
+    /// registry, which holds them beside the functions they name.
+    pub(crate) fn id_token_providers(&self) -> &[IdTokenProvider] {
+        &self.id_token_providers
+    }
 }
 
 impl PreparedPresenters {
@@ -406,13 +418,24 @@ impl PresenterRegistry {
     /// a name taken twice (in this plugin or already registered) is refused,
     /// its reservations are added to the registry's, and every declaration —
     /// the registered ones included — is checked against the result, so the
-    /// outcome does not depend on the order plugins register in.
+    /// outcome does not depend on the order plugins register in. `decl` is
+    /// what the plugin declares as a whole, presenters or not
+    /// ([`PluginCredentialDecl`]): its CI detectors join the reservations.
     pub(crate) fn prepare(
         &self,
         plugin: &str,
         presenters: Vec<Arc<dyn CredentialPresenter>>,
+        decl: PluginCredentialDecl,
         resolve: impl Fn(&str) -> anyhow::Result<String>,
     ) -> anyhow::Result<PreparedPresenters> {
+        // Most plugins have none: nothing to name, reserve or re-check.
+        if presenters.is_empty() && decl.ci_detectors.is_empty() {
+            return Ok(PreparedPresenters {
+                presenters: Vec::new(),
+                res: None,
+                id_token_providers: decl.id_token_providers,
+            });
+        }
         let mut out: Vec<RegisteredPresenter> = Vec::with_capacity(presenters.len());
         let mut res = self.res.clone();
         for presenter in presenters {
@@ -432,14 +455,14 @@ impl PresenterRegistry {
                 decl,
             });
         }
-        if !out.is_empty() {
-            for p in out.iter().chain(self.by_name.values().map(AsRef::as_ref)) {
-                check_declaration(&p.component, &p.decl, &res)?;
-            }
+        res.add_plugin(plugin, &decl)?;
+        for p in out.iter().chain(self.by_name.values().map(AsRef::as_ref)) {
+            check_declaration(&p.component, &p.decl, &res)?;
         }
         Ok(PreparedPresenters {
             presenters: out,
-            res,
+            res: Some(res),
+            id_token_providers: decl.id_token_providers,
         })
     }
 
@@ -458,11 +481,16 @@ impl PresenterRegistry {
 
     /// Register what [`prepare`](Self::prepare) returned.
     pub(crate) fn insert(&mut self, prepared: PreparedPresenters) {
-        let PreparedPresenters { presenters, res } = prepared;
+        // The providers went to the function registry.
+        let PreparedPresenters {
+            presenters, res, ..
+        } = prepared;
         for p in presenters {
             self.by_name.insert(p.component.clone(), Arc::new(p));
         }
-        self.res = res;
+        if let Some(res) = res {
+            self.res = res;
+        }
     }
 
     /// The reservations every registered declaration makes together, which
@@ -498,9 +526,12 @@ impl PresenterRegistry {
     ) -> anyhow::Result<Self> {
         let mut r = Self::default();
         for (plugin, presenters) in plugins {
-            let prepared = r.prepare(plugin, presenters, |local| {
-                Ok(crate::engine::engine::component_name(plugin, local))
-            })?;
+            let prepared = r.prepare(
+                plugin,
+                presenters,
+                PluginCredentialDecl::default(),
+                |local| Ok(crate::engine::engine::component_name(plugin, local)),
+            )?;
             r.insert(prepared);
         }
         Ok(r)
@@ -538,4 +569,186 @@ fn make_executable(path: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("chmod 0700 {}", path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hplugin::credential::CiDetector;
+    use hplugin::credential::source::MaterialKindDecl;
+
+    /// A presenter that only declares.
+    struct Declares(PresenterDecl);
+
+    impl CredentialPresenter for Declares {
+        fn name(&self) -> &str {
+            "p"
+        }
+
+        fn declaration(&self) -> PresenterDecl {
+            self.0.clone()
+        }
+
+        fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
+            Ok(Rendered::default())
+        }
+    }
+
+    fn register(
+        reg: &mut PresenterRegistry,
+        plugin: &str,
+        decl: &PresenterDecl,
+    ) -> anyhow::Result<()> {
+        let prepared = reg.prepare(
+            plugin,
+            vec![Arc::new(Declares(decl.clone()))],
+            PluginCredentialDecl::default(),
+            |local| Ok(crate::engine::engine::component_name(plugin, local)),
+        )?;
+        reg.insert(prepared);
+        Ok(())
+    }
+
+    /// A plugin's whole declaration, with no presenter.
+    fn register_plugin(
+        reg: &mut PresenterRegistry,
+        plugin: &str,
+        decl: &PluginCredentialDecl,
+    ) -> anyhow::Result<()> {
+        let prepared = reg.prepare(plugin, Vec::new(), decl.clone(), |_| {
+            anyhow::bail!("nothing to name")
+        })?;
+        reg.insert(prepared);
+        Ok(())
+    }
+
+    /// G8: a plugin with no presenter declares CI detectors and
+    /// identity-token providers; a detector two plugins declare is refused
+    /// whichever registers first, naming both plugins, and the refused one
+    /// leaves the registry as it was.
+    #[test]
+    fn a_plugin_declares_ci_detectors_without_a_presenter() {
+        let a = PluginCredentialDecl {
+            ci_detectors: vec![CiDetector::new("ci_x", "X_CI")],
+            id_token_providers: vec![IdTokenProvider::new("ci_x", "mint")],
+        };
+        let b = PluginCredentialDecl {
+            ci_detectors: vec![CiDetector::new("ci_x", "OTHER_CI")],
+            ..PluginCredentialDecl::default()
+        };
+        for (first, second) in [(("a", &a), ("b", &b)), (("b", &b), ("a", &a))] {
+            let mut reg = PresenterRegistry::default();
+            register_plugin(&mut reg, first.0, first.1).expect("the first registers");
+            assert_eq!(
+                reg.reservations()
+                    .ci_detectors()
+                    .iter()
+                    .map(|d| d.env.as_str())
+                    .collect::<Vec<_>>(),
+                [first.1.ci_detectors[0].env.as_str()],
+            );
+            let before = reg.reservations().clone();
+            let err =
+                register_plugin(&mut reg, second.0, second.1).expect_err("the second is refused");
+            let msg = format!("{err:#}");
+            for want in ["plugin `a`", "plugin `b`", "`ci_x`"] {
+                assert!(msg.contains(want), "{} first: {want} in {msg}", first.0);
+            }
+            assert_eq!(reg.reservations(), &before, "{} first: unchanged", first.0);
+            assert!(reg.components().is_empty());
+        }
+
+        // The providers ride along for the function registry, presenters or
+        // not; detectors join the reservations beside a presenter's.
+        let reg = PresenterRegistry::default();
+        let prepared = reg
+            .prepare("a", Vec::new(), a.clone(), |_| anyhow::bail!("nothing"))
+            .expect("prepare");
+        assert_eq!(prepared.id_token_providers(), a.id_token_providers);
+        let prepared = reg
+            .prepare(
+                "a",
+                vec![Arc::new(Declares(PresenterDecl::default()))],
+                a.clone(),
+                |local| Ok(crate::engine::engine::component_name("a", local)),
+            )
+            .expect("prepare");
+        assert_eq!(prepared.id_token_providers(), a.id_token_providers);
+        assert_eq!(
+            prepared.res.as_ref().map(|r| r.ci_detectors().len()),
+            Some(1)
+        );
+    }
+
+    /// G4/G5: a clash is refused whichever plugin registers first, naming
+    /// both components and what they contest, and a refused prepare leaves
+    /// the registry as it was.
+    #[test]
+    fn a_clash_is_refused_in_either_registration_order() {
+        let clashes: [(&str, PresenterDecl, PresenterDecl, &str); 2] = [
+            (
+                "env prefix overlap",
+                PresenterDecl {
+                    env_prefixes: vec!["TOOL_".to_string()],
+                    ..PresenterDecl::default()
+                },
+                PresenterDecl {
+                    env_prefixes: vec!["TOOL_CONFIG_".to_string()],
+                    ..PresenterDecl::default()
+                },
+                "TOOL_",
+            ),
+            (
+                "kind clash",
+                PresenterDecl {
+                    kinds: vec![MaterialKindDecl::new("pair", &["a"], &[])],
+                    ..PresenterDecl::default()
+                },
+                PresenterDecl {
+                    kinds: vec![MaterialKindDecl::new("pair", &["b"], &[])],
+                    ..PresenterDecl::default()
+                },
+                "`pair`",
+            ),
+        ];
+        for (row, a, b, contested) in &clashes {
+            for (first, second) in [(("a", a), ("b", b)), (("b", b), ("a", a))] {
+                let mut reg = PresenterRegistry::default();
+                register(&mut reg, first.0, first.1).expect("the first registers");
+                let before = reg.reservations().clone();
+                let err =
+                    register(&mut reg, second.0, second.1).expect_err("the second is refused");
+                let msg = format!("{err:#}");
+                for want in ["`a.p`", "`b.p`", contested] {
+                    assert!(
+                        msg.contains(want),
+                        "{row}, {} first: {want} in {msg}",
+                        first.0
+                    );
+                }
+                assert_eq!(reg.components(), [format!("{}.p", first.0)], "{row}");
+                assert_eq!(reg.reservations(), &before, "{row}: unchanged");
+            }
+        }
+    }
+
+    /// A plugin with no presenters changes nothing.
+    #[test]
+    fn a_plugin_without_presenters_changes_nothing() {
+        let mut reg = PresenterRegistry::default();
+        let decl = PresenterDecl {
+            kinds: vec![MaterialKindDecl::new("pair", &["a"], &[])],
+            ..PresenterDecl::default()
+        };
+        register(&mut reg, "a", &decl).expect("register");
+        let before = reg.reservations().clone();
+        let prepared = reg
+            .prepare("b", Vec::new(), PluginCredentialDecl::default(), |_| {
+                anyhow::bail!("nothing to name")
+            })
+            .expect("nothing to check");
+        reg.insert(prepared);
+        assert_eq!(reg.reservations(), &before);
+        assert_eq!(reg.components(), ["a.p"]);
+    }
 }

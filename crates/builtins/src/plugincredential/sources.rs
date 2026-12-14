@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const GENERIC_OIDC_TOKEN: &str = "HEPH_OIDC_TOKEN";
-const GENERIC_OIDC_TOKEN_FILE: &str = "HEPH_OIDC_TOKEN_FILE";
+pub(crate) const GENERIC_OIDC_TOKEN: &str = "HEPH_OIDC_TOKEN";
+pub(crate) const GENERIC_OIDC_TOKEN_FILE: &str = "HEPH_OIDC_TOKEN_FILE";
 
 /// Every builtin source kind, for the engine to register under `auth`.
 pub fn sources() -> Vec<Arc<dyn CredentialSource>> {

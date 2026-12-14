@@ -10,7 +10,7 @@ use crate::provider::Approval;
 use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -398,6 +398,8 @@ pub const STATIC_NAMESPACES: &[&str] = &["core", "types"];
 #[derive(Default)]
 pub struct FunctionRegistry {
     map: BTreeMap<String, BTreeMap<String, RegisteredFn>>,
+    /// Identity-token provider name → (plugin, its declaration).
+    id_token_providers: BTreeMap<String, (String, crate::credential::IdTokenProvider)>,
     /// The named types ([`ParamType::Named`]) the host has defined, by name.
     types: BTreeMap<String, ParamType>,
     /// The signatures as declared, of the functions whose signature names a
@@ -413,6 +415,55 @@ impl FunctionRegistry {
     /// type is held resolved against the types defined so far
     /// ([`define_type`](Self::define_type)).
     pub fn insert(&mut self, plugin: &str, defs: Vec<PluginFnDef>) -> anyhow::Result<()> {
+        self.insert_with(plugin, defs, &[])
+    }
+
+    /// [`insert`](Self::insert), plus the identity-token providers `plugin`
+    /// declares ([`PluginCredentialDecl::id_token_providers`](crate::credential::PluginCredentialDecl::id_token_providers)).
+    /// All or nothing: a provider whose function is not among `defs`, or
+    /// whose name another plugin (or this one) already provides, is refused
+    /// too.
+    pub fn insert_with(
+        &mut self,
+        plugin: &str,
+        defs: Vec<PluginFnDef>,
+        providers: &[crate::credential::IdTokenProvider],
+    ) -> anyhow::Result<()> {
+        let mut names = BTreeSet::new();
+        for p in providers {
+            if p.name.is_empty() {
+                anyhow::bail!("plugin {plugin:?} declares an identity-token provider with no name");
+            }
+            if !defs.iter().any(|d| d.name == p.function) {
+                anyhow::bail!(
+                    "plugin {plugin:?} declares the identity-token provider `{}` as its function \
+                     {:?}, which it does not export",
+                    p.name,
+                    p.function
+                );
+            }
+            if let Some((owner, _)) = self.id_token_providers.get(&p.name) {
+                anyhow::bail!(
+                    "plugin {plugin:?} declares the identity-token provider `{}`, which plugin \
+                     {owner:?} already provides",
+                    p.name
+                );
+            }
+            if !names.insert(p.name.as_str()) {
+                anyhow::bail!(
+                    "plugin {plugin:?} declares the identity-token provider `{}` twice",
+                    p.name
+                );
+            }
+            for rule in &p.available {
+                rule.check().map_err(|e| {
+                    anyhow::anyhow!(
+                        "plugin {plugin:?} declares the identity-token provider `{}`: {e:#}",
+                        p.name
+                    )
+                })?;
+            }
+        }
         if defs.is_empty() {
             return Ok(());
         }
@@ -445,6 +496,10 @@ impl FunctionRegistry {
         }
         self.map.insert(plugin.to_string(), fns);
         self.declared.extend(declared);
+        for p in providers {
+            self.id_token_providers
+                .insert(p.name.clone(), (plugin.to_string(), p.clone()));
+        }
         Ok(())
     }
 
@@ -482,6 +537,29 @@ impl FunctionRegistry {
     /// Look up a single function by plugin + function name.
     pub fn get(&self, plugin: &str, func: &str) -> Option<&RegisteredFn> {
         self.map.get(plugin).and_then(|m| m.get(func))
+    }
+
+    /// The `(plugin, function)` that mints identity tokens for the provider
+    /// `name`, if a registered plugin declares one.
+    pub fn id_token_provider(&self, name: &str) -> Option<(&str, &str)> {
+        self.id_token_providers
+            .get(name)
+            .map(|(p, d)| (p.as_str(), d.function.as_str()))
+    }
+
+    /// Every registered identity-token provider name, sorted.
+    pub fn id_token_providers(&self) -> impl Iterator<Item = &str> {
+        self.id_token_providers.keys().map(String::as_str)
+    }
+
+    /// Every registered identity-token provider with the plugin declaring
+    /// it, sorted by provider name.
+    pub fn id_token_provider_decls(
+        &self,
+    ) -> impl Iterator<Item = (&str, &crate::credential::IdTokenProvider)> {
+        self.id_token_providers
+            .values()
+            .map(|(plugin, decl)| (plugin.as_str(), decl))
     }
 
     /// Iterate `(plugin, function name, function)` over every registered

@@ -113,6 +113,9 @@ pub struct PluginParts {
     pub runners: Vec<Arc<dyn hexecrunner::registry::ExecRunner>>,
     /// Credential presenters, each reachable as `<plugin>.<local>`.
     pub presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
+    /// What the plugin declares about credentials as a whole (CI detectors,
+    /// identity-token providers), presenters or not.
+    pub credential_decl: hplugin::credential::PluginCredentialDecl,
     /// Credential source kinds, each reachable as `<plugin>.<local>`.
     pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
 }
@@ -131,6 +134,11 @@ impl PluginParts {
         presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
     ) -> Self {
         self.presenters.extend(presenters);
+        self
+    }
+
+    pub fn with_credential_decl(mut self, decl: hplugin::credential::PluginCredentialDecl) -> Self {
+        self.credential_decl = decl;
         self
     }
 
@@ -1167,8 +1175,8 @@ impl Engine {
         })?;
         // `auth.credential` plus the `heph.auth.*` functions — no provider: the
         // functions are the plugin's, so nothing has to stand in for one.
-        // `heph.auth.oidc("github_actions")` calls `heph.gh.actions_id_token`
-        // through the slot (D7).
+        // `heph.auth.oidc("<provider>")` calls the function a plugin declares
+        // for that identity-token provider, through the slot (G8).
         engine.register_plugin("auth", |init| {
             Ok(PluginParts::default()
                 .with_driver(Box::new(hbuiltins::plugincredential::Driver))
@@ -1176,6 +1184,7 @@ impl Engine {
                     Arc::clone(&init.functions),
                 ))
                 .with_presenters(hbuiltins::plugincredential::presenters::presenters())
+                .with_credential_decl(hbuiltins::plugincredential::functions::credential_decl())
                 .with_sources(hbuiltins::plugincredential::sources::sources()))
         })?;
         engine.register_plugin("query", |_| {
@@ -1497,11 +1506,12 @@ impl Engine {
             hooks,
             runners,
             presenters,
+            credential_decl,
             sources,
         } = parts;
         let presenters = self
             .presenters
-            .prepare(name, presenters, |local| {
+            .prepare(name, presenters, credential_decl, |local| {
                 resolve_component_name(name, local, "credential presenter")
             })
             .with_context(|| format!("registering the credential presenters of {source}"))?;
@@ -1617,7 +1627,7 @@ impl Engine {
             anyhow::anyhow!("{source} registered after the engine handed out its function registry")
         })?;
         registry
-            .insert(name, functions)
+            .insert_with(name, functions, presenters.id_token_providers())
             .with_context(|| format!("registering the functions of {source}"))?;
         // A presentation's `helper` is typed by every registered presenter's
         // settings, so each plugin adding presenters redefines it.

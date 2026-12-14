@@ -267,22 +267,31 @@ skipped in silence.
   `merged_files`, `shims`, `accepts`, `responds`, `reads_request`,
   `templated`) and what its plugin declares through it: the material
   `kinds` it knows, `content_selectors`, `env_prefixes` and `owned_names`
-  it reserves, and its claim rules (`uniform_claims`, `env_claim`); the
-  host refuses a clash with any registered declaration, whichever loaded
-  first. It also carries `helper_fields`: the settings a helper naming the
-  presenter takes, each `{"name", "ty"}` with `ty` one of `"string"`,
-  `"bool"`, `"int"`, `"strings"` or `{"one_of": [...]}` (a serde default:
-  absent is none), from which the host types a presentation's `helper`.
-  An `accepts` entry (an `AcceptedField`, also `PRESENTER_REQUIRES`'
-  answer) may carry a `hint` (a serde default, absent when unset): what the
-  declaration can set instead of yielding the field, which ends the kind
-  check's refusal. And `ParamType` gains `named` (7, a string beside `kind`): a type the
-  host defines by name once every plugin has registered (a presentation's
+  it reserves, and its claim rules (`uniform_claims`, `env_claim`). It
+  also carries `helper_fields`: the settings a helper naming the presenter
+  takes, each `{"name", "ty"}` with `ty` one of `"string"`, `"bool"`,
+  `"int"`, `"strings"` or `{"one_of": [...]}` (a serde default: absent is
+  none), from which the host types a presentation's `helper`. An `accepts`
+  entry (an `AcceptedField`, also `PRESENTER_REQUIRES`' answer) may carry a
+  `hint` (a serde default, absent when unset): what the declaration can set
+  instead of yielding the field, which ends the kind check's refusal. And
+  `ParamType` gains `named` (7, a string beside `kind`): a type the host
+  defines by name once every plugin has registered (a presentation's
   `helper` is `credential.helper`), standing for `kind` until then; a peer
-  that skips it reads `kind`, the same fallback. Source methods `SOURCE_YIELDS` (1,
-  synchronous, at parse), `SOURCE_PROBE` and `SOURCE_ACQUIRE` (2, 3), which
+  that skips it reads `kind`, the same fallback.
+  `PluginComponents` also gains `credential_decl`: serde-JSON of a
+  `PluginCredentialDecl`, what the plugin declares as a whole, presenters
+  or not (empty bytes for none; undecodable bytes fail the load): its
+  `ci_detectors` (`CiDetector`: name, variable, optional value) and
+  `id_token_providers` (`IdTokenProvider`: name, the plugin function that
+  mints for it). The host refuses a clash with any registered
+  declaration, whichever loaded first. Source methods
+  `SOURCE_YIELDS` (1, synchronous, at parse; the request is
+  `[config, kinds]`, the source's config and every registered
+  `MaterialKindDecl`), `SOURCE_PROBE` and `SOURCE_ACQUIRE` (2, 3), which
   get a `StableSourceContext` the host answers: `CONTEXT_ROOT`,
-  `CONTEXT_ENV` (synchronous), `CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`
+  `CONTEXT_ENV`, `CONTEXT_KINDS` (5, the registered kinds; synchronous),
+  `CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`
   (waited on; a command runs through the host's exec runner). The host
   registers a cdylib's presenters and sources exactly as a builtin's, with
   the same declaration and render checks. A layout change to the component

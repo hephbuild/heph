@@ -26,16 +26,14 @@ use crate::commands::bootstrap;
 use crate::commands::progress_app::{
     DashboardArgs, request_state, run_with_progress, run_with_progress_out,
 };
-use crate::engine::credential::{Chain, source_login};
+use crate::engine::credential::{Chain, parse_for_fetch, source_login};
 use crate::engine::credential_presenter::PresenterPluginMissing;
 use crate::engine::{Engine, get_cwp};
 use crate::tui::session::SessionSlot;
 use crate::tui::{self, AppContext, LogSink};
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
-use hbuiltins::plugincredential::{
-    CredentialDef, DRIVER_NAME, SourceDecl, SourceKind, parse_declaration,
-};
+use hbuiltins::plugincredential::{CredentialDef, DRIVER_NAME, SourceDecl, SourceKind};
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
 use hplugin::credential::source::Yield;
@@ -991,7 +989,7 @@ async fn explain_body(
             spec.driver
         );
     }
-    let def = parse_declaration(&spec)?;
+    let def = parse_for_fetch(&spec)?;
     let steps = explain_steps(&engine, &rs, &addr, &def).await?;
     let caches = explain_caches(&engine, &addr);
     let prediction = explain_refresh(&engine, &addr, &def, &steps);
@@ -1224,7 +1222,7 @@ async fn login_body(
             if spec.driver != DRIVER_NAME {
                 anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
             }
-            vec![(addr, parse_declaration(&spec)?)]
+            vec![(addr, parse_for_fetch(&spec)?)]
         }
         Wanted::All(m) => {
             let discovery = crate::engine::Discovery::keep_going_unless(fail_fast, &gaps);
@@ -1458,7 +1456,7 @@ async fn credentials_matching(
             continue;
         }
         let addr = spec.addr.clone();
-        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
         out.push((addr, def));
     }
     out.sort_by_key(|a| a.0.format());
@@ -1881,7 +1879,7 @@ mod tests {
         let rs = engine.new_state();
         let addr = token();
         let spec = Arc::clone(&engine).get_spec(rs.clone(), &addr).await?;
-        let def = parse_declaration(&spec)?;
+        let def = parse_for_fetch(&spec)?;
         let steps = explain_steps(&engine, &rs, &addr, &def).await?;
 
         let text = render_explain(&addr, &steps)?;
@@ -2540,7 +2538,7 @@ mod tests {
     async fn explain_json(engine: &Arc<Engine>) -> anyhow::Result<serde_json::Value> {
         let rs = engine.new_state();
         let spec = Arc::clone(engine).get_spec(rs.clone(), &token()).await?;
-        let def = parse_declaration(&spec)?;
+        let def = parse_for_fetch(&spec)?;
         let steps = explain_steps(engine, &rs, &token(), &def).await?;
         let prediction = explain_refresh(engine, &token(), &def, &steps);
         let view = explain_view(&token(), steps, Vec::new(), prediction);

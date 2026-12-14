@@ -38,9 +38,10 @@ pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
 }
 
 /// `heph.<plugin>.<name>(...)`, from a sealed registry holding `auth`'s
-/// functions and the vendor plugins' (`gh`, `aws`, `gcp`, `oci`):
-/// `heph.auth.oidc("github_actions")` calls `heph.gh.actions_id_token`
-/// through it (D7).
+/// functions and the vendor plugins' (`gh`, `aws`, `gcp`, `oci`), with the
+/// identity-token providers `gh`'s presenter declares, as the engine
+/// registers them: `heph.auth.oidc("github_actions")` calls
+/// `heph.gh.actions_id_token` through it (G8).
 pub(super) fn call_fn(
     plugin: &str,
     name: &str,
@@ -55,8 +56,12 @@ pub(super) fn call_fn(
             hbuiltins::plugincredential::functions::definitions(Arc::clone(&slot)),
         )
         .expect("auth functions");
+    let gh_providers: Vec<_> = hplugin_gh::credential::presenters()
+        .iter()
+        .flat_map(|p| p.declaration().id_token_providers)
+        .collect();
     registry
-        .insert("gh", hplugin_gh::credential::functions("gh"))
+        .insert_with("gh", hplugin_gh::credential::functions("gh"), &gh_providers)
         .expect("gh functions");
     registry
         .insert("aws", hplugin_aws::functions::functions("aws"))
@@ -227,8 +232,9 @@ fn auth_source_resolution_keys_are_unchanged() {
     check(cases, GOLDEN_SOURCES);
 }
 
-/// D7, D3: `heph.auth.oidc("github_actions", audience = a)` is
-/// `heph.gh.actions_id_token(audience = a)`, and both are the `heph.auth.http`
+/// G8, D3: `heph.auth.oidc("github_actions", audience = a)` is
+/// `heph.gh.actions_id_token(audience = a)`, the function gh declares for the
+/// provider, and both are the `heph.auth.http`
 /// source a BUILD file could write by hand: one declaration, one key.
 #[test]
 fn oidc_github_actions_maps_to_the_gh_http_source() {
@@ -238,7 +244,6 @@ fn oidc_github_actions_maps_to_the_gh_http_source() {
         vec![s("github_actions")],
         &[("audience", aud.clone())],
     );
-    let default = call("oidc", vec![], &[("audience", aud.clone())]);
     let gh = call_fn("gh", "actions_id_token", vec![], &[("audience", aud)]);
     let by_hand = call(
         "http",
@@ -261,7 +266,6 @@ fn oidc_github_actions_maps_to_the_gh_http_source() {
         ],
     );
     assert_eq!(legacy, gh);
-    assert_eq!(default, gh);
     assert_eq!(key_of(&legacy), key_of(&by_hand));
     assert_eq!(key_of(&gh), key_of(&by_hand));
 }

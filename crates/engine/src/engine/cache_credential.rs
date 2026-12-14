@@ -25,7 +25,7 @@ use crate::engine::live_credential::{Held, Refresher, Remembered};
 use crate::engine::remote_cache_credential::{ClientMaterial, client_material};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
-use hbuiltins::plugincredential::{DRIVER_NAME, parse_declaration};
+use hbuiltins::plugincredential::{DRIVER_NAME, SourceDecl, parse_declaration};
 use hcore::events::BuildEventKind;
 pub use hcore::events::CacheDisablePhase;
 use hcore::hasync::StdCancellationToken;
@@ -1528,7 +1528,7 @@ impl Engine {
         let def = parse_declaration(&spec).with_context(|| format!("credential {node}"))?;
         let mut edges = Vec::new();
         let edge = |to| ClosureEdge { to, read: false };
-        for source in &def.sources {
+        for source in def.sources.iter().flat_map(SourceDecl::alternatives) {
             for tool in source.tools() {
                 edges.push(edge(
                     crate::engine::credential::parse_tool(tool, node)?.r#ref,
@@ -1561,7 +1561,7 @@ impl Engine {
             .get_spec(rs.clone(), credential)
             .await
             .ok()?;
-        let def = parse_declaration(&spec).ok()?;
+        let def = crate::engine::credential::parse_for_fetch(&spec).ok()?;
         def.sources.get(acquired.source_index)?;
         // A cache credential is acquired under the root chain (above).
         Some(Refresher::new(

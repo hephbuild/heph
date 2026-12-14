@@ -80,6 +80,27 @@ fn ser_ttl<S: serde::Serializer>(v: &Option<Duration>, s: S) -> Result<S::Ok, S:
 }
 
 impl CredentialDef {
+    /// Every detecting source ([`source::SourceKind::Detect`]) with exactly
+    /// one candidate available on the host `env` and `exists` read becomes
+    /// that candidate ([`SourceDecl::detect`]). Called where material is
+    /// fetched, never where the declaration is hashed or checked: what the
+    /// host offers picks a source, and reaches no key.
+    #[must_use]
+    pub fn detect_providers(
+        mut self,
+        env: &dyn Fn(&str) -> Option<String>,
+        exists: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Self {
+        if self.sources.iter().any(SourceDecl::is_detect) {
+            self.sources = self
+                .sources
+                .into_iter()
+                .map(|s| s.detect(env, exists))
+                .collect();
+        }
+        self
+    }
+
     /// The presentation a given source uses: its own override, or the
     /// credential's.
     ///
