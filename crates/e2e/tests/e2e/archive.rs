@@ -351,6 +351,43 @@ target(
     Ok(())
 }
 
+/// `prefix` takes a `${read://…}`: the host appends the edge, builds the
+/// producer and substitutes its contents, so the entries are named after
+/// what the producer wrote, in the producer's own workspace.
+#[tokio::test]
+async fn create_takes_its_prefix_from_a_producer() -> anyhow::Result<()> {
+    for version in ["1.2.3", "2.0.0"] {
+        let ws = workspace()?;
+        ws.write_build_file(
+            "p",
+            &format!(
+                r#"{PRODUCERS}
+target(name = "version", driver = "bash", run = 'printf {version} > "$OUT"', out = "version.txt")
+target(
+    name = "pack",
+    driver = "archive.create",
+    deps = [":a"],
+    strip_prefix = "p/out",
+    prefix = "tool-${{read://p:version}}",
+    out = "pack.tar",
+)
+target(name = "unpacked", driver = "archive.extract", src = ":pack")
+"#
+            ),
+        );
+        let result = ws.run("//p:unpacked").await?;
+        assert_eq!(
+            files(&result),
+            vec![(
+                format!("p/unpacked/tool-{version}/a.txt"),
+                "aye".to_string(),
+                false
+            )],
+        );
+    }
+    Ok(())
+}
+
 /// A packed file not under `strip_prefix` fails the target through the
 /// engine, naming the file and the option.
 #[tokio::test]
