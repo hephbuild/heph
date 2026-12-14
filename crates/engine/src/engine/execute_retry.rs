@@ -70,7 +70,47 @@ pub struct AttemptRecord {
     pub backoff_ms: u64,
     /// How long this attempt's admission waited for its resources.
     pub queue_wait_ms: u64,
+    /// Where the attempt's output starts in the run's log, in bytes: in the
+    /// failure slot's `log.txt` once a final failure filled it (which may
+    /// have dropped part of an earlier attempt, D9), in the live log (`heph
+    /// log`) otherwise. `None` for a run with no live log (`--shell`,
+    /// credential material).
+    pub log_offset: Option<u64>,
 }
+
+/// The line that closes a retried attempt in the run's log (D9), fixed and
+/// golden-tested: `── attempt n of M: <kind>: <detail> ──`, `M` counting
+/// the first attempt and every retry the policy allows. An empty detail
+/// leaves out its `: `; a detail is one line, so a line break or other
+/// control character in it reads as a space, and it is cut at
+/// [`HEADER_DETAIL_CAP`] bytes.
+pub(crate) fn attempt_header(n: u32, max_attempts: u32, mark: &Retryable) -> String {
+    let mut detail: String = mark
+        .detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if detail.len() > HEADER_DETAIL_CAP {
+        let mut cut = HEADER_DETAIL_CAP;
+        while !detail.is_char_boundary(cut) {
+            cut = cut.saturating_sub(1);
+        }
+        detail.truncate(cut);
+        detail.push('…');
+    }
+    let detail = detail.trim();
+    if detail.is_empty() {
+        format!("── attempt {n} of {max_attempts}: {} ──\n", mark.kind)
+    } else {
+        format!(
+            "── attempt {n} of {max_attempts}: {}: {detail} ──\n",
+            mark.kind
+        )
+    }
+}
+
+/// The most of a detail an attempt header shows, in bytes.
+pub(crate) const HEADER_DETAIL_CAP: usize = 512;
 
 /// The retry state of one execute: the one thing that lives across its
 /// attempts (I2). Empty, allocating nothing, until a failure needs it.
@@ -132,8 +172,7 @@ impl RetryState {
                     duration_ms: a.duration_ms,
                     backoff_ms: a.backoff_ms,
                     queue_wait_ms: a.queue_wait_ms,
-                    // Wired once `AttemptRecord` carries the log's offset.
-                    log_offset: None,
+                    log_offset: a.log_offset,
                 })
                 .collect(),
         }
@@ -313,7 +352,51 @@ mod tests {
             duration_ms: 0,
             backoff_ms: 0,
             queue_wait_ms: 0,
+            log_offset: None,
         });
+    }
+
+    /// D9: the header is a fixed format, read by people and tools alike.
+    #[test]
+    fn attempt_header_golden() {
+        use hplugin::error::RetryableKind;
+        let cases = [
+            (
+                1,
+                4,
+                Retryable::new(RetryableKind::HttpStatus, "429"),
+                "── attempt 1 of 4: http_status: 429 ──\n",
+            ),
+            (
+                2,
+                3,
+                Retryable::new(RetryableKind::Timeout, ""),
+                "── attempt 2 of 3: timeout ──\n",
+            ),
+            (
+                3,
+                101,
+                Retryable::new(RetryableKind::LogMatch, "line one\nline\ttwo\r"),
+                "── attempt 3 of 101: log_match: line one line two ──\n",
+            ),
+            (
+                1,
+                2,
+                Retryable::new(RetryableKind::Transport, "  "),
+                "── attempt 1 of 2: transport ──\n",
+            ),
+        ];
+        for (n, m, mark, want) in cases {
+            assert_eq!(attempt_header(n, m, &mark), want);
+        }
+        // A long detail is cut on a char boundary, and the header stays one
+        // line.
+        let long = Retryable::new(RetryableKind::Other, "é".repeat(HEADER_DETAIL_CAP));
+        let h = attempt_header(1, 2, &long);
+        assert!(h.starts_with("── attempt 1 of 2: other: é"), "{h}");
+        assert!(h.ends_with("… ──\n"), "{h}");
+        assert_eq!(h.matches('\n').count(), 1);
+        assert!(h.len() < HEADER_DETAIL_CAP + 64);
     }
 
     /// The order is the spec's: a stop wins over an abandoned, retryable
@@ -509,6 +592,7 @@ mod tests {
             duration_ms: 7,
             backoff_ms: 0,
             queue_wait_ms: 2,
+            log_offset: Some(42),
         });
         let data = state.data();
         assert_eq!(data.outcome, "passed_after_retry");

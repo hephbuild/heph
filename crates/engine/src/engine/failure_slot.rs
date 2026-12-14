@@ -376,6 +376,10 @@ pub struct FailureSlot {
     /// what tells the engine not to ask whether `heph log` can read a log
     /// for the failure, so no row points at a log with nothing in it.
     pub wrote_nothing: bool,
+    /// Where each attempt of a retried run starts in the slot's `log.txt`,
+    /// in bytes, in order, the final attempt last (engine-retry D9). Empty
+    /// for a run that was not retried, or whose log was not kept on disk.
+    pub attempt_offsets: Vec<u64>,
 }
 
 impl FailureSlot {
@@ -445,8 +449,10 @@ enum LogSource {
     File(PathBuf),
     Bytes(Vec<u8>),
     /// A run's live log, read through the descriptor its writer opened, so
-    /// it is this run's bytes whatever happens to the path.
-    Fd(std::fs::File),
+    /// it is this run's bytes whatever happens to the path; with the
+    /// attempts that ended before the final one, for a retried run, which
+    /// the copy bounds ([`copy_attempts`]).
+    Fd(std::fs::File, Vec<crate::engine::run_log::AttemptSpan>),
 }
 
 /// One failed run, as [`FailureSlots::fill`] needs it.
@@ -895,7 +901,7 @@ impl FailureSlots {
     /// reads it back from. Never fails: whatever goes wrong is logged, and the
     /// target's own error is what surfaces.
     pub(crate) async fn fill(&self, fill: Fill<'_>) -> FailureSlot {
-        self.fill_with(fill, None, SlotIo::REAL).await
+        self.fill_with(fill, None, Vec::new(), SlotIo::REAL).await
     }
 
     /// [`fill`](Self::fill) from the run's live log
@@ -905,12 +911,18 @@ impl FailureSlots {
     /// keeps no log at all (RUN-19): the slot is still filled, so an older
     /// run's log is never read as this one's, and says the run wrote
     /// nothing ([`FailureSlot::wrote_nothing`]).
+    ///
+    /// `earlier`: a retried run's attempts before the final one, which share
+    /// its live file; the slot's `log.txt` keeps them bounded
+    /// ([`copy_attempts`]).
     pub(crate) async fn fill_live(
         &self,
         fill: Fill<'_>,
         live: Option<std::fs::File>,
+        earlier: Vec<crate::engine::run_log::AttemptSpan>,
     ) -> FailureSlot {
-        self.fill_with(fill, Some(live), SlotIo::REAL).await
+        self.fill_with(fill, Some(live), earlier, SlotIo::REAL)
+            .await
     }
 
     /// [`fill`](Self::fill), with the file operations injected. `live` is
@@ -920,13 +932,14 @@ impl FailureSlots {
         &self,
         fill: Fill<'_>,
         live: Option<Option<std::fs::File>>,
+        earlier: Vec<crate::engine::run_log::AttemptSpan>,
         ops: SlotIo,
     ) -> FailureSlot {
         // RUN-19: a run that wrote nothing keeps no log, decided by the
         // log's length in bytes, never by its text.
         let (source, live_empty) = match live {
             Some(file) => match file.filter(|f| f.metadata().is_ok_and(|m| m.len() > 0)) {
-                Some(file) => (Some(LogSource::Fd(file)), false),
+                Some(file) => (Some(LogSource::Fd(file, earlier)), false),
                 None => (None, true),
             },
             None if fill.keep_log => (select_log(fill.addr, fill.err), false),
@@ -1078,6 +1091,7 @@ impl FailureSlots {
                             .map(hplugin::error::error_frames),
                         fixes: built.fixes,
                         wrote_nothing,
+                        attempt_offsets: built.attempt_offsets,
                     }
                 }
                 Err(e) => {
@@ -1125,6 +1139,7 @@ impl FailureSlots {
             log_lines: filled.log_lines,
             material: fill.material,
             wrote_nothing: filled.wrote_nothing,
+            attempt_offsets: filled.attempt_offsets,
         }
     }
 }
@@ -1494,6 +1509,8 @@ struct Filled {
     fixes: Option<PathBuf>,
     /// The run wrote nothing ([`FailureSlot::wrote_nothing`]).
     wrote_nothing: bool,
+    /// [`FailureSlot::attempt_offsets`].
+    attempt_offsets: Vec<u64>,
 }
 
 /// The files under `out` (a slot's `out/`) at `package`, grouped by first
@@ -1669,7 +1686,7 @@ fn resolve_in_roots(path: &Path, roots: &[PathBuf]) -> io::Result<Option<PathBuf
 fn log_len(source: &LogSource) -> io::Result<u64> {
     match source {
         LogSource::File(path) => std::fs::metadata(path).map(|m| m.len()),
-        LogSource::Fd(file) => file.metadata().map(|m| m.len()),
+        LogSource::Fd(file, _) => file.metadata().map(|m| m.len()),
         LogSource::Bytes(bytes) => Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
     }
 }
@@ -1724,7 +1741,7 @@ fn memory_tail(source: &LogSource, lines: usize) -> io::Result<LogTail> {
             let len = file.metadata()?.len();
             hplugin::error::read_tail_at(len, |buf, off| file.read_at(buf, off), lines)
         }
-        LogSource::Fd(file) => {
+        LogSource::Fd(file, _) => {
             use std::os::unix::fs::FileExt as _;
             let len = file.metadata()?.len();
             hplugin::error::read_tail_at(len, |buf, off| file.read_at(buf, off), lines)
@@ -1784,6 +1801,8 @@ struct Built {
     out_error: Option<anyhow::Error>,
     /// The slot's `fixes.txt`, when there were fixes to list.
     fixes: Option<PathBuf>,
+    /// [`FailureSlot::attempt_offsets`].
+    attempt_offsets: Vec<u64>,
 }
 
 /// Build the slot `key` under `root` from `log` and the `failure_out` tar
@@ -1816,6 +1835,7 @@ fn fill_slot(
     let mut temp = TempDir(Some(root.join(temp_name(key))));
     std::fs::create_dir(temp.path())
         .with_context(|| format!("creating {}", temp.path().display()))?;
+    let mut attempt_offsets = Vec::new();
     let log = match log {
         Some(source) => {
             let path = temp.path().join(LOG);
@@ -1824,8 +1844,13 @@ fn fill_slot(
                     .with_context(|| format!("copying {} to {}", from.display(), path.display()))?,
                 LogSource::Bytes(bytes) => std::fs::write(&path, bytes)
                     .with_context(|| format!("writing {}", path.display()))?,
-                LogSource::Fd(from) => copy_fd(from, &path)
+                LogSource::Fd(from, earlier) if earlier.is_empty() => copy_fd(from, &path)
                     .with_context(|| format!("copying the live log to {}", path.display()))?,
+                LogSource::Fd(from, earlier) => {
+                    attempt_offsets = copy_attempts(from, &path, earlier).with_context(|| {
+                        format!("copying the retried run's log to {}", path.display())
+                    })?;
+                }
             }
             // Opened only to count; nothing keeps the file (E2).
             let file = std::fs::File::open(&path)
@@ -1899,7 +1924,80 @@ fn fill_slot(
         out: moved.then(|| dest.join(OUT)),
         out_error,
         fixes: wrote_fixes.then(|| dest.join(FIXES)),
+        attempt_offsets,
     })
+}
+
+/// How many attempts before the final one a slot's `log.txt` keeps the end
+/// of (engine-retry D9); older ones keep their header only.
+pub(crate) const KEPT_EARLIER_ATTEMPTS: usize = 10;
+/// How much of the end of each kept earlier attempt the slot's `log.txt`
+/// holds, its header included.
+pub(crate) const EARLIER_ATTEMPT_TAIL: u64 = 256 * 1024;
+
+/// Copy a retried run's live log into the new file `to`, bounded
+/// (engine-retry D9): the final attempt whole, the last
+/// [`EARLIER_ATTEMPT_TAIL`] bytes of each of the
+/// [`KEPT_EARLIER_ATTEMPTS`] most recent earlier ones, from a line's start
+/// when one is in reach, and of every older one its header alone, each cut
+/// said in a line of its own. Returns where each attempt starts in `to`, the
+/// final one last.
+fn copy_attempts(
+    from: &std::fs::File,
+    to: &Path,
+    earlier: &[crate::engine::run_log::AttemptSpan],
+) -> io::Result<Vec<u64>> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::unix::fs::FileExt as _;
+    let len = from.metadata()?.len();
+    let mut out = io::BufWriter::new(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?,
+    );
+    let mut written = 0u64;
+    let copy = |out: &mut io::BufWriter<std::fs::File>, start: u64, end: u64| {
+        let mut src = from;
+        src.seek(io::SeekFrom::Start(start))?;
+        io::copy(&mut src.take(end.saturating_sub(start)), out)
+    };
+    let mut offsets = Vec::with_capacity(earlier.len().saturating_add(1));
+    let keep_from = earlier.len().saturating_sub(KEPT_EARLIER_ATTEMPTS);
+    for (i, a) in earlier.iter().enumerate() {
+        offsets.push(written);
+        let from_byte = if i < keep_from {
+            a.header
+        } else if a.end.saturating_sub(a.start) > EARLIER_ATTEMPT_TAIL {
+            // From the first line's start in the window, unless the window
+            // holds no break before the header (one long line).
+            let cut = a.end.saturating_sub(EARLIER_ATTEMPT_TAIL).max(a.start);
+            let mut window = vec![0u8; usize::try_from(a.header.saturating_sub(cut)).unwrap_or(0)];
+            from.read_exact_at(&mut window, cut)?;
+            window
+                .iter()
+                .position(|b| *b == b'\n')
+                .and_then(|at| u64::try_from(at).ok())
+                .map_or(cut, |at| cut.saturating_add(at).saturating_add(1))
+        } else {
+            a.start
+        };
+        if from_byte > a.start {
+            let dropped = from_byte - a.start;
+            let line = if i < keep_from {
+                format!("[log dropped: {dropped} bytes]\n")
+            } else {
+                format!("[{dropped} bytes dropped]\n")
+            };
+            out.write_all(line.as_bytes())?;
+            written = written.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+        }
+        written = written.saturating_add(copy(&mut out, from_byte, a.end)?);
+    }
+    offsets.push(written);
+    copy(&mut out, earlier.last().map_or(0, |a| a.end), len)?;
+    out.into_inner().map_err(io::IntoInnerError::into_error)?;
+    Ok(offsets)
 }
 
 /// Copy all of `from`, a live log's descriptor, into the new file `to`.
@@ -2539,6 +2637,7 @@ mod tests {
                     scrub: Default::default(),
                 },
                 Some(Some(tempfile::tempfile().expect("an empty live log"))),
+                Vec::new(),
                 SlotIo::REAL,
             )
             .await;
@@ -3080,6 +3179,7 @@ mod tests {
                     scrub: Default::default(),
                 },
                 None,
+                Vec::new(),
                 ops,
             )
             .await
@@ -4025,6 +4125,7 @@ mod tests {
                     }),
                 },
                 None,
+                Vec::new(),
                 FAIL_UP_FRONT,
             )
             .await;

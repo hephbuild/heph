@@ -183,6 +183,11 @@ impl Engine {
         // any other.
         let mut inputs = Some(deps_result);
         let mut wrapper = exec_wrapper;
+        // A retried run's live log, from one attempt to the next (D9).
+        let mut live_log: Option<(
+            Arc<crate::engine::run_log::RunLog>,
+            crate::engine::run_log::LiveGuard,
+        )> = None;
         // The attempt loop's state is this execute's, which
         // `async_recursion` already keeps in a box: boxing the loop again
         // would cost every run an allocation and save no stack.
@@ -247,6 +252,9 @@ impl Engine {
                     (inputs.take().unwrap_or_default(), wrapper.take())
                 };
                 let mut reservation = Some(reservation);
+                // Where this attempt starts in the run's log (D9).
+                let log_offset = (!shell && !outputs_are_material)
+                    .then(|| live_log.as_ref().map_or(0, |(log, _)| log.attempt_start()));
                 let attempted: anyhow::Result<Option<_>> = async {
                 // The run's live log (never on a cache hit). Its file is
                 // created by the run's first byte, so a run that writes
@@ -255,14 +263,19 @@ impl Engine {
                 // whose output is material and whose log stays in its
                 // sandbox, as before. A file that cannot be created fails
                 // the run (`end_run_log`): its output would go nowhere.
-                let live = if shell || outputs_are_material {
-                    None
-                } else {
-                    Some(self.run_logs.create_for_driver(
+                // A retried run's next attempt goes on in the same log,
+                // registered again as the addr's newest (D9).
+                let live = match live_log.take() {
+                    Some(live) => {
+                        live.0.begin_attempt();
+                        Some(live)
+                    }
+                    None if shell || outputs_are_material => None,
+                    None => Some(self.run_logs.create_for_driver(
                         addr,
                         hashin,
                         driver.driver.streams_log(),
-                    ))
+                    )),
                 };
                 let sandbox_dir = {
                     let mut dir = self.home.join("sandbox");
@@ -379,6 +392,77 @@ impl Engine {
                     Ok((Ok(_), _)) | Err(_) => None,
                 };
                 let run = ran.and_then(|(ran, _)| ran.stage(Boundary::Run, addr));
+                use crate::engine::execute_retry::{Verdict, decide};
+                let decide_failed = |err: &anyhow::Error, retry: &mut RetryState| {
+                    // The run's wrapper was told the same (`RunEnd.retrying`).
+                    let failed =
+                        failed_attempt(err, stop_decided, rs.ctoken(), mark.as_ref(), shell);
+                    // Every attempt is recorded once one failed
+                    // retryably, so "attempt n of M" counts them all.
+                    if mark.is_some() || failed.still_running || !retry.attempts.is_empty() {
+                        retry.attempts.push(AttemptRecord {
+                            retryable: mark.clone(),
+                            duration_ms: elapsed_ms(attempt_started),
+                            backoff_ms: 0,
+                            queue_wait_ms: queued_ms,
+                            log_offset,
+                        });
+                    }
+                    decide(
+                        &failed,
+                        retry,
+                        || {
+                            hplugin::retry::RetryPolicy::resolve(
+                                spec.retry.as_ref(),
+                                def.target.retry.as_deref(),
+                            )
+                        },
+                    )
+                };
+                // Decided before the log ends: a retried attempt's log goes
+                // on into the next one, under its header (D9).
+                let decided = run.as_ref().err().map(|err| decide_failed(err, &mut retry));
+                if let (Some(Verdict::Retry), Err(err)) = (&decided, &run) {
+                    tracing::debug!(
+                        addr = %addr,
+                        attempt = retry.count(),
+                        max_attempts = retry.max_attempts(),
+                        error = %format_args!("{err:#}"),
+                        "attempt failed retryably; running it again"
+                    );
+                    if let Some((log, guard)) = live {
+                        let header = retry
+                            .attempts
+                            .last()
+                            .and_then(|a| a.retryable.as_ref())
+                            .map(|mark| {
+                                crate::engine::execute_retry::attempt_header(
+                                    retry.count(),
+                                    retry.max_attempts(),
+                                    mark,
+                                )
+                            })
+                            .unwrap_or_default();
+                        end_attempt_log(&log, err, header, self.sandbox_roots(&sandbox_dir))
+                            .await;
+                        live_log = Some((log, guard));
+                    }
+                    // A retried attempt keeps nothing but its log (I5): no
+                    // write-back, no failure slot. Its sandbox is
+                    // reclaimed, plain directory and FUSE upper alike,
+                    // and the removal has *run* before the execute
+                    // lock is released (I2): the generation check is
+                    // per process, so a removal still queued once
+                    // another process took the lock could delete
+                    // that process's live sandbox. A receiver error
+                    // is a removal dropped unrun: nothing is left to
+                    // run either way.
+                    hcore::hmemoizer::set_phase("execute:retry_reclaim");
+                    let removed =
+                        sandbox_teardown.reclaim_awaitable(self.fuse_upper(&sandbox_dir));
+                    drop(removed.await);
+                    return Ok(None);
+                }
                 // End the live log while the sandbox still exists: a log the
                 // driver returned as an artifact is read from it.
                 let (run, live) = match live {
@@ -394,56 +478,12 @@ impl Engine {
                 let res = match run {
                     Ok(res) => res,
                     Err(err) => {
-                        use crate::engine::execute_retry::{Verdict, decide};
-                        // The run's wrapper was told the same (`RunEnd.retrying`).
-                        let failed =
-                            failed_attempt(&err, stop_decided, rs.ctoken(), mark.as_ref(), shell);
-                        // Every attempt is recorded once one failed
-                        // retryably, so "attempt n of M" counts them all.
-                        if mark.is_some() || failed.still_running || !retry.attempts.is_empty() {
-                            retry.attempts.push(AttemptRecord {
-                                retryable: mark.clone(),
-                                duration_ms: elapsed_ms(attempt_started),
-                                backoff_ms: 0,
-                                queue_wait_ms: queued_ms,
-                            });
-                        }
-                        let verdict = decide(
-                            &failed,
-                            &mut retry,
-                            || {
-                                hplugin::retry::RetryPolicy::resolve(
-                                    spec.retry.as_ref(),
-                                    def.target.retry.as_deref(),
-                                )
-                            },
-                        );
-                        if verdict == Verdict::Retry {
-                            tracing::debug!(
-                                addr = %addr,
-                                attempt = retry.count(),
-                                max_attempts = retry.max_attempts(),
-                                error = %format_args!("{err:#}"),
-                                "attempt failed retryably; running it again"
-                            );
-                            // A retried attempt keeps nothing (I5): no
-                            // write-back, no failure slot, no log (the next
-                            // stage keeps it under a header). Its sandbox is
-                            // reclaimed, plain directory and FUSE upper alike,
-                            // and the removal has *run* before the execute
-                            // lock is released (I2): the generation check is
-                            // per process, so a removal still queued once
-                            // another process took the lock could delete
-                            // that process's live sandbox. A receiver error
-                            // is a removal dropped unrun: nothing is left to
-                            // run either way.
-                            drop(live);
-                            hcore::hmemoizer::set_phase("execute:retry_reclaim");
-                            let removed = sandbox_teardown
-                                .reclaim_awaitable(self.fuse_upper(&sandbox_dir));
-                            drop(removed.await);
-                            return Ok(None);
-                        }
+                        // A run that passed and failed writing its log was
+                        // not decided above.
+                        let verdict = match decided {
+                            Some(verdict) => verdict,
+                            None => decide_failed(&err, &mut retry),
+                        };
                         retry.outcome = Some(match verdict {
                             Verdict::Final(outcome) => outcome,
                             Verdict::Stopped | Verdict::Retry => RetryOutcome::Cancelled,
@@ -547,8 +587,10 @@ impl Engine {
                             // descriptor; its guard unlinks it once the slot
                             // is in place, at the end of this arm.
                             let slot = match live {
-                                Some((_, _, file)) => {
-                                    self.failure_slots.fill_live(fill, file).await
+                                Some((log, _, file)) => {
+                                    self.failure_slots
+                                        .fill_live(fill, file, log.earlier_attempts())
+                                        .await
                                 }
                                 None => self.failure_slots.fill(fill).await,
                             }
@@ -580,6 +622,12 @@ impl Engine {
                         let err = Arc::clone(&self)
                             .reword_removed_generator(&rs, addr, err)
                             .await;
+                        // The record points into the log that outlives the
+                        // run: the slot's, which may have cut the earlier
+                        // attempts (D9).
+                        for (attempt, at) in retry.attempts.iter_mut().zip(&slot.attempt_offsets) {
+                            attempt.log_offset = Some(*at);
+                        }
                         // After the rewording, which may rebuild the error.
                         let err = with_retry(err, &mut retry);
                         let out_error = slot.out_error.clone();
@@ -624,11 +672,29 @@ impl Engine {
                         if !written {
                             Some(guard)
                         } else if def.target.cache.enabled {
+                            let kept = if log.attempt_start() == 0 {
+                                Some(live_log_artifact(log.path()))
+                            } else {
+                                // A retried run's entry keeps the passing
+                                // attempt's log only, copied out of the live
+                                // file (D9); none if it wrote nothing.
+                                let log = Arc::clone(&log);
+                                let copied = hcore::blocking::run(move || {
+                                    file.as_ref().map_or(Ok(None), |f| log.passing_attempt(f))
+                                })
+                                .await;
+                                match copied {
+                                    Ok(copy) => copy.map(|copy| live_log_artifact(&copy)),
+                                    Err(e) => Some(Err(anyhow::Error::new(e)
+                                        .context("copying the passing attempt's log"))),
+                                }
+                            };
                             // Diagnostics only: a log that cannot be named
                             // never fails a run that passed.
-                            match live_log_artifact(log.path()) {
-                                Ok(a) => artifacts.push(a),
-                                Err(e) => tracing::warn!(addr = %addr, error = %e, "keeping the run's log"),
+                            match kept {
+                                Some(Ok(a)) => artifacts.push(a),
+                                Some(Err(e)) => tracing::warn!(addr = %addr, error = %e, "keeping the run's log"),
+                                None => {}
                             }
                             Some(guard)
                         } else {
@@ -660,6 +726,7 @@ impl Engine {
                                 duration_ms,
                                 backoff_ms: 0,
                                 queue_wait_ms: queued_ms,
+                                log_offset,
                             });
                             retry.outcome = Some(RetryOutcome::PassedAfterRetry);
                             Box::new(std::mem::take(&mut retry))
@@ -840,20 +907,11 @@ impl Engine {
         roots: Vec<std::path::PathBuf>,
     ) -> (anyhow::Result<RunResponse>, Option<std::fs::File>) {
         use crate::engine::driver::outputartifact::Type as ArtifactType;
-        use crate::engine::run_log::Returned;
         // Closed for writes now; `ended` only once the import is in place,
         // so a follower never finishes on the streamed file while the
         // returned one is renamed over it.
         let file = log.take_file();
-        let returned_of = |a: &OutputArtifact| match &a.content {
-            crate::engine::driver::outputartifact::Content::File(f) => {
-                Some(Returned::File(std::path::PathBuf::from(&f.source_path)))
-            }
-            crate::engine::driver::outputartifact::Content::Raw(r) => {
-                Some(Returned::Bytes(r.data.clone()))
-            }
-            _ => None,
-        };
+        let returned_of = returned_log;
         let returned = match &mut run {
             Ok(res) => {
                 let mut first = None;
@@ -880,6 +938,30 @@ impl Engine {
     }
 }
 
+/// The log a run returned as `a`, if `a` holds one heph reads.
+fn returned_log(a: &OutputArtifact) -> Option<crate::engine::run_log::Returned> {
+    use crate::engine::driver::outputartifact::Content;
+    use crate::engine::run_log::Returned;
+    match &a.content {
+        Content::File(f) => Some(Returned::File(std::path::PathBuf::from(&f.source_path))),
+        Content::Raw(r) => Some(Returned::Bytes(r.data.clone())),
+        _ => None,
+    }
+}
+
+/// End one attempt of a retried run in its live log, off the async workers
+/// (D9): the log it returned with its failure appended, then `header`.
+async fn end_attempt_log(
+    log: &Arc<crate::engine::run_log::RunLog>,
+    err: &anyhow::Error,
+    header: String,
+    roots: Vec<std::path::PathBuf>,
+) {
+    let returned = hplugin::error::failure_log(err).and_then(returned_log);
+    let log = Arc::clone(log);
+    hcore::blocking::run(move || log.end_attempt(&header, returned, &roots)).await;
+}
+
 /// Import a log the run returned into its finalized live file, off the async
 /// workers. Creates the file when the run streamed nothing.
 async fn import_run_log(
@@ -894,7 +976,7 @@ async fn import_run_log(
     let addr = addr.format();
     hcore::blocking::run(move || {
         match log.import(&mut file, source, &roots) {
-            Imported::Replaced | Imported::Abandoned => {}
+            Imported::Replaced | Imported::Appended | Imported::Abandoned => {}
             Imported::Unavailable => tracing::warn!(
                 addr,
                 "log unavailable: the run returned a log heph does not read (outside its \

@@ -2409,6 +2409,7 @@ mod tests {
                     duration_ms: 10,
                     backoff_ms: 5,
                     queue_wait_ms: 1,
+                    log_offset: None,
                 })
                 .collect(),
             outcome: Some(outcome),
