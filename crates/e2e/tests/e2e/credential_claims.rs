@@ -3,7 +3,8 @@
 //! together. The host compares claim keys and knows nothing of AWS; the aws
 //! plugin says what it claims (a profile, or `[default]`), that every source
 //! of one credential claims alike, and which variables claim `[default]`
-//! when a presentation sets them itself. Each refusal comes when the
+//! when a presentation sets them itself; the gcp plugin claims the one
+//! application default credential. Each refusal comes when the
 //! consumer's def is resolved, before anything is acquired.
 #![expect(
     clippy::panic_in_result_fn,
@@ -76,6 +77,8 @@ const ECR: &str = r#"heph.auth.aws_process(profile = "ecr")"#;
 const SHARED: &str = r#"heph.auth.aws_process(profile = "shared")"#;
 const X_AND_DEFAULT: &str = r#"heph.auth.aws_process(profile = "x", default = True)"#;
 const ENV_ROLE: &str = r#"{"env": {"AWS_ROLE_ARN": "${token}"}}"#;
+const ENV_ROLE_AND_HELPER: &str =
+    r#"{"env": {"AWS_ROLE_ARN": "${token}"}, "helper": {"presenter": "aws", "profile": "ecr"}}"#;
 const ENV_KEYS: &str = r#"{"env": {"AWS_ACCESS_KEY_ID": "${token}"}}"#;
 const ENV_OTHER: &str = r#"{"env": {"GH_TOKEN": "${token}"}}"#;
 
@@ -117,6 +120,16 @@ async fn an_aws_identity_in_the_environment_shares_a_target_with_no_aws_profile(
         assert!(err.contains("`profile = …` on each"), "{err}");
     }
 
+    // In one presentation beside a call through `aws`: the generic
+    // same-presentation rule, worded from the aws declaration, not by auth.
+    let err = refused(&[("web", &[ENV_ROLE_AND_HELPER])]).await?;
+    assert!(
+        err.contains(
+            "//auth:web presents `AWS_ROLE_ARN` in `env` beside `aws` in one presentation"
+        ),
+        "{err}"
+    );
+
     // Beside a `[default]` callback, both are `[default]`.
     let err = refused(&[("keys", &[ENV_KEYS]), ("cb", &[DEFAULT])]).await?;
     assert!(err.contains("both present as `[default]`"), "{err}");
@@ -145,5 +158,40 @@ async fn every_source_of_a_credential_presents_the_same_aws_profiles() -> anyhow
 
     let ws = workspace(&[("c", &[ENV_ROLE, DEFAULT])]);
     def(&ws).await.expect("both `[default]`");
+    Ok(())
+}
+
+const GCP_A: &str = r#"{"helper": {"presenter": "gcp", "audience": "a"}}"#;
+const GCP_B: &str = r#"{"helper": {"presenter": "gcp", "audience": "b"}}"#;
+const GCP_TEMPLATE: &str =
+    r#"{"files": {"adc": "${token}"}, "env": {"GOOGLE_APPLICATION_CREDENTIALS": "${file:adc}"}}"#;
+
+/// A process has one Google application default credential, so two
+/// credentials presenting one on a target are refused when its def is
+/// resolved, naming both, rather than when the run starts, naming neither:
+/// two `gcp` helpers whatever their audiences, and a template naming the
+/// ADC document beside a helper. (Two templates setting one variable are the
+/// generic rule's.)
+#[tokio::test]
+async fn two_gcp_credentials_on_one_target_are_refused_naming_both() -> anyhow::Result<()> {
+    for creds in [
+        [("a", &[GCP_A][..]), ("b", &[GCP_B][..])],
+        [("a", &[GCP_TEMPLATE][..]), ("b", &[GCP_A][..])],
+        [("a", &[GCP_A][..]), ("b", &[GCP_TEMPLATE][..])],
+    ] {
+        let err = refused(&creds).await?;
+        assert!(
+            err.contains(
+                "//app:use declares both //auth:a and //auth:b, and both present the Google \
+                 application default credential"
+            ),
+            "{creds:?}: {err}"
+        );
+    }
+
+    // One credential presenting it in two ways (a laptop source and a CI
+    // source), and a gcp credential beside an aws one, are fine.
+    let ws = workspace(&[("g", &[GCP_A, GCP_TEMPLATE]), ("ecr", &[ECR])]);
+    def(&ws).await.expect("one ADC");
     Ok(())
 }
