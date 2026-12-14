@@ -941,6 +941,10 @@ pub struct RequestStateData {
     /// the targets whose `ResultEnd` named it as `upstream_of`. Read by the
     /// interactive failure report's `took down:` row.
     took_down: Mutex<FxHashMap<String, TookDown>>,
+    /// What retrying did to each target that passed after a retry, read by
+    /// its `ResultEnd` (engine-retry D13). Unset while nothing passed after
+    /// a retry, so every other end pays one atomic load and no lock.
+    retried: std::sync::OnceLock<Mutex<FxHashMap<Addr, Box<hcore::failure::RetryData>>>>,
     /// The targets whose failing `ResultEnd` was a stop, not a failure
     /// ([`RequestState::end_is_cancelled`]), by formatted addr: roots and
     /// what they took down. The report leaves them out.
@@ -1990,6 +1994,29 @@ impl RequestState {
         }
     }
 
+    /// Note that `addr` passed after a retry, for its `ResultEnd`. Only a
+    /// request someone listens to keeps it: the event is its only reader.
+    pub(crate) fn record_retried(
+        &self,
+        addr: &Addr,
+        retry: &crate::engine::execute_retry::RetryState,
+    ) {
+        if !self.has_listeners() {
+            return;
+        }
+        self.data
+            .retried
+            .get_or_init(Mutex::default)
+            .lock()
+            .insert(addr.clone(), Box::new(retry.data()));
+    }
+
+    /// What retrying did to `addr`, when it passed after a retry
+    /// ([`record_retried`](Self::record_retried)).
+    pub(crate) fn retried(&self, addr: &Addr) -> Option<Box<hcore::failure::RetryData>> {
+        self.data.retried.get()?.lock().get(addr).cloned()
+    }
+
     /// What `root` took down, as [`record_took_down`](Self::record_took_down)
     /// noted it; empty when it took down nothing.
     pub fn took_down(&self, root: &str) -> TookDown {
@@ -2762,6 +2789,7 @@ impl Engine {
             report_passes: std::sync::atomic::AtomicUsize::new(0),
             path_passes: std::sync::atomic::AtomicUsize::new(0),
             took_down: Mutex::new(FxHashMap::default()),
+            retried: std::sync::OnceLock::new(),
             cancelled: Mutex::new(FxHashSet::default()),
             fail_fast_log: Mutex::default(),
             approval,

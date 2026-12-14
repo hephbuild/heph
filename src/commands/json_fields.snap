@@ -80,6 +80,17 @@ inspect failure	message_is_end	bool	free	default
 inspect failure	message_without_end	string?	free	default
 inspect failure	not_kept	[string]?	free	default
 inspect failure	out	string?	free	default
+inspect failure	retry	object?	free	default
+inspect failure	retry.attempts	number	free	default
+inspect failure	retry.attempts_detail	[object]	free	default
+inspect failure	retry.attempts_detail[].backoff_ms	number	free	default
+inspect failure	retry.attempts_detail[].detail	string	free	default
+inspect failure	retry.attempts_detail[].duration_ms	number	free	default
+inspect failure	retry.attempts_detail[].kind	string?	free	default
+inspect failure	retry.attempts_detail[].log_offset	number?	free	default
+inspect failure	retry.attempts_detail[].queue_wait_ms	number	free	default
+inspect failure	retry.max_attempts	number	free	default
+inspect failure	retry.outcome	string	free	default
 inspect failure	slot	string	free	default
 inspect failure	stage	"cache"	free	default
 inspect failure	stage	"cli"	free	default
@@ -262,6 +273,17 @@ run	outputs	[string]?	free	opt-in
 run	path	[string]?	free	default
 run	path_elided	number?	free	default
 run	remote	string?	free	default
+run	retry	object?	free	default
+run	retry.attempts	number	free	default
+run	retry.attempts_detail	[object]	free	default
+run	retry.attempts_detail[].backoff_ms	number	free	default
+run	retry.attempts_detail[].detail	string	free	default
+run	retry.attempts_detail[].duration_ms	number	free	default
+run	retry.attempts_detail[].kind	string?	free	default
+run	retry.attempts_detail[].log_offset	number?	free	default
+run	retry.attempts_detail[].queue_wait_ms	number	free	default
+run	retry.max_attempts	number	free	default
+run	retry.outcome	string	free	default
 run	root	string?	free	default
 run	root_file	string?	free	default
 run	selected	bool	free	default

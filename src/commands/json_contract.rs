@@ -515,6 +515,8 @@ mod tests {
             "CredentialSource" => {
                 Derived(crate::commands::run_json::CredentialSource::__OUTPUT_SHAPE)
             }
+            "RetryJson" => Derived(crate::commands::run_json::RetryJson::__OUTPUT_SHAPE),
+            "AttemptJson" => Derived(crate::commands::run_json::AttemptJson::__OUTPUT_SHAPE),
             "ValidateProblem" => {
                 Derived(crate::commands::validate::ValidateProblem::__OUTPUT_SHAPE)
             }

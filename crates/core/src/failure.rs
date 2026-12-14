@@ -211,6 +211,13 @@ pub struct AttemptData {
     pub log_offset: Option<u64>,
 }
 
+impl AttemptData {
+    /// The bytes of text it holds, as [`RetryData::text_len`] counts them.
+    pub fn text_len(&self) -> usize {
+        self.kind.as_ref().map_or(0, String::len) + self.detail.len()
+    }
+}
+
 impl RetryData {
     /// The bytes of text it holds, as [`FailureRecord::text_len`] counts them.
     pub fn text_len(&self) -> usize {
@@ -218,7 +225,7 @@ impl RetryData {
             + self
                 .attempts_detail
                 .iter()
-                .map(|a| a.kind.as_ref().map_or(0, String::len) + a.detail.len())
+                .map(AttemptData::text_len)
                 .sum::<usize>()
     }
 

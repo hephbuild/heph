@@ -214,6 +214,11 @@ pub struct RunEntry {
     /// each of its required params: which ones, and where its values come
     /// from. Null elsewhere.
     pub family_unbound: Option<FamilyUnboundJson>,
+    /// What retrying did: on a target that passed after a retry, and on a
+    /// failure that was retryable. Absent on a first-try success, a cache
+    /// hit and a failure that was never retryable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryJson>,
     /// Its output files, the set `--list-out` prints (narrowed by
     /// `--output`). Selecting it costs what `--list-out` does: a remote
     /// hit's outputs are downloaded, which the default fields never do.
@@ -402,6 +407,70 @@ pub struct CredentialSource {
     pub hint: String,
 }
 
+/// What retrying did to a target: `run --json`'s and `inspect failure
+/// --json`'s `retry`. Absent on a first-try success, on a cache hit and on a
+/// failure that was never retryable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct RetryJson {
+    /// How it ended: `passed_after_retry`, `not_retryable`, `no_policy`,
+    /// `disabled`, `exhausted`, `abandoned`, `still_running` or `cancelled`.
+    /// A name, not a closed set: a newer heph may add one.
+    pub outcome: String,
+    /// The attempts run, the last included.
+    pub attempts: u64,
+    /// "Attempt n of M"'s `M`: the first attempt and every retry its policy
+    /// allows.
+    pub max_attempts: u64,
+    /// The attempts, oldest first. A record over its cap keeps only the
+    /// most recent: `attempts` counts them all.
+    pub attempts_detail: Vec<AttemptJson>,
+}
+
+/// One attempt in [`RetryJson::attempts_detail`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct AttemptJson {
+    /// Why it was worth another (`http_status`, `transport`, `log_match`,
+    /// `timeout`, `other`); null for an attempt that passed or failed for
+    /// good. A name, not a closed set.
+    pub kind: Option<String>,
+    /// What its log's attempt header says after the kind: a status (`429`),
+    /// the matched pattern, the failed request; empty when none. Its wording
+    /// is not contract.
+    pub detail: String,
+    /// Its run, its waits left out, in milliseconds.
+    pub duration_ms: u64,
+    /// The wait after it, as actually waited; 0 for the last.
+    pub backoff_ms: u64,
+    /// How long its admission waited for resources.
+    pub queue_wait_ms: u64,
+    /// Where it starts in the run's log, in bytes; null when the log keeps
+    /// no attempt offsets.
+    pub log_offset: Option<u64>,
+}
+
+impl RetryJson {
+    /// `retry`, each detail through `line` (one line, scrubbed as `error`).
+    pub fn of(retry: &hcore::failure::RetryData, line: impl Fn(&str) -> String) -> Self {
+        Self {
+            outcome: retry.outcome.clone(),
+            attempts: u64::from(retry.attempts),
+            max_attempts: u64::from(retry.max_attempts),
+            attempts_detail: retry
+                .attempts_detail
+                .iter()
+                .map(|a| AttemptJson {
+                    kind: a.kind.clone(),
+                    detail: line(&a.detail),
+                    duration_ms: a.duration_ms,
+                    backoff_ms: a.backoff_ms,
+                    queue_wait_ms: a.queue_wait_ms,
+                    log_offset: a.log_offset,
+                })
+                .collect(),
+        }
+    }
+}
+
 impl CredentialWalk {
     /// `walk`, each text through `line` (one line, scrubbed as `error`).
     pub fn of(walk: &hcore::failure::CredentialWalkData, line: impl Fn(&str) -> String) -> Self {
@@ -548,6 +617,7 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         boundary: None,
         credential_walk: None,
         family_unbound: None,
+        retry: None,
         outputs: None,
         hashin: None,
     }
@@ -612,6 +682,13 @@ impl Fold {
             missing: f.missing.clone(),
             attach: f.attach.iter().map(|a| self.line(a)).collect(),
         });
+        // The end's own, when it carried one; else the record's.
+        if entry.retry.is_none() {
+            entry.retry = rec
+                .retry
+                .as_ref()
+                .map(|r| RetryJson::of(r, |s| self.line(s)));
+        }
         // What failed after the exit, typed: held in `failure` until
         // `complete` adds the slot's parts to it.
         let (not_kept, fixes_not_written) =
@@ -708,6 +785,7 @@ impl Fold {
                 cancelled,
                 duplicate,
                 failure: record,
+                retry,
                 ..
             } => {
                 // The fold's sets are keyed by the string every other event
@@ -772,6 +850,7 @@ impl Fold {
                     _ => None,
                 };
                 entry.timed_out = timed_out.is_some();
+                entry.retry = retry.as_deref().map(|r| RetryJson::of(r, |s| self.line(s)));
                 match (outcome, upstream_of) {
                     (Outcome::Skipped, Some(of)) => {
                         let held = Held {
@@ -1769,6 +1848,19 @@ mod tests {
             family_unbound: Some(FamilyUnboundJson {
                 missing: vec!["test".to_string()],
                 attach: vec!["a_test.go".to_string()],
+            }),
+            retry: Some(RetryJson {
+                outcome: "exhausted".to_string(),
+                attempts: 2,
+                max_attempts: 2,
+                attempts_detail: vec![AttemptJson {
+                    kind: Some("http_status".to_string()),
+                    detail: "503".to_string(),
+                    duration_ms: 1,
+                    backoff_ms: 2,
+                    queue_wait_ms: 3,
+                    log_offset: Some(4),
+                }],
             }),
             outputs: Some(vec![PathBuf::from("o.txt")]),
             hashin: Some("h".to_string()),

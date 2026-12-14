@@ -3321,4 +3321,120 @@ mod tests {
         let back: FixesData = serde_json::from_value(value).expect("decode");
         assert_eq!(back, matched);
     }
+
+    /// `json` decoded and encoded again.
+    fn round_trip(json: &str) -> String {
+        let ev: BuildEvent = serde_json::from_str(json).expect("decode");
+        serde_json::to_string(&ev).expect("encode")
+    }
+
+    /// A successful `ResultEnd`, as every end before retries wrote it.
+    fn ok_end(retry: Option<crate::failure::RetryData>) -> BuildEvent {
+        BuildEvent {
+            at_unix_ms: 7,
+            kind: BuildEventKind::ResultEnd {
+                addr: addr_of("//a:x"),
+                error: None,
+                upstream_of: None,
+                upstream_file: None,
+                path: Vec::new(),
+                exit_status: None,
+                exit_code: None,
+                log_tail: None,
+                timed_out: None,
+                cancelled: false,
+                duplicate: false,
+                left_behind: None,
+                failure: None,
+                retry: retry.map(Box::new),
+            },
+        }
+    }
+
+    /// Engine-retry D13, D14: an end without retry writes the same bytes as
+    /// before retries existed (no `retry` key); one after a retry carries
+    /// it, golden, and both round-trip.
+    #[test]
+    fn result_end_retry_wire_is_golden() {
+        let plain = ok_end(None);
+        let json = serde_json::to_string(&plain).expect("encode");
+        assert_eq!(
+            json,
+            r#"{"at_unix_ms":7,"kind":{"type":"ResultEnd","addr":"//a:x","error":null,"upstream_of":null,"exit_status":null,"log_tail":null,"timed_out":null}}"#
+        );
+        assert_eq!(round_trip(&json), json);
+
+        let retried = ok_end(Some(crate::failure::RetryData {
+            outcome: "passed_after_retry".into(),
+            attempts: 2,
+            max_attempts: 4,
+            attempts_detail: vec![
+                crate::failure::AttemptData {
+                    kind: Some("http_status".into()),
+                    detail: "503".into(),
+                    duration_ms: 12,
+                    backoff_ms: 100,
+                    queue_wait_ms: 3,
+                    log_offset: None,
+                },
+                crate::failure::AttemptData {
+                    kind: None,
+                    detail: String::new(),
+                    duration_ms: 9,
+                    backoff_ms: 0,
+                    queue_wait_ms: 0,
+                    log_offset: Some(42),
+                },
+            ],
+        }));
+        let json = serde_json::to_string(&retried).expect("encode");
+        assert_eq!(
+            json,
+            r#"{"at_unix_ms":7,"kind":{"type":"ResultEnd","addr":"//a:x","error":null,"upstream_of":null,"exit_status":null,"log_tail":null,"timed_out":null,"retry":{"outcome":"passed_after_retry","attempts":2,"max_attempts":4,"attempts_detail":[{"kind":"http_status","detail":"503","duration_ms":12,"backoff_ms":100,"queue_wait_ms":3},{"duration_ms":9,"backoff_ms":0,"queue_wait_ms":0,"log_offset":42}]}}}"#
+        );
+        assert_eq!(round_trip(&json), json);
+    }
+
+    /// Engine-retry D13: `ExecuteRetry`'s wire, golden; it round-trips, an
+    /// empty detail is left out, and a consumer built before it reads it as
+    /// `Unknown`.
+    #[test]
+    fn execute_retry_wire_is_golden() {
+        let ev = BuildEvent {
+            at_unix_ms: 9,
+            kind: BuildEventKind::ExecuteRetry {
+                addr: "//a:x".into(),
+                attempt: 2,
+                max_attempts: 4,
+                kind: "http_status".into(),
+                detail: "429".into(),
+                backoff_ms: 250,
+            },
+        };
+        let json = serde_json::to_string(&ev).expect("encode");
+        assert_eq!(
+            json,
+            r#"{"at_unix_ms":9,"kind":{"type":"ExecuteRetry","addr":"//a:x","attempt":2,"max_attempts":4,"kind":"http_status","detail":"429","backoff_ms":250}}"#
+        );
+        assert_eq!(round_trip(&json), json);
+        let bare = r#"{"at_unix_ms":9,"kind":{"type":"ExecuteRetry","addr":"//a:x","attempt":2,"max_attempts":4,"kind":"timeout"}}"#;
+        let ev: BuildEvent = serde_json::from_str(bare).expect("a bare frame decodes");
+        assert!(matches!(
+            ev.kind,
+            BuildEventKind::ExecuteRetry { ref detail, backoff_ms: 0, .. } if detail.is_empty()
+        ));
+
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(tag = "type")]
+        enum OldKind {
+            #[serde(other)]
+            Unknown,
+        }
+        #[derive(serde::Deserialize)]
+        struct OldEvent {
+            kind: OldKind,
+        }
+        let old: OldEvent = serde_json::from_str(&json).expect("old decoder");
+        assert!(matches!(old.kind, OldKind::Unknown));
+    }
 }

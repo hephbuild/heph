@@ -110,6 +110,35 @@ impl RetryState {
         self.policy.is_some()
     }
 
+    /// What records, events and `--json` say of it (D13): plain strings,
+    /// every attempt run, oldest first. The record's bound trims them
+    /// (`failure_record::bound`); this keeps them whole.
+    pub fn data(&self) -> hcore::failure::RetryData {
+        hcore::failure::RetryData {
+            outcome: self
+                .outcome
+                .map_or_else(String::new, |o| o.as_str().to_owned()),
+            attempts: u32::try_from(self.attempts.len()).unwrap_or(u32::MAX),
+            max_attempts: self.max_attempts(),
+            attempts_detail: self
+                .attempts
+                .iter()
+                .map(|a| hcore::failure::AttemptData {
+                    kind: a.retryable.as_ref().map(|r| r.kind.as_str().to_owned()),
+                    detail: a
+                        .retryable
+                        .as_ref()
+                        .map_or_else(String::new, |r| r.detail.clone()),
+                    duration_ms: a.duration_ms,
+                    backoff_ms: a.backoff_ms,
+                    queue_wait_ms: a.queue_wait_ms,
+                    // Wired once `AttemptRecord` carries the log's offset.
+                    log_offset: None,
+                })
+                .collect(),
+        }
+    }
+
     /// The hint a final failure carries when it was retryable and nothing
     /// asked for retrying it (I4).
     pub fn hint(&self) -> Option<hcore::diagnostic::Hint> {
@@ -184,6 +213,20 @@ pub(crate) fn decide(
     state: &mut RetryState,
     policy: impl FnOnce() -> RetryPolicy,
 ) -> Verdict {
+    verdict(failed, state.count(), &mut state.policy, policy)
+}
+
+/// [`decide`]'s core, over what it reads of the [`RetryState`]: `attempt`,
+/// the failed attempt's number (1 for the first), and the policy's slot,
+/// filled through `resolve` when the failure needs it. The run's wrapper
+/// calls it on a copy of the slot, before the attempt's records exist, to
+/// know whether the attempt it tells of will be retried (`RunEnd.retrying`).
+pub(crate) fn verdict(
+    failed: &Failed<'_>,
+    attempt: u32,
+    policy: &mut Option<RetryPolicy>,
+    resolve: impl FnOnce() -> RetryPolicy,
+) -> Verdict {
     if failed.stopped {
         return Verdict::Stopped;
     }
@@ -191,18 +234,48 @@ pub(crate) fn decide(
         return Verdict::Final(RetryOutcome::Abandoned);
     }
     if failed.still_running {
-        state.policy.get_or_insert_with(policy);
+        policy.get_or_insert_with(resolve);
         return Verdict::Final(RetryOutcome::StillRunning);
     }
     if failed.mark.is_none() || failed.shell {
         return Verdict::Final(RetryOutcome::NotRetryable);
     }
-    let policy = *state.policy.get_or_insert_with(policy);
+    let policy = *policy.get_or_insert_with(resolve);
     match policy.state() {
         PolicyState::NoPolicy => Verdict::Final(RetryOutcome::NoPolicy),
         PolicyState::Disabled => Verdict::Final(RetryOutcome::Disabled),
-        PolicyState::Enabled if state.count() < policy.max_attempts() => Verdict::Retry,
+        PolicyState::Enabled if attempt < policy.max_attempts() => Verdict::Retry,
         PolicyState::Enabled => Verdict::Final(RetryOutcome::Exhausted),
+    }
+}
+
+/// What the run's wrapper needs to tell whether a failed attempt will be
+/// retried (`RunEnd.retrying`), handed in before the attempt runs: the same
+/// inputs [`decide`] reads afterwards, so the two cannot disagree. Only for
+/// a run that may be retried at all; the policy is still resolved only by a
+/// failure that needs it (I4).
+#[derive(Debug, Clone)]
+pub(crate) struct RetryOutlook {
+    /// This attempt's number: 1 for the first.
+    pub attempt: u32,
+    /// The policy, once an earlier attempt resolved it.
+    pub policy: Option<RetryPolicy>,
+    /// The target's own declaration, which the policy resolves from with the
+    /// driver's (`TargetDef.retry`).
+    pub target: Option<hplugin::provider::RetrySpec>,
+}
+
+impl RetryOutlook {
+    /// Whether the failed attempt `failed` will be run again.
+    pub fn retrying(
+        &self,
+        failed: &Failed<'_>,
+        driver: Option<&hplugin::provider::RetrySpec>,
+    ) -> bool {
+        let mut policy = self.policy;
+        verdict(failed, self.attempt, &mut policy, || {
+            RetryPolicy::resolve(self.target.as_ref(), driver)
+        }) == Verdict::Retry
     }
 }
 
@@ -377,6 +450,79 @@ mod tests {
             Verdict::Final(RetryOutcome::Exhausted)
         );
         assert_eq!(state.max_attempts(), 3);
+    }
+
+    /// `RunEnd.retrying` is told from the outlook before the attempt's
+    /// record exists; it agrees with what `decide` then decides, attempt by
+    /// attempt, and never resolves a policy the state then lacks.
+    #[test]
+    fn outlook_agrees_with_decide() {
+        let m = mark();
+        let spec = RetrySpec {
+            max_retries: Some(2),
+            ..RetrySpec::default()
+        };
+        let mut state = RetryState::default();
+        loop {
+            let outlook = RetryOutlook {
+                attempt: u32::try_from(state.attempts.len()).expect("n") + 1,
+                policy: state.policy,
+                target: Some(spec.clone()),
+            };
+            let told = outlook.retrying(&failed(Some(&m)), None);
+            record(&mut state);
+            let verdict = decide(&failed(Some(&m)), &mut state, || {
+                RetryPolicy::resolve(Some(&spec), None)
+            });
+            assert_eq!(told, verdict == Verdict::Retry, "attempt {}", state.count());
+            if verdict != Verdict::Retry {
+                assert_eq!(verdict, Verdict::Final(RetryOutcome::Exhausted));
+                assert_eq!(state.count(), 3);
+                break;
+            }
+        }
+        let none = RetryOutlook {
+            attempt: 1,
+            policy: None,
+            target: None,
+        };
+        assert!(
+            !none.retrying(&failed(Some(&m)), None),
+            "no policy declared"
+        );
+        assert!(
+            !none.retrying(&failed(None), Some(&spec)),
+            "nothing retryable"
+        );
+    }
+
+    #[test]
+    fn data_spells_the_state() {
+        let mut state = RetryState {
+            policy: Some(enabled(3)),
+            outcome: Some(RetryOutcome::PassedAfterRetry),
+            ..RetryState::default()
+        };
+        record(&mut state);
+        state.attempts.push(AttemptRecord {
+            retryable: None,
+            duration_ms: 7,
+            backoff_ms: 0,
+            queue_wait_ms: 2,
+        });
+        let data = state.data();
+        assert_eq!(data.outcome, "passed_after_retry");
+        assert_eq!((data.attempts, data.max_attempts), (2, 4));
+        assert!(data.retried());
+        let [first, last] = data.attempts_detail.as_slice() else {
+            panic!("two attempts: {data:?}");
+        };
+        assert_eq!(
+            (first.kind.as_deref(), first.detail.as_str()),
+            (Some("http_status"), "503")
+        );
+        assert_eq!((last.kind.as_deref(), last.detail.as_str()), (None, ""));
+        assert_eq!((last.duration_ms, last.queue_wait_ms), (7, 2));
     }
 
     #[test]

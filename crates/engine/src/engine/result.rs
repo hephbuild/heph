@@ -1818,6 +1818,10 @@ pub type InteractiveInner = Box<
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunEnd {
     pub exec_failure: Option<Box<hcore::failure::FailureRecord>>,
+    /// The run failed and the engine will run it again (engine-retry D8):
+    /// the wrapper tells nothing of this attempt, whose failure is not the
+    /// target's.
+    pub retrying: bool,
 }
 
 /// What an [`InteractiveWrapper`] reports about the run it wrapped.
@@ -3132,6 +3136,9 @@ fn result_end_event(
             };
             let addr_str = addr.format();
             let cancelled = rs.end_is_cancelled(&addr_str, &d);
+            // What retrying did, as the record says it: a stop during a
+            // backoff says it too (`cancelled`), though it gets no box.
+            let retry = record.as_ref().and_then(|r| r.retry.clone()).map(Box::new);
             // The record is the culprit's box: a stop is no failure to box.
             // It answers whether the log is readable as the end does, as
             // `take_failures_with_logs_where` makes the exit's record answer:
@@ -3158,7 +3165,7 @@ fn result_end_event(
                 rs.record_took_down(root, &addr_str);
             }
             crate::engine::event::BuildEventKind::ResultEnd {
-                retry: None,
+                retry,
                 addr: addr.clone(),
                 error: Some(message),
                 upstream_of: d.upstream_of,
@@ -3178,7 +3185,9 @@ fn result_end_event(
             }
         }
         None => crate::engine::event::BuildEventKind::ResultEnd {
-            retry: None,
+            // Only a target that passed after a retry has one; a cache hit
+            // and a first-try pass never do.
+            retry: rs.retried(addr),
             cancelled: false,
             duplicate: false,
             addr: addr.clone(),
@@ -6986,9 +6995,7 @@ impl Engine {
                         execute_guard: _execute_guard,
                         live_log: _live_log,
                         streamed,
-                        // What retrying did, for `ResultEnd` (engine-retry
-                        // D13; read by the next stage).
-                        retry: _retry,
+                        retry,
                     } = engine
                         .clone()
                         .execute(
@@ -7006,6 +7013,10 @@ impl Engine {
                         )
                         .await
                         .stage(Boundary::Execute, &addr)?;
+                    // Passed after a retry: its `ResultEnd` says so (D13).
+                    if let Some(retry) = &retry {
+                        rs.record_retried(&addr, retry);
+                    }
 
                     let checked = match artifacts
                         .iter()

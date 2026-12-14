@@ -1097,6 +1097,8 @@ impl Engine {
                     endpoints,
                     // An entrypoint's run is never logged (R22).
                     log: None,
+                    // Nor retried: retrying is a build's.
+                    retry: None,
                 },
             )
             .await;

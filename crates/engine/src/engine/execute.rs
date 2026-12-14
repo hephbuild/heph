@@ -347,6 +347,16 @@ impl Engine {
                             // A build binds no endpoint (EP5).
                             endpoints: hplugin::driver::EndpointBinding::default(),
                             log: live.as_ref().map(|(log, _)| Arc::clone(log)),
+                            // No copy for a target that declares no policy.
+                            retry: may_retry.then(|| {
+                                crate::engine::execute_retry::RetryOutlook {
+                                    attempt: u32::try_from(retry.attempts.len())
+                                        .unwrap_or(u32::MAX)
+                                        .saturating_add(1),
+                                    policy: retry.policy,
+                                    target: spec.retry.clone(),
+                                }
+                            }),
                         },
                     )
                     .await;
@@ -368,12 +378,6 @@ impl Engine {
                     Ok((Err(e), _)) => run_mark(e),
                     Ok((Ok(_), _)) | Err(_) => None,
                 };
-                // Read off the same error only: the driver could not confirm
-                // that nothing the run started is still running (I6).
-                let still_running = matches!(
-                    &ran,
-                    Ok((Err(e), _)) if hplugin::error::still_running(e).is_some()
-                );
                 let run = ran.and_then(|(ran, _)| ran.stage(Boundary::Run, addr));
                 // End the live log while the sandbox still exists: a log the
                 // driver returned as an artifact is read from it.
@@ -390,10 +394,13 @@ impl Engine {
                 let res = match run {
                     Ok(res) => res,
                     Err(err) => {
-                        use crate::engine::execute_retry::{Failed, Verdict, decide};
+                        use crate::engine::execute_retry::{Verdict, decide};
+                        // The run's wrapper was told the same (`RunEnd.retrying`).
+                        let failed =
+                            failed_attempt(&err, stop_decided, rs.ctoken(), mark.as_ref(), shell);
                         // Every attempt is recorded once one failed
                         // retryably, so "attempt n of M" counts them all.
-                        if mark.is_some() || still_running || !retry.attempts.is_empty() {
+                        if mark.is_some() || failed.still_running || !retry.attempts.is_empty() {
                             retry.attempts.push(AttemptRecord {
                                 retryable: mark.clone(),
                                 duration_ms: elapsed_ms(attempt_started),
@@ -402,13 +409,7 @@ impl Engine {
                             });
                         }
                         let verdict = decide(
-                            &Failed {
-                                stopped: attempt_stopped(&err, stop_decided, rs.ctoken()),
-                                abandoned: crate::engine::run_timeout::is_abandoned(&err),
-                                still_running,
-                                mark: mark.as_ref(),
-                                shell,
-                            },
+                            &failed,
                             &mut retry,
                             || {
                                 hplugin::retry::RetryPolicy::resolve(
@@ -692,6 +693,28 @@ impl Engine {
                 drop(scratch_guards);
 
                 let wait = self.retry_wait(&retry);
+                // Told once per retry, before its wait (D13): the attempt
+                // about to run and why the last one is worth it. Only a
+                // listener pays for its strings.
+                if rs.has_listeners() {
+                    let mark = retry.attempts.last().and_then(|a| a.retryable.as_ref());
+                    rs.emit(crate::engine::event::BuildEventKind::ExecuteRetry {
+                        addr: addr.format(),
+                        attempt: retry.count().saturating_add(1),
+                        max_attempts: retry.max_attempts(),
+                        kind: mark.map_or_else(String::new, |m| m.kind.as_str().to_owned()),
+                        // Scrubbed as every event's text is (I7), and within
+                        // the record's cap.
+                        detail: mark.map_or_else(String::new, |m| {
+                            hcore::diagnostic::bound_text(
+                                &rs.data.scrub_event_text(&m.detail),
+                                hcore::failure::ATTEMPT_DETAIL_CAP,
+                                &mut false,
+                            )
+                        }),
+                        backoff_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
                 hcore::hmemoizer::set_phase("execute:retry_backoff");
                 if let Err(err) = retry_backoff(&rs, wait).await {
                     retry.outcome = Some(RetryOutcome::Cancelled);
@@ -1043,6 +1066,7 @@ impl Engine {
             allotment,
             endpoints,
             log,
+            retry,
         } = run;
         // N6/N9: only an entrypoint's run is ever sent anything but the
         // default options, whichever path assembled them.
@@ -1215,11 +1239,26 @@ impl Engine {
                         }
                         res => res,
                     };
+                    // Whether the execute will run this failed attempt
+                    // again: what it decides next, from the same inputs
+                    // (`failed_attempt`). The wrapper then says nothing of it.
+                    let retrying = match (&res, &retry) {
+                        (Err(e), Some(outlook)) => {
+                            let mark = run_mark(e);
+                            outlook.retrying(
+                                &failed_attempt(e, true, rs.ctoken(), mark.as_ref(), shell),
+                                target.retry.as_deref(),
+                            )
+                        }
+                        _ => false,
+                    };
                     // What the wrapper may say of a failed process while it
-                    // still holds the terminal (D6.1c). A stop is not one.
+                    // still holds the terminal (D6.1c). A stop is not one,
+                    // nor an attempt that will be retried.
                     let end = crate::engine::RunEnd {
+                        retrying,
                         exec_failure: match &res {
-                            Err(e) if !hplugin::error::is_cancelled(e) => {
+                            Err(e) if !retrying && !hplugin::error::is_cancelled(e) => {
                                 crate::engine::failure_record::exec_failure(
                                     &target.addr,
                                     e,
@@ -1675,6 +1714,28 @@ fn attempt_stopped(
             && !crate::engine::run_timeout::is_timed_out(err))
 }
 
+/// What [`decide`](crate::engine::execute_retry::decide) knows of a failed
+/// attempt, read off its error: built the same way where the run's wrapper
+/// is told whether it will be retried and where the execute decides, so the
+/// two cannot disagree. `stop_decided`: `err` is the driver's own run error
+/// (see [`attempt_stopped`]); `mark` is [`run_mark`] of it.
+fn failed_attempt<'m>(
+    err: &anyhow::Error,
+    stop_decided: bool,
+    request: &hcore::hasync::StdCancellationToken,
+    mark: Option<&'m hplugin::error::Retryable>,
+    shell: bool,
+) -> crate::engine::execute_retry::Failed<'m> {
+    crate::engine::execute_retry::Failed {
+        stopped: attempt_stopped(err, stop_decided, request),
+        abandoned: crate::engine::run_timeout::is_abandoned(err),
+        // Read off the driver's own run error only (I6), as `mark` is.
+        still_running: stop_decided && hplugin::error::still_running(err).is_some(),
+        mark,
+        shell,
+    }
+}
+
 /// Why a run's own failure is worth another attempt: the driver's mark, or
 /// the engine's for a run that timed out and returned within its grace (I6).
 /// A run abandoned after its timeout gets none: its process may still be
@@ -1745,6 +1806,10 @@ pub(crate) struct SandboxRun<'c> {
     /// driver is told `log_capture`. `None` for an invocation, a `--shell`
     /// and a credential source (see [`Engine::execute`]).
     pub log: Option<Arc<crate::engine::run_log::RunLog>>,
+    /// What tells whether a failed attempt will be retried, so the wrapper
+    /// says nothing of it (`RunEnd.retrying`). `None` for a run that is never
+    /// retried: an invocation, a `--shell`, a target with no policy declared.
+    pub retry: Option<crate::engine::execute_retry::RetryOutlook>,
 }
 
 /// What a managed run is admitted with on top of what it declares: one
@@ -2326,6 +2391,7 @@ mod tests {
                 allotment: None,
                 endpoints: hplugin::driver::EndpointBinding::default(),
                 log: None,
+                retry: None,
             };
             let _ran = engine
                 .run_in_sandbox(&rs, &addr, SandboxLease::Invocation { dir: &sandbox }, run)
