@@ -6,7 +6,8 @@
 //! **before** sources and presenters became plugin components and must never
 //! change: a moved key is a forced re-acquire (and maybe a re-login) for every
 //! user on upgrade. If one moves on purpose, it moves once, and the release
-//! note says which credentials re-acquire.
+//! note says which credentials re-acquire. The helper presets moved once, when
+//! a helper started naming its presenter component (see `GOLDEN_PRESETS`).
 //!
 //! The plumbing below may follow the code; the table may not.
 
@@ -248,7 +249,7 @@ fn golden_keys_for_every_preset_and_kind() {
         (
             "kubernetes_template",
             map(&[
-                ("helper", map(&[("dialect", s("kubernetes"))])),
+                ("helper", s("k8s.kubernetes")),
                 (
                     "files",
                     map(&[("kubeconfig", s("command: ${helper:command}"))]),
@@ -398,17 +399,20 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
     ("target", "f263b37676e3ca98"),
 ];
 
-// Captured at 432ef87b4, before the presenter seam.
+// Captured at 432ef87b4, before the presenter seam. The six presets that
+// present through a helper moved once, on purpose, when a helper started
+// naming its presenter component instead of a dialect (G1): `aws_process`,
+// `aws_process_profile`, `github`, `docker`, `git`, `kubernetes_template`.
 const GOLDEN_PRESETS: &[(&str, &str)] = &[
-    ("aws_process", "137a8a09b33b1e8c"),
-    ("aws_process_profile", "a042e7ad5d053ce2"),
+    ("aws_process", "8ac381c2e2b60abb"),
+    ("aws_process_profile", "4729cb7cf79493d5"),
     ("aws_web_identity", "124dff42b3fee873"),
     ("gcp", "c813711f2b2d7d12"),
     ("azure_workload", "3a2adb4a93104190"),
-    ("github", "b94020ed5c79e879"),
-    ("docker", "5ff683b95a65f5cd"),
-    ("git", "f15ad0ba35dedd77"),
+    ("github", "ca541aedc018f6d4"),
+    ("docker", "2b5d7cd738bd5958"),
+    ("git", "c2ac6cd2a87ba66a"),
     ("netrc", "f1105a47eb7da1ec"),
-    ("kubernetes_template", "b37986b4ce8985ca"),
+    ("kubernetes_template", "b914030c56d3d630"),
     ("template", "7a170d1f65a9017b"),
 ];

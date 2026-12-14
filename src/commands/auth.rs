@@ -1273,7 +1273,7 @@ mod tests {
                 "helper".to_string(),
                 Value::Map(
                     [
-                        ("dialect".to_string(), s("docker")),
+                        ("presenter".to_string(), s("oci.docker")),
                         ("registries".to_string(), Value::List(vec![s("ghcr.io")])),
                     ]
                     .into(),
