@@ -1033,7 +1033,7 @@ async fn driver_kwargs_reach_no_target_def() {
             seen.push((
                 format!("{annotation:?}, extra {extra}"),
                 // A JSON value: its maps are sorted, the spec's `config` is not.
-                serde_json::to_value(&*spec.spec).expect("spec to json"),
+                serde_json::to_value(&**spec.spec()).expect("spec to json"),
                 def.target_def.hash.clone(),
             ));
         }

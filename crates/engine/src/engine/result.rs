@@ -7843,7 +7843,7 @@ impl Engine {
             .parse(
                 ParseRequest {
                     request_id: rs.request_id().to_string(),
-                    target_spec: Arc::clone(&spec.spec),
+                    target_spec: Arc::clone(spec.spec()),
                 },
                 rs.ctoken(),
             )
@@ -7886,7 +7886,7 @@ impl Engine {
         // unresolved reference while the producer's content still reaches
         // `hashin` — the correct behaviour as a consequence of where the work
         // happens rather than as a rule anyone follows.
-        let deferred_refs = self.deferred_refs(&spec.spec, &spec.driver)?;
+        let deferred_refs = self.deferred_refs(spec.spec(), &spec.driver)?;
         def.inputs
             .extend(crate::engine::deferred::inputs_for(&deferred_refs));
 
@@ -7967,6 +7967,18 @@ impl Engine {
 
         if def.hash.is_empty() {
             anyhow::bail!("missing hash");
+        }
+        // The driver's advertised retry default goes through the check every
+        // declaration does: the host checks a cdylib's at the seam, and
+        // nothing else would check an in-process driver's.
+        if let Some(r) = &def.retry {
+            r.check().with_context(|| {
+                format!(
+                    "{}: the retry default driver `{}` advertises is invalid",
+                    addr.format(),
+                    driver.name
+                )
+            })?;
         }
         // I9: a `${runtime_read://…}` adds nothing to `hashin`, so without a
         // marker a heph that predates the kind (which reads it as literal
@@ -8391,7 +8403,7 @@ impl Engine {
                 spec,
                 meta,
                 provider.name.clone(),
-            )));
+            )?));
         }
 
         // No provider produced a spec. If one cycled, that's the meaningful
@@ -10129,7 +10141,7 @@ mod tests {
         let addr = Addr::new(PkgBuf::from(""), "t".to_string(), Default::default());
         let spec = SArc::clone(&engine).get_spec(rs, &addr).await?;
 
-        let mut srcs = match spec.spec.config.get("srcs") {
+        let mut srcs = match spec.config.get("srcs") {
             Some(hcore::htvalue::Value::List(l)) => l
                 .iter()
                 .map(|e| match e {
@@ -11744,7 +11756,7 @@ mod tests {
         let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
         let spec = engine.clone().get_spec(engine.new_state(), &addr).await?;
         assert_eq!(
-            spec.spec.labels,
+            spec.labels,
             vec!["lbl".to_string()],
             "must resolve via the non-cyclic provider"
         );
@@ -21631,7 +21643,7 @@ mod tests {
             let gaps = crate::engine::Gaps::new("label(x)");
             let top: Vec<String> = SArc::clone(&engine)
                 .query_spec(rs.clone(), &x, Discovery::KeepGoing(gaps.clone()))
-                .map_ok(|s| s.spec.addr.format())
+                .map_ok(|s| s.addr.format())
                 .try_collect()
                 .await?;
             assert_eq!(top, ["//pkg:good"]);

@@ -11,7 +11,10 @@ use std::sync::Arc;
 /// `Deref` to `TargetSpec` so existing callsites that read `spec.driver`,
 /// `spec.config`, `spec.addr`, etc. keep working unchanged.
 pub struct EngineTargetSpec {
-    pub spec: Arc<TargetSpec>,
+    /// Private so nothing can put a `retry` back into the spec a driver gets
+    /// (engine-retry I1): only [`new`](Self::new) builds it, after moving
+    /// the retry out. Read through [`spec`](Self::spec) or `Deref`.
+    spec: Arc<TargetSpec>,
     /// The provider's `GetResponse::meta`, memoized beside the spec and never
     /// handed to a driver (I1). Not serialized: the spec dump stays what a
     /// driver sees.
@@ -30,18 +33,38 @@ pub struct EngineTargetSpec {
 
 impl EngineTargetSpec {
     /// Wrap a provider's owned spec, moving its `retry` out beside it (I1).
+    ///
+    /// Refuses a `retry` that fails [`RetrySpec::check`], whoever declared
+    /// it: a provider's own checks are not trusted to have run (an
+    /// in-process provider or plugin function need not call it).
+    ///
+    /// [`RetrySpec::check`]: hplugin::provider::RetrySpec::check
     pub fn new(
         mut spec: TargetSpec,
         meta: Option<Arc<hplugin::provider::TargetMeta>>,
         provider: String,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
         let retry = spec.retry.take();
-        Self {
+        if let Some(r) = &retry {
+            r.check().with_context(|| {
+                format!(
+                    "{}: the target's own `retry` is invalid",
+                    spec.addr.format()
+                )
+            })?;
+        }
+        Ok(Self {
             spec: Arc::new(spec),
             meta,
             retry,
             provider,
-        }
+        })
+    }
+
+    /// The spec a driver gets: its `retry` is always `None` (I1).
+    pub fn spec(&self) -> &Arc<TargetSpec> {
+        &self.spec
     }
 }
 
@@ -79,5 +102,45 @@ impl Serialize for EngineTargetSpec {
         )?;
         st.serialize_field("provider", &self.provider)?;
         st.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hplugin::provider::RetrySpec;
+
+    fn spec_with(retry: RetrySpec) -> TargetSpec {
+        TargetSpec {
+            addr: hmodel::htaddr::parse_addr("//p:t").expect("addr"),
+            retry: Some(retry),
+            ..TargetSpec::default()
+        }
+    }
+
+    /// A valid `retry` moves out of the spec a driver gets (I1).
+    #[test]
+    fn new_moves_a_valid_retry_out() {
+        let s = EngineTargetSpec::new(spec_with(RetrySpec::retries(3)), None, "p".into())
+            .expect("valid");
+        assert_eq!(s.retry, Some(RetrySpec::retries(3)));
+        assert_eq!(s.spec().retry, None, "the driver's spec has none");
+    }
+
+    /// An invalid `retry` fails the target, naming it and the target as
+    /// the source, whatever provider skipped the check.
+    #[test]
+    fn new_refuses_an_invalid_retry_naming_the_target() {
+        let Err(e) = EngineTargetSpec::new(
+            spec_with(RetrySpec::retries(RetrySpec::MAX_RETRIES + 1)),
+            None,
+            "p".into(),
+        ) else {
+            panic!("an invalid retry was accepted");
+        };
+        let msg = format!("{e:#}");
+        assert!(msg.contains("//p:t"), "{msg}");
+        assert!(msg.contains("the target's own `retry`"), "{msg}");
+        assert!(msg.contains("at most 100"), "{msg}");
     }
 }

@@ -1683,7 +1683,7 @@ impl RequestState {
         field: Option<&str>,
     ) -> Option<hplugin::provider::DeclAt> {
         let spec = self.resolved_spec(addr)?;
-        let source = spec.spec.source.as_ref()?;
+        let source = spec.source.as_ref()?;
         let located = self
             .source_index(&spec.provider, source.file_arc())
             .map_or(hplugin::provider::Located::Call, |index| {
@@ -1720,7 +1720,7 @@ impl RequestState {
         let Some(spec) = self.resolved_spec(addr) else {
             return;
         };
-        let Some(source) = spec.spec.source.as_ref() else {
+        let Some(source) = spec.source.as_ref() else {
             return;
         };
         let cell = Arc::clone(

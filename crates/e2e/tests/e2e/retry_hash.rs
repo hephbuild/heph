@@ -180,7 +180,10 @@ target(
         .get_spec(engine.new_state(), &addr)
         .await?;
     assert!(spec.retry.is_some(), "the engine keeps the target's retry");
-    assert!(spec.spec.retry.is_none(), "the spec a driver gets has none");
+    assert!(
+        spec.spec().retry.is_none(),
+        "the spec a driver gets has none"
+    );
 
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(60),

@@ -944,7 +944,7 @@ impl Engine {
             &target.demand,
             |pool| self.pools.unit(pool),
         );
-        let deferred_refs = self.deferred_refs(&spec.spec, &spec.driver)?;
+        let deferred_refs = self.deferred_refs(spec.spec(), &spec.driver)?;
         let deferred = self
             .resolve_deferred(
                 rs,

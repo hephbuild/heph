@@ -315,7 +315,7 @@ impl FileSlot {
     /// next evaluation of a package that still loads `F` fills it again.
     /// Closing it needs the provider to report each package's load set.
     fn cleared_by(&self, spec: &EngineTargetSpec, package: &str) -> bool {
-        spec.spec.source.as_ref().map(|s| s.file()) == Some(&*self.file)
+        spec.source.as_ref().map(|s| s.file()) == Some(&*self.file)
             || (self.provider.as_deref().is_none_or(|p| p == spec.provider)
                 && self.packages.iter().any(|p| p == package))
     }
@@ -3264,14 +3264,17 @@ mod tests {
             };
             hplugin::provider::SpecSource::checked(Arc::from(f), call).expect("source")
         });
-        Some(Arc::new(EngineTargetSpec::new(
-            hplugin::provider::TargetSpec {
-                source,
-                ..Default::default()
-            },
-            None,
-            provider.to_owned(),
-        )))
+        Some(Arc::new(
+            EngineTargetSpec::new(
+                hplugin::provider::TargetSpec {
+                    source,
+                    ..Default::default()
+                },
+                None,
+                provider.to_owned(),
+            )
+            .expect("spec"),
+        ))
     }
 
     /// A source file slot of `rel` listing `pkgs`, failed in `provider`.
