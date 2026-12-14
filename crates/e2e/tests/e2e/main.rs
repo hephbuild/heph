@@ -89,6 +89,7 @@ mod remote_cache;
 mod resources;
 mod result_outputs;
 mod retry;
+mod retry_locks;
 mod run_json;
 mod run_log;
 mod run_timeout;
