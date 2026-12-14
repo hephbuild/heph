@@ -17,7 +17,13 @@ The plugin ships as its own cdylib, `heph-k8s-plugin`. A workspace that calls
 ```yaml
 plugins:
   - url: https://…/heph-k8s-plugin.json   # or `path:` to a local manifest
+    checksum: sha256:…                     # pins the manifest; the manifest pins the cdylib
 ```
+
+`heph tool plugins` lists it once it loads, with `heph.k8s.exec_credential`,
+and `heph inspect functions` prints the function's documentation. A GKE or EKS
+workspace that never calls `heph.k8s.*` needs the `gcp` or `aws` plugin
+instead, not this one (see [GKE and EKS use no function](#gke-and-eks-use-no-function)).
 
 Without it, a BUILD file calling `heph.k8s.*` is refused at evaluation, and a
 consumer of a credential presenting through `k8s.kubernetes` is refused before
@@ -26,7 +32,89 @@ anything is acquired (see [What to list in `plugins:`](../CREDENTIALS.md#what-to
 `kubectl` comes from a tool target the consumer lists (`//tools:kubectl`
 below), never from the host.
 
-<!-- TODO(D2): a worked `//tools:kubectl` tool target. -->
+### Tool targets
+
+The builtin `nix` driver gives the same pinned CLIs on all three platforms (it
+needs `nix` on the host). `packages` is spliced into the nix expression as
+written, so a package with extra components is one parenthesized entry:
+
+```python
+# //tools/BUILD
+NIXPKGS = "github:NixOS/nixpkgs/<pinned commit>"
+
+target(name = "kubectl", driver = "nix", nixpkgs = NIXPKGS,
+       packages = ["pkgs.kubectl"], programs = ["kubectl"])
+target(name = "helm", driver = "nix", nixpkgs = NIXPKGS,
+       packages = ["pkgs.kubernetes-helm"], programs = ["helm"])
+target(name = "kustomize", driver = "nix", nixpkgs = NIXPKGS,
+       packages = ["pkgs.kustomize"], programs = ["kustomize"])
+
+# GKE: gcloud with its kubectl auth plugin. Two targets over one package, so a
+# consumer lists each by name; nix builds the package once.
+GCLOUD = ("(pkgs.google-cloud-sdk.withExtraComponents"
+          + " [ pkgs.google-cloud-sdk.components.gke-gcloud-auth-plugin ])")
+target(name = "gcloud", driver = "nix", nixpkgs = NIXPKGS,
+       packages = [GCLOUD], programs = ["gcloud"])
+target(name = "gke-gcloud-auth-plugin", driver = "nix", nixpkgs = NIXPKGS,
+       packages = [GCLOUD], programs = ["gke-gcloud-auth-plugin"])
+
+# EKS: `//tools:aws`, on the aws page.
+```
+
+Each target has one output per program, named after it: what `tools` names.
+`gke-gcloud-auth-plugin` runs `gcloud` from `PATH`, so a GKE consumer lists
+both. `//tools:aws` is declared on [the `aws` page](aws.md#the-aws-tool-target).
+
+Other ways:
+
+- **The CLI already on heph's `PATH`** (a devenv shell, Homebrew):
+  `tools = ["//@heph/bin:kubectl"]`, heph's host-binary target. Nothing is
+  pinned: each machine runs the version it has.
+- **A download.** kubectl is one static binary per platform
+  (`https://dl.k8s.io/release/<version>/bin/<os>/<arch>/kubectl`), so a
+  per-platform fetch works too (the `heph.core.matrix` pattern in
+  [docs/GH_RELEASES.md](../GH_RELEASES.md)). gcloud is an SDK tree, not one
+  binary: use `nix`.
+
+## What the target sees
+
+| Presentation | Environment | Files (`0600`, gone with the sandbox) |
+|---|---|---|
+| `heph.k8s.exec_credential(user)` | `KUBECONFIG` (or the variable `env` names): the file's path | `kubeconfig`: a `Config` holding only `users: [<user>]`, whose `exec` runs `<heph> __auth-helper k8s.kubernetes --socket <run socket> --token <t>` |
+| a vendor kubeconfig (GKE, EKS) | what the `gcp` or `aws` presentation sets (see [gcp](gcp.md#credentials), [aws](aws.md#what-the-target-sees)) | none from this plugin: the kubeconfig is a dep, an ordinary output |
+
+`${helper:command}` is the absolute path of the running `heph`, and
+`${helper:args}` renders as a YAML flow sequence (a JSON array). The rendered
+user looks like this:
+
+```yaml
+users:
+- name: "onprem-deployer"
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: /nix/store/…/bin/heph
+      args: ["__auth-helper", "k8s.kubernetes", "--socket", "/…/helper.sock", "--token", "…"]
+      interactiveMode: Never
+```
+
+Each time kubectl (or helm, or any client-go program) needs a token, it runs
+that argv. The helper is a thin client: it asks the run that started the
+target, over its socket, and prints the answer, a client-go `ExecCredential`:
+
+```json
+{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{"token":"…","expirationTimestamp":"2026-12-14T10:00:00Z"}}
+```
+
+`expirationTimestamp` is there only when the material has an expiry. kubectl
+keeps the token until then and asks again, and the run answers with fresh
+material, re-acquired if it lapsed, so a rollout that outlives one token keeps
+working. The socket lives as long as the run: the presented kubeconfig is
+useless outside the target, and copying it out gives nobody a credential.
+
+The cluster (server, CA, context) is never in the presented file. It is a dep
+the consumer lists after it, `KUBECONFIG="$KUBECONFIG:$SRC_CLUSTER"`; kubectl
+reads every file in the list and merges them.
 
 ## Credentials
 
@@ -146,13 +234,338 @@ does.
 
 ## Recipes
 
-<!-- TODO(D2): GKE kubectl through `gcloud container clusters
-get-credentials`; EKS kubectl through `aws eks update-kubeconfig`; an on-prem
-or OIDC cluster through `heph.k8s.exec_credential`, its exec plugin calling
-back into heph. Name the test beside each snippet. -->
+### A cluster with no vendor plugin: OIDC in CI, a token on a laptop
+
+For an on-prem, Rancher or generic-OIDC cluster. The credential yields a
+token from whichever source applies, and `heph.k8s.exec_credential` presents
+it to kubectl. The cluster's half of the kubeconfig is committed: it holds the
+API server and its CA, both public.
+
+<!-- tested (the presentation, the helper and the kind check; no real kubectl): crates/plugin-k8s/src/functions/tests.rs::exec_credential_renders_a_kubeconfig_kubectl_reads, crates/e2e/tests/credential.rs::the_kubernetes_helper_places_the_callback_in_the_authors_document, crates/e2e/tests/e2e/credential_kinds.rs::vendor_kind_matching ("oidc to kubernetes") -->
+```python
+# //auth/BUILD
+onprem = target(
+    name    = "onprem",
+    driver  = "auth.credential",
+    sources = [
+        # GitHub Actions: the job's OIDC token. The API server trusts the
+        # issuer https://token.actions.githubusercontent.com with this audience.
+        heph.gh.actions_id_token(audience = "onprem-k8s"),
+        # Laptop: a token the developer keeps in a file (a Rancher API token,
+        # a service account token). The whole file is the token.
+        heph.auth.file("~/.kube/onprem.token", kind = "bearer"),
+    ],
+    present = heph.k8s.exec_credential(user = "onprem-deployer"),
+)
+```
+
+```yaml
+# //k8s/onprem/cluster.yaml: committed; no secret in it
+apiVersion: v1
+kind: Config
+clusters:
+- name: onprem
+  cluster:
+    server: https://k8s.onprem.example.com:6443
+    certificate-authority-data: LS0tLS1CRUdJTi…   # base64 of the cluster CA
+contexts:
+- name: onprem
+  context:
+    cluster: onprem
+    user: onprem-deployer      # the `user` given to heph.k8s.exec_credential
+current-context: onprem
+```
+
+```python
+# //k8s/onprem/BUILD
+target(
+    name        = "pods",
+    driver      = "bash",
+    credentials = ["//auth:onprem"],
+    tools       = ["//tools:kubectl"],
+    deps        = {"cluster": [glob("cluster.yaml")]},
+    run         = 'KUBECONFIG="$KUBECONFIG:$SRC_CLUSTER" kubectl get pods -A > $OUT',
+    out         = "pods.txt",
+    cache       = False,   # the cluster's live state
+)
+```
+
+The context's `user` must be the name given to `exec_credential`: kubectl
+finds the user in the presented file and the cluster in the committed one. On
+another CI, `heph.auth.oidc("generic")` reads the token the CI leaves in
+`HEPH_OIDC_TOKEN` or `HEPH_OIDC_TOKEN_FILE`; a static token kept in a CI
+secret is `heph.auth.env(["K8S_TOKEN"], kind = "bearer")`. Without `kind`, an
+`env` source yields a field named after the variable (`k8s_token`), which the
+presenter refuses (see [Troubleshooting](#troubleshooting)).
+
+The API server must accept the token: for GitHub's, an OIDC authenticator
+(`--oidc-issuer-url=https://token.actions.githubusercontent.com`,
+`--oidc-client-id=onprem-k8s`, or the same in a structured
+`AuthenticationConfiguration`) and RBAC for the identity it maps the `sub`
+claim to. The job needs `permissions: { id-token: write }`, and
+`heph.gh.*` needs the [`gh` plugin](gh.md#setup) in `plugins:`.
+
+```sh
+heph auth status                    # which source applies here
+heph auth explain //auth:onprem     # each source, why it was skipped, which won, what it yields
+heph run //k8s/onprem:pods
+```
+
+### GKE
+
+`gcloud container clusters get-credentials` writes a kubeconfig whose user
+runs `gke-gcloud-auth-plugin`. It holds no secret, so it is an ordinary output.
+The deploy carries kubectl, gcloud and the plugin as tools; the plugin asks
+gcloud for a token, and gcloud reads the gcp credential heph presents (see
+[GKE and EKS use no function](#gke-and-eks-use-no-function) and
+[the `gcp` page](gcp.md#credentials)).
+
+<!-- tested (fake gcloud and plugin; the get-credentials target is not): crates/bin-e2e/tests/credential_vendor.rs::gke_option_b_with_fake_gcloud_and_plugin (the CI half, refreshed mid-run), ::gke_option_b_with_access_token_and_token_env (the laptop half) -->
+```python
+# //auth/BUILD
+WIF = "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/github/providers/github"
+
+gcp = target(
+    name    = "gcp",
+    driver  = "auth.credential",
+    sources = [
+        # GitHub Actions: workload identity federation through a helper, so a
+        # long rollout gets fresh tokens.
+        heph.gh.actions_id_token(
+            audience = "https:" + WIF,
+            present  = {"helper": {"presenter": "gcp", "audience": WIF,
+                                   "impersonate": "deployer@acme-prod.iam.gserviceaccount.com"}},
+        ),
+        # Laptop: the developer's gcloud login, as a token file gcloud reads.
+        heph.gcp.access_token(tools = "//tools:gcloud", present = heph.gcp.token_env()),
+    ],
+)
+
+# //k8s/prod/BUILD
+target(
+    name        = "kubeconfig",
+    driver      = "bash",
+    credentials = ["//auth:gcp"],
+    tools       = ["//tools:gcloud", "//tools:gke-gcloud-auth-plugin"],
+    out         = "kubeconfig",
+    # get-credentials writes to the file KUBECONFIG names.
+    run         = "KUBECONFIG=$OUT gcloud container clusters get-credentials prod"
+                  + " --region europe-west1 --project acme-prod",
+    # The endpoint and CA are the cluster's live state.
+    cache       = {"max_age_local": "24h"},
+)
+
+target(
+    name        = "deploy",
+    driver      = "bash",
+    credentials = ["//auth:gcp"],
+    tools       = ["//tools:kubectl", "//tools:gcloud", "//tools:gke-gcloud-auth-plugin"],
+    deps        = {"kubeconfig": ":kubeconfig", "manifests": [glob("manifests/*.yaml")]},
+    run         = "kubectl --kubeconfig $SRC_KUBECONFIG apply -f manifests/",
+    cache       = False,
+)
+```
+
+The laptop half is a snapshot (see [GKE and EKS use no function](#gke-and-eks-use-no-function)):
+a deploy that must outlast gcloud's token goes through
+[A vendor kubeconfig with heph's user first](#a-vendor-kubeconfig-with-hephs-user-first)
+instead. The tests run each half on its own, not this chain of the two.
+
+```sh
+heph auth login //auth:gcp          # on the laptop: runs `gcloud auth login` from //tools:gcloud
+heph run //k8s/prod:deploy
+```
+
+### EKS
+
+`aws eks update-kubeconfig` writes a kubeconfig whose user runs `aws eks
+get-token`, which signs with the presented AWS profile. The recipe is on the
+aws page: [EKS with kubectl](aws.md#eks-with-kubectl). The credential is the
+aws page's [`//auth:aws`](aws.md#one-credential-sso-on-a-laptop-oidc-on-github-actions),
+and `get-token` names no profile unless `update-kubeconfig` was given
+`--profile`, so it uses `[default]`: a target's one AWS credential is. A
+target with several needs `default = True` on that one.
+
+The same kubeconfig can be written by hand and committed instead, so no target
+calls the AWS API to produce it (the CA is `aws eks describe-cluster --name
+prod --query cluster.certificateAuthority.data --output text`):
+
+<!-- tested (get-token through the presented profile, refreshed mid-run; fake aws): crates/bin-e2e/tests/credential_vendor.rs::eks_option_b_with_fake_aws_and_plugin -->
+```yaml
+# //k8s/eks/kubeconfig.yaml: committed; no secret in it
+apiVersion: v1
+kind: Config
+clusters:
+- name: prod
+  cluster:
+    server: https://ABCDEF0123456789.gr7.eu-west-1.eks.amazonaws.com
+    certificate-authority-data: LS0tLS1CRUdJTi…
+users:
+- name: prod
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: aws          # //tools:aws, from the consumer's tools
+      args: ["eks", "get-token", "--cluster-name", "prod", "--region", "eu-west-1", "--output", "json"]
+      interactiveMode: Never
+contexts:
+- name: prod
+  context: {cluster: prod, user: prod}
+current-context: prod
+```
+
+```python
+# //k8s/eks/BUILD
+target(
+    name        = "deploy",
+    driver      = "bash",
+    credentials = ["//auth:aws"],
+    tools       = ["//tools:aws", "//tools:kubectl"],
+    deps        = {"kubeconfig": [glob("kubeconfig.yaml")], "manifests": [glob("manifests/*.yaml")]},
+    run         = "kubectl --kubeconfig $SRC_KUBECONFIG apply -f manifests/",
+    cache       = False,
+)
+```
+
+Through `heph.aws.process` (the `sso_profile` default) `get-token` re-runs the
+helper when the keys lapse, so a long rollout keeps working.
+
+### A vendor kubeconfig with heph's user first
+
+kubectl merges the files in `KUBECONFIG` in order, and **the first file to
+define a name wins**. A presented kubeconfig listed first therefore replaces
+the user of the same name in any kubeconfig after it, a vendor's included,
+while the cluster and context still come from the later file.
+
+The use: a laptop GKE deploy that must outlast gcloud's token. Present
+`heph.gcp.access_token` through `exec_credential`, named after the user
+`get-credentials` writes (`gke_<project>_<location>_<cluster>`). kubectl then
+calls heph's helper instead of `gke-gcloud-auth-plugin`, and the run re-runs
+gcloud in the credential's kept sandbox when the token lapses.
+
+<!-- untested: no test runs this path against kubectl or GKE -->
+```python
+# //auth/BUILD
+gke_user = target(
+    name    = "gke-user",
+    driver  = "auth.credential",
+    sources = [heph.gcp.access_token(tools = "//tools:gcloud")],
+    present = heph.k8s.exec_credential(user = "gke_acme-prod_europe-west1_prod"),
+)
+
+# //k8s/prod/BUILD: `:kubeconfig` is the GKE recipe's
+target(
+    name        = "rollout",
+    driver      = "bash",
+    credentials = ["//auth:gke-user"],
+    tools       = ["//tools:kubectl"],   # no gcloud plugin: the user is heph's
+    deps        = {"kubeconfig": ":kubeconfig"},
+    run         = 'KUBECONFIG="$KUBECONFIG:$SRC_KUBECONFIG" kubectl rollout status deploy/api --timeout=2h',
+    cache       = False,
+)
+```
+
+It relies on GKE accepting gcloud's access token as a bearer, which is what
+`gke-gcloud-auth-plugin` itself hands kubectl. The same order overrides any
+other kubeconfig's user: name the presented user after the one to replace,
+and list the presented file first. Listed last, it changes nothing that an
+earlier file already defines.
+
+### Deploy targets: `kubectl apply` and `helm upgrade`
+
+```python
+# //k8s/onprem/BUILD (the cluster and credential of the first recipe)
+target(
+    name        = "apply",
+    driver      = "bash",
+    credentials = ["//auth:onprem"],
+    tools       = ["//tools:kubectl"],
+    deps        = {"cluster": [glob("cluster.yaml")], "manifests": [glob("manifests/*.yaml")]},
+    run         = 'KUBECONFIG="$KUBECONFIG:$SRC_CLUSTER" kubectl apply --server-side -f manifests/',
+    cache       = False,
+)
+
+target(
+    name        = "helm-upgrade",
+    driver      = "bash",
+    credentials = ["//auth:onprem"],
+    tools       = ["//tools:helm"],
+    deps        = {"cluster": [glob("cluster.yaml")], "chart": [glob("chart/**")]},
+    run         = 'KUBECONFIG="$KUBECONFIG:$SRC_CLUSTER" helm upgrade --install api ./chart'
+                  + " --namespace api --create-namespace --wait --timeout 10m",
+    timeout     = "15m",
+    cache       = False,
+)
+```
+
+`cache = False` on every deploy, because its result is a change to the
+cluster, not a file:
+
+- A cache hit skips the run. With the manifests unchanged, a cached apply
+  would report success without touching a cluster that drifted, was rolled
+  back, or was never deployed to from this machine's cache.
+- Nothing about a credential reaches a cache key. The same target run as a
+  staging identity and as a production one has one key, so a cached result
+  for one would stand for the other.
+
+helm reads `KUBECONFIG` as kubectl does, list included. For a kustomize
+overlay, `kubectl apply -k overlays/prod` needs no other tool; `//tools:kustomize`
+is for `kustomize build` with a newer kustomize than kubectl embeds.
 
 ## Troubleshooting
 
-<!-- TODO(D2): `heph auth explain`, `heph tool plugins`, and the common
-errors verbatim (missing plugin entry, a source that yields no token, an
-expired snapshot on a long rollout). -->
+- `heph auth status` says which credentials apply here; `heph auth explain
+  //auth:onprem` prints the chain: each source, why it was skipped, which won,
+  and what it yields against what `k8s.kubernetes` accepts. `heph tool
+  plugins` shows whether `k8s` (and `gcp`, `aws`, `gh`) loaded.
+- The plugin is not configured, in a BUILD file calling the function:
+
+  ```
+  auth/BUILD:…: heph.k8s.exec_credential: no plugin named "k8s"; plugins with functions: ….
+  A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in
+  `.hephconfig`. See `heph inspect functions`
+  ```
+
+  or, for a hand-written `{"helper": "k8s.kubernetes", …}`, at the consumer:
+  `` credential //auth:onprem presents through `k8s.kubernetes`, the `k8s` plugin's presenter, and this workspace does not configure the `k8s` plugin: add its entry (`path:` or `url:` of its manifest) to `plugins:` in `.hephconfig` ``.
+  Nothing is acquired first.
+  <!-- tested: crates/e2e/tests/e2e/credential_presenter.rs::a_presentation_whose_plugin_is_not_configured_is_refused_naming_it -->
+- `` a `kubernetes` helper writes no document of its own, so nothing calls back into heph unless the kubeconfig you present places it — put `${helper:command}` and `${helper:args}` in the `exec` stanza of the user you present ``:
+  a hand-written presentation names the helper but no file or variable places
+  the callback. Use `heph.k8s.exec_credential`, which writes it.
+  <!-- tested: crates/plugin-k8s/src/tests.rs::the_check_needs_the_callback_placed -->
+- `` presenter `k8s.kubernetes` takes no config, but the helper names `audience` ``:
+  the helper is `"k8s.kubernetes"` (a string), or `{"presenter":
+  "k8s.kubernetes"}` with no other key. An `audience` or `hosts` is another
+  presenter's.
+  <!-- tested: crates/plugin-k8s/src/tests.rs::the_check_refuses_any_config_key -->
+- `` credential //auth:onprem: source 2 (env(K8S_TOKEN)) yields no single kind (fields: k8s_token), but `k8s.kubernetes` needs `token` (spelled token or id_token or value); it accepts … ``:
+  the source yields no token. Give it `kind = "bearer"`, or a field map naming
+  `token`.
+- `` heph.k8s.exec_credential: `env` must be an environment variable name, got "…" `` and
+  `` heph.k8s.exec_credential: `user` must not be empty ``, at evaluation.
+  <!-- tested: crates/plugin-k8s/src/functions/tests.rs::bad_arguments_are_refused_naming_the_function -->
+- From kubectl, `getting credentials: exec: executable gke-gcloud-auth-plugin not found`
+  (or `aws`, or `gcloud` from inside the plugin), followed by `It looks like you
+  are trying to use a client-go credential plugin that is not installed.`: the
+  kubeconfig's exec plugin is not among the consumer's `tools`. The host's
+  `PATH` is not the target's.
+- From kubectl, `getting credentials: exec: executable /…/heph failed with exit code 1`:
+  heph's helper failed, and the line it printed above it, `heph auth helper
+  (k8s.kubernetes): …`, says why. A kubeconfig used after its target ended
+  (copied out, or by a process left running) reaches no run: it works only
+  inside the target that presented it.
+- `` Error from server (Forbidden): … User "system:anonymous" cannot … ``: kubectl
+  sent no credential. The context's `user` names no user in any file of
+  `KUBECONFIG`, usually a name that differs from `exec_credential`'s `user`, or
+  the presented file is missing from the list.
+- `error: You must be logged in to the server (Unauthorized)`: kubectl sent a
+  token and the API server refused it. For an OIDC token, check the issuer and
+  audience the server trusts against the token's; for GKE on the snapshot
+  path, the token expired mid-run (see
+  [A vendor kubeconfig with heph's user first](#a-vendor-kubeconfig-with-hephs-user-first)).
+- `The config profile (heph:no-default) could not be found`, from `aws eks
+  get-token`: the target has several AWS credentials and none is
+  `[default]`. Add `default = True` to one, or `--profile` to
+  `update-kubeconfig` (see
+  [the aws page](aws.md#troubleshooting)).
