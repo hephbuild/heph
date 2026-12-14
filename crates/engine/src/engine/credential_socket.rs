@@ -46,17 +46,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-/// The helper's first frame: which credential (by token), in which dialect,
-/// for which operation. Its stdin, when the presenter reads one, follows only
-/// after the host asks for it.
+/// The helper's first frame: which credential (by token), through which
+/// presenter component, for which operation. Its stdin, when the presenter
+/// reads one, follows only after the host asks for it.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Hello {
     token: String,
-    dialect: String,
+    presenter: String,
     operation: Option<String>,
 }
 
-/// The largest hello frame accepted: a token, a dialect name and an operation.
+/// The largest hello frame accepted: a token, a component name and an
+/// operation.
 const HELLO_MAX: u32 = 16 * 1024;
 /// How long a connection may take to say who it is. A peer that connects and
 /// says nothing would otherwise hold a connection slot for the run's life.
@@ -96,9 +97,7 @@ pub(crate) trait HelperHost: Send + Sync + 'static {
 pub(crate) struct HelperEntry {
     token: String,
     addr: Addr,
-    /// The dialect the presentation named, which the helper must ask in.
-    dialect: String,
-    /// The presenter that answers it.
+    /// The presenter that answers it, which the helper must name.
     component: String,
     /// Its slice of the declaration, which it matches requests against.
     config: serde_json::Value,
@@ -116,7 +115,6 @@ pub(crate) struct HelperEntry {
 /// What a helper presentation registers on its consumer's socket.
 pub(crate) struct NewEntry {
     pub(crate) addr: Addr,
-    pub(crate) dialect: String,
     pub(crate) component: String,
     pub(crate) config: serde_json::Value,
     pub(crate) cell: Arc<CredentialCell>,
@@ -182,7 +180,6 @@ impl HelperSocket {
         self.entries.write().push(Arc::new(HelperEntry {
             token: token.clone(),
             addr: new.addr,
-            dialect: new.dialect,
             component: new.component,
             config: new.config,
             source_index: new.acquired.source_index,
@@ -326,12 +323,12 @@ async fn answer(
         let entries = entries.read();
         Arc::clone(find_token(&hello.token, &entries).map_err(anyhow::Error::msg)?)
     };
-    if entry.dialect != hello.dialect {
+    if entry.component != hello.presenter {
         anyhow::bail!(
             "credential {} is presented through the `{}` helper, not `{}`",
             entry.addr,
-            entry.dialect,
-            hello.dialect
+            entry.component,
+            hello.presenter
         );
     }
     let reads = host.reads_request(&entry.component)?;
@@ -422,7 +419,7 @@ async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow:
 pub fn ask(
     socket: &Path,
     token: &str,
-    dialect: &str,
+    presenter: &str,
     operation: Option<&str>,
     stdin: impl std::io::Read,
 ) -> anyhow::Result<Vec<u8>> {
@@ -436,7 +433,7 @@ pub fn ask(
     })?;
     let hello = serde_json::to_vec(&Hello {
         token: token.to_string(),
-        dialect: dialect.to_string(),
+        presenter: presenter.to_string(),
         operation: operation.map(str::to_string),
     })
     .context("encode the helper request")?;

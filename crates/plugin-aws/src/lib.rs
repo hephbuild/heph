@@ -9,8 +9,8 @@
 use anyhow::Context as _;
 use hmodel::htpkg::PkgBuf;
 use hplugin::credential::kit::{
-    RenderCtx, accepts, decode_config, exact, helper_call, json_line, path_string, render, require,
-    rfc3339, shell_join, strings, template_requires,
+    RenderCtx, accepts, check_template, decode_config, exact, helper_call, json_line, no_deferred,
+    path_string, render, require, rfc3339, shell_join, strings, template_requires,
 };
 use hplugin::credential::source::MaterialKindDecl;
 use hplugin::credential::{
@@ -43,7 +43,8 @@ pub const AWS_CONFIG_NAME: &str = "aws-config";
 /// rule.
 pub const AWS_CREDENTIALS_NAME: &str = "aws-credentials";
 
-/// `AWS_PROFILE` on a target none of whose credentials is `[default]`.
+/// `AWS_PROFILE` on a target with several AWS credentials, none of them
+/// `[default]`.
 ///
 /// A name no section can have (a profile name cannot hold `:`), so a tool
 /// that names no profile fails with "profile (heph:no-default) could not be
@@ -66,10 +67,9 @@ const AWS_SECRET_ACCESS_KEY: &[&str] = &["secret_access_key", "SecretAccessKey"]
 const AWS_SESSION_TOKEN: &[&str] = &["session_token", "SessionToken"];
 
 /// The helper fields this presenter reads (the auth plugin's `helper`
-/// presentation). Unknown keys — its `dialect`, other dialects' fields — are
-/// ignored.
+/// presentation, minus its `presenter`). An unknown key is refused.
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct AwsConfig {
     profile: Option<String>,
     default: bool,
@@ -206,6 +206,20 @@ fn ini_line(key: &str, value: &str) -> anyhow::Result<String> {
     Ok(format!("{key} = {value}\n"))
 }
 
+/// The parts that contribute a section, one per credential, so a merge can
+/// tell one credential from several.
+fn contributing_credentials(
+    parts: &[hplugin::credential::MergePart],
+) -> Vec<&hplugin::credential::MergePart> {
+    let mut out: Vec<&hplugin::credential::MergePart> = Vec::new();
+    for p in parts.iter().filter(|p| !p.sections.is_empty()) {
+        if !out.iter().any(|o| o.credential == p.credential) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn ini_entry(key: &str, value: String) -> anyhow::Result<(String, String)> {
     ini_line(key, &value)?;
     Ok((key.to_string(), value))
@@ -257,6 +271,12 @@ impl CredentialPresenter for Aws {
     /// its `profile` (or `[default]`), plus `[default]` with `default`.
     fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: AwsConfig = decode_config(PLUGIN, &req.config)?;
+        // `role` is the one field rendered as a template; a deferred value
+        // anywhere else would reach the presenter unresolved.
+        no_deferred(PLUGIN, &req.config, &["role"])?;
+        if let Some(role) = &cfg.role {
+            check_template("helper.role", role)?;
+        }
         if let Some(name) = &cfg.profile {
             validate_profile_name(name)?;
         } else if cfg.default {
@@ -365,9 +385,10 @@ impl CredentialPresenter for Aws {
     /// - `AWS_SHARED_CREDENTIALS_FILE`, an empty file beside it, so the user's
     ///   `~/.aws/credentials` (found through the passwd entry even without
     ///   `HOME`) cannot shadow a section;
-    /// - `AWS_PROFILE`: `default` when some credential is `[default]`, and
-    ///   [`AWS_NO_DEFAULT_PROFILE`] otherwise, so a tool that selects no profile
-    ///   fails rather than reach an ambient identity.
+    /// - `AWS_PROFILE`: `default` when some credential is `[default]` or the
+    ///   consumer has one AWS credential (which is then `[default]` as well as
+    ///   its own profile), and [`AWS_NO_DEFAULT_PROFILE`] otherwise, so a tool
+    ///   that selects no profile fails rather than reach an ambient identity.
     ///
     /// Two sections claiming one profile are refused, naming both credentials.
     fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
@@ -387,6 +408,16 @@ impl CredentialPresenter for Aws {
         }
         if by_name.is_empty() {
             return Ok(Merged::default());
+        }
+        // A consumer's one AWS credential is its default as well: a tool that
+        // names no profile (`aws ecr get-login-password`, a kubeconfig's
+        // `aws eks get-token`) has one identity to mean. With several, only the
+        // one a declaration made `[default]` is.
+        if !by_name.contains_key(AWS_DEFAULT_PROFILE)
+            && let [only] = contributing_credentials(&req.parts)[..]
+            && let Some(s) = only.sections.first()
+        {
+            by_name.insert(AWS_DEFAULT_PROFILE, (only.credential.as_str(), s));
         }
         // `[default]` first, then the named profiles in name order: the file is a
         // function of the declarations, whatever order the credentials came in.

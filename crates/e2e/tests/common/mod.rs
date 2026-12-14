@@ -26,9 +26,10 @@ pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
 /// a workspace presenting through aws, gcp, kubernetes or docker names these
 /// plugin entries, so the harness does too. `oci` here is its presenters only.
 pub type PresenterPlugin = (&'static str, fn() -> Vec<Arc<dyn CredentialPresenter>>);
-pub const PRESENTER_PLUGINS: [PresenterPlugin; 4] = [
+pub const PRESENTER_PLUGINS: [PresenterPlugin; 5] = [
     (hplugin_aws::PLUGIN, hplugin_aws::presenters),
     (hplugin_gcp::PLUGIN, hplugin_gcp::presenters),
+    ("gh", hplugin_gh::credential::presenters),
     (hplugin_k8s::PLUGIN, hplugin_k8s::presenters),
     ("oci", hplugin_oci::pluginoci::credential::presenters),
 ];

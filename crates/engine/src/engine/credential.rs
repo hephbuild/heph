@@ -2149,18 +2149,19 @@ impl Engine {
         // back itself, but its presentation's templates may still name
         // `${helper:command}`/`${helper:args}`. Nothing is written to disk:
         // the socket answers from memory, for the run's life only (D6).
-        let responder = calls.iter().find_map(|c| {
-            let dialect = c.helper?;
-            self.presenter(c.component)
-                .is_ok_and(|p| p.declaration().responds)
-                .then_some((dialect.as_str(), c))
+        // The helper's own presenter answers it: its component is the call's
+        // and the argv's.
+        let responder = calls.iter().find(|c| {
+            c.helper == Some(c.component)
+                && self
+                    .presenter(c.component)
+                    .is_ok_and(|p| p.declaration().responds)
         });
         let helper = match (&present.helper, responder) {
-            (Some(_), Some((dialect, call))) => {
+            (Some(_), Some(call)) => {
                 let socket = slot.teardown.helper_socket(self, slot.rs)?;
                 let token = socket.add(crate::engine::credential_socket::NewEntry {
                     addr: addr.clone(),
-                    dialect: dialect.to_string(),
                     component: call.component.to_string(),
                     config: call.config.clone(),
                     cell: self.credential_cache.cell(&credential, slot.chain.keys()),
@@ -2171,7 +2172,7 @@ impl Engine {
                     command: helper_command()?,
                     args: vec![
                         AUTH_HELPER_SUBCOMMAND.to_string(),
-                        dialect.to_string(),
+                        call.component.to_string(),
                         "--socket".to_string(),
                         socket.path().to_string_lossy().into_owned(),
                         "--token".to_string(),
@@ -2185,10 +2186,10 @@ impl Engine {
         // Material files first; each presenter's own files join them, so a
         // later call (an `env` template, the aws web identity) may name one.
         let mut files: BTreeMap<String, PathBuf> = material.files.clone();
-        let mut written: BTreeMap<String, &'static str> = BTreeMap::new();
+        let mut written: BTreeMap<String, &str> = BTreeMap::new();
         let mut path_prefix: Vec<PathBuf> = Vec::new();
         let mut env: BTreeMap<String, String> = BTreeMap::new();
-        let mut env_owner: BTreeMap<String, &'static str> = BTreeMap::new();
+        let mut env_owner: BTreeMap<String, &str> = BTreeMap::new();
         let mut own_netrc = None;
         let mut sections = Vec::new();
         for call in calls {
@@ -2915,7 +2916,7 @@ fn check_presentation_collisions(
 mod tests {
     use super::*;
     use hbuiltins::plugincredential::SourceKind;
-    use hbuiltins::plugincredential::present::{NETRC_ENV, validate_aws_profile_name};
+    use hbuiltins::plugincredential::present::NETRC_ENV;
     use hbuiltins::plugincredential::source::When;
     use hbuiltins::plugincredential::sources::env_field_name;
 
@@ -3181,13 +3182,13 @@ mod tests {
             addr.to_string(),
             Default::default(),
         );
-        let helper = hbuiltins::plugincredential::Helper {
-            dialect: Some(hbuiltins::plugincredential::Dialect::Aws),
-            profile: profile.map(str::to_string),
-            default: also_default,
-            ..Default::default()
+        // The profiles the aws presenter claims for this section: the named
+        // one, plus `default` when it is also the default (or alone).
+        let claims = match profile {
+            None => vec!["default".to_string()],
+            Some(p) if also_default => vec![p.to_string(), "default".to_string()],
+            Some(p) => vec![p.to_string()],
         };
-        let claims = helper.aws_profiles().map(str::to_string).collect();
         Presented {
             mount: CredentialMount {
                 addr,
@@ -3274,11 +3275,16 @@ mod tests {
         assert!(!gh.contains_key("AWS_CONFIG_FILE"), "not an AWS credential");
         assert!(!gh.contains_key("AWS_PROFILE"), "not an AWS credential");
 
-        // Named profiles only: `AWS_PROFILE` names no section, so a tool that
-        // names none fails instead of reaching an ambient identity.
-        let mounts = finish(vec![section("z", Some("zeta"), false)], || {
-            Ok(root.path().to_path_buf())
-        })
+        // Several named profiles and no default: `AWS_PROFILE` names no
+        // section, so a tool that names none fails instead of reaching an
+        // ambient identity. (One credential alone is the default.)
+        let mounts = finish(
+            vec![
+                section("z", Some("zeta"), false),
+                section("y", Some("ypsilon"), false),
+            ],
+            || Ok(root.path().to_path_buf()),
+        )
         .expect("merge");
         assert_eq!(
             mounts
@@ -3289,8 +3295,6 @@ mod tests {
                 .map(String::as_str),
             Some(AWS_NO_DEFAULT_PROFILE)
         );
-        validate_aws_profile_name(AWS_NO_DEFAULT_PROFILE)
-            .expect_err("the placeholder is a name no profile can have");
 
         // The presentation-time backstop for a clash the declaration check
         // could not see (a source's own `credentials`).

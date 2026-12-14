@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use xxhash_rust::xxh3::Xxh3;
 
-pub use present::{Dialect, Helper, Presentation};
+pub use present::{Helper, Presentation};
 pub use source::{SourceDecl, SourceKind, When};
 
 /// The name BUILD files select the credential driver by: local name
@@ -369,17 +369,11 @@ mod tests {
         assert_eq!(def.sources.len(), 2);
         assert_eq!(def.sources[0].label(), "oidc(github_actions)");
         assert_eq!(def.sources[1].label(), "exec(aws)");
-        // The CI half's role variables and the laptop half's callback are both
-        // `[default]`, which is why the two may share one credential.
-        for src in &def.sources {
-            let p = def.presentation_for(src).expect("presentation");
-            assert_eq!(
-                p.aws_profiles(),
-                std::collections::BTreeSet::from([present::AWS_DEFAULT_PROFILE]),
-                "{}",
-                src.label()
-            );
-        }
+        let laptop = def.presentation_for(&def.sources[1]).expect("presentation");
+        assert_eq!(
+            laptop.helper.as_ref().map(|h| h.presenter.as_str()),
+            Some("aws")
+        );
     }
 
     #[test]

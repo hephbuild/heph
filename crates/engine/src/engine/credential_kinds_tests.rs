@@ -21,6 +21,7 @@ fn test_engine() -> (Engine, tempfile::TempDir) {
     for (plugin, presenters) in [
         (hplugin_aws::PLUGIN, hplugin_aws::presenters()),
         (hplugin_gcp::PLUGIN, hplugin_gcp::presenters()),
+        ("gh", hplugin_gh::credential::presenters()),
         (hplugin_k8s::PLUGIN, hplugin_k8s::presenters()),
         ("oci", hplugin_oci::pluginoci::credential::presenters()),
     ] {
@@ -78,7 +79,7 @@ fn kind_matching() {
     let aws = || call("aws_process", vec![], &[]);
     let git = || call("git", vec![list(&["github.com"])], &[]);
     let kubernetes = map(&[
-        ("helper", map(&[("dialect", s("kubernetes"))])),
+        ("helper", s("k8s.kubernetes")),
         (
             "files",
             map(&[("kubeconfig", s("command: ${helper:command}"))]),
@@ -231,7 +232,7 @@ fn a_kind_refusal_names_what_was_yielded_and_what_is_accepted() {
     )
     .expect_err("refused");
     let k = e.downcast_ref::<KindMismatch>().expect("a KindMismatch");
-    assert_eq!(k.presenter, "auth.git");
+    assert_eq!(k.presenter, "gh.git");
     // The registered kinds, in name order.
     assert_eq!(k.accepted, ["basic", "bearer"]);
     let text = e.to_string();
