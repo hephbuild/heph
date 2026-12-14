@@ -144,7 +144,7 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
         kind.yields,
         Yield::Fields(["github_token".to_owned()].into())
     );
-    assert_eq!(kind.presenter, "auth.git");
+    assert_eq!(kind.presenter, "gh.git");
     assert_eq!(missing(&kind), ["password"]);
     assert_eq!(kind.accepted, ["basic", "bearer"]);
     let text = format!("{e:#}");

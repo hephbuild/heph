@@ -303,7 +303,7 @@ target(name = "a", driver = "bash", out = "o.txt", cache = False,
 /// D7: a vendor presentation is its plugin's. A workspace that does not
 /// configure that plugin is refused when the consumer's def is resolved,
 /// before anything is acquired, naming the plugin and where its entry goes.
-/// The dialect keeps its old name; docker's plugin is `oci`.
+/// A helper names its presenter component, whose plugin is the one refused.
 #[tokio::test]
 async fn a_presentation_whose_plugin_is_not_configured_is_refused_naming_it() -> anyhow::Result<()>
 {
@@ -324,7 +324,7 @@ async fn a_presentation_whose_plugin_is_not_configured_is_refused_naming_it() ->
         ),
         (
             "kube",
-            r#"{"helper": {"dialect": "kubernetes"},
+            r#"{"helper": "k8s.kubernetes",
                   "files": {"kubeconfig": "command: ${helper:command} ${helper:args}"}}"#,
             "k8s.kubernetes",
             "k8s",
