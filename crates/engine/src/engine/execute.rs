@@ -774,16 +774,23 @@ impl Engine {
                             retry.outcome = Some(RetryOutcome::PassedAfterRetry);
                             Box::new(std::mem::take(&mut retry))
                         });
-                        return Ok(Executed {
-                            artifacts,
-                            host_paths,
-                            teardown,
-                            sandbox_guards,
-                            execute_guard,
-                            live_log,
-                            streamed,
-                            retry,
-                        });
+                        // The reservation leaves the scope with the run, and
+                        // is released only once its `ExecuteEnd` is out: a
+                        // waiter it admits must not start before this run
+                        // ends in the stream.
+                        return Ok((
+                            Executed {
+                                artifacts,
+                                host_paths,
+                                teardown,
+                                sandbox_guards,
+                                execute_guard,
+                                live_log,
+                                streamed,
+                                retry,
+                            },
+                            reservation,
+                        ));
                     }
                     Err(err) => return Err(err),
                     Ok(None) => {}
@@ -899,7 +906,11 @@ impl Engine {
         )
         .await;
         htelemetry::telemetry::record_execute_ms(run_ms);
-        res
+        // `ExecuteEnd` is out: the passing run's capacity goes back now.
+        res.map(|(executed, reservation)| {
+            drop(reservation);
+            executed
+        })
     }
 
     /// One attempt's acquisitions, in the one order that cannot deadlock
