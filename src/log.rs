@@ -92,7 +92,7 @@ mod tests {
             let sub = tracing_subscriber::registry()
                 .with(EnvFilter::new(filter))
                 .with(Levels(seen.clone()));
-            tracing::subscriber::with_default(sub, || {
+            hcore::blocking::with_default(&tracing::Dispatch::new(sub), || {
                 tracing::warn!(target: "oci_client::client", "working around");
                 tracing::error!(target: "oci_client::client", "push failed");
             });
