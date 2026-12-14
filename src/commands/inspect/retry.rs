@@ -107,7 +107,8 @@ pub struct SourcedNumber {
 }
 
 /// Where a resolved field came from: the target's own `retry`, its driver's
-/// advertised default, or the engine's default.
+/// advertised default, or the engine's default. Serialized as `target`,
+/// `driver` or `engine`: a name, not a closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicySource {
@@ -189,7 +190,7 @@ impl RetryPolicyView {
         let summary = match self.state.as_str() {
             "enabled" => format!("retry enabled, up to {} attempts", self.max_attempts),
             "disabled" => "retry disabled".to_string(),
-            _ => "no retry policy".to_string(),
+            _ => "no retry policy; set `retry = True` to enable".to_string(),
         };
         writeln!(w, "{}  {summary}", self.addr)?;
         let rows = [
@@ -365,6 +366,21 @@ mod tests {
              \x20 backoff.max         30s      (engine)\n\
              \x20 backoff.multiplier  2        (engine)\n\
              note: enabled, but this driver marks nothing retryable\n"
+        );
+    }
+
+    /// With no policy anywhere, the summary says how to turn one on.
+    #[test]
+    fn text_without_a_policy_says_how_to_enable_it() {
+        let mut out = Vec::new();
+        RetryPolicyView::new(&addr(), "bash", &RetryPolicy::resolve(None, None), false)
+            .write_text(&mut out)
+            .expect("write");
+        let text = String::from_utf8(out).expect("utf-8");
+        let first = text.lines().next().expect("a summary line");
+        assert_eq!(
+            first,
+            "//p:t  no retry policy; set `retry = True` to enable"
         );
     }
 }
