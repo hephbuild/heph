@@ -188,6 +188,29 @@ fn is_digest_pinned(image_ref: &str) -> bool {
     !algo.is_empty() && hex.len() >= 32 && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// The parse-time warning for a `ref` that is not digest-pinned.
+///
+/// Parse asks no registry, so it cannot name the digest the tag points at. It
+/// names the command that finds out instead: a forced run pulls, and the pull
+/// prints the pinned ref ([`resolved_ref_warning`]). A cache hit never pulls,
+/// so without `--force` that second warning would not appear.
+fn unpinned_tag_warning(src: &str, addr: &str) -> String {
+    // Quoted for a shell only when it needs it: an address with arguments can
+    // carry a space in a value. A NUL byte cannot be quoted; print it as is.
+    let addr = shlex::try_quote(addr).unwrap_or(std::borrow::Cow::Borrowed(addr));
+    format!(
+        "oci_pull: {src:?} is a mutable tag. heph caches on the ref string, so a moved tag \
+         serves the stale archive. Pin `ref` to a digest: `heph run {addr} --force` pulls it \
+         and prints the pinned ref"
+    )
+}
+
+/// The run-time warning for a `ref` that is not digest-pinned: the digest it
+/// resolved to, as the `ref = "…"` line to paste into the target.
+fn resolved_ref_warning(src: &str, pinned_ref: &str) -> String {
+    format!("oci_pull: {src:?} resolves to a digest. Pin it with: ref = \"{pinned_ref}\"")
+}
+
 /// Stateless: the registry client is built per pull from the target's own
 /// config, and there is no host binary left to point anywhere.
 #[derive(Default)]
@@ -263,10 +286,8 @@ impl ManagedDriver for Driver {
         if !is_digest_pinned(&spec.src) {
             tracing::warn!(
                 image = spec.src,
-                "oci_pull: pulling a mutable tag {:?} — heph caches on the ref string, so a \
-                 moved tag serves the stale archive; pin the ref by @sha256:digest to make the \
-                 pull reproducible",
-                spec.src
+                "{}",
+                unpinned_tag_warning(&spec.src, &addr.format())
             );
             // The second axis of the same defect: behind a credential, a tag
             // resolves against the caller's identity, and the key cannot see
@@ -407,9 +428,8 @@ impl ManagedDriver for Driver {
             tracing::warn!(
                 image = def.src,
                 resolved = pinned_ref,
-                "oci_pull: {:?} currently resolves to {pinned_ref:?} — pin `src` to that to \
-                 make this pull reproducible",
-                def.src
+                "{}",
+                resolved_ref_warning(&def.src, &pinned_ref)
             );
         }
 
@@ -473,6 +493,35 @@ mod tests {
         assert!(!is_digest_pinned("alpine@latest"));
         assert!(!is_digest_pinned("alpine:3.20"));
         assert!(!is_digest_pinned("alpine@sha256:nothex"));
+    }
+
+    /// A cache hit only shows the parse-time warning, which cannot know the
+    /// digest: it gives a command to paste, which pulls and prints the pin.
+    #[test]
+    fn unpinned_warning_names_a_pasteable_command() {
+        let msg = unpinned_tag_warning("alpine:3.20", "//base:alpine");
+        assert!(
+            msg.contains("`heph run //base:alpine --force`"),
+            "no pasteable command: {msg}"
+        );
+        // An argument value with a space would split into two shell words.
+        let msg = unpinned_tag_warning("alpine:3.20", "//base:alpine@v=a b");
+        assert!(
+            msg.contains("`heph run '//base:alpine@v=a b' --force`"),
+            "address not shell-quoted: {msg}"
+        );
+    }
+
+    /// A real pull of an unpinned ref prints the `ref = "…"` line itself, ready
+    /// to paste into the target.
+    #[test]
+    fn resolved_warning_prints_the_ref_line_to_paste() {
+        let pinned = "docker.io/library/alpine@sha256:0123456789abcdef";
+        let msg = resolved_ref_warning("alpine:3.20", pinned);
+        assert!(
+            msg.ends_with(&format!("ref = \"{pinned}\"")),
+            "no pasteable ref line: {msg}"
+        );
     }
 
     #[tokio::test]
