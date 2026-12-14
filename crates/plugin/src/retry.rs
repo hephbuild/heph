@@ -37,6 +37,19 @@ impl RetrySource {
             Self::Engine => "engine",
         }
     }
+
+    /// Whether a field from `self` takes precedence over one from `other`:
+    /// the target over its driver, either over the engine.
+    fn outranks(self, other: Self) -> bool {
+        fn rank(s: RetrySource) -> u8 {
+            match s {
+                RetrySource::Target => 2,
+                RetrySource::Driver => 1,
+                RetrySource::Engine => 0,
+            }
+        }
+        rank(self) > rank(other)
+    }
 }
 
 impl std::fmt::Display for RetrySource {
@@ -121,11 +134,21 @@ impl RetryPolicy {
                 source: RetrySource::Engine,
             },
         };
+        let initial = pick(target, driver, |s| s.backoff.initial(), DEFAULT_INITIAL);
+        let mut max = pick(target, driver, |s| s.backoff.max(), DEFAULT_MAX);
+        // A wait declared above a ceiling that a *lower* source set (a
+        // target's `initial: 60s` over the engine's 30s max) raises that
+        // ceiling: the more specific declaration wins, and the policy never
+        // has `initial > max`. Each spec's own check refuses `initial > max`
+        // within one declaration, so equal sources never get here.
+        if initial.value > max.value && initial.source.outranks(max.source) {
+            max = initial;
+        }
         Self {
             enabled,
             max_retries: pick(target, driver, |s| s.max_retries, DEFAULT_MAX_RETRIES),
-            initial: pick(target, driver, |s| s.backoff.initial(), DEFAULT_INITIAL),
-            max: pick(target, driver, |s| s.backoff.max(), DEFAULT_MAX),
+            initial,
+            max,
             multiplier: pick(target, driver, |s| s.backoff.multiplier, DEFAULT_MULTIPLIER),
         }
     }
@@ -377,6 +400,76 @@ mod tests {
                 RetrySource::Driver,
                 RetrySource::Target,
             ]
+        );
+    }
+
+    /// An `initial` above a ceiling a lower source set raises the ceiling,
+    /// with `initial`'s source; a ceiling the same or a higher source set
+    /// stays.
+    #[test]
+    fn policy_resolution_initial_over_a_lower_sources_max_raises_it() {
+        let initial = |ms| RetrySpec {
+            backoff: RetryBackoff {
+                initial_ms: Some(ms),
+                ..RetryBackoff::default()
+            },
+            ..RetrySpec::default()
+        };
+        // Target `initial: 60s` over the engine's 30s max.
+        let p = RetryPolicy::resolve(Some(&initial(60_000)), None);
+        let raised = Sourced {
+            value: Duration::from_secs(60),
+            source: RetrySource::Target,
+        };
+        assert_eq!(p.initial, raised);
+        assert_eq!(p.max, raised);
+
+        // Target `initial: 10s` over the driver's 8s max.
+        let p = RetryPolicy::resolve(Some(&initial(10_000)), Some(&driver_default()));
+        assert_eq!(
+            p.max,
+            Sourced {
+                value: Duration::from_secs(10),
+                source: RetrySource::Target,
+            }
+        );
+
+        // A driver's `initial: 45s` over the engine's 30s max.
+        let p = RetryPolicy::resolve(Some(&RetrySpec::on()), Some(&initial(45_000)));
+        assert_eq!(
+            p.max,
+            Sourced {
+                value: Duration::from_secs(45),
+                source: RetrySource::Driver,
+            }
+        );
+
+        // Under the ceiling: the ceiling is untouched.
+        let p = RetryPolicy::resolve(Some(&initial(2_000)), None);
+        assert_eq!(
+            p.max,
+            Sourced {
+                value: DEFAULT_MAX,
+                source: RetrySource::Engine,
+            }
+        );
+
+        // The target's own max is the higher source: it stays, even below
+        // the driver's initial.
+        let t = RetrySpec {
+            backoff: RetryBackoff {
+                max_ms: Some(100),
+                ..RetryBackoff::default()
+            },
+            ..RetrySpec::default()
+        };
+        let p = RetryPolicy::resolve(Some(&t), Some(&driver_default()));
+        assert_eq!(
+            p.max,
+            Sourced {
+                value: Duration::from_millis(100),
+                source: RetrySource::Target,
+            }
         );
     }
 
