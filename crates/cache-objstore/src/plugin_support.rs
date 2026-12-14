@@ -82,52 +82,48 @@ pub fn build_auth_classified<B: ClassifiedBuilder>(
         .with_context(|| format!("build {} store for {uri}", B::STORE))
 }
 
-/// [`ClassifiedBuilder`] for one object_store builder.
+/// A [`ClassifiedBuilder`] for one object_store builder: a newtype `$name`
+/// over `$builder`, whose store is `$store` and signs with `$credential`,
+/// named `$label` in errors.
+///
+/// A newtype, not an impl on the builder itself: the plugin that builds a
+/// store owns neither this trait nor object_store's builder, so the orphan
+/// rule wants a type of its own. Every object_store builder has the same
+/// `build`/`credentials`/`with_credentials` shape but no trait over it.
+#[macro_export]
 macro_rules! classified_builder {
-    ($feature:literal, $module:ident, $builder:ident, $store:ident, $credential:ident, $name:literal) => {
-        #[cfg(feature = $feature)]
-        impl ClassifiedBuilder for object_store::$module::$builder {
-            type Store = object_store::$module::$store;
-            type Credential = object_store::$module::$credential;
-            const STORE: &'static str = $name;
+    ($vis:vis $name:ident($builder:ty) -> $store:ty, $credential:ty, $label:literal) => {
+        #[derive(Clone, Debug)]
+        $vis struct $name(pub $builder);
 
-            fn build_store(self) -> object_store::Result<Self::Store> {
-                self.build()
+        impl $crate::ClassifiedBuilder for $name {
+            type Store = $store;
+            type Credential = $credential;
+            const STORE: &'static str = $label;
+
+            fn build_store(self) -> $crate::object_store::Result<Self::Store> {
+                self.0.build()
             }
 
             fn resolved(
                 store: &Self::Store,
-            ) -> &Arc<dyn CredentialProvider<Credential = Self::Credential>> {
+            ) -> &::std::sync::Arc<
+                dyn $crate::object_store::CredentialProvider<Credential = Self::Credential>,
+            > {
                 store.credentials()
             }
 
             fn with_provider(
                 self,
-                provider: Arc<dyn CredentialProvider<Credential = Self::Credential>>,
+                provider: ::std::sync::Arc<
+                    dyn $crate::object_store::CredentialProvider<Credential = Self::Credential>,
+                >,
             ) -> Self {
-                self.with_credentials(provider)
+                Self(self.0.with_credentials(provider))
             }
         }
     };
 }
-
-classified_builder!("aws", aws, AmazonS3Builder, AmazonS3, AwsCredential, "S3");
-classified_builder!(
-    "gcp",
-    gcp,
-    GoogleCloudStorageBuilder,
-    GoogleCloudStorage,
-    GcpCredential,
-    "GCS"
-);
-classified_builder!(
-    "azure",
-    azure,
-    MicrosoftAzureBuilder,
-    MicrosoftAzure,
-    AzureCredential,
-    "Azure"
-);
 
 #[cfg(test)]
 mod tests {

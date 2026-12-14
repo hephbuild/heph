@@ -7,12 +7,6 @@ edition = "2024"
 workspace = true
 
 [features]
-# The vendor stores. None is on by default: core links this crate for its own
-# `http(s)://`, `file://` and `memory://` caches only, and each cache backend
-# plugin turns on the one store it serves.
-aws = ["object_store/aws"]
-gcp = ["object_store/gcp"]
-azure = ["object_store/azure"]
 # `ObjStoreBackend::open_read`, for a caller's unit tests of what a store's
 # failure looks like before the host reads it.
 test-support = []
@@ -24,7 +18,9 @@ enclose = "1"
 futures = "0.3.34"
 hplugin = { package = "plugin", path = "../plugin" }
 # `http` (the store and the client seam every networked store shares) and no
-# vendor store: see `[features]`.
+# other store: core links this crate for its own `http(s)://`, `file://` and
+# `memory://` caches, and a cache backend plugin depends on object_store itself
+# with the feature of the store it builds (see `classified_builder!`).
 object_store = { version = "0.14.2", features = ["http", "tokio"] }
 # The HTTP/2-negotiating client `NegotiatingConnector` hands object_store: the
 # same reqwest major object_store itself uses, so one HTTP+TLS stack is built.

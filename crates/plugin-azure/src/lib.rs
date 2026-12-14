@@ -20,22 +20,24 @@
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-#[cfg(test)]
-use cache_objstore::object_store::ObjectStore;
-use cache_objstore::object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzureBuilder};
-#[cfg(test)]
-use cache_objstore::object_store::path::Path as ObjPath;
-use cache_objstore::object_store::{CredentialProvider, ObjectStoreScheme};
 use cache_objstore::{
-    ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts, config_on,
-    ensure_rustls_provider_installed, env_prefixes, material_error, retry_config,
+    ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts, classified_builder,
+    config_on, ensure_rustls_provider_installed, env_prefixes, material_error, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
+#[cfg(test)]
+use object_store::ObjectStore;
+use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
+#[cfg(test)]
+use object_store::path::Path as ObjPath;
+use object_store::{CredentialProvider, ObjectStoreScheme};
 use std::sync::Arc;
 use url::Url;
+
+classified_builder!(AzureBuilder(MicrosoftAzureBuilder) -> MicrosoftAzure, AzureCredential, "Azure");
 
 /// The material kind this backend accepts, by the name auth registers it
 /// under, and its one field.
@@ -198,7 +200,7 @@ pub fn open_backend(
         ));
     }
     let remedy = azure_cli_login_remedy(&builder);
-    let store = build_auth_classified(builder, uri)?;
+    let store = build_auth_classified(AzureBuilder(builder), uri)?;
     Ok(ObjStoreBackend::new(
         Box::new(store),
         path,

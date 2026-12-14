@@ -20,22 +20,23 @@
 //! - S3's credential refusals in disguise: an expired session token is a
 //!   **400**, read from its `<Code>` ([`S3_AUTH_ERROR_CODES`]).
 
-use cache_objstore::object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
-use cache_objstore::object_store::{
-    self, CredentialProvider, ObjectStore, ObjectStoreScheme, path::Path as ObjPath,
-};
 use cache_objstore::{
     AuthError, ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts,
-    ensure_rustls_provider_installed, env_prefixes, material_error, retry_config,
+    classified_builder, ensure_rustls_provider_installed, env_prefixes, material_error,
+    retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
+use object_store::{CredentialProvider, ObjectStore, ObjectStoreScheme, path::Path as ObjPath};
 use std::sync::Arc;
 use url::Url;
 
 use crate::{AWS_ACCESS_KEY_ID, AWS_KIND, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN};
+
+classified_builder!(S3Builder(AmazonS3Builder) -> AmazonS3, AwsCredential, "S3");
 
 /// The schemes this backend serves. `s3a` is Hadoop's spelling of the same
 /// store, which object_store reads as `s3`.
@@ -187,7 +188,7 @@ pub fn build(
             .with_credentials(Arc::new(ContextAwsProvider(ctx)))
             .build()
             .with_context(|| format!("build S3 store for {uri}"))?,
-        None => build_auth_classified(builder, uri)?,
+        None => build_auth_classified(S3Builder(builder), uri)?,
     };
     Ok(assemble(Box::new(store), prefix, req.concurrency))
 }
