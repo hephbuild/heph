@@ -487,7 +487,9 @@ pub(crate) async fn tag(
 /// than a write). Not there, or an answer that does not settle it (a 5xx
 /// included): `false`, and the write goes ahead and speaks for itself. Rate
 /// limited: an error, the run's to retry, since the write would only be
-/// turned away the same way.
+/// turned away the same way. A `HEAD` answered without the digest header,
+/// a 429 included, is followed by a `GET` (the client's fallback), whose
+/// answer is the one read here.
 async fn points_at(
     client: &Client,
     dest: &Reference,
@@ -1564,6 +1566,46 @@ mod tests {
         reg.turn_away_heads(&["500 Internal Server Error"; 4]);
         assert_eq!(push_to(&reg, &layout, "1").await.expect("push"), digest);
         assert!(reg.get("acme/app", "1").is_some());
+    }
+
+    /// A 429 on a `HEAD` probe fails the push there, marked retryable, before
+    /// any upload: the write would be turned away the same way.
+    #[tokio::test]
+    async fn a_probe_answered_429_fails_retryable_before_the_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (layout, digest) = one_image_layout(dir.path());
+        let reg = testreg::MockRegistry::start(None);
+        reg.turn_away_heads(&["429 Too Many Requests"]);
+        let err = push_to(&reg, &layout, "1").await.expect_err("limited");
+        assert!(format!("{err:#}").contains("check whether blob"), "{err:#}");
+        assert_eq!(marked(err).as_deref(), Some("429 Too Many Requests"));
+        assert_eq!(count(&reg, "POST /v2/acme/app/blobs/uploads/"), 0);
+        assert_eq!(push_to(&reg, &layout, "1").await.expect("push"), digest);
+    }
+
+    /// A tag's probe asks for the digest header, and the client falls back to
+    /// a `GET` when a `HEAD` answer has none, a 429's included: the `HEAD`'s
+    /// rate limit is never seen, the `GET` settles it (here: not there), and
+    /// the write's own 429 is what marks the run retryable.
+    #[tokio::test]
+    async fn a_tag_probe_answered_429_leaves_the_write_to_be_marked() {
+        let reg = testreg::MockRegistry::start(None);
+        reg.put("acme/app", "build-1", &testreg::oci_manifest());
+        let source = format!("{}/acme/app:build-1", reg.host());
+        reg.turn_away_heads(&["429 Too Many Requests"]);
+        reg.turn_away_puts(&["429 Too Many Requests"]);
+        let err = super::tag(
+            &source,
+            &["new".to_string()],
+            true,
+            &RegistryCredentials::None,
+        )
+        .await
+        .expect_err("the write is turned away");
+        assert_eq!(marked(err).as_deref(), Some("429 Too Many Requests"));
+        assert_eq!(count(&reg, "HEAD /v2/acme/app/manifests/new"), 1);
+        assert_eq!(count(&reg, "GET /v2/acme/app/manifests/new"), 1);
+        assert_eq!(count(&reg, "PUT /v2/acme/app/manifests/new"), 1);
     }
 
     /// Rate-limited: the error names the blob and leads with the rate limit
