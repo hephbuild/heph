@@ -46,6 +46,8 @@ sha2 = "0.11"
 # sha2 0.11 (digest 0.11) returns an `Array` that no longer implements
 # `LowerHex`; `hex::encode` emits the same lowercase digest.
 hex = "0.4"
+# Shell-quotes the address in the unpinned-tag warning's `heph run` command.
+shlex = "2"
 # The Docker daemon API, for `oci_load`'s `/images/load`.
 bollard = "0.21"
 
