@@ -2140,7 +2140,8 @@ mod tests {
                 .with_max_level(tracing::Level::WARN)
                 .finish();
             let (_root, mut e) = engine();
-            tracing::subscriber::with_default(subscriber, || {
+            let dispatch = tracing::Dispatch::new(subscriber);
+            hcore::blocking::with_default(&dispatch, || {
                 e.register_plugin("mine", |_| {
                     Ok(PluginParts::default().with_driver(Box::new(OptionDriver("approval"))))
                 })
