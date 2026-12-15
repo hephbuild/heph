@@ -1420,6 +1420,42 @@ fn every_plugin_cdylib_is_uploaded_as_an_artifact() {
     );
 }
 
+/// Linking golangci-lint makes heph-govet GPL-3.0-only: its license, the
+/// notices of the modules it links and the commit it was built from are staged
+/// in `dist/` before the artifact upload, under names the `dist/heph-govet_*`
+/// globs that upload and publish the binaries also match.
+#[test]
+fn heph_govet_ships_its_license_and_notices() {
+    let wf = parsed();
+    let govet = job(&wf, "govet").expect("a `govet` job");
+    let steps = steps(govet);
+    let stage = steps
+        .iter()
+        .position(|s| field(s, "run").contains("dist/heph-govet_LICENSE"))
+        .expect("a step stages heph-govet's license");
+    let upload = steps
+        .iter()
+        .position(|s| field(s, "uses").starts_with("actions/upload-artifact@"))
+        .expect("the govet job uploads its artifact");
+    assert!(stage < upload, "the license is staged after the upload");
+    let run = field(steps[stage], "run");
+    for staged in [
+        "cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE",
+        "cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES",
+        "> dist/heph-govet_SOURCE",
+    ] {
+        assert!(run.contains(staged), "the staging step lacks `{staged}`");
+    }
+    let path = steps[upload]
+        .get("with")
+        .map(|w| field(w, "path"))
+        .unwrap_or("");
+    assert!(
+        path.lines().any(|l| l.trim() == "dist/heph-govet_*"),
+        "the govet artifact no longer uploads `dist/heph-govet_*`: {path}"
+    );
+}
+
 /// Without the upload secret (a fork PR) publishing is skipped, not failed:
 /// `prerelease_create` reports `publish=false`, every upload step is
 /// conditional on it, and the token lives only in step-level env (accepted
