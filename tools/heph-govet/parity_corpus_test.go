@@ -3,7 +3,9 @@ package main
 // T1's corpus: fixture modules crossed with configs. Left out on purpose:
 // the `_lint-facts` cases (layer 2), and gomodguard, gomodguard_v2,
 // gomoddirectives, depguard and gocritic, which need D15's toolchain staging
-// (layer 3).
+// (layer 3). With them goes a go.mod finding across packages: only
+// gomoddirectives and gomodguard report on go.mod, and heph-govet finds no
+// go.mod without D15's staging (golangci-lint asks `go env GOMOD`).
 
 // corpusModule is a module with a finding for every linter T1's configs name,
 // in plain, test and xtest files, behind //nolint, in a generated file, and
@@ -261,6 +263,55 @@ func F(ctx context.Context) {
 `,
 }
 
+// buildModule splits a package by build constraints. Every supported host is
+// linux or darwin, so the same files are compiled on each: `unix.go` is in,
+// `ignore`, an unset tag and a windows file name are out, and `helper`, used
+// only from the ignored file, is unused.
+var buildModule = map[string]string{
+	"b/b.go": `// Package b has files for some platforms only.
+package b
+
+import "fmt"
+
+func helper() int { return 1 }
+
+// Show misuses printf.
+func Show(s string) { fmt.Printf("%d\n", s) }
+`,
+	"b/unix.go": "//go:build linux || darwin\n\npackage b\n\nimport \"os\"\n\n// Unix drops an error.\nfunc Unix() { os.Remove(\"u\") }\n",
+	"b/ignored.go": "//go:build ignore\n\npackage b\n\nimport \"os\"\n\n" +
+		"func useHelper() int { os.Remove(\"i\"); return helper() }\n",
+	"b/tagged.go":    "//go:build heph_never\n\npackage b\n\nimport \"os\"\n\n// Never drops an error.\nfunc Never() { os.Remove(\"n\") }\n",
+	"b/b_windows.go": "package b\n\nimport \"os\"\n\n// Win drops an error.\nfunc Win() { os.Remove(\"w\") }\n",
+}
+
+// cgoModule is a cgo package: golangci-lint lints cgo's output from GOCACHE
+// and reports through its `//line` directives into the user's file; heph-govet
+// gets the same compiled files, outside the workspace.
+var cgoModule = map[string]string{
+	"cg/cg.go": `// Package cg calls C.
+package cg
+
+/*
+static int one(void) { return 1; }
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+)
+
+// One misuses printf and drops an error around a C call.
+func One(s string) int {
+	fmt.Printf("%d\n", s)
+	os.Remove(s)
+	return int(C.one())
+}
+`,
+	"cg/plain.go": "package cg\n\nimport \"os\"\n\n// Plain is the package's Go-only file.\nfunc Plain() { os.Remove(\"p\") }\n",
+}
+
 func parityCases() []parityCase {
 	return []parityCase{
 		{name: "no config", module: corpusModule, minFindings: 10},
@@ -321,6 +372,10 @@ linters:
 `)},
 		{name: "generated disable", module: corpusModule, minFindings: 10,
 			config: cfgBody("version: \"2\"\nlinters:\n  exclusions:\n    generated: disable\n")},
+		{name: "build constraints", module: buildModule, minFindings: 3,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n")},
+		{name: "cgo", module: cgoModule, minFindings: 3, cgo: true,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n  exclusions:\n    generated: disable\n")},
 		{name: "tests false", module: corpusModule, minFindings: 5,
 			config: cfgBody("version: \"2\"\nrun:\n  tests: false\nlinters:\n  enable: [unused]\n")},
 		{name: "contextcheck", module: contextModule, minFindings: 1, contextcheck: true,
