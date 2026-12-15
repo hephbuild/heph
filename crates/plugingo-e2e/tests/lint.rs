@@ -352,6 +352,75 @@ async fn lint_reports_an_external_test_package() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A9: musttag checks only the main module's structs, and takes the module
+/// from the analysis pass. Without the module path heph writes into the
+/// unitchecker cfg it falls back to `go list -m`, which the sandbox cannot run.
+#[tokio::test]
+async fn lint_musttag_gets_the_module_path() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/point.go",
+        "package lib\n\nimport \"encoding/json\"\n\n// Point has no json tags.\n\
+         type Point struct {\n\tX int\n}\n\n// Encode marshals p.\n\
+         func Encode(p Point) ([]byte, error) {\n\treturn json.Marshal(p)\n}\n",
+    );
+    ws.write_file(".golangci.yml", &only_linters("musttag", true));
+
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with(
+            "lint found 1 issue(s):\nlib/point.go:12:22: the given struct should be \
+             annotated with the `json` tag (musttag)"
+        ),
+        "{msg}"
+    );
+    Ok(())
+}
+
+/// A9: each declared variant lints with its own GOOS, so a `//go:build darwin`
+/// file is linted in the darwin variant and not in the linux one, whatever the
+/// host is.
+#[tokio::test]
+async fn lint_build_constrained_file_is_linted_in_its_variant_only() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_build_file(
+        "lib",
+        r#"
+provider_state(
+    provider = "go",
+    variants = {
+        "lnx": {"goos": "linux", "goarch": "amd64"},
+        "drw": {"goos": "darwin", "goarch": "arm64"},
+    },
+)
+"#,
+    );
+    // `printf`: a `%d` verb fed a string.
+    ws.write_file(
+        "lib/only_darwin.go",
+        "//go:build darwin\n\npackage lib\n\nimport \"fmt\"\n\n\
+         // DarwinGreet greets on darwin.\n\
+         func DarwinGreet(name string) string { return fmt.Sprintf(\"%d\", name) }\n",
+    );
+    ws.write_file(".golangci.yml", &only_linters("govet", true));
+
+    let linux = lint_report(&*ws.run("//lib:_lint-analyze@v=lnx").await?);
+    assert!(!linux.contains("only_darwin.go"), "{linux}");
+    let darwin = lint_report(&*ws.run("//lib:_lint-analyze@v=drw").await?);
+    assert!(darwin.contains("\"lib/only_darwin.go:8:60\""), "{darwin}");
+
+    // The gate unions every variant's report: one finding, whichever variants
+    // (the host's among them) compile the file.
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.contains("lint found 1 issue(s):\nlib/only_darwin.go:8:60: printf: "),
+        "{msg}"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `format` reads its sources through an fs glob (`format_sources_pattern`).
 // These run the tree's heph-govet: no download, and the driver and the tool
