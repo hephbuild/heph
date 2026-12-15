@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	_ "unsafe" // go:linkname
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -30,6 +31,12 @@ import (
 	"github.com/golangci/golangci-lint/v2/pkg/config"
 	"github.com/golangci/golangci-lint/v2/pkg/logutils"
 )
+
+// parseGoVersion is golangci-lint's: go.mod's `go` or `toolchain` value as
+// `run.go` (I2: no copy). A bump that renames it fails the link.
+//
+//go:linkname parseGoVersion github.com/golangci/golangci-lint/v2/pkg/config.parseGoVersion
+func parseGoVersion(v string) string
 
 // flagDefaults are the defaults golangci-lint's `run` command binds through its
 // flag set (pkg/commands/flagsets.go, setupLintersFlagSet / setupRunFlagSet /
@@ -122,8 +129,9 @@ type lintConfig struct {
 }
 
 // loadLintConfig loads path (or golangci-lint's defaults when path is "") the
-// way `golangci-lint run --config path` does. goVersion is the unitchecker
-// cfg's GoVersion ("go1.22"), used as `run.go` unless the file sets it.
+// way `golangci-lint run --config path` does. goVersion is go.mod's
+// `toolchain` (-heph-run-go) or else the unitchecker cfg's GoVersion
+// ("go1.22"), used as `run.go` unless the file sets it.
 func loadLintConfig(path, goVersion string, log logutils.Log) (*lintConfig, error) {
 	lc, err := loadGolangciConfig(path, goVersion, log, config.NewLintersLoader)
 	if err != nil {
@@ -192,8 +200,9 @@ func loadGolangciConfig(path, goVersion string, log logutils.Log, newLoader newL
 	}
 
 	// The loader keeps a field the file lacks, so this is `run.go` unless the
-	// file sets it; golangci-lint would otherwise run `go env GOVERSION`.
-	lc.cfg.Run.Go = strings.TrimPrefix(goVersion, "go")
+	// file sets it; golangci-lint would otherwise read go.mod through `go env`,
+	// and parse its `toolchain` or `go` line as here (go1.24rc1 is 1.24).
+	lc.cfg.Run.Go = parseGoVersion(goVersion)
 
 	loader := newLoader(log, v, pflag.NewFlagSet("heph-govet", pflag.ContinueOnError),
 		config.LoaderOptions{Config: path, NoConfig: path == ""}, lc.cfg, nil)

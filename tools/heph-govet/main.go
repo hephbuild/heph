@@ -18,7 +18,7 @@
 //	HEPH_GOVET_GOLANGCI_CONFIG=/ws/m/.golangci.yml heph-govet \
 //	    [-heph-root=/ws] [-heph-variant=plain|test|xtest] \
 //	    [-heph-goos=linux] [-heph-goarch=amd64] [-heph-cgo-enabled=0|1] \
-//	    [-heph-goexperiment=…] [-json] <unitchecker.cfg>
+//	    [-heph-goexperiment=…] [-heph-run-go=go1.24.3] [-json] <unitchecker.cfg>
 //
 // It writes facts to cfg.VetxOutput and the lint report (report.go) to stdout,
 // exiting 0 whether or not there are findings: the heph gate decides
@@ -68,6 +68,7 @@ type hephOptions struct {
 	goarch       string // -heph-goarch
 	cgoEnabled   string // -heph-cgo-enabled: 0 | 1
 	goexperiment string // -heph-goexperiment
+	runGo        string // -heph-run-go: go.mod's `toolchain` (e.g. go1.24.3); `run.go` over the cfg's GoVersion
 }
 
 // parseHephArgs splits heph-govet's own `-heph-<name>=<value>` flags (and
@@ -108,6 +109,11 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 			opts.cgoEnabled = value
 		case "heph-goexperiment":
 			opts.goexperiment = value
+		case "heph-run-go":
+			if value == "" {
+				return opts, nil, fmt.Errorf("-heph-run-go is empty: give go.mod's toolchain (go1.24.3) or leave the flag out")
+			}
+			opts.runGo = value
 		default:
 			return opts, nil, fmt.Errorf("unknown flag -%s", name)
 		}
@@ -192,7 +198,14 @@ func main() {
 	}
 
 	cfgLog := newRecLog("golangci-lint config")
-	lc, err := loadLintConfig(os.Getenv(configEnvVar), unit.GoVersion, cfgLog)
+	// golangci-lint's `run.go` is go.mod's `toolchain` line when there is one,
+	// else its `go` directive (config.detectGoVersionFromGoMod). The cfg's
+	// GoVersion stays the type checker's language version, as in `go vet`.
+	runGo := unit.GoVersion
+	if opts.runGo != "" {
+		runGo = opts.runGo
+	}
+	lc, err := loadLintConfig(os.Getenv(configEnvVar), runGo, cfgLog)
 	if err != nil {
 		fatal(err.Error())
 	}
