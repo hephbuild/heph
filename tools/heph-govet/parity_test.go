@@ -80,6 +80,9 @@ type parityCase struct {
 	// workspace): their packages give facts to the module's, and their
 	// findings are not compared (golangci-lint lints the main module only).
 	factsModules []string
+	// cgo needs a C compiler. heph-govet gets a cgo package's compiled files
+	// (cgo's output, in GOCACHE) as `go list -compiled` names them.
+	cgo bool
 }
 
 var (
@@ -201,7 +204,8 @@ func runGolangci(t *testing.T, bin, root, cfg string) []parityFinding {
 // listedPackage is the part of `go list -json` the heph side needs.
 type listedPackage struct {
 	ImportPath, Name, Dir, Export, ForTest string
-	GoFiles, Imports                       []string
+	GoFiles, CgoFiles, CompiledGoFiles     []string
+	Imports                                []string
 	ImportMap                              map[string]string
 	Standard                               bool
 	Module                                 *struct{ Path, GoVersion string }
@@ -241,8 +245,12 @@ func lintUnitVariant(p *listedPackage, factsModules []string) string {
 // test variant, dependencies first, facts handed on, then the gate's A3 rule.
 func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 	t.Helper()
-	cmd := exec.Command("go", "list", "-e", "-export", "-deps", "-test", "-json=ImportPath,Name,Dir,Export,ForTest,"+
-		"GoFiles,Imports,ImportMap,Standard,Module,Error", "./...")
+	args := []string{"list", "-e", "-export", "-deps", "-test", "-json=ImportPath,Name,Dir,Export,ForTest," +
+		"GoFiles,CgoFiles,CompiledGoFiles,Imports,ImportMap,Standard,Module,Error"}
+	if c.cgo {
+		args = append(args, "-compiled")
+	}
+	cmd := exec.Command("go", append(args, "./...")...)
 	cmd.Dir = root
 	cmd.Env = goEnv()
 	var stderr bytes.Buffer
@@ -305,8 +313,15 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 			}
 		}
 		var goFiles []string
-		for _, f := range p.GoFiles {
-			goFiles = append(goFiles, filepath.Join(p.Dir, f))
+		files := p.GoFiles
+		if len(p.CgoFiles) > 0 {
+			files = p.CompiledGoFiles
+		}
+		for _, f := range files {
+			if !filepath.IsAbs(f) {
+				f = filepath.Join(p.Dir, f)
+			}
+			goFiles = append(goFiles, f)
 		}
 		path, _, _ := strings.Cut(p.ImportPath, " ")
 		ucfg := unitchecker.Config{
@@ -430,6 +445,9 @@ func TestParityWithGolangciLint(t *testing.T) {
 	bin := buildOracle(t)
 	for _, c := range parityCases() {
 		t.Run(c.name, func(t *testing.T) {
+			if _, err := exec.LookPath("cc"); c.cgo && err != nil {
+				t.Skip("cgo needs a C compiler; none on PATH")
+			}
 			t.Parallel()
 			root, cfg := writeModule(t, c)
 			g := runGolangci(t, bin, root, cfg)
