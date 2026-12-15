@@ -84,6 +84,9 @@ func TestAnalyzerErrorWritesNoReport(t *testing.T) {
 	if !strings.Contains(r.stderr, "asmdecl") {
 		t.Errorf("stderr does not name the failing analyzer:\n%s", r.stderr)
 	}
+	if !strings.Contains(r.stderr, "gone_amd64.s") {
+		t.Errorf("stderr does not say why the analyzer failed:\n%s", r.stderr)
+	}
 }
 
 // A4: a silent-fallback linter's warning logged while it runs fails the run:

@@ -541,7 +541,13 @@ func (c *collector) wrap(a *analysis.Analyzer) {
 			col.diags = append(col.diags, d)
 			col.mu.Unlock()
 		}
-		return run(pass)
+		res, err := run(pass)
+		if err != nil {
+			// unitchecker reports only the emit analyzer's "failed prerequisites";
+			// the reason is printed here, as golangci-lint prints "can't run linter".
+			fmt.Fprintf(os.Stderr, "heph-govet: analyzer %s: %v\n", a.Name, err)
+		}
+		return res, err
 	}
 }
 
