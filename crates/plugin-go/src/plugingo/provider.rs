@@ -14,8 +14,8 @@ use crate::plugingo::host_toolchain;
 use crate::plugingo::listed;
 use crate::plugingo::pkg_analysis::{
     GoPackage, PackageAddrs, decode_go_package, decode_package_addrs, find_module_for_import,
-    is_stdlib_import_path, parse_go_mod_module_path, parse_go_mod_requires, parse_go_sum_modules,
-    path_in_prefix,
+    is_stdlib_import_path, parse_go_mod_go_version, parse_go_mod_module_path,
+    parse_go_mod_requires, parse_go_sum_modules, path_in_prefix,
 };
 use crate::plugingo::target_attached::{self, TestBinary, UseCase};
 use crate::plugingo::target_bin;
@@ -210,6 +210,8 @@ pub(crate) struct ProviderInner {
 pub(crate) struct GoModData {
     pub requires: Vec<(String, String)>,
     pub module_path: String,
+    /// The `go` directive, the module's language version.
+    pub go_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2870,6 +2872,18 @@ impl ProviderInner {
                     GoPackageKind::ThirdParty { module, .. } => module.as_str(),
                     GoPackageKind::Stdlib { .. } => return Err(GetError::NotFound),
                 };
+                // The unit's Go version (cfg `GoVersion`, golangci-lint's `run.go`
+                // unless the config sets it, D4) is the module's `go` directive, as
+                // `go vet` passes it, never `gotool` (`host`, an addr). A go.mod
+                // without one gets golangci-lint's own default.
+                let lint_go_version = self
+                    .load_go_mod(&module_root)
+                    .map_err(GetError::Other)?
+                    .go_version
+                    .clone()
+                    .unwrap_or_else(|| {
+                        crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION.to_string()
+                    });
 
                 let spec = crate::plugingo::driver_lint::build_lint_spec(
                     crate::plugingo::driver_lint::LintParams {
@@ -2878,7 +2892,7 @@ impl ProviderInner {
                         module_path,
                         variant,
                         factors: &factors,
-                        go_version: &self.go_version,
+                        go_version: &lint_go_version,
                         transitive_libs: &libs,
                         facts_libs: &facts_libs,
                         src_addrs: &src_addrs,
@@ -4100,11 +4114,13 @@ impl ProviderInner {
             Arc::new(GoModData {
                 requires,
                 module_path: parse_go_mod_module_path(&content).unwrap_or_default(),
+                go_version: parse_go_mod_go_version(&content),
             })
         } else {
             Arc::new(GoModData {
                 requires: Vec::new(),
                 module_path: String::new(),
+                go_version: None,
             })
         };
         let mut w = self.go_mod_cache.write();
@@ -6503,6 +6519,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .await
             .unwrap();
         assert_eq!(config_str(&plain.target_spec, "variant"), "plain");
+        // The module's `go` directive, never `gotool`.
+        assert_eq!(config_str(&plain.target_spec, "go_version"), "1.21");
+        assert_eq!(config_str(&test.target_spec, "go_version"), "1.21");
         assert_eq!(src_basenames(&plain.target_spec), ["pkgb.go"]);
         let out = match plain.target_spec.config.get("out") {
             Some(Value::Map(m)) => m.keys().cloned().collect::<std::collections::BTreeSet<_>>(),

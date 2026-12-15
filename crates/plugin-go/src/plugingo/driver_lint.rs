@@ -703,6 +703,10 @@ const REPORT_META_KEY: &str = "heph:meta";
 const REPORT_MISMATCH: &str = "the heph-govet that wrote it does not match this heph \
      (heph-govet and the Go plugin come from one heph release; rebuild heph-govet from it)";
 
+/// golangci-lint v2.14.0's `run.go` when go.mod has no `go` directive
+/// (`pkg/config`'s `defaultGoVersion`).
+pub const GOLANGCI_DEFAULT_GO_VERSION: &str = "1.22";
+
 /// The analyze target of a package's own files (and the facts its dependents read).
 pub const ANALYZE_TARGET: &str = "_lint-analyze";
 /// The analyze target of a package with its in-package `_test.go` files.
