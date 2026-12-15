@@ -188,6 +188,50 @@ async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The bug report's reproducer (spec T10): a struct field holding a credential
+/// path and a `fmt.Println`, which golangci-lint reports under `default: all`.
+const T10_MAIN: &str = "package main\n\nimport \"fmt\"\n\ntype dialer struct {\n\
+     \tTokenPath string\n}\n\nfunc main() {\n\td := dialer{\n\
+     \t\tTokenPath: \"/var/run/secrets/token\", // gosec G101\n\t}\n\n\
+     \tfmt.Println(d.TokenPath) // forbidigo\n}\n";
+
+/// T10: under `default: all`, `lint-check` fails with gosec's G101 and
+/// forbidigo, as `golangci-lint run` does on the same module.
+#[tokio::test]
+async fn lint_default_all_reports_gosec_and_forbidigo() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file("cmd/main.go", T10_MAIN);
+    // `all`, minus the linters heph-govet cannot run yet. Each fails the
+    // analyze outright rather than changing the findings:
+    // - contextcheck is refused until its findings are known to match
+    //   golangci's, which analyzes every loaded package at once (O18);
+    // - depguard (its default `$gostd` rule) and gocritic (its embedded
+    //   ruleguard rules type-check against `fmt`) read GOROOT, which the
+    //   sandbox does not give a `-trimpath` heph-govet (layer 3, D15);
+    // - gomodguard and gomodguard_v2 read `go.mod`, which is not staged, and
+    //   gomoddirectives runs `go list -m` (layer 3, D15).
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n\
+         \x20   - depguard\n    - gocritic\n    - gomodguard\n    - gomodguard_v2\n\
+         \x20   - gomoddirectives\n",
+    );
+
+    let Err(err) = ws.run("//cmd:lint-check").await else {
+        panic!("the gate fails on gosec's and forbidigo's findings");
+    };
+    let msg = format!("{err:#}");
+    // What `golangci-lint run` reports on the reproducer, in heph's sort order.
+    let expected = "lint found 3 issue(s):\n\
+         cmd/main.go:1:1: package-comments: should have a package comment (revive)\n\
+         cmd/main.go:10:7: G101: Potential hardcoded credentials (gosec)\n\
+         cmd/main.go:14:2: use of `fmt.Println` forbidden by pattern \
+         `^(fmt\\.Print(|f|ln)|print|println)$` (forbidigo)";
+    assert!(msg.ends_with(expected), "{msg}");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `format` reads its sources through an fs glob (`format_sources_pattern`).
 // These run the tree's heph-govet: no download, and the driver and the tool
