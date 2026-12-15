@@ -18,6 +18,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -124,6 +125,44 @@ type lintConfig struct {
 // way `golangci-lint run --config path` does. goVersion is the unitchecker
 // cfg's GoVersion ("go1.22"), used as `run.go` unless the file sets it.
 func loadLintConfig(path, goVersion string, log logutils.Log) (*lintConfig, error) {
+	lc, err := loadGolangciConfig(path, goVersion, log, config.NewLintersLoader)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range refusedKeys {
+		if r.isSet(lc.cfg) {
+			return nil, lc.refusal(r.key, "is not supported: "+r.why)
+		}
+	}
+	if len(lc.cfg.Linters.Settings.Custom) > 0 {
+		names := make([]string, 0, len(lc.cfg.Linters.Settings.Custom))
+		for n := range lc.cfg.Linters.Settings.Custom {
+			names = append(names, n)
+		}
+		slices.Sort(names)
+		return nil, lc.refusal("linters.settings.custom", fmt.Sprintf("custom linters are not supported "+
+			"(%s): heph-govet runs golangci-lint's builtin linters only", strings.Join(names, ", ")))
+	}
+	return lc, nil
+}
+
+// formatGoVersion is `run.go` for `-format`, which has no unitchecker cfg:
+// golangci-lint's own fallback (config.defaultGoVersion), so the loader never
+// runs `go env`. Only gofumpt's language version reads it, and heph-govet
+// does not pass that on (format.go).
+const formatGoVersion = "1.22"
+
+// loadFormatConfig loads path the way `golangci-lint fmt --config path` does.
+func loadFormatConfig(path string, log logutils.Log) (*lintConfig, error) {
+	return loadGolangciConfig(path, formatGoVersion, log, config.NewFormattersLoader)
+}
+
+// newLoader is config.NewLintersLoader or config.NewFormattersLoader.
+type newLoader func(logutils.Log, *viper.Viper, *pflag.FlagSet, config.LoaderOptions, *config.Config, []string) *config.Loader
+
+// loadGolangciConfig is the part of loading both modes share: the explicit
+// path or none, the closed relative-path-mode set, and `run.go`.
+func loadGolangciConfig(path, goVersion string, log logutils.Log, newLoader newLoader) (*lintConfig, error) {
 	lc := &lintConfig{cfg: config.NewDefault(), path: path}
 	v := viper.New()
 	for k, d := range flagDefaults {
@@ -156,25 +195,26 @@ func loadLintConfig(path, goVersion string, log logutils.Log) (*lintConfig, erro
 	// file sets it; golangci-lint would otherwise run `go env GOVERSION`.
 	lc.cfg.Run.Go = strings.TrimPrefix(goVersion, "go")
 
-	loader := config.NewLintersLoader(log, v, pflag.NewFlagSet("heph-govet", pflag.ContinueOnError),
+	loader := newLoader(log, v, pflag.NewFlagSet("heph-govet", pflag.ContinueOnError),
 		config.LoaderOptions{Config: path, NoConfig: path == ""}, lc.cfg, nil)
 	if err := loader.Load(config.LoadOptions{CheckDeprecation: true, Validation: true}); err != nil {
 		return nil, fmt.Errorf("load golangci-lint config %s: %w", cmpOr(path, "(defaults)"), err)
 	}
-
-	for _, r := range refusedKeys {
-		if r.isSet(lc.cfg) {
-			return nil, lc.refusal(r.key, "is not supported: "+r.why)
+	if path != "" {
+		// The loader resolves symlinks in the config's directory (on macOS,
+		// /var is /private/var), while the files heph-govet lints are named
+		// the way heph names them. A base path in the other spelling makes
+		// every relative path `../..`-shaped, and exclusion paths stop
+		// matching. The mode is always `cfg` here, so the base path is the
+		// config's directory, spelled as heph spells it.
+		dir, err := filepath.Abs(filepath.Dir(path))
+		if err != nil {
+			return nil, fmt.Errorf("golangci-lint config directory: %w", err)
 		}
-	}
-	if len(lc.cfg.Linters.Settings.Custom) > 0 {
-		names := make([]string, 0, len(lc.cfg.Linters.Settings.Custom))
-		for n := range lc.cfg.Linters.Settings.Custom {
-			names = append(names, n)
+		lc.cfg.SetConfigDir(dir)
+		if err := setFieldOf("config.Config", reflect.ValueOf(lc.cfg).Elem(), "basePath", dir); err != nil {
+			return nil, err
 		}
-		slices.Sort(names)
-		return nil, lc.refusal("linters.settings.custom", fmt.Sprintf("custom linters are not supported "+
-			"(%s): heph-govet runs golangci-lint's builtin linters only", strings.Join(names, ", ")))
 	}
 	return lc, nil
 }

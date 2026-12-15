@@ -116,17 +116,35 @@ type plan struct {
 // fieldOf reads the unexported field name of the struct v points into,
 // refusing a missing field or a type that is not T (spec I3).
 func fieldOf[T any](owner string, v reflect.Value, name string) (T, error) {
-	var zero T
+	p, err := fieldPtr[T](owner, v, name)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return *p, nil
+}
+
+// setFieldOf writes the unexported field name, with fieldOf's checks.
+func setFieldOf[T any](owner string, v reflect.Value, name string, value T) error {
+	p, err := fieldPtr[T](owner, v, name)
+	if err != nil {
+		return err
+	}
+	*p = value
+	return nil
+}
+
+func fieldPtr[T any](owner string, v reflect.Value, name string) (*T, error) {
 	f := v.FieldByName(name)
 	if !f.IsValid() {
-		return zero, fmt.Errorf("%s has no field %q: golangci-lint changed; heph-govet's reflection bridge "+
+		return nil, fmt.Errorf("%s has no field %q: golangci-lint changed; heph-govet's reflection bridge "+
 			"needs updating (this is a heph bug)", owner, name)
 	}
 	if want := reflect.TypeFor[T](); f.Type() != want {
-		return zero, fmt.Errorf("%s.%s is %s, want %s: golangci-lint changed; heph-govet's reflection bridge "+
+		return nil, fmt.Errorf("%s.%s is %s, want %s: golangci-lint changed; heph-govet's reflection bridge "+
 			"needs updating (this is a heph bug)", owner, name, f.Type(), want)
 	}
-	return *(*T)(unsafe.Pointer(f.UnsafeAddr())), nil
+	return (*T)(unsafe.Pointer(f.UnsafeAddr())), nil
 }
 
 // extractLinter reads l's private fields (spec D1).

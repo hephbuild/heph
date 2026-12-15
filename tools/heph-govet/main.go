@@ -185,8 +185,13 @@ func main() {
 		fatal(err.Error())
 	}
 
-	lc, err := loadLintConfig(os.Getenv(configEnvVar), unit.GoVersion, newRecLog("golangci-lint config"))
+	cfgLog := newRecLog("golangci-lint config")
+	lc, err := loadLintConfig(os.Getenv(configEnvVar), unit.GoVersion, cfgLog)
 	if err != nil {
+		fatal(err.Error())
+	}
+	// The loader logs deprecated keys as warnings: print them, as golangci-lint does.
+	if err := cfgLog.check(false); err != nil {
 		fatal(err.Error())
 	}
 	p, err := newPlan(lc, unit, opts)
