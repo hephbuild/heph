@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"go/token"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -118,6 +119,8 @@ type plan struct {
 	log        *recLog // golangci-lint's own (processors, manager)
 	collect    collector
 	report     func([]*result.Issue) error
+	// buildCache is the cfg's compiled files outside -heph-root (see newPlan).
+	buildCache map[string]bool
 }
 
 // fieldOf reads the unexported field name of the struct v points into,
@@ -251,6 +254,27 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 	p.collect.byAnalyzer = map[*analysis.Analyzer]*collected{}
 	files := unit.GoFiles
 	stub := []*packages.Package{{ID: unitID(unit), PkgPath: unit.ImportPath, GoFiles: files, CompiledGoFiles: files}}
+	// A compiled file outside -heph-root is a build-cache artifact: cgo's
+	// output (`x.cgo1.go`, `_cgo_gotypes.go`), which `go vet` writes to its work
+	// directory. golangci-lint compiles the same files into GOCACHE, where
+	// `go list -compiled` names them without a `.go` suffix, so they map no
+	// position back (filename_unadjuster) and its cgo processor drops their
+	// issues. heph-govet does the same for every compiled file outside the
+	// workspace: the unadjuster does not see it, and dropBuildCacheFiles drops
+	// its issues right after the cgo processor.
+	compiled := files
+	if opts.root != "" {
+		compiled = nil
+		p.buildCache = map[string]bool{}
+		for _, f := range files {
+			if _, ok := p.workspaceRel(f); ok {
+				compiled = append(compiled, f)
+			} else {
+				p.buildCache[filepath.Clean(f)] = true
+			}
+		}
+	}
+	runnerStub := []*packages.Package{{ID: unitID(unit), PkgPath: unit.ImportPath, GoFiles: files, CompiledGoFiles: compiled}}
 
 	var m *lintersdb.Manager
 	err := buildGolangci(unit.ModulePath, func() (err error) {
@@ -321,7 +345,7 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 	var runner *lint.Runner
 	err = buildGolangci(unit.ModulePath, func() (err error) {
 		runner, err = lint.NewRunner(p.log, lc.cfg, goutil.NewEnv(p.log), fsutils.NewLineCache(fsutils.NewFileCache()),
-			fsutils.NewFileCache(), m, &linter.Context{Packages: stub, OriginalPackages: stub, Cfg: lc.cfg, Log: p.log})
+			fsutils.NewFileCache(), m, &linter.Context{Packages: runnerStub, OriginalPackages: runnerStub, Cfg: lc.cfg, Log: p.log})
 		return err
 	})
 	if err != nil {
@@ -519,6 +543,9 @@ func (p *plan) process(issues []*result.Issue) ([]*result.Issue, error) {
 				out = []*result.Issue{}
 			}
 			issues = out
+			if proc.Name() == "cgo" {
+				issues = p.dropBuildCacheFiles(issues)
+			}
 		}
 	}
 	for _, proc := range p.processors {
@@ -528,6 +555,17 @@ func (p *plan) process(issues []*result.Issue) ([]*result.Issue, error) {
 		return nil, err
 	}
 	return issues, nil
+}
+
+// dropBuildCacheFiles drops the issues in a compiled file outside -heph-root,
+// as golangci-lint's cgo processor drops those in GOCACHE (see newPlan).
+func (p *plan) dropBuildCacheFiles(issues []*result.Issue) []*result.Issue {
+	if len(p.buildCache) == 0 {
+		return issues
+	}
+	return slices.DeleteFunc(issues, func(is *result.Issue) bool {
+		return p.buildCache[filepath.Clean(is.FilePath())]
+	})
 }
 
 // collector holds each root analyzer's diagnostics, in report order.

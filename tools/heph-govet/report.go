@@ -95,7 +95,11 @@ func (p *plan) writeReport(w io.Writer, issues []*result.Issue) error {
 	if len(issues) > 0 {
 		byLinter := map[string][]reportFinding{}
 		for _, is := range issues {
-			byLinter[is.FromLinter] = append(byLinter[is.FromLinter], p.finding(is))
+			f, err := p.finding(is)
+			if err != nil {
+				return err
+			}
+			byLinter[is.FromLinter] = append(byLinter[is.FromLinter], f)
 		}
 		doc[unitID(p.unit)] = byLinter
 	}
@@ -109,8 +113,11 @@ func (p *plan) writeReport(w io.Writer, issues []*result.Issue) error {
 	return nil
 }
 
-func (p *plan) finding(is *result.Issue) reportFinding {
-	file := p.relPath(is.Pos.Filename)
+func (p *plan) finding(is *result.Issue) (reportFinding, error) {
+	file, ok := p.workspaceRel(is.Pos.Filename)
+	if !ok {
+		return reportFinding{}, outsideWorkspace(is, p.opts.root)
+	}
 	posn := file + ":" + strconv.Itoa(is.Pos.Line)
 	if is.Pos.Column > 0 {
 		posn += ":" + strconv.Itoa(is.Pos.Column)
@@ -133,18 +140,29 @@ func (p *plan) finding(is *result.Issue) reportFinding {
 		}
 		f.SuggestedFixes = append(f.SuggestedFixes, fix)
 	}
-	return f
+	return f, nil
 }
 
-// relPath makes an absolute path relative to -heph-root. A path outside it
-// (none is expected) stays as it is.
-func (p *plan) relPath(path string) string {
+// workspaceRel makes an absolute path relative to -heph-root, reporting
+// whether it is inside it. Without -heph-root every path is kept as it is.
+func (p *plan) workspaceRel(path string) (string, bool) {
 	if p.opts.root == "" || !filepath.IsAbs(path) {
-		return filepath.ToSlash(path)
+		return filepath.ToSlash(path), true
 	}
 	rel, err := filepath.Rel(p.opts.root, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
-		return filepath.ToSlash(path)
+		return filepath.ToSlash(path), false
 	}
-	return filepath.ToSlash(rel)
+	return filepath.ToSlash(rel), true
+}
+
+// outsideWorkspace is the error for a finding in a file outside -heph-root
+// that golangci-lint keeps: a `//line` directive naming a Go file elsewhere,
+// or a linter reporting a position in another package (GOROOT). golangci-lint
+// prints it with a `../` path; a report path that leaves the workspace would
+// have the gate and the fixer read or write outside it, so heph-govet fails
+// the analysis naming it instead of dropping it silently.
+func outsideWorkspace(is *result.Issue, root string) error {
+	return fmt.Errorf("%s reported %s:%d (%s), outside the workspace %s: a lint report cannot name it",
+		is.FromLinter, is.FilePath(), is.Pos.Line, is.Text, root)
 }
