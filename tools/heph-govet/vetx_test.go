@@ -18,6 +18,7 @@ const reexecEnv = "HEPH_GOVET_TEST_REEXEC"
 
 func TestMain(m *testing.M) {
 	if os.Getenv(reexecEnv) != "" {
+		contextcheckAllowed = os.Getenv(contextcheckEnv) != ""
 		main()
 		return
 	}
