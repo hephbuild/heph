@@ -115,9 +115,26 @@ impl DepGroups {
         req: &ManagedRunRequest<'_, '_>,
         group: &str,
     ) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .staged_paths_by_dep(req, group)?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// [`Self::staged_paths`], one entry per declared dep of `group`, in
+    /// declaration order: the `i`-th entry is what the `i`-th dep staged, and is
+    /// empty for a dep that staged nothing. For a driver that pairs each dep with
+    /// something its spec says about that dep.
+    pub(crate) fn staged_paths_by_dep(
+        &self,
+        req: &ManagedRunRequest<'_, '_>,
+        group: &str,
+    ) -> anyhow::Result<Vec<Vec<String>>> {
         use anyhow::Context as _;
-        let mut out: Vec<String> = Vec::new();
+        let mut by_dep: Vec<Vec<String>> = Vec::new();
         for origin in self.origins(group) {
+            let mut out: Vec<String> = Vec::new();
             // A support input can share its dep's origin but has no list file.
             let Some((m, list_path)) = req
                 .inputs
@@ -125,6 +142,7 @@ impl DepGroups {
                 .filter(|m| m.input.origin_id == origin)
                 .find_map(|m| Some((m, m.list_path.as_deref()?)))
             else {
+                by_dep.push(out);
                 continue;
             };
             // Named by its producer, never by the list's path, whose name
@@ -138,8 +156,9 @@ impl DepGroups {
                     out.push(line);
                 }
             }
+            by_dep.push(out);
         }
-        Ok(out)
+        Ok(by_dep)
     }
 
     /// The first file `group`'s deps staged: the one path of a one-output

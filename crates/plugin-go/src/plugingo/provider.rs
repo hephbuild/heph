@@ -2772,11 +2772,18 @@ impl ProviderInner {
                     None => return Err(GetError::NotFound),
                 };
                 let config_addr = Some(config_addr);
+                let module_path = match &*kind {
+                    GoPackageKind::FirstParty { module_path, .. } => module_path.as_str(),
+                    GoPackageKind::ThirdParty { module, .. } => module.as_str(),
+                    GoPackageKind::Stdlib { .. } => return Err(GetError::NotFound),
+                };
 
                 let spec = crate::plugingo::driver_lint::build_lint_spec(
                     crate::plugingo::driver_lint::LintParams {
                         addr: addr.clone(),
                         import_path: &import_path,
+                        module_path,
+                        variant: crate::plugingo::driver_lint::LintVariant::Plain,
                         factors: &factors,
                         go_version: &self.go_version,
                         module: pkg.module.as_ref(),
@@ -3753,9 +3760,20 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         }
 
-        let analyze_addrs: Vec<Addr> = analyzed
+        // One plain unit per build variant. Its build key is the variant
+        // coordinate (the addr args), which a test unit of the same variant
+        // shares (A3): an opaque key, only ever compared for equality.
+        let analyze_addrs: Vec<crate::plugingo::driver_lint::ReportDep> = analyzed
             .iter()
-            .map(|(vref, _, _)| self.make_addr_with_name(&addr.package, "_lint-analyze", vref))
+            .map(|(vref, _, _)| crate::plugingo::driver_lint::ReportDep {
+                analyze: self.make_addr_with_name(&addr.package, "_lint-analyze", vref),
+                build: vref
+                    .to_args()
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            })
             .collect();
 
         if addr.name == "lint-check" {

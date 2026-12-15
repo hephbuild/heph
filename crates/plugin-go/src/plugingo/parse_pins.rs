@@ -209,6 +209,9 @@ async fn lint() {
         "go_lint",
         &[
             ("import_path", s("example.com/app/lib")),
+            ("module_path", s("example.com/app")),
+            ("variant", s("test")),
+            ("cgo_enabled", Value::Bool(true)),
             ("goos", s("linux")),
             ("goarch", s("amd64")),
             ("go_version", s("1.26.4")),
@@ -231,10 +234,10 @@ async fn lint() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "c5c2b353c9af472e",
+            "fae162b69d7761ce",
             17711523505509082636,
             1760905735178133697,
-            4777116845439400977
+            11873931889542068434
         )
     );
 }
@@ -249,14 +252,20 @@ fn report_deps() -> Value {
 
 #[tokio::test]
 async fn lint_gate() {
-    let spec = spec("go_lint_gate", &[("deps", report_deps())]);
+    let spec = spec(
+        "go_lint_gate",
+        &[
+            ("deps", report_deps()),
+            ("report_builds", list(&["v=a", "v=b"])),
+        ],
+    );
     assert_eq!(
         pin(&GoLintGateDriver::new(), spec).await,
         golden(
-            "db02334e96d65708",
+            "8b1a0743a988b02a",
             561984990895316533,
             9444422325801888874,
-            16967360502811430677
+            14804639945453709835
         )
     );
 }
@@ -265,15 +274,19 @@ async fn lint_gate() {
 async fn lint_fix() {
     let spec = spec(
         "go_lint_fix",
-        &[("deps", report_deps()), ("out", groups(&[("", &["a.go"])]))],
+        &[
+            ("deps", report_deps()),
+            ("report_builds", list(&["v=a", "v=b"])),
+            ("out", groups(&[("", &["a.go"])])),
+        ],
     );
     assert_eq!(
         pin(&GoLintFixDriver::new(), spec).await,
         golden(
-            "db02334e96d65708",
+            "8b1a0743a988b02a",
             561984990895316533,
             7464485803555944410,
-            16967360502811430677
+            14804639945453709835
         )
     );
 }
