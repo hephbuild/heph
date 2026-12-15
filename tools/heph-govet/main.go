@@ -140,6 +140,11 @@ func resetEnv(opts hephOptions) {
 			_ = os.Setenv(k, v)
 		}
 	}
+	// golangci-lint's cgo processor drops issues under $GOCACHE (it asks
+	// `go env`, heph-govet's goutil.Env only the environment). A runner's
+	// GOCACHE must not shape findings (I5): compiled files outside -heph-root
+	// stand in for it (newPlan).
+	_ = os.Unsetenv("GOCACHE")
 	set("GOOS", opts.goos)
 	set("GOARCH", opts.goarch)
 	set("CGO_ENABLED", opts.cgoEnabled)

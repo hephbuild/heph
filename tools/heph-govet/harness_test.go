@@ -35,6 +35,7 @@ type unit struct {
 	vetx       map[string]string // import path -> facts file
 	packages   map[string]string // import path -> export data, besides the std closure of the imports
 	nonGo      []string          // the cfg's NonGoFiles, relative to the package's directory
+	compiled   []string          // absolute; when set, the cfg's GoFiles (cgo's output) instead of files
 }
 
 // unitResult is one heph-govet run.
@@ -107,6 +108,18 @@ func writeUnit(t *testing.T, root string, u unit) string {
 	}
 
 	imports := unitImports(t, u)
+	if len(u.compiled) > 0 {
+		goFiles = u.compiled
+		scan := unit{files: map[string]string{}}
+		for _, p := range u.compiled {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scan.files[p] = string(data)
+		}
+		imports = unitImports(t, scan)
+	}
 	importMap := map[string]string{}
 	var std []string
 	for _, ip := range imports {
