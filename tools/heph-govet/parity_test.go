@@ -30,6 +30,7 @@ import (
 	"sync"
 	"testing"
 
+	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/go/analysis/unitchecker"
 )
 
@@ -345,7 +346,11 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 		if err := os.WriteFile(cfgPath, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		run := exec.Command(self, "-heph-root="+root, "-heph-variant="+variant, cfgPath)
+		hephArgs := []string{"-heph-root=" + root, "-heph-variant=" + variant}
+		if toolchain := goModToolchain(t, root); toolchain != "" && p.Module.Path == parityModulePath {
+			hephArgs = append(hephArgs, "-heph-run-go="+toolchain)
+		}
+		run := exec.Command(self, append(hephArgs, cfgPath)...)
 		run.Dir = cfgDir
 		run.Env = append(os.Environ(), reexecEnv+"=1")
 		if cfg != "" {
@@ -392,6 +397,24 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 		}
 	}
 	return findings
+}
+
+// goModToolchain is the module's go.mod `toolchain` name, "" without one: what
+// the heph driver passes as -heph-run-go.
+func goModToolchain(t *testing.T, root string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := modfile.Parse("go.mod", data, nil) // ParseLax skips `toolchain`
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Toolchain == nil {
+		return ""
+	}
+	return f.Toolchain.Name
 }
 
 // compareFindings returns every difference between the two sides that no

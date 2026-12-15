@@ -312,6 +312,28 @@ func One(s string) int {
 	"cg/plain.go": "package cg\n\nimport \"os\"\n\n// Plain is the package's Go-only file.\nfunc Plain() { os.Remove(\"p\") }\n",
 }
 
+// toolchainModule's `toolchain` line is golangci-lint's `run.go` (1.22.5), its
+// `go` directive the type checker's (1.21): revive skips range-val-address
+// from Go 1.22, so the finding is absent only if run.go is the toolchain's.
+var toolchainModule = map[string]string{
+	"go.mod": "module " + parityModulePath + "\n\ngo 1.21\n\ntoolchain go1.22.5\n",
+	"v/v.go": `// Package v takes the address of a range value.
+package v
+
+var my_var = 1
+
+// Addrs collects addresses.
+func Addrs(xs []int) []*int {
+	var out []*int
+	for _, x := range xs {
+		out = append(out, &x)
+	}
+	_ = my_var
+	return out
+}
+`,
+}
+
 func parityCases() []parityCase {
 	return []parityCase{
 		{name: "no config", module: corpusModule, minFindings: 10},
@@ -376,6 +398,9 @@ linters:
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n")},
 		{name: "cgo", module: cgoModule, minFindings: 3, cgo: true,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n  exclusions:\n    generated: disable\n")},
+		{name: "toolchain line", module: toolchainModule, minFindings: 1,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [revive]\n  settings:\n    revive:\n" +
+				"      rules:\n        - name: range-val-address\n        - name: var-naming\n")},
 		{name: "tests false", module: corpusModule, minFindings: 5,
 			config: cfgBody("version: \"2\"\nrun:\n  tests: false\nlinters:\n  enable: [unused]\n")},
 		{name: "contextcheck", module: contextModule, minFindings: 1, contextcheck: true,
