@@ -228,27 +228,32 @@ func cmpOr(a, b string) string {
 
 // node returns the YAML node at the dotted key path, or nil.
 func (lc *lintConfig) node(keys ...string) *yaml.Node {
+	_, n := lc.keyNode(keys...)
+	return n
+}
+
+// keyNode returns the key and value nodes at the dotted key path, or nils.
+func (lc *lintConfig) keyNode(keys ...string) (key, value *yaml.Node) {
 	if lc.doc == nil || len(lc.doc.Content) == 0 {
-		return nil
+		return nil, nil
 	}
 	n := lc.doc.Content[0]
 	for _, k := range keys {
 		if n.Kind != yaml.MappingNode {
-			return nil
+			return nil, nil
 		}
-		var next *yaml.Node
+		key = nil
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			if n.Content[i].Value == k {
-				next = n.Content[i+1]
+				key, n = n.Content[i], n.Content[i+1]
 				break
 			}
 		}
-		if next == nil {
-			return nil
+		if key == nil {
+			return nil, nil
 		}
-		n = next
 	}
-	return n
+	return key, n
 }
 
 func (lc *lintConfig) scalar(keys ...string) string {
@@ -261,7 +266,7 @@ func (lc *lintConfig) scalar(keys ...string) string {
 // refusal is an error naming the key, the config line that sets it, and msg.
 func (lc *lintConfig) refusal(key, msg string) error {
 	where := cmpOr(lc.path, "golangci-lint config")
-	if n := lc.node(strings.Split(key, ".")...); n != nil {
+	if n, _ := lc.keyNode(strings.Split(key, ".")...); n != nil {
 		where = fmt.Sprintf("%s:%d", where, n.Line)
 	}
 	return &refusalError{msg: fmt.Sprintf("%s: `%s` %s", where, key, msg)}
