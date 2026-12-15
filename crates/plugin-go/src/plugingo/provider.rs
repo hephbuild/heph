@@ -5,6 +5,7 @@ use crate::plugingo::addr_util::{
 use crate::plugingo::cc_toolchain;
 use crate::plugingo::delve;
 use crate::plugingo::driver_link;
+use crate::plugingo::driver_lint::LintVariant;
 use crate::plugingo::errors::NoGoFilesError;
 use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, current_goos};
 use crate::plugingo::gocache;
@@ -1349,6 +1350,10 @@ const TEST_TARGET_NAMES: &[&str] = &[
     "build_xtestmain_lib",
     "testmain",
     "xtestmain",
+    // The lint units of a package's tests: `test = False` drops them with the
+    // rest, and the lint gate then reads the plain unit alone.
+    crate::plugingo::driver_lint::ANALYZE_TEST_TARGET,
+    crate::plugingo::driver_lint::ANALYZE_XTEST_TARGET,
 ];
 
 fn is_test_target_name(name: &str) -> bool {
@@ -1587,6 +1592,22 @@ fn pick_xtest_p_lib_name(pkg: &GoPackage) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The lint units `go list -test` reports for `pkg`, in that order (A3): the
+/// plain package when it has files of its own, `p [p.test]` when it has
+/// in-package tests and `p_test` when it has external ones. `tests` false keeps
+/// the plain unit alone.
+fn lint_units(pkg: &GoPackage, tests: bool) -> Vec<LintVariant> {
+    [
+        (LintVariant::Plain, &pkg.go_files, true),
+        (LintVariant::Test, &pkg.test_go_files, tests),
+        (LintVariant::Xtest, &pkg.xtest_go_files, tests),
+    ]
+    .into_iter()
+    .filter(|(_, files, on)| *on && !files.is_empty())
+    .map(|(unit, _, _)| unit)
+    .collect()
 }
 
 /// Return true if the closest `test` state applying to `addr_pkg` disables tests
@@ -2703,27 +2724,76 @@ impl ProviderInner {
             }
             // Analyze unit: runs heph-govet, produces `lint.facts` (consumed by
             // dependents) + `lint-report.json` (consumed by the gate).
-            "_lint-analyze" => {
-                // Mirrors `build_lib`: a package with no Go source files isn't
-                // analyzable. Tests/xtests are linted via their own variants
-                // later; this is the normal-source unit.
-                if pkg.go_files.is_empty() {
+            //
+            // One analyze target per unit `go list -test` reports (A3): the plain
+            // package (`_lint-analyze`, whose facts its importers read), the
+            // package with its in-package tests (`_lint-analyze-test`, `p [p.test]`)
+            // and the external test package (`_lint-analyze-xtest`, `p_test`). Each
+            // type-checks against the same archives its test build compiles with,
+            // so the test units mirror `build_test_lib` and `build_xtest_lib`.
+            name @ (crate::plugingo::driver_lint::ANALYZE_TARGET
+            | crate::plugingo::driver_lint::ANALYZE_TEST_TARGET
+            | crate::plugingo::driver_lint::ANALYZE_XTEST_TARGET) => {
+                use crate::plugingo::driver_lint::LintVariant;
+                let Some(variant) = LintVariant::from_analyze_target_name(name) else {
+                    return Err(GetError::NotFound);
+                };
+                // A unit with no files of its own does not exist: `go list -test`
+                // reports `p [p.test]` only for a package with in-package tests,
+                // and `p_test` only with external ones.
+                let (own_files, imports, extra_imports): (&[String], &[String], &[String]) =
+                    match variant {
+                        LintVariant::Plain => (&pkg.go_files, &pkg.imports, &[]),
+                        LintVariant::Test => (&pkg.test_go_files, &pkg.imports, &pkg.test_imports),
+                        LintVariant::Xtest => (&pkg.xtest_go_files, &pkg.xtest_imports, &[]),
+                    };
+                if own_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
                 let transitive = Arc::clone(&self)
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
-                        &pkg.imports,
-                        &[],
+                        imports,
+                        extra_imports,
                         &vref,
                         &module_root,
                     )
                     .await
                     .map_err(GetError::Other)?;
+                // The external test package sees P as `build_xtest_lib` does: the
+                // plain lib, or the test lib of a package with no plain files.
+                let libs: std::borrow::Cow<'_, [(String, Addr)]> = match variant {
+                    LintVariant::Xtest => {
+                        let p_lib_name = pick_xtest_p_lib_name(&pkg);
+                        std::borrow::Cow::Owned(
+                            transitive
+                                .libs
+                                .iter()
+                                .filter_map(|(ip, a)| {
+                                    if *ip != import_path {
+                                        return Some((ip.clone(), a.clone()));
+                                    }
+                                    p_lib_name.map(|name| {
+                                        (
+                                            ip.clone(),
+                                            self.make_addr_with_name(&addr.package, name, &vref),
+                                        )
+                                    })
+                                })
+                                .collect(),
+                        )
+                    }
+                    LintVariant::Plain | LintVariant::Test => {
+                        std::borrow::Cow::Borrowed(transitive.libs.as_slice())
+                    }
+                };
 
-                // One facts dep per first-party transitive lib: its `_lint-analyze` target
-                // (same package + factors as its `build_lib`) produces the
-                // `lint.facts` this package consumes for interprocedural analysis.
+                // One facts dep per first-party transitive lib: the analyze target
+                // of the unit its archive compiles (same package + factors), which
+                // produces the `lint.facts` this package consumes for
+                // interprocedural analysis. That is the plain unit, except for P
+                // itself in an external test package of a test-only package,
+                // whose archive is the test lib.
                 //
                 // A dep is only linted if ITS module opts in with a golangci
                 // config, so a dep in a config-less module has no `_lint-analyze` target.
@@ -2731,8 +2801,7 @@ impl ProviderInner {
                 // wiring a dependency that would resolve to NotFound and break the
                 // importer's lint — the same module-root gate the dep's own `_lint-analyze`
                 // arm applies.
-                let facts_libs: Vec<(String, Addr)> = transitive
-                    .libs
+                let facts_libs: Vec<(String, Addr)> = libs
                     .iter()
                     .filter(|(_, dep)| {
                         is_firstparty_pkg(dep.package.as_str())
@@ -2744,11 +2813,16 @@ impl ProviderInner {
                                 })
                     })
                     .map(|(ip, dep)| {
+                        let unit = if dep.name == "build_test_lib" {
+                            LintVariant::Test
+                        } else {
+                            LintVariant::Plain
+                        };
                         (
                             ip.clone(),
                             Addr::new(
                                 dep.package.clone(),
-                                "_lint-analyze".to_string(),
+                                unit.analyze_target_name().to_string(),
                                 dep.args.clone(),
                             ),
                         )
@@ -2759,6 +2833,26 @@ impl ProviderInner {
                     .read_golist_package_addrs(Arc::clone(&req.executor), &golist_addr)
                     .await
                     .map_err(GetError::Other)?;
+                // The unit's sources, as `go list -test` compiles them.
+                let src_addrs: std::borrow::Cow<'_, [String]> = match variant {
+                    LintVariant::Plain => std::borrow::Cow::Borrowed(&pkg_addrs.go_files),
+                    LintVariant::Test => std::borrow::Cow::Owned(
+                        pkg_addrs
+                            .go_files
+                            .iter()
+                            .chain(&pkg_addrs.test_go_files)
+                            .cloned()
+                            .collect(),
+                    ),
+                    LintVariant::Xtest => std::borrow::Cow::Borrowed(&pkg_addrs.xtest_go_files),
+                };
+                // The external test package's import path, as `build_xtest_lib`'s.
+                let unit_import_path: std::borrow::Cow<'_, str> = match variant {
+                    LintVariant::Xtest => std::borrow::Cow::Owned(format!("{import_path}_test")),
+                    LintVariant::Plain | LintVariant::Test => {
+                        std::borrow::Cow::Borrowed(import_path.as_str())
+                    }
+                };
 
                 let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
 
@@ -2780,14 +2874,14 @@ impl ProviderInner {
                 let spec = crate::plugingo::driver_lint::build_lint_spec(
                     crate::plugingo::driver_lint::LintParams {
                         addr: addr.clone(),
-                        import_path: &import_path,
+                        import_path: &unit_import_path,
                         module_path,
-                        variant: crate::plugingo::driver_lint::LintVariant::Plain,
+                        variant,
                         factors: &factors,
                         go_version: &self.go_version,
-                        transitive_libs: &transitive.libs,
+                        transitive_libs: &libs,
                         facts_libs: &facts_libs,
-                        src_addrs: &pkg_addrs.go_files,
+                        src_addrs: &src_addrs,
                         govet_addr: &govet_addr,
                         config_addr: config_addr.as_ref(),
                     },
@@ -3728,16 +3822,24 @@ impl ProviderInner {
 
         // One `_golist` read per variant, fanned out: they are independent and
         // engine-cached (the `_lint-analyze` targets read the very same ones).
+        // A package whose tests are off (`test = False`) is linted without them:
+        // its test units are not targets (see `TEST_TARGET_NAMES`).
+        let lint_tests = !pick_test_skip(&req.states, addr.package.as_str());
         let per_variant = futures::future::try_join_all(vrefs.iter().map(|vref| {
             let this = Arc::clone(&self);
             let executor = Arc::clone(&req.executor);
             let golist_addr = self.make_addr_with_name(&addr.package, "_golist", vref);
             async move {
                 match this.read_golist_package(executor, &golist_addr).await {
-                    // No buildable Go files under this variant's constraints →
-                    // no analysis unit to aggregate.
-                    Ok(pkg) if pkg.go_files.is_empty() => anyhow::Ok(None),
-                    Ok(pkg) => anyhow::Ok(Some((vref.clone(), pkg, golist_addr))),
+                    Ok(pkg) => {
+                        let units = lint_units(&pkg, lint_tests);
+                        // No buildable Go files under this variant's constraints
+                        // → no analysis unit to aggregate.
+                        if units.is_empty() {
+                            return anyhow::Ok(None);
+                        }
+                        anyhow::Ok(Some((vref.clone(), pkg, golist_addr, units)))
+                    }
                     Err(e) if downcast_chain_ref::<NoGoFilesError>(&e).is_some() => {
                         anyhow::Ok(None)
                     }
@@ -3748,25 +3850,37 @@ impl ProviderInner {
         .await
         .map_err(GetError::Other)?;
 
-        let analyzed: Vec<(VariantRef, Arc<GoPackage>, Addr)> =
+        let analyzed: Vec<(VariantRef, Arc<GoPackage>, Addr, Vec<LintVariant>)> =
             per_variant.into_iter().flatten().collect();
         if analyzed.is_empty() {
             return Err(GetError::NotFound);
         }
 
-        // One plain unit per build variant. Its build key is the variant
-        // coordinate (the addr args), which a test unit of the same variant
-        // shares (A3): an opaque key, only ever compared for equality.
+        // Each build variant's units: plain, test and xtest (A3). Their build
+        // key is the variant coordinate (the addr args), the same for every unit
+        // of one variant, so under `run.tests` the gate drops the plain report of
+        // a build that has a test report: an opaque key, only ever compared for
+        // equality.
+        let this = &*self;
         let analyze_addrs: Vec<crate::plugingo::driver_lint::ReportDep> = analyzed
             .iter()
-            .map(|(vref, _, _)| crate::plugingo::driver_lint::ReportDep {
-                analyze: self.make_addr_with_name(&addr.package, "_lint-analyze", vref),
-                build: vref
+            .flat_map(|(vref, _, _, units)| {
+                let build = vref
                     .to_args()
                     .iter()
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect::<Vec<_>>()
-                    .join(","),
+                    .join(",");
+                units
+                    .iter()
+                    .map(move |unit| crate::plugingo::driver_lint::ReportDep {
+                        analyze: this.make_addr_with_name(
+                            &addr.package,
+                            unit.analyze_target_name(),
+                            vref,
+                        ),
+                        build: build.clone(),
+                    })
             })
             .collect();
 
@@ -3782,9 +3896,10 @@ impl ProviderInner {
         // The fixer additionally stages the sources it rewrites. Union them
         // across variants: a file the selected variant's constraints excluded is
         // still linted (and so still fixable) under another one, and it must be a
-        // declared output or the engine has nowhere to write the fix back.
+        // declared output or the engine has nowhere to write the fix back. A test
+        // unit's files are fixable too, so they are among them.
         let addrs_per_variant =
-            futures::future::try_join_all(analyzed.iter().map(|(_, _, golist_addr)| {
+            futures::future::try_join_all(analyzed.iter().map(|(_, _, golist_addr, _)| {
                 self.read_golist_package_addrs(Arc::clone(&req.executor), golist_addr)
             }))
             .await
@@ -3796,9 +3911,16 @@ impl ProviderInner {
         // keeps the two emitted lists aligned, deduped and in a stable order, so
         // the spec — and the target's input hash — is reproducible.
         let mut by_file: BTreeMap<String, String> = BTreeMap::new();
-        for ((_, pkg, _), pkg_addrs) in analyzed.iter().zip(addrs_per_variant.iter()) {
-            for (file, src) in pkg.go_files.iter().zip(pkg_addrs.go_files.iter()) {
-                by_file.entry(file.clone()).or_insert_with(|| src.clone());
+        for ((_, pkg, _, units), pkg_addrs) in analyzed.iter().zip(addrs_per_variant.iter()) {
+            for unit in units {
+                let (files, srcs) = match unit {
+                    LintVariant::Plain => (&pkg.go_files, &pkg_addrs.go_files),
+                    LintVariant::Test => (&pkg.test_go_files, &pkg_addrs.test_go_files),
+                    LintVariant::Xtest => (&pkg.xtest_go_files, &pkg_addrs.xtest_go_files),
+                };
+                for (file, src) in files.iter().zip(srcs) {
+                    by_file.entry(file.clone()).or_insert_with(|| src.clone());
+                }
             }
         }
         let go_files: Vec<String> = by_file.keys().cloned().collect();
@@ -6230,6 +6352,265 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
         // Sources and outputs stay index-aligned and deduped the same way.
         assert_eq!(dep_group(&resp.target_spec, "").len(), out.len());
+    }
+
+    /// A string config value of a spec.
+    fn config_str(spec: &hplugin::provider::TargetSpec, key: &str) -> String {
+        match spec.config.get(key) {
+            Some(Value::String(s)) => s.clone(),
+            other => panic!("{key} not a string: {other:?}"),
+        }
+    }
+
+    /// The `report_builds` of a gate or fixer spec.
+    fn report_builds_of(spec: &hplugin::provider::TargetSpec) -> Vec<String> {
+        config_strs(spec, "report_builds")
+    }
+
+    /// Every dep of every group of a spec.
+    fn all_deps(spec: &hplugin::provider::TargetSpec) -> Vec<String> {
+        match spec.config.get("deps").expect("deps") {
+            Value::Map(m) => m
+                .values()
+                .flat_map(|v| match v {
+                    Value::List(l) => l
+                        .iter()
+                        .filter_map(|x| match x {
+                            Value::String(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => vec![],
+                })
+                .collect(),
+            other => panic!("deps not a map: {other:?}"),
+        }
+    }
+
+    /// The basenames of a dep group's source addrs.
+    fn src_basenames(spec: &hplugin::provider::TargetSpec) -> Vec<String> {
+        let mut names: Vec<String> = dep_group(spec, "")
+            .iter()
+            .map(|s| {
+                s.rsplit(['/', ':', '='])
+                    .find(|p| p.ends_with(".go"))
+                    .unwrap_or(s)
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A3: a package with in-package and external tests has three lint units per
+    /// build, all on one build key, so the gate can drop the plain report of a
+    /// build that has a test report.
+    #[tokio::test]
+    async fn test_lint_check_reads_every_lint_unit_of_a_build() {
+        require_go!();
+        let sandbox = copy_fixture("with_test_cycle");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        for name in ["lint-check", "lint"] {
+            let resp = provider_get(&p, make_bare_addr("pkgb", name))
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let reports = dep_group(&resp.target_spec, "report");
+            for unit in ["_lint-analyze", "_lint-analyze-test", "_lint-analyze-xtest"] {
+                assert_eq!(
+                    reports
+                        .iter()
+                        .filter(|r| r.contains(&format!(":{unit}@")) && r.ends_with("|report"))
+                        .count(),
+                    1,
+                    "{name} must read {unit}'s report once: {reports:?}"
+                );
+            }
+            assert_eq!(reports.len(), 3, "{name}: {reports:?}");
+            let builds = report_builds_of(&resp.target_spec);
+            assert_eq!(builds.len(), 3, "{name}: one build per report: {builds:?}");
+            assert!(
+                builds.iter().all(|b| b == &builds[0]),
+                "{name}: the units of one build share its key: {builds:?}"
+            );
+        }
+        // A package with no tests has its plain unit alone.
+        let resp = provider_get(&p, make_bare_addr("pkga", "lint-check"))
+            .await
+            .unwrap();
+        let reports = dep_group(&resp.target_spec, "report");
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains(":_lint-analyze@"), "{reports:?}");
+    }
+
+    /// The fixer stages the test units' files too, so a fix to a `_test.go` file
+    /// has somewhere to land.
+    #[tokio::test]
+    async fn test_lint_fix_sources_include_test_files() {
+        require_go!();
+        let sandbox = copy_fixture("with_test_cycle");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let resp = provider_get(&p, make_bare_addr("pkgb", "lint"))
+            .await
+            .unwrap();
+        let out = match resp.target_spec.config.get("out") {
+            Some(Value::Map(m)) => match m.get("src") {
+                Some(Value::List(l)) => l
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => panic!("src entry not a string: {other:?}"),
+                    })
+                    .collect::<Vec<_>>(),
+                other => panic!("src not a list: {other:?}"),
+            },
+            other => panic!("out not a map: {other:?}"),
+        };
+        assert_eq!(
+            out,
+            ["pkgb.go", "pkgb_test.go", "pkgb_xtest_test.go"],
+            "the fixer declares every unit's files"
+        );
+        assert_eq!(src_basenames(&resp.target_spec), out);
+    }
+
+    /// The test unit lints the package with its in-package tests, against the
+    /// archives `build_test_lib` compiles with; the plain unit keeps its own
+    /// files (and so its facts) unchanged.
+    #[tokio::test]
+    async fn test_lint_analyze_test_unit_spec() {
+        require_go!();
+        let sandbox = copy_fixture("with_test_cycle");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+
+        let test = provider_get(&p, make_addr("pkgb", "_lint-analyze-test"))
+            .await
+            .unwrap();
+        assert_eq!(test.target_spec.driver, "go.lint");
+        assert_eq!(config_str(&test.target_spec, "variant"), "test");
+        assert_eq!(
+            config_str(&test.target_spec, "import_path"),
+            "example.com/with_test_cycle/pkgb"
+        );
+        assert_eq!(
+            src_basenames(&test.target_spec),
+            ["pkgb.go", "pkgb_test.go"]
+        );
+
+        let plain = provider_get(&p, make_addr("pkgb", "_lint-analyze"))
+            .await
+            .unwrap();
+        assert_eq!(config_str(&plain.target_spec, "variant"), "plain");
+        assert_eq!(src_basenames(&plain.target_spec), ["pkgb.go"]);
+        let out = match plain.target_spec.config.get("out") {
+            Some(Value::Map(m)) => m.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+            other => panic!("out not a map: {other:?}"),
+        };
+        assert!(
+            out.contains("facts"),
+            "the plain unit still writes facts: {out:?}"
+        );
+
+        // A package with no tests has no test units.
+        for name in ["_lint-analyze-test", "_lint-analyze-xtest"] {
+            assert!(
+                matches!(
+                    provider_get(&p, make_addr("pkga", name)).await,
+                    Err(GetError::NotFound)
+                ),
+                "pkga has no {name}"
+            );
+        }
+    }
+
+    /// The external test package is `P_test`, sees P as `build_xtest_lib` does
+    /// (the plain lib) and reads P's facts from P's plain unit.
+    #[tokio::test]
+    async fn test_lint_analyze_xtest_unit_spec() {
+        require_go!();
+        let sandbox = copy_fixture("with_test_cycle");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let resp = provider_get(&p, make_addr("pkgb", "_lint-analyze-xtest"))
+            .await
+            .unwrap();
+        let spec = &resp.target_spec;
+        assert_eq!(config_str(spec, "variant"), "xtest");
+        assert_eq!(
+            config_str(spec, "import_path"),
+            "example.com/with_test_cycle/pkgb_test"
+        );
+        assert_eq!(src_basenames(spec), ["pkgb_xtest_test.go"]);
+        let deps = all_deps(spec);
+        assert!(
+            deps.iter().any(|d| d.contains("pkgb:build_lib@")),
+            "P is the plain lib: {deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .any(|d| d.contains("pkgb:_lint-analyze@") && d.ends_with("|facts")),
+            "P's facts come from its plain unit: {deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .any(|d| d.contains("pkga:_lint-analyze@") && d.ends_with("|facts")),
+            "an imported first-party package's facts: {deps:?}"
+        );
+    }
+
+    /// A test-only package has no plain unit: its test units are the lint, and
+    /// its external test package reads P from the test lib and the test unit.
+    #[tokio::test]
+    async fn test_lint_units_of_a_test_only_package() {
+        require_go!();
+        let sandbox = copy_fixture("test_xtest_only");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let resp = provider_get(&p, make_bare_addr("pkg", "lint-check"))
+            .await
+            .unwrap();
+        let reports = dep_group(&resp.target_spec, "report");
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert!(reports.iter().any(|r| r.contains(":_lint-analyze-test@")));
+        assert!(reports.iter().any(|r| r.contains(":_lint-analyze-xtest@")));
+
+        let xtest = provider_get(&p, make_addr("pkg", "_lint-analyze-xtest"))
+            .await
+            .unwrap();
+        let deps = all_deps(&xtest.target_spec);
+        assert!(
+            deps.iter().any(|d| d.contains("pkg:build_test_lib@")),
+            "P is the test lib: {deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .any(|d| d.contains("pkg:_lint-analyze-test@") && d.ends_with("|facts")),
+            "P's facts come from its test unit: {deps:?}"
+        );
+    }
+
+    /// `test = False` drops the test units with the rest of the package's test
+    /// targets: the gate reads the plain unit alone.
+    #[tokio::test]
+    async fn test_lint_without_tests_when_tests_are_off() {
+        require_go!();
+        let sandbox = copy_fixture("with_test_cycle");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let states = vec![host_variant_state(), state_with_test_skip("pkgb", true)];
+        let resp =
+            provider_get_with_states(&p, make_bare_addr("pkgb", "lint-check"), states.clone())
+                .await
+                .unwrap();
+        let reports = dep_group(&resp.target_spec, "report");
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains(":_lint-analyze@"), "{reports:?}");
+        assert!(matches!(
+            provider_get_with_states(&p, make_addr("pkgb", "_lint-analyze-test"), states).await,
+            Err(GetError::NotFound)
+        ));
     }
 
     /// A stale `lint@v=NAME` (from when the gate/fixer were variant-selected)
