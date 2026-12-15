@@ -435,6 +435,109 @@ async fn lint_gate_caps_shorten_the_message_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A test that usetesting reports (`t.Chdir`, on by default) once the module's
+/// Go version is 1.24 or later, or whatever it is when
+/// `USETESTING_SKIP_GO_VERSION_CHECK` is set.
+const A13_TEST: &str = "package lib\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n\
+     func TestDir(t *testing.T) {\n\t_ = os.Chdir(\".\")\n\t_ = t\n}\n";
+
+/// `with_dep` linting with usetesting, plus a printf finding, under `go`.
+fn a13_workspace(go: &str, runner: Option<&str>) -> anyhow::Result<htestkit::Workspace> {
+    let dir = common::fixture("with_dep")?;
+    let ws = match runner {
+        Some(r) => common::make_workspace_tree_govet_under_runner(dir, r)?,
+        None => common::make_workspace_tree_govet(dir)?,
+    };
+    ws.write_file(
+        "go.mod",
+        &format!("module example.com/with_dep\n\ngo {go}\n"),
+    );
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"fmt\"\n\nfunc Greet(name string) string {\n\
+         \treturn fmt.Sprintf(\"hello, %d\", name)\n}\n",
+    );
+    ws.write_file("lib/lib_test.go", A13_TEST);
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: standard\n  enable: [usetesting]\n",
+    );
+    Ok(ws)
+}
+
+/// The test variant's report and the gate's message.
+async fn a13_findings(ws: &htestkit::Workspace) -> anyhow::Result<(String, Option<String>)> {
+    let report = lint_report(&*ws.run("//lib:_lint-analyze-test@v=host").await?);
+    Ok((report, gate_message(ws, "lib").await))
+}
+
+/// A13: heph-govet runs in an environment it resets, so a runner's `PATH`
+/// (a `go` on it) and golangci-lint's environment knobs change no finding.
+/// The control shows the knob would: usetesting's `t.Chdir` check, which
+/// `USETESTING_SKIP_GO_VERSION_CHECK` turns on below Go 1.24.
+#[tokio::test]
+async fn lint_runner_environment_changes_no_finding() -> anyhow::Result<()> {
+    require_go!();
+    let go_dir = which::which("go")?
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let runner_json = serde_json::json!({
+        "version": 1,
+        "fingerprint": "a13",
+        "runner": "wrap",
+        "config": {"env": {
+            "PATH": format!("{go_dir}:/usr/bin:/bin"),
+            "GOLANGCI_LINT_CACHE": "/nonexistent",
+            "GL_DEBUG": "env,linters_output",
+            "USETESTING_SKIP_GO_VERSION_CHECK": "1",
+            "EXPTOSTD_SKIP_GO_VERSION_CHECK": "1",
+            "GOFUMPT_SPLIT_LONG_LINES": "on",
+        }},
+    });
+
+    let host = a13_workspace("1.21", None)?;
+    let (host_report, host_msg) = a13_findings(&host).await?;
+    assert!(host_report.contains("printf"), "{host_report}");
+    assert!(!host_report.contains("usetesting"), "{host_report}");
+
+    let under = a13_workspace("1.21", Some("//rt:runner"))?;
+    under.write_build_file(
+        "rt",
+        &format!(
+            "target(\n    name = \"runner\",\n    driver = \"bash\",\n\
+             \x20   run = \"\"\"cat > $OUT <<'JSON'\n{runner_json}\nJSON\"\"\",\n\
+             \x20   out = \"runner.json\",\n)\n"
+        ),
+    );
+    // heph-govet runs through the runner: its target names it as an input.
+    let analyze = heph::htaddr::parse_addr("//lib:_lint-analyze-test@v=host")?;
+    let def = under
+        .engine
+        .clone()
+        .get_def(under.engine.new_state(), &analyze)
+        .await?;
+    let runner = heph::htaddr::parse_addr("//rt:runner")?;
+    assert!(
+        def.target_def
+            .inputs
+            .iter()
+            .any(|i| i.r#ref.r#ref == runner),
+        "the analyze does not run through the runner"
+    );
+    let (under_report, under_msg) = a13_findings(&under).await?;
+    assert_eq!(under_report, host_report, "the runner moved the report");
+    assert_eq!(under_msg, host_msg, "the runner moved the gate");
+
+    let control = a13_workspace("1.24", None)?;
+    let (control_report, _) = a13_findings(&control).await?;
+    assert!(
+        control_report.contains("\"usetesting\""),
+        "the knob's check reports at Go 1.24: {control_report}"
+    );
+    Ok(())
+}
+
 /// A9: musttag checks only the main module's structs, and takes the module
 /// from the analysis pass. Without the module path heph writes into the
 /// unitchecker cfg it falls back to `go list -m`, which the sandbox cannot run.
