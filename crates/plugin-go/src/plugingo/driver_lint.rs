@@ -724,6 +724,13 @@ const REPORT_META_KEY: &str = "heph:meta";
 const REPORT_MISMATCH: &str = "the heph-govet that wrote it does not match this heph \
      (heph-govet and the Go plugin come from one heph release; rebuild heph-govet from it)";
 
+/// The analyze target of a package's own files (and the facts its dependents read).
+pub const ANALYZE_TARGET: &str = "_lint-analyze";
+/// The analyze target of a package with its in-package `_test.go` files.
+pub const ANALYZE_TEST_TARGET: &str = "_lint-analyze-test";
+/// The analyze target of a package's external `_test` package.
+pub const ANALYZE_XTEST_TARGET: &str = "_lint-analyze-xtest";
+
 /// Which unit of a package an analyze target lints: golangci-lint's view of a
 /// package under `run.tests` (spec A3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -743,6 +750,25 @@ impl LintVariant {
             Self::Plain => "plain",
             Self::Test => "test",
             Self::Xtest => "xtest",
+        }
+    }
+
+    /// The name of the analyze target that lints this unit of a package.
+    pub fn analyze_target_name(self) -> &'static str {
+        match self {
+            Self::Plain => ANALYZE_TARGET,
+            Self::Test => ANALYZE_TEST_TARGET,
+            Self::Xtest => ANALYZE_XTEST_TARGET,
+        }
+    }
+
+    /// The variant an analyze target name lints, if it names one.
+    pub fn from_analyze_target_name(name: &str) -> Option<Self> {
+        match name {
+            ANALYZE_TARGET => Some(Self::Plain),
+            ANALYZE_TEST_TARGET => Some(Self::Test),
+            ANALYZE_XTEST_TARGET => Some(Self::Xtest),
+            _ => None,
         }
     }
 
