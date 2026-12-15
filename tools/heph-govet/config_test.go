@@ -108,3 +108,90 @@ func TestLoadConfigAcceptsV2(t *testing.T) {
 		}
 	}
 }
+
+// A `linters.default` group only reaches the linters heph-govet runs, so what
+// else it turns on in golangci-lint would pass unlinted and unannounced. Each
+// case is a config golangci-lint reads, with what heph-govet must say about it.
+func TestDefaultGroupWarning(t *testing.T) {
+	for name, c := range map[string]struct {
+		yml string
+		// want are substrings of the warning; nil means no warning.
+		want, notWant []string
+	}{
+		"no linters block is standard": {
+			yml:  "version: \"2\"\n",
+			want: []string{"default: standard", "errcheck, ineffassign, unused"},
+		},
+		"standard": {
+			yml:  "version: \"2\"\nlinters:\n  default: standard\n",
+			want: []string{"errcheck, ineffassign, unused", "linters.disable"},
+		},
+		"standard, part disabled": {
+			yml:     "version: \"2\"\nlinters:\n  default: standard\n  disable: [unused, errcheck]\n",
+			want:    []string{"includes ineffassign, which"},
+			notWant: []string{"errcheck", "unused"},
+		},
+		"standard, all three disabled": {
+			yml: "version: \"2\"\nlinters:\n  default: standard\n  disable: [errcheck, ineffassign, unused]\n",
+		},
+		"all": {
+			yml:  "version: \"2\"\nlinters:\n  default: all\n",
+			want: []string{"default: all", "only govet, staticcheck run"},
+		},
+		"all, the unsupported disabled still warns": {
+			yml:  "version: \"2\"\nlinters:\n  default: all\n  disable: [gosec, forbidigo]\n",
+			want: []string{"default: all", "default: none"},
+		},
+		"fast": {
+			yml:  "version: \"2\"\nlinters:\n  default: fast\n",
+			want: []string{"default: fast", "only govet, staticcheck run"},
+		},
+		"none with enable": {
+			yml: "version: \"2\"\nlinters:\n  default: none\n  enable: [govet, staticcheck]\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := loadYAML(t, c.yml)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := defaultGroupWarning(cfg, mustRegistry(t, cfg))
+			if c.want == nil {
+				if got != "" {
+					t.Fatalf("want no warning, got %q", got)
+				}
+				return
+			}
+			for _, w := range c.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("warning %q does not contain %q", got, w)
+				}
+			}
+			for _, w := range c.notWant {
+				if strings.Contains(got, w) {
+					t.Errorf("warning %q contains %q", got, w)
+				}
+			}
+		})
+	}
+}
+
+// The go_lint driver reads the warnings file, not stderr (a passing target's
+// log is not shown): it must be a JSON array of the warnings, and absent when
+// the driver names no file.
+func TestWarnWritesTheWarningsFile(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "warnings.json")
+	if err := warn(out, "a", "b \"quoted\""); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(b), `["a","b \"quoted\""]`; got != want {
+		t.Fatalf("warnings file = %s, want %s", got, want)
+	}
+	if err := warn("", "c"); err != nil {
+		t.Fatalf("warn without a file: %v", err)
+	}
+}

@@ -136,6 +136,11 @@ func honnefAnalyzers(in []*lint.Analyzer) []*analysis.Analyzer {
 // ineffassign, staticcheck and unused.
 var defaultStandard = []string{"govet", "staticcheck"}
 
+// standardNotRun is the rest of golangci-lint's `default: standard` group: the
+// members heph-govet does not run. A config that leaves them enabled is warned
+// about (see defaultGroupWarning), since golangci-lint would run them.
+var standardNotRun = []string{"errcheck", "ineffassign", "unused"}
+
 // defaultAll is every linter known to this binary.
 func defaultAll(r map[string][]*analysis.Analyzer) []string {
 	names := make([]string, 0, len(r))

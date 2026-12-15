@@ -452,6 +452,14 @@ impl GoLintDriver {
         if let Ok(config_path) = self.single_staged_path(req, &def.deps, "config") {
             env.insert("HEPH_GOVET_GOLANGCI_CONFIG".to_string(), config_path);
         }
+        // What heph-govet warns about (linters a config's `default:` group turns
+        // on that it does not run) goes to its stderr, the target's log, which a
+        // passing run never shows; this file is what reaches the user.
+        let warnings_path = pkg_dir.join("govet-warnings.json");
+        env.insert(
+            "HEPH_GOVET_WARNINGS_OUT".to_string(),
+            warnings_path.to_string_lossy().into_owned(),
+        );
 
         // `-json`: unitchecker writes facts to VetxOutput and prints diagnostics
         // as JSON to stdout, exiting 0 even when findings exist. We capture that
@@ -479,6 +487,7 @@ impl GoLintDriver {
         // are preserved, so the fixer's `report_edits` keying still holds.
         let report = relativize_report_paths(&report, &req.sandbox_ws_dir);
         std::fs::write(pkg_dir.join(LINT_REPORT), report).context("write lint report")?;
+        log_govet_warnings(&warnings_path)?;
 
         if !vetx_output.exists() {
             anyhow::bail!(
@@ -547,6 +556,33 @@ impl GoLintDriver {
         log.write(&output, Streams::STDERR).await;
         Ok(output.stdout)
     }
+}
+
+/// Log each warning heph-govet wrote to `path` (a JSON array of strings; no
+/// file is no warning), the first time this process sees it. Every package of
+/// a module reads the same config, so every one of its analyze runs writes the
+/// same warning: once is enough to tell the user. A cached run logs nothing.
+fn log_govet_warnings(path: &std::path::Path) -> anyhow::Result<()> {
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read heph-govet warnings {path:?}")),
+    };
+    let warnings: Vec<String> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse heph-govet warnings {path:?}"))?;
+    for warning in warnings {
+        // A poisoned set only costs a repeated warning.
+        let first = SEEN
+            .lock()
+            .map_or(true, |mut seen| seen.insert(warning.clone()));
+        if first {
+            tracing::warn!("heph-govet: {warning}");
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1500,6 +1536,62 @@ mod tests {
                 .collect(),
             _ => panic!("deps not a map"),
         }
+    }
+
+    /// Counts the WARN events logged under it, with their messages.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut m = Message(String::new());
+                event.record(&mut m);
+                self.0.lock().expect("warnings").push(m.0);
+            }
+        }
+    }
+
+    /// A `default:` group's skipped linters are a warning in heph-govet's
+    /// warnings file; it reaches the user as a log event, once per process
+    /// however many packages wrote it, and no file is no warning.
+    #[test]
+    fn govet_warnings_are_logged_once() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("govet-warnings.json");
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), || {
+            log_govet_warnings(&path).expect("no file is no warning");
+            std::fs::write(&path, r#"["default: all skips gosec (once-test)"]"#).expect("write");
+            log_govet_warnings(&path).expect("first package");
+            log_govet_warnings(&path).expect("second package");
+        });
+        assert_eq!(
+            *warnings.0.lock().expect("warnings"),
+            ["heph-govet: default: all skips gosec (once-test)"]
+        );
+
+        std::fs::write(&path, "not json").expect("write");
+        let err = log_govet_warnings(&path).expect_err("a malformed file is an error");
+        assert!(format!("{err:#}").contains("parse heph-govet warnings"));
     }
 
     #[test]

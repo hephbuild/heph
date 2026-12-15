@@ -183,6 +183,34 @@ async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `linters.default: all` turns on golangci-lint linters heph-govet does not
+/// run (gosec, forbidigo, …). The lint still runs what heph-govet has and
+/// passes, but the tree's heph-govet must say it skipped the rest: through its
+/// warnings file, which the driver logs, and in the analyze's log.
+#[tokio::test]
+async fn lint_default_all_warns_about_the_linters_it_skips() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: all\n",
+    );
+
+    ws.run("//lib:_lint-analyze@v=host").await?;
+    ws.run("//lib:lint-check")
+        .await
+        .expect("what heph-govet runs finds nothing");
+    let log = newest_log(&ws, "//lib:_lint-analyze@v=host")
+        .await?
+        .unwrap_or_default();
+    assert!(
+        log.contains("heph-govet: warning: linters.default: all enables golangci-lint linters")
+            && log.contains("only govet, staticcheck run"),
+        "the analyze's log names what was skipped: {log:?}"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `format` reads its sources through an fs glob (`format_sources_pattern`).
 // These run the tree's heph-govet: no download, and the driver and the tool

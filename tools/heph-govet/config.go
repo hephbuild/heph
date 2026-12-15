@@ -289,6 +289,49 @@ func lookup(doc map[string]any, key []string) (any, bool) {
 	return node, true
 }
 
+// defaultGroupWarning names what cfg's `linters.default` group turns on in
+// golangci-lint that heph-govet does not run, or returns "" when it turns on
+// nothing of the kind. A linter written in `linters.enable` is refused instead
+// (selectAnalyzers' unknown list), but a group only ever reaches the registry's
+// own linters, so without this a lint that golangci-lint fails passes here and
+// says nothing.
+//
+//   - `standard` (also the default when `default:` is unset) is errcheck,
+//     ineffassign, staticcheck, unused and govet upstream; the three not run
+//     here are named unless `linters.disable` lists them.
+//   - `all` and `fast` are sets golangci-lint defines per release, which this
+//     binary does not carry, so the warning names what does run instead. Only
+//     `default: none` with `enable` silences it.
+func defaultGroupWarning(cfg golangciConfig, r map[string][]*analysis.Analyzer) string {
+	switch cfg.Linters.Default {
+	case "", "standard":
+		var notRun []string
+		for _, n := range standardNotRun {
+			if !slices.Contains(cfg.Linters.Disable, n) {
+				notRun = append(notRun, n)
+			}
+		}
+		if len(notRun) == 0 {
+			return ""
+		}
+		return fmt.Sprintf(
+			"linters.default: standard includes %s, which heph-govet does not run; "+
+				"golangci-lint would. Add them to linters.disable to silence this warning",
+			strings.Join(notRun, ", "),
+		)
+	case "all", "fast":
+		ran := defaultAll(r)
+		sort.Strings(ran)
+		return fmt.Sprintf(
+			"linters.default: %s enables golangci-lint linters heph-govet does not run: "+
+				"only %s run here. Use linters.default: none with linters.enable "+
+				"to select only those, and silence this warning",
+			cfg.Linters.Default, strings.Join(ran, ", "),
+		)
+	}
+	return ""
+}
+
 // selectAnalyzers resolves the enabled linter set from cfg against the registry,
 // then flattens to the concrete analyzers to run. It also returns the
 // analyzer→golangci-linter-name map (for `//nolint:<linter>` and
