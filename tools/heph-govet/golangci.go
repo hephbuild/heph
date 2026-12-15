@@ -245,7 +245,11 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 	files := unit.GoFiles
 	stub := []*packages.Package{{ID: unitID(unit), PkgPath: unit.ImportPath, GoFiles: files, CompiledGoFiles: files}}
 
-	m, err := lintersdb.NewManager(p.log, lc.cfg, lintersdb.NewLinterBuilder())
+	var m *lintersdb.Manager
+	err := buildGolangci(unit.ModulePath, func() (err error) {
+		m, err = lintersdb.NewManager(p.log, lc.cfg, lintersdb.NewLinterBuilder())
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("resolve linters: %w", err)
 	}
@@ -307,8 +311,12 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 		p.groups = append(p.groups, g)
 	}
 
-	runner, err := lint.NewRunner(p.log, lc.cfg, goutil.NewEnv(p.log), fsutils.NewLineCache(fsutils.NewFileCache()),
-		fsutils.NewFileCache(), m, &linter.Context{Packages: stub, OriginalPackages: stub, Cfg: lc.cfg, Log: p.log})
+	var runner *lint.Runner
+	err = buildGolangci(unit.ModulePath, func() (err error) {
+		runner, err = lint.NewRunner(p.log, lc.cfg, goutil.NewEnv(p.log), fsutils.NewLineCache(fsutils.NewFileCache()),
+			fsutils.NewFileCache(), m, &linter.Context{Packages: stub, OriginalPackages: stub, Cfg: lc.cfg, Log: p.log})
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("set up golangci-lint's processors: %w", err)
 	}
