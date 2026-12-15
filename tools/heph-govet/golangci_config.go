@@ -1,0 +1,251 @@
+package main
+
+// Config loading (spec A8/D4/D14/A19). The config is golangci-lint's own
+// `config.Config`, loaded by golangci-lint's own loader: its defaults, its v1
+// refusal, its validation and its deprecations. heph-govet adds only what the
+// per-package, cached model needs:
+//
+//   - the loader gets the explicit config path and never searches (NoConfig
+//     when there is none), so a `.golangci.yml` in the cwd or $HOME is unread;
+//   - `run.go` comes from the unitchecker cfg's GoVersion unless the file sets
+//     it, so the loader never runs `go env`;
+//   - `run.relative-path-mode: gomod` is read as `cfg` (identical, since heph
+//     requires the config beside go.mod, and it avoids `go env GOMOD`);
+//     `gitroot` and `wd` are refused;
+//   - the keys that would make a cached result differ from golangci-lint's are
+//     refused, naming the key and its config line (refusedKeys).
+
+import (
+	"fmt"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
+
+	"github.com/golangci/golangci-lint/v2/pkg/config"
+	"github.com/golangci/golangci-lint/v2/pkg/logutils"
+)
+
+// flagDefaults are the defaults golangci-lint's `run` command binds through its
+// flag set (pkg/commands/flagsets.go, setupLintersFlagSet / setupRunFlagSet /
+// setupIssuesFlagSet). That package is a command, not a library: its flag
+// helpers are internal, so these are mirrored, and TestMirroredSourceIsPinned
+// fails when golangci-lint's flagsets.go changes. Output-only flags are left out.
+var flagDefaults = map[string]any{
+	"linters.default":              config.GroupStandard,
+	"linters.fast-only":            false,
+	"run.concurrency":              0,
+	"run.modules-download-mode":    "",
+	"run.issues-exit-code":         1,
+	"run.tests":                    true,
+	"run.allow-parallel-runners":   false,
+	"run.allow-serial-runners":     false,
+	"issues.max-issues-per-linter": 50,
+	"issues.max-same-issues":       3,
+	"issues.uniq-by-line":          true,
+	"issues.new":                   false,
+	"issues.new-from-rev":          "",
+	"issues.new-from-patch":        "",
+	"issues.new-from-merge-base":   "",
+	"issues.whole-files":           false,
+	"issues.fix":                   false,
+}
+
+// keyClass says what heph-govet does with a `run:`/`issues:` key (spec A19).
+type keyClass int
+
+const (
+	keyHonoured keyClass = iota // changes findings, and heph-govet does what golangci-lint does
+	keyRefused                  // changes findings in a way a cached per-package result cannot: exit 2
+	keyIgnored                  // shapes nothing heph reports
+)
+
+// runIssuesKeys classifies every `run:`/`issues:` field of golangci-lint's
+// Config. TestEveryRunAndIssuesKeyIsClassified walks the struct by reflection,
+// so a golangci-lint bump that adds a key fails until it is classified here.
+var runIssuesKeys = map[string]keyClass{
+	"run.timeout":                  keyIgnored,
+	"run.concurrency":              keyIgnored,
+	"run.go":                       keyHonoured,
+	"run.relative-path-mode":       keyHonoured, // cfg; gomod read as cfg; gitroot/wd refused
+	"run.build-tags":               keyRefused,
+	"run.modules-download-mode":    keyIgnored,
+	"run.enable-build-vcs":         keyIgnored, // only stamps `go list` output with VCS data
+	"run.issues-exit-code":         keyIgnored,
+	"run.tests":                    keyHonoured, // the gate keeps the test variant's report (A3)
+	"run.allow-parallel-runners":   keyIgnored,
+	"run.allow-serial-runners":     keyIgnored,
+	"issues.max-issues-per-linter": keyHonoured, // the gate's human output (D13)
+	"issues.max-same-issues":       keyHonoured, // the gate's human output (D13)
+	"issues.uniq-by-line":          keyHonoured,
+	"issues.new-from-rev":          keyRefused,
+	"issues.new-from-merge-base":   keyRefused,
+	"issues.new-from-patch":        keyRefused,
+	"issues.whole-files":           keyIgnored, // only narrows the new-from-* modes, which are refused
+	"issues.new":                   keyRefused,
+	"issues.fix":                   keyIgnored, // heph's own fixer applies the report's suggested fixes
+}
+
+// refusedKey is one refusal: whether the loaded config sets it, and the way
+// forward the message gives.
+type refusedKey struct {
+	key   string
+	isSet func(*config.Config) bool
+	why   string
+}
+
+const historyWhy = "heph caches each package's lint result on its inputs, and a result that depends on " +
+	"the repository's history would not match golangci-lint's. To keep known findings from failing " +
+	"the lint, use `//nolint` or `linters.exclusions.rules`"
+
+var refusedKeys = []refusedKey{
+	{"issues.new-from-rev", func(c *config.Config) bool { return c.Issues.DiffFromRevision != "" }, historyWhy},
+	{"issues.new-from-merge-base", func(c *config.Config) bool { return c.Issues.DiffFromMergeBase != "" }, historyWhy},
+	{"issues.new-from-patch", func(c *config.Config) bool { return c.Issues.DiffPatchFilePath != "" }, historyWhy},
+	{"issues.new", func(c *config.Config) bool { return c.Issues.Diff }, historyWhy},
+	{"run.build-tags", func(c *config.Config) bool { return len(c.Run.BuildTags) > 0 }, "heph lints each " +
+		"package with the build tags of the target it builds, so a lint-only tag set would lint files no " +
+		"target compiles. Declare the tags on the Go targets instead"},
+}
+
+// lintConfig is a loaded golangci-lint config plus what heph-govet needs to
+// name a key's line.
+type lintConfig struct {
+	cfg  *config.Config
+	path string     // "" when there is no config file
+	doc  *yaml.Node // the file's YAML, for config:line; nil without a file
+}
+
+// loadLintConfig loads path (or golangci-lint's defaults when path is "") the
+// way `golangci-lint run --config path` does. goVersion is the unitchecker
+// cfg's GoVersion ("go1.22"), used as `run.go` unless the file sets it.
+func loadLintConfig(path, goVersion string, log logutils.Log) (*lintConfig, error) {
+	lc := &lintConfig{cfg: config.NewDefault(), path: path}
+	v := viper.New()
+	for k, d := range flagDefaults {
+		v.SetDefault(k, d)
+	}
+
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read golangci-lint config: %w", err)
+		}
+		var doc yaml.Node
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return nil, fmt.Errorf("parse golangci-lint config %s: %w", path, err)
+		}
+		lc.doc = &doc
+		switch mode := lc.scalar("run", "relative-path-mode"); mode {
+		case "gitroot", "wd":
+			return nil, lc.refusal("run.relative-path-mode", fmt.Sprintf("`%s` is not supported: it makes "+
+				"paths depend on where golangci-lint runs, which a cached per-package result cannot. "+
+				"Use `cfg` (the default) or `gomod`", mode))
+		case "gomod":
+			// heph requires the config beside go.mod, so `gomod` and `cfg` name
+			// the same directory, and `cfg` needs no `go env GOMOD`.
+			v.Set("run.relative-path-mode", "cfg")
+		}
+	}
+
+	// The loader keeps a field the file lacks, so this is `run.go` unless the
+	// file sets it; golangci-lint would otherwise run `go env GOVERSION`.
+	lc.cfg.Run.Go = strings.TrimPrefix(goVersion, "go")
+
+	loader := config.NewLintersLoader(log, v, pflag.NewFlagSet("heph-govet", pflag.ContinueOnError),
+		config.LoaderOptions{Config: path, NoConfig: path == ""}, lc.cfg, nil)
+	if err := loader.Load(config.LoadOptions{CheckDeprecation: true, Validation: true}); err != nil {
+		return nil, fmt.Errorf("load golangci-lint config %s: %w", cmpOr(path, "(defaults)"), err)
+	}
+
+	for _, r := range refusedKeys {
+		if r.isSet(lc.cfg) {
+			return nil, lc.refusal(r.key, "is not supported: "+r.why)
+		}
+	}
+	if len(lc.cfg.Linters.Settings.Custom) > 0 {
+		names := make([]string, 0, len(lc.cfg.Linters.Settings.Custom))
+		for n := range lc.cfg.Linters.Settings.Custom {
+			names = append(names, n)
+		}
+		slices.Sort(names)
+		return nil, lc.refusal("linters.settings.custom", fmt.Sprintf("custom linters are not supported "+
+			"(%s): heph-govet runs golangci-lint's builtin linters only", strings.Join(names, ", ")))
+	}
+	return lc, nil
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// node returns the YAML node at the dotted key path, or nil.
+func (lc *lintConfig) node(keys ...string) *yaml.Node {
+	if lc.doc == nil || len(lc.doc.Content) == 0 {
+		return nil
+	}
+	n := lc.doc.Content[0]
+	for _, k := range keys {
+		if n.Kind != yaml.MappingNode {
+			return nil
+		}
+		var next *yaml.Node
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == k {
+				next = n.Content[i+1]
+				break
+			}
+		}
+		if next == nil {
+			return nil
+		}
+		n = next
+	}
+	return n
+}
+
+func (lc *lintConfig) scalar(keys ...string) string {
+	if n := lc.node(keys...); n != nil && n.Kind == yaml.ScalarNode {
+		return n.Value
+	}
+	return ""
+}
+
+// refusal is an error naming the key, the config line that sets it, and msg.
+func (lc *lintConfig) refusal(key, msg string) error {
+	where := cmpOr(lc.path, "golangci-lint config")
+	if n := lc.node(strings.Split(key, ".")...); n != nil {
+		where = fmt.Sprintf("%s:%d", where, n.Line)
+	}
+	return &refusalError{msg: fmt.Sprintf("%s: `%s` %s", where, key, msg)}
+}
+
+// refusalError is a config key or linter heph-govet will not run (exit 2).
+type refusalError struct{ msg string }
+
+func (e *refusalError) Error() string { return e.msg }
+
+// runIssuesFieldKeys lists every `run.*`/`issues.*` key of golangci-lint's
+// Config, from its mapstructure tags.
+func runIssuesFieldKeys() []string {
+	var keys []string
+	t := reflect.TypeFor[config.Config]()
+	for _, section := range []string{"Run", "Issues"} {
+		f, _ := t.FieldByName(section)
+		prefix := f.Tag.Get("mapstructure")
+		for i := range f.Type.NumField() {
+			sub := f.Type.Field(i)
+			if tag := sub.Tag.Get("mapstructure"); tag != "" && tag != "-" {
+				keys = append(keys, prefix+"."+tag)
+			}
+		}
+	}
+	return keys
+}
