@@ -352,6 +352,89 @@ async fn lint_reports_an_external_test_package() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A10: a config naming no linters runs golangci-lint's `standard` set, so
+/// errcheck, ineffassign and unused report beside govet and staticcheck.
+#[tokio::test]
+async fn lint_empty_config_runs_standard() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/std.go",
+        "package lib\n\nimport \"os\"\n\nfunc helper() {}\n\n// Remove removes p.\n\
+         func Remove(p string) int {\n\tos.Remove(p)\n\tn := 1\n\tn = 2\n\treturn n\n}\n",
+    );
+    ws.write_file(".golangci.yml", "version: \"2\"\n");
+
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    for want in [
+        "lib/std.go:5:6: func helper is unused (unused)",
+        "lib/std.go:9:11: Error return value of `os.Remove` is not checked (errcheck)",
+        "lib/std.go:10:2: ineffectual assignment to n (ineffassign)",
+    ] {
+        assert!(msg.contains(want), "missing {want:?}: {msg}");
+    }
+    Ok(())
+}
+
+/// D13: the gate applies golangci-lint's issue caps to its message only, after
+/// a deterministic sort, and says how many each cap hid. Pass/fail and the
+/// issue count never depend on them.
+#[tokio::test]
+async fn lint_gate_caps_shorten_the_message_only() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    // Five errcheck findings with the same text.
+    ws.write_file(
+        "lib/rm.go",
+        "package lib\n\nimport \"os\"\n\n// Remove removes p.\nfunc Remove(p string) {\n\
+         \tos.Remove(p)\n\tos.Remove(p)\n\tos.Remove(p)\n\tos.Remove(p)\n\tos.Remove(p)\n}\n",
+    );
+    let line = |n: u32| {
+        format!("\nlib/rm.go:{n}:11: Error return value of `os.Remove` is not checked (errcheck)")
+    };
+    let config = |issues: &str| format!("{}issues:\n{issues}", only_linters("errcheck", true));
+
+    // golangci's defaults: max-same-issues 3, max-issues-per-linter 50.
+    ws.write_file(".golangci.yml", &only_linters("errcheck", true));
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with(&format!(
+            "lint found 5 issue(s):{}{}{}\n2 more hidden by max-same-issues: 3",
+            line(7),
+            line(8),
+            line(9)
+        )),
+        "{msg}"
+    );
+
+    ws.write_file(
+        ".golangci.yml",
+        &config("  max-same-issues: 0\n  max-issues-per-linter: 2\n"),
+    );
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with(&format!(
+            "lint found 5 issue(s):{}{}\n3 more hidden by max-issues-per-linter: 2",
+            line(7),
+            line(8)
+        )),
+        "{msg}"
+    );
+
+    // No caps: every finding is shown, and the gate fails as it did capped.
+    ws.write_file(
+        ".golangci.yml",
+        &config("  max-same-issues: 0\n  max-issues-per-linter: 0\n"),
+    );
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    let all: String = (7..=11).map(line).collect();
+    assert!(
+        msg.ends_with(&format!("lint found 5 issue(s):{all}")),
+        "{msg}"
+    );
+    Ok(())
+}
+
 /// A9: musttag checks only the main module's structs, and takes the module
 /// from the analysis pass. Without the module path heph writes into the
 /// unitchecker cfg it falls back to `go list -m`, which the sandbox cannot run.
