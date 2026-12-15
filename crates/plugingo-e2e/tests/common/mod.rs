@@ -413,6 +413,15 @@ pub fn make_workspace_host_under_runner(dir: TempDir, runner: &str) -> anyhow::R
     make_workspace_ordered_runner(dir, true, true, &[], HOST_GO, Some(runner), Govet::Release)
 }
 
+/// [`make_workspace_host_under_runner`], linting with the tree's heph-govet
+/// (see [`make_workspace_tree_govet`]).
+pub fn make_workspace_tree_govet_under_runner(
+    dir: TempDir,
+    runner: &str,
+) -> anyhow::Result<Workspace> {
+    make_workspace_ordered_runner(dir, true, true, &[], HOST_GO, Some(runner), Govet::Tree)
+}
+
 pub fn make_workspace_fs_skip(dir: TempDir, skip: &[&str]) -> anyhow::Result<Workspace> {
     make_workspace_ordered(dir, false, true, skip, HOST_GO)
 }
