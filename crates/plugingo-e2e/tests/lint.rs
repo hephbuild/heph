@@ -123,13 +123,13 @@ async fn lint_exclusion_paths_are_relative_to_the_config() -> anyhow::Result<()>
 
     let analyze = ws.run("//lib:_lint-analyze@v=host").await?;
     let report = lint_report(&analyze);
-    // The report is keyed by analyzer name.
+    // Report v2 is keyed by golangci linter name.
     assert!(
-        !report.contains("\"printf\""),
+        !report.contains("\"govet\""),
         "the config-relative rule excludes govet's finding: {report}"
     );
     assert!(
-        report.contains("\"SA5009\""),
+        report.contains("\"staticcheck\"") && report.contains("SA5009: "),
         "the rule is scoped to govet, so staticcheck's finding stays: {report}"
     );
     Ok(())
@@ -167,8 +167,13 @@ async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
         panic!("the gate fails on the report's finding");
     };
     let msg = format!("{err:#}");
-    // govet's printf and staticcheck's SA5009, as golangci's `standard` reports.
-    assert!(msg.contains("lint found 2 issue(s)"), "{msg}");
+    // govet's printf and staticcheck's SA5009 share a line, and golangci's
+    // `uniq-by-line` keeps the first issue of a line: govet's, as golangci reports.
+    assert!(msg.contains("lint found 1 issue(s)"), "{msg}");
+    assert!(
+        msg.contains("lib/lib.go:6:29: printf: ") && msg.contains("(govet)"),
+        "{msg}"
+    );
 
     ws.write_file(
         "lib/lib.go",
