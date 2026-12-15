@@ -360,6 +360,30 @@ jobs:
             echo "sha256_${name#heph-govet_}=$sha" >> $GITHUB_OUTPUT
           done
 
+      # heph-govet links golangci-lint and is GPL-3.0-only
+      # (tools/heph-govet/README.md): its license, the notices of every module
+      # it links, and the source commit it was built from travel with the
+      # binaries as `heph-govet_LICENSE`, `heph-govet_THIRD_PARTY_NOTICES` and
+      # `heph-govet_SOURCE`. The `dist/heph-govet_*` globs below and in
+      # `manifests` publish them.
+      # A pull request builds its merge commit (`GITHUB_SHA`), so the source
+      # file names the PR's head commit as well.
+      - name: Stage license and notices
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE
+          cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES
+          {
+            echo "heph-govet is licensed under GPL-3.0-only (heph-govet_LICENSE)."
+            echo "These binaries were built from tools/heph-govet at"
+            echo "https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/tools/heph-govet"
+            if [ -n "$PR_HEAD" ]; then
+              echo "(the merge of pull request head $PR_HEAD, $GITHUB_REF)"
+            fi
+          } > dist/heph-govet_SOURCE
+
       # The `manifests` job downloads this artifact and publishes the binaries
       # as `heph-govet_<os>_<arch>` release assets — the URL the go plugin
       # fetches them from (`crates/plugin-go/src/plugingo/govet.rs`). The
