@@ -34,6 +34,7 @@ type unit struct {
 	env        []string          // the environment; nil inherits the test's
 	vetx       map[string]string // import path -> facts file
 	packages   map[string]string // import path -> export data, besides the std closure of the imports
+	nonGo      []string          // the cfg's NonGoFiles, relative to the package's directory
 }
 
 // unitResult is one heph-govet run.
@@ -124,6 +125,10 @@ func writeUnit(t *testing.T, root string, u unit) string {
 	}
 	maps.Copy(files, u.packages)
 
+	var nonGo []string
+	for _, name := range u.nonGo {
+		nonGo = append(nonGo, filepath.Join(pkgDir, name))
+	}
 	cfg := unitchecker.Config{
 		ID:          u.importPath,
 		Compiler:    "gc",
@@ -131,6 +136,7 @@ func writeUnit(t *testing.T, root string, u unit) string {
 		ImportPath:  u.importPath,
 		GoVersion:   unitGoVersion,
 		GoFiles:     goFiles,
+		NonGoFiles:  nonGo,
 		ImportMap:   importMap,
 		PackageFile: files,
 		PackageVetx: u.vetx,

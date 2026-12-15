@@ -1,0 +1,258 @@
+package main
+
+// Spec A1, A2/A16, A4 and D13 rows about the report heph-govet writes, and
+// when it writes none.
+
+import (
+	"bytes"
+	"go/token"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/golangci/golangci-lint/v2/pkg/result"
+)
+
+// linterConfig enables exactly the named linters, plus extra YAML under `linters:`.
+func linterConfig(extra string, linters ...string) *string {
+	return cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [" + strings.Join(linters, ", ") + "]\n" + extra)
+}
+
+// A1: golangci-lint's linter order (GetOptimizedLinters): one metalinter,
+// its linters by name with nolintlint last; typecheck is always there.
+func TestLinterOrderIsGolangcis(t *testing.T) {
+	unit := inProcessUnit(t)
+	lc, err := loadYAML(t, *linterConfig("", "unused", "nolintlint", "whitespace", "govet", "dupl", "errcheck", "gosec"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := newPlan(lc, unit, hephOptions{variant: "plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [][]string
+	for _, g := range p.groups {
+		var names []string
+		for _, l := range g.linters {
+			names = append(names, l.name)
+		}
+		got = append(got, names)
+	}
+	want := [][]string{{"dupl", "errcheck", "gosec", "govet", "typecheck", "unused", "whitespace", "nolintlint"}}
+	if !slices.EqualFunc(got, want, slices.Equal) {
+		t.Fatalf("linter order %q, want %q", got, want)
+	}
+}
+
+// A1: an issue reporter's issue comes before an analyzer's, whatever their
+// names, so on a line both report, uniq_by_line keeps the reporter's:
+// unconvert (a reporter) over ineffassign (an analyzer).
+func TestReportersComeFirstOnALine(t *testing.T) {
+	src := "package p\n\nfunc F(x int) int {\n\ty := x\n\ty = int(y)\n\treturn x\n}\n"
+	lint := func(issues string) []string {
+		r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+			files: map[string]string{"p.go": src}, config: cfgBody(*linterConfig("", "ineffassign", "unconvert") + issues),
+		})
+		var got []string
+		for _, f := range r.mustReport(t).all() {
+			got = append(got, f.Linter+" "+f.Posn)
+		}
+		slices.Sort(got)
+		return got
+	}
+	if got, want := lint("issues:\n  uniq-by-line: false\n"), []string{"ineffassign example.com/p/p.go:5:2", "unconvert example.com/p/p.go:5:9"}; !slices.Equal(got, want) {
+		t.Fatalf("both linters report line 5: got %q, want %q", got, want)
+	}
+	if got, want := lint(""), []string{"unconvert example.com/p/p.go:5:9"}; !slices.Equal(got, want) {
+		t.Fatalf("uniq_by_line keeps the reporter's issue: got %q, want %q", got, want)
+	}
+}
+
+// A1 (the decided reading): an analyzer that fails fails the run, as
+// golangci-lint's does. heph-govet exits 1 and writes no report, so nothing
+// partial is cached. asmdecl fails reading an assembly file that is gone.
+func TestAnalyzerErrorWritesNoReport(t *testing.T) {
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files: map[string]string{"p.go": "package p\n"}, nonGo: []string{"gone_amd64.s"},
+		config: linterConfig("", "govet"),
+	})
+	if r.code != 1 || r.stdout != "" {
+		t.Fatalf("exit %d, stdout %q; want exit 1 and no report\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "asmdecl") {
+		t.Errorf("stderr does not name the failing analyzer:\n%s", r.stderr)
+	}
+}
+
+// A4: a silent-fallback linter's warning logged while it runs fails the run:
+// gomoddirectives cannot run `go list -m` with PATH reset.
+func TestRunWarningFromAFallbackLinterFails(t *testing.T) {
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files: map[string]string{"p.go": "package p\n"}, extra: map[string]string{"go.mod": "module example.com/p\n\ngo 1.24\n"},
+		config: linterConfig("", "gomoddirectives"),
+	})
+	if r.code != 1 || r.stdout != "" {
+		t.Fatalf("exit %d, stdout %q; want exit 1 and no report\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "running gomoddirectives failed") {
+		t.Errorf("stderr does not carry gomoddirectives' warning:\n%s", r.stderr)
+	}
+}
+
+// A4: an Errorf at setup exits 2 naming the linter and the message.
+// A silent fallback's setup Warnf is TestSilentFallbackWarningIsFatal; no
+// other linter of v2.14.0 warns through its context log at setup.
+func TestSetupErrorIsFatal(t *testing.T) {
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p", files: map[string]string{"p.go": "package p\n"},
+		config: linterConfig("  settings:\n    importas:\n      alias:\n        - pkg: \"\"\n          alias: x\n", "importas"),
+	})
+	if r.code != 2 || r.stdout != "" || !strings.Contains(r.stderr, "linter importas: invalid configuration, empty package") {
+		t.Errorf("importas Errorf at setup: exit %d, stdout %q; want exit 2 naming it\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+}
+
+// A4/D22: a warning logged while a linter that is not a silent fallback runs
+// goes to stderr, and the report is written: gosec with an unknown severity.
+func TestRunWarningGoesToStderr(t *testing.T) {
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files:  map[string]string{"p.go": "package p\n\nimport \"os\"\n\nfunc F() error { return os.Chmod(\"f\", 0o777) }\n"},
+		config: linterConfig("  settings:\n    gosec:\n      severity: bogus\n", "gosec"),
+	})
+	if len(r.mustReport(t).all()) == 0 {
+		t.Fatalf("gosec found nothing, so it logged nothing:\n%s", r.stderr)
+	}
+	if !strings.Contains(r.stderr, "heph-govet: gosec: warning: The provided severity") {
+		t.Errorf("gosec's warning is not on stderr:\n%s", r.stderr)
+	}
+}
+
+// A4: settings a linter's analyzers do not have fail setup with
+// golangci-lint's own message (goanalysis linter.go:171).
+func TestUnknownSettingsKeyIsGolangcis(t *testing.T) {
+	src := map[string]string{"p.go": "package p\n"}
+	for _, c := range []struct{ name, settings, want string }{
+		{"key", "printf:\n          nosuch: 1\n", "failed to configure analyzers: failed to configure analyzer printf: analyzer doesn't have setting \"nosuch\""},
+		{"analyzer", "nosuch:\n          x: 1\n", "failed to configure analyzers: settings key \"nosuch\" must be valid analyzer name"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p", files: src,
+				config: linterConfig("  settings:\n    govet:\n      settings:\n        "+c.settings, "govet"),
+			})
+			if r.code != 2 || !strings.Contains(r.stderr, "linter govet: "+c.want) {
+				t.Fatalf("exit %d; want 2 with %q\nstderr:\n%s", r.code, c.want, r.stderr)
+			}
+		})
+	}
+}
+
+// A1: dupl reports at column 0 with a line range; the report keeps both, and
+// the position has no `:0`.
+func TestColumnZeroSurvivesTheReport(t *testing.T) {
+	fn := func(name string) string {
+		return "func " + name + "(xs []int) int {\n\tn := 0\n\tfor _, x := range xs {\n\t\tif x > 2 {\n\t\t\tn += x * 3\n\t\t}\n\t}\n\treturn n\n}\n\n"
+	}
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files:  map[string]string{"p.go": "package p\n\n" + fn("A") + fn("B")},
+		config: linterConfig("  settings:\n    dupl:\n      threshold: 10\n", "dupl"),
+	})
+	got := r.mustReport(t).all()
+	if len(got) != 2 {
+		t.Fatalf("want dupl's two findings, got %+v", got)
+	}
+	for _, f := range got {
+		if f.Column != 0 || f.LineRange == nil || f.Posn != "example.com/p/p.go:"+strconv.Itoa(f.Line) {
+			t.Errorf("finding %+v: want column 0, a line range and posn without a column", f)
+		}
+	}
+}
+
+// A1: an issue on go.mod (gomoddirectives', gomodguard's) passes the kept
+// processors and the report with its file and position.
+func TestGoModPositionSurvivesTheReport(t *testing.T) {
+	unit := inProcessUnit(t)
+	lc, err := loadYAML(t, *linterConfig("", "govet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(unit.GoFiles[0])
+	p, err := newPlan(lc, unit, hephOptions{variant: "plain", root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issues, err := p.process([]*result.Issue{{FromLinter: "gomoddirectives", Text: "local replacement are not allowed: x",
+		Pos: token.Position{Filename: filepath.Join(root, "go.mod"), Line: 5, Column: 2}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := p.writeReport(&out, issues); err != nil {
+		t.Fatal(err)
+	}
+	got := parseReport(t, out.String()).all()
+	if len(got) != 1 || got[0].File != "go.mod" || got[0].Posn != "go.mod:5:2" || got[0].Line != 5 || got[0].Column != 2 {
+		t.Fatalf("go.mod finding %+v, want go.mod:5:2", got)
+	}
+}
+
+// A2/A16: `heph:meta` is written with zero findings, and carries the caps
+// (D13); with -heph-root no path in the report is absolute.
+func TestReportMetaAndPaths(t *testing.T) {
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files: map[string]string{"p.go": cleanSrc}, config: linterConfig("", "govet"),
+	})
+	rep := r.mustReport(t)
+	want := reportMeta{Report: reportVersion, Variant: "plain", RunTests: true, MaxIssuesPerLinter: 50, MaxSameIssues: 3}
+	if len(rep.packages) != 0 || rep.meta != want {
+		t.Fatalf("clean package: meta %+v packages %v; want meta %+v and no package", rep.meta, rep.packages, want)
+	}
+
+	r = lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files: map[string]string{"p.go": messySrc}, config: cfgBody(allConfig),
+	})
+	edits := 0
+	for _, f := range r.mustReport(t).all() {
+		paths := []string{f.Posn, f.File}
+		for _, fix := range f.SuggestedFixes {
+			for _, e := range fix.Edits {
+				paths = append(paths, e.Filename)
+				edits++
+			}
+		}
+		for _, path := range paths {
+			if filepath.IsAbs(path) || strings.Contains(path, r.root) {
+				t.Errorf("%s finding has a path outside the workspace: %q", f.Linter, path)
+			}
+		}
+	}
+	if edits == 0 {
+		t.Fatal("the corpus has no suggested fix: the edit paths went unchecked")
+	}
+}
+
+// D13: the report is uncapped. golangci-lint would show 3 of five identical
+// errcheck findings (max-same-issues) and 2 of them under
+// max-issues-per-linter: 2; the report has all five and carries the caps for
+// the gate's human message.
+func TestReportIsUncapped(t *testing.T) {
+	src := "package p\n\nimport \"os\"\n\nfunc F() {\n" + strings.Repeat("\tos.Remove(\"f\")\n", 5) + "}\n"
+	for _, c := range []struct {
+		issues          string
+		perLinter, same int
+	}{
+		{"", 50, 3},
+		{"issues:\n  max-issues-per-linter: 2\n  max-same-issues: 1\n", 2, 1},
+	} {
+		r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+			files: map[string]string{"p.go": src}, config: cfgBody(*linterConfig("", "errcheck") + c.issues),
+		})
+		rep := r.mustReport(t)
+		if n := len(rep.all()); n != 5 {
+			t.Errorf("caps %d/%d: report has %d findings, want all 5", c.perLinter, c.same, n)
+		}
+		if rep.meta.MaxIssuesPerLinter != c.perLinter || rep.meta.MaxSameIssues != c.same {
+			t.Errorf("meta %+v, want caps %d/%d", rep.meta, c.perLinter, c.same)
+		}
+	}
+}
