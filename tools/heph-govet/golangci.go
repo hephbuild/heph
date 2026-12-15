@@ -67,6 +67,12 @@ var silentFallbackLinters = map[string]bool{
 // sorting) are the gate's (D13); `diff` and `fixer` are refused or heph's own;
 // the rest only shape display. TestKeptProcessorsAreGolangcis pins the list
 // against NewRunner's.
+//
+// `max_per_file_from_linter` is not a display cap: it keeps one finding per
+// file from each formatter linter (gofmt, gofumpt, goimports, gci, golines,
+// swaggo), and T1's "formatters" case shows golangci-lint's findings change
+// without it. A file belongs to one package (a plain unit whose test variant
+// is linted is dropped by the gate, A3), so it runs per package here.
 var keptProcessors = []string{
 	"path_absoluter",
 	"cgo",
@@ -78,6 +84,7 @@ var keptProcessors = []string{
 	"exclusion_rules",
 	"nolint_filter",
 	"uniq_by_line",
+	"max_per_file_from_linter",
 }
 
 // lintLinter is one golangci-lint linter, reached through reflection.
