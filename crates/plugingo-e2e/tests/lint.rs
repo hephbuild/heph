@@ -6,6 +6,7 @@
 mod common;
 
 use common::require_go;
+use hcore::events::CacheOutcomeKind;
 use plugin_go::plugingo;
 
 // These lint with heph-govet built from this tree: they test the driver and the
@@ -694,6 +695,162 @@ provider_state(
     assert!(
         msg.contains("lint found 1 issue(s):\nlib/only_darwin.go:8:60: printf: "),
         "{msg}"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Facts everywhere (D12): every package a linted unit imports, std and
+// third-party included, contributes its facts through a `_lint-facts` target.
+// ---------------------------------------------------------------------------
+
+/// Builds `addr` in one request; every target's cache outcome in that request,
+/// by address.
+async fn cache_outcomes(
+    ws: &htestkit::Workspace,
+    addr: &str,
+) -> anyhow::Result<Vec<(String, CacheOutcomeKind)>> {
+    use heph::engine::event::BuildEventKind;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(false, Some(tx));
+    let parsed = heph::htaddr::parse_addr(addr)?;
+    let result = std::sync::Arc::clone(&ws.engine)
+        .result_addr(
+            std::sync::Arc::clone(&rs),
+            &parsed,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await;
+    drop(result?);
+    let bg = rs.bg_pending();
+    drop(rs);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while bg.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background work never drained"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let BuildEventKind::CacheOutcome { addr, outcome, .. } = ev.kind {
+            out.push((addr, outcome));
+        }
+    }
+    Ok(out)
+}
+
+/// The `_lint-facts` entries of `outcomes`, sorted by address.
+fn lint_facts_outcomes(outcomes: &[(String, CacheOutcomeKind)]) -> Vec<(String, CacheOutcomeKind)> {
+    let mut facts: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.contains(":_lint-facts"))
+        .cloned()
+        .collect();
+    facts.sort_by(|a, b| a.0.cmp(&b.0));
+    facts
+}
+
+/// D12: SA1019 on a deprecated standard function needs `io/ioutil`'s
+/// `deprecated` facts, which only a std `_lint-facts` provides: with the
+/// types-only stub the finding is silently missing. golangci reports it
+/// (`go 1.21` is past the deprecation in 1.16).
+#[tokio::test]
+async fn lint_reports_a_deprecated_std_function_through_std_facts() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport (\n\t\"io\"\n\t\"io/ioutil\"\n)\n\n\
+         func Read(r io.Reader) ([]byte, error) {\n\treturn ioutil.ReadAll(r)\n}\n",
+    );
+
+    let report = lint_report(&*ws.run("//lib:_lint-analyze@v=host").await?);
+    assert!(
+        report.contains("SA1019: ") && report.contains("ioutil.ReadAll"),
+        "staticcheck reports the deprecated std function: {report}"
+    );
+    Ok(())
+}
+
+/// D12: a printf wrapper in a third-party module. `errors.Errorf` forwards its
+/// format to `fmt.Sprintf`, which `printf` records as a fact on the module's
+/// `_lint-facts`; the caller's `%d` fed a string is then a finding, as in
+/// golangci-lint.
+#[tokio::test]
+async fn lint_reports_a_third_party_printf_wrapper_through_its_facts() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "go.mod",
+        "module example.com/with_dep\n\ngo 1.21\n\nrequire github.com/pkg/errors v0.9.1\n",
+    );
+    ws.write_file(
+        "go.sum",
+        "github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=\n\
+         github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=\n",
+    );
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"github.com/pkg/errors\"\n\n\
+         func Fail() error {\n\treturn errors.Errorf(\"%d\", \"x\")\n}\n",
+    );
+
+    let report = lint_report(&*ws.run("//lib:_lint-analyze@v=host").await?);
+    assert!(
+        report.contains("\"govet\"") && report.contains("errors.Errorf format %d has arg"),
+        "printf knows `errors.Errorf` from the module's facts: {report}"
+    );
+    Ok(())
+}
+
+/// A15: no `_lint-facts` key holds the config. A warm second run runs nothing;
+/// after a `.golangci.yml` edit the analyses re-run and every `_lint-facts`
+/// is still a cache hit.
+#[tokio::test]
+async fn lint_facts_are_cache_hits_across_a_config_edit() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let target = "//cmd:_lint-analyze@v=host";
+
+    let cold = cache_outcomes(&ws, target).await?;
+    let cold_facts = lint_facts_outcomes(&cold);
+    assert!(
+        cold_facts
+            .iter()
+            .any(|(a, _)| a.contains("@heph/go/std/fmt:_lint-facts")),
+        "cmd imports fmt, whose facts come from its `_lint-facts`: {cold:#?}"
+    );
+
+    let warm = cache_outcomes(&ws, target).await?;
+    assert!(
+        warm.iter().all(|(_, o)| *o == CacheOutcomeKind::LocalHit),
+        "a warm second run runs nothing: {warm:#?}"
+    );
+
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: standard\n  enable: [misspell]\n",
+    );
+    let edited = cache_outcomes(&ws, target).await?;
+    let want = heph::htaddr::parse_addr(target)?.format();
+    assert!(
+        edited
+            .iter()
+            .any(|(a, o)| *a == want && *o == CacheOutcomeKind::Miss),
+        "the config edit re-runs the analysis: {edited:#?}"
+    );
+    let facts = lint_facts_outcomes(&edited);
+    assert_eq!(
+        facts.iter().map(|(a, _)| a).collect::<Vec<_>>(),
+        cold_facts.iter().map(|(a, _)| a).collect::<Vec<_>>(),
+        "the same `_lint-facts` feed the analysis"
+    );
+    assert!(
+        facts.iter().all(|(_, o)| *o == CacheOutcomeKind::LocalHit),
+        "the config is not a `_lint-facts` input: {facts:#?}"
     );
     Ok(())
 }
