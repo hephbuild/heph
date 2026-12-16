@@ -1366,6 +1366,142 @@ are the `aws` plugin's claims, for example, `oci.docker` claims each
 registry it lists and `gh.git` each host; nothing in the host or in `auth`
 knows them.
 
+### Sources that sign in themselves
+
+A plugin may register a source kind that keeps per-user state and drives its
+own sign-in, where an `exec` source can only name `login` argvs. A vendor
+function declares it with a dotted kind:
+
+```python
+{"kind": "<plugin>.<name>", "config": {...}, "tools": ["//tools:cli"], "present": ...}
+```
+
+A dotted `kind` is always a component source: no builtin kind will ever
+contain a dot. An unregistered component is refused when the credential is
+parsed, as an unknown material kind is. `config` is the plugin's and opaque to
+core; it is keyed with every map's keys sorted, at every depth, by an explicit
+walk, so no `serde_json` feature a dependency turns on can re-key it. A
+deferred reference anywhere in it is refused. `tools` are staged and resolved
+as an `exec` source's are.
+
+**The seam** (`hplugin::credential::source`): the source returns a `SignIn`
+from `CredentialSource::sign_in`. Its `decl(config)` runs at parse, from the
+config alone, and names the parts the state is keyed by (`SignInDecl.state`)
+and the host variables its commands may see (`pass_env`, below). Its
+`login(ctx, config, req)` runs only under `heph auth login`, with a
+`LoginContext`: `run_interactive` (a command with the terminal handed over,
+which returns how it exited) and `choose` (a choice among options, answered by
+the host's policy). Every context, a build's included, offers `state_dir`,
+`state_read`, `state_write`, `state_remove` and `choice` (the stored answer
+only). `run_interactive` and `choose` answer a typed refusal to any caller but
+a login, so a build can never reach a prompt. A refusal the host makes (a
+choice it cannot ask, a path it refuses) ends the plugin's call with that
+typed error: a source cannot catch it and fail later under its name. Across
+a cdylib these are source ids 4–5 and context ids 6–12 (see "ABI").
+
+**State.** Each signing-in declaration has a directory under the user's heph
+home, `~/.heph/auth-state/<digest>/` (0700), where the digest covers a
+state-format version, the component and the declared parts. Nothing a BUILD
+file writes becomes a path component. It is per user and shared by every
+checkout and workspace: one sign-in serves them all, and one logout signs out
+of all of them. An unset `HOME` fails the source, naming it. The plugin reads
+and writes it only through the host: paths are `/`-separated parts of
+`[A-Za-z0-9._-]`, never `.`/`..`, never a link below the directory, at most
+1 MiB a file, written atomically at 0600. `meta.json`, `choices.json` and
+`generation` are the host's (each with a `"format"`; a format heph does not
+know is refused, never read as empty), and `tmp/` is the source's scratch,
+which the host empties before and after every login, however it ends.
+
+**The generation.** A random value the host keeps beside the state. Login
+replaces it under the state's lock before its first change and again however
+it ends: signed in, failed or cancelled. A build reads it once per
+credential per run, before the material store and before the source runs,
+and the store's key for a signing-in source covers it, beside the keys of
+the credentials it was derived under. So material, derived credentials
+included, minted before a re-login or a logout, or by another run while a
+login was under way (from the state as it was), is never served after that
+login or logout ends, and a login landing mid-run cannot give two consumers
+of one run two keys. One accepted exemption: a login process killed outright
+(SIGKILL, a crash) runs nothing on its way out, so the generation it set
+before calling the source stays current until the next login, and material
+another run minted under it during the login can be served until it expires.
+`heph auth login --force` (or `heph auth logout`) ends it. No `generation` means signed out: the build
+fails with `heph auth login <addr>` before any store lookup, whatever else
+the directory holds, and the next login empties it first. No other source's
+key moves. Nothing about the state, the generation or a choice reaches a
+target's cache key, def hash, environment or argv: a target whose output
+depends on the identity says `cache = False`, as for every credential.
+
+**Commands.** A source's commands run with the acquire allowlist, then the
+variables its `SignInDecl.pass_env` names, as set on the host (transport
+settings such as a proxy or a CA bundle, never identity, and in no key:
+material acquired with them is stored and served whatever they are the next
+time, so a variable that selects an identity must never be named there),
+then the source's own `env`. A login adds the display variables (`DISPLAY`,
+`WAYLAND_DISPLAY`, `BROWSER`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
+`XDG_DATA_DIRS`, `XDG_CURRENT_DESKTOP`, and `XDG_CONFIG_HOME`/`XDG_DATA_HOME`
+defaulted to the real home's), so a browser still opens when the source points
+`HOME` at its state; its cwd is the state directory. Nothing else of the
+user's environment reaches it: a stray variable that selects an account in the
+vendor's CLI would sign in to the wrong one.
+
+**Choices.** A source that needs one asks `choose({id, scope, subject,
+options, hint})`. The host answers, in order: the variable
+`HEPH_<PLUGIN>_<ID>_<SCOPE>` (uppercased; read only by `heph auth login`,
+never by a build), the stored answer (skipped by `--rechoose`; dropped, with a
+notice, once it is no longer offered), the only option (printed, not asked),
+a prompt when stdin and stderr are terminals, and otherwise a typed refusal
+that names the options and the variable. `id` and `scope` contain no `_` and
+`scope` is lowercase, so no two choices share a variable, and the plugin name
+`resource` is refused so none aliases `HEPH_RESOURCE_<pool>`. A variable's
+value must equal an option byte for byte. Every answer is stored with where it
+came from, so a CI job or an agent sets the variable once. Options are printed
+with control characters escaped, so a list a server sent cannot drive the
+terminal. A source's explicit config (`role = …`) wins over all of it, and no
+choice is asked.
+
+**`heph auth login`** takes the state's lock (waiting, and saying so, for
+another sign-in to the same state), re-checks the source unless a flag asks
+otherwise, and calls `login` with `reauth` (`--force`) and `rechoose`
+(`--force` or `--rechoose <addr>`). If the re-check ran the source's own
+command and it failed, `reauth` is set too: the session the source would
+trust because it looks fresh is what failed (a token revoked at the portal).
+A probe's skip, such as a choice not made yet, leaves it off. Several credentials sharing one state sign
+in once per invocation: under `--force`, only the first login of each state
+re-authenticates, and each still makes its own choices. `--rechoose` on a
+source whose sign-in only runs commands changes nothing, and says so. It
+prints the report:
+
+```
+//auth:aws: signed in to account 123456789012 at https://acme.awsapps.com/start, role Developer (stored; change with heph auth login --rechoose //auth:aws), token refreshes until the session ends; state ~/.heph/auth-state/3f2a…
+```
+
+`heph auth status` prints the same line under the credential's row, and a row
+that needs a sign-in names the probe's reason (`not signed in; run: heph auth
+login //auth:aws`). The source's interactive command (a device-code prompt)
+writes to stderr, never stdout, so `--json` stdout stays the document; a
+terminal is held as the TUI pause for input (the command owns the keys and
+Ctrl-C; a Ctrl-C that ends it cancels the login, exit 130), a choice as the
+pause for output (heph reads the answer, and Ctrl-C
+cancels the login: exit 130). A choice with no terminal to ask is reported
+and the remaining credentials are still signed in (unless `--fail-fast`);
+the command then exits 1. A build that finds the source signed out, or its
+session ended, fails with the usual `heph auth login` hint; it never prompts.
+
+**`heph auth logout`** clears the material store, then each state directory:
+it takes the state's lock, renames the directory away atomically, and deletes
+it. A login in progress finishes first. A symlinked `~/.heph/auth-state` is
+refused, by login and logout alike, with an error naming the link and its
+target: heph keeps the state only in a real directory, so that logout removes
+everything login wrote. The states are per user, so this signs you out in
+every checkout, and the command says so when it removed any. `--json` always carries `state`, the
+root, even when nothing was there.
+
+A running heph (a long build, a watch, the editor) keeps material it already
+holds after a logout or a re-login until that material expires. On a reused
+self-hosted runner, the state and a stored choice outlive the job:
+`heph auth logout` at the end of the job is the reset.
+
 ### What to list in `plugins:`
 
 Everything under `heph.auth.*` is the builtin `auth` plugin's and needs no
@@ -2573,10 +2709,10 @@ restores reproducibility, not access control.
 
 | Command | Does |
 |---|---|
-| `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin}` per credential (`expires_at`, `login` and `needs_plugin` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
+| `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin, reason, sign_in}` per credential (`expires_at`, `login`, `needs_plugin`, `reason` and `sign_in` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. `reason`, on `needs_sign_in`: why the source does not apply, as its probe said. `sign_in`, for a source that signs in itself and is signed in: `{subject, selections, session_expires, refreshable, state}`, its last sign-in's report; `selections` is `[{id, value, from}]` with `from` one of `declared`, `env`, `stored`, `only`, `prompt`; `session_expires` (RFC 3339) absent when the source cannot tell; `state` the state's directory. |
 | `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches, refresh, expiry}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), one per remote cache naming the credential (see "Remote caches"), and the refresh-ahead prediction from material already held (absent when nothing holds it; see "Predicting it" under "Refresh ahead"); it exits 0 when nothing applies. |
-| `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails or hands back material a run would not be handed (already expired, or inside its skew margin: the run's `CredentialLapsed`, see "Where it enters a run") — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire, and a CLI that exits 0 with its cached token, expired, by the check. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material, and what was derived under it (see "Caching acquired material"). Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
-| `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
+| `heph auth login [addr] [--force \| --rechoose]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails or hands back material a run would not be handed (already expired, or inside its skew margin: the run's `CredentialLapsed`, see "Where it enters a run") — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire, and a CLI that exits 0 with its cached token, expired, by the check. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. A source that signs in itself is signed in through the engine (see "Sources that sign in themselves"), once per state under `--force`, and prints its report. `--force` runs the chosen source's login regardless and forgets the credential's cached material, and what was derived under it (see "Caching acquired material"). `--rechoose` (with an address) makes a source's choices again without a new sign-in. Never requires a terminal. `--json` is an array, one `{addr, source, outcome, ran, sign_in, choice_unavailable}` per sign-in in the order they ran: `outcome` is `ran` (the source's commands ran; `ran` lists each argv), `signed_in` (`sign_in` as in `status`), `applies` (re-checked under its lock, another sign-in had landed) or `choice_unavailable` (`choice_unavailable` is `{addr, subject, id, options, var, hint}`: the choice, its options, and the variable that answers it); `[]` when nothing needed signing in to. With the document on stdout, every line for a human and a sign-in command's own stdout go to stderr. Exits 0 when every sign-in succeeded, 1 on a failure or a choice heph could not ask (the list is still closed when every credential was tried), and 130 when cancelled (Ctrl-C at a prompt included). |
+| `heph auth logout` | clears the disk tier, then signs out of every source that signs in itself (each state under its lock; per user, so every checkout). `--json` is `{cleared, state}`: the store's directory and the root of the sign-in states, always present. |
 | `heph __auth-helper <presenter>` | hidden. Forwards the calling tool's operation and stdin to the run, and prints the named presenter's answer, in whichever credential-helper protocol that presenter speaks; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
 
 **A build never signs anyone in.** It fails with the exact command to run, and a
@@ -2804,6 +2940,14 @@ check and the claims it makes), and its declaration the kinds it defines, the
 content selectors, env prefixes and names it reserves, `uniform_claims` and
 `env_claim`; all are JSON with defaults, so a presenter that declares none
 reads as declaring nothing and checking nothing.
+
+Within 0.26.0 (never released apart; the conditions are in
+`ABI_VERSIONING.md`), a source may sign in itself: source ids 4
+(`SOURCE_SIGN_IN`, at parse) and 5 (`SOURCE_LOGIN`), and context ids 6–12
+(the state directory, read, write, remove, the stored choice, the terminal
+and a choice). A plugin answers id 4 `None` unless its source signs in, and
+an error there is the declaration's: the host never reads one as "no
+sign-in".
 
 `example/credential/` is a worked package: a two-source chain, a credential whose
 source is a target, and a build step that leaks its own token so the redaction is
