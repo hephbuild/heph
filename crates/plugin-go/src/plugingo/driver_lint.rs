@@ -909,10 +909,20 @@ fn parse_report(json: &[u8]) -> anyhow::Result<LintReport> {
 }
 
 fn ensure_relative(path: &str) -> anyhow::Result<()> {
+    let path_ref = std::path::Path::new(path);
     anyhow::ensure!(
-        !std::path::Path::new(path).is_absolute(),
+        !path_ref.is_absolute(),
         "the lint report names an absolute path, {path}: heph-govet writes every path \
          relative to the workspace (-heph-root), so {REPORT_MISMATCH}"
+    );
+    // heph-govet fails the analysis on a finding outside the workspace (D29),
+    // so a `..` here would only have the fixer write outside it.
+    anyhow::ensure!(
+        !path_ref
+            .components()
+            .any(|c| c == std::path::Component::ParentDir),
+        "the lint report names a path outside the workspace, {path}: heph-govet writes \
+         every path inside the workspace (-heph-root), so {REPORT_MISMATCH}"
     );
     Ok(())
 }
@@ -2256,6 +2266,32 @@ mod tests {
         let ok =
             report_of(serde_json::json!({"m": {"gosec": [finding("gosec", "m/a.go", 1, "x")]}}));
         assert!(parse_report(&ok).is_ok());
+    }
+
+    /// D29: a `..` path leaves the workspace, so it is refused wherever a path
+    /// is, as an absolute one is; a `..` inside a name is not a component.
+    #[test]
+    fn report_with_a_parent_dir_path_is_refused() {
+        let at = |file: &str, posn: &str, edit: &str| {
+            let mut f = finding("gosec", file, 1, "x");
+            f["posn"] = serde_json::json!(posn);
+            f["suggested_fixes"] = serde_json::json!([{"edits": [
+                {"filename": edit, "start": 0, "end": 1, "new": ""}]}]);
+            report_of(serde_json::json!({"m": {"gosec": [f]}}))
+        };
+        for (file, posn, edit, bad) in [
+            ("../o/a.go", "m/a.go:1:1", "m/a.go", "../o/a.go"),
+            ("m/a.go", "m/../../a.go:1:1", "m/a.go", "m/../../a.go:1:1"),
+            ("m/a.go", "m/a.go:1:1", "m/../../a.go", "m/../../a.go"),
+        ] {
+            let err = parse_report(&at(file, posn, edit)).expect_err("a `..` path must be refused");
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("outside the workspace") && err.contains(bad),
+                "{err}"
+            );
+        }
+        assert!(parse_report(&at("m/a..b.go", "m/a..b.go:1:1", "m/a..b.go")).is_ok());
     }
 
     /// T9 (D13): the default caps (50 per linter, 3 of one message) and an
