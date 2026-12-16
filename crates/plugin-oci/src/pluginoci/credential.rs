@@ -5,14 +5,18 @@
 //! "registries": [...]}` (or `heph.auth.docker(...)`); the rest of that dict is
 //! this presenter's config, which it checks itself. A workspace that does not
 //! configure the `oci` plugin is refused at parse, naming the component.
+//!
+//! A token-only source (`bearer`) needs the helper's `username`, the name the
+//! registry takes the token under: without it the kind check refuses the
+//! source at parse (the presenter's `requires`).
 
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_fields, is_write, json_line, no_deferred, path_string,
     require, strings,
 };
 use hplugin::credential::{
-    CheckRequest, Claim, CredentialPresenter, HelperFieldType, PresentRequest, PresenterDecl,
-    Rendered, RespondRequest, UnmatchedRequest,
+    AcceptedField, CheckRequest, Claim, CredentialPresenter, HelperFieldType, PresentRequest,
+    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -45,7 +49,19 @@ const COMPONENT: &str = "oci.docker";
 #[serde(default, deny_unknown_fields)]
 struct DockerConfig {
     registries: Vec<String>,
+    /// The `Username` answered for material that holds a token but no
+    /// username of its own. A registry takes a bearer token as the password
+    /// of basic auth under a username of its own convention
+    /// (`oauth2accesstoken` for Artifact Registry, `AWS` for ECR, any name
+    /// for ghcr.io), which no token source knows.
+    username: Option<String>,
 }
+
+/// The `requires` hint for material with no username: what to set instead.
+const USERNAME_HINT: &str = "A registry takes a token as the password of basic auth, under a \
+     username of its own convention: pass it as `username = \"…\"` to `heph.auth.docker` (the \
+     helper's `username`), e.g. `oauth2accesstoken` for Artifact Registry, `x-access-token` for \
+     ghcr.io, `AWS` for ECR";
 
 /// The Docker credential-helper protocol, via a `docker-credential-heph` shim
 /// and a generated `DOCKER_CONFIG` directory.
@@ -82,9 +98,29 @@ impl CredentialPresenter for Docker {
             responds: true,
             reads_request: true,
             owned_names: strings(&[DOCKER_SUBDIR]),
-            helper_fields: helper_fields(&[("registries", HelperFieldType::Strings)]),
+            helper_fields: helper_fields(&[
+                ("registries", HelperFieldType::Strings),
+                ("username", HelperFieldType::String),
+            ]),
             ..PresenterDecl::default()
         }
+    }
+
+    /// The material's own `username` wins; a configured `username` stands in
+    /// for one the material lacks. Without it, the material must carry one:
+    /// a bare token is refused at parse (or at acquire, for a source whose
+    /// yield is known only then), never answered under a made-up name.
+    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        let cfg: DockerConfig = decode_config(COMPONENT, config)?;
+        let username = accepts("username", USERNAME, cfg.username.is_none());
+        Ok(vec![
+            accepts("secret", DOCKER_SECRET, true),
+            if cfg.username.is_none() {
+                username.with_hint(USERNAME_HINT)
+            } else {
+                username
+            },
+        ])
     }
 
     /// A credHelpers map with no registry authenticates nothing.
@@ -95,6 +131,12 @@ impl CredentialPresenter for Docker {
             anyhow::bail!(
                 "the docker credential helper needs at least one entry in `registries` — a \
                  credHelpers map with no entries authenticates nothing"
+            );
+        }
+        if cfg.username.as_deref().is_some_and(|u| u.trim().is_empty()) {
+            anyhow::bail!(
+                "the docker credential helper's `username` is empty — a registry refuses basic \
+                 auth without one; leave it unset to use the material's own"
             );
         }
         Ok(Vec::new())
@@ -122,9 +164,10 @@ impl CredentialPresenter for Docker {
     }
 
     /// The bare registry URL arrives on stdin; the answer is three keys.
-    /// `Username` is the literal `<token>` when the secret is an identity token
-    /// rather than a password — that convention is what makes a registry accept
-    /// a bearer token through a protocol that only speaks username/password.
+    /// `Username` is the material's own, else the configured `username`
+    /// (which [`requires`](Self::requires) holds a token-only source to);
+    /// material with neither is refused, never answered under a made-up name.
+    /// The docker CLI's identity-token convention is `username = "<token>"`.
     ///
     /// The protocol carries no expiry field, so the tool re-asks only on its
     /// next registry interaction.
@@ -133,8 +176,10 @@ impl CredentialPresenter for Docker {
             return Ok(Vec::new());
         }
         let server = req.stdin.trim();
+        let mut configured = None;
         if let Some(cfg) = &req.config {
             let cfg: DockerConfig = decode_config(COMPONENT, cfg)?;
+            configured = cfg.username;
             let asked = registry_key(server);
             let hit = !asked.is_empty()
                 && cfg
@@ -151,7 +196,9 @@ impl CredentialPresenter for Docker {
         }
         let m = &req.material;
         let secret = require(m, DOCKER_SECRET, "token")?;
-        let username = m.field(USERNAME).unwrap_or("<token>");
+        let Some(username) = m.field(USERNAME).or(configured.as_deref()) else {
+            anyhow::bail!("the credential's material has a token but no username. {USERNAME_HINT}");
+        };
         let doc = serde_json::json!({
             "ServerURL": server,
             "Username": username,

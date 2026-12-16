@@ -137,6 +137,23 @@ pub struct AcceptedField {
     pub name: String,
     pub spellings: Vec<String>,
     pub required: bool,
+    /// What the declaration can do instead of yielding this field, when a
+    /// source does not: the kind check's refusal ([`KindMismatch`]) ends with
+    /// it. Typically a presenter setting that supplies the field. Absent on
+    /// the wire when unset, so a plugin that predates it still decodes.
+    ///
+    /// [`KindMismatch`]: source::KindMismatch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl AcceptedField {
+    /// The same field, with `hint` for a source that does not yield it.
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
 }
 
 /// What a presenter may produce, declared once and checked by the host on

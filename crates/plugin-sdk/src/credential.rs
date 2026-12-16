@@ -317,6 +317,7 @@ mod tests {
                     name: "token".to_owned(),
                     spellings: vec!["token".to_owned(), "TOKEN".to_owned()],
                     required: true,
+                    hint: None,
                 }],
                 responds: true,
                 reads_request: true,
@@ -357,6 +358,8 @@ mod tests {
                     name: f.to_owned(),
                     spellings: vec![f.to_owned()],
                     required: f != "optional",
+                    // The hint crosses the seam with the field.
+                    hint: (f == "optional").then(|| "or set `optional`".to_owned()),
                 })
                 .collect())
         }

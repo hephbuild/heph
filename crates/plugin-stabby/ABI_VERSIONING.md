@@ -264,7 +264,10 @@ skipped in silence.
   presenter takes, each `{"name", "ty"}` with `ty` one of `"string"`,
   `"bool"`, `"int"`, `"strings"` or `{"one_of": [...]}` (a serde default:
   absent is none), from which the host types a presentation's `helper`.
-  And `ParamType` gains `named` (7, a string beside `kind`): a type the
+  An `accepts` entry (an `AcceptedField`, also `PRESENTER_REQUIRES`'
+  answer) may carry a `hint` (a serde default, absent when unset): what the
+  declaration can set instead of yielding the field, which ends the kind
+  check's refusal. And `ParamType` gains `named` (7, a string beside `kind`): a type the
   host defines by name once every plugin has registered (a presentation's
   `helper` is `credential.helper`), standing for `kind` until then; a peer
   that skips it reads `kind`, the same fallback. Source methods `SOURCE_YIELDS` (1,

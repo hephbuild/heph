@@ -128,6 +128,16 @@ fn kind_matching() {
             "a raw file (value) to docker",
             vec![call("file", vec![s("~/.svc/token")], &[])],
             call("docker", vec![list(&["ghcr.io"])], &[]),
+            Refused(1, "file(~/.svc/token)", vec!["username"]),
+        ),
+        (
+            "a raw file (value) to docker, under a configured username",
+            vec![call("file", vec![s("~/.svc/token")], &[])],
+            call(
+                "docker",
+                vec![list(&["ghcr.io"])],
+                &[("username", s("x-access-token"))],
+            ),
             Accepted,
         ),
         ("oidc to kubernetes", vec![oidc()], kubernetes, Accepted),
@@ -152,10 +162,16 @@ fn kind_matching() {
             Accepted,
         ),
         (
+            "username and password to docker",
+            vec![exec_fields(&["username", "password"])],
+            call("docker", vec![list(&["ghcr.io"])], &[]),
+            Accepted,
+        ),
+        (
             "token and password to docker",
             vec![exec_fields(&["token", "password"])],
             call("docker", vec![list(&["ghcr.io"])], &[]),
-            Accepted,
+            Refused(1, "exec(sh)", vec!["username"]),
         ),
         (
             "${Token} against token",
@@ -243,4 +259,43 @@ fn a_kind_refusal_names_what_was_yielded_and_what_is_accepted() {
     ] {
         assert!(text.contains(want), "{want}: {text}");
     }
+}
+
+/// A bearer token presented through `oci.docker` with no `username` is
+/// refused at parse, not when the registry answers: the presenter accepts
+/// only `basic` then, and the refusal ends with its hint naming the setting.
+/// With `username`, the same source accepts `bearer` too.
+#[test]
+fn a_bearer_token_to_docker_needs_a_username() {
+    let (engine, _dir) = test_engine();
+    let token = || vec![call("env", vec![list(&["TOKEN"])], &[])];
+    let e = check(
+        &engine,
+        token(),
+        call("docker", vec![list(&["ghcr.io"])], &[]),
+    )
+    .expect_err("refused");
+    let k = e.downcast_ref::<KindMismatch>().expect("a KindMismatch");
+    assert_eq!(k.presenter, "oci.docker");
+    assert_eq!(k.accepted, ["basic"]);
+    let text = e.to_string();
+    for want in [
+        "yields bearer",
+        "`username`",
+        "username = \"…\"",
+        "oauth2accesstoken",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+
+    check(
+        &engine,
+        token(),
+        call(
+            "docker",
+            vec![list(&["ghcr.io"])],
+            &[("username", s("oauth2accesstoken"))],
+        ),
+    )
+    .expect("a bearer token, under the configured username");
 }

@@ -671,24 +671,35 @@ pub fn definitions() -> Vec<PluginFnDef> {
         present_def(
             "docker",
             vec![Param::required("registries", strs())],
-            vec![],
+            vec![Param::optional(
+                "username",
+                ParamType::String,
+                Value::Null(),
+            )],
             "Present the credential through the **Docker credential-helper** protocol: \
              heph writes a `DOCKER_CONFIG` directory whose `credHelpers` names each \
              registry, and prepends the directory holding a `docker-credential-heph` \
              shim to `PATH`. This is the only presentation that touches `PATH`, because \
-             Docker resolves a helper by executable name.",
+             Docker resolves a helper by executable name. `username` is the name a \
+             token-only credential is answered under, the registry's own convention; \
+             without it the material must hold its own, and a token-only source is \
+             refused at parse.",
             |args| {
                 let registries = positional_strings(args, "docker", "`registries`")?;
-                Ok(map(vec![(
-                    "helper",
-                    map(vec![
-                        ("presenter", s("oci.docker")),
-                        (
-                            "registries",
-                            Value::List(registries.into_iter().map(Value::String).collect()),
-                        ),
-                    ]),
-                )]))
+                let mut helper = vec![
+                    ("presenter", s("oci.docker")),
+                    (
+                        "registries",
+                        Value::List(registries.into_iter().map(Value::String).collect()),
+                    ),
+                ];
+                // Only when set: a declaration without it keeps its
+                // resolution key. The signature holds it to a string; the
+                // presenter's check refuses an empty one.
+                if let Some(v @ Value::String(_)) = args.named.get("username") {
+                    helper.push(("username", v.clone()));
+                }
+                Ok(map(vec![("helper", map(helper))]))
             },
         ),
         present_def(
@@ -1103,6 +1114,11 @@ mod tests {
             ),
             ("github", vec![], vec![]),
             ("docker", vec![list(&["ghcr.io"])], vec![]),
+            (
+                "docker",
+                vec![list(&["ghcr.io"])],
+                vec![("username", s("x-access-token"))],
+            ),
             ("git", vec![list(&["git.corp.example"])], vec![]),
             ("netrc", vec![list(&["artifacts.corp"])], vec![]),
         ];
@@ -1114,6 +1130,32 @@ mod tests {
                 "{name} returns {v:?}, outside its declared type"
             );
         }
+    }
+
+    /// `username` reaches the helper only when passed, so a declaration
+    /// without it keeps the helper dict, and the resolution key, it had.
+    #[test]
+    fn docker_sets_username_only_when_passed() {
+        let helper = |named: &[(&str, Value)]| {
+            let v = call("docker", vec![list(&["ghcr.io"])], named).expect("call");
+            let Value::Map(m) = v else {
+                panic!("a presentation is a dict")
+            };
+            let Some(Value::Map(h)) = m.get("helper").cloned() else {
+                panic!("a docker presentation is a helper dict")
+            };
+            h
+        };
+        let bare = helper(&[]);
+        assert_eq!(
+            bare.keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["presenter", "registries"].into()
+        );
+        assert_eq!(helper(&[("username", Value::Null())]), bare);
+        let named = helper(&[("username", s("oauth2accesstoken"))]);
+        assert_eq!(named.get("username"), Some(&s("oauth2accesstoken")));
     }
 
     #[test]

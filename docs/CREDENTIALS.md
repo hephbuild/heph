@@ -339,6 +339,14 @@ credential //auth:gh: source 1 (env(GITHUB_TOKEN)) yields no single kind (fields
 but `gh.git` needs `password` (spelled token or password or value); it accepts basic, bearer
 ```
 
+What a presenter reads can depend on its config, and so can the kinds it
+accepts: `oci.docker` reads a `username` from the material unless the
+presentation sets one (see "Registry drivers"), so a token-only source
+fits it only with `username`. A field a presenter could take from its config
+carries a hint, and the refusal ends with it (`… it accepts basic. A registry
+takes a token as the password of basic auth, under a username of its own
+convention: pass it as `username = "…"` …`).
+
 This is a **hard break**: a declaration whose fallback source never matched its
 presenter used to work wherever an earlier source won, and now fails
 everywhere. Fix the source (a field map that names what the presenter reads) or
@@ -637,7 +645,7 @@ so each presenter has a pinned conformance test.
 |---|---|---|
 | `aws` | one config file per target, one section per AWS credential (`[default]`, or `[profile <name>]` with `profile`) naming the helper as its `credential_process`, plus `AWS_CONFIG_FILE`. With `role`, the section is a web identity instead and nothing calls back | JSON on stdout: `Version` (must be 1), `AccessKeyId`, `SecretAccessKey`, `SessionToken`, RFC 3339 `Expiration` |
 | `gcp` | an `external_account` file whose `credential_source.executable` names the helper, plus `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1` | JSON on stdout: `version`, `success`, `token_type`, the token, `expiration_time` |
-| `oci.docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at a `docker-credential-heph` shim | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = `<token>` for an identity token |
+| `oci.docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at a `docker-credential-heph` shim | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = the material's own, else the helper's `username` |
 | `gh.git` | `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, so no gitconfig is written and the developer's own is never touched | `key=value` lines terminated by a blank line, including `password_expiry_utc` |
 | `k8s.kubernetes` | heph writes no document: the author templates the kubeconfig and places the argv with `${helper:command}` and `${helper:args}` | the client-go `ExecCredential` object |
 
@@ -948,11 +956,26 @@ consumer.
 The answer is sent as basic auth, which is how a registry takes a token: as the
 password, under a username the registry chooses. ghcr.io and GitLab accept any
 name, Google Artifact Registry wants `oauth2accesstoken`, ECR wants `AWS`, and
-Docker Hub wants your account name. **Material with no `username` is refused.**
-The helper answers it with the docker CLI's `<token>` marker, which means an
-OAuth refresh token to exchange. Sent as-is, it would be a raw bearer token that
+Docker Hub wants your account name. A token source cannot know that name, so
+the presentation supplies it: `heph.auth.docker(registries, username = None)`.
+The material's own `username` wins, since it is the identity's; `username`
+stands in for one the material lacks:
+
+```python
+# Artifact Registry: a gcloud access token, under `oauth2accesstoken`.
+present = heph.auth.docker(["europe-docker.pkg.dev"], username = "oauth2accesstoken")
+# ghcr.io: a GitHub token, under any name.
+present = heph.auth.docker(["ghcr.io"], username = "x-access-token")
+```
+
+**Without `username`, the presentation accepts only `basic` material** (a
+`username` and a password or token), so a token-only (`bearer`) source is
+refused at parse by the kind check, and the refusal says to pass `username`.
+A source whose yield is known only at acquire is refused there, before
+anything is presented. The docker CLI's `<token>` marker (an OAuth refresh
+token to exchange) is never answered implicitly: sent as-is, a bearer token
 skips the registry's token exchange, which registries reject for a personal
-access token. The error names the missing field.
+access token. Ask for it with `username = "<token>"`.
 
 The declared path always authenticates with basic auth. `ambient_credentials`
 turns a Docker `identitytoken` into a bearer token, as the ambient lookup always
