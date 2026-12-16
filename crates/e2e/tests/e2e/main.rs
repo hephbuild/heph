@@ -35,6 +35,7 @@ mod codegen_keep_import;
 mod core_resource;
 mod credential_claims;
 mod credential_errors;
+mod credential_helper_type;
 mod credential_kinds;
 mod credential_presenter;
 mod credential_refresh;

@@ -18,6 +18,7 @@ pub mod kit;
 pub mod source;
 
 use anyhow::Context as _;
+use hcore::htvalue::signature::{ParamType, StructField};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -200,6 +201,126 @@ pub struct PresenterDecl {
     /// counts as presenting through it.
     #[serde(default)]
     pub env_claim: Option<EnvClaim>,
+    /// The settings a helper naming it takes beside its
+    /// [`presenter`](HELPER_PRESENTER_KEY) key, each with its type. The host
+    /// types a presentation's `helper` from every registered presenter's
+    /// ([`helper_union`]), so a BUILD file and the editor check each key and
+    /// value before the presenter is called. Empty: a helper naming it takes
+    /// no setting. Its [`check`](CredentialPresenter::check) stays the
+    /// authority on what a config means.
+    #[serde(default)]
+    pub helper_fields: Vec<HelperField>,
+}
+
+/// One setting a helper naming a presenter takes
+/// ([`PresenterDecl::helper_fields`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperField {
+    pub name: String,
+    pub ty: HelperFieldType,
+}
+
+impl HelperField {
+    pub fn new(name: impl Into<String>, ty: HelperFieldType) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+        }
+    }
+}
+
+/// The type of a [`HelperField`]'s value: the shapes a presenter's config is
+/// decoded from. Serialized as `"string"`, `"bool"`, `"int"`, `"strings"` or
+/// `{"one_of": [...]}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperFieldType {
+    String,
+    Bool,
+    Int,
+    /// A list of strings.
+    Strings,
+    /// One of these strings.
+    OneOf(Vec<String>),
+}
+
+impl HelperFieldType {
+    /// The signature type of a value of this type.
+    pub fn param_type(&self) -> ParamType {
+        match self {
+            Self::String => ParamType::String,
+            Self::Bool => ParamType::Bool,
+            Self::Int => ParamType::Int,
+            Self::Strings => ParamType::list(ParamType::String),
+            Self::OneOf(values) => ParamType::one_of(values.iter().cloned()),
+        }
+    }
+}
+
+/// The key a helper dict names its presenter component under:
+/// `helper = {"presenter": "<plugin>.<name>", …}`.
+pub const HELPER_PRESENTER_KEY: &str = "presenter";
+
+/// The name the host defines a presentation's `helper` type under
+/// ([`ParamType::Named`]), once every plugin has registered.
+pub const HELPER_TYPE: &str = "credential.helper";
+
+/// A presentation's `helper` as a signature or schema writes it: the type
+/// the host defines as [`HELPER_TYPE`] from the registered presenters
+/// ([`helper_union`]). Until then — read outside an engine — any helper
+/// naming any presenter ([`any_helper`]).
+pub fn helper_ty() -> ParamType {
+    ParamType::named(HELPER_TYPE, any_helper())
+}
+
+/// A helper naming any presenter: a component, or a dict beside settings of
+/// any type a [`HelperField`] may have.
+fn any_helper() -> ParamType {
+    ParamType::union(vec![
+        ParamType::String,
+        ParamType::map(ParamType::union(vec![
+            ParamType::String,
+            ParamType::Bool,
+            ParamType::Int,
+            ParamType::list(ParamType::String),
+        ])),
+    ])
+}
+
+/// A helper dict naming `component`: its [`HELPER_PRESENTER_KEY`] and exactly
+/// the settings `fields` declares, in order.
+pub fn helper_dict_ty(component: &str, fields: &[HelperField]) -> ParamType {
+    ParamType::Struct(
+        std::iter::once(StructField {
+            name: HELPER_PRESENTER_KEY.to_string(),
+            ty: ParamType::literal(component),
+        })
+        .chain(fields.iter().map(|f| StructField {
+            name: f.name.clone(),
+            ty: f.ty.param_type(),
+        }))
+        .collect(),
+    )
+}
+
+/// The `helper` type of a set of presenters: one of their components (the
+/// shorthand), or the helper dict ([`helper_dict_ty`]) of one of them —
+/// sorted by component, so the type does not depend on registration order.
+///
+/// A helper naming a component none of them is stays as open as
+/// [`helper_ty`]'s fallback: its plugin may just not be configured, which
+/// the engine refuses naming the plugin to add, so a type error must not
+/// come first. A dict naming one of them is judged by its dict alone — the
+/// `presenter` key is the union's tag ([`ParamType::Union`]) — so a setting
+/// it does not take, or a value of the wrong type, is refused.
+pub fn helper_union<'a>(
+    presenters: impl IntoIterator<Item = (&'a str, &'a [HelperField])>,
+) -> ParamType {
+    let mut presenters: Vec<(&str, &[HelperField])> = presenters.into_iter().collect();
+    presenters.sort_unstable_by_key(|(c, _)| *c);
+    let names = presenters.iter().map(|(c, _)| ParamType::literal(*c));
+    let dicts = presenters.iter().map(|(c, f)| helper_dict_ty(c, f));
+    ParamType::union(names.chain(dicts).chain([any_helper()]).collect())
 }
 
 /// A key a presentation claims of its presenter on a consumer: two
@@ -755,6 +876,37 @@ pub fn check_declaration(
         Some(component),
     )?;
     check_case_collisions(component, decl.shims.iter().map(String::as_str), res, None)?;
+    check_helper_fields(component, &decl.helper_fields)
+}
+
+/// A presenter's [`helper_fields`](PresenterDecl::helper_fields): each a
+/// non-empty name, once, never [`HELPER_PRESENTER_KEY`] (which names the
+/// presenter itself), and a `one_of` with at least one value.
+fn check_helper_fields(component: &str, fields: &[HelperField]) -> anyhow::Result<()> {
+    let mut seen = BTreeSet::new();
+    for f in fields {
+        if f.name.is_empty() {
+            anyhow::bail!("presenter `{component}` declares a helper field with no name");
+        }
+        if f.name == HELPER_PRESENTER_KEY {
+            anyhow::bail!(
+                "presenter `{component}` declares the helper field `{HELPER_PRESENTER_KEY}`, \
+                 which names the presenter itself"
+            );
+        }
+        if !seen.insert(f.name.as_str()) {
+            anyhow::bail!(
+                "presenter `{component}` declares the helper field `{}` twice",
+                f.name
+            );
+        }
+        if matches!(&f.ty, HelperFieldType::OneOf(values) if values.is_empty()) {
+            anyhow::bail!(
+                "presenter `{component}` declares the helper field `{}` as one of no values",
+                f.name
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1270,5 +1422,121 @@ mod tests {
         };
         let text = format!("{m:?}");
         assert!(text.contains("token") && !text.contains("s3cr3t"), "{text}");
+    }
+
+    /// `helper_fields` crosses as JSON, an absent one reading as none (a
+    /// plugin built before it), and each type keeps its spelling.
+    #[test]
+    fn helper_fields_serialize_by_name_and_default_to_none() {
+        let decl = PresenterDecl {
+            helper_fields: vec![
+                HelperField::new("hosts", HelperFieldType::Strings),
+                HelperField::new("mode", HelperFieldType::OneOf(vec!["a".into()])),
+            ],
+            ..PresenterDecl::default()
+        };
+        let json = serde_json::to_value(&decl).expect("serialize");
+        assert_eq!(
+            json["helper_fields"],
+            serde_json::json!([
+                {"name": "hosts", "ty": "strings"},
+                {"name": "mode", "ty": {"one_of": ["a"]}},
+            ])
+        );
+        let back: PresenterDecl = serde_json::from_value(json.clone()).expect("deserialize");
+        assert_eq!(back, decl);
+        let mut old = json;
+        old.as_object_mut().expect("object").remove("helper_fields");
+        let old: PresenterDecl = serde_json::from_value(old).expect("deserialize");
+        assert!(old.helper_fields.is_empty());
+    }
+
+    #[test]
+    fn a_helper_field_is_named_once_and_never_presenter() {
+        let decl = |fields: Vec<HelperField>| PresenterDecl {
+            helper_fields: fields,
+            ..PresenterDecl::default()
+        };
+        let ok = decl(vec![
+            HelperField::new("a", HelperFieldType::String),
+            HelperField::new("b", HelperFieldType::Bool),
+        ]);
+        check_declaration("p.x", &ok, &res()).expect("distinct names");
+        for (bad, why) in [
+            (vec![HelperField::new("", HelperFieldType::Int)], "no name"),
+            (
+                vec![HelperField::new(
+                    HELPER_PRESENTER_KEY,
+                    HelperFieldType::String,
+                )],
+                "names the presenter itself",
+            ),
+            (
+                vec![
+                    HelperField::new("a", HelperFieldType::String),
+                    HelperField::new("a", HelperFieldType::Bool),
+                ],
+                "twice",
+            ),
+            (
+                vec![HelperField::new("a", HelperFieldType::OneOf(vec![]))],
+                "one of no values",
+            ),
+        ] {
+            let e = err_text(check_declaration("p.x", &decl(bad), &res()));
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
+    /// One shorthand and one dict per presenter, sorted by component, each
+    /// dict exactly its presenter's settings beside `presenter`; a helper
+    /// naming any other component stays open, for the engine to name its
+    /// plugin.
+    #[test]
+    fn the_helper_union_has_one_dict_per_presenter_with_exactly_its_fields() {
+        let b = [HelperField::new("hosts", HelperFieldType::Strings)];
+        let ty = helper_union([("p.b", &b[..]), ("p.a", &[][..])]);
+        assert_eq!(
+            ty,
+            ParamType::union(vec![
+                ParamType::literal("p.a"),
+                ParamType::literal("p.b"),
+                ParamType::strukt(vec![(HELPER_PRESENTER_KEY, ParamType::literal("p.a"))]),
+                ParamType::strukt(vec![
+                    (HELPER_PRESENTER_KEY, ParamType::literal("p.b")),
+                    ("hosts", ParamType::list(ParamType::String)),
+                ]),
+                any_helper(),
+            ])
+        );
+        assert_eq!(ty.literals(), ["p.a", "p.b"]);
+        let m = |pairs: &[(&str, hcore::htvalue::Value)]| {
+            hcore::htvalue::Value::Map(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect(),
+            )
+        };
+        let s = |v: &str| hcore::htvalue::Value::String(v.to_string());
+        assert!(ty.matches(&s("p.b")));
+        // A component of a plugin that is not registered, either shape.
+        assert!(ty.matches(&s("q.c")));
+        assert!(ty.matches(&m(&[("presenter", s("q.c")), ("any", s("x"))])));
+        assert!(ty.matches(&m(&[
+            ("presenter", s("p.b")),
+            ("hosts", hcore::htvalue::Value::List(vec![s("h")]))
+        ])));
+        // `p.a` takes no setting; `p.b`'s is not `p.a`'s.
+        assert!(!ty.matches(&m(&[
+            ("presenter", s("p.a")),
+            ("hosts", hcore::htvalue::Value::List(vec![]))
+        ])));
+        assert_eq!(
+            ty.describe_mismatch(&m(&[("presenter", s("p.b")), ("user", s("u"))])),
+            "map (`user`: unknown field)"
+        );
+        // The unresolved type is looser than any resolved one.
+        assert!(helper_ty().matches(&m(&[("presenter", s("p.a")), ("x", s("y"))])));
     }
 }

@@ -66,19 +66,13 @@ fn oidc_provider_ty() -> ParamType {
 }
 
 /// `present.helper`: a presenter component, or a dict naming one under
-/// `presenter` beside that presenter's config — the two shapes `parse_helper`
-/// dispatches on. The config's keys are the presenter's, which checks them at
-/// parse, so the dict is typed only as far as a presenter config's values go.
+/// `presenter` beside that presenter's settings — the two shapes
+/// `parse_helper` dispatches on. Typed by the engine from every registered
+/// presenter's declared settings ([`hplugin::credential::helper_union`]), so
+/// a key no presenter takes, or a value of the wrong type, is refused before
+/// the presenter's own check at parse.
 pub(crate) fn helper_ty() -> ParamType {
-    ParamType::union(vec![
-        ParamType::String,
-        ParamType::map(ParamType::union(vec![
-            ParamType::String,
-            ParamType::Bool,
-            ParamType::Int,
-            strs(),
-        ])),
-    ])
+    hplugin::credential::helper_ty()
 }
 
 /// The shape a presentation preset returns.

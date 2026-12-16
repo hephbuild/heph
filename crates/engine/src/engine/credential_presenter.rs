@@ -16,6 +16,7 @@
 
 use crate::engine::credential_store::write_private_file;
 use anyhow::Context as _;
+use hcore::htvalue::signature::ParamType;
 use hplugin::credential::{
     AcceptedField, CheckRequest, Claim, CredentialPresenter, MergeRequest, Merged, PresentRequest,
     PresenterDecl, Rendered, Reservations, RespondRequest, check_declaration, check_merged,
@@ -243,6 +244,13 @@ pub(crate) struct PreparedPresenters {
     res: Reservations,
 }
 
+impl PreparedPresenters {
+    /// Whether the plugin registers no presenter.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.presenters.is_empty()
+    }
+}
+
 impl PresenterRegistry {
     /// Name and check one plugin's presenters without registering any: each
     /// becomes `<plugin>.<local>` via `resolve`, its declaration is read once,
@@ -284,6 +292,19 @@ impl PresenterRegistry {
             presenters: out,
             res,
         })
+    }
+
+    /// The type of a presentation's `helper` once `prepared` is registered
+    /// too: one shorthand and one helper dict per presenter, each dict
+    /// exactly its declared settings ([`hplugin::credential::helper_union`]).
+    pub(crate) fn helper_ty_with(&self, prepared: &PreparedPresenters) -> ParamType {
+        hplugin::credential::helper_union(
+            self.by_name
+                .values()
+                .map(AsRef::as_ref)
+                .chain(&prepared.presenters)
+                .map(|p| (p.component.as_str(), p.decl.helper_fields.as_slice())),
+        )
     }
 
     /// Register what [`prepare`](Self::prepare) returned.

@@ -310,7 +310,7 @@ pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
 }
 
 /// The key of a helper dict that names its presenter.
-pub const HELPER_PRESENTER_KEY: &str = "presenter";
+pub use hplugin::credential::HELPER_PRESENTER_KEY;
 
 /// What a helper dict says instead of naming its presenter, when it says
 /// `dialect`: a key this plugin no longer reads, refused rather than ignored.
