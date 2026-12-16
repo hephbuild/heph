@@ -88,6 +88,10 @@ type parityCase struct {
 	// so their importers get withVetxForEveryImport's empty stub instead: the
 	// negative control for facts that flow from unlinted dependencies.
 	stubFacts []string
+	// unstaged runs heph-govet without D15's staged toolchain and go.mod, as
+	// the heph provider runs it for a config that names none of its trigger
+	// linters (plugin-go's lint_staging.rs): PATH is then empty.
+	unstaged bool
 }
 
 var (
@@ -341,7 +345,9 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 		hephArgs := []string{"-heph-root=" + root, "-heph-variant=" + variant,
 			"-heph-module-dir=" + filepath.Dir(p.Module.GoMod)}
 		// D15's staging, as the heph provider adds it for the module's config.
-		hephArgs = append(hephArgs, stagedArgs(t, filepath.Dir(p.Module.GoMod), p.Module.Path)...)
+		if !c.unstaged {
+			hephArgs = append(hephArgs, stagedArgs(t, filepath.Dir(p.Module.GoMod), p.Module.Path)...)
+		}
 		if toolchain := goModToolchain(t, root); toolchain != "" && p.Module.Path == parityModulePath {
 			hephArgs = append(hephArgs, "-heph-run-go="+toolchain)
 		}

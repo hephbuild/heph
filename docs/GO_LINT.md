@@ -135,6 +135,14 @@ every enabled linter. A formatter linter (gofmt, gofumpt, gci, …) has every
 hunk of a file fixed in one run, as `golangci-lint run --fix` does, while
 `lint-check` reports the first one only.
 
+**goimports never adds, removes or names an import.** Enabled under
+`formatters:`, it sorts and groups imports in `format` and reports the same
+in `lint-check`, with no Go toolchain. golangci-lint's goimports also asks
+the `go` command about the module's packages: it adds a missing import,
+drops an unused one, and names an import whose package name differs from
+its path (`other "example.com/m/weird"`). heph does none of these; the
+compiler already rejects a missing or unused import.
+
 **Report v2.** The `_lint-analyze` output is report v2: findings grouped by
 package and golangci-lint linter, every path workspace-relative, under a
 `heph:meta` record. `lint-check` and `lint` refuse any other version, so a
