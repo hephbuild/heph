@@ -675,25 +675,32 @@ provider_state(
 )
 "#,
     );
-    // `printf`: a `%d` verb fed a string.
+    // No imports anywhere in `lib`: each variant then has no standard package
+    // to compile or take facts from. Two cross variants of `fmt`'s closure,
+    // each a cold `_lint-facts` per package, took this row past CI's 600s.
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\n// Greet greets name.\nfunc Greet(name string) string { return \"hello, \" + name }\n",
+    );
+    // `assign`: a self-assignment.
     ws.write_file(
         "lib/only_darwin.go",
-        "//go:build darwin\n\npackage lib\n\nimport \"fmt\"\n\n\
+        "//go:build darwin\n\npackage lib\n\n\
          // DarwinGreet greets on darwin.\n\
-         func DarwinGreet(name string) string { return fmt.Sprintf(\"%d\", name) }\n",
+         func DarwinGreet(name string) string { name = name; return name }\n",
     );
     ws.write_file(".golangci.yml", &only_linters("govet", true));
 
     let linux = lint_report(&*ws.run("//lib:_lint-analyze@v=lnx").await?);
     assert!(!linux.contains("only_darwin.go"), "{linux}");
     let darwin = lint_report(&*ws.run("//lib:_lint-analyze@v=drw").await?);
-    assert!(darwin.contains("\"lib/only_darwin.go:8:60\""), "{darwin}");
+    assert!(darwin.contains("\"lib/only_darwin.go:6:40\""), "{darwin}");
 
     // The gate unions every variant's report: one finding, whichever variants
     // (the host's among them) compile the file.
     let msg = gate_message(&ws, "lib").await.unwrap_or_default();
     assert!(
-        msg.contains("lint found 1 issue(s):\nlib/only_darwin.go:8:60: printf: "),
+        msg.contains("lint found 1 issue(s):\nlib/only_darwin.go:6:40: assign: "),
         "{msg}"
     );
     Ok(())
