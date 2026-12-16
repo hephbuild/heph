@@ -826,6 +826,9 @@ pub struct RequestStateData {
     /// request keys on one walk. Per request, so an edited BUILD file is
     /// walked again.
     pub(crate) mem_producer_closure: Memoizer<AddrKey, Result<Arc<[Addr]>, ArcErr>>,
+    /// Each sign-in state's generation as this request read it, by state
+    /// digest: read once per run, so every consumer keys alike (I-S7).
+    pub(crate) sign_in_generations: crate::engine::credential::SignInGenerations,
     /// Single-flights the lazy pull of one remote blob, keyed by
     /// `(addr, hashin, blob name)`. Two `outputs` cells of the same addr both need
     /// its support files, so without this they would download and write the same
@@ -2970,6 +2973,7 @@ impl Engine {
             mem_cache_fetch: Memoizer::with_tag_task("cache_fetch", self.runtime.clone()),
             cache_closures: Default::default(),
             mem_producer_closure: Memoizer::with_tag_task("producer_closure", self.runtime.clone()),
+            sign_in_generations: Default::default(),
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),

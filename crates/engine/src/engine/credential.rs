@@ -66,6 +66,10 @@ use std::time::SystemTime;
 
 pub use crate::engine::credential_store::{CredentialStore, Material};
 
+#[path = "credential_sign_in.rs"]
+mod sign_in;
+pub use sign_in::{SignInGenerations, SourceLogin, SourceSignIn};
+
 #[path = "credential_lapse.rs"]
 mod lapse;
 pub use lapse::{CredentialLapsed, LapseCause};
@@ -2196,21 +2200,28 @@ impl Engine {
             // instruction. Only a skip a sign-in repairs counts: a source whose
             // program is not installed declares a `login` too, and running it
             // would fail the same way.
-            let repairable: Vec<&WalkStep> = walk.iter().filter(|s| s.sign_in_repairs).collect();
+            // A source that signs in itself has no command to show: its
+            // hint is `heph auth login <addr>`, and its skip says why.
+            let repairable: Vec<(&WalkStep, &SourceDecl)> = walk
+                .iter()
+                .filter(|s| s.sign_in_repairs)
+                .filter_map(|s| def.sources.get(s.index).map(|src| (s, src)))
+                .filter(|(_, src)| self.has_sign_in(src))
+                .collect();
             let login: Vec<Vec<String>> = repairable
                 .iter()
-                .filter_map(|s| def.sources.get(s.index))
-                .flat_map(source_login)
+                .flat_map(|(_, src)| source_login(src))
                 .cloned()
                 .collect();
-            if let Some(first) = repairable.first()
-                && !login.is_empty()
-            {
+            if let Some((first, first_src)) = repairable.first() {
                 return Err(AuthRequiredError {
                     addr: addr.clone(),
                     source: first.label.clone(),
                     login,
-                    reason: None,
+                    reason: source_login(first_src)
+                        .is_empty()
+                        .then(|| first.skipped.clone())
+                        .flatten(),
                 }
                 .context(NoApplicableSourceError {
                     addr: addr.clone(),
@@ -2314,6 +2325,16 @@ impl Engine {
             inner = inner.with_key(got.key);
         }
 
+        // A source that signs in itself keys its material under the
+        // generation this run read, beside the parents (I-S7): a re-login
+        // re-keys it and everything derived from it. Read before the store,
+        // the choice and the command; signed out fails here. Every other
+        // source's key is what it always was.
+        let sign_in = self.source_sign_in(source)?;
+        let generation = self
+            .signed_in_generation(rs, addr, source, sign_in.as_ref())
+            .await?;
+
         // A target source is keyed on what it was derived from, resolved
         // here, before the store: the credential it delegates to, or the
         // producer's definition, the credentials its dependency closure
@@ -2335,14 +2356,15 @@ impl Engine {
                 let resolved = self
                     .resolve_target_source(rs, &target, &inner, lock_wait)
                     .await
-                    .map_err(|e| self.acquire_failed(addr, source, label, e))?;
+                    .map_err(|e| self.acquire_failed(addr, source, label, false, e))?;
                 Some(resolved)
             }
         };
 
-        // The parents' keys, then a target source's own: a source with
-        // neither keys exactly as it always has.
+        // The parents' keys, then the generation, then a target source's
+        // own: a source with neither keys exactly as it always has.
         let mut parents = inner.keys().to_vec();
+        parents.extend(generation);
         let target_kind = match target_source {
             None => None,
             Some(TargetSource {
@@ -2433,6 +2455,7 @@ impl Engine {
             StoreHit::Usable => None,
         };
         let acquired_at = self.wall_clock.now();
+        let command_failed = std::sync::atomic::AtomicBool::new(false);
         // A delegation to env-derived material is env-derived itself: its key
         // already moves with the delegate's, through `delegate:<key>`.
         let delegated_env = matches!(
@@ -2447,14 +2470,19 @@ impl Engine {
                 rs,
                 addr,
                 source,
+                sign_in.as_ref(),
                 &key,
                 &inner,
                 lock_wait,
+                &command_failed,
                 target_kind,
                 &mut derived_from,
             )
             .await
-            .map_err(|e| self.acquire_failed(addr, source, label, e))?;
+            .map_err(|e| {
+                let ran = command_failed.load(std::sync::atomic::Ordering::Relaxed);
+                self.acquire_failed(addr, source, label, ran, e)
+            })?;
         // Before anything else can log it: a presenter will be handed it.
         redact_plugin_logs(&key, &material);
         // D22: material derived from host environment values the declaration
@@ -2762,21 +2790,15 @@ impl Engine {
             setsid: false,
             ctty: false,
         };
-        let runner_ref = match &runner_addr {
-            Some(a) => hexecrunner::RunnerRef::target(rs.request_id(), a),
-            None => hexecrunner::RunnerRef::local(),
-        };
-        let handle = hexecrunner::spawn(runner_ref, spec, rs.ctoken())
-            .await
-            .with_context(|| format!("run {program}"))?;
-        // `spawn_wait` rather than a bare await: waiting parks its worker for the
-        // child's whole lifetime, which for a browser sign-in is however long the
-        // human takes.
-        handle
-            .spawn_wait(Arc::new(hcore::hasync::StdCancellationToken::new()))
-            .await
-            .context("the sign-in task panicked")?
-            .with_context(|| format!("wait for {program}"))
+        // Never stopped by heph: the user's Ctrl-C is for the command.
+        self.spawn_login(
+            rs,
+            program,
+            spec,
+            runner_addr.as_ref(),
+            Arc::new(hcore::hasync::StdCancellationToken::new()),
+        )
+        .await
     }
 
     /// Probe every source in order, recording why each was skipped.
@@ -2861,6 +2883,12 @@ impl Engine {
             return Ok(None);
         };
         let config = source.config()?;
+        // A source that signs in itself and finds no generation is signed
+        // out, whatever its state holds (I-S8): `heph auth login` repairs it.
+        let sign_in = self.source_sign_in(source)?;
+        if let Some(skip) = self.signed_out_skip(rs, sign_in.as_ref()).await? {
+            return Ok(Some(skip));
+        }
         let ctx = EngineSourceCtx {
             engine: self,
             rs,
@@ -2868,6 +2896,8 @@ impl Engine {
             source,
             chain: None,
             lock_wait: None,
+            sign_in: sign_in.as_ref(),
+            command_failed: None,
         };
         let probe = kind.probe(&ctx, &config);
         Ok(
@@ -2923,6 +2953,10 @@ impl Engine {
             };
             let yields = kind
                 .yields(&entry.config()?, self.presenters.kinds())
+                .with_context(|| format!("credential {addr}: source `{component}`"))?;
+            // A sign-in its declaration gets wrong fails here, before any
+            // run, not at the first acquire or login.
+            self.sign_in_decl(entry)
                 .with_context(|| format!("credential {addr}: source `{component}`"))?;
             self.check_source_kind(addr, def, index, entry, &yields)?;
         }
@@ -3177,9 +3211,11 @@ impl Engine {
         rs: &Arc<RequestState>,
         addr: &Addr,
         source: &SourceDecl,
+        sign_in: Option<&SourceSignIn>,
         key: &str,
         chain: &Chain,
         lock_wait: Option<std::time::Duration>,
+        command_failed: &std::sync::atomic::AtomicBool,
         target: Option<TargetSourceKind>,
         derived_from: &mut Vec<String>,
     ) -> anyhow::Result<SourceYield> {
@@ -3208,6 +3244,8 @@ impl Engine {
             source,
             chain: Some(chain),
             lock_wait,
+            sign_in,
+            command_failed: Some(command_failed),
         };
         match kind.acquire(&ctx, &config).await? {
             SourceAcquired::Material(m) => Ok(m.into()),
@@ -3235,7 +3273,8 @@ impl Engine {
 
     /// The store key `addr`'s `source` files its material under, when the
     /// credentials it was derived from have the keys `parents`: the chain's,
-    /// then a target source's own ([`TargetSource::parents`]).
+    /// then the source's sign-in generation, then a target source's own
+    /// ([`TargetSource::parents`]).
     pub(crate) fn source_store_key(
         &self,
         addr: &Addr,
@@ -3252,18 +3291,23 @@ impl Engine {
     /// `e`, a failure of `addr`'s source `label`, as the walk reports it: a
     /// loop as the loop's own failure (its path names each hop, and none
     /// restates one), anything else under an [`AcquireFailed`] frame.
+    /// `command_ran_and_failed` is what the host saw of the source's own
+    /// command: across the plugin seam the source's error carries no type,
+    /// so the chain alone would miss it there.
     fn acquire_failed(
         &self,
         addr: &Addr,
         source: &SourceDecl,
         label: &str,
+        command_ran_and_failed: bool,
         e: anyhow::Error,
     ) -> anyhow::Error {
         if e.is::<CredentialLoop>() {
             return e;
         }
-        let sign_in = !source_login(source).is_empty()
-            && hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
+        let ran_and_failed = command_ran_and_failed
+            || hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
+        let sign_in = ran_and_failed && self.has_sign_in(source);
         e.context(AcquireFailed {
             addr: addr.clone(),
             source: label.to_owned(),
@@ -5975,8 +6019,9 @@ impl Engine {
     ///
     /// Computed by the function acquisition keys with
     /// ([`source_store_key`](Self::source_store_key)), over the parents a
-    /// root acquisition has (none), so it moves when acquisition's does.
-    /// `Ok(None)` when the key is known only by acquiring:
+    /// root acquisition has (the source's sign-in generation, if any), so it
+    /// moves when acquisition's does. `Ok(None)` when the key is known only
+    /// by acquiring:
     /// - a source naming `credentials`: its key folds in each one's, which
     ///   moves with what acquiring it yields (a parent's environment digest,
     ///   D22);
@@ -5985,13 +6030,26 @@ impl Engine {
     ///
     /// Material a source derived from host environment values (D22) is never
     /// stored, so this key finds nothing for it, as a run's store lookup
-    /// does not.
-    pub fn stored_key(&self, addr: &Addr, source: &SourceDecl) -> anyhow::Result<Option<String>> {
+    /// does not. A source that signs in itself and is signed out is the
+    /// run's [`AuthRequiredError`].
+    pub async fn stored_key(
+        &self,
+        rs: &RequestState,
+        addr: &Addr,
+        source: &SourceDecl,
+    ) -> anyhow::Result<Option<String>> {
         if !source.credentials.is_empty() || source.target().is_some() {
             return Ok(None);
         }
-        // A root acquisition's chain holds no keys: no parents.
-        self.source_store_key(addr, source, &[])
+        let sign_in = self.source_sign_in(source)?;
+        // A root acquisition's chain holds no keys: its parents are the
+        // generation alone, when the source signs in itself.
+        let parents: Vec<String> = self
+            .signed_in_generation(rs, addr, source, sign_in.as_ref())
+            .await?
+            .into_iter()
+            .collect();
+        self.source_store_key(addr, source, &parents)
             .with_context(|| format!("credential {addr} via {}", source.label()))
             .map(Some)
     }
@@ -6000,12 +6058,13 @@ impl Engine {
     /// handed instead of running it, looked up as a run looks it up; `None`
     /// when there is none, or its key is known only by acquiring
     /// ([`stored_key`](Self::stored_key)).
-    pub fn stored_hit(
+    pub async fn stored_hit(
         &self,
+        rs: &RequestState,
         addr: &Addr,
         source: &SourceDecl,
     ) -> anyhow::Result<Option<crate::engine::credential_store::Hit>> {
-        let Some(key) = self.stored_key(addr, source)? else {
+        let Some(key) = self.stored_key(rs, addr, source).await? else {
             return Ok(None);
         };
         Ok(StoreHit::Usable.get(&self.credential_store(), &key, self.wall_clock.now()))
@@ -6133,6 +6192,25 @@ struct EngineSourceCtx<'a> {
     /// The bound on each wait for a lock of a credential the command is
     /// presented (`acquire_credential_within`). `None` on a first fetch.
     lock_wait: Option<std::time::Duration>,
+    /// The source's sign-in, for a source that signs in itself: its state
+    /// and what it passes through. `None` keeps no state.
+    sign_in: Option<&'a SourceSignIn>,
+    /// Set when a command of the source's own ran and failed
+    /// ([`CommandFailedError`]): what the acquire's caller reads, since the
+    /// error a source returns across the plugin seam carries no type.
+    command_failed: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl EngineSourceCtx<'_> {
+    /// The state a state call names, or why there is none.
+    fn state(&self, what: &str) -> anyhow::Result<crate::engine::credential_state::SignInState> {
+        self.sign_in.map(|s| s.state.clone()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{what}: credential source {} keeps no state (it declares no sign-in)",
+                self.source.label()
+            )
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -6168,15 +6246,63 @@ impl SourceContext for EngineSourceCtx<'_> {
             .await
     }
 
-    async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
+    async fn run_command(&self, mut req: CommandRequest) -> anyhow::Result<CommandOutput> {
         let Some(chain) = self.chain else {
             anyhow::bail!("a source's probe runs no command of its own; it asks `resolves`");
         };
+        // Transport settings the declaration passes through, under the
+        // command's own `env`; in no key.
+        if let Some(sign_in) = self.sign_in {
+            sign_in::add_pass_env(&mut req.env, &sign_in.decl.pass_env, |name| {
+                std::env::var_os(name)
+            });
+        }
         let stdout = self
             .engine
             .run_acquire_command(self.rs, self.addr, self.source, req, chain, self.lock_wait)
-            .await?;
+            .await
+            .inspect_err(|e| {
+                if let Some(flag) = self.command_failed
+                    && e.is::<CommandFailedError>()
+                {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })?;
         Ok(CommandOutput { stdout })
+    }
+
+    fn state_dir(&self) -> Option<&Path> {
+        self.sign_in.map(|s| s.state.dir())
+    }
+
+    async fn state_read(&self, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let state = self.state("state_read")?;
+        let rel = rel.to_owned();
+        hcore::blocking::run(move || state.read(&rel)).await
+    }
+
+    async fn state_write(&self, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let state = self.state("state_write")?;
+        let (rel, bytes) = (rel.to_owned(), bytes.to_vec());
+        hcore::blocking::run(move || state.write(&rel, &bytes)).await
+    }
+
+    async fn state_remove(&self, rel: &str) -> anyhow::Result<()> {
+        let state = self.state("state_remove")?;
+        let rel = rel.to_owned();
+        hcore::blocking::run(move || state.remove(&rel)).await
+    }
+
+    /// The stored answer only: a variable is read by `heph auth login`
+    /// alone (I-S5).
+    async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
+        let state = self.state("choice")?;
+        let (id, scope) = (id.to_owned(), scope.to_owned());
+        Ok(
+            hcore::blocking::run(move || state.stored_choice(&id, &scope))
+                .await?
+                .map(|c| c.value),
+        )
     }
 }
 

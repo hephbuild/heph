@@ -147,6 +147,11 @@ pub struct Config {
     /// parallelism, `memory` the host's); a custom pool with no value is
     /// unbounded; a percentage is of the default. Resolved in `Engine::new`.
     pub resources: BTreeMap<hplugin::provider::PoolName, hcore::capacity::PoolSpec>,
+    /// The home whose `.heph` keeps per-user state: a signing-in credential
+    /// source's sign-in states and their locks (`~/.heph/auth-state`). `None`
+    /// reads `HOME` when a state is first needed; a test points it at its own
+    /// directory.
+    pub user_home: Option<PathBuf>,
 }
 
 /// Resolved scratch-lineage policy. The config's `${git:branch}` is already
@@ -202,6 +207,7 @@ impl Config {
             listed_facts_trust: Default::default(),
             keep_failed_sandboxes: false,
             resources: BTreeMap::new(),
+            user_home: None,
         }
     }
 
@@ -212,7 +218,11 @@ impl Config {
     pub fn for_tests(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let home_dir = HomeDir::resolve(&root, None).expect("resolving a test home dir");
-        Self::new(root, home_dir)
+        let user_home = root.join(".heph").join("user-home");
+        Self {
+            user_home: Some(user_home),
+            ..Self::new(root, home_dir)
+        }
     }
 
     /// Whether `http://` caches may talk plaintext HTTP without the
@@ -318,6 +328,8 @@ impl ConfigYamlExt for ConfigYaml {
             listed_facts_trust: defaults.listed_facts_trust,
             // A run's choice, like `--fail-fast`: the CLI sets it.
             keep_failed_sandboxes: defaults.keep_failed_sandboxes,
+            // Not workspace policy: the user's own `HOME`.
+            user_home: defaults.user_home,
             lock_backend: self
                 .lock
                 .and_then(|l| l.backend)

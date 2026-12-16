@@ -67,6 +67,8 @@ pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault_provider;
 mod result;
+#[cfg(any(test, feature = "test-support"))]
+pub mod sign_in_fixture;
 pub use credential::{Acquired, CredentialTeardown, ResolvedCredential, WalkStep};
 pub use credential_store::{CredentialStore, Material};
 pub use cwd::get_cwp;

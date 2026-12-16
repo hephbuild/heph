@@ -202,6 +202,49 @@ fn auth_source_resolution_keys_are_unchanged() {
     check(cases, GOLDEN_SOURCES);
 }
 
+/// §1: a component source (a dotted kind) keys on its whole declaration,
+/// its config's maps sorted by an explicit walk: written in any order, the
+/// key is this one. The generation a signing-in source adds beside the
+/// parents is `generic_component_key_folds_the_generation` in
+/// `crates/e2e/tests/e2e/credential_sign_in.rs`.
+#[test]
+fn generic_component_resolution_key() {
+    let unsorted = map(&[
+        ("kind", s("vendor.account")),
+        (
+            "config",
+            map(&[
+                ("start", s("https://x/start")),
+                ("account", s("111")),
+                ("nested", map(&[("z", s("1")), ("a", s("2"))])),
+            ]),
+        ),
+        ("tools", list(&["//tools:cli"])),
+    ]);
+    let sorted = map(&[
+        ("kind", s("vendor.account")),
+        (
+            "config",
+            map(&[
+                ("account", s("111")),
+                ("nested", map(&[("a", s("2")), ("z", s("1"))])),
+                ("start", s("https://x/start")),
+            ]),
+        ),
+        ("tools", list(&["//tools:cli"])),
+    ]);
+    check(
+        vec![
+            ("component_unsorted", unsorted),
+            ("component_sorted", sorted),
+        ],
+        &[
+            ("component_unsorted", "f87488480740d647"),
+            ("component_sorted", "f87488480740d647"),
+        ],
+    );
+}
+
 /// A target source's parents, spelled as `resolve_target_source` spells
 /// them: a delegation's delegate key, and a producer's definition, the
 /// credentials its closure uses and what its hashed inputs hold. Each parent

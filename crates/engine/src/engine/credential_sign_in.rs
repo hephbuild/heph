@@ -1,0 +1,934 @@
+//! A source that signs in itself, host side: its declaration's sign-in
+//! (`SignInDecl`), the generation a run reads once per state, the context a
+//! source acquires and signs in with (its state, its terminal), and
+//! [`Engine::run_source_login`], the only place a [`LoginContext`] is made
+//! (I-S1).
+//!
+//! The state itself (its directory, lock, files and choice policy) is
+//! [`crate::engine::credential_state`]'s. Nothing here logs a state file, a
+//! choice's value or a generation.
+
+use super::{
+    AcquireFailed, AuthRequiredError, Chain, CredentialDef, EngineSourceCtx, Skip, SourceDecl,
+    StoreHit, Walked, acquire_base_env, has_tools, set_tools_path, source_login,
+};
+use crate::engine::Engine;
+use crate::engine::credential_sandbox::KeptSandbox;
+use crate::engine::credential_state::{
+    self, ChoiceContext, Hold, LoginTerminal, SignInState, StateLocks, TerminalMutex,
+};
+use crate::engine::error::CancelledError;
+use crate::engine::request_state::RequestState;
+use anyhow::Context as _;
+use hcore::hasync::{Cancellable as _, StdCancellationToken};
+use hmodel::htaddr::Addr;
+use hplugin::credential::source::{
+    ChoiceRequest, Chosen, CommandExit, CommandOutput, CommandRequest, HostRefusal, LoginContext,
+    LoginRequest, MaterialKindDecl, SignInDecl, SignInReport, SourceContext,
+};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+/// Each sign-in state's generation as one request read it, by state digest.
+/// A cell per digest, so concurrent consumers wait on one read.
+#[derive(Debug, Default)]
+pub struct SignInGenerations(
+    parking_lot::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<String>>>>>,
+);
+
+impl SignInGenerations {
+    fn cell(&self, digest: &str) -> Arc<tokio::sync::OnceCell<Option<String>>> {
+        Arc::clone(self.0.lock().entry(digest.to_owned()).or_default())
+    }
+
+    /// Read `digest`'s generation afresh next time: a login in this request
+    /// just moved it.
+    fn forget(&self, digest: &str) {
+        self.0.lock().remove(digest);
+    }
+}
+
+/// A declaration's sign-in: what it declared, the state it keys, and the
+/// plugin whose choices it asks.
+#[derive(Debug, Clone)]
+pub struct SourceSignIn {
+    pub decl: SignInDecl,
+    pub state: SignInState,
+    /// The component's plugin: what names a choice's variable.
+    pub plugin: String,
+}
+
+/// What [`Engine::run_source_login`] did.
+#[derive(Debug, Clone)]
+pub enum SourceLogin {
+    /// Re-checked under the lock, the source applies: no sign-in was needed
+    /// (another one landed while this one waited, or nothing was due).
+    Applies,
+    /// Signed in. The report is also in the state's `meta.json`.
+    SignedIn {
+        report: SignInReport,
+        state_dir: PathBuf,
+    },
+}
+
+/// Host variables a sign-in command needs to reach the user's display and
+/// browser, beside the acquire allowlist (I-S9). `XDG_CONFIG_HOME` and
+/// `XDG_DATA_HOME` default to the real home's, because the command's `HOME`
+/// may be the state: `xdg-open` then still finds the user's browser.
+const DISPLAY_VARS: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "BROWSER",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_DATA_DIRS",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+];
+
+/// The exit code a program reports for its own death by Ctrl-C: 128 +
+/// SIGINT, the same number on Linux and macOS.
+const SIGINT_EXIT: i32 = 128 + libc::SIGINT;
+
+/// What a generation adds to a store resolution key, beside the parents'
+/// keys: prefixed, so it never reads as a parent's.
+fn generation_key(generation: &str) -> String {
+    format!("sign-in-generation:{generation}")
+}
+
+/// Refuse a declaration's sign-in the host cannot honour: a `pass_env` name
+/// that is not a variable name.
+fn check_decl(component: &str, decl: &SignInDecl) -> anyhow::Result<()> {
+    for name in &decl.pass_env {
+        let mut bytes = name.bytes();
+        let ok = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        anyhow::ensure!(
+            ok,
+            "credential source `{component}` passes `{}` through, which is not a variable \
+             name ([A-Za-z_][A-Za-z0-9_]*)",
+            hplugin::credential::sign_in::escape_control(name)
+        );
+    }
+    Ok(())
+}
+
+/// `pass_env`'s host values under `own`: the source's own `env` wins.
+/// Unset and non-UTF-8 values are left out.
+pub(crate) fn add_pass_env(
+    own: &mut Vec<(String, String)>,
+    pass_env: &[String],
+    host: impl Fn(&str) -> Option<OsString>,
+) {
+    let passed: Vec<(String, String)> = pass_env
+        .iter()
+        .filter(|name| !own.iter().any(|(n, _)| n == *name))
+        .filter_map(|name| {
+            let value = host(name)?.into_string().ok()?;
+            Some((name.clone(), value))
+        })
+        .collect();
+    if !passed.is_empty() {
+        own.splice(0..0, passed);
+    }
+}
+
+/// A sign-in command's environment (I-S9): the acquire allowlist, the
+/// display set (the `XDG_*` homes defaulted to the real `HOME`'s), the
+/// declaration's `pass_env`, then the command's own `env` over all of it.
+/// Nothing else of the host's: an ambient `AWS_PROFILE` never reaches it.
+pub(crate) fn login_env(
+    base: Vec<(OsString, OsString)>,
+    pass_env: &[String],
+    own: &[(String, String)],
+    host: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(OsString, OsString)> {
+    let mut env = base;
+    let real_home = host("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    for name in DISPLAY_VARS {
+        let value = host(name).or_else(|| {
+            let home = real_home.as_ref()?;
+            match *name {
+                "XDG_CONFIG_HOME" => Some(home.join(".config").into_os_string()),
+                "XDG_DATA_HOME" => Some(home.join(".local").join("share").into_os_string()),
+                _ => None,
+            }
+        });
+        if let Some(value) = value {
+            env.push((OsString::from(*name), value));
+        }
+    }
+    for name in pass_env {
+        if let Some(value) = host(name) {
+            env.retain(|(k, _)| k.as_os_str() != OsStr::new(name));
+            env.push((OsString::from(name), value));
+        }
+    }
+    env.retain(|(k, _)| !own.iter().any(|(n, _)| k.as_os_str() == OsStr::new(n)));
+    env.extend(
+        own.iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+    );
+    env
+}
+
+fn host_var(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+impl Engine {
+    /// The sign-in `src` declares, from its config alone (no state read):
+    /// `None` for every source but a registered component whose kind signs
+    /// in itself. An error is the declaration's, raised at parse by
+    /// [`check_declared_kinds`](Self::check_declared_kinds).
+    pub fn sign_in_decl(&self, src: &SourceDecl) -> anyhow::Result<Option<SignInDecl>> {
+        if src.is_detect() {
+            return Ok(None);
+        }
+        let Some(component) = src.component() else {
+            return Ok(None);
+        };
+        let Some(kind) = self.credential_sources.get(component) else {
+            return Ok(None);
+        };
+        let Some(decl) = kind
+            .sign_in_decl(&src.config()?)
+            .with_context(|| format!("the sign-in of credential source `{component}`"))?
+        else {
+            return Ok(None);
+        };
+        check_decl(component, &decl)?;
+        Ok(Some(decl))
+    }
+
+    /// Whether `heph auth login` can repair `src`: it declares `login`
+    /// commands, or it signs in itself. Every "does this source have a
+    /// sign-in" decision asks this.
+    pub fn has_sign_in(&self, src: &SourceDecl) -> bool {
+        !source_login(src).is_empty() || matches!(self.sign_in_decl(src), Ok(Some(_)))
+    }
+
+    /// `~/.heph/auth-state`, from the configured home or else `HOME`.
+    pub fn sign_in_root(&self) -> anyhow::Result<PathBuf> {
+        let home = match &self.cfg.user_home {
+            Some(home) => Some(home.clone().into_os_string()),
+            None => std::env::var_os("HOME"),
+        };
+        credential_state::state_root(home.as_deref())
+    }
+
+    fn sign_in_lock_dir(&self) -> anyhow::Result<PathBuf> {
+        let home = match &self.cfg.user_home {
+            Some(home) => Some(home.clone().into_os_string()),
+            None => std::env::var_os("HOME"),
+        };
+        credential_state::state_lock_dir(home.as_deref())
+    }
+
+    /// The locks on sign-in states, one instance per engine.
+    pub fn sign_in_locks(&self) -> anyhow::Result<&StateLocks> {
+        if let Some(locks) = self.sign_in_locks.get() {
+            return Ok(locks);
+        }
+        let locks = StateLocks::with_backend(self.cfg.lock_backend, self.sign_in_lock_dir()?);
+        Ok(self.sign_in_locks.get_or_init(|| locks))
+    }
+
+    /// `src`'s sign-in and the state it keys, or `None` for a source that
+    /// does not sign in itself.
+    pub fn source_sign_in(&self, src: &SourceDecl) -> anyhow::Result<Option<SourceSignIn>> {
+        let Some(decl) = self.sign_in_decl(src)? else {
+            return Ok(None);
+        };
+        let component = src.component().unwrap_or_default();
+        let state = SignInState::new(&self.sign_in_root()?, component, &decl.state)
+            .with_context(|| format!("the sign-in state of `{component}`"))?;
+        let plugin = component
+            .split_once('.')
+            .map_or(component, |(plugin, _)| plugin)
+            .to_owned();
+        Ok(Some(SourceSignIn {
+            decl,
+            state,
+            plugin,
+        }))
+    }
+
+    /// `state`'s generation as `rs` reads it: from disk the first time, the
+    /// same answer every time after (I-S7). `None` is signed out.
+    pub(crate) async fn sign_in_generation(
+        &self,
+        rs: &RequestState,
+        state: &SignInState,
+    ) -> anyhow::Result<Option<String>> {
+        let cell = rs.data.sign_in_generations.cell(state.digest());
+        let generation = cell
+            .get_or_try_init(|| async {
+                self.sign_in_generation_reads
+                    .fetch_add(1, Ordering::Relaxed);
+                let state = state.clone();
+                hcore::blocking::run(move || state.generation()).await
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "reading the sign-in generation in {}",
+                    state.dir().display()
+                )
+            })?;
+        Ok(generation.clone())
+    }
+
+    /// How many generations this engine read from disk.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sign_in_generation_reads_for_tests(&self) -> usize {
+        self.sign_in_generation_reads.load(Ordering::Relaxed)
+    }
+
+    /// The store key's extra element for `source`: its state's generation,
+    /// for a source that signs in itself; `None` for every other source,
+    /// whose key is then what it always was. Signed out is an
+    /// [`AuthRequiredError`], raised before any store lookup.
+    pub(super) async fn signed_in_generation(
+        &self,
+        rs: &RequestState,
+        addr: &Addr,
+        source: &SourceDecl,
+        sign_in: Option<&SourceSignIn>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(sign_in) = sign_in else {
+            return Ok(None);
+        };
+        match self.sign_in_generation(rs, &sign_in.state).await? {
+            Some(generation) => Ok(Some(generation_key(&generation))),
+            None => Err(AuthRequiredError {
+                addr: addr.clone(),
+                source: source.label(),
+                login: Vec::new(),
+                reason: Some("not signed in".to_owned()),
+            }
+            .into()),
+        }
+    }
+
+    /// The probe's half of the generation: a signed-out state skips its
+    /// source, and a sign-in repairs it.
+    pub(super) async fn signed_out_skip(
+        &self,
+        rs: &RequestState,
+        sign_in: Option<&SourceSignIn>,
+    ) -> anyhow::Result<Option<Skip>> {
+        let Some(sign_in) = sign_in else {
+            return Ok(None);
+        };
+        Ok(self
+            .sign_in_generation(rs, &sign_in.state)
+            .await?
+            .is_none()
+            .then(|| Skip {
+                reason: "not signed in".to_owned(),
+                sign_in_repairs: true,
+                stops: false,
+            }))
+    }
+
+    /// Remove every sign-in state of this user, each under its lock
+    /// (`heph auth logout`). `on_wait` is told which state it waits for.
+    pub async fn logout_sign_in_states(
+        &self,
+        rs: &RequestState,
+        on_wait: impl FnMut(&str) + Send,
+    ) -> anyhow::Result<credential_state::LoggedOutStates> {
+        let root = self.sign_in_root()?;
+        credential_state::logout_states(&root, self.sign_in_locks()?, on_wait, rs.ctoken()).await
+    }
+
+    /// Sign the source at `index` of `addr`'s chain in, driving its own
+    /// sign-in (`heph auth login`): the one place a [`LoginContext`] is made.
+    ///
+    /// Holds the state's lock for the whole call, the human's time included,
+    /// and says so to `terminal` while it waits. Without a flag in `req`,
+    /// re-checks the source under the lock and stops if it applies; if the
+    /// source's own command failed there, the source is asked to `reauth`. A
+    /// state with no generation is emptied first (I-S8). The generation is
+    /// bumped, and the credential forgotten, before the source's first state
+    /// change and again however the call ends, success, error or cancel
+    /// (I-S7); `tmp/` is emptied before and however the call ends. The report
+    /// lands in `meta.json`.
+    pub async fn run_source_login(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &CredentialDef,
+        index: usize,
+        req: LoginRequest,
+        terminal: &dyn LoginTerminal,
+    ) -> anyhow::Result<SourceLogin> {
+        let source = def.sources.get(index).ok_or_else(|| {
+            anyhow::anyhow!("credential {addr}: no source {} in its chain", index + 1)
+        })?;
+        let label = source.label();
+        let Some((component, kind)) = self.source_component(source)? else {
+            anyhow::bail!("credential {addr}: source {label} is not a component source");
+        };
+        let sign_in = self.source_sign_in(source)?.ok_or_else(|| {
+            anyhow::anyhow!("credential {addr}: source {label} does not sign in itself")
+        })?;
+        let signer = kind.sign_in().ok_or_else(|| {
+            anyhow::anyhow!(
+                "credential source `{component}` declares a sign-in and implements none"
+            )
+        })?;
+        let config = source.config()?;
+        // The tools build outside every lock (D19).
+        let sandbox = if has_tools(source) {
+            Some(
+                self.kept_fetch_sandbox(rs, addr, source)
+                    .await
+                    .with_context(|| format!("prepare the tools of {addr}'s sign-in"))?,
+            )
+        } else {
+            None
+        };
+
+        let state = &sign_in.state;
+        let _locked = state
+            .lock(
+                self.sign_in_locks()?,
+                || {
+                    terminal.notice(&format!(
+                        "{addr}: waiting for another sign-in to the same session ({})",
+                        state.dir().display()
+                    ));
+                },
+                rs.ctoken(),
+            )
+            .await?;
+
+        // D-S3: no "signed in meanwhile" shortcut; this source itself is
+        // checked again, with a fresh generation read.
+        let mut req = req;
+        if !req.reauth && !req.rechoose {
+            rs.data.sign_in_generations.forget(state.digest());
+            match self.recheck(rs, addr, def, index).await {
+                Recheck::Applies => return Ok(SourceLogin::Applies),
+                // The source's own command ran against what the state holds
+                // and failed: the session a source would trust because it
+                // looks fresh (a token revoked at the portal) is what failed.
+                // A probe's skip ("no role chosen") keeps `reauth` off: the
+                // session is fine, a choice is what is missing.
+                Recheck::CommandFailed => req.reauth = true,
+                Recheck::ProbeSkipped | Recheck::Failed => {}
+            }
+        }
+
+        // Declared before the step that bumps the generation, so it drops
+        // after `sweep` and before `_locked`: under the lock.
+        let mut rekey = RekeyOnExit {
+            engine: self,
+            rs,
+            addr,
+            state: state.clone(),
+            armed: true,
+        };
+        let sweep = TmpSweep(state.clone());
+        let prepared = state.clone();
+        hcore::blocking::run(move || -> anyhow::Result<()> {
+            if prepared.generation()?.is_none() {
+                prepared.wipe_contents()?;
+            }
+            prepared.empty_tmp()?;
+            prepared.bump_generation()?;
+            Ok(())
+        })
+        .await
+        .with_context(|| format!("preparing the sign-in state of {addr}"))?;
+        rs.data.sign_in_generations.forget(state.digest());
+        self.forget_credential(addr)?;
+
+        let chain = Chain::root();
+        let ctx = EngineLoginCtx {
+            inner: EngineSourceCtx {
+                engine: self,
+                rs,
+                addr,
+                source,
+                chain: Some(&chain),
+                lock_wait: None,
+                sign_in: Some(&sign_in),
+                command_failed: None,
+            },
+            sandbox: sandbox.as_deref(),
+            terminal,
+            turn: TerminalMutex::new(),
+            rechoose: req.rechoose,
+            refused: parking_lot::Mutex::new(None),
+        };
+        let outcome = signer.login(&ctx, &config, req).await;
+        // I-S10 on either transport: a refusal the source swallowed (in
+        // process; across the seam the call already ended with it) is still
+        // how the login ends.
+        let outcome = match (outcome, ctx.refused.lock().take()) {
+            (Err(e), _) if hcore::hmemoizer::find::<HostRefusal>(&e).is_some() => Err(e),
+            (_, Some(refusal)) => Err(anyhow::Error::new(refusal)),
+            (outcome, None) => outcome,
+        };
+        let report = outcome.with_context(|| format!("signing {addr} in via {label}"))?;
+
+        let done = state.clone();
+        let written = report.clone();
+        hcore::blocking::run(move || -> anyhow::Result<()> {
+            done.bump_generation()?;
+            done.write_meta(&written)
+        })
+        .await
+        .with_context(|| format!("recording the sign-in of {addr}"))?;
+        rekey.armed = false;
+        rs.data.sign_in_generations.forget(state.digest());
+        self.forget_credential(addr)?;
+        drop(sweep);
+        Ok(SourceLogin::SignedIn {
+            report,
+            state_dir: state.dir().to_path_buf(),
+        })
+    }
+
+    /// Whether the source at `index` applies now (its probe, then an
+    /// acquire), and if not, why.
+    async fn recheck(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &CredentialDef,
+        index: usize,
+    ) -> Recheck {
+        let Some(source) = def.sources.get(index) else {
+            return Recheck::Failed;
+        };
+        match self.probe_source(rs, addr, source).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return Recheck::ProbeSkipped,
+            Err(e) => {
+                tracing::debug!(%addr, error = %format!("{e:#}"), "sign-in re-check: probe failed");
+                return Recheck::Failed;
+            }
+        }
+        match self
+            .acquire_source(
+                rs,
+                addr,
+                def,
+                index,
+                &source.label(),
+                &Chain::root(),
+                None,
+                StoreHit::Usable,
+            )
+            .await
+        {
+            Ok(Walked::Acquired(_)) => Recheck::Applies,
+            Ok(Walked::NeedsSandbox { .. }) => Recheck::Failed,
+            Err(e) => {
+                tracing::debug!(%addr, error = %format!("{e:#}"), "sign-in re-check: acquire failed");
+                // Typed: the host saw the source's command fail (either
+                // transport), not a network or IO error of heph's own.
+                if hcore::hmemoizer::find::<AcquireFailed>(&e).is_some_and(|f| f.sign_in) {
+                    Recheck::CommandFailed
+                } else {
+                    Recheck::Failed
+                }
+            }
+        }
+    }
+
+    /// Spawn a sign-in command with the terminal's stdio and wait for it on
+    /// a task of its own (a browser sign-in takes as long as the human).
+    /// `cancel` stops it.
+    pub(super) async fn spawn_login(
+        &self,
+        rs: &RequestState,
+        program: &str,
+        spec: hproc::proc_exec::Spec,
+        runner_addr: Option<&Addr>,
+        cancel: Arc<StdCancellationToken>,
+    ) -> anyhow::Result<std::process::ExitStatus> {
+        let wait = self
+            .start_login(rs, program, spec, runner_addr, cancel)
+            .await?;
+        finish_login(wait, program).await
+    }
+
+    /// Spawn a sign-in command; the task that waits for it (and kills it
+    /// once `cancel` is), which outlives the caller if it is dropped.
+    async fn start_login(
+        &self,
+        rs: &RequestState,
+        program: &str,
+        spec: hproc::proc_exec::Spec,
+        runner_addr: Option<&Addr>,
+        cancel: Arc<StdCancellationToken>,
+    ) -> anyhow::Result<LoginWait> {
+        let runner_ref = match runner_addr {
+            Some(a) => hexecrunner::RunnerRef::target(rs.request_id(), a),
+            None => hexecrunner::RunnerRef::local(),
+        };
+        let handle = hexecrunner::spawn(runner_ref, spec, rs.ctoken())
+            .await
+            .with_context(|| format!("run {program}"))?;
+        Ok(handle.spawn_wait(cancel))
+    }
+}
+
+/// The task waiting for a sign-in command.
+type LoginWait = tokio::task::JoinHandle<std::io::Result<std::process::ExitStatus>>;
+
+async fn finish_login(
+    wait: impl std::future::Future<
+        Output = Result<std::io::Result<std::process::ExitStatus>, tokio::task::JoinError>,
+    >,
+    program: &str,
+) -> anyhow::Result<std::process::ExitStatus> {
+    wait.await
+        .context("the sign-in task panicked")?
+        .with_context(|| format!("wait for {program}"))
+}
+
+/// An interactive command holding the terminal. Dropped before it ended
+/// (the call that ran it was dropped), it stops the command and gives the
+/// terminal back only once the command is gone, so the TUI never resumes
+/// over a command still reading the keyboard.
+struct InteractiveRun {
+    /// `None` once the command ended.
+    wait: Option<LoginWait>,
+    held: Option<Box<dyn Send>>,
+    stop: StdCancellationToken,
+}
+
+impl InteractiveRun {
+    /// Wait for the command to end, then give the terminal back.
+    async fn finish(mut self, program: &str) -> anyhow::Result<std::process::ExitStatus> {
+        let Some(wait) = self.wait.as_mut() else {
+            anyhow::bail!("waited twice for {program}");
+        };
+        let ended = finish_login(wait, program).await;
+        self.wait = None;
+        ended
+    }
+}
+
+impl Drop for InteractiveRun {
+    fn drop(&mut self) {
+        let Some(wait) = self.wait.take() else {
+            return;
+        };
+        let held = self.held.take();
+        // The waiting task kills the command on `stop`; the terminal goes
+        // back once it has. Without a runtime there is nothing to wait on.
+        self.stop.cancel();
+        if wait.is_finished() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ended = wait.await;
+                drop(held);
+            });
+        }
+    }
+}
+
+/// Why a re-check under the lock found the source not applying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recheck {
+    Applies,
+    /// The probe skipped it (signed out, a choice missing).
+    ProbeSkipped,
+    /// The acquire ran a command of the source's own, and it failed.
+    CommandFailed,
+    /// Anything else: a probe or acquire error of heph's own, or a source
+    /// that needs tools first.
+    Failed,
+}
+
+/// Bumps the generation again however a login that bumped it ends, unless
+/// disarmed by its success (which bumps it itself, I-S7). Material a
+/// concurrent run minted under the interim generation, from the state as
+/// it was before the login (the person signed in before, the old role), is
+/// then never served after the login, failed or cancelled as it may be.
+/// A state with no generation (preparing it failed before the bump) stays
+/// signed out. A SIGKILL skips this: an accepted exemption.
+struct RekeyOnExit<'a> {
+    engine: &'a Engine,
+    rs: &'a RequestState,
+    addr: &'a Addr,
+    state: SignInState,
+    armed: bool,
+}
+
+impl Drop for RekeyOnExit<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let dir = self.state.dir().display();
+        match self.state.generation() {
+            Ok(Some(_)) => {
+                if let Err(e) = self.state.bump_generation() {
+                    tracing::warn!(state = %dir, error = %format!("{e:#}"), "re-keying a sign-in state after a login that did not finish");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(state = %dir, error = %format!("{e:#}"), "reading a sign-in state's generation after a login that did not finish");
+            }
+        }
+        self.rs.data.sign_in_generations.forget(self.state.digest());
+        if let Err(e) = self.engine.forget_credential(self.addr) {
+            tracing::warn!(addr = %self.addr, error = %format!("{e:#}"), "forgetting a credential after a login that did not finish");
+        }
+    }
+}
+
+/// Empties a state's `tmp/` when dropped: however a login ends, by error,
+/// cancel or panic.
+struct TmpSweep(SignInState);
+
+impl Drop for TmpSweep {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.empty_tmp() {
+            tracing::warn!(state = %self.0.dir().display(), error = %format!("{e:#}"), "emptying a sign-in state's tmp/");
+        }
+    }
+}
+
+/// The context a source signs in with: everything its acquire has, plus the
+/// terminal and the choice policy. Made only by
+/// [`Engine::run_source_login`] (I-S1).
+struct EngineLoginCtx<'a> {
+    inner: EngineSourceCtx<'a>,
+    sandbox: Option<&'a KeptSandbox>,
+    terminal: &'a dyn LoginTerminal,
+    /// The one terminal, shared by the interactive commands and the
+    /// choices of this login.
+    turn: TerminalMutex,
+    rechoose: bool,
+    /// The first refusal any call of this login returned: how the login
+    /// ends, whatever the source made of it.
+    refused: parking_lot::Mutex<Option<HostRefusal>>,
+}
+
+impl EngineLoginCtx<'_> {
+    fn sign_in(&self) -> anyhow::Result<&SourceSignIn> {
+        self.inner
+            .sign_in
+            .ok_or_else(|| anyhow::anyhow!("a sign-in context without a sign-in"))
+    }
+
+    /// `out`, remembering a refusal in it.
+    fn noted<T>(&self, out: anyhow::Result<T>) -> anyhow::Result<T> {
+        if let Err(e) = &out
+            && let Some(refusal) = hcore::hmemoizer::find::<HostRefusal>(e)
+        {
+            self.refused.lock().get_or_insert_with(|| refusal.clone());
+        }
+        out
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceContext for EngineLoginCtx<'_> {
+    fn root(&self) -> &Path {
+        self.inner.root()
+    }
+
+    fn env(&self, name: &str) -> Option<String> {
+        self.inner.env(name)
+    }
+
+    fn kinds(&self) -> &[MaterialKindDecl] {
+        self.inner.kinds()
+    }
+
+    async fn resolves(
+        &self,
+        program: &str,
+        runner: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        self.inner.resolves(program, runner).await
+    }
+
+    async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
+        self.inner.run_command(req).await
+    }
+
+    fn state_dir(&self) -> Option<&Path> {
+        self.inner.state_dir()
+    }
+
+    async fn state_read(&self, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.noted(self.inner.state_read(rel).await)
+    }
+
+    async fn state_write(&self, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.noted(self.inner.state_write(rel, bytes).await)
+    }
+
+    async fn state_remove(&self, rel: &str) -> anyhow::Result<()> {
+        self.noted(self.inner.state_remove(rel).await)
+    }
+
+    async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
+        self.noted(self.inner.choice(id, scope).await)
+    }
+}
+
+#[async_trait::async_trait]
+impl LoginContext for EngineLoginCtx<'_> {
+    async fn run_interactive(&self, req: CommandRequest) -> anyhow::Result<CommandExit> {
+        let sign_in = self.sign_in()?;
+        let engine = self.inner.engine;
+        let (rs, addr) = (self.inner.rs, self.inner.addr);
+        let CommandRequest {
+            argv,
+            env: own_env,
+            runner,
+            timeout,
+        } = req;
+        let (program, args) = argv
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("empty sign-in command"))?;
+        let runner_addr = runner
+            .as_deref()
+            .map(|r| engine.parse_credential_addr(r, addr))
+            .transpose()?;
+        let mut env = login_env(
+            acquire_base_env(),
+            &sign_in.decl.pass_env,
+            &own_env,
+            host_var,
+        );
+        if let Some(sb) = self.sandbox {
+            set_tools_path(&mut env, sb)?;
+        }
+        // The same lookup as acquire's (`run_acquire_command`): the tools'
+        // only, else the host's PATH, else the runner's.
+        let program_path = match (self.sandbox, &runner_addr) {
+            (Some(sb), _) => sb
+                .resolve_run0(OsStr::new(program))
+                .with_context(|| format!("credential {addr}: the sign-in command"))?,
+            (None, None) => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
+            (None, Some(_)) => PathBuf::from(program),
+        };
+        // A stray write lands in the state, never in the workspace. The
+        // generation written before `login` made the directory.
+        let cwd = sign_in.state.dir().to_path_buf();
+        let tty = self.terminal.is_terminal();
+        let stdout = if tty {
+            hproc::proc_exec::StdioSpec::Inherit
+        } else {
+            // `--json` stdout stays JSON: the device code goes to stderr.
+            use std::os::fd::AsFd as _;
+            hproc::proc_exec::StdioSpec::Fd(
+                std::io::stderr()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .context("duplicating stderr for a sign-in command")?,
+            )
+        };
+        let spec = hproc::proc_exec::Spec {
+            program: program_path,
+            args: args.iter().map(OsString::from).collect(),
+            env,
+            cwd,
+            stdin: if tty {
+                hproc::proc_exec::StdioSpec::Inherit
+            } else {
+                hproc::proc_exec::StdioSpec::Null
+            },
+            stdout,
+            stderr: hproc::proc_exec::StdioSpec::Inherit,
+            setsid: false,
+            ctty: false,
+        };
+
+        let _turn = self.turn.turn().await;
+        let held = self.terminal.hold(Hold::Input).await;
+        let stop = StdCancellationToken::new();
+        let _watchdog = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(enclose::enclose!(
+            (rs.ctoken() => parent, stop => token) async move {
+                tokio::select! {
+                    biased;
+                    () = parent.cancelled() => token.cancel(),
+                    () = tokio::time::sleep(timeout) => token.cancel_timed_out(),
+                }
+            }
+        )));
+        let status = match engine
+            .start_login(
+                rs,
+                program,
+                spec,
+                runner_addr.as_ref(),
+                Arc::new(stop.clone()),
+            )
+            .await
+        {
+            Ok(wait) => {
+                // Dropped mid-command, this stops the command before the
+                // terminal goes back.
+                let run = InteractiveRun {
+                    wait: Some(wait),
+                    held: Some(held),
+                    stop: stop.clone(),
+                };
+                run.finish(program).await
+            }
+            Err(e) => Err(e),
+        };
+        if stop.timed_out() {
+            return Ok(CommandExit::TimedOut(timeout));
+        }
+        if rs.ctoken().is_cancelled() {
+            return Err(anyhow::Error::new(CancelledError));
+        }
+        let exit = CommandExit::of(status?).unwrap_or(CommandExit::Code(0));
+        // The command owns Ctrl-C while it holds the terminal: the user's
+        // interrupt ends it, by the signal or by the shell's convention of
+        // exiting 128 + SIGINT. That is the login cancelled (exit 130), not a
+        // failed command.
+        if matches!(
+            exit,
+            CommandExit::Signal(libc::SIGINT) | CommandExit::Code(SIGINT_EXIT)
+        ) {
+            return Err(anyhow::Error::new(CancelledError));
+        }
+        Ok(exit)
+    }
+
+    async fn choose(&self, req: ChoiceRequest) -> anyhow::Result<Chosen> {
+        let sign_in = self.sign_in()?;
+        let turn = self.turn.turn().await;
+        let addr = self.inner.addr.format();
+        let env = host_var;
+        let cx = ChoiceContext {
+            addr: &addr,
+            plugin: &sign_in.plugin,
+            state: &sign_in.state,
+            rechoose: self.rechoose,
+            env: &env,
+            terminal: self.terminal,
+            ctoken: self.inner.rs.ctoken(),
+        };
+        self.noted(credential_state::choose(&cx, &turn, &req).await)
+    }
+}
+
+#[cfg(test)]
+#[path = "credential_sign_in_tests.rs"]
+mod tests;
