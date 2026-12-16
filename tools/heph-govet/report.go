@@ -22,7 +22,8 @@ package main
 // -heph-root when it is given. `posn` is golangci-lint's `file:line:col`, or
 // `file:line` when the column is 0; `start`/`end` are byte offsets. A finding
 // with `"fix_only": true` is one golangci-lint's per-file formatter cap drops:
-// only the fixer reads it (spec D26).
+// only the fixer reads it (spec D26). "heph:meta".suppressed lists the
+// findings golangci-lint's processors dropped, by reason (suppress.go).
 
 import (
 	"encoding/json"
@@ -53,6 +54,10 @@ type reportMeta struct {
 	RunTests           bool `json:"run_tests"`
 	MaxIssuesPerLinter int  `json:"max_issues_per_linter"`
 	MaxSameIssues      int  `json:"max_same_issues"`
+	// Suppressed is the findings golangci-lint's processors dropped, by
+	// reason (suppress.go). Additive: a reader that does not know it ignores
+	// it, so it is no version bump (A16).
+	Suppressed map[string]*suppressedKind `json:"suppressed,omitempty"`
 }
 
 type reportFinding struct {
@@ -97,6 +102,7 @@ func (p *plan) writeReport(w io.Writer, issues []*result.Issue) error {
 			RunTests:           p.lc.cfg.Run.AnalyzeTests,
 			MaxIssuesPerLinter: p.lc.cfg.Issues.MaxIssuesPerLinter,
 			MaxSameIssues:      p.lc.cfg.Issues.MaxSameIssues,
+			Suppressed:         p.suppressed.final(),
 		},
 	}
 	if len(issues) > 0 {
