@@ -200,6 +200,12 @@ func main() {
 	if err != nil {
 		fatal(err.Error())
 	}
+	// The run itself happens in a child, whose facts file this process puts
+	// in canonical order (reproducible.go). Before resetEnv: the child gets
+	// the environment heph gave.
+	if code, ok := runForCanonicalFacts(rest); ok {
+		os.Exit(code)
+	}
 	resetEnv(opts)
 	if opts.root != "" {
 		// Before anything in golangci-lint reads the working directory.
@@ -258,7 +264,7 @@ func main() {
 
 	// unitchecker reads every direct import's types from its vetx file; give the
 	// imports heph has no facts for (stdlib, unlinted modules) one. See vetx.go.
-	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath, ""); err != nil {
+	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath, "", os.Getenv(rawVetxEnv)); err != nil {
 		fatal(err.Error())
 	}
 	os.Args = append([]string{os.Args[0]}, rest...)
@@ -291,11 +297,13 @@ func runFactsOnly(unit *unitchecker.Config, opts hephOptions, cfgPath string, re
 	if err != nil {
 		fatal(err.Error())
 	}
-	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath, goVersion); err != nil {
+	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath, goVersion, os.Getenv(rawVetxEnv)); err != nil {
 		fatal(err.Error())
 	}
 	os.Args = append([]string{os.Args[0]}, rest...)
-	unitchecker.Main(analyzers...)
+	// The producers are silent and print their own errors (silence), so one
+	// root after them all is enough: it renames the files for the export.
+	unitchecker.Main(trimAnalyzer(opts.root, analyzers))
 }
 
 // readUnitConfig decodes the unitchecker cfg heph wrote.
