@@ -7,6 +7,7 @@ mod functions;
 mod hashin;
 mod hashout;
 mod labels;
+mod lint;
 mod outputs;
 mod packages;
 mod path;
@@ -187,6 +188,30 @@ pub enum InspectCommands {
     ///
     /// `heph inspect failure //web:e2e --json`
     Failure(failure::Args),
+    /// Explain a package's lint: config, enabled linters, suppressions
+    ///
+    /// Builds (or reads from the cache) the package's `lint-inspect` target
+    /// and prints the explanation its plugin wrote: the lint config and its
+    /// version, each enabled linter with where it was enabled (the config
+    /// file and line, or the default set), and the findings that were
+    /// suppressed, counted by reason with where each was suppressed. After a
+    /// passing lint check this runs no lint again: it reads the reports that
+    /// check cached.
+    ///
+    /// The argument is a package (`//pkg`, `./sub`), the current package when
+    /// absent, or a target address (`//pkg:name`) to print another target's
+    /// document. A failing lint check names this command in its message.
+    ///
+    /// --json prints the whole document as the plugin wrote it, versioned by
+    /// its own `schema` field. A package with no `lint-inspect` target exits 1
+    /// with `error: no target …`.
+    ///
+    /// Examples:
+    ///
+    /// `heph inspect lint //svc/api`
+    ///
+    /// `heph inspect lint --json`
+    Lint(lint::Args),
     /// List the targets attached to a file, and the command each one runs
     ///
     /// A target's `attach` entries place it on files, lines or pattern
@@ -286,6 +311,7 @@ impl InspectCommands {
             InspectCommands::Revdeps(args) => revdeps::execute(args, sink, session, global),
             InspectCommands::Path(args) => path::execute(args, sink, session, global),
             InspectCommands::Failure(args) => failure::execute(args, sink, session, global),
+            InspectCommands::Lint(args) => lint::execute(args, sink, session, global),
             InspectCommands::File(args) => file::execute(args, sink, session, global),
             InspectCommands::States(args) => states::execute(args, sink, session, global),
             InspectCommands::Functions(args) => functions::execute(args, sink, session, global),

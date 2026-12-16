@@ -40,6 +40,7 @@ mod gc_cli;
 mod gen_script;
 mod incomplete_cli;
 mod inspect_file_cli;
+mod inspect_lint_cli;
 mod json_cli;
 mod json_out_cli;
 mod json_print_gate;

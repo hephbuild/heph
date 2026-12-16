@@ -55,8 +55,9 @@ fn describe(out: &Output) -> String {
 #[test]
 fn missing_target_same_message_in_every_inspect_and_log() {
     let ws = workspace(CONFIG);
-    let commands: [&[&str]; 10] = [
+    let commands: [&[&str]; 11] = [
         &["inspect", "spec", "//p:abd"],
+        &["inspect", "lint", "//p:abd"],
         &["inspect", "failure", "//p:abd"],
         &["inspect", "def", "//p:abd"],
         &["inspect", "deps", "//p:abd"],
