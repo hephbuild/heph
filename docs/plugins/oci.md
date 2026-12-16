@@ -268,19 +268,18 @@ and `bases`, which is also the hermetic way to take one.
 
 ## Recipes
 
-Every recipe is two halves: a credential (`driver = "auth.credential"`) whose
-material has a `username` and a password, presented with
-`heph.oci.docker([...])`, and consumers that name it in `credentials`. Each
-material is looked up by field name: the secret under `token`, `password`,
-`secret` or `value`, the username under `username` or `user`.
+Every recipe is two halves: a credential (`driver = "auth.credential"`)
+presented with `heph.oci.docker([...])`, and consumers that name it in
+`credentials`. Each material is looked up by field name: the secret under
+`token`, `password`, `secret` or `value`, the username under `username` or
+`user`. A token-only source takes the registry's username from
+`heph.oci.docker(..., username = "…")`.
 
 ### ghcr.io: `gh auth token` on a laptop, the job's token on Actions
 
 `heph.gh.cli_token()` and `heph.gh.job_token()` yield a bearer token with no
-username, which the registry drivers refuse (see
-[Troubleshooting](#troubleshooting)). Write the two sources out with the
-username ghcr.io expects (it accepts any name; `x-access-token` is GitHub's
-convention):
+username. ghcr.io accepts any name under it; `x-access-token` is GitHub's
+convention:
 
 ```python
 # //auth/BUILD
@@ -288,19 +287,12 @@ ghcr = target(
     name    = "ghcr",
     driver  = "auth.credential",
     sources = [
-        # GitHub Actions: the workflow sets USERNAME and PASSWORD (below).
-        # An `env` source names each field after its variable, lowercased.
-        heph.auth.env(["USERNAME", "PASSWORD"], when = "env:GITHUB_ACTIONS"),
-        # Laptop: the developer's gh login. The raw output is the password.
-        heph.auth.exec(
-            ["gh", "auth", "token"],
-            kind   = "basic",
-            fields = {"username": heph.auth.literal("x-access-token")},
-            login  = [["gh", "auth", "login"]],
-            tools  = ["//tools:gh"],
-        ),
+        # GitHub Actions: the job's token. The workflow exports it (below).
+        heph.gh.job_token(when = "ci:github_actions"),
+        # Laptop: the developer's gh login.
+        heph.gh.cli_token(tools = "//tools:gh"),
     ],
-    present = heph.oci.docker(["ghcr.io"]),
+    present = heph.oci.docker(["ghcr.io"], username = "x-access-token"),
 )
 
 # //app/BUILD
@@ -329,8 +321,7 @@ steps:
   - uses: actions/checkout@v4
   - run: heph run //app:push
     env:
-      USERNAME: ${{ github.actor }}
-      PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 ### Amazon ECR
@@ -344,28 +335,22 @@ the credential, the AWS identity it runs as, and an `oci.push` and a
 
 ### Google Artifact Registry
 
-`heph.gcp.access_token` yields a bearer token with no username, so write the
-source out with Artifact Registry's username, `oauth2accesstoken` (see
-[`heph.gcp.access_token`](gcp.md#hephgcpaccess_token) for why it reads
-`config-helper`):
+[`heph.gcp.access_token`](gcp.md#hephgcpaccess_token) yields gcloud's login
+as a bearer token with no username; Artifact Registry takes it under
+`oauth2accesstoken`:
 
 ```python
 # //auth/BUILD
 gar = target(
     name    = "gar",
     driver  = "auth.credential",
-    sources = [heph.auth.exec(
-        ["gcloud", "config", "config-helper", "--format=json"],
-        kind    = "basic",
-        fields  = {"username": heph.auth.literal("oauth2accesstoken"),
-                   "password": "credential.access_token"},
-        expires = "credential.token_expiry",
-        login   = [["gcloud", "auth", "login"]],
-        tools   = ["//tools:gcloud"],
-    )],
-    present = heph.oci.docker(["europe-docker.pkg.dev"]),
+    sources = [heph.gcp.access_token(tools = "//tools:gcloud")],
+    present = heph.oci.docker(["europe-docker.pkg.dev"], username = "oauth2accesstoken"),
 )
 ```
+
+<!-- tested: crates/e2e/tests/credential.rs::a_bearer_token_answers_docker_under_the_configured_username -->
+
 
 ### The registry drivers
 
@@ -530,11 +515,15 @@ hub = target(
   other way (plain `env`, say).
   <!-- tested: crates/e2e/tests/oci_credential.rs::a_pull_whose_credentials_do_not_cover_the_registry_fails_before_the_network -->
 - `` registry "ghcr.io" is covered by more than one declared credential (//auth:a, //auth:b); a request carries one identity, so drop it from all but one ``.
-- `` the credential's material has a token but no username. A registry takes a token as the password of basic auth, under a username it chooses — give the material a `username` field … ``:
-  the source yields a bare token (`heph.gh.cli_token`, `heph.gh.job_token`,
-  `heph.gcp.access_token`). Write it out as `heph.auth.exec` with `kind =
-  "basic"` and `fields = {"username": heph.auth.literal("…")}`, as the ghcr.io
-  and Artifact Registry recipes do.
+- `` credential //auth:x: source 1 (…) yields bearer (fields: token), but `oci.docker` needs `username` (spelled username or user); it accepts basic. A registry takes a token as the password of basic auth, under a username of its own convention: pass it as `username = "…"` to `heph.oci.docker` … ``,
+  at parse (or at acquire, for a source whose yield is known only then): the
+  source yields a bare token (`heph.gh.cli_token`, `heph.gh.job_token`,
+  `heph.gcp.access_token`) and the presentation names no `username`. Pass the
+  registry's, as the ghcr.io and Artifact Registry recipes do.
+  <!-- tested: crates/e2e/tests/credential.rs::a_bearer_token_to_docker_without_a_username_is_refused_before_the_run -->
+- `` the credential's material has a token but no username. A registry takes a token as the password of basic auth, under a username it chooses — give the material a `username` field … ``,
+  from a registry driver: the helper answered the docker CLI's `<token>`
+  marker (`username = "<token>"`), which the drivers do not send.
 - `` … (the request was anonymous: this target names no `credentials` and does not set `ambient_credentials = True`. A private image needs one of them) ``:
   the registry refused a request that carried no identity. Add `credentials`.
 - `` the request for "https://index.docker.io/v1/" matches none of the declared docker.io ``,

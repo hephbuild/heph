@@ -473,24 +473,17 @@ heph.auth.oidc(
 
 ### GitHub Container Registry
 
-`job_token` and `cli_token` yield a bearer with no username, and the `oci`
-drivers refuse material without one, so ghcr.io takes its own sources: on
-Actions the workflow's `USERNAME` and `PASSWORD`, on a laptop `gh auth
-token` as the password under a literal username (ghcr.io accepts any):
+`job_token` and `cli_token` yield a bearer with no username. ghcr.io takes
+it under any name, which `heph.oci.docker`'s `username` supplies
+(`x-access-token` is GitHub's convention):
 
 ```python
 # //auth/BUILD
 target(
     name    = "ghcr",
     driver  = "auth.credential",
-    sources = [
-        heph.auth.env(["USERNAME", "PASSWORD"], when = "ci:github_actions"),
-        heph.auth.exec(["gh", "auth", "token"], kind = "basic",
-                       fields = {"username": heph.auth.literal("x-access-token")},
-                       login  = [["gh", "auth", "login", "--scopes", "write:packages"]],
-                       tools  = ["//tools:gh"]),
-    ],
-    present = heph.oci.docker(["ghcr.io"]),
+    sources = GITHUB,   # job_token on Actions, cli_token on a laptop (above)
+    present = heph.oci.docker(["ghcr.io"], username = "x-access-token"),
 )
 ```
 
@@ -499,8 +492,7 @@ permissions:
   contents: read
   packages: write
 env:
-  USERNAME: ${{ github.actor }}
-  PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 `gh auth login`'s default scopes do not include packages; an existing login
