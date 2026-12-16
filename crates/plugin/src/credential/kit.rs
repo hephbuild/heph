@@ -176,6 +176,7 @@ pub fn template_requires<'a>(
             spellings: vec![n.clone()],
             name: n,
             required: true,
+            hint: None,
         })
         .collect())
 }
@@ -328,6 +329,7 @@ pub fn accepts(name: &str, spellings: &[&str], required: bool) -> AcceptedField 
         name: name.to_string(),
         spellings: spellings.iter().map(|s| (*s).to_string()).collect(),
         required,
+        hint: None,
     }
 }
 

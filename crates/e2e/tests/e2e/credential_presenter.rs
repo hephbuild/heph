@@ -231,7 +231,7 @@ const DOCKER_CREDENTIAL: &str = r#"
 target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"token\":\"reg-material\"}'"],
            fields = {"token": "token"})],
-       present = heph.auth.docker(["ghcr.io"]))
+       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))
 "#;
 
 /// The target's tools lead `PATH`, the presentation's shim directory comes
