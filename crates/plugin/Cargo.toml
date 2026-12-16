@@ -15,6 +15,8 @@ htspec-derive = { path = "../htspec-derive" }
 # `derive(Shape)` on the row view, so `inspect file`'s field snapshot pins it.
 output-derive = { path = "../output-derive" }
 anyhow = "1.0.104"
+# `credential::sign_in::state_bytes`: state file bytes across the cdylib seam.
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 async-trait = "0.1.92"

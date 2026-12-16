@@ -767,7 +767,11 @@ impl std::error::Error for NoApplicableSourceError {}
 pub struct AuthRequiredError {
     pub addr: Addr,
     pub source: String,
+    /// Empty for a source that signs in itself: `heph auth login <addr>`
+    /// drives it.
     pub login: Vec<Vec<String>>,
+    /// Why, when the source said ("not signed in", "no role chosen …").
+    pub reason: Option<String>,
 }
 
 impl std::fmt::Display for AuthRequiredError {
@@ -776,7 +780,11 @@ impl std::fmt::Display for AuthRequiredError {
             f,
             "credential {} needs a sign-in ({})",
             self.addr, self.source
-        )
+        )?;
+        match &self.reason {
+            Some(reason) => write!(f, ": {reason}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -828,33 +836,9 @@ impl std::fmt::Display for ClientUnreachable {
 
 impl std::error::Error for ClientUnreachable {}
 
-/// How a credential command ended, when it did not succeed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandExit {
-    /// It exited with this non-zero code.
-    Code(i32),
-    /// A signal ended it.
-    Signal(i32),
-    /// It was still running at the source's `timeout`, and was stopped.
-    TimedOut(std::time::Duration),
-}
-
-impl CommandExit {
-    /// How `status` ended; `None` for a success.
-    fn of(status: std::process::ExitStatus) -> Option<Self> {
-        use std::os::unix::process::ExitStatusExt as _;
-        if status.success() {
-            return None;
-        }
-        Some(match (status.code(), status.signal()) {
-            (Some(code), _) => Self::Code(code),
-            (None, Some(sig)) => Self::Signal(sig),
-            // Neither a code nor a signal: a stopped child, which `wait`
-            // does not report for a process it did not trace.
-            (None, None) => Self::Code(-1),
-        })
-    }
-}
+/// How a credential command ended, when it did not succeed. The plugin
+/// SDK's, so a signing-in source can tell a signal from an exit.
+pub use hplugin::credential::source::CommandExit;
 
 /// A source's command ran and did not succeed: `program` as the source
 /// names it, how it ended, and what it said on stderr (never stdout, which
@@ -2226,6 +2210,7 @@ impl Engine {
                     addr: addr.clone(),
                     source: first.label.clone(),
                     login,
+                    reason: None,
                 }
                 .context(NoApplicableSourceError {
                     addr: addr.clone(),
@@ -3228,10 +3213,11 @@ impl Engine {
             SourceAcquired::Material(m) => Ok(m.into()),
             // Typed, never text: the same refusal a stale session gets, so
             // `heph auth login` is what the error offers.
-            SourceAcquired::NeedsLogin { argv } => Err(AuthRequiredError {
+            SourceAcquired::NeedsLogin { argv, reason } => Err(AuthRequiredError {
                 addr: addr.clone(),
                 source: source.label(),
                 login: argv,
+                reason,
             }
             .into()),
         }

@@ -9,6 +9,10 @@
 //! runner, never a spawn of its own (D25). Outcomes cross typed
 //! ([`ProbeOutcome::Skip`], [`Acquired::NeedsLogin`]), never as text.
 
+pub use super::sign_in::{
+    ChoiceFrom, ChoiceRequest, ChoiceUnavailable, Chosen, CommandExit, HostRefusal, LoginContext,
+    LoginRequest, SignIn, SignInDecl, SignInReport,
+};
 use super::{AcceptedField, Material};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -223,9 +227,12 @@ impl ProbeOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Acquired {
     Material(Material),
-    /// The source needs a sign-in first: these argvs, in order.
+    /// The source needs a sign-in first: these argvs, in order. A source
+    /// that signs in itself ([`SignIn`]) returns none, and says why.
     NeedsLogin {
         argv: Vec<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 }
 
@@ -274,6 +281,40 @@ pub trait SourceContext: Send + Sync {
     /// Run a command through the host's exec runner, with the source's
     /// nested credentials presented to it, killed on cancel or timeout.
     async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput>;
+
+    /// The source's per-user state directory, for a source with a
+    /// [`SignIn`]: the path only, created by the first write. A source puts
+    /// it in a command's `env`; it never opens it itself.
+    fn state_dir(&self) -> Option<&Path> {
+        None
+    }
+    /// The state file at `rel` (`/`-separated parts of
+    /// `[A-Za-z0-9._-]{1,255}`), `None` when it does not exist. At most 1 MiB.
+    async fn state_read(&self, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Err(no_state("state_read", rel))
+    }
+    /// Write `bytes` at `rel`, atomically and readable by the user only. At
+    /// most 1 MiB.
+    async fn state_write(&self, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let _ = bytes;
+        Err(no_state("state_write", rel))
+    }
+    /// Remove the file or the whole subtree at `rel`, never following a link.
+    /// A missing one is not an error.
+    async fn state_remove(&self, rel: &str) -> anyhow::Result<()> {
+        Err(no_state("state_remove", rel))
+    }
+    /// The stored answer to the choice `id` among `scope`, if any. A
+    /// variable is never read here: only `heph auth login` reads one.
+    async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
+        Err(no_state("choice", &format!("{id}/{scope}")))
+    }
+}
+
+/// A state call on a context that keeps none: a source without a
+/// [`SignIn`], or a host that predates state.
+fn no_state(what: &str, rel: &str) -> anyhow::Error {
+    anyhow::anyhow!("{what}({rel:?}): this source keeps no state (it declares no sign-in)")
 }
 
 /// A source kind: one way to obtain material.
@@ -303,6 +344,21 @@ pub trait CredentialSource: Send + Sync {
         ctx: &dyn SourceContext,
         config: &serde_json::Value,
     ) -> anyhow::Result<Acquired>;
+    /// The handle to the source's sign-in, for a source that keeps per-user
+    /// state and drives its own sign-in. Not the "does it sign in" predicate:
+    /// [`sign_in_decl`](Self::sign_in_decl) is, and the host asks it first. A
+    /// source loaded from a cdylib answers `Some` here whatever it does; the
+    /// handle is valid only once `sign_in_decl` returned `Some`.
+    fn sign_in(&self) -> Option<&dyn SignIn> {
+        None
+    }
+    /// The state this declaration keeps, or `None` for a source that does
+    /// not sign in itself. What the host decides by: a source loaded from a
+    /// cdylib answers it across the seam, where [`sign_in`](Self::sign_in)
+    /// alone cannot tell.
+    fn sign_in_decl(&self, config: &serde_json::Value) -> anyhow::Result<Option<SignInDecl>> {
+        self.sign_in().map(|s| s.decl(config)).transpose()
+    }
 }
 
 /// The kinds a source yields and a presentation accepts did not meet (I14).
@@ -414,10 +470,11 @@ mod tests {
         assert_eq!(back, skip);
         let login = Acquired::NeedsLogin {
             argv: vec![vec!["aws".into(), "sso".into(), "login".into()]],
+            reason: None,
         };
         let json = serde_json::to_string(&login).expect("ser");
         match serde_json::from_str::<Acquired>(&json).expect("de") {
-            Acquired::NeedsLogin { argv } => assert_eq!(argv[0][0], "aws"),
+            Acquired::NeedsLogin { argv, .. } => assert_eq!(argv[0][0], "aws"),
             Acquired::Material(_) => panic!("NeedsLogin arrived as material"),
         }
     }
