@@ -416,13 +416,24 @@ pub(crate) fn build_spec(p: LintFactsParams) -> hplugin::provider::TargetSpec {
     }
 }
 
-/// heph-govet's arguments for a facts-only run: the coordinates, `run.go`
-/// when set, then the cfg. No `-heph-root` or `-heph-variant`: there is no
-/// report.
-fn govet_args(def: &GoLintFactsDef, cfg_path: &std::path::Path) -> Vec<OsString> {
+/// heph-govet's arguments for a facts-only run: the sandbox root, the
+/// coordinates, `run.go` when set, then the cfg. No `-heph-variant`: there is
+/// no report.
+///
+/// `-heph-root` is the sandbox workspace root: heph-govet names each source
+/// file relative to it in the facts' export data, so the bytes do not depend
+/// on where the sandbox is.
+fn govet_args(
+    def: &GoLintFactsDef,
+    ws_root: &std::path::Path,
+    cfg_path: &std::path::Path,
+) -> Vec<OsString> {
     let flag = |name: &str, value: &str| OsString::from(format!("-heph-{name}={value}"));
+    let mut root = OsString::from("-heph-root=");
+    root.push(ws_root.as_os_str());
     let mut args = vec![
         flag("facts-only", "1"),
+        root,
         flag("goos", &def.goos),
         flag("goarch", &def.goarch),
         flag("cgo-enabled", if def.cgo_enabled { "1" } else { "0" }),
@@ -448,6 +459,7 @@ async fn run_inner(
         crate::plugingo::toolchain::resolve_consumer_toolchain(req, std.toolchain_probe.as_ref())
     });
     let pkg_dir = req.sandbox_pkg_dir.clone();
+    let ws_root = req.sandbox_ws_dir.clone();
     let govet_bin = single_staged_path(req, &def.deps, GOVET_TOOL_GROUP)
         .context("locate staged heph-govet binary (govet_tool dep not staged?)")?;
     let UnitImports {
@@ -456,10 +468,17 @@ async fn run_inner(
         package_vetx,
     } = unit_imports(req, &def.deps, &def.import_paths)?;
 
-    let (dir, go_files) = match (&def.std, toolchain) {
+    let (dir, go_files, env) = match (&def.std, toolchain) {
         (Some(std), Some(toolchain)) => {
             let goroot = toolchain.await?.goroot;
             let dir = goroot.join("src").join(&def.import_path);
+            // heph-govet names a file under its GOROOT `$GOROOT/...` in the
+            // facts' export data. A launcher's GOROOT is the host's and a
+            // pinned SDK's is in the sandbox: either way, not part of the
+            // bytes. heph-govet is built `-trimpath`, so it knows no GOROOT
+            // of its own; this is the only place it learns it.
+            let env =
+                HashMap::from([("GOROOT".to_string(), goroot.to_string_lossy().into_owned())]);
             let files = std
                 .files
                 .iter()
@@ -473,9 +492,13 @@ async fn run_inner(
                     import_map.insert(src.to_string(), ip.clone());
                 }
             }
-            (dir, files)
+            (dir, files, env)
         }
-        _ => (pkg_dir.clone(), def.deps.staged_paths(req, "")?),
+        _ => (
+            pkg_dir.clone(),
+            def.deps.staged_paths(req, "")?,
+            HashMap::new(),
+        ),
     };
 
     let vetx_output = pkg_dir.join(LINT_FACTS);
@@ -510,8 +533,8 @@ async fn run_inner(
     let mut log = ToolLog::new(&mut req.request);
     let stdout = exec_govet(
         std::path::Path::new(&govet_bin),
-        govet_args(def, &cfg_path),
-        &HashMap::new(),
+        govet_args(def, &ws_root, &cfg_path),
+        &env,
         &pkg_dir,
         &mut log,
         super::runner::runner_ref(req.request.request_id, def.runner.as_ref()),
