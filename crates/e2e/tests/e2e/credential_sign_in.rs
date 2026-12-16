@@ -50,23 +50,23 @@ fn workspace(control: &Arc<Control>, creds: &[(&str, String)]) -> Workspace {
     ws
 }
 
-fn addr(name: &str) -> Addr {
+pub(crate) fn addr(name: &str) -> Addr {
     parse_addr(&format!("//auth:{name}")).expect("addr")
 }
 
 /// What the next `heph` sees: nothing held in this process.
-fn next_invocation(ws: &Workspace) {
+pub(crate) fn next_invocation(ws: &Workspace) {
     ws.engine.forget_credentials();
 }
 
-async fn acquire(ws: &Workspace, name: &str) -> anyhow::Result<Acquired> {
+pub(crate) async fn acquire(ws: &Workspace, name: &str) -> anyhow::Result<Acquired> {
     let rs = ws.engine.new_state();
     ws.engine
         .acquire_credential(&rs, &addr(name), &Chain::root())
         .await
 }
 
-fn field(acquired: &Acquired, name: &str) -> String {
+pub(crate) fn field(acquired: &Acquired, name: &str) -> String {
     acquired
         .material
         .fields
@@ -93,7 +93,7 @@ async fn login_in(
         .await
 }
 
-async fn login(
+pub(crate) async fn login(
     ws: &Workspace,
     name: &str,
     req: LoginRequest,
@@ -103,7 +103,7 @@ async fn login(
 }
 
 /// `//auth:<name>`'s state directory.
-async fn state_dir(ws: &Workspace, name: &str) -> PathBuf {
+pub(crate) async fn state_dir(ws: &Workspace, name: &str) -> PathBuf {
     let rs = ws.engine.new_state();
     let spec = Arc::clone(&ws.engine)
         .get_spec(rs, &addr(name))
@@ -123,29 +123,29 @@ fn generation(dir: &Path) -> Option<Vec<u8>> {
     std::fs::read(dir.join("generation")).ok()
 }
 
-fn tmp_is_empty(dir: &Path) -> bool {
+pub(crate) fn tmp_is_empty(dir: &Path) -> bool {
     std::fs::read_dir(dir.join("tmp")).map_or(true, |mut d| d.next().is_none())
 }
 
 #[expect(clippy::panic, reason = "a test helper failing its test")]
-fn auth_required(e: &anyhow::Error) -> &AuthRequiredError {
+pub(crate) fn auth_required(e: &anyhow::Error) -> &AuthRequiredError {
     hcore::hmemoizer::find::<AuthRequiredError>(e)
         .unwrap_or_else(|| panic!("not a sign-in error: {e:#}"))
 }
 
 #[expect(clippy::panic, reason = "a test helper failing its test")]
-fn signed_in(outcome: SourceLogin) -> hplugin::credential::source::SignInReport {
+pub(crate) fn signed_in(outcome: SourceLogin) -> hplugin::credential::source::SignInReport {
     match outcome {
         SourceLogin::SignedIn { report, .. } => report,
         SourceLogin::Applies => panic!("the login did nothing"),
     }
 }
 
-const PLAIN: LoginRequest = LoginRequest {
+pub(crate) const PLAIN: LoginRequest = LoginRequest {
     reauth: false,
     rechoose: false,
 };
-const FORCE: LoginRequest = LoginRequest {
+pub(crate) const FORCE: LoginRequest = LoginRequest {
     reauth: true,
     rechoose: true,
 };
