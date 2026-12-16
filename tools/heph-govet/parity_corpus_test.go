@@ -334,6 +334,31 @@ func Addrs(xs []int) []*int {
 `,
 }
 
+// loopModule copies a loop variable and counts with a three-clause loop:
+// copyloopvar and intrange report both from Go 1.22. Below it golangci-lint
+// swaps them for no-op linters that only warn (WithNoopFallback).
+func loopModule(goVersion string) map[string]string {
+	return map[string]string{
+		"go.mod": "module " + parityModulePath + "\n\ngo " + goVersion + "\n",
+		"l/l.go": `// Package l loops.
+package l
+
+// Sum adds xs and the first three counts.
+func Sum(xs []int) int {
+	total := 0
+	for _, x := range xs {
+		x := x
+		total += x
+	}
+	for i := 0; i < 3; i++ {
+		total += i
+	}
+	return total
+}
+`,
+	}
+}
+
 func parityCases() []parityCase {
 	return []parityCase{
 		{name: "no config", module: corpusModule, minFindings: 10},
@@ -398,6 +423,12 @@ linters:
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n")},
 		{name: "cgo", module: cgoModule, minFindings: 3, cgo: true,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n  exclusions:\n    generated: disable\n")},
+		// Below Go 1.22, copyloopvar and intrange run nothing in either, and the
+		// rest of `all` still runs; the 1.22 case shows both would report.
+		{name: "go 1.21 loop linters", module: loopModule("1.21"), minFindings: 1,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: all\n" + layer1Disabled)},
+		{name: "go 1.22 loop linters", module: loopModule("1.22"), minFindings: 2,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [copyloopvar, intrange]\n")},
 		{name: "toolchain line", module: toolchainModule, minFindings: 1,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [revive]\n  settings:\n    revive:\n" +
 				"      rules:\n        - name: range-val-address\n        - name: var-naming\n")},
