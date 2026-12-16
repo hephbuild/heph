@@ -277,7 +277,11 @@ impl std::fmt::Display for KindMismatch {
             "credential {}: source {} ({}) yields {kind} ({what}: {fields}), but `{}` needs \
              {missing}; it accepts {accepted}",
             self.credential, self.index, self.label, self.presenter
-        )
+        )?;
+        for hint in self.missing.iter().filter_map(|a| a.hint.as_deref()) {
+            write!(f, ". {hint}")?;
+        }
+        Ok(())
     }
 }
 
@@ -378,6 +382,54 @@ mod tests {
         assert_eq!(accepted_kinds(&session, &kinds), ["pair"]);
         // Reading nothing accepts no kind in particular.
         assert!(accepted_kinds(&[], &kinds).is_empty());
+    }
+
+    /// A refusal ends with the hint of each field it misses, and only those.
+    #[test]
+    fn a_mismatch_ends_with_the_missing_fields_hints() {
+        use crate::credential::kit::accepts;
+        let needs = [
+            accepts("secret", &["token"], true),
+            accepts("username", &["username"], true).with_hint("pass `username = \"…\"`"),
+        ];
+        let yields = Yield::Fields(set(&["token"]));
+        let missing = check_kind(&yields, &needs).expect_err("no username");
+        let err = KindMismatch {
+            credential: "//c:c".into(),
+            index: 1,
+            label: "exec".into(),
+            yields,
+            yields_kind: Some("bearer".into()),
+            presenter: "p.q".into(),
+            missing,
+            accepted: vec!["basic".into()],
+        };
+        assert!(
+            err.to_string()
+                .ends_with("it accepts basic. pass `username = \"…\"`"),
+            "{err}"
+        );
+        // Nothing missed with a hint: the message is unchanged.
+        let plain = KindMismatch {
+            missing: vec![accepts("secret", &["token"], true)],
+            ..err
+        };
+        assert!(plain.to_string().ends_with("it accepts basic"), "{plain}");
+    }
+
+    /// A field without a hint is the wire shape a plugin predating `hint`
+    /// writes and reads.
+    #[test]
+    fn an_unhinted_field_keeps_its_wire_shape() {
+        use crate::credential::kit::accepts;
+        let field = accepts("token", &["token"], true);
+        let json = serde_json::to_value(&field).expect("ser");
+        assert_eq!(
+            json,
+            serde_json::json!({"name": "token", "spellings": ["token"], "required": true})
+        );
+        let back: AcceptedField = serde_json::from_value(json).expect("de");
+        assert_eq!(back, field);
     }
 
     #[test]

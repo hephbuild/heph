@@ -1397,7 +1397,7 @@ async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result
         "auth",
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf registry-material"])],
-       present = heph.auth.docker(["ghcr.io"]))"#,
+       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
     ws.write_build_file(
         "app",
@@ -1412,6 +1412,162 @@ async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result
         serde_json::from_str(&common::artifact_string(&*ws.run("//app:a").await?))
             .expect("valid json");
     assert_eq!(doc["credHelpers"]["ghcr.io"], "heph");
+    Ok(())
+}
+
+/// A token-only source (`bearer`) for a registry.
+const BEARER_SOURCE: &str = r#"heph.auth.exec(
+           ["sh", "-c", "printf '{\"token\":\"ya29-material\"}'"],
+           fields = {"token": "token"})"#;
+
+/// The socket and token a helper shim (`exec '<exe>' '__auth-helper' … '--socket'
+/// '<path>' '--token' '<token>' "$@"`) names.
+fn shim_args(script: &str) -> anyhow::Result<(std::path::PathBuf, String)> {
+    let words: Vec<&str> = script
+        .split_whitespace()
+        .map(|w| w.trim_matches('\''))
+        .collect();
+    let after = |flag: &str| {
+        words
+            .iter()
+            .position(|w| *w == flag)
+            .and_then(|i| words.get(i + 1))
+            .map(|w| (*w).to_string())
+            .with_context(|| format!("no {flag} in the shim {script:?}"))
+    };
+    Ok((
+        std::path::PathBuf::from(after("--socket")?),
+        after("--token")?,
+    ))
+}
+
+/// The contents of `path` once it exists, within a minute.
+async fn wait_for(path: &std::path::Path) -> anyhow::Result<String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            return Ok(s);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A bearer token presented with `username` answers the docker helper as
+/// basic auth under that name: what Docker (and the registry) gets for
+/// `registry.example`. In-process the shim cannot run (it calls back into
+/// the current exe, this test binary), so the consumer publishes its shim and
+/// waits, and the test asks the run's socket as `heph __auth-helper
+/// oci.docker` would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bearer_token_answers_docker_under_the_configured_username() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let shim = ws.dir.path().join("shim.txt");
+    let go = ws.dir.path().join("go");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [{BEARER_SOURCE}],
+       present = heph.auth.docker(["registry.example"], username = "oauth2accesstoken"))"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "a", driver = "bash", out = [], cache = False,
+       credentials = ["//auth:t"],
+       run = ["""IFS=:
+for d in $PATH; do
+  for f in "$d"/docker-credential-heph*; do
+    if [ -x "$f" ]; then cat "$f" > '{shim}.tmp' && mv '{shim}.tmp' '{shim}'; break 2; fi
+  done
+done
+i=0; while [ ! -e '{go}' ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done"""])"#,
+            shim = shim.display(),
+            go = go.display(),
+        ),
+    );
+    let asked = async {
+        let script = wait_for(&shim).await;
+        let answer = async {
+            let (socket, token) = shim_args(&script?)?;
+            tokio::task::spawn_blocking(move || {
+                heph::engine::credential_socket::ask(
+                    &socket,
+                    &token,
+                    "oci.docker",
+                    Some("get"),
+                    &b"registry.example\n"[..],
+                )
+            })
+            .await?
+        }
+        .await;
+        std::fs::write(&go, b"").context("release the consumer")?;
+        answer
+    };
+    let (run, answer) = tokio::join!(ws.run("//app:a"), asked);
+    run?;
+    let doc: serde_json::Value = serde_json::from_slice(&answer?).context("the helper's answer")?;
+    assert_eq!(
+        doc,
+        serde_json::json!({
+            "ServerURL": "registry.example",
+            "Username": "oauth2accesstoken",
+            "Secret": "ya29-material",
+        })
+    );
+    Ok(())
+}
+
+/// The same bearer token without `username` is refused before anything
+/// runs: the declaration accepts only basic material then, and the refusal
+/// says what to set.
+#[tokio::test]
+async fn a_bearer_token_to_docker_without_a_username_is_refused_before_the_run()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("ran");
+    let acquired = ws.dir.path().join("acquired");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "touch '{acquired}'; printf '{{\"token\":\"ya29-material\"}}'"],
+           fields = {{"token": "token"}})],
+       present = heph.auth.docker(["registry.example"]))"#,
+            acquired = acquired.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "a", driver = "bash", out = [], cache = False,
+       credentials = ["//auth:t"], run = ["touch '{ran}'"])"#,
+            ran = ran.display(),
+        ),
+    );
+    let err = format!("{:#}", expect_err(ws.run("//app:a").await, "refused"));
+    for want in [
+        "`oci.docker` needs `username`",
+        "it accepts basic",
+        "username = \"…\"",
+        "oauth2accesstoken",
+    ] {
+        assert!(err.contains(want), "want {want:?}: {err}");
+    }
+    assert!(!err.contains("ya29-material"), "{err}");
+    assert!(
+        !acquired.exists(),
+        "the source ran: refused at acquire, not at parse"
+    );
+    assert!(!ran.exists(), "the consumer ran before the refusal");
     Ok(())
 }
 
