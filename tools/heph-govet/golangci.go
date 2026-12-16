@@ -124,6 +124,8 @@ type plan struct {
 	buildCache map[string]bool
 	// fixOnly is the issues only `max_per_file_from_linter` dropped (see process).
 	fixOnly map[*result.Issue]bool
+	// suppressed is what the processors dropped, and why (suppress.go).
+	suppressed suppressions
 	// producers are the silent fact producers the enabled linters do not run (A15).
 	producers []*analysis.Analyzer
 }
@@ -632,12 +634,23 @@ func outsideFile(f *token.File, p token.Pos) bool {
 func (p *plan) process(issues []*result.Issue) ([]*result.Issue, error) {
 	if len(issues) != 0 {
 		for _, proc := range p.processors {
+			// A recorded filter's input, before Process reorders it (nolint_filter sorts in place).
+			reason := suppressionReasons[proc.Name()]
+			in := issues
+			if reason != "" {
+				in = slices.Clone(issues)
+			}
 			out, err := proc.Process(issues)
 			if err != nil {
 				return nil, fmt.Errorf("golangci-lint's %s processor: %w", proc.Name(), err)
 			}
 			if out == nil {
 				out = []*result.Issue{}
+			}
+			if reason != "" {
+				if err := p.recordDropped(proc, reason, in, out); err != nil {
+					return nil, err
+				}
 			}
 			if proc.Name() == "max_per_file_from_linter" && len(out) != len(issues) {
 				kept := make(map[*result.Issue]bool, len(out))

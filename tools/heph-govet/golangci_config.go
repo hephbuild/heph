@@ -129,6 +129,9 @@ type lintConfig struct {
 	cfg  *config.Config
 	path string     // "" when there is no config file
 	doc  *yaml.Node // the file's YAML, for config:line; nil without a file
+	// absPath is path made absolute at load, for workspace-relative
+	// config:line in the report (suppress.go) and -explain.
+	absPath string
 }
 
 // loadLintConfig loads path (or golangci-lint's defaults when path is "") the
@@ -175,7 +178,7 @@ type newLoader func(logutils.Log, *viper.Viper, *pflag.FlagSet, config.LoaderOpt
 // loadGolangciConfig is the part of loading both modes share: the explicit
 // path or none, the closed relative-path-mode set, and `run.go`.
 func loadGolangciConfig(path, goVersion string, log logutils.Log, newLoader newLoader) (*lintConfig, error) {
-	lc := &lintConfig{cfg: config.NewDefault(), path: path}
+	lc := &lintConfig{cfg: config.NewDefault(), path: path, absPath: absConfigPath(path)}
 	v := viper.New()
 	for k, d := range flagDefaults {
 		v.SetDefault(k, d)
