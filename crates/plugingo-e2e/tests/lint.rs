@@ -564,6 +564,47 @@ async fn lint_musttag_gets_the_module_path() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A9: gci's `localmodule` section is the module heph writes into the
+/// unitchecker cfg. gci would ask `go env GOMOD`, which the sandbox cannot run,
+/// and without a module a `localmodule` section fails the analysis.
+#[tokio::test]
+async fn lint_gci_localmodule_gets_the_module_path() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "util/util.go",
+        "// Package util helps.\npackage util\n\n// Name is a name.\nconst Name = \"x\"\n",
+    );
+    // The module's own import shares the standard library's group.
+    ws.write_file(
+        "lib/use.go",
+        "package lib\n\nimport (\n\t\"fmt\"\n\t\"example.com/with_dep/util\"\n)\n\n\
+         // Use prints util's name.\nfunc Use() { fmt.Println(util.Name) }\n",
+    );
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: none\nformatters:\n  enable: [gci]\n  \
+         settings:\n    gci:\n      sections: [standard, default, localmodule]\n",
+    );
+
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with(
+            "lint found 1 issue(s):\nlib/use.go:4:1: File is not properly formatted (gci)"
+        ),
+        "{msg}"
+    );
+
+    // Split into its own section, the import is what gci wants.
+    ws.write_file(
+        "lib/use.go",
+        "package lib\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/with_dep/util\"\n)\n\n\
+         // Use prints util's name.\nfunc Use() { fmt.Println(util.Name) }\n",
+    );
+    ws.run("//lib:lint-check").await?;
+    Ok(())
+}
+
 /// A9: each declared variant lints with its own GOOS, so a `//go:build darwin`
 /// file is linted in the darwin variant and not in the linux one, whatever the
 /// host is.
