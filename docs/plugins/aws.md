@@ -3,9 +3,11 @@
 The `aws` plugin carries everything heph knows about AWS credentials: the
 `aws` presenter (an AWS credential process, or a web identity, merged into one
 generated config per target), the `aws` material kind (`access_key_id`,
-`secret_access_key`, optional `session_token`), and the BUILD functions
-`heph.aws.sso_profile`, `heph.aws.ecr_login`, `heph.aws.process` and
-`heph.aws.web_identity`. The credential model those build on, the chain, the
+`secret_access_key`, optional `session_token`), the `aws.sso_account` source
+(an IAM Identity Center account heph signs in to itself), and the BUILD
+functions `heph.aws.sso_account`, `heph.aws.sso_profile`, `heph.aws.ecr_login`,
+`heph.aws.process` and `heph.aws.web_identity`. The credential model those
+build on, the chain, the
 generic sources and the presentation shapes, is in
 [docs/CREDENTIALS.md](../CREDENTIALS.md).
 
@@ -79,7 +81,217 @@ is `default` only when one of them is `[default]` (`default = True` beside
 
 ## Credentials
 
+### `heph.aws.sso_account`
+
+**`heph.aws.sso_account(account_id, start_url, sso_region, tools, role = None,
+session = "heph", bin = "aws", ttl = None)`**, plus the shared `when`,
+`credentials`, `present` and `hint`: an IAM Identity Center (AWS SSO) account,
+with nothing in `~/.aws/config`. Nobody runs `aws configure sso`: heph writes
+the AWS config itself, signs in, and asks for the role once. Use it when an
+organisation shares accounts but each person has their own roles in them, so
+the BUILD file cannot name the role.
+
+```python
+# //auth/BUILD
+target(
+    name    = "aws",
+    driver  = "auth.credential",
+    sources = [
+        heph.aws.sso_account(
+            account_id = "111111111111",
+            start_url  = "https://acme.awsapps.com/start",   # the access portal URL
+            sso_region = "eu-west-1",                        # the directory's region
+            tools      = "//tools:aws",
+        ),
+    ],
+)
+
+# //svc/BUILD
+target(
+    name        = "whoami",
+    driver      = "bash",
+    credentials = ["//auth:aws"],
+    tools       = ["//tools:aws"],
+    env         = {"AWS_REGION": "eu-west-1"},   # the region is the consumer's
+    run         = "aws sts get-caller-identity --query Arn --output text > $OUT",
+    out         = "arn.txt",
+    cache       = False,   # the output names the identity
+)
+```
+
+Each person signs in once:
+
+```console
+$ heph auth login //auth:aws
+Attempting to automatically open the SSO authorization page in your default browser.
+If the browser does not open or you wish to use a different device to authorize this request, open the following URL:
+
+https://device.sso.eu-west-1.amazonaws.com/
+
+Then enter the code:
+
+ABCD-EFGH
+//auth:aws: account 111111111111 at https://acme.awsapps.com/start offers 3 options for role:
+  1) Admin
+  2) Developer
+  3) ReadOnly
+role (1-3 or a name): 2
+to make it permanent: set `role = "<role>"` on heph.aws.sso_account(...), or HEPH_AWS_ROLE_111111111111=Developer
+```
+
+What `heph auth login` does:
+
+1. It signs in to the session: `aws sso login --sso-session <session>
+   --use-device-code`. The CLI prints a URL and a code, and opens a browser
+   when it can. This is skipped while the cached SSO token has more than ten
+   minutes left and works (`--force` signs in anyway): a token that looks
+   fresh but fails, revoked at the portal say, is signed in to again. Ctrl-C
+   here cancels the login (exit 130).
+2. It picks the role. The first of these wins:
+   - `role` on the declaration (nothing is listed or asked);
+   - `HEPH_AWS_ROLE_<account_id>`, read by `heph auth login` only (a CI job
+     or an agent with no terminal sets it once);
+   - the role stored by an earlier login, unless the account no longer
+     offers it;
+   - the only role you have in the account (`aws sso list-account-roles`);
+   - a prompt, on a terminal.
+
+   With no terminal and several roles, it fails with exit 1, naming the roles
+   and the variable; `--json` carries them as fields. Zero roles is refused:
+   you have no access to that account. The answer is stored per person, so
+   it is asked once.
+3. It writes the account's AWS config.
+
+A build never signs in or prompts. Each acquire runs `aws configure
+export-credentials --profile heph --format process` against that config, and
+yields kind `aws`, expiring when the role credentials do (one hour by
+default). The CLI refreshes the SSO token itself until the session ends (the
+organisation sets that, eight hours by default). After that a build fails with
+the `heph auth login` hint.
+
+`heph auth login --rechoose //auth:aws` asks for the role again without
+signing in again. `heph auth status` shows the account, the role and where it
+came from, and when the session's token expires.
+
+Arguments:
+
+- `account_id`: the 12-digit account. `start_url`: the access portal URL,
+  `https://` only. The console's `…/start/#/` and `…/start` are the same
+  sign-in. `sso_region`: the region of the Identity Center directory.
+- `tools`, `bin`: as for every function here. **aws CLI 2.22.0 or later**:
+  `--use-device-code` is from 2.22.0. An older CLI fails the login with a
+  message saying so.
+- `session` (default `heph`): the `[sso-session]` name. Accounts with the
+  same `start_url`, `sso_region` and `session` share one sign-in: one device
+  code covers all of them.
+- `role`: skip the choice.
+- `ttl`: an expiry for material the CLI reports none for.
+- `present`: defaults to `heph.aws.process()`, the target's `[default]`.
+
+Every argument is checked where it is written, so a 13-digit account, an
+`http://` URL or a role with a newline fails evaluation, naming the argument.
+
+#### What heph writes, and where
+
+Everything lives under `~/.heph/auth-state/<digest>/`, one directory per
+session (`start_url`, `sso_region`, `session`), mode `0700`. It is shared by
+every checkout and workspace of the same user. Nothing is written to the
+workspace or to `~/.aws`.
+
+- `config/<hash>`: the generated AWS config, one file per account and role,
+  written once:
+
+  ```ini
+  [sso-session heph]
+  sso_start_url = https://acme.awsapps.com/start
+  sso_region = eu-west-1
+  sso_registration_scopes = sso:account:access
+
+  [profile heph]
+  sso_session = heph
+  sso_account_id = 111111111111
+  sso_role_name = Developer
+  ```
+- `home/`: the CLI's `HOME`. Its SSO token (`home/.aws/sso/cache/`) and its
+  role-credential cache (`home/.aws/cli/cache/`) land here. A real sign-in
+  clears the role cache, which the CLI keys by account and role, not by
+  person.
+- `choices.json`: the stored role per account. `meta.json`, `generation`:
+  heph's own bookkeeping.
+
+The CLI runs with `HOME` and `AWS_CONFIG_FILE` pointing there and the usual
+acquire allowlist (`PATH`, `TMPDIR`, `LANG`, `LC_ALL`, `TERM`). Only the
+login also gets the display variables (`DISPLAY`, `BROWSER`, …), so the CLI
+can open a browser. An ambient `AWS_PROFILE` or `AWS_REGION` never reaches it.
+
+`heph auth logout` deletes these directories (every session of this user,
+for every checkout). That is the sign-out: heph never runs `aws sso logout`.
+On a shared or reused machine (a self-hosted runner), run it at the end of the
+job.
+
+#### Proxies and CA bundles
+
+`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (either case) and `AWS_CA_BUNDLE`
+pass through from heph's environment to both the login and every acquire.
+They choose the transport, never the identity, and are part of no key. Set them
+in the environment heph runs in. The `ca_bundle` and proxy settings of
+`~/.aws/config` are not read.
+
+#### What it costs
+
+- The first `heph auth login` asks for a device code even when you already
+  have a valid session in `~/.aws`. The CLI's cache is under heph's state,
+  not your home.
+- Nothing in `~/.aws/config` applies: not `region`, not `ca_bundle`, not
+  `cli_*` settings. Set `AWS_REGION` in the consumer's `env`, and the proxy
+  and CA variables above in heph's environment.
+- Declarations that share a session but name different `bin`s (two CLI
+  versions, in two workspaces say) share one state, and so one CLI cache in
+  whatever shape each CLI writes it. A mismatch fails loudly (the CLI errors
+  or asks to sign in again); it never serves the wrong identity.
+- The sign-in stays on disk, under `~/.heph/auth-state`, until `heph auth
+  logout`: the SSO session's tokens (the refresh token included), the stored
+  roles and the generated config. It survives reboots and is shared by every
+  checkout. The state grows by a few KB per account and role.
+- A running heph (a long build, watch mode, the editor) keeps the
+  credentials it already holds after a logout or a re-login, until they
+  expire.
+
+#### Troubleshooting `sso_account`
+
+- `credential //auth:aws needs a sign-in (aws.sso_account(from //tools:aws)): not signed in`:
+  never signed in on this machine, or logged out. Run `heph auth login //auth:aws`.
+- `…: SSO session ended at <time>`: the session ended and the CLI can no
+  longer refresh it. `heph auth login //auth:aws` signs in again.
+- `…: no role chosen for account <id>`: signed in to the session (by another
+  account's login), but no role for this one yet. `heph auth login` asks.
+- A build fails running `aws configure export-credentials` for a stored role
+  (`… the role chosen at an earlier login; if it was removed, run heph auth
+  login --rechoose …`): the role was taken away. `heph auth login` signs in
+  again (heph cannot tell a removed role from a revoked session: the CLI
+  failed either way), notices the role is no longer offered and asks again.
+  `--rechoose` asks again without signing in, whatever is stored.
+- `… heph cannot ask (no terminal)`: several roles, no terminal. Set
+  `HEPH_AWS_ROLE_<account_id>=<role>` for that one `heph auth login`, or
+  `role` on the declaration.
+- `you have no role in account <id> at <url>`: Identity Center lists no role
+  for you in that account. Check `account_id`, or ask for access.
+- `` `aws sso login …` refused its command line (exit 252): `--use-device-code` needs aws CLI 2.22.0 or later ``:
+  upgrade the CLI the tool provides.
+- `cannot read the SSO token the aws CLI wrote`: the CLI wrote its token
+  somewhere or in a shape heph does not read. A CLI older than 2.22.0 is the
+  usual cause.
+- Everything else: `heph auth status`, `heph auth explain //auth:aws`, and
+  `ls ~/.heph/auth-state/*/` to see what the CLI wrote.
+
+<!-- tested: crates/e2e/tests/e2e/credential_sso_account.rs; crates/bin-e2e/tests/auth_sso_account.rs; crates/plugin-aws/src/sso_account/tests.rs -->
+
 ### `heph.aws.sso_profile`
+
+`sso_profile` reads a profile that already exists in an AWS config: your
+`~/.aws/config`, or one the repository commits. Use it when the profile is
+already there, or when the role can be named in the BUILD file. Otherwise
+[`sso_account`](#hephawssso_account) does without one.
 
 **`heph.aws.sso_profile(profile, tools, bin = "aws", ttl = None, login = None,
 env = None)`**: an AWS SSO (IAM Identity Center) profile. With
@@ -272,7 +484,7 @@ Two AWS accounts on one target (Terraform) is
 
 ### One credential: SSO on a laptop, OIDC on GitHub Actions
 
-<!-- tested: the profile rule, crates/e2e/tests/e2e/credential_claims.rs::every_source_of_a_credential_presents_the_same_aws_profiles; sso_profile, crates/e2e/tests/e2e/credential_vendor_functions.rs::sso_profile_acquires_through_the_aws_tool -->
+<!-- tested: the profile rule, crates/e2e/tests/e2e/credential_claims.rs::every_source_of_a_credential_presents_the_same_aws_profiles; sso_account, crates/e2e/tests/e2e/credential_sso_account.rs::sso_account_login_picks_the_only_role -->
 ```python
 # //auth/BUILD
 aws = target(
@@ -288,11 +500,14 @@ aws = target(
                 default = True,
             ),
         ),
-        # Laptop: the developer's IAM Identity Center session.
-        heph.aws.sso_profile(
-            profile = "main",
-            tools   = "//tools:aws",
-            present = heph.aws.process(profile = "main", default = True),
+        # Laptop: the developer's IAM Identity Center session, and their
+        # role in the account, asked once.
+        heph.aws.sso_account(
+            account_id = "111111111111",
+            start_url  = "https://acme.awsapps.com/start",
+            sso_region = "eu-west-1",
+            tools      = "//tools:aws",
+            present    = heph.aws.process(profile = "main", default = True),
         ),
     ],
 )
@@ -316,39 +531,23 @@ would see it as `[default]` anyway; `default = True` keeps it `[default]` on a
 target that has other AWS credentials too, so a tool that names no profile
 works there (see [What the target sees](#what-the-target-sees)).
 
-On the laptop, `aws sso login` needs the profile in `~/.aws/config`
-(`aws configure sso` writes it):
-
-```ini
-[profile main]
-sso_session    = corp
-sso_account_id = 111111111111
-sso_role_name  = Developer
-region         = eu-west-1
-
-[sso-session corp]
-sso_start_url           = https://acme.awsapps.com/start
-sso_region              = eu-west-1
-sso_registration_scopes = sso:account:access
-```
-
-To commit that file instead, pass `env = {"AWS_CONFIG_FILE":
-"${workspace}/tools/aws/config"}` to `sso_profile`, as the
-[two-account recipe](#two-aws-accounts-on-one-target) does, and `login` and
-`tools` for a sign-in that writes it (see
-[`heph.aws.sso_profile`](#hephawssso_profile)).
+On the laptop nothing goes in `~/.aws/config`: heph generates the AWS
+config (see [`heph.aws.sso_account`](#hephawssso_account)). Where everyone
+has the same role, `role = "Developer"` skips the choice. With a profile
+that already exists, `heph.aws.sso_profile(profile = "main", …)` reads it
+instead.
 
 Signing in:
 
 ```sh
 heph auth status                 # one row per credential; non-zero unless all are ok
-heph auth login //auth:aws       # runs `aws sso login --profile main` from //tools:aws
+heph auth login //auth:aws       # signs in with a device code, then picks the role
 ```
 
-A build never signs in: with the SSO session expired it fails with
-`credential //auth:aws needs a sign-in (exec(aws from //tools:aws))` and the
-hint ``run `heph auth login //auth:aws` ``. Credentials sharing one SSO
-session sign in once per `heph auth login`.
+A build never signs in: with the SSO session ended it fails with
+``credential //auth:aws needs a sign-in (aws.sso_account(from //tools:aws)): SSO session ended at …``
+and the hint ``run `heph auth login //auth:aws` ``. Credentials sharing one
+SSO session sign in once per `heph auth login`.
 
 On Actions, the job needs the token permission, and the role's trust policy
 must accept GitHub's issuer (`token.actions.githubusercontent.com`) with
@@ -630,7 +829,8 @@ place.
   <!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::a_vendor_function_without_its_plugin_names_the_entry_to_add -->
 
 - `credential //auth:aws needs a sign-in (exec(aws from //tools:aws))`: the
-  SSO session expired. Run `heph auth login //auth:aws`.
+  SSO session of an `sso_profile` expired. Run `heph auth login //auth:aws`.
+  For `sso_account`, see [its own troubleshooting](#troubleshooting-sso_account).
 - `` //app:use declares both //auth:a and //auth:b, and both present the AWS profile `shared` — give one of them another `profile` ``,
   or `` … both present as `[default]` … ``: two credentials on one target
   claim one section. Give each its own `profile`, and at most one

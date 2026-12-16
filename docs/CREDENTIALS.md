@@ -1348,7 +1348,8 @@ knows them.
 ### Sources that sign in themselves
 
 A plugin may register a source kind that keeps per-user state and drives its
-own sign-in, where an `exec` source can only name `login` argvs. A vendor
+own sign-in, where an `exec` source can only name `login` argvs
+([`heph.aws.sso_account`](plugins/aws.md#hephawssso_account) is one). A vendor
 function declares it with a dotted kind:
 
 ```python
