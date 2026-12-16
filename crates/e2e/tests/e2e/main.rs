@@ -49,6 +49,7 @@ mod credential_producer_key;
 mod credential_refresh;
 mod credential_refresh_ahead;
 mod credential_secret_output;
+mod credential_sign_in;
 mod credential_store_sweep;
 mod credential_tools;
 mod credential_vendor_functions;

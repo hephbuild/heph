@@ -1,0 +1,1125 @@
+//! A credential source that signs in itself (the engine's fixture
+//! `fake.account`), end to end: the generation a run reads once and keys
+//! the store with, `Engine::run_source_login` driving the source under the
+//! state's lock with a scripted terminal, the `tmp/` sweep, and logout.
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use crate::common::{Extras, Workspace};
+use heph::engine::credential::{
+    AcquireFailed, Acquired, AuthRequiredError, Chain, SourceLogin, parse_for_fetch,
+};
+use heph::engine::credential_state::Hold;
+use heph::engine::sign_in_fixture::{Control, ScriptedTerminal};
+use heph::htaddr::{Addr, parse_addr};
+use hplugin::credential::source::{ChoiceFrom, HostRefusal, LoginRequest};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// `config` for account `account` in session `s1`, offering `roles`.
+fn account(account: &str, roles: &[&str], extra: &str) -> String {
+    let roles: Vec<String> = roles.iter().map(|r| format!("{r:?}")).collect();
+    format!(
+        r#"{{"kind": "fake.account", "config": {{"session": "s1", "account": "{account}",
+             "roles": [{}]{extra}}}}}"#,
+        roles.join(", ")
+    )
+}
+
+/// A workspace with the fixture registered and `//auth:<name>` for each
+/// `(name, source)`, presented as `TOKEN_<NAME>` and `ROLE_<NAME>`.
+fn workspace(control: &Arc<Control>, creds: &[(&str, String)]) -> Workspace {
+    let ws = Workspace::with_extras(Extras {
+        sign_in: Some(Arc::clone(control)),
+        ..Default::default()
+    });
+    let mut build = String::new();
+    for (name, source) in creds {
+        let upper = name.to_ascii_uppercase();
+        build.push_str(&format!(
+            "target(name = \"{name}\", driver = \"auth.credential\", sources = [{source}],\n\
+             present = {{\"env\": {{\"TOKEN_{upper}\": \"${{token}}\", \
+             \"ROLE_{upper}\": \"${{role}}\"}}}})\n"
+        ));
+    }
+    ws.write_build_file("auth", &build);
+    ws
+}
+
+fn addr(name: &str) -> Addr {
+    parse_addr(&format!("//auth:{name}")).expect("addr")
+}
+
+/// What the next `heph` sees: nothing held in this process.
+fn next_invocation(ws: &Workspace) {
+    ws.engine.forget_credentials();
+}
+
+async fn acquire(ws: &Workspace, name: &str) -> anyhow::Result<Acquired> {
+    let rs = ws.engine.new_state();
+    ws.engine
+        .acquire_credential(&rs, &addr(name), &Chain::root())
+        .await
+}
+
+fn field(acquired: &Acquired, name: &str) -> String {
+    acquired
+        .material
+        .fields
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// `heph auth login` of `//auth:<name>`'s first source, in its own request.
+async fn login_in(
+    ws: &Workspace,
+    rs: &Arc<heph::engine::request_state::RequestState>,
+    name: &str,
+    req: LoginRequest,
+    terminal: &ScriptedTerminal,
+) -> anyhow::Result<SourceLogin> {
+    let addr = addr(name);
+    let spec = Arc::clone(&ws.engine)
+        .get_spec(Arc::clone(rs), &addr)
+        .await?;
+    let def = parse_for_fetch(&spec)?;
+    ws.engine
+        .run_source_login(rs, &addr, &def, 0, req, terminal)
+        .await
+}
+
+async fn login(
+    ws: &Workspace,
+    name: &str,
+    req: LoginRequest,
+    terminal: &ScriptedTerminal,
+) -> anyhow::Result<SourceLogin> {
+    login_in(ws, &ws.engine.new_state(), name, req, terminal).await
+}
+
+/// `//auth:<name>`'s state directory.
+async fn state_dir(ws: &Workspace, name: &str) -> PathBuf {
+    let rs = ws.engine.new_state();
+    let spec = Arc::clone(&ws.engine)
+        .get_spec(rs, &addr(name))
+        .await
+        .expect("spec");
+    let def = parse_for_fetch(&spec).expect("def");
+    ws.engine
+        .source_sign_in(def.sources.first().expect("source"))
+        .expect("sign-in")
+        .expect("a sign-in")
+        .state
+        .dir()
+        .to_path_buf()
+}
+
+fn generation(dir: &Path) -> Option<Vec<u8>> {
+    std::fs::read(dir.join("generation")).ok()
+}
+
+fn tmp_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir.join("tmp")).map_or(true, |mut d| d.next().is_none())
+}
+
+#[expect(clippy::panic, reason = "a test helper failing its test")]
+fn auth_required(e: &anyhow::Error) -> &AuthRequiredError {
+    hcore::hmemoizer::find::<AuthRequiredError>(e)
+        .unwrap_or_else(|| panic!("not a sign-in error: {e:#}"))
+}
+
+#[expect(clippy::panic, reason = "a test helper failing its test")]
+fn signed_in(outcome: SourceLogin) -> hplugin::credential::source::SignInReport {
+    match outcome {
+        SourceLogin::SignedIn { report, .. } => report,
+        SourceLogin::Applies => panic!("the login did nothing"),
+    }
+}
+
+const PLAIN: LoginRequest = LoginRequest {
+    reauth: false,
+    rechoose: false,
+};
+const FORCE: LoginRequest = LoginRequest {
+    reauth: true,
+    rechoose: true,
+};
+
+/// §4, I-S7: a login bumps the generation before it calls the source and
+/// again after, forgets what was held, and records the report.
+#[tokio::test]
+async fn login_drives_component_source() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev", "ops"], ""))]);
+    let dir = state_dir(&ws, "a").await;
+
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    *control.hold.lock() = Some(Arc::clone(&hold));
+    let terminal = ScriptedTerminal::tty(&["2"]);
+    let (outcome, during) = tokio::join!(login(&ws, "a", PLAIN, &terminal), async {
+        control.entered.notified().await;
+        let during = generation(&dir);
+        hold.add_permits(1);
+        during
+    });
+    let report = signed_in(outcome?);
+    let after = generation(&dir);
+    assert!(during.is_some(), "bumped before the source ran");
+    assert!(after.is_some() && after != during, "bumped again after it");
+    let (id, chosen) = report.selections.first().expect("a selection");
+    assert_eq!(
+        (id.as_str(), chosen.value.as_str(), chosen.from),
+        ("role", "ops", ChoiceFrom::Prompt)
+    );
+    let meta = std::fs::read_to_string(dir.join("meta.json"))?;
+    assert!(
+        meta.contains("\"fake.account\"") && meta.contains("ops"),
+        "{meta}"
+    );
+    assert!(
+        terminal.holds.lock().contains(&Hold::Output),
+        "{:?}",
+        terminal.holds.lock()
+    );
+    assert!(tmp_is_empty(&dir), "tmp/ is swept after a login");
+
+    let got = acquire(&ws, "a").await?;
+    assert_eq!(
+        (field(&got, "token"), field(&got, "role")),
+        ("tok-1".into(), "ops".into())
+    );
+    Ok(())
+}
+
+/// D65.3, §1: never signed in, a build fails with the sign-in hint, not
+/// "no source applies", and names why.
+#[tokio::test]
+async fn signed_out_component_shows_login_hint() {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    let e = acquire(&ws, "a").await.expect_err("signed out");
+    let auth = auth_required(&e);
+    assert!(auth.login.is_empty(), "{:?}", auth.login);
+    assert_eq!(auth.reason.as_deref(), Some("not signed in"));
+    assert_eq!(auth.hint().text, "run `heph auth login //auth:a`");
+    assert_eq!(control.acquires.load(Ordering::SeqCst), 0);
+}
+
+/// I-S7: a state with no generation is signed out before the store is
+/// looked at: material stored under the old generation is not served.
+#[tokio::test]
+async fn absent_generation_is_signed_out_before_store() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    acquire(&ws, "a").await?;
+    let acquires = control.acquires.load(Ordering::SeqCst);
+    let dir = state_dir(&ws, "a").await;
+    std::fs::remove_file(dir.join("generation"))?;
+    next_invocation(&ws);
+    let e = acquire(&ws, "a").await.expect_err("signed out");
+    auth_required(&e);
+    assert_eq!(control.acquires.load(Ordering::SeqCst), acquires);
+    Ok(())
+}
+
+/// I-S7: a run reads a state's generation once, whatever number of
+/// credentials and consumers share it.
+#[tokio::test]
+async fn generation_read_once_per_run() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(
+        &control,
+        &[
+            ("a", account("111", &["dev"], "")),
+            ("b", account("222", &["dev"], "")),
+            ("c", account("333", &["dev"], "")),
+        ],
+    );
+    for name in ["a", "b", "c"] {
+        signed_in(login(&ws, name, PLAIN, &ScriptedTerminal::none()).await?);
+    }
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "use", driver = "bash", out = "o.txt",
+       credentials = ["//auth:a", "//auth:b", "//auth:c"],
+       run = 'echo "$TOKEN_A" > o.txt', cache = False)
+"#,
+    );
+    next_invocation(&ws);
+    let before = ws.engine.sign_in_generation_reads_for_tests();
+    ws.run("//app:use").await?;
+    assert_eq!(ws.engine.sign_in_generation_reads_for_tests() - before, 1);
+    Ok(())
+}
+
+/// I-S7: a login landing mid-run does not split the run's keys; the next
+/// run keys apart.
+#[tokio::test]
+async fn generation_change_mid_run_does_not_split_keys() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(
+        &control,
+        &[
+            ("a", account("111", &["dev"], "")),
+            ("b", account("222", &["dev"], "")),
+        ],
+    );
+    for name in ["a", "b"] {
+        signed_in(login(&ws, name, PLAIN, &ScriptedTerminal::none()).await?);
+    }
+    next_invocation(&ws);
+    let run = ws.engine.new_state();
+    ws.engine
+        .acquire_credential(&run, &addr("a"), &Chain::root())
+        .await?;
+    // Another `heph auth login` lands now.
+    signed_in(login(&ws, "a", FORCE, &ScriptedTerminal::none()).await?);
+    let b_in_run = ws
+        .engine
+        .acquire_credential(&run, &addr("b"), &Chain::root())
+        .await?;
+    next_invocation(&ws);
+    let b_next = acquire(&ws, "b").await?;
+    assert_ne!(
+        b_in_run.key, b_next.key,
+        "the next run reads the new generation"
+    );
+    // The run's key is the one it began with: its `b` is keyed as `a` was,
+    // under the generation read before the login.
+    next_invocation(&ws);
+    let again = ws
+        .engine
+        .acquire_credential(&run, &addr("b"), &Chain::root())
+        .await?;
+    assert_eq!(again.key, b_in_run.key);
+    Ok(())
+}
+
+/// I-S1, I-S5: a build's acquire cannot prompt. A choice no login made is
+/// "sign in", and only a login answers it (here with no terminal: the typed
+/// refusal naming the variable). The refusal of `choose` across the plugin
+/// seam itself is `choose_unavailable_outside_login_ends_the_call_typed`
+/// in plugin-stabby.
+#[tokio::test]
+async fn choose_unavailable_outside_login() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev", "ops"], ""))]);
+    let terminal = ScriptedTerminal::none();
+    let e = login(&ws, "a", PLAIN, &terminal)
+        .await
+        .expect_err("no terminal to choose with");
+    match hcore::hmemoizer::find::<HostRefusal>(&e) {
+        Some(HostRefusal::ChoiceUnavailable(c)) => {
+            assert_eq!(c.var, "HEPH_FAKE_ROLE_111");
+            assert_eq!(c.options, ["dev", "ops"]);
+        }
+        other => panic!("not ChoiceUnavailable: {other:?}: {e:#}"),
+    }
+    // The session is signed in, the role is not: a build says so.
+    let e = acquire(&ws, "a").await.expect_err("no role");
+    let auth = auth_required(&e);
+    assert!(
+        auth.reason
+            .as_deref()
+            .is_some_and(|r| r.contains("no role chosen")),
+        "{e:#}"
+    );
+    // A missing choice is not a lapsed session: the login that makes it
+    // does not sign in again.
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
+    assert_eq!(
+        control.requests.lock().last().map(|r| r.reauth),
+        Some(false)
+    );
+    Ok(())
+}
+
+/// I-S10 in process as across the seam: a refusal the source ignores still
+/// ends the login with it, and nothing is recorded as signed in.
+#[tokio::test]
+async fn swallowed_refusal_still_ends_the_login() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(
+        &control,
+        &[(
+            "a",
+            account("111", &["dev", "ops"], r#", "swallow_refusal": True"#),
+        )],
+    );
+    let e = login(&ws, "a", PLAIN, &ScriptedTerminal::none())
+        .await
+        .expect_err("the refusal ends it");
+    assert!(
+        matches!(
+            hcore::hmemoizer::find::<HostRefusal>(&e),
+            Some(HostRefusal::ChoiceUnavailable(_))
+        ),
+        "{e:#}"
+    );
+    assert!(!state_dir(&ws, "a").await.join("meta.json").exists());
+    Ok(())
+}
+
+/// I-S7: a login that stores a choice and then fails leaves the old
+/// material unreachable: the next acquire runs the source.
+#[tokio::test]
+async fn cancelled_login_does_not_serve_old_role() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev", "ops"], ""))]);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
+    assert_eq!(field(&acquire(&ws, "a").await?, "role"), "dev");
+    control.fail_after_choice.store(true, Ordering::SeqCst);
+    let rechoose = LoginRequest {
+        reauth: false,
+        rechoose: true,
+    };
+    login(&ws, "a", rechoose, &ScriptedTerminal::tty(&["ops"]))
+        .await
+        .expect_err("fails after the choice");
+    next_invocation(&ws);
+    let acquires = control.acquires.load(Ordering::SeqCst);
+    let got = acquire(&ws, "a").await?;
+    assert_eq!(control.acquires.load(Ordering::SeqCst), acquires + 1);
+    assert_eq!(field(&got, "role"), "ops", "never the old role's material");
+    Ok(())
+}
+
+/// How a login that a run acquired during ends.
+#[derive(Clone, Copy)]
+enum Ends {
+    Fails,
+    Cancelled,
+}
+
+/// I-S7: material another run mints while a login is under way, from the
+/// state as it was (the old token and role), is never served once that
+/// login has ended, however it ended.
+async fn login_ending_rekeys_material_minted_during_it(ends: Ends) -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev", "ops"], ""))]);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
+    control
+        .fail_after_choice
+        .store(matches!(ends, Ends::Fails), Ordering::SeqCst);
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    *control.hold.lock() = Some(Arc::clone(&hold));
+    let terminal = ScriptedTerminal::tty(&["ops"]);
+    let mut running = Box::pin(login(&ws, "a", FORCE, &terminal));
+    tokio::select! {
+        outcome = &mut running => panic!("the login ended before its sign-in step: {outcome:?}"),
+        () = control.entered.notified() => {}
+    }
+    // Another invocation, while the login waits after its sign-in step.
+    next_invocation(&ws);
+    let during = acquire(&ws, "a").await?;
+    assert_eq!(
+        (field(&during, "token"), field(&during, "role")),
+        ("tok-1".to_owned(), "dev".to_owned()),
+        "minted from the state as it was"
+    );
+    match ends {
+        Ends::Fails => {
+            hold.add_permits(1);
+            running.await.expect_err("fails after the choice");
+        }
+        Ends::Cancelled => drop(running),
+    }
+    next_invocation(&ws);
+    let acquires = control.acquires.load(Ordering::SeqCst);
+    let after = acquire(&ws, "a").await?;
+    assert_eq!(
+        control.acquires.load(Ordering::SeqCst),
+        acquires + 1,
+        "what was minted during the login is not served"
+    );
+    assert_ne!(after.key, during.key);
+    if matches!(ends, Ends::Fails) {
+        assert_eq!(
+            (field(&after, "token"), field(&after, "role")),
+            ("tok-2".to_owned(), "ops".to_owned())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_login_rekeys_material_minted_during_it() -> anyhow::Result<()> {
+    login_ending_rekeys_material_minted_during_it(Ends::Fails).await
+}
+
+#[tokio::test]
+async fn cancelled_login_rekeys_material_minted_during_it() -> anyhow::Result<()> {
+    login_ending_rekeys_material_minted_during_it(Ends::Cancelled).await
+}
+
+/// A workspace whose `//auth:a` runs `cli` (see [`cli_with_login`]).
+fn workspace_with_cli(control: &Arc<Control>, cli: &Path) -> Workspace {
+    let ws = Workspace::with_extras(Extras {
+        sign_in: Some(Arc::clone(control)),
+        ..Default::default()
+    });
+    let source = account(
+        "111",
+        &["dev"],
+        &format!(", \"cli\": {:?}", cli.display().to_string()),
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            "target(name = \"a\", driver = \"auth.credential\", sources = [{source}],\n\
+             present = {{\"env\": {{\"TOKEN\": \"${{token}}\"}}}})\n"
+        ),
+    );
+    ws
+}
+
+/// A CLI whose `login` runs `body` in `$HOME` (the state's `home/`) and
+/// whose `acquire` succeeds.
+fn cli_with_login(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join("login-cli");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nmkdir -p \"$HOME\"\ncase \"$1\" in\n  login) {body} ;;\nesac\nexit 0\n"
+        ),
+    )
+    .expect("write the CLI");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+/// The user's Ctrl-C at an interactive sign-in command, by the signal or by
+/// the CLI's own exit 130, cancels the login (exit 130), not "failed".
+#[tokio::test]
+async fn interactive_ctrl_c_cancels_the_login() -> anyhow::Result<()> {
+    for body in ["kill -INT $$", "exit 130"] {
+        let control = Arc::new(Control::default());
+        let scratch = hcore::fsutil::tempdir()?;
+        let ws = workspace_with_cli(&control, &cli_with_login(scratch.path(), body));
+        let e = login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&[]))
+            .await
+            .expect_err("interrupted");
+        assert!(
+            hcore::hmemoizer::find::<hplugin::error::CancelledError>(&e).is_some(),
+            "{body}: {e:#}"
+        );
+    }
+    Ok(())
+}
+
+/// A login dropped while its interactive command runs stops the command,
+/// and gives the terminal back only once the command is gone.
+#[tokio::test]
+async fn dropped_interactive_command_is_killed_before_the_terminal_returns() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let scratch = hcore::fsutil::tempdir()?;
+    let cli = cli_with_login(
+        scratch.path(),
+        "echo $$ > \"$HOME/pid.tmp\"; mv \"$HOME/pid.tmp\" \"$HOME/pid\"; exec sleep 600",
+    );
+    let ws = workspace_with_cli(&control, &cli);
+    let dir = state_dir(&ws, "a").await;
+    let terminal = ScriptedTerminal::tty(&[]);
+    let pid_file = dir.join("home").join("pid");
+    let mut running = Box::pin(login(&ws, "a", PLAIN, &terminal));
+    let pid: i32 = tokio::select! {
+        outcome = &mut running => panic!("the login ended: {outcome:?}"),
+        pid = async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                    break text.trim().parse::<i32>().expect("a pid");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => pid,
+    };
+    assert_eq!(terminal.held.load(Ordering::SeqCst), 1);
+    drop(running);
+    // SAFETY: signal 0 sends nothing; it asks whether `pid` exists.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while terminal.held.load(Ordering::SeqCst) > 0 {
+            // The terminal is still held while the command lives.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the terminal came back");
+    assert!(
+        !alive(pid),
+        "the command is gone before the terminal returns"
+    );
+    Ok(())
+}
+
+/// I-S7: material a run acquires after a login landed is filed under the
+/// generation the run read first, and never served as current.
+#[tokio::test]
+async fn generation_read_before_choice() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(
+        &control,
+        &[
+            ("a", account("111", &["dev", "ops"], "")),
+            ("b", account("222", &["dev"], "")),
+        ],
+    );
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
+    signed_in(login(&ws, "b", PLAIN, &ScriptedTerminal::none()).await?);
+    next_invocation(&ws);
+    let run = ws.engine.new_state();
+    ws.engine
+        .acquire_credential(&run, &addr("b"), &Chain::root())
+        .await?;
+    let rechoose = LoginRequest {
+        reauth: false,
+        rechoose: true,
+    };
+    signed_in(login(&ws, "a", rechoose, &ScriptedTerminal::tty(&["ops"])).await?);
+    let in_run = ws
+        .engine
+        .acquire_credential(&run, &addr("a"), &Chain::root())
+        .await?;
+    next_invocation(&ws);
+    let acquires = control.acquires.load(Ordering::SeqCst);
+    let next = acquire(&ws, "a").await?;
+    assert_ne!(in_run.key, next.key);
+    assert_eq!(control.acquires.load(Ordering::SeqCst), acquires + 1);
+    assert_eq!(field(&next, "role"), "ops");
+    Ok(())
+}
+
+/// O1: a credential derived from one that signs in is keyed under its
+/// parent's key, and so under the generation: a re-login re-keys it.
+#[tokio::test]
+async fn relogin_rekeys_derived_credentials() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    ws.write_build_file(
+        "derived",
+        r#"
+target(name = "d", driver = "auth.credential", ttl = "1h",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"%s\"}' \"$TOKEN_A\""],
+                                 fields = {"t": "t"}, credentials = ["//auth:a"])],
+       present = {"env": {"T": "${t}"}})
+"#,
+    );
+    let d = parse_addr("//derived:d")?;
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let rs = ws.engine.new_state();
+    let first = ws
+        .engine
+        .acquire_credential(&rs, &d, &Chain::root())
+        .await?;
+    assert_eq!(field(&first, "t"), "tok-1");
+    signed_in(login(&ws, "a", FORCE, &ScriptedTerminal::none()).await?);
+    next_invocation(&ws);
+    let rs = ws.engine.new_state();
+    let after = ws
+        .engine
+        .acquire_credential(&rs, &d, &Chain::root())
+        .await?;
+    assert_eq!(
+        field(&after, "t"),
+        "tok-2",
+        "the derived credential re-keyed"
+    );
+    Ok(())
+}
+
+/// I-S8: files without a `generation` are signed out, and the next login
+/// empties them first.
+#[tokio::test]
+async fn stateless_resurrection_wiped() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let dir = state_dir(&ws, "a").await;
+    std::fs::remove_file(dir.join("generation"))?;
+    std::fs::write(dir.join("home").join("stray"), b"from a CLI refresh")?;
+    next_invocation(&ws);
+    auth_required(&acquire(&ws, "a").await.expect_err("signed out"));
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    assert!(!dir.join("home").join("stray").exists());
+    assert_eq!(field(&acquire(&ws, "a").await?, "token"), "tok-2");
+    Ok(())
+}
+
+/// A fake vendor CLI: `login` clears `$HOME/expired`, `acquire` fails while
+/// it is there. Each records its environment and working directory under
+/// `$HOME`, and both fail on `AWS_PROFILE`, which never reaches them.
+fn fake_cli(ws: &Workspace) -> PathBuf {
+    let path = ws.dir.path().join("fake-cli");
+    std::fs::write(
+        &path,
+        r#"#!/bin/sh
+[ -n "$AWS_PROFILE" ] && exit 9
+mkdir -p "$HOME"
+env > "$HOME/$1-env"
+pwd > "$HOME/$1-pwd"
+case "$1" in
+  login) rm -f "$HOME/expired" ;;
+  acquire) if [ -f "$HOME/expired" ]; then echo "session expired" >&2; exit 1; fi ;;
+esac
+exit 0
+"#,
+    )
+    .expect("write the fake CLI");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+/// A failing command of a signed-in source is a sign-in hint, and a plain
+/// login (no flag) repairs it: its re-check under the lock finds it due.
+#[tokio::test]
+async fn session_ended_build_hints_login_and_plain_login_repairs() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = Workspace::with_extras(Extras {
+        sign_in: Some(Arc::clone(&control)),
+        ..Default::default()
+    });
+    let cli = fake_cli(&ws);
+    let source = account(
+        "111",
+        &["dev"],
+        &format!(", \"cli\": {:?}", cli.display().to_string()),
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            "target(name = \"a\", driver = \"auth.credential\", sources = [{source}],\n\
+             present = {{\"env\": {{\"TOKEN\": \"${{token}}\"}}}})\n"
+        ),
+    );
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let dir = state_dir(&ws, "a").await;
+    // The session ends at the IdP: the token is still there (the probe
+    // applies), and the CLI now fails.
+    std::fs::write(dir.join("home").join("expired"), b"")?;
+    let e = acquire(&ws, "a").await.expect_err("the session ended");
+    let failed = hcore::hmemoizer::find::<AcquireFailed>(&e)
+        .unwrap_or_else(|| panic!("not AcquireFailed: {e:#}"));
+    assert!(failed.sign_in, "{e:#}");
+    assert_eq!(
+        failed.hint().map(|h| h.text),
+        Some("run `heph auth login //auth:a`".to_owned())
+    );
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    // The re-check saw the source's command fail: the source is asked to
+    // sign in again, not to trust the session it holds.
+    let asked: Vec<bool> = control.requests.lock().iter().map(|r| r.reauth).collect();
+    assert_eq!(asked, [false, true]);
+    next_invocation(&ws);
+    acquire(&ws, "a").await?;
+    Ok(())
+}
+
+/// I-S9: login and acquire run the CLI in the same confined environment;
+/// login adds only the display set, and runs in the state.
+#[tokio::test]
+async fn login_env_matches_acquire_env() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = Workspace::with_extras(Extras {
+        sign_in: Some(Arc::clone(&control)),
+        ..Default::default()
+    });
+    let cli = fake_cli(&ws);
+    // A variable of this test process no allowlist names, passed through
+    // by the declaration: the one ambient value either command gets.
+    let ambient: Vec<String> = std::env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| k.starts_with("CARGO") || k.starts_with("NEXTEST") || k.starts_with("RUST"))
+        .collect();
+    let (passed, withheld) = ambient.split_first().expect("a cargo or nextest variable");
+    let source = account(
+        "111",
+        &["dev"],
+        &format!(
+            ", \"cli\": {:?}, \"pass_env\": [{passed:?}]",
+            cli.display().to_string()
+        ),
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            "target(name = \"a\", driver = \"auth.credential\", sources = [{source}],\n\
+             present = {{\"env\": {{\"TOKEN\": \"${{token}}\"}}}})\n"
+        ),
+    );
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    acquire(&ws, "a").await?;
+    let dir = state_dir(&ws, "a").await;
+    let names = |verb: &str| -> std::collections::BTreeSet<String> {
+        std::fs::read_to_string(dir.join("home").join(format!("{verb}-env")))
+            .expect("the CLI ran")
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.to_owned()))
+            .collect()
+    };
+    let (login_env, acquire_env) = (names("login"), names("acquire"));
+    let shell = ["PWD", "SHLVL", "_", "OLDPWD"];
+    let allow = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TERM"];
+    let display = [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "BROWSER",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_DATA_DIRS",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ];
+    for (verb, env, extra) in [
+        ("acquire", &acquire_env, &[][..]),
+        ("login", &login_env, &display[..]),
+    ] {
+        assert!(env.contains(passed), "{verb}: {passed} passed through");
+        for withheld in withheld {
+            assert!(!env.contains(withheld), "{verb}: {withheld} leaked");
+        }
+        for name in env {
+            assert!(
+                name == passed
+                    || shell.contains(&name.as_str())
+                    || allow.contains(&name.as_str())
+                    || extra.contains(&name.as_str()),
+                "{verb}: {name} is not on its allowlist"
+            );
+        }
+    }
+    let pwd = std::fs::read_to_string(dir.join("home").join("login-pwd"))?;
+    assert_eq!(
+        std::fs::canonicalize(pwd.trim())?,
+        std::fs::canonicalize(&dir)?,
+        "login runs in the state"
+    );
+    Ok(())
+}
+
+/// X3: the scratch a login wrote is gone however it ends.
+#[tokio::test]
+async fn login_tmp_swept_cancelled_mid_role_list() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev", "ops"], ""))]);
+    let dir = state_dir(&ws, "a").await;
+    let terminal = ScriptedTerminal::tty(&[]);
+    let rs = ws.engine.new_state();
+    let (outcome, ()) = tokio::join!(login_in(&ws, &rs, "a", PLAIN, &terminal), async {
+        terminal.asking.notified().await;
+        assert!(dir.join("tmp").join("scratch-token").exists());
+        rs.ctoken().cancel();
+    });
+    let e = outcome.expect_err("cancelled");
+    assert!(
+        hcore::hmemoizer::find::<hplugin::error::CancelledError>(&e).is_some(),
+        "{e:#}"
+    );
+    assert!(tmp_is_empty(&dir));
+    Ok(())
+}
+
+#[tokio::test]
+async fn login_tmp_swept_list_roles_fails() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    control.fail_after_choice.store(true, Ordering::SeqCst);
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    login(&ws, "a", PLAIN, &ScriptedTerminal::none())
+        .await
+        .expect_err("the source fails");
+    assert!(tmp_is_empty(&state_dir(&ws, "a").await));
+    Ok(())
+}
+
+#[tokio::test]
+async fn login_tmp_swept_stale_tmp_swept_on_next_login() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let dir = state_dir(&ws, "a").await;
+    // What a SIGKILLed login leaves.
+    std::fs::create_dir_all(dir.join("tmp"))?;
+    std::fs::write(dir.join("tmp").join("stale-token"), b"t")?;
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    *control.hold.lock() = Some(Arc::clone(&hold));
+    let terminal = ScriptedTerminal::none();
+    let (outcome, stale_during) = tokio::join!(login(&ws, "a", FORCE, &terminal), async {
+        control.entered.notified().await;
+        let stale = dir.join("tmp").join("stale-token").exists();
+        hold.add_permits(1);
+        stale
+    });
+    signed_in(outcome?);
+    assert!(!stale_during, "swept before the source ran");
+    Ok(())
+}
+
+/// I-S4: a second login on the same state waits, saying so; cancelling it
+/// leaks no lock.
+#[tokio::test]
+async fn second_login_waits_then_cancel_releases_lock() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    *control.hold.lock() = Some(Arc::clone(&hold));
+    let (first_term, second_term) = (ScriptedTerminal::none(), ScriptedTerminal::none());
+    let second_rs = ws.engine.new_state();
+    let (first, second, ()) = tokio::join!(
+        login(&ws, "a", FORCE, &first_term),
+        async {
+            control.entered.notified().await;
+            login_in(&ws, &second_rs, "a", FORCE, &second_term).await
+        },
+        async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while second_term.notices.lock().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the second login says it waits");
+            second_rs.ctoken().cancel();
+            hold.add_permits(1);
+        }
+    );
+    signed_in(first?);
+    second.expect_err("cancelled while waiting");
+    assert!(
+        second_term
+            .notices
+            .lock()
+            .iter()
+            .any(|n| n.contains("waiting for another sign-in")),
+        "{:?}",
+        second_term.notices.lock()
+    );
+    *control.hold.lock() = None;
+    let third = tokio::time::timeout(
+        Duration::from_secs(30),
+        login(&ws, "a", FORCE, &ScriptedTerminal::none()),
+    )
+    .await
+    .expect("the lock was released");
+    signed_in(third?);
+    Ok(())
+}
+
+/// §4: two accounts on one session sign in once (one token), and each
+/// stores its own role.
+#[tokio::test]
+async fn concurrent_logins_two_accounts_one_start_url() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(
+        &control,
+        &[
+            ("a", account("111", &["dev", "ops"], "")),
+            ("b", account("222", &["dev", "ops"], "")),
+        ],
+    );
+    let (ta, tb) = (
+        ScriptedTerminal::tty(&["dev"]),
+        ScriptedTerminal::tty(&["ops"]),
+    );
+    let (a, b) = tokio::join!(login(&ws, "a", PLAIN, &ta), login(&ws, "b", PLAIN, &tb));
+    signed_in(a?);
+    signed_in(b?);
+    next_invocation(&ws);
+    let (a, b) = (acquire(&ws, "a").await?, acquire(&ws, "b").await?);
+    assert_eq!(field(&a, "token"), field(&b, "token"), "one sign-in");
+    assert_eq!(
+        (field(&a, "role"), field(&b, "role")),
+        ("dev".into(), "ops".into())
+    );
+    Ok(())
+}
+
+/// Logout removes the state: the next acquire needs a login.
+#[tokio::test]
+async fn logout_clears_state() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let dir = state_dir(&ws, "a").await;
+    let rs = ws.engine.new_state();
+    let out = ws.engine.logout_sign_in_states(&rs, |_| {}).await?;
+    assert_eq!(out.removed, 1);
+    assert_eq!(out.root, ws.engine.sign_in_root()?);
+    assert!(!dir.exists());
+    next_invocation(&ws);
+    auth_required(&acquire(&ws, "a").await.expect_err("signed out"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_state_missing_ok() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    let rs = ws.engine.new_state();
+    let out = ws.engine.logout_sign_in_states(&rs, |_| {}).await?;
+    assert_eq!(out.removed, 0);
+    assert_eq!(out.root, ws.engine.sign_in_root()?);
+    Ok(())
+}
+
+/// I-S4: logout waits for a login in progress, then removes what it made.
+#[tokio::test]
+async fn logout_waits_for_login_lock() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    *control.hold.lock() = Some(Arc::clone(&hold));
+    let waited = std::sync::Mutex::new(Vec::new());
+    let rs = ws.engine.new_state();
+    let terminal = ScriptedTerminal::none();
+    let (outcome, logout) = tokio::join!(login(&ws, "a", PLAIN, &terminal), async {
+        control.entered.notified().await;
+        let logout = ws.engine.logout_sign_in_states(&rs, |digest| {
+            waited.lock().expect("not poisoned").push(digest.to_owned());
+            hold.add_permits(1);
+        });
+        logout.await
+    });
+    signed_in(outcome?);
+    assert_eq!(logout?.removed, 1);
+    assert_eq!(
+        waited.lock().expect("not poisoned").len(),
+        1,
+        "logout said it waited"
+    );
+    assert!(!state_dir(&ws, "a").await.exists());
+    Ok(())
+}
+
+/// I-S3: the generation keys only a source that signs in itself. A builtin
+/// source acquired beside one keys exactly as the store always filed it.
+#[tokio::test]
+async fn builtin_resolution_keys_unchanged() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let exec = r#"heph.auth.exec(["sh", "-c", "printf '{\"t\":\"x\"}'"], fields = {"t": "t"})"#;
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    ws.write_build_file(
+        "plain",
+        &format!(
+            "target(name = \"e\", driver = \"auth.credential\", ttl = \"1h\", sources = [{exec}],\n\
+             present = {{\"env\": {{\"T\": \"${{t}}\"}}}})\n"
+        ),
+    );
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let e = parse_addr("//plain:e")?;
+    let rs = ws.engine.new_state();
+    ws.engine
+        .acquire_credential(&rs, &addr("a"), &Chain::root())
+        .await?;
+    let got = ws
+        .engine
+        .acquire_credential(&rs, &e, &Chain::root())
+        .await?;
+    let spec = Arc::clone(&ws.engine).get_spec(Arc::clone(&rs), &e).await?;
+    let def = parse_for_fetch(&spec)?;
+    let config = heph::engine::credential::source_config_key_for_tests(
+        def.sources.first().expect("source"),
+        ws.dir.path(),
+    )?;
+    assert_eq!(
+        got.key,
+        heph::engine::credential_store::resolution_key("//plain:e", &config, &[])
+    );
+    Ok(())
+}
+
+/// I-S7, O1: a signing-in component's key is the usual one with its
+/// state's generation beside the parents' keys.
+#[tokio::test]
+async fn generic_component_key_folds_the_generation() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let rs = ws.engine.new_state();
+    let got = ws
+        .engine
+        .acquire_credential(&rs, &addr("a"), &Chain::root())
+        .await?;
+    let spec = Arc::clone(&ws.engine)
+        .get_spec(Arc::clone(&rs), &addr("a"))
+        .await?;
+    let def = parse_for_fetch(&spec)?;
+    let source = def.sources.first().expect("source");
+    let config = heph::engine::credential::source_config_key_for_tests(source, ws.dir.path())?;
+    let state = ws.engine.source_sign_in(source)?.expect("a sign-in").state;
+    let generation = state.generation()?.expect("signed in");
+    assert_eq!(
+        got.key,
+        heph::engine::credential_store::resolution_key(
+            "//auth:a",
+            &config,
+            &[format!("sign-in-generation:{generation}")]
+        )
+    );
+    Ok(())
+}
+
+/// D-S1: the same login served across the plugin seam (ids 4–12 against
+/// the engine's own context): the decl, the prompt, the state calls and the
+/// report all cross.
+#[tokio::test]
+async fn login_drives_component_source_through_the_seam() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = Workspace::with_extras(Extras {
+        sign_in: Some(Arc::clone(&control)),
+        sign_in_through_seam: true,
+        ..Default::default()
+    });
+    ws.write_build_file(
+        "auth",
+        &format!(
+            "target(name = \"a\", driver = \"auth.credential\", sources = [{}],\n\
+             present = {{\"env\": {{\"TOKEN\": \"${{token}}\"}}}})\n",
+            account("111", &["dev", "ops"], "")
+        ),
+    );
+    auth_required(&acquire(&ws, "a").await.expect_err("signed out"));
+    let terminal = ScriptedTerminal::tty(&["2"]);
+    let report = signed_in(login(&ws, "a", PLAIN, &terminal).await?);
+    let (_, chosen) = report.selections.first().expect("a selection");
+    assert_eq!(
+        (chosen.value.as_str(), chosen.from),
+        ("ops", ChoiceFrom::Prompt)
+    );
+    let dir = state_dir(&ws, "a").await;
+    assert!(dir.join("meta.json").exists());
+    assert!(tmp_is_empty(&dir));
+    let got = acquire(&ws, "a").await?;
+    assert_eq!(
+        (field(&got, "token"), field(&got, "role")),
+        ("tok-1".into(), "ops".into())
+    );
+    // A typed refusal crosses back typed: no terminal, two roles.
+    let e = login(
+        &ws,
+        "a",
+        LoginRequest {
+            reauth: false,
+            rechoose: true,
+        },
+        &ScriptedTerminal::none(),
+    )
+    .await
+    .expect_err("no terminal");
+    assert!(
+        matches!(
+            hcore::hmemoizer::find::<HostRefusal>(&e),
+            Some(HostRefusal::ChoiceUnavailable(_))
+        ),
+        "{e:#}"
+    );
+    Ok(())
+}
