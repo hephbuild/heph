@@ -37,6 +37,8 @@ use std::time::Duration;
 pub struct Control {
     /// Logins entered.
     pub logins: AtomicUsize,
+    /// What each login was asked, in order.
+    pub requests: parking_lot::Mutex<Vec<LoginRequest>>,
     /// Acquires run.
     pub acquires: AtomicUsize,
     /// Told each time a login has written its scratch file and is about to
@@ -209,6 +211,7 @@ impl SignIn for FakeAccount {
         req: LoginRequest,
     ) -> anyhow::Result<SignInReport> {
         let n = self.control.logins.fetch_add(1, Ordering::SeqCst) + 1;
+        self.control.requests.lock().push(req);
         let account = text(config, "account")?;
         if let Some(cli) = cli_request(ctx, config, "login")? {
             let exit = ctx.run_interactive(cli).await?;
