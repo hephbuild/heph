@@ -44,9 +44,10 @@ const vetxMagic = "vetx"
 const synthDir = "heph-govet-vetx"
 
 // withVetxForEveryImport returns the path of a cfg in which every direct import
-// of the package has a PackageVetx entry. It returns cfgPath unchanged when none
-// is missing.
-func withVetxForEveryImport(cfgPath string) (string, error) {
+// of the package has a PackageVetx entry, and whose GoVersion is goVersion if
+// the cfg carries none (goVersion "" leaves it empty). It returns cfgPath
+// unchanged when nothing is missing.
+func withVetxForEveryImport(cfgPath, goVersion string) (string, error) {
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return "", fmt.Errorf("read unitchecker cfg: %w", err)
@@ -60,8 +61,12 @@ func withVetxForEveryImport(cfgPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(missing) == 0 {
+	fillVersion := cfg.GoVersion == "" && goVersion != ""
+	if len(missing) == 0 && !fillVersion {
 		return cfgPath, nil
+	}
+	if fillVersion {
+		cfg.GoVersion = goVersion
 	}
 
 	out := filepath.Join(filepath.Dir(cfgPath), synthDir)
