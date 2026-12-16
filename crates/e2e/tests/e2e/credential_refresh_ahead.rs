@@ -984,7 +984,7 @@ async fn token_env_file_is_refreshed_ahead_during_a_long_run() -> anyhow::Result
         "tools/gcloud.sh",
         &format!(
             r#"#!/bin/sh
-[ "$*" = "config config-helper --format=json" ] || {{ echo "unexpected: $*" >&2; exit 64; }}
+[ "$*" = "config config-helper --format=json --min-expiry=15m" ] || {{ echo "unexpected: $*" >&2; exit 64; }}
 if [ -n "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE" ]; then
     printf '{{"credential":{{"access_token":"%s"}}}}' "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")"
     exit 0
@@ -1006,8 +1006,8 @@ printf '{{"credential":{{"access_token":"ya29.t%s"}}}}' "$n"
     ws.write_build_file(
         "auth",
         r#"target(name = "c", driver = "auth.credential",
-       sources = [heph.gcp.access_token(tool = "//tools:gcloud", ttl = "20s",
-                                        present = heph.gcp.token_env())])
+       sources = [heph.gcp.access_token(tools = "//tools:gcloud", ttl = "20s",
+                                         present = heph.gcp.token_env())])
 "#,
     );
     // What it saw goes outside the sandbox: an uncached target's output
@@ -1018,7 +1018,7 @@ printf '{{"credential":{{"access_token":"ya29.t%s"}}}}' "$n"
         &format!(
             r#"target(name = "use", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:c"], tools = ["//tools:gcloud"],
-       run = ['ask() {{ gcloud config config-helper --format=json; }}',
+       run = ['ask() {{ gcloud config config-helper --format=json --min-expiry=15m; }}',
               'first=$(ask); i=0',
               'while [ "$(ask)" = "$first" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done',
               'printf "%s|%s|%s" "$first" "$(ask)" "$GOOGLE_OAUTH_ACCESS_TOKEN" > {seen:?}',

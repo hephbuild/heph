@@ -15,7 +15,8 @@
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
-use hplugin::credential::declare::{presentation_ty, pure_fn, req_string};
+use hplugin::credential::declare::{presentation_ty_with, pure_fn, req_string};
+use hplugin::credential::helper_dict_ty;
 use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::HashMap;
 
@@ -25,7 +26,10 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
         plugin,
         "exec_credential",
         vec![Param::required("user", ParamType::String)],
-        presentation_ty(),
+        presentation_ty_with(helper_dict_ty(
+            crate::COMPONENT,
+            &crate::kubernetes_helper_fields(),
+        )),
         "A presentation for clusters with no vendor exec plugin (generic OIDC, Rancher, \
          on-prem): heph writes a kubeconfig holding only `users: [<user>]`, whose `exec` \
          runs heph's `kubernetes` helper, so kubectl asks heph for the credential's token as \

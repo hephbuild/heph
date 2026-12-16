@@ -110,16 +110,27 @@ are refused when the target is parsed, naming both.
 
 **`heph.gcp.access_token(tools, bin = "gcloud", ttl = "45m", login = None,
 env = None)`**: gcloud's own
-login as a bearer token. It reads `gcloud config config-helper --format=json`
-rather than `gcloud auth print-access-token`, which prints a cached token with
-no expiry. gcloud hands back a cached token until shortly before it ends, so a
-fixed age would overstate its life. config-helper reports the real end
+login as a bearer token. It reads `gcloud config config-helper --format=json
+--min-expiry=15m` rather than `gcloud auth print-access-token`, which prints a
+cached token with no expiry. gcloud hands back a cached token, so a fixed age
+would overstate its life. config-helper reports the real end
 (`credential.token_expiry`, the key kubectl's old gcp auth provider read), and
-the ttl applies only when that is missing. With `tools = "//tools:gcloud"`:
+the ttl applies only when that is missing: when gcloud was itself given a bare
+token (`auth/access_token_file`, `CLOUDSDK_AUTH_ACCESS_TOKEN`), whose age
+neither gcloud nor heph knows, so the `ttl` is counted from heph's fetch.
+
+`--min-expiry=15m` (gcloud 205.0.0 or later) makes gcloud refresh a cached
+token with less than 15 minutes left. By default it refreshes only inside the
+last 5 minutes, while heph refreshes a token up to 6.5 minutes before its end:
+without the flag a refresh got the same token back, and a token fetched with 5
+minutes left lapsed while its target waited for a sandbox or cpu, failing the
+run with `credential //auth:gcp expired while //app:x waited to start`. With
+it every token heph fetches has 15 minutes or more left, and gcloud still
+refreshes once per hour-long token. With `tools = "//tools:gcloud"`:
 
 ```python
 heph.auth.exec(
-    ["gcloud", "config", "config-helper", "--format=json"],
+    ["gcloud", "config", "config-helper", "--format=json", "--min-expiry=15m"],
     fields  = {"token": "credential.access_token"},
     expires = "credential.token_expiry",
     kind    = "bearer",

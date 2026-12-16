@@ -13,15 +13,15 @@
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
-use hplugin::credential::declare::{self, presentation_ty};
+use hplugin::credential::declare::{self, presentation_ty_with};
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_fields, is_write, json_line, no_deferred, path_string,
     require, strings,
 };
 use hplugin::credential::{
-    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, HelperFieldType,
-    MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
-    UnmatchedRequest, credential_shim,
+    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, HelperField,
+    HelperFieldType, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
+    UnmatchedRequest, credential_shim, helper_dict_ty,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::BTreeMap;
@@ -40,8 +40,12 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
         plugin,
         "docker",
         vec![Param::required("registries", declare::strs())],
-        vec![Param::optional("username", ParamType::String, Value::Null())],
-        presentation_ty(),
+        vec![Param::optional(
+            "username",
+            ParamType::String,
+            Value::Null(),
+        )],
+        presentation_ty_with(helper_dict_ty(COMPONENT, &docker_helper_fields())),
         "Present the credential through the **Docker credential-helper** protocol: \
          heph writes one `DOCKER_CONFIG` directory per target whose `credHelpers` \
          names each registry of each of its `oci.docker` credentials, and prepends \
@@ -127,6 +131,15 @@ const USERNAME_HINT: &str = "A registry takes a token as the password of basic a
      helper's `username`), e.g. `oauth2accesstoken` for Artifact Registry, `x-access-token` for \
      ghcr.io, `AWS` for ECR";
 
+/// [`DockerConfig`]'s fields, as the declaration types them for a BUILD
+/// file, and as `heph.oci.docker`'s return type names them.
+fn docker_helper_fields() -> Vec<HelperField> {
+    helper_fields(&[
+        ("registries", HelperFieldType::Strings),
+        ("username", HelperFieldType::String),
+    ])
+}
+
 /// The Docker credential-helper protocol, via a `docker-credential-heph` shim
 /// and a generated `DOCKER_CONFIG` directory.
 #[derive(Debug)]
@@ -191,10 +204,7 @@ impl CredentialPresenter for Docker {
             responds: true,
             reads_request: true,
             owned_names: strings(&[DOCKER_SUBDIR]),
-            helper_fields: helper_fields(&[
-                ("registries", HelperFieldType::Strings),
-                ("username", HelperFieldType::String),
-            ]),
+            helper_fields: docker_helper_fields(),
             ..PresenterDecl::default()
         }
     }

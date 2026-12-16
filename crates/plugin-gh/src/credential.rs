@@ -24,7 +24,8 @@
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
-    self, ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn,
+    self, ExecSource, common_params, exec_source_ty, opt_string, presentation_ty,
+    presentation_ty_with, pure_fn,
 };
 use hplugin::credential::kit::{
     accepts, decode_config, helper_call, helper_fields, is_write, no_deferred, require, shell_join,
@@ -32,8 +33,8 @@ use hplugin::credential::kit::{
 };
 use hplugin::credential::{
     Availability, CheckRequest, CiDetector, Claim, ConfigSection, CredentialPresenter, EnvName,
-    HelperFieldType, IdTokenProvider, MergeRequest, Merged, PluginCredentialDecl, PresentRequest,
-    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
+    HelperField, HelperFieldType, IdTokenProvider, MergeRequest, Merged, PluginCredentialDecl,
+    PresentRequest, PresenterDecl, Rendered, RespondRequest, UnmatchedRequest, helper_dict_ty,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
 use percent_encoding::utf8_percent_encode;
@@ -77,6 +78,17 @@ const USERNAME: &[&str] = &["username", "user"];
 #[serde(default, deny_unknown_fields)]
 struct GitConfig {
     hosts: Vec<String>,
+}
+
+/// [`GitConfig`]'s fields, as the declaration types them for a BUILD file,
+/// and as the functions presenting through `gh.git` name them.
+fn git_helper_fields() -> Vec<HelperField> {
+    helper_fields(&[("hosts", HelperFieldType::Strings)])
+}
+
+/// What a function presenting through `gh.git` returns.
+fn git_presentation_ty() -> ParamType {
+    presentation_ty_with(helper_dict_ty(COMPONENT, &git_helper_fields()))
 }
 
 /// The git credential-helper protocol, injected through `GIT_CONFIG_*` so no
@@ -172,7 +184,7 @@ impl CredentialPresenter for Git {
             ],
             responds: true,
             reads_request: true,
-            helper_fields: helper_fields(&[("hosts", HelperFieldType::Strings)]),
+            helper_fields: git_helper_fields(),
             ..PresenterDecl::default()
         }
     }
@@ -392,11 +404,10 @@ fn apply_actions_common(out: &mut HashMap<String, Value>, args: &FnArgs, hint: O
     }
 }
 
-/// `heph.gh.cli_token`: `gh auth token`, run from `tool`.
+/// `heph.gh.cli_token`: `gh auth token`, run from `tools`.
 pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
     const F: &str = "heph.gh.cli_token";
-    let tool = opt_string(args, F, "tool")?
-        .ok_or_else(|| anyhow::anyhow!("{F}: `tool` is required: the target that provides `gh`"))?;
+    let tools = declare::req_strings(args, F, "tools")?;
     let bin = opt_string(args, F, "bin")?.unwrap_or_else(|| "gh".to_string());
     let host = opt_string(args, F, "hostname")?;
     let argv = |verb: &str| {
@@ -407,7 +418,7 @@ pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
             .collect::<Vec<_>>()
     };
     Ok(ExecSource::new(argv("token"))
-        .tool(&tool)
+        .tools(tools)
         .login(argv("login"))
         .kind("bearer")
         .common(args)
@@ -508,13 +519,13 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
             plugin,
             "cli_token",
             with_common(vec![
-                Param::required("tool", ParamType::String),
+                Param::required("tools", declare::strs()),
                 Param::optional("bin", ParamType::String, s("gh")),
                 Param::optional("hostname", ParamType::String, Value::Null()),
             ]),
             exec_source_ty(),
-            "A source running `gh auth token` from `tool` (a target providing `gh`; \
-             `bin` if it names it otherwise), yielding a bearer `${token}`. The token \
+            "A source running `gh auth token` from its `tools` (one tool target or a list \
+             of them, in order, one providing `gh`; `bin` if it names it otherwise), yielding a bearer `${token}`. The token \
              reports no expiry, so it is never written to disk. `heph auth login` runs \
              `gh auth login`. `hostname` selects a GitHub Enterprise server.",
             |_, args| cli_token(args),
@@ -550,7 +561,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
             plugin,
             "present",
             vec![Param::optional("hosts", declare::strs(), s("github.com"))],
-            presentation_ty(),
+            git_presentation_ty(),
             "Present a GitHub token as both `GH_TOKEN` and a git credential helper for \
              `hosts`, so `gh`, `git` and `go mod download` over HTTPS all authenticate \
              without any further wiring. The git half is what gives private Go modules a \
@@ -562,7 +573,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
             "git",
             vec![Param::required("hosts", declare::strs())],
             vec![],
-            presentation_ty(),
+            git_presentation_ty(),
             "Present the credential through the **git credential-helper** protocol, \
              injected via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / \
              `GIT_CONFIG_VALUE_n`. No gitconfig is written and the developer's own is \
@@ -701,8 +712,8 @@ mod function_tests {
     }
 
     #[test]
-    fn cli_token_runs_gh_auth_token_from_the_tool() {
-        let got = cli_token(&args(&[("tool", s("//tools:gh"))])).expect("call");
+    fn cli_token_runs_gh_auth_token_from_its_tools() {
+        let got = cli_token(&args(&[("tools", s("//tools:gh"))])).expect("call");
         assert_eq!(
             got,
             map(&[
@@ -716,8 +727,23 @@ mod function_tests {
                 ("yields", s("bearer")),
             ])
         );
+        // One target or a list of one: the same declaration.
+        let listed =
+            cli_token(&args(&[("tools", Value::List(vec![s("//tools:gh")]))])).expect("call");
+        assert_eq!(listed, got);
+        // A list keeps its order.
+        let two = cli_token(&args(&[(
+            "tools",
+            Value::List(vec![s("//tools:gh"), s("//tools:wrap")]),
+        )]))
+        .expect("call");
+        let Value::Map(two) = two else { panic!("map") };
+        assert_eq!(
+            two.get("tools"),
+            Some(&Value::List(vec![s("//tools:gh"), s("//tools:wrap")]))
+        );
         let ghe = cli_token(&args(&[
-            ("tool", s("//tools:gh")),
+            ("tools", s("//tools:gh")),
             ("bin", s("gh2")),
             ("hostname", s("ghe.example")),
         ]))
@@ -733,7 +759,16 @@ mod function_tests {
                 s("ghe.example")
             ]))
         );
-        assert!(cli_token(&args(&[])).is_err(), "tool is required");
+        let missing = cli_token(&args(&[])).expect_err("tools is required");
+        assert!(
+            format!("{missing:#}").contains("heph.gh.cli_token: `tools` is required"),
+            "{missing:#}"
+        );
+        let empty = cli_token(&args(&[("tools", Value::List(vec![]))])).expect_err("empty");
+        assert!(
+            format!("{empty:#}").contains("heph.gh.cli_token: `tools` must not be empty"),
+            "{empty:#}"
+        );
     }
 
     #[test]
@@ -788,7 +823,7 @@ mod function_tests {
     #[test]
     fn every_return_matches_its_declared_type() {
         let cases: [(&str, FnArgs); 5] = [
-            ("cli_token", args(&[("tool", s("//t:gh"))])),
+            ("cli_token", args(&[("tools", s("//t:gh"))])),
             ("job_token", args(&[])),
             ("actions_id_token", args(&[("audience", s("a"))])),
             ("present", args(&[])),

@@ -34,7 +34,7 @@ fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Val
 fn sso_profile_expands_to_the_documented_exec_source() -> anyhow::Result<()> {
     let got = expand(
         "sso_profile",
-        &[("profile", s("main")), ("tool", s("//tools:aws"))],
+        &[("profile", s("main")), ("tools", s("//tools:aws"))],
     )?;
     assert_eq!(
         got,
@@ -69,7 +69,7 @@ fn sso_profile_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result<
         "sso_profile",
         &[
             ("profile", s("dev")),
-            ("tool", s("//tools:aws|bin")),
+            ("tools", s("//tools:aws|bin")),
             ("bin", s("aws2")),
             ("ttl", s("30m")),
             ("when", s("env:LAPTOP")),
@@ -92,12 +92,134 @@ fn sso_profile_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result<
     Ok(())
 }
 
+/// `login` and `env` are written only when set: a call without them gives
+/// the declaration, byte for byte, that it gave before they existed, and so
+/// every existing credential's resolution key stays put. One `tools` string
+/// and a list of that one target are the same declaration.
+#[test]
+fn sso_profile_without_login_env_is_byte_identical() -> anyhow::Result<()> {
+    const PINNED: &str = concat!(
+        r#"{"expires":"Expiration","fields":{"access_key_id":"AccessKeyId","#,
+        r#""secret_access_key":"SecretAccessKey","session_token":"SessionToken"},"#,
+        r#""kind":"exec","login":[["aws","sso","login","--profile","main"]],"#,
+        r#""present":{"helper":{"presenter":"aws","profile":"main"}},"#,
+        r#""run":["aws","configure","export-credentials","--profile","main","--format","process"],"#,
+        r#""tools":["//tools:aws"],"yields":"aws"}"#,
+    );
+    let got = expand(
+        "sso_profile",
+        &[("profile", s("main")), ("tools", s("//tools:aws"))],
+    )?;
+    assert_eq!(serde_json::to_string(&got)?, PINNED);
+    let listed = expand(
+        "sso_profile",
+        &[
+            ("profile", s("main")),
+            ("tools", Value::List(vec![s("//tools:aws")])),
+        ],
+    )?;
+    assert_eq!(serde_json::to_string(&listed)?, PINNED);
+    Ok(())
+}
+
+/// `login` replaces the default sign-in, `env` reaches the exec as written,
+/// and `tools` reach it in the order given.
+#[test]
+fn sso_profile_forwards_login_env_and_tools() -> anyhow::Result<()> {
+    let got = expand(
+        "sso_profile",
+        &[
+            ("profile", s("dev")),
+            (
+                "tools",
+                Value::List(vec![
+                    s("//tools:aws"),
+                    s("//tools:sso_setup"),
+                    s("//tools:python"),
+                ]),
+            ),
+            (
+                "login",
+                Value::List(vec![
+                    Value::List(vec![s("sso-setup"), s("dev")]),
+                    Value::List(vec![
+                        s("aws"),
+                        s("sso"),
+                        s("login"),
+                        s("--profile"),
+                        s("dev"),
+                    ]),
+                ]),
+            ),
+            (
+                "env",
+                Value::Map(HashMap::from([(
+                    "AWS_CONFIG_FILE".to_string(),
+                    s("${workspace}/tools/aws/config"),
+                )])),
+            ),
+        ],
+    )?;
+    assert_eq!(
+        got["login"],
+        json!([
+            ["sso-setup", "dev"],
+            ["aws", "sso", "login", "--profile", "dev"]
+        ])
+    );
+    assert_eq!(
+        got["tools"],
+        json!(["//tools:aws", "//tools:sso_setup", "//tools:python"])
+    );
+    assert_eq!(
+        got["env"],
+        json!({"AWS_CONFIG_FILE": "${workspace}/tools/aws/config"})
+    );
+    // The rest of the declaration is the default one's.
+    assert_eq!(
+        got["run"],
+        json!([
+            "aws",
+            "configure",
+            "export-credentials",
+            "--profile",
+            "dev",
+            "--format",
+            "process"
+        ])
+    );
+    assert_eq!(got["yields"], "aws");
+    Ok(())
+}
+
+/// `login` takes `heph.auth.exec`'s two shapes: a flat argv is one login, and
+/// a bare string inside a list is a one-word argv. `[]` declares no login.
+#[test]
+fn sso_profile_reads_login_as_exec_does() -> anyhow::Result<()> {
+    let base = [("profile", s("dev")), ("tools", s("//tools:aws"))];
+    let with = |extra: Vec<(&'static str, Value)>| {
+        let mut args = base.to_vec();
+        args.extend(extra);
+        expand("sso_profile", &args)
+    };
+    let flat = with(vec![("login", Value::List(vec![s("sso-setup"), s("dev")]))])?;
+    assert_eq!(flat["login"], json!([["sso-setup", "dev"]]));
+    let mixed = with(vec![(
+        "login",
+        Value::List(vec![s("relogin"), Value::List(vec![s("aws"), s("sso")])]),
+    )])?;
+    assert_eq!(mixed["login"], json!([["relogin"], ["aws", "sso"]]));
+    let none = with(vec![("login", Value::List(vec![]))])?;
+    assert!(none.get("login").is_none(), "{none}");
+    Ok(())
+}
+
 /// The expansion's field map holds the literal username `AWS` (D21, tagged),
 /// declares `basic` so the raw stdout lands in `password`, and carries the
 /// ttl under the 12-hour token's life; it presents nothing of its own.
 #[test]
 fn ecr_login_yields_basic_with_username_aws() -> anyhow::Result<()> {
-    let got = expand("ecr_login", &[("tool", s("//tools:aws"))])?;
+    let got = expand("ecr_login", &[("tools", s("//tools:aws"))])?;
     assert_eq!(
         got,
         json!({
@@ -118,7 +240,7 @@ fn ecr_login_reads_the_region_from_the_registry() -> anyhow::Result<()> {
     let got = expand(
         "ecr_login",
         &[
-            ("tool", s("//tools:aws")),
+            ("tools", s("//tools:aws")),
             (
                 "registry",
                 s("111111111111.dkr.ecr.eu-west-1.amazonaws.com"),
@@ -176,41 +298,118 @@ fn ecr_region_accepts_only_an_ecr_host() {
 #[test]
 fn bad_arguments_are_refused_naming_the_function() {
     let cases: &[Refusal<'_>] = &[
-        ("sso_profile", &[("tool", s("//tools:aws"))], "profile"),
-        ("sso_profile", &[("profile", s("main"))], "tool"),
+        ("sso_profile", &[("tools", s("//tools:aws"))], "profile"),
+        ("sso_profile", &[("profile", s("main"))], "tools"),
         (
             "sso_profile",
-            &[("profile", s("")), ("tool", s("//tools:aws"))],
+            &[("profile", s("")), ("tools", s("//tools:aws"))],
             "heph.aws.sso_profile: `profile` must not be empty",
         ),
         (
             "sso_profile",
             &[
                 ("profile", s("main")),
-                ("tool", s("//tools:aws")),
+                ("tools", s("//tools:aws")),
                 ("bin", s("")),
             ],
             "heph.aws.sso_profile: `bin` must not be empty",
         ),
         (
             "sso_profile",
-            &[("profile", Value::Int(1)), ("tool", s("//tools:aws"))],
+            &[("profile", Value::Int(1)), ("tools", s("//tools:aws"))],
             "profile",
         ),
         (
             "sso_profile",
             &[
                 ("profile", s("main")),
-                ("tool", s("//tools:aws")),
+                ("tools", s("//tools:aws")),
                 ("region", s("x")),
             ],
             "region",
         ),
-        ("ecr_login", &[], "tool"),
+        (
+            "sso_profile",
+            &[
+                ("profile", s("main")),
+                ("tools", s("//tools:aws")),
+                ("login", s("aws sso login")),
+            ],
+            "login",
+        ),
+        (
+            "sso_profile",
+            &[
+                ("profile", s("main")),
+                ("tools", s("//tools:aws")),
+                ("login", Value::List(vec![Value::List(vec![Value::Int(1)])])),
+            ],
+            "login",
+        ),
+        (
+            "sso_profile",
+            &[
+                ("profile", s("main")),
+                ("tools", s("//tools:aws")),
+                (
+                    "login",
+                    Value::List(vec![Value::List(vec![]), Value::List(vec![s("aws")])]),
+                ),
+            ],
+            "heph.aws.sso_profile: `login` holds an empty argv",
+        ),
+        (
+            "sso_profile",
+            &[
+                ("profile", s("main")),
+                ("tools", s("//tools:aws")),
+                (
+                    "env",
+                    Value::Map(HashMap::from([("AWS_PROFILE".to_string(), Value::Int(1))])),
+                ),
+            ],
+            "env",
+        ),
+        (
+            "sso_profile",
+            &[
+                ("profile", s("main")),
+                ("tools", s("//tools:aws")),
+                ("env", Value::List(vec![s("AWS_CONFIG_FILE")])),
+            ],
+            "env",
+        ),
+        (
+            "sso_profile",
+            &[
+                ("profile", s("main")),
+                ("tools", Value::List(vec![Value::Int(1)])),
+            ],
+            "tools",
+        ),
+        (
+            "sso_profile",
+            &[
+                ("profile", s("main")),
+                ("tools", Value::List(vec![s("//tools:aws"), s("")])),
+            ],
+            "heph.aws.sso_profile: `tools` holds an empty string",
+        ),
+        (
+            "sso_profile",
+            &[("profile", s("main")), ("tools", Value::List(vec![]))],
+            "heph.aws.sso_profile: `tools` must not be empty",
+        ),
+        ("ecr_login", &[], "tools"),
+        (
+            "ecr_login",
+            &[("tools", Value::List(vec![]))],
+            "heph.aws.ecr_login: `tools` must not be empty",
+        ),
         (
             "ecr_login",
             &[
-                ("tool", s("//tools:aws")),
+                ("tools", s("//tools:aws")),
                 ("registry", s("public.ecr.aws")),
             ],
             "heph.aws.ecr_login: `registry` must be an ECR registry host",
@@ -239,14 +438,30 @@ fn convenience_functions_are_pure() {
     assert_pure_across_environments("functions::tests::convenience_functions_are_pure", || {
         let mut out = serde_json::Map::new();
         for (name, args) in [
+            // With `env` too: `${workspace}` stays as written, for the host
+            // to substitute at the run, not from this process's environment.
             (
                 "sso_profile",
-                vec![("profile", s("main")), ("tool", s("//tools:aws"))],
+                vec![
+                    ("profile", s("main")),
+                    (
+                        "tools",
+                        Value::List(vec![s("//tools:aws"), s("//tools:sso_setup")]),
+                    ),
+                    ("login", Value::List(vec![s("sso-setup"), s("main")])),
+                    (
+                        "env",
+                        Value::Map(HashMap::from([(
+                            "AWS_CONFIG_FILE".to_string(),
+                            s("${workspace}/tools/aws/config"),
+                        )])),
+                    ),
+                ],
             ),
             (
                 "ecr_login",
                 vec![
-                    ("tool", s("//tools:aws")),
+                    ("tools", s("//tools:aws")),
                     (
                         "registry",
                         s("111111111111.dkr.ecr.eu-west-1.amazonaws.com"),

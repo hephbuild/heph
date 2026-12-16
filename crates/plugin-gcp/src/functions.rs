@@ -10,7 +10,8 @@
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
-    ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn, req_string,
+    ExecSource, common_params, exec_source_ty, login_ty, opt_argvs, opt_str_map, opt_string,
+    presentation_ty, pure_fn, req_string, req_strings, strs,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::HashMap;
@@ -19,8 +20,26 @@ use std::collections::HashMap;
 const BIN: &str = "gcloud";
 
 /// A gcloud access token lives an hour. `config-helper` reports when the one
-/// it prints ends; this bounds it only if that report is missing.
+/// it prints ends; this bounds it only if that report is missing, which it
+/// is when gcloud was itself handed a bare token (`auth/access_token_file`,
+/// `CLOUDSDK_AUTH_ACCESS_TOKEN`): gcloud cannot tell its age, and neither can
+/// heph, which counts this from its fetch.
 pub const ACCESS_TOKEN_TTL: &str = "45m";
+
+/// What `config-helper` is asked to leave on the token it prints. gcloud
+/// hands back its cached token until 5 minutes before it ends (285.0.0 on;
+/// before that, until it ends), and heph refreshes material up to 6.5
+/// minutes before its end (the 60 s skew margin, a lead of up to 5 minutes,
+/// up to 30 s of jitter). So without this a refresh ahead got the same token
+/// back, and a fresh acquisition could be a token with barely 5 minutes
+/// left, which lapses while its consumer waits for a sandbox or cpu.
+/// `--min-expiry` makes gcloud refresh a token with less than this left. At
+/// 15 minutes every token heph acquires has at least 15 minutes left: a
+/// refresh ahead always gets a new one, a consumer can wait about 14 minutes
+/// before it lapses, and gcloud still refreshes only once in each token's
+/// hour, not on every call. The AWS CLI keeps the same 15 minutes. gcloud
+/// takes at most `1h`; the flag is there since 205.0.0.
+const MIN_EXPIRY: &str = "--min-expiry=15m";
 
 /// Where `gcloud config config-helper --format=json` puts the token and its
 /// end (an RFC 3339 timestamp): the keys client-go's gcp auth provider read.
@@ -179,22 +198,30 @@ fn access_token_def(plugin: &str) -> PluginFnDef {
         plugin,
         "access_token",
         with_common(vec![
-            Param::required("tool", ParamType::String),
+            Param::required("tools", strs()),
             Param::optional("bin", ParamType::String, Value::String(BIN.to_string())),
             Param::optional(
                 "ttl",
                 ParamType::String,
                 Value::String(ACCESS_TOKEN_TTL.to_string()),
             ),
+            Param::optional("login", login_ty(), Value::Null()),
+            Param::optional("env", ParamType::map(ParamType::String), Value::Null()),
         ]),
         exec_source_ty(),
-        "A source over gcloud's own login: runs `<bin> config config-helper --format=json` \
-         from the `tool` target and yields kind `bearer`, `token` read from \
-         `credential.access_token` and expiring at `credential.token_expiry`. gcloud hands \
-         back a cached token until near its end, so the reported expiry, not a fixed age, \
-         says when to ask again. `heph auth login` runs `<bin> auth login`. `bin` (default \
-         `gcloud`) is the CLI's file name in the tool; `ttl` (default `45m`) bounds a token \
-         whose expiry is missing. It is exactly the `heph.auth.exec(...)` written out in \
+        "A source over gcloud's own login: runs `<bin> config config-helper --format=json \
+         --min-expiry=15m` from its `tools` (one tool target or a list of them, in order; \
+         `<bin>` must name a file one of them provides; gcloud 205.0.0 or later) and yields \
+         kind `bearer`, `token` read from `credential.access_token` and expiring at \
+         `credential.token_expiry`. gcloud hands back a cached token, refreshed only once \
+         it has less than 15 minutes left, so the reported expiry, not a fixed age, says \
+         when to ask again. `heph auth login` runs `<bin> auth login`, or `login` \
+         instead (one argv or a list of argvs, as `heph.auth.exec` takes it; `[]` declares \
+         none; each argv[0] must name a file a tool provides). `env` sets variables for the \
+         command and its login, as `heph.auth.exec`'s `env` does (`${workspace}` is the \
+         workspace root): `{\"CLOUDSDK_CONFIG\": \"${workspace}/.gcloud\"}` keeps gcloud's \
+         state in the workspace. `bin` (default `gcloud`) is the CLI's file name in the \
+         tools; `ttl` (default `45m`) bounds a token whose expiry is missing. It is exactly the `heph.auth.exec(...)` written out in \
          docs/plugins/gcp.md.",
         access_token,
     )
@@ -207,18 +234,26 @@ fn with_common(mut own: Vec<Param>) -> Vec<Param> {
 
 fn access_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let func = format!("heph.{plugin}.access_token");
-    let tool = req_string(args, &func, "tool")?;
+    let tools = req_strings(args, &func, "tools")?;
     let bin = req_string(args, &func, "bin")?;
     let ttl = opt_string(args, &func, "ttl")?;
-    let source = ExecSource::new([bin.as_str(), "config", "config-helper", "--format=json"])
-        .field("token", TOKEN_PATH)
-        .expires(EXPIRY_PATH)
-        .kind("bearer")
-        .login([bin.as_str(), "auth", "login"])
-        .tool(&tool)
-        .ttl(ttl)
-        .common(args);
-    Ok(source.build())
+    let login = opt_argvs(args, &func, "login")?;
+    let env = opt_str_map(args, &func, "env")?;
+    let mut source = ExecSource::new([
+        bin.as_str(),
+        "config",
+        "config-helper",
+        "--format=json",
+        MIN_EXPIRY,
+    ])
+    .field("token", TOKEN_PATH)
+    .expires(EXPIRY_PATH)
+    .kind("bearer");
+    source = match login {
+        None => source.login([bin.as_str(), "auth", "login"]),
+        Some(argvs) => argvs.into_iter().fold(source, ExecSource::login),
+    };
+    Ok(source.tools(tools).env(env).ttl(ttl).common(args).build())
 }
 
 #[cfg(test)]

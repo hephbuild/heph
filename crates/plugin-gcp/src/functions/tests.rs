@@ -27,16 +27,17 @@ fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Val
 }
 
 /// D3: the expansion is the `heph.auth.exec(...)` docs/plugins/gcp.md writes
-/// out: `config-helper`'s JSON, the token and its reported expiry, kind
-/// `bearer`, and the `45m` ttl that bounds a token whose expiry is missing.
+/// out: `config-helper`'s JSON, asked for a token with at least 15 minutes
+/// left, the token and its reported expiry, kind `bearer`, and the `45m` ttl
+/// that bounds a token whose expiry is missing.
 #[test]
 fn gcp_access_token_yields_bearer_with_the_ttl() -> anyhow::Result<()> {
-    let got = expand("access_token", &[("tool", s("//tools:gcloud"))])?;
+    let got = expand("access_token", &[("tools", s("//tools:gcloud"))])?;
     assert_eq!(
         got,
         json!({
             "kind": "exec",
-            "run": ["gcloud", "config", "config-helper", "--format=json"],
+            "run": ["gcloud", "config", "config-helper", "--format=json", "--min-expiry=15m"],
             "fields": {"token": "credential.access_token"},
             "expires": "credential.token_expiry",
             "yields": "bearer",
@@ -61,7 +62,7 @@ fn access_token_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result
     let got = expand(
         "access_token",
         &[
-            ("tool", s("//tools:gcloud|bin")),
+            ("tools", s("//tools:gcloud|bin")),
             ("bin", s("gcloud-beta")),
             ("ttl", s("10m")),
             ("credentials", Value::List(vec![s("//auth:gcp")])),
@@ -82,27 +83,191 @@ fn access_token_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result
     Ok(())
 }
 
+/// `login` and `env` are written only when set: a call without them gives
+/// the declaration, byte for byte, that it gave before they existed, and so
+/// every existing credential's resolution key stays put. One `tools` string
+/// and a list of that one target are the same declaration. (The argv moved
+/// once, on purpose, when it gained `--min-expiry=15m`.)
+#[test]
+fn access_token_without_login_env_is_byte_identical() -> anyhow::Result<()> {
+    const PINNED: &str = concat!(
+        r#"{"expires":"credential.token_expiry","fields":{"token":"credential.access_token"},"#,
+        r#""kind":"exec","login":[["gcloud","auth","login"]],"#,
+        r#""run":["gcloud","config","config-helper","--format=json","--min-expiry=15m"],"#,
+        r#""tools":["//tools:gcloud"],"ttl":"45m","yields":"bearer"}"#,
+    );
+    let got = expand("access_token", &[("tools", s("//tools:gcloud"))])?;
+    assert_eq!(serde_json::to_string(&got)?, PINNED);
+    let listed = expand(
+        "access_token",
+        &[("tools", Value::List(vec![s("//tools:gcloud")]))],
+    )?;
+    assert_eq!(serde_json::to_string(&listed)?, PINNED);
+    Ok(())
+}
+
+/// `login` replaces the default sign-in (a workforce identity pool's
+/// `--login-config`, here), `env` reaches the exec as written, and `tools`
+/// reach it in the order given.
+#[test]
+fn access_token_forwards_login_env_and_tools() -> anyhow::Result<()> {
+    let got = expand(
+        "access_token",
+        &[
+            (
+                "tools",
+                Value::List(vec![s("//tools:gcloud"), s("//tools:python")]),
+            ),
+            (
+                "login",
+                Value::List(vec![Value::List(vec![
+                    s("gcloud"),
+                    s("auth"),
+                    s("login"),
+                    s("--login-config=/etc/gcloud/workforce-login.json"),
+                    s("--no-browser"),
+                ])]),
+            ),
+            (
+                "env",
+                Value::Map(HashMap::from([
+                    ("CLOUDSDK_CONFIG".to_string(), s("${workspace}/.gcloud")),
+                    ("CLOUDSDK_CORE_ACCOUNT".to_string(), s("me@example.com")),
+                ])),
+            ),
+        ],
+    )?;
+    assert_eq!(
+        got["login"],
+        json!([[
+            "gcloud",
+            "auth",
+            "login",
+            "--login-config=/etc/gcloud/workforce-login.json",
+            "--no-browser"
+        ]])
+    );
+    assert_eq!(got["tools"], json!(["//tools:gcloud", "//tools:python"]));
+    assert_eq!(
+        got["env"],
+        json!({
+            "CLOUDSDK_CONFIG": "${workspace}/.gcloud",
+            "CLOUDSDK_CORE_ACCOUNT": "me@example.com",
+        })
+    );
+    // The rest of the declaration is the default one's.
+    assert_eq!(
+        got["run"],
+        json!([
+            "gcloud",
+            "config",
+            "config-helper",
+            "--format=json",
+            "--min-expiry=15m"
+        ])
+    );
+    assert_eq!(got["yields"], "bearer");
+    assert_eq!(got["ttl"], ACCESS_TOKEN_TTL);
+    Ok(())
+}
+
+/// `login` takes `heph.auth.exec`'s two shapes: a flat argv is one login, and
+/// a bare string inside a list is a one-word argv. `[]` declares no login.
+#[test]
+fn access_token_reads_login_as_exec_does() -> anyhow::Result<()> {
+    let with = |login: Value| {
+        expand(
+            "access_token",
+            &[("tools", s("//tools:gcloud")), ("login", login)],
+        )
+    };
+    let flat = with(Value::List(vec![s("gcloud"), s("auth"), s("login")]))?;
+    assert_eq!(flat["login"], json!([["gcloud", "auth", "login"]]));
+    let mixed = with(Value::List(vec![
+        s("relogin"),
+        Value::List(vec![s("gcloud"), s("auth")]),
+    ]))?;
+    assert_eq!(mixed["login"], json!([["relogin"], ["gcloud", "auth"]]));
+    let none = with(Value::List(vec![]))?;
+    assert!(none.get("login").is_none(), "{none}");
+    Ok(())
+}
+
 /// A bad argument fails at BUILD evaluation, naming the function and the
 /// argument.
 #[test]
 fn bad_arguments_are_refused_naming_the_function() {
     let cases: &[Refusal<'_>] = &[
-        ("access_token", &[], "tool"),
+        ("access_token", &[], "tools"),
         (
             "access_token",
-            &[("tool", s(""))],
-            "heph.gcp.access_token: `tool` must not be empty",
+            &[("tools", s(""))],
+            "heph.gcp.access_token: `tools` holds an empty string",
         ),
         (
             "access_token",
-            &[("tool", s("//tools:gcloud")), ("bin", s(""))],
+            &[("tools", Value::List(vec![]))],
+            "heph.gcp.access_token: `tools` must not be empty",
+        ),
+        (
+            "access_token",
+            &[("tools", s("//tools:gcloud")), ("bin", s(""))],
             "heph.gcp.access_token: `bin` must not be empty",
         ),
-        ("access_token", &[("tool", Value::Int(1))], "tool"),
+        ("access_token", &[("tools", Value::Int(1))], "tools"),
         (
             "access_token",
-            &[("tool", s("//tools:gcloud")), ("scopes", s("x"))],
+            &[("tools", s("//tools:gcloud")), ("scopes", s("x"))],
             "scopes",
+        ),
+        (
+            "access_token",
+            &[
+                ("tools", s("//tools:gcloud")),
+                ("login", s("gcloud auth login")),
+            ],
+            "login",
+        ),
+        (
+            "access_token",
+            &[
+                ("tools", s("//tools:gcloud")),
+                ("login", Value::List(vec![Value::List(vec![Value::Int(1)])])),
+            ],
+            "login",
+        ),
+        (
+            "access_token",
+            &[
+                ("tools", s("//tools:gcloud")),
+                (
+                    "login",
+                    Value::List(vec![Value::List(vec![]), Value::List(vec![s("gcloud")])]),
+                ),
+            ],
+            "heph.gcp.access_token: `login` holds an empty argv",
+        ),
+        (
+            "access_token",
+            &[
+                ("tools", s("//tools:gcloud")),
+                (
+                    "env",
+                    Value::Map(HashMap::from([(
+                        "CLOUDSDK_CONFIG".to_string(),
+                        Value::Int(1),
+                    )])),
+                ),
+            ],
+            "env",
+        ),
+        (
+            "access_token",
+            &[
+                ("tools", s("//tools:gcloud")),
+                ("env", Value::List(vec![s("CLOUDSDK_CONFIG")])),
+            ],
+            "env",
         ),
     ];
     for (name, args, want) in cases {
@@ -126,8 +291,27 @@ fn every_function_is_documented() {
 #[test]
 fn convenience_functions_are_pure() {
     assert_pure_across_environments("functions::tests::convenience_functions_are_pure", || {
-        let v = expand("access_token", &[("tool", s("//tools:gcloud"))])
-            .unwrap_or_else(|e| panic!("access_token: {e:#}"));
+        // With `login` and `env` too: `${workspace}` stays as written, for
+        // the host to substitute at the run, not from this process's
+        // environment.
+        let v = expand(
+            "access_token",
+            &[
+                ("tools", s("//tools:gcloud")),
+                (
+                    "login",
+                    Value::List(vec![s("gcloud"), s("auth"), s("login"), s("--no-browser")]),
+                ),
+                (
+                    "env",
+                    Value::Map(HashMap::from([(
+                        "CLOUDSDK_CONFIG".to_string(),
+                        s("${workspace}/.gcloud"),
+                    )])),
+                ),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("access_token: {e:#}"));
         let p = expand("token_env", &[]).unwrap_or_else(|e| panic!("token_env: {e:#}"));
         let w = expand(
             "workload_identity",

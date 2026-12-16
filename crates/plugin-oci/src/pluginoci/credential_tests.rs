@@ -455,8 +455,10 @@ fn docker_function_sets_username_only_when_passed() {
         .expect("heph.oci.docker");
     let registries = || vec![Value::List(vec![Value::String("ghcr.io".to_string())])];
     let bare = canonical(&call_with(&def, registries(), &[]).expect("call"));
-    let null = canonical(&call_with(&def, registries(), &[("username", Value::Null())]).expect("call"));
-    assert_eq!(null, bare);
+    assert_eq!(
+        bare,
+        serde_json::json!({"helper": {"presenter": "oci.docker", "registries": ["ghcr.io"]}})
+    );
     let named = canonical(
         &call_with(
             &def,
@@ -480,7 +482,11 @@ fn docker_function_sets_username_only_when_passed() {
         &[],
     )
     .expect("the presenter takes it");
-    let empty = call_with(&def, registries(), &[("username", Value::String(String::new()))])
-        .expect_err("an empty username");
+    let empty = call_with(
+        &def,
+        registries(),
+        &[("username", Value::String(String::new()))],
+    )
+    .expect_err("an empty username");
     assert!(format!("{empty:#}").contains("`username`"), "{empty:#}");
 }

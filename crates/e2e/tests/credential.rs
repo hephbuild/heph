@@ -1722,7 +1722,7 @@ async fn gh_cli_token_has_no_expiry_and_stays_off_disk() -> anyhow::Result<()> {
         "auth",
         &format!(
             r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.gh.cli_token(tool = "//tools:gh", bin = "{BIN}")],
+       sources = [heph.gh.cli_token(tools = "//tools:gh", bin = "{BIN}")],
        present = {{"env": {{"T": "${{token}}"}}}})"#
         ),
     );
@@ -2110,10 +2110,11 @@ async fn two_docker_credentials_for_two_registries_share_one_config() -> anyhow:
         r#"
 target(name = "ghcr", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf ghcr-material"])],
-       present = heph.oci.docker(["ghcr.io"]))
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))
 target(name = "ecr", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf ecr-material"])],
-       present = heph.oci.docker(["123456789012.dkr.ecr.eu-west-1.amazonaws.com"]))
+       present = heph.oci.docker(["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                                 username = "AWS"))
 "#,
     );
     let shim = |addr| hplugin::credential::credential_shim("docker-credential-heph", addr);
@@ -2154,10 +2155,10 @@ async fn two_docker_credentials_for_one_registry_are_refused() -> anyhow::Result
         r#"
 target(name = "ci", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf ci-material"])],
-       present = heph.oci.docker(["ghcr.io", "quay.io"]))
+       present = heph.oci.docker(["ghcr.io", "quay.io"], username = "u"))
 target(name = "dev", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf dev-material"])],
-       present = heph.oci.docker(["https://GHCR.io/"]))
+       present = heph.oci.docker(["https://GHCR.io/"], username = "u"))
 "#,
     );
     ws.write_build_file(

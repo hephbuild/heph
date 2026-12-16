@@ -1079,7 +1079,14 @@ evaluation naming the argument and the key (``argument `present` expected
 …, got map (`helper.bogus`: unknown field)``), and the editor flags it as it
 is typed. The `presenter` key picks the dict that judges the rest. A helper
 naming a component no registered plugin has is left open, so that resolving
-the credential can name the plugin to configure.
+the credential can name the plugin to configure. A vendor function's
+`present` argument is that same type (`declare::presentation_ty`, which names
+it for the host to define, across the plugin ABI too), and a function that
+presents through its own plugin's presenter (`heph.oci.docker`, `heph.gh.git`,
+`heph.aws.process`, `heph.k8s.exec_credential`, …) declares exactly that
+presenter's dict as its return type (`declare::presentation_ty_with` over
+`helper_dict_ty`), so its unit tests hold what it returns to what its
+presenter takes.
 
 The presenter still checks its own config when the credential is parsed, so
 a missing setting or a value it cannot render fails there, in the

@@ -89,11 +89,53 @@ async fn sso_profile_acquires_through_the_aws_tool() -> anyhow::Result<()> {
     );
     write_credential(
         &ws,
-        r#"heph.aws.sso_profile(profile = "main", tool = "//tools:aws",
+        r#"heph.aws.sso_profile(profile = "main", tools = "//tools:aws",
               present = {"env": {"K": "${access_key_id}", "S": "${session_token}"}})"#,
         r#"\"$K:$S\""#,
     );
     assert_eq!(consumer_output(&ws).await?, "AKIAFAKE:st");
+    Ok(())
+}
+
+/// `heph.aws.sso_profile`'s `env` reaches the command, `${workspace}`
+/// substituted, and a second `tools` target is staged beside the first
+/// without displacing the `aws` the command runs.
+#[tokio::test]
+async fn sso_profile_runs_with_its_env_beside_extra_tools() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_file(
+        "tools/aws.sh",
+        "#!/bin/sh\n\
+         if [ \"$*\" != 'configure export-credentials --profile dev --format process' ]; then\n\
+         echo \"unexpected argv: $*\" >&2; exit 3; fi\n\
+         printf '{\"Version\":1,\"AccessKeyId\":\"%s\",\"SecretAccessKey\":\"sk\",\
+         \"SessionToken\":\"st\",\"Expiration\":\"2099-01-01T00:00:00Z\"}' \"$AWS_CONFIG_FILE\"\n",
+    );
+    ws.write_file("tools/sso-setup.sh", "#!/bin/sh\nexit 0\n");
+    ws.write_build_file(
+        "tools",
+        r#"
+target(name = "aws", driver = "bash", out = "aws",
+       deps = {"s": "//@heph/fs:file@f=tools/aws.sh"},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")
+target(name = "sso_setup", driver = "bash", out = "sso-setup",
+       deps = {"s": "//@heph/fs:file@f=tools/sso-setup.sh"},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")
+"#,
+    );
+    write_credential(
+        &ws,
+        r#"heph.aws.sso_profile(profile = "dev",
+              tools = ["//tools:aws", "//tools:sso_setup"], login = [["sso-setup", "dev"]],
+              env = {"AWS_CONFIG_FILE": "${workspace}/tools/aws/config"},
+              present = {"env": {"K": "${access_key_id}"}})"#,
+        r#"\"$K\""#,
+    );
+    let got = consumer_output(&ws).await?;
+    assert!(
+        got.ends_with("/tools/aws/config") && !got.contains("${workspace}"),
+        "{got:?}"
+    );
     Ok(())
 }
 
@@ -110,7 +152,7 @@ async fn ecr_login_yields_aws_and_the_password() -> anyhow::Result<()> {
     );
     write_credential(
         &ws,
-        r#"heph.aws.ecr_login(tool = "//tools:aws",
+        r#"heph.aws.ecr_login(tools = "//tools:aws",
               registry = "111111111111.dkr.ecr.eu-west-1.amazonaws.com",
               present = {"env": {"U": "${username}", "P": "${password}"}})"#,
         r#"\"$U:$P\""#,
@@ -127,12 +169,12 @@ async fn gcp_access_token_reads_the_token_and_its_reported_expiry() -> anyhow::R
     write_fake_cli(
         &ws,
         "gcloud",
-        "config config-helper --format=json",
+        "config config-helper --format=json --min-expiry=15m",
         r#"{"configuration":{"active_configuration":"default","properties":{"core":{"project":"p"}}},"credential":{"access_token":"ya29.fake","id_token":"idt","token_expiry":"2099-01-01T00:00:00Z"},"sentinels":{"config_sentinel":"/x/config_sentinel"}}"#,
     );
     write_credential(
         &ws,
-        r#"heph.gcp.access_token(tool = "//tools:gcloud",
+        r#"heph.gcp.access_token(tools = "//tools:gcloud",
               present = {"env": {"T": "${token}"}})"#,
         r#"\"$T\""#,
     );
@@ -161,15 +203,53 @@ async fn gcp_token_env_presents_the_token_file_and_the_variable() -> anyhow::Res
     write_fake_cli(
         &ws,
         "gcloud",
-        "config config-helper --format=json",
+        "config config-helper --format=json --min-expiry=15m",
         r#"{"credential":{"access_token":"ya29.fake","token_expiry":"2099-01-01T00:00:00Z"}}"#,
     );
     write_credential(
         &ws,
-        r#"heph.gcp.access_token(tool = "//tools:gcloud", present = heph.gcp.token_env())"#,
+        r#"heph.gcp.access_token(tools = "//tools:gcloud", present = heph.gcp.token_env())"#,
         r#"\"$(cat \"$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE\"):$GOOGLE_OAUTH_ACCESS_TOKEN\""#,
     );
     assert_eq!(consumer_output(&ws).await?, "ya29.fake:ya29.fake");
+    Ok(())
+}
+
+/// `heph.gcp.access_token`'s `env` reaches `gcloud`, `${workspace}`
+/// substituted: a workspace-owned `CLOUDSDK_CONFIG` is where the CLI reads
+/// its login from. The fake prints the directory it was given as the token.
+#[tokio::test]
+async fn gcp_access_token_runs_with_its_env() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_file(
+        "tools/gcloud.sh",
+        "#!/bin/sh\n\
+         if [ \"$*\" != 'config config-helper --format=json --min-expiry=15m' ]; then\n\
+         echo \"unexpected argv: $*\" >&2; exit 3; fi\n\
+         printf '{\"credential\":{\"access_token\":\"%s\",\
+         \"token_expiry\":\"2099-01-01T00:00:00Z\"}}' \"$CLOUDSDK_CONFIG\"\n",
+    );
+    ws.write_build_file(
+        "tools",
+        r#"
+target(name = "gcloud", driver = "bash", out = "gcloud",
+       deps = {"s": "//@heph/fs:file@f=tools/gcloud.sh"},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")
+"#,
+    );
+    write_credential(
+        &ws,
+        r#"heph.gcp.access_token(tools = ["//tools:gcloud"],
+              login = [["gcloud", "auth", "login", "--no-browser"]],
+              env = {"CLOUDSDK_CONFIG": "${workspace}/.gcloud"},
+              present = {"env": {"T": "${token}"}})"#,
+        r#"\"$T\""#,
+    );
+    let got = consumer_output(&ws).await?;
+    assert!(
+        got.ends_with("/.gcloud") && !got.contains("${workspace}"),
+        "{got:?}"
+    );
     Ok(())
 }
 
@@ -185,7 +265,7 @@ async fn a_vendor_function_without_its_plugin_names_the_entry_to_add() -> anyhow
     ws.write_build_file(
         "auth",
         r#"target(name = "c", driver = "auth.credential",
-       sources = [heph.aws.sso_profile(profile = "main", tool = "//tools:aws")])"#,
+       sources = [heph.aws.sso_profile(profile = "main", tools = "//tools:aws")])"#,
     );
     let err = ws
         .get_spec("//auth:c")
@@ -198,6 +278,53 @@ async fn a_vendor_function_without_its_plugin_names_the_entry_to_add() -> anyhow
         "add its entry to `plugins:` in `.hephconfig`",
     ] {
         assert!(msg.contains(want), "{want:?} in {msg}");
+    }
+    Ok(())
+}
+
+/// A vendor function's `present` names the host's `helper` type, which
+/// crosses the stable ABI by name: the host types it from the registered
+/// presenters, so a setting the named presenter does not take — or a value
+/// of the wrong type — fails evaluation naming it, as `heph.auth.*`'s own
+/// `present` does.
+#[tokio::test]
+async fn a_vendor_functions_present_is_typed_by_the_registered_presenters() -> anyhow::Result<()> {
+    let source = |present: &str| {
+        format!(
+            r#"heph.aws.sso_profile(profile = "main", tools = "//tools:aws", present = {present})"#
+        )
+    };
+    let ws = Workspace::new();
+    write_credential(
+        &ws,
+        &source(r#"{"helper": {"presenter": "oci.docker", "registries": ["ghcr.io"]}}"#),
+        "x",
+    );
+    ws.get_spec("//auth:c")
+        .await
+        .context("a helper within its presenter's settings")?;
+    for (present, names) in [
+        (
+            r#"{"helper": {"presenter": "oci.docker", "hosts": ["ghcr.io"]}}"#,
+            "(`helper.hosts`: unknown field)",
+        ),
+        (
+            r#"{"helper": {"presenter": "oci.docker", "registries": "ghcr.io"}}"#,
+            "(`helper.registries`: string)",
+        ),
+    ] {
+        let ws = Workspace::new();
+        write_credential(&ws, &source(present), "x");
+        let err = ws
+            .get_spec("//auth:c")
+            .await
+            .err()
+            .with_context(|| format!("{present} must be refused"))?;
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("heph.aws.sso_profile: argument `present`") && msg.contains(names),
+            "{names:?} in {msg}"
+        );
     }
     Ok(())
 }

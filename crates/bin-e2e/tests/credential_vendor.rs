@@ -313,7 +313,7 @@ esac
     f.ws.write(
         "auth/BUILD",
         r#"target(name = "cred", driver = "auth.credential",
-       sources = [heph.aws.sso_profile(profile = "main", tool = "//tools:aws")])
+       sources = [heph.aws.sso_profile(profile = "main", tools = "//tools:aws")])
 "#,
     )
     .expect("write auth BUILD");
@@ -346,7 +346,7 @@ fn gke_option_b_with_access_token_and_token_env() {
     let gcloud = f.tool(
         "gcloud",
         &format!(
-            r#"[ "$*" = "config config-helper --format=json" ] || {{ echo "unexpected: $*" >&2; exit 64; }}
+            r#"case "$*" in "config config-helper --format=json"|"config config-helper --format=json --min-expiry=15m") ;; *) echo "unexpected: $*" >&2; exit 64 ;; esac
 if [ -n "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE" ]; then
     printf '{{"credential":{{"access_token":"%s"}}}}' "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")"
     exit 0
@@ -369,7 +369,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
     f.ws.write(
         "auth/BUILD",
         r#"target(name = "cred", driver = "auth.credential",
-       sources = [heph.gcp.access_token(tool = "//tools:gcloud", present = heph.gcp.token_env())])
+       sources = [heph.gcp.access_token(tools = "//tools:gcloud", present = heph.gcp.token_env())])
 "#,
     )
     .expect("write auth BUILD");

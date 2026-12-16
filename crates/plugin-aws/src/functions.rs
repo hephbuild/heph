@@ -12,9 +12,16 @@
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
-    ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn, req_string,
+    ExecSource, common_params, exec_source_ty, login_ty, opt_argvs, opt_str_map, opt_string,
+    presentation_ty_with, pure_fn, req_string, req_strings, strs,
 };
+use hplugin::credential::helper_dict_ty;
 use hplugin::function::{FnArgs, PluginFnDef};
+
+/// What a function presenting through the `aws` presenter returns.
+fn aws_presentation_ty() -> ParamType {
+    presentation_ty_with(helper_dict_ty(crate::PLUGIN, &crate::aws_helper_fields()))
+}
 
 /// The CLI's name in its tool, by default.
 const BIN: &str = "aws";
@@ -31,33 +38,44 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
             "sso_profile",
             with_common(vec![
                 Param::required("profile", ParamType::String),
-                Param::required("tool", ParamType::String),
+                Param::required("tools", strs()),
                 Param::optional("bin", ParamType::String, Value::String(BIN.to_string())),
                 Param::optional("ttl", ParamType::String, Value::Null()),
+                Param::optional("login", login_ty(), Value::Null()),
+                Param::optional("env", ParamType::map(ParamType::String), Value::Null()),
             ]),
             exec_source_ty(),
             "A source over an AWS SSO (IAM Identity Center) profile: runs `<bin> configure \
-             export-credentials --profile <profile> --format process` from the `tool` target \
-             and yields kind `aws` (`access_key_id`, `secret_access_key`, `session_token`, \
-             expiring at `Expiration`). `heph auth login` runs `<bin> sso login --profile \
-             <profile>`. Presented by default as `heph.aws.process(profile = <profile>)`; \
-             `present` replaces that. `bin` (default `aws`) is the CLI's file name in the tool; \
-             `ttl` bounds material that reports no expiry. It is exactly the \
-             `heph.auth.exec(...)` written out in docs/plugins/aws.md.",
+             export-credentials --profile <profile> --format process` from its `tools` \
+             (one tool target or a list of them, in order; `<bin>` must name a file one of \
+             them provides) and yields kind `aws` (`access_key_id`, `secret_access_key`, \
+             `session_token`, expiring at `Expiration`). `heph auth login` runs `<bin> sso \
+             login --profile <profile>`, or `login` instead (one argv or a list of argvs, as \
+             `heph.auth.exec` takes it; `[]` declares none); each login argv[0] must name a \
+             file a tool provides too, so a login script (or its interpreter) goes in \
+             `tools`. `env` sets variables for the command and its login, as \
+             `heph.auth.exec`'s `env` does (`${workspace}` is the workspace root): \
+             `{\"AWS_CONFIG_FILE\": \"${workspace}/tools/aws/config\"}` reads a config the \
+             repository commits. Presented by default as \
+             `heph.aws.process(profile = <profile>)`; `present` replaces that. `bin` \
+             (default `aws`) is the CLI's file name in the tools; `ttl` bounds material that \
+             reports no expiry. It is exactly the `heph.auth.exec(...)` written out in \
+             docs/plugins/aws.md.",
             sso_profile,
         ),
         pure_fn(
             plugin,
             "ecr_login",
             with_common(vec![
-                Param::required("tool", ParamType::String),
+                Param::required("tools", strs()),
                 Param::optional("registry", ParamType::String, Value::Null()),
                 Param::optional("bin", ParamType::String, Value::String(BIN.to_string())),
                 Param::optional("ttl", ParamType::String, Value::String(ECR_TTL.to_string())),
             ]),
             exec_source_ty(),
             "A source over Amazon ECR's registry password: runs `<bin> ecr get-login-password` \
-             from the `tool` target and yields kind `basic`, username the literal `AWS` and \
+             from its `tools` (one tool target or a list of them; `<bin>` must name a file \
+             one of them provides) and yields kind `basic`, username the literal `AWS` and \
              password the CLI's output. With `registry` \
              (`<account>.dkr.ecr.<region>.amazonaws.com`), it passes `--region <region>`. \
              Give the AWS identity it runs as with `credentials = [<aws credential>]`, and \
@@ -70,7 +88,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
             plugin,
             "process",
             profile_params(),
-            presentation_ty(),
+            aws_presentation_ty(),
             "Present the credential as an AWS **credential process**: heph writes a \
              config file naming `heph __auth-helper aws <addr>` as a profile's \
              `credential_process`, and points `AWS_CONFIG_FILE` at it. The only AWS \
@@ -101,7 +119,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
                 p.extend(profile_params());
                 p
             },
-            presentation_ty(),
+            aws_presentation_ty(),
             "Present an OIDC token as an AWS web identity: a `0600` token file plus \
              `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN` and \
              `AWS_ROLE_SESSION_NAME`. heph performs **no token exchange** — the AWS \
@@ -202,10 +220,12 @@ fn display(plugin: &str, func: &str) -> String {
 fn sso_profile(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let func = display(plugin, "sso_profile");
     let profile = req_string(args, &func, "profile")?;
-    let tool = req_string(args, &func, "tool")?;
+    let tools = req_strings(args, &func, "tools")?;
     let bin = req_string(args, &func, "bin")?;
     let ttl = opt_string(args, &func, "ttl")?;
-    let source = ExecSource::new([
+    let login = opt_argvs(args, &func, "login")?;
+    let env = opt_str_map(args, &func, "env")?;
+    let mut source = ExecSource::new([
         bin.as_str(),
         "configure",
         "export-credentials",
@@ -218,12 +238,17 @@ fn sso_profile(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     .field("secret_access_key", "SecretAccessKey")
     .field("session_token", "SessionToken")
     .expires("Expiration")
-    .kind(crate::AWS_KIND)
-    .login([bin.as_str(), "sso", "login", "--profile", profile.as_str()])
-    .tool(&tool)
-    .ttl(ttl)
-    .common(args)
-    .present_unless_set(aws_process(&profile));
+    .kind(crate::AWS_KIND);
+    source = match login {
+        None => source.login([bin.as_str(), "sso", "login", "--profile", profile.as_str()]),
+        Some(argvs) => argvs.into_iter().fold(source, ExecSource::login),
+    };
+    source = source
+        .tools(tools)
+        .env(env)
+        .ttl(ttl)
+        .common(args)
+        .present_unless_set(aws_process(&profile));
     Ok(source.build())
 }
 
@@ -240,7 +265,7 @@ fn aws_process(profile: &str) -> Value {
 
 fn ecr_login(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let func = display(plugin, "ecr_login");
-    let tool = req_string(args, &func, "tool")?;
+    let tools = req_strings(args, &func, "tools")?;
     let bin = req_string(args, &func, "bin")?;
     let ttl = opt_string(args, &func, "ttl")?;
     let mut run = vec![bin, "ecr".to_string(), "get-login-password".to_string()];
@@ -256,7 +281,7 @@ fn ecr_login(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let source = ExecSource::new(run)
         .literal("username", "AWS")
         .kind("basic")
-        .tool(&tool)
+        .tools(tools)
         .ttl(ttl)
         .common(args);
     Ok(source.build())

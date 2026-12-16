@@ -308,7 +308,7 @@ fn vendor_functions_key_as_the_hand_written_exec() {
             vendor_call(
                 aws(),
                 "sso_profile",
-                &[("profile", s("main")), ("tool", s("//tools:aws"))],
+                &[("profile", s("main")), ("tools", s("//tools:aws"))],
             ),
             call(
                 "exec",
@@ -345,12 +345,62 @@ fn vendor_functions_key_as_the_hand_written_exec() {
             ),
         ),
         (
+            "aws.sso_profile with login, env and tools",
+            vendor_call(
+                aws(),
+                "sso_profile",
+                &[
+                    ("profile", s("dev")),
+                    ("tools", list(&["//tools:aws", "//tools:sso_setup"])),
+                    ("login", Value::List(vec![list(&["sso-setup", "dev"])])),
+                    (
+                        "env",
+                        map(&[("AWS_CONFIG_FILE", s("${workspace}/tools/aws/config"))]),
+                    ),
+                ],
+            ),
+            call(
+                "exec",
+                vec![list(&[
+                    "aws",
+                    "configure",
+                    "export-credentials",
+                    "--profile",
+                    "dev",
+                    "--format",
+                    "process",
+                ])],
+                &[
+                    (
+                        "fields",
+                        map(&[
+                            ("access_key_id", s("AccessKeyId")),
+                            ("secret_access_key", s("SecretAccessKey")),
+                            ("session_token", s("SessionToken")),
+                        ]),
+                    ),
+                    ("expires", s("Expiration")),
+                    ("kind", s("aws")),
+                    ("login", Value::List(vec![list(&["sso-setup", "dev"])])),
+                    ("tools", list(&["//tools:aws", "//tools:sso_setup"])),
+                    (
+                        "env",
+                        map(&[("AWS_CONFIG_FILE", s("${workspace}/tools/aws/config"))]),
+                    ),
+                    (
+                        "present",
+                        call_fn("aws", "process", vec![], &[("profile", s("dev"))]),
+                    ),
+                ],
+            ),
+        ),
+        (
             "aws.ecr_login",
             vendor_call(
                 aws(),
                 "ecr_login",
                 &[
-                    ("tool", s("//tools:aws")),
+                    ("tools", s("//tools:aws")),
                     (
                         "registry",
                         s("111111111111.dkr.ecr.eu-west-1.amazonaws.com"),
@@ -379,7 +429,7 @@ fn vendor_functions_key_as_the_hand_written_exec() {
             vendor_call(
                 hplugin_gcp::functions::functions("gcp"),
                 "access_token",
-                &[("tool", s("//tools:gcloud"))],
+                &[("tools", s("//tools:gcloud"))],
             ),
             call(
                 "exec",
@@ -388,6 +438,7 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                     "config",
                     "config-helper",
                     "--format=json",
+                    "--min-expiry=15m",
                 ])],
                 &[
                     ("fields", map(&[("token", s("credential.access_token"))])),
@@ -399,6 +450,46 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                         Value::List(vec![list(&["gcloud", "auth", "login"])]),
                     ),
                     ("tools", list(&["//tools:gcloud"])),
+                ],
+            ),
+        ),
+        (
+            "gcp.access_token with login and env",
+            vendor_call(
+                hplugin_gcp::functions::functions("gcp"),
+                "access_token",
+                &[
+                    ("tools", s("//tools:gcloud")),
+                    ("login", list(&["gcloud", "auth", "login", "--no-browser"])),
+                    (
+                        "env",
+                        map(&[("CLOUDSDK_CONFIG", s("${workspace}/.gcloud"))]),
+                    ),
+                ],
+            ),
+            call(
+                "exec",
+                vec![list(&[
+                    "gcloud",
+                    "config",
+                    "config-helper",
+                    "--format=json",
+                    "--min-expiry=15m",
+                ])],
+                &[
+                    ("fields", map(&[("token", s("credential.access_token"))])),
+                    ("expires", s("credential.token_expiry")),
+                    ("kind", s("bearer")),
+                    ("ttl", s("45m")),
+                    (
+                        "login",
+                        Value::List(vec![list(&["gcloud", "auth", "login", "--no-browser"])]),
+                    ),
+                    ("tools", list(&["//tools:gcloud"])),
+                    (
+                        "env",
+                        map(&[("CLOUDSDK_CONFIG", s("${workspace}/.gcloud"))]),
+                    ),
                 ],
             ),
         ),
@@ -431,7 +522,7 @@ fn gcp_token_env_keys_as_the_hand_written_template() {
         vendor_call(
             hplugin_gcp::functions::functions("gcp"),
             "access_token",
-            &[("tool", s("//tools:gcloud"))],
+            &[("tools", s("//tools:gcloud"))],
         )
     };
     check(
@@ -446,10 +537,11 @@ fn gcp_token_env_keys_as_the_hand_written_template() {
     );
 }
 
-// Captured when `heph.gcp.token_env` was added (stage 4, U6).
+// Captured when `heph.gcp.token_env` was added (stage 4, U6), with
+// `heph.gcp.access_token`'s `--min-expiry=15m`.
 const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
-    ("gcp_token_env", "383780d271338e6a"),
-    ("gcp_token_env_by_hand", "383780d271338e6a"),
+    ("gcp_token_env", "2c376af1dd5b8b60"),
+    ("gcp_token_env_by_hand", "2c376af1dd5b8b60"),
 ];
 
 // Captured at 432ef87b4, before the presenter seam: the vendor row of the

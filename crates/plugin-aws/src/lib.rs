@@ -82,8 +82,9 @@ struct AwsConfig {
     session_name: Option<String>,
 }
 
-/// [`AwsConfig`]'s fields, as the declaration types them for a BUILD file.
-fn aws_helper_fields() -> Vec<HelperField> {
+/// [`AwsConfig`]'s fields, as the declaration types them for a BUILD file,
+/// and as the functions presenting through `aws` name them.
+pub(crate) fn aws_helper_fields() -> Vec<HelperField> {
     use HelperFieldType as T;
     helper_fields(&[
         ("profile", T::String),
