@@ -178,6 +178,17 @@ var goModModule = map[string]string{
 	"c/c.go": "package c\n\n// C is three.\nfunc C() int { return 3 }\n",
 }
 
+// ruleguardModule has a gocritic ruleguard rule file whose DSL import
+// golangci-lint resolves from the module (go.mod requires it) and heph-govet
+// from its embedded copy (D36).
+var ruleguardModule = map[string]string{
+	"go.mod": "module " + parityModulePath + "\n\ngo 1.24\n\nrequire github.com/quasilyte/go-ruleguard/dsl v0.3.23\n",
+	"go.sum": "github.com/quasilyte/go-ruleguard/dsl v0.3.23 h1:lxjt5B6ZCiBeeNO8/oQsegE6fLeCzuMRoVWSkXC4uvY=\n" +
+		"github.com/quasilyte/go-ruleguard/dsl v0.3.23/go.mod h1:KeCP03KrjuSO0H1kTuZQCWlQPulDV6YMIXmpQss17rU=\n",
+	"rules/rules.go": ruleFile,
+	"p/p.go":         "// Package p prints.\npackage p\n\nimport \"fmt\"\n\n// F prints twice.\nfunc F() {\n\tfmt.Println(1)\n\tfmt.Println(2)\n}\n",
+}
+
 // contextModule exercises contextcheck (D8, O18) within a package and across
 // packages: c calls d's functions, which do and do not take a context.
 var contextModule = map[string]string{
@@ -492,6 +503,10 @@ func parityCases() []parityCase {
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n")},
 		{name: "go.mod finding across packages", module: goModModule, minFindings: 1,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [gomoddirectives, gomodguard]\n")},
+		{name: "ruleguard rule", module: ruleguardModule, minFindings: 2,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [gocritic]\n" +
+				"  settings:\n    gocritic:\n      enabled-checks: [ruleguard]\n" +
+				"      settings:\n        ruleguard:\n          rules: rules/*.go\n")},
 		{name: "default all", module: corpusModule, minFindings: 25,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: all\n" + layer1Disabled)},
 		{name: "default fast", module: corpusModule, minFindings: 8,

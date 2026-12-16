@@ -16,10 +16,12 @@ package main
 // read is only an optimization).
 
 import (
+	"embed"
 	"fmt"
 	"go/build"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -68,7 +70,49 @@ func pinToolchainEnv(opts hephOptions) error {
 	}
 	build.Default.GOROOT = opts.goroot
 	build.Default.GOPATH = dirs["GOPATH"]
-	return nil
+	// go/build answers a non-std import path through `go list` in module
+	// mode whenever its Context has no file-system hook. In the sandbox that
+	// can only fail for a dependency (no proxy, an empty module cache), so
+	// ruleguard's importer (which copies build.Default) would never reach the
+	// DSL served under GOPATH. A hook with the default's own behaviour keeps
+	// go/build in GOPATH mode; A14 refuses every other non-std rule import.
+	build.Default.JoinPath = filepath.Join
+	return serveRuleguardDSL(dirs["GOPATH"])
+}
+
+// ruleguardDSL is github.com/quasilyte/go-ruleguard/dsl at the version in
+// heph-govet's module graph (TestEmbeddedRuleguardDSLIsPinned). ruleguard
+// typechecks a rule file with go/build, which finds its DSL import under
+// GOROOT or GOPATH; the sandbox has no proxy and an empty module cache, so
+// heph-govet serves this copy from the GOPATH it set up (D36). The sources
+// carry a .txt suffix so no Go tool (gofmt, vet) treats them as this
+// module's.
+//
+//go:embed _ruleguarddsl
+var ruleguardDSL embed.FS
+
+const ruleguardDSLPath = "github.com/quasilyte/go-ruleguard/dsl"
+
+// serveRuleguardDSL writes the embedded DSL sources under gopath/src.
+func serveRuleguardDSL(gopath string) error {
+	dst := filepath.Join(gopath, "src", filepath.FromSlash(ruleguardDSLPath))
+	return fs.WalkDir(ruleguardDSL, "_ruleguarddsl", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		out := filepath.Join(dst, filepath.FromSlash(strings.TrimSuffix(strings.TrimPrefix(p, "_ruleguarddsl"), ".txt")))
+		if d.IsDir() {
+			return os.MkdirAll(out, 0o755)
+		}
+		data, err := ruleguardDSL.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(out, data, 0o644); err != nil {
+			return fmt.Errorf("serve the ruleguard DSL: %w", err)
+		}
+		return nil
+	})
 }
 
 // enterModule makes the module root the working directory, as golangci-lint

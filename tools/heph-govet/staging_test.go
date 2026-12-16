@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -163,6 +167,69 @@ func ruleguardUnit(rules string, files map[string]string) unit {
 
 const ruleFile = "//go:build ruleguard\n\npackage gorules\n\nimport \"github.com/quasilyte/go-ruleguard/dsl\"\n\n" +
 	"func noPrintln(m dsl.Matcher) {\n\tm.Match(`fmt.Println($*_)`).Report(`no Println`)\n}\n"
+
+// D36: the embedded DSL is, file for file, the module heph-govet's own graph
+// selects, so a go-ruleguard bump that moves the DSL fails here until the
+// copy is refreshed.
+func TestEmbeddedRuleguardDSLIsPinned(t *testing.T) {
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}} {{.Version}}", ruleguardDSLPath).Output()
+	if err != nil {
+		t.Fatalf("locate %s: %v", ruleguardDSLPath, err)
+	}
+	dir, version, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+	want := map[string][]byte{}
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() == "go.mod" {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		want[filepath.ToSlash(rel)], err = os.ReadFile(p)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]byte{}
+	err = fs.WalkDir(ruleguardDSL, "_ruleguarddsl", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		got[strings.TrimSuffix(strings.TrimPrefix(p, "_ruleguarddsl/"), ".txt")], err = ruleguardDSL.ReadFile(p)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range slices.Sorted(maps.Keys(want)) {
+		if !bytes.Equal(got[f], want[f]) {
+			t.Errorf("_ruleguarddsl/%s differs from %s@%s: copy the module's sources into _ruleguarddsl, with a .txt suffix", f, ruleguardDSLPath, version)
+		}
+	}
+	for f := range got {
+		if _, ok := want[f]; !ok {
+			t.Errorf("_ruleguarddsl/%s is not in %s@%s", f, ruleguardDSLPath, version)
+		}
+	}
+}
+
+// D36: a rule file's DSL import resolves in the sandbox (no proxy, an empty
+// module cache), from the copy heph-govet embeds, and its rule reports. The
+// module's go.mod requiring the DSL, as a real one does, changes nothing.
+func TestRuleguardRuleReports(t *testing.T) {
+	for name, gomod := range map[string]string{
+		"no require": stagingGoMod,
+		"require":    stagingGoMod + "\nrequire github.com/quasilyte/go-ruleguard/dsl v0.3.22\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := ruleguardUnit("rules/*.go", map[string]string{"rules/rules.go": ruleFile})
+			u.extra["go.mod"] = gomod
+			r := lintUnit(t, u)
+			if r.code != 0 || !strings.Contains(r.stdout, `"message":"ruleguard: no Println"`) {
+				t.Fatalf("exit %d, want 0 with the rule's finding in the report\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
+			}
+		})
+	}
+}
 
 // A14: a rule file runs against the staged GOROOT, a rule file ruleguard
 // cannot load fails the run instead of being skipped (failOn: all, whatever
