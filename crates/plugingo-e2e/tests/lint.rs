@@ -124,15 +124,22 @@ async fn lint_exclusion_paths_are_relative_to_the_config() -> anyhow::Result<()>
 
     let analyze = ws.run("//lib:_lint-analyze@v=host").await?;
     let report = lint_report(&analyze);
+    let json: serde_json::Value = serde_json::from_str(&report)?;
     // Report v2 is keyed by golangci linter name.
+    let findings = &json["example.com/with_dep/lib"];
     assert!(
-        !report.contains("\"govet\""),
+        findings.get("govet").is_none(),
         "the config-relative rule excludes govet's finding: {report}"
     );
     assert!(
-        report.contains("\"staticcheck\"") && report.contains("SA5009: "),
+        findings.get("staticcheck").is_some() && report.contains("SA5009: "),
         "the rule is scoped to govet, so staticcheck's finding stays: {report}"
     );
+    // The excluded finding is a suppression record naming the rule (A17).
+    let record = &json["heph:meta"]["suppressed"]["exclusion_rule"]["sample"][0];
+    assert_eq!(record["linter"], "govet", "{report}");
+    assert_eq!(record["by"], "linters.exclusions.rules[0]", "{report}");
+    assert_eq!(record["at"], ".golangci.yml:6", "{report}");
     Ok(())
 }
 
@@ -222,16 +229,36 @@ async fn lint_default_all_reports_gosec_and_forbidigo() -> anyhow::Result<()> {
          cmd/main.go:10:7: G101: Potential hardcoded credentials (gosec)\n\
          cmd/main.go:14:2: use of `fmt.Println` forbidden by pattern \
          `^(fmt\\.Print(|f|ln)|print|println)$` (forbidigo)";
-    assert!(msg.ends_with(expected), "{msg}");
+    assert!(findings_part(&msg, "cmd").ends_with(expected), "{msg}");
     Ok(())
 }
 
 /// `pkg`'s `lint-check` error message, or `None` when the gate passes.
-async fn gate_message(ws: &htestkit::Workspace, pkg: &str) -> Option<String> {
+async fn gate_message_whole(ws: &htestkit::Workspace, pkg: &str) -> Option<String> {
     ws.run(&format!("//{pkg}:lint-check"))
         .await
         .err()
         .map(|err| format!("{err:#}"))
+}
+
+/// `pkg`'s `lint-check` error message without its last line, or `None` when
+/// the gate passes. That line, `N suppressed; heph inspect lint //pkg`, ends
+/// every failing gate's message (A18).
+async fn gate_message(ws: &htestkit::Workspace, pkg: &str) -> Option<String> {
+    Some(findings_part(&gate_message_whole(ws, pkg).await?, pkg))
+}
+
+/// `msg` without the suppressed line every failing gate's message ends with.
+fn findings_part(msg: &str, pkg: &str) -> String {
+    let suffix = format!(" suppressed; heph inspect lint //{pkg}");
+    // No newline: the whole message is checked as the last line, and fails.
+    let (head, last) = msg.rsplit_once('\n').unwrap_or(("", msg));
+    assert!(
+        last.strip_suffix(&suffix)
+            .is_some_and(|n| n.parse::<u64>().is_ok()),
+        "the message ends with the suppressed line: {msg}"
+    );
+    head.to_string()
 }
 
 /// A `.golangci.yml` enabling exactly `linters`, with `run.tests` set.
@@ -426,7 +453,7 @@ async fn lint_inspect_explains_a_passing_gate_from_its_cache() -> anyhow::Result
         "lib/fail.go",
         "package lib\n\nfunc fail() error { return nil }\n\nfunc use() { fail() }\n",
     );
-    let msg = gate_message(&ws, "lib")
+    let msg = gate_message_whole(&ws, "lib")
         .await
         .expect("the unchecked call fails the gate");
     assert!(
