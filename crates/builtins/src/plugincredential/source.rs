@@ -512,6 +512,21 @@ pub enum SourceKind {
     /// One `GET` whose response is the credential, read as [`SourceKind::Exec`]
     /// reads stdout: a cloud metadata server, a local token endpoint.
     ///
+    /// A source kind a plugin registers, declared as
+    /// `{"kind": "<plugin>.<name>", "config": {...}, "tools": [...]}`. A dotted
+    /// `kind` is always a component: no builtin kind will ever contain a dot.
+    /// Whether it exists is the engine's kind check, as for an unknown
+    /// material kind. The config is opaque to core, and keyed with its map
+    /// keys sorted recursively ([`CanonicalJson`]), never in whatever order
+    /// `serde_json`'s map happens to keep.
+    Component {
+        component: String,
+        config: CanonicalJson,
+        /// As [`SourceKind::Exec`]'s: staged and resolved by the host, and
+        /// left out of the key when empty.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
+    },
     /// `$NAME` in `url` and in a header value is a host variable, read at
     /// acquire ([`super::requests`]); material fetched with one is never
     /// persisted (D22). The declaration, templates unexpanded, is the key:
@@ -764,8 +779,103 @@ impl SourceKind {
             Self::Http { .. } => "http",
             Self::Socket { .. } => "socket",
             Self::Target { .. } => "target",
+            Self::Component { .. } => "component",
         }
     }
+}
+
+/// A component source's config: JSON whose maps serialize with their keys
+/// sorted, at every depth, by an explicit sort. `serde_json`'s own map order
+/// is a cargo feature away from insertion order (`preserve_order`), and a
+/// dependency turning it on would otherwise re-key every component source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalJson(pub serde_json::Value);
+
+impl serde::Serialize for CanonicalJson {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Sorted(&self.0).serialize(s)
+    }
+}
+
+/// [`CanonicalJson`]'s walk.
+struct Sorted<'a>(&'a serde_json::Value);
+
+impl serde::Serialize for Sorted<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap as _, SerializeSeq as _};
+        match self.0 {
+            serde_json::Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort_unstable();
+                let mut map = s.serialize_map(Some(keys.len()))?;
+                for k in keys {
+                    if let Some(v) = m.get(k) {
+                        map.serialize_entry(k, &Sorted(v))?;
+                    }
+                }
+                map.end()
+            }
+            serde_json::Value::Array(a) => {
+                let mut seq = s.serialize_seq(Some(a.len()))?;
+                for v in a {
+                    seq.serialize_element(&Sorted(v))?;
+                }
+                seq.end()
+            }
+            other => other.serialize(s),
+        }
+    }
+}
+
+/// A BUILD value as a component's JSON config. Every string goes through
+/// [`string`], which refuses a deferred reference, as every other source
+/// field does. A float that is not finite is refused.
+fn component_config(v: &Value, what: &str) -> anyhow::Result<serde_json::Value> {
+    Ok(match v {
+        Value::String(_) => serde_json::Value::String(string(v, what)?),
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Int(i) => serde_json::Value::from(*i),
+        Value::Uint(u) => serde_json::Value::from(*u),
+        Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| anyhow::anyhow!("credential `{what}`: {f} is not a finite number"))?,
+        Value::Null() => serde_json::Value::Null,
+        Value::List(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| component_config(v, &format!("{what}[{i}]")))
+                .collect::<anyhow::Result<_>>()?,
+        ),
+        Value::Map(m) => serde_json::Value::Object(
+            m.iter()
+                .map(|(k, v)| Ok((k.clone(), component_config(v, &format!("{what}.{k}"))?)))
+                .collect::<anyhow::Result<_>>()?,
+        ),
+    })
+}
+
+/// Whether `kind` names a plugin's component (`<plugin>.<name>`), each half
+/// a plugin-style name. A dotted name that is not one is refused, never read
+/// as a builtin.
+fn component_kind(kind: &str) -> anyhow::Result<Option<&str>> {
+    let Some((plugin, name)) = kind.split_once('.') else {
+        return Ok(None);
+    };
+    let ok = |s: &str| {
+        s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    if !ok(plugin) || !ok(name) {
+        anyhow::bail!(
+            "credential source kind {kind:?}: a component kind is `<plugin>.<name>`, each half \
+             `[a-z_][a-z0-9_]*`"
+        );
+    }
+    Ok(Some(kind))
 }
 
 /// One entry in a credential's chain.
@@ -790,8 +900,9 @@ pub struct SourceDecl {
 impl SourceDecl {
     /// The source component that probes and acquires this source
     /// (`<plugin>.<local>`), or `None` for a target, which core handles.
-    pub fn component(&self) -> Option<&'static str> {
+    pub fn component(&self) -> Option<&str> {
         match &self.kind {
+            SourceKind::Component { component, .. } => Some(component),
             SourceKind::Env { .. } => Some("auth.env"),
             SourceKind::File { .. } => Some("auth.file"),
             SourceKind::Exec { .. } => Some("auth.exec"),
@@ -809,6 +920,10 @@ impl SourceDecl {
     /// `probe`).
     pub fn config(&self) -> anyhow::Result<serde_json::Value> {
         use anyhow::Context as _;
+        // A component reads its own `config`, as declared.
+        if let SourceKind::Component { config, .. } = &self.kind {
+            return Ok(config.0.clone());
+        }
         let tagged = serde_json::to_value(&self.kind).context("serialize the source")?;
         let mut inner = match tagged {
             serde_json::Value::Object(m) => m
@@ -869,7 +984,7 @@ impl SourceDecl {
     /// source whose command is looked up on the host's PATH or its runner's.
     pub fn tools(&self) -> &[String] {
         match &self.kind {
-            SourceKind::Exec { tools, .. } => tools,
+            SourceKind::Exec { tools, .. } | SourceKind::Component { tools, .. } => tools,
             _ => &[],
         }
     }
@@ -936,6 +1051,17 @@ impl SourceDecl {
             }
             SourceKind::Socket { path, .. } => format!("socket({path})"),
             SourceKind::Target { addr } => format!("target({addr})"),
+            // The config is the plugin's, and may be long: the component
+            // names the source, and its probe's reason says the rest.
+            SourceKind::Component {
+                component, tools, ..
+            } => {
+                if tools.is_empty() {
+                    component.clone()
+                } else {
+                    format!("{component}(from {})", tools.join(","))
+                }
+            }
         }
     }
 
@@ -1018,6 +1144,16 @@ impl SourceDecl {
             SourceKind::Target { .. } => {
                 "this source is selected by `when`, and no `when` matched here".to_string()
             }
+            // A component signs in itself, or its tools are missing.
+            SourceKind::Component { .. } if sign_in_repairs => "run `heph auth login`".to_string(),
+            SourceKind::Component { tools, .. } if !tools.is_empty() => format!(
+                "declare the tool targets {} (and check the addresses), or remove them from \
+                 `tools`",
+                tools.join(", ")
+            ),
+            SourceKind::Component { component, .. } => {
+                format!("see why `{component}` does not apply here, above")
+            }
         }
     }
 
@@ -1088,6 +1224,45 @@ impl SourceDecl {
         // as `kind`.
         let yields = m.get("yields").map(parse_material_kind).transpose()?;
         let ttl = m.get("ttl").map(parse_source_ttl).transpose()?;
+
+        if let Some(component) = component_kind(&kind_name)? {
+            const SHARED: &[&str] = &["kind", "when", "credentials", "present", "hint"];
+            if let Some(extra) = m
+                .keys()
+                .filter(|k| !SHARED.contains(&k.as_str()) && *k != "config" && *k != "tools")
+                .min()
+            {
+                anyhow::bail!(
+                    "credential source `{component}`: unknown field `{extra}` (a component \
+                     source takes `config` and `tools` beside the shared fields)"
+                );
+            }
+            let config = match m.get("config") {
+                None => serde_json::Value::Object(serde_json::Map::new()),
+                Some(v @ Value::Map(_)) => component_config(v, "config")?,
+                Some(other) => anyhow::bail!(
+                    "credential source `{component}`: `config` must be a dict, got {}",
+                    other.render()
+                ),
+            };
+            let tools = m
+                .get("tools")
+                .map(|v| strings(v, "tools"))
+                .transpose()?
+                .unwrap_or_default();
+            return Ok(Self {
+                kind: SourceKind::Component {
+                    component: component.to_owned(),
+                    config: CanonicalJson(config),
+                    tools,
+                },
+                when,
+                credentials,
+                present,
+                hint,
+                detected: None,
+            });
+        }
 
         let Some(inline_kind) = InlineKind::parse(&kind_name) else {
             anyhow::bail!(
@@ -2423,6 +2598,84 @@ mod tests {
             "${URL}",
         ] {
             http(bad).expect_err(bad);
+        }
+    }
+
+    /// A dotted kind is a component; its config is keyed with every map's
+    /// keys sorted, whatever order the dict arrived in.
+    #[test]
+    fn component_source_parses_and_keys() {
+        let nested = |pairs: &[(&str, Value)]| map(pairs);
+        let a = SourceDecl::parse(&map(&[
+            ("kind", s("vendor.thing")),
+            (
+                "config",
+                nested(&[
+                    ("zeta", s("z")),
+                    (
+                        "alpha",
+                        nested(&[("y", Value::Int(2)), ("b", Value::Bool(true))]),
+                    ),
+                    (
+                        "list",
+                        Value::List(vec![nested(&[("k2", s("2")), ("k1", s("1"))])]),
+                    ),
+                ]),
+            ),
+            ("tools", list(&["//tools:cli"])),
+            ("hint", s("sign in")),
+        ]))
+        .expect("parses");
+        assert_eq!(a.component(), Some("vendor.thing"));
+        assert_eq!(a.tools(), ["//tools:cli".to_owned()]);
+        assert!(a.login().is_empty());
+        assert_eq!(a.label(), "vendor.thing(from //tools:cli)");
+        // The component reads its own config, not the tagged declaration.
+        assert_eq!(a.config().unwrap()["zeta"], "z");
+        let key = serde_json::to_string(&a).unwrap();
+        assert!(
+            key.contains(
+                r#"{"Component":{"component":"vendor.thing","config":{"alpha":{"b":true,"y":2},"list":[{"k1":"1","k2":"2"}],"zeta":"z"},"tools":["//tools:cli"]}}"#
+            ),
+            "{key}"
+        );
+        // A `preserve_order` map in reverse insertion order keys the same.
+        let mut reversed = serde_json::Map::new();
+        reversed.insert("zeta".into(), serde_json::json!("z"));
+        reversed.insert("alpha".into(), serde_json::json!({"y": 2, "b": true}));
+        reversed.insert("list".into(), serde_json::json!([{"k2": "2", "k1": "1"}]));
+        assert_eq!(
+            serde_json::to_string(&CanonicalJson(serde_json::Value::Object(reversed))).unwrap(),
+            r#"{"alpha":{"b":true,"y":2},"list":[{"k1":"1","k2":"2"}],"zeta":"z"}"#
+        );
+        // No config is an empty one; tools left out of the key when none.
+        let bare = SourceDecl::parse(&map(&[("kind", s("vendor.thing"))])).expect("parses");
+        assert_eq!(bare.config().unwrap(), serde_json::json!({}));
+        assert!(!serde_json::to_string(&bare).unwrap().contains("tools"));
+        // A malformed dotted kind, a field of another kind, a non-dict config
+        // and a deferred reference in the config are refused.
+        for (bad, why) in [
+            (map(&[("kind", s("Vendor.thing"))]), "<plugin>.<name>"),
+            (map(&[("kind", s("vendor."))]), "<plugin>.<name>"),
+            (map(&[("kind", s("a.b.c"))]), "<plugin>.<name>"),
+            (
+                map(&[("kind", s("vendor.thing")), ("run", list(&["x"]))]),
+                "unknown field `run`",
+            ),
+            (
+                map(&[("kind", s("vendor.thing")), ("config", s("x"))]),
+                "must be a dict",
+            ),
+            (
+                map(&[
+                    ("kind", s("vendor.thing")),
+                    ("config", nested(&[("k", s("${read://:x}"))])),
+                ]),
+                "config.k",
+            ),
+        ] {
+            let err = SourceDecl::parse(&bad).expect_err("refused");
+            assert!(format!("{err:#}").contains(why), "{why}: {err:#}");
         }
     }
 
