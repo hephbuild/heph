@@ -11,6 +11,7 @@ use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, curren
 use crate::plugingo::gocache;
 use crate::plugingo::govet;
 use crate::plugingo::host_toolchain;
+use crate::plugingo::lint_staging;
 use crate::plugingo::listed;
 use crate::plugingo::pkg_analysis::{
     GoPackage, PackageAddrs, decode_go_package, decode_package_addrs, find_module_for_import,
@@ -2165,6 +2166,9 @@ pub(crate) const PROBE_CONSUMER_DRIVERS: &[&str] = &[
     thirdparty::DRIVER_DOWNLOAD,
     // The standard library's facts list std with the toolchain's `go`.
     crate::plugingo::driver_lint_std_facts::DRIVER_LINT_STD_FACTS,
+    // An analyze target stages a toolchain (its `gotool`) only when its
+    // config enables a linter that reads GOROOT or go.mod (D15).
+    "go.lint",
 ];
 
 /// Point a managed Go spec at its toolchain's probe (D27, D29):
@@ -2182,10 +2186,20 @@ fn apply_toolchain_probe(spec: &mut hplugin::provider::TargetSpec) -> anyhow::Re
     if !PROBE_CONSUMER_DRIVERS.contains(&spec.driver.as_str()) {
         return Ok(());
     }
-    let gotool = match spec.config.get("go_version") {
+    // `go.lint`'s `go_version` is the language version; its toolchain
+    // selector is `gotool`.
+    let field = if spec.driver == "go.lint" {
+        "gotool"
+    } else {
+        "go_version"
+    };
+    let gotool = match spec.config.get(field) {
+        // An analyze target whose config enables no D15 linter stages no
+        // toolchain.
+        None if spec.driver == "go.lint" => return Ok(()),
         Some(Value::String(v)) => v.as_str(),
         other => anyhow::bail!(
-            "go provider: {} spec {} has no string `go_version` ({other:?})",
+            "go provider: {} spec {} has no string `{field}` ({other:?})",
             spec.driver,
             spec.addr.format()
         ),
@@ -2990,6 +3004,24 @@ impl ProviderInner {
                 let run_go = self
                     .golangci_run_go(&module_root)
                     .map_err(GetError::Other)?;
+                // What the config makes the target stage: the toolchain and
+                // go.mod (D15), and the files it names (D18).
+                let staging = self
+                    .lint_staging(&module_root, config_addr.as_ref())
+                    .map_err(GetError::Other)?;
+                let named_files: Vec<Addr> = staging
+                    .named_files
+                    .iter()
+                    .map(|f| pluginfs::file_addr(f))
+                    .collect();
+                let toolchain = staging.toolchain.then(|| {
+                    let rel = module_root
+                        .join("go.mod")
+                        .strip_prefix(&self.workspace_root)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| "go.mod".to_string());
+                    (self.go_version.as_str(), pluginfs::file_addr(&rel))
+                });
 
                 let spec = crate::plugingo::driver_lint::build_lint_spec(
                     crate::plugingo::driver_lint::LintParams {
@@ -3006,6 +3038,8 @@ impl ProviderInner {
                         src_addrs: &src_addrs,
                         govet_addr: &govet_addr,
                         config_addr: config_addr.as_ref(),
+                        toolchain,
+                        named_files: &named_files,
                     },
                 );
                 Ok(GetResponse::new(spec))
@@ -4126,6 +4160,28 @@ impl ProviderInner {
             }
         }
         None
+    }
+
+    /// What the module's golangci config makes its analyze targets stage
+    /// (D15, D18; see [`lint_staging`]). Read on every call, not memoized:
+    /// the read is small, and a config edit must reach the next spec.
+    fn lint_staging(
+        &self,
+        module_root: &Path,
+        config_addr: Option<&Addr>,
+    ) -> anyhow::Result<lint_staging::LintStaging> {
+        let Some(config_addr) = config_addr else {
+            return Ok(lint_staging::LintStaging::default());
+        };
+        let rel = config_addr
+            .args
+            .get("f")
+            .with_context(|| format!("config addr {} names no file", config_addr.format()))?;
+        let config = self.workspace_root.join(rel);
+        let (ws, root) = (self.workspace_root.clone(), module_root.to_path_buf());
+        hproc::process_supervisor::block_or_inline(move || {
+            lint_staging::lint_staging(&ws, &root, &config)
+        })
     }
 
     /// Build the cache key for `collect_*_libs`. Imports are sorted+deduped so
@@ -7705,6 +7761,13 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     /// every probe-consuming driver.
     fn probe_fixture() -> tempfile::TempDir {
         let sandbox = copy_fixture("with_dep");
+        // gocritic reads GOROOT, so the analyze targets stage the toolchain
+        // (D15).
+        std::fs::write(
+            sandbox.path().join(".golangci.yml"),
+            "version: \"2\"\nlinters:\n  enable: [gocritic]\n",
+        )
+        .expect("write .golangci.yml");
         let go_mod = sandbox.path().join("go.mod");
         let mut text = std::fs::read_to_string(&go_mod).expect("read go.mod");
         text.push_str("\nrequire example.com/x v1.0.0\n");
@@ -7737,6 +7800,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             make_bare_addr("@heph/go/thirdparty/example.com/x@v1.0.0", "download"),
             // The standard library's facts read the GOROOT's sources.
             make_addr(crate::plugingo::target_std::STD_PKG, "_lint-facts"),
+            // An analyze target whose config enables gocritic (D15).
+            make_addr("lib", "_lint-analyze"),
         ] {
             let resp = provider_get(&p, addr.clone())
                 .await
