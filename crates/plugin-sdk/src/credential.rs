@@ -24,14 +24,14 @@ use hplugin::credential::source::{
 };
 use hplugin::credential::{
     CheckRequest, CredentialPresenter, MergeRequest, PluginCredentialDecl, PresentRequest,
-    RespondRequest,
+    RespondRequest, ServeRequest,
 };
 use hplugin_stabby::abi::{
     CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND,
     DynCredentialPresenter, DynCredentialSource, DynSourceContext, NamedPresenter, NamedSource,
     PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
-    PRESENTER_RESPOND, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS, StableCredentialPresenter,
-    StableCredentialSource, StableSourceContextDyn as _,
+    PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS,
+    StableCredentialPresenter, StableCredentialSource, StableSourceContextDyn as _,
 };
 use hplugin_stabby::credential_wire::{self, ERR, OK, Reply};
 use hplugin_stabby::vtable::dynify;
@@ -127,6 +127,9 @@ impl GuestPresenter {
             }
             PRESENTER_RESPOND => {
                 reply(decode::<RespondRequest>(req, "respond").and_then(|r| p.respond(&r)))
+            }
+            PRESENTER_SERVE => {
+                reply(decode::<ServeRequest>(req, "serve").and_then(|r| p.serve(&r)))
             }
             other => reply::<()>(Err(anyhow::anyhow!(
                 "presenter `{}` has no method {other} (a host from a newer ABI?)",
@@ -308,7 +311,7 @@ mod tests {
     use hplugin::credential::source::{Acquired, ProbeOutcome, Yield};
     use hplugin::credential::{
         AcceptedField, Claim, ConfigSection, EnvName, HelperCall, Material, MergePart, Merged,
-        PresenterDecl, Rendered,
+        PresenterDecl, Rendered, ServeResponse,
     };
     use hplugin_stabby::abi::{
         StableCredentialPresenterDyn as _, StableCredentialSourceDyn as _, StableSourceContext,
@@ -437,6 +440,28 @@ mod tests {
             out.extend_from_slice(&[0xff, 0x00, 0xfe]);
             Ok(out)
         }
+
+        fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+            let mut body = format!(
+                "{} {} {:?} {:?} {} {:?} {:?} {}",
+                req.method,
+                req.path,
+                req.query,
+                req.headers,
+                req.secret,
+                req.material.as_ref().and_then(|m| m.fields.get("token")),
+                req.material_error,
+                req.config
+            )
+            .into_bytes();
+            body.extend_from_slice(&req.body);
+            body.extend_from_slice(&[0xff, 0x00]);
+            Ok(ServeResponse {
+                status: 418,
+                headers: vec![("x-echo".to_owned(), "1".to_owned())],
+                body,
+            })
+        }
     }
 
     struct PanickingPresenter;
@@ -482,6 +507,10 @@ mod tests {
             helper: Some(HelperCall {
                 command: PathBuf::from("/bin/heph"),
                 args: vec!["auth".to_owned(), "helper".to_owned()],
+            }),
+            listener: Some(hplugin::credential::ListenerHandle {
+                address: "127.0.0.1:1".to_owned(),
+                secret: "s3cret".to_owned(),
             }),
         }
     }
@@ -548,6 +577,21 @@ mod tests {
 
         let get = respond_request("get");
         assert_eq!(host.respond(&get).unwrap(), direct.respond(&get).unwrap());
+
+        let serve = ServeRequest {
+            method: "GET".to_owned(),
+            path: "/a/b".to_owned(),
+            query: Some("x=1".to_owned()),
+            headers: BTreeMap::from([("x-flavor".to_owned(), "f".to_owned())]),
+            body: vec![0xfe, b'=', 0x00],
+            secret: "s3cret".to_owned(),
+            material: Some(material()),
+            material_error: None,
+            config: serde_json::json!({"email": "e"}),
+        };
+        let answered = host.serve(&serve).unwrap();
+        assert_eq!(answered.status, 418);
+        assert_eq!(answered, direct.serve(&serve).unwrap());
     }
 
     #[test]

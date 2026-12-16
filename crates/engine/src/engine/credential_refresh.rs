@@ -1254,12 +1254,17 @@ impl crate::engine::Engine {
         acquired_at: SystemTime,
     ) -> anyhow::Result<RefreshPlan> {
         let calls = present.calls()?;
+        // A listener answers from the live hold as a helper does: on demand.
+        let listens = |component: &str| {
+            self.presenter(component)
+                .is_ok_and(|p| p.declaration().listener.is_some())
+        };
         let helper = present.helper.is_some()
             && calls.iter().any(|c| {
                 c.helper.is_some()
                     && self
                         .presenter(c.component)
-                        .is_ok_and(|p| p.declaration().responds)
+                        .is_ok_and(|p| p.declaration().responds || listens(c.component))
             });
         let mut qualifying_files = false;
         if material.expiry().is_some() {
@@ -1283,6 +1288,12 @@ impl crate::engine::Engine {
                     dir: dir.clone(),
                     files: files.clone(),
                     helper: callback.clone(),
+                    // A placeholder, alike in both dummy renders.
+                    listener: (call.helper == Some(call.component) && listens(call.component))
+                        .then(|| hplugin::credential::ListenerHandle {
+                            address: "127.0.0.1:0".to_string(),
+                            secret: "listener-secret".to_string(),
+                        }),
                 };
                 let res = self.presenters.reservations();
                 let rendered = presenter.render(res, &req)?;

@@ -820,6 +820,7 @@ impl Engine {
             )
             .await
             .stage(Boundary::Credentials, addr)?;
+        warn_listener_under_runner(addr, &target, &credential_teardown);
         // The log's needles, set before the run so its first byte is
         // scrubbed: the target's whole scrub set, which its recorded failure
         // is scrubbed of too, registered when the material was acquired (I7,
@@ -1408,6 +1409,67 @@ struct Admitted {
     sandbox_slot: Option<crate::engine::resource_pool::Reservation>,
     /// How long admission took, the wait for a sandbox slot included.
     queued_ms: u64,
+}
+
+/// A credential presented through a listener on host loopback, to a run
+/// whose command goes through a runner: a runner that isolates the network
+/// (a container's) cannot reach `127.0.0.1` on the host, and the tool then
+/// reports only that it found nothing there. Said once per listener, naming
+/// the credential and the address, so that report points back here, and the
+/// presenter's remedy when it declared one. The engine cannot tell which
+/// runners isolate the network, so it says it for any runner.
+fn warn_listener_under_runner(
+    addr: &Addr,
+    target: &crate::engine::driver::targetdef::TargetDef,
+    teardown: &crate::engine::credential::CredentialTeardown,
+) {
+    use crate::engine::driver::targetdef::InputOrigin;
+    let Some(runner) = target
+        .inputs
+        .iter()
+        .find(|i| i.origin == InputOrigin::Runner)
+    else {
+        return;
+    };
+    for listener in teardown.listeners() {
+        let credential = listener.credential();
+        let address = listener.address();
+        tracing::warn!(
+            target_addr = %addr,
+            credential = %credential,
+            listener = %address,
+            runner = %runner.r#ref,
+            "{}",
+            listener_under_runner_message(
+                credential,
+                &address,
+                addr,
+                &runner.r#ref,
+                listener.unreachable_hint()
+            )
+        );
+    }
+}
+
+/// [`warn_listener_under_runner`]'s message, with the presenter's `hint`
+/// after it when there is one.
+fn listener_under_runner_message(
+    credential: &Addr,
+    address: &str,
+    addr: &Addr,
+    runner: impl std::fmt::Display,
+    hint: &str,
+) -> String {
+    let mut msg = format!(
+        "credential {credential} is served on {address}, on this host's loopback, and \
+         {addr} runs through the runner {runner}: if that runner isolates the network (a \
+         container does), the command cannot reach it"
+    );
+    if !hint.is_empty() {
+        msg.push_str(": ");
+        msg.push_str(hint);
+    }
+    msg
 }
 
 /// Everything [`Engine::run_in_sandbox`] needs besides the lease.
@@ -2041,5 +2103,20 @@ mod tests {
             heard,
             "the run was never told to stop: it held its caller's stack"
         );
+    }
+
+    /// A listener presented under a runner warns with the presenter's own
+    /// remedy after the engine's words, and with nothing after them when the
+    /// presenter declared none.
+    #[test]
+    fn a_listener_under_a_runner_names_the_presenters_remedy() {
+        let parse = |s| hmodel::htaddr::parse_addr(s).expect("addr");
+        let (cred, consumer) = (parse("//auth:c"), parse("//app:a"));
+        let msg =
+            |hint| listener_under_runner_message(&cred, "127.0.0.1:1", &consumer, "//r:r", hint);
+        let bare = msg("");
+        assert!(bare.ends_with("the command cannot reach it"), "{bare}");
+        let hinted = msg("present it without the listener");
+        assert_eq!(hinted, format!("{bare}: present it without the listener"));
     }
 }
