@@ -2740,6 +2740,21 @@ impl Engine {
         source: &SourceDecl,
         argv: &[String],
     ) -> anyhow::Result<std::process::ExitStatus> {
+        self.run_login_with(rs, addr, source, argv, false).await
+    }
+
+    /// [`run_login`](Self::run_login), with the command's stdout sent to
+    /// heph's stderr when `stdout_to_stderr`: heph's own stdout then carries
+    /// a document (`heph auth login --json`), and the URL and code still
+    /// reach whoever reads stderr.
+    pub async fn run_login_with(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        source: &SourceDecl,
+        argv: &[String],
+        stdout_to_stderr: bool,
+    ) -> anyhow::Result<std::process::ExitStatus> {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| anyhow::anyhow!("empty login command"))?;
@@ -2779,13 +2794,24 @@ impl Engine {
         if let Some(sb) = &sandbox {
             set_tools_path(&mut env, sb)?;
         }
+        let stdout = if stdout_to_stderr {
+            use std::os::fd::AsFd as _;
+            hproc::proc_exec::StdioSpec::Fd(
+                std::io::stderr()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .context("duplicating stderr for a sign-in command")?,
+            )
+        } else {
+            hproc::proc_exec::StdioSpec::Inherit
+        };
         let spec = hproc::proc_exec::Spec {
             program: program_path,
             args: args.iter().map(std::ffi::OsString::from).collect(),
             env,
             cwd: self.cfg.root.clone(),
             stdin: hproc::proc_exec::StdioSpec::Inherit,
-            stdout: hproc::proc_exec::StdioSpec::Inherit,
+            stdout,
             stderr: hproc::proc_exec::StdioSpec::Inherit,
             setsid: false,
             ctty: false,
