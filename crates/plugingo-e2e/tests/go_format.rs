@@ -97,6 +97,66 @@ async fn failure_writes_back_formatted_siblings() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// golangci-lint's gci and golines, configured in `formatters:`.
+const GCI_GOLINES: &str = "version: \"2\"\nlinters:\n  default: standard\nformatters:\n  \
+    enable: [gci, golines]\n  settings:\n    gci:\n      sections: [standard, default, localmodule]\n    \
+    golines:\n      max-len: 60\n";
+const MAIN_UNGROUPED: &str = "package main\n\nimport (\n\t\"example.com/with_dep/lib\"\n\t\"fmt\"\n)\n\n\
+    func main() {\n\tfmt.Println(lib.Greet(\"world\"))\n}\n";
+const MAIN_GROUPED: &str = "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/with_dep/lib\"\n)\n\n\
+    func main() {\n\tfmt.Println(lib.Greet(\"world\"))\n}\n";
+const LONG: &str = "package lib\n\n\
+    func Long(aaaaaaaaaa string, bbbbbbbbbb string, cccccccccc string) string { return aaaaaaaaaa }\n";
+
+/// Resolve `addr`, which must succeed.
+async fn resolve_ok(ws: &htestkit::Workspace, addr: &str) -> anyhow::Result<()> {
+    let rs = ws.engine.new_state();
+    ws.engine
+        .clone()
+        .result_addr(
+            rs,
+            &parse_addr(addr)?,
+            OutputMatcher::All,
+            &ResultOptions::default(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{addr}: {e:#}"))?;
+    Ok(())
+}
+
+/// The module's `formatters:` run golangci-lint's formatters (spec D7/D19):
+/// gci puts the module's own import in the `localmodule` section, which needs
+/// the def's module path (the sandbox holds no go.mod and no `go`), and
+/// golines splits a line over `max-len`. The check reports the file first.
+#[tokio::test]
+async fn format_runs_gci_and_golines_from_the_config() -> anyhow::Result<()> {
+    require_go!();
+    let dir = common::fixture("with_dep")?;
+    std::fs::write(dir.path().join(".golangci.yml"), GCI_GOLINES)?;
+    let main = dir.path().join("cmd/main.go");
+    std::fs::write(&main, MAIN_UNGROUPED)?;
+    let long = dir.path().join("lib/long.go");
+    std::fs::write(&long, LONG)?;
+    let ws = common::make_workspace_tree_govet(dir)?;
+
+    let (error, _) = resolve_failing(&ws, "//cmd:format-check").await?;
+    assert!(
+        error.contains("main.go"),
+        "the check names main.go: {error}"
+    );
+    assert_eq!(std::fs::read_to_string(&main)?, MAIN_UNGROUPED);
+
+    resolve_ok(&ws, "//cmd:format").await?;
+    resolve_ok(&ws, "//lib:format").await?;
+    assert_eq!(std::fs::read_to_string(&main)?, MAIN_GROUPED);
+    let long = std::fs::read_to_string(&long)?;
+    assert!(
+        long.contains("func Long(\n") && long.lines().all(|l| l.len() <= 60),
+        "golines splits the signature under 60 columns:\n{long}"
+    );
+    Ok(())
+}
+
 /// The checker is unaffected: it reports the unformatted file and writes
 /// nothing, on failure as on success.
 #[tokio::test]
