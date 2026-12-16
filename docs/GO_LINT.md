@@ -1,0 +1,103 @@
+# Go lint
+
+A Go module with a `.golangci.yml` (or `.golangci.yaml`) beside its `go.mod`
+gets lint targets for each of its packages:
+
+- `_lint-analyze`, one per unit (the plain package, its test variant and its
+  external `_test` package), runs `heph-govet` (`tools/heph-govet`) and writes
+  the unit's report;
+- `lint-check` (`go_lint_gate`) fails on any finding in the reports
+  golangci-lint would keep;
+- `lint` (`go_lint_fix`) applies the findings' suggested fixes to the
+  workspace.
+
+heph-govet runs golangci-lint v2.14.0's own linters, config loader and result
+processors, one package per process, so a package's findings are the ones
+`golangci-lint run` reports for it.
+
+Because it links golangci-lint, which is GPL-3.0, heph-govet is licensed
+GPL-3.0-only (`tools/heph-govet/LICENSE` and `README.md`); the rest of heph is
+not, and runs it as a separate program. Each release publishes
+`heph-govet_LICENSE`, `heph-govet_THIRD_PARTY_NOTICES` (every module it links,
+with its license text) and `heph-govet_SOURCE` (the commit it was built from)
+beside the `heph-govet_<os>_<arch>` binaries.
+
+## Release notes
+
+### golangci-lint parity (layer 1)
+
+The lint now follows golangci-lint v2.14.0 instead of heph's own analyzer
+set. Findings change for every module with a config.
+
+**The config is golangci-lint v2's.**
+
+- The file must declare `version: "2"`. A config without it is refused (exit
+  2), as golangci-lint v2 refuses a v1 config; `golangci-lint migrate` converts
+  one.
+- `linters.default` (`standard`, `all`, `none`, `fast`), `enable`, `disable`,
+  `settings`, `exclusions` and `formatters` mean what they mean to
+  golangci-lint. A config holding only `version: "2"` runs `standard`, which
+  now includes errcheck, ineffassign and unused besides govet and
+  staticcheck. `all` runs every linter golangci-lint ships.
+- `default: fast` now means golangci-lint's fast set.
+- `run.go` is the module's go.mod `toolchain` line when it has one, otherwise
+  its `go` directive, unless the config sets it.
+- `run.relative-path-mode: gomod` is read as `cfg`, which names the same
+  directory since the config sits beside go.mod.
+- `issues.max-issues-per-linter` and `issues.max-same-issues` shorten only
+  the `lint-check` message ("N more hidden by …"). Every finding still
+  fails the check, and the `lint` fixer applies them all.
+- `issues.uniq-by-line`, `run.tests` and the exclusion settings are honoured.
+  `output.*`, `severity.*`, `run.timeout`, `run.concurrency`,
+  `run.issues-exit-code`, `run.allow-parallel-runners`,
+  `run.allow-serial-runners`, `run.modules-download-mode`,
+  `run.enable-build-vcs` and `issues.whole-files` are accepted and change
+  nothing.
+
+**Refused settings.** Each exits 2 with the key, its config line and the way
+forward:
+
+- `issues.new`, `issues.new-from-rev`, `issues.new-from-merge-base` and
+  `issues.new-from-patch`: a cached per-package result cannot depend on the
+  repository's history. Use `//nolint` or `linters.exclusions.rules` for
+  known findings.
+- `run.build-tags`: declare the tags on the Go targets, which lint each
+  package with the tags it is built with.
+- `run.relative-path-mode: gitroot` and `wd`: use `cfg` (the default) or
+  `gomod`.
+- `linters.settings.custom`: only golangci-lint's builtin linters run.
+- `issues.fix: true`: `lint-check` never writes to the workspace. Run the
+  package's `lint` target instead.
+- The `contextcheck` linter: disable it with `linters.disable:
+  [contextcheck]`. Across modules heph would report a finding golangci-lint
+  does not.
+
+**Linters that need the Go toolchain or files the config names do not run
+yet.** gomodguard, gomodguard_v2, gomoddirectives, depguard with `$gostd`,
+and gocritic fail the analysis. goimports as a linter fails it too. Under
+`default: all`, disable them for now.
+
+**Test files are linted.** With `run.tests: true` (the default), a package is
+linted with its `_test.go` files, and its external `_test` package is linted
+too, as golangci-lint does. A helper used only from tests is no longer
+`unused`, and findings in test files fail `lint-check`. `run.tests: false`
+lints the package without its tests. `provider_state(test = False)` drops
+the test units, so that package is linted without its tests whatever the
+config says.
+
+**Failures read as golangci-lint's.** A finding names the golangci-lint
+linter that found it, the name `//nolint:` takes: `(gosec)`, not
+`(govet: printf)`. An analyzer error fails the analysis (exit 1), with
+nothing cached, where golangci-lint drops every finding and exits 3. A
+finding golangci-lint would print outside the workspace (`../…`) fails the
+analysis too.
+
+**The fixer.** `lint` applies the first suggested fix of every finding of
+every enabled linter. A formatter linter (gofmt, gofumpt, gci, …) has every
+hunk of a file fixed in one run, as `golangci-lint run --fix` does, while
+`lint-check` reports the first one only.
+
+**Report v2.** The `_lint-analyze` output is report v2: findings grouped by
+package and golangci-lint linter, every path workspace-relative, under a
+`heph:meta` record. `lint-check` and `lint` refuse any other version, so a
+mismatched heph-govet fails loudly rather than reading wrong.
