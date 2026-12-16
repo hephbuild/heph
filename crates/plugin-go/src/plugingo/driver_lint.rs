@@ -1258,6 +1258,8 @@ struct StagedReport {
 #[derive(Debug)]
 pub(super) struct SelectedReports {
     reports: Vec<LintReport>,
+    /// The build each of `reports` ran under, by index.
+    builds: Vec<String>,
     max_issues_per_linter: i64,
     max_same_issues: i64,
 }
@@ -1300,17 +1302,18 @@ fn select_reports(staged: Vec<StagedReport>) -> anyhow::Result<SelectedReports> 
         .filter(|s| s.report.meta.variant == LintVariant::Test)
         .map(|s| s.build.clone())
         .collect();
-    let reports = staged
+    let (reports, builds) = staged
         .into_iter()
         .filter(|s| match (meta.run_tests, s.report.meta.variant) {
             (true, LintVariant::Plain) => !builds_with_test.contains(&s.build),
             (true, LintVariant::Test | LintVariant::Xtest) => true,
             (false, variant) => variant == LintVariant::Plain,
         })
-        .map(|s| s.report)
-        .collect();
+        .map(|s| (s.report, s.build))
+        .unzip();
     Ok(SelectedReports {
         reports,
+        builds,
         max_issues_per_linter: meta.max_issues_per_linter,
         max_same_issues: meta.max_same_issues,
     })
@@ -1353,31 +1356,45 @@ impl GateFindings {
     }
 }
 
-/// The suppressed findings of the selected reports, every reason summed. A
-/// report is one analysis unit, so a file two builds both compile counts in
-/// each, as its findings would before the gate's dedupe; records carry only a
-/// sample, so they cannot be deduped the same way.
+/// The suppressed findings of the selected reports, every reason summed, as
+/// [`merged_suppressed`] counts them: the number `inspect lint` prints.
 fn suppressed_total(selected: &SelectedReports) -> u64 {
-    selected
-        .reports
-        .iter()
-        .flat_map(|r| r.meta.suppressed.values())
+    merged_suppressed(selected, 0)
+        .values()
         .map(|s| s.count)
         .sum()
 }
 
-/// The selected reports' suppression records merged by reason: counts summed,
-/// samples concatenated, sorted and deduplicated (one finding seen by two
-/// units is one record), then cut to `cap` with the rest counted as omitted.
+/// The selected reports' suppression records merged by reason: samples
+/// concatenated, sorted and deduplicated (one finding seen by two units is one
+/// record), then cut to `cap` with the rest counted as omitted.
+///
+/// A file every build compiles is suppressed in each build's report, as its
+/// findings are before the gate's dedupe, so a reason's count is not the sum
+/// of its reports': it is the larger of its busiest build's count (that
+/// build's units summed) and its distinct records'. A suppression every build
+/// sees counts once. The count is exact when every report's sample is whole,
+/// and otherwise a lower bound: a record a report omitted cannot be told
+/// apart from another build's.
 pub(super) fn merged_suppressed(
     selected: &SelectedReports,
     cap: usize,
 ) -> BTreeMap<String, Suppressed> {
     let mut out: BTreeMap<String, Suppressed> = BTreeMap::new();
-    for (reason, s) in selected.reports.iter().flat_map(|r| &r.meta.suppressed) {
-        let m = out.entry(reason.clone()).or_default();
-        m.count += s.count;
-        m.sample.extend(s.sample.iter().cloned());
+    let mut per_build: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    for (report, build) in selected.reports.iter().zip(&selected.builds) {
+        for (reason, s) in &report.meta.suppressed {
+            *per_build.entry((reason, build)).or_default() += s.count;
+            out.entry(reason.clone())
+                .or_default()
+                .sample
+                .extend(s.sample.iter().cloned());
+        }
+    }
+    for ((reason, _), n) in per_build {
+        if let Some(m) = out.get_mut(reason) {
+            m.count = m.count.max(n);
+        }
     }
     for m in out.values_mut() {
         let key = |r: &SuppressedRecord| {
@@ -1393,6 +1410,8 @@ pub(super) fn merged_suppressed(
         };
         m.sample.sort_by_key(key);
         m.sample.dedup();
+        let distinct: u64 = m.sample.iter().map(|r| r.count.max(1)).sum();
+        m.count = m.count.max(distinct);
         m.sample.truncate(cap);
         let shown: u64 = m.sample.iter().map(|r| r.count.max(1)).sum();
         m.omitted = m.count.saturating_sub(shown);
@@ -2825,6 +2844,71 @@ mod tests {
             msg.ends_with("\n3 suppressed; heph inspect lint //m"),
             "{msg}"
         );
+    }
+
+    /// A suppression every build sees is one suppression, as one finding
+    /// every build reports is one finding; records only one build sees add
+    /// up. A build whose sample is cut still counts at least its own count.
+    #[test]
+    fn suppressed_counts_a_record_every_build_sees_once() {
+        let a9 = serde_json::json!({"linter": "gosec", "posn": "m/a.go:9:2", "message": "G101", "by": "//nolint:gosec", "at": "m/a.go:9"});
+        let b3 = serde_json::json!({"linter": "gosec", "posn": "m/b.go:3:2", "message": "G101", "by": "//nolint:gosec", "at": "m/b.go:3"});
+        let with = |suppressed: serde_json::Value| {
+            report_with_suppressed("test", serde_json::json!({}), suppressed)
+        };
+        let selected = |reports: Vec<(&str, Vec<u8>)>| {
+            select_reports(
+                reports
+                    .into_iter()
+                    .map(|(build, json)| StagedReport {
+                        build: build.to_string(),
+                        report: parse_report(&json).unwrap(),
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+
+        // The same record in three builds: one suppression.
+        let same = serde_json::json!({"nolint": {"count": 1, "sample": [a9]}});
+        let s = selected(vec![
+            ("v=a", with(same.clone())),
+            ("v=b", with(same.clone())),
+            ("v=c", with(same)),
+        ]);
+        assert_eq!(suppressed_total(&s), 1);
+        let merged = merged_suppressed(&s, 20);
+        assert_eq!(merged["nolint"].count, 1);
+        assert_eq!(merged["nolint"].omitted, 0);
+        assert_eq!(merged["nolint"].sample.len(), 1);
+
+        // A record each build alone sees (a build-constrained file): both.
+        let s = selected(vec![
+            (
+                "v=a",
+                with(serde_json::json!({"nolint": {"count": 1, "sample": [a9]}})),
+            ),
+            (
+                "v=b",
+                with(serde_json::json!({"nolint": {"count": 1, "sample": [b3]}})),
+            ),
+        ]);
+        assert_eq!(suppressed_total(&s), 2);
+
+        // A cut sample: the busiest build's count stands.
+        let s = selected(vec![
+            (
+                "v=a",
+                with(serde_json::json!({"nolint": {"count": 5, "omitted": 4, "sample": [a9]}})),
+            ),
+            (
+                "v=b",
+                with(serde_json::json!({"nolint": {"count": 1, "sample": [a9]}})),
+            ),
+        ]);
+        let merged = merged_suppressed(&s, 20);
+        assert_eq!(merged["nolint"].count, 5);
+        assert_eq!(merged["nolint"].omitted, 4);
     }
 
     /// T8 (I6): the gate prints the linter the report names, the name a
