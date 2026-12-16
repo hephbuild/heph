@@ -24,8 +24,15 @@ use std::sync::Arc;
 
 pub mod backend;
 pub mod functions;
+pub mod sso_account;
 
 pub use backend::cache_backends;
+
+/// Every credential source this plugin provides (`<plugin>.sso_account`),
+/// for the plugin configured as `plugin`.
+pub fn sources(plugin: &str) -> Vec<Arc<dyn hplugin::credential::source::CredentialSource>> {
+    vec![Arc::new(sso_account::SsoAccountSource::new(plugin))]
+}
 
 /// This plugin's name: its presenter is the component `aws`, its `s3://`
 /// cache backend `aws.s3`.
