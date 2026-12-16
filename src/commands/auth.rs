@@ -23,11 +23,10 @@
 
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
-use crate::commands::progress_app::{
-    DashboardArgs, request_state, run_with_progress, run_with_progress_out,
-};
-use crate::engine::credential::{StoreLookup, parse_for_fetch, source_login};
+use crate::commands::progress_app::{DashboardArgs, request_state, run_with_progress_out};
+use crate::engine::credential::{SourceLogin, StoreLookup, parse_for_fetch, source_login};
 use crate::engine::credential_presenter::PresenterPluginMissing;
+use crate::engine::credential_state::{Answer, ChoicePrompt, Hold, LoginTerminal};
 use crate::engine::{Engine, get_cwp};
 use crate::tui::session::SessionSlot;
 use crate::tui::{self, AppContext, LogSink};
@@ -36,7 +35,11 @@ use clap::{Args, Subcommand};
 use hbuiltins::plugincredential::{CredentialDef, DRIVER_NAME, SourceDecl, SourceKind};
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
+use hplugin::credential::sign_in::escape_control;
 use hplugin::credential::source::Yield;
+use hplugin::credential::source::{
+    ChoiceFrom, ChoiceUnavailable, HostRefusal, LoginRequest, SignInReport,
+};
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -82,6 +85,11 @@ pub enum AuthCommands {
     /// process's stdio attached, so a browser flow works interactively and an
     /// agent sees the URL and code on its own output.
     ///
+    /// A source that signs in itself (a plugin's, such as an SSO account)
+    /// prints what it signed in to, each choice it made and where the choice
+    /// came from, and where its state is. A choice it cannot ask without a
+    /// terminal fails with the variable that answers it.
+    ///
     /// Examples:
     ///
     /// `heph auth login` — everything that has gone stale
@@ -89,10 +97,15 @@ pub enum AuthCommands {
     /// `heph auth login //auth:aws` — one credential
     ///
     /// `heph auth login //auth:aws --force` — sign in again anyway
-    Login(LoginArgs),
-    /// Forget every acquired credential, in this process and on disk
     ///
-    /// Clears `<home>/auth`. The vendor CLIs' own sessions are untouched — heph
+    /// `heph auth login //auth:aws --rechoose` — pick the role again
+    Login(LoginArgs),
+    /// Forget every acquired credential, in this process and on disk, and sign
+    /// out of every source that signs in itself
+    ///
+    /// Clears `<home>/auth`, then removes the sign-in states under
+    /// `~/.heph/auth-state`. Those are per user, so this signs you out in
+    /// every checkout. The vendor CLIs' own sessions are untouched — heph
     /// does not own those, and signing you out of `aws` because you asked heph to
     /// forget a cache entry would be a surprise.
     Logout(LogoutArgs),
@@ -131,8 +144,17 @@ pub struct LoginArgs {
     /// To switch accounts, or when a session is broken in a way heph cannot see.
     #[arg(long, short)]
     pub force: bool,
+    /// Make the source's choices again (a role, say) without signing in again
+    ///
+    /// Name the credential to choose for. Stored answers are not used. A
+    /// source whose sign-in only runs commands makes no choices, and this
+    /// does nothing for it.
+    #[arg(long, conflicts_with = "force")]
+    pub rechoose: bool,
     #[command(flatten)]
     pub dashboard: DashboardArgs,
+    #[command(flatten)]
+    pub out: output::JsonArgs<LoginRecord>,
 }
 
 #[derive(Args, Clone)]
@@ -218,6 +240,164 @@ pub struct Row {
     /// otherwise. The fix is its entry in `.hephconfig`'s `plugins:`.
     #[serde(skip_serializing_if = "Option::is_none")]
     needs_plugin: Option<String>,
+    /// On `needs_sign_in`, why the source in `source` does not apply, as its
+    /// probe said; absent otherwise (`heph auth explain` has every source's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// What the source in `source` last signed in to, for a source that
+    /// signs in itself and is signed in; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in: Option<SignInView>,
+}
+
+/// What a source that signs in itself last signed in to: the report its
+/// sign-in made, and where its state is.
+#[derive(Debug, Clone, serde::Serialize, output::Shape)]
+pub struct SignInView {
+    /// What was signed in to (an account, a project).
+    subject: String,
+    /// Each choice the sign-in made.
+    selections: Vec<SelectionView>,
+    /// When the session ends, RFC 3339; absent when the source cannot tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_expires: Option<String>,
+    /// The source's tool renews its token until the session ends.
+    refreshable: bool,
+    /// The sign-in state's directory (per user, shared by every checkout).
+    #[serde(serialize_with = "output::ser::path")]
+    state: std::path::PathBuf,
+}
+
+/// One choice a sign-in made.
+#[derive(Debug, Clone, serde::Serialize, output::Shape)]
+pub struct SelectionView {
+    /// What was chosen (`role`).
+    id: String,
+    /// The answer.
+    value: String,
+    /// Where the answer came from.
+    from: ChoiceFromView,
+}
+
+/// Where a choice's answer came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum ChoiceFromView {
+    /// The declaration names it.
+    Declared,
+    /// The `HEPH_<PLUGIN>_<ID>_<SCOPE>` variable.
+    Env,
+    /// A stored answer from an earlier sign-in.
+    Stored,
+    /// The only option.
+    Only,
+    /// Asked at the terminal.
+    Prompt,
+}
+
+impl From<ChoiceFrom> for ChoiceFromView {
+    fn from(from: ChoiceFrom) -> Self {
+        match from {
+            ChoiceFrom::Declared => Self::Declared,
+            ChoiceFrom::Env => Self::Env,
+            ChoiceFrom::Stored => Self::Stored,
+            ChoiceFrom::Only => Self::Only,
+            ChoiceFrom::Prompt => Self::Prompt,
+        }
+    }
+}
+
+impl ChoiceFromView {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::Env => "from the environment",
+            Self::Stored => "stored",
+            Self::Only => "the only option",
+            Self::Prompt => "chosen",
+        }
+    }
+}
+
+impl SignInView {
+    fn new(report: &SignInReport, state: &std::path::Path) -> Self {
+        Self {
+            subject: report.subject.clone(),
+            selections: report
+                .selections
+                .iter()
+                .map(|(id, chosen)| SelectionView {
+                    id: id.clone(),
+                    value: chosen.value.clone(),
+                    from: chosen.from.into(),
+                })
+                .collect(),
+            session_expires: report.session_expires.clone(),
+            refreshable: report.refreshable,
+            state: state.to_path_buf(),
+        }
+    }
+
+    /// The report as one line: `signed in to <subject>, role Dev (stored;
+    /// change with …), session ends …; state <dir>`. Everything a server
+    /// sent is printed with control characters escaped.
+    fn render(&self, addr: &str) -> String {
+        let mut parts = vec![format!("signed in to {}", escape_control(&self.subject))];
+        let changeable = self
+            .selections
+            .iter()
+            .any(|s| s.from != ChoiceFromView::Declared);
+        for (i, s) in self.selections.iter().enumerate() {
+            let change = if changeable && i + 1 == self.selections.len() {
+                format!("; change with heph auth login --rechoose {addr}")
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "{} {} ({}{change})",
+                escape_control(&s.id),
+                escape_control(&s.value),
+                s.from.describe()
+            ));
+        }
+        if let Some(at) = &self.session_expires {
+            parts.push(format!("session ends {}", escape_control(at)));
+        }
+        if self.refreshable {
+            parts.push("token refreshes until the session ends".to_owned());
+        }
+        format!("{}; state {}", parts.join(", "), self.state.display())
+    }
+}
+
+/// What a signed-in source last reported, read from its state; `None` for
+/// a source that does not sign in itself, or is signed out. A state that
+/// cannot be read is logged and reported as `None`: `status` reports, it
+/// does not fail on one state.
+async fn sign_in_view(engine: &Engine, addr: &Addr, src: &SourceDecl) -> Option<SignInView> {
+    let state = match engine.source_sign_in(src) {
+        Ok(Some(sign_in)) => sign_in.state,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!(%addr, error = %format!("{e:#}"), "reading the sign-in state");
+            return None;
+        }
+    };
+    let read = state.clone();
+    let meta = hcore::blocking::run(move || -> anyhow::Result<_> {
+        if read.generation()?.is_none() {
+            return Ok(None);
+        }
+        read.read_meta()
+    })
+    .await;
+    match meta {
+        Ok(meta) => meta.map(|m| SignInView::new(&m.report, state.dir())),
+        Err(e) => {
+            tracing::warn!(%addr, error = %format!("{e:#}"), "reading the sign-in state");
+            None
+        }
+    }
 }
 
 async fn status(
@@ -315,13 +495,24 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
     let mut out = String::new();
     let widest = rows.iter().map(|r| r.addr.len()).max().unwrap_or(0);
     for r in rows {
-        let tail = match (&r.needs_plugin, &r.expires_at, r.login.first()) {
-            (Some(plugin), _, _) => {
+        // A source that signs in itself has no `login` argv, and still needs
+        // the command.
+        let tail = match (&r.needs_plugin, &r.expires_at, r.state, &r.reason) {
+            (Some(plugin), _, _, _) => {
                 format!("add the `{plugin}` plugin to `plugins:` in `.hephconfig`")
             }
-            (None, Some(at), _) => format!("expires {at}"),
-            (None, None, Some(_)) => format!("run: heph auth login {}", r.addr),
-            (None, None, None) => String::new(),
+            (None, Some(at), _, _) => format!("expires {at}"),
+            (None, None, State::NeedsSignIn, Some(reason)) => {
+                format!(
+                    "{}; run: heph auth login {}",
+                    escape_control(reason),
+                    r.addr
+                )
+            }
+            (None, None, State::NeedsSignIn, None) => {
+                format!("run: heph auth login {}", r.addr)
+            }
+            (None, None, _, _) => String::new(),
         };
         writeln!(
             out,
@@ -331,6 +522,9 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
             r.source
         )
         .context("render the status table")?;
+        if let Some(sign_in) = &r.sign_in {
+            writeln!(out, "  {}", sign_in.render(&r.addr)).context("render the status table")?;
+        }
     }
     Ok(out)
 }
@@ -370,6 +564,8 @@ async fn row_for(
             needs_plugin: err
                 .downcast_ref::<PresenterPluginMissing>()
                 .map(|m| m.plugin.clone()),
+            reason: None,
+            sign_in: None,
         };
     }
     let walk = match engine.walk_chain(rs, addr, def).await {
@@ -386,26 +582,37 @@ async fn row_for(
                 expires_at: None,
                 login: Vec::new(),
                 needs_plugin: None,
+                reason: None,
+                sign_in: None,
             };
         }
     };
     let chosen = walk.iter().find(|s| s.skipped.is_none());
     match chosen {
-        Some(step) => Row {
-            addr: addr.format(),
-            state: State::Ok,
-            source: step.label.clone(),
+        Some(step) => {
+            let src = def.sources.get(step.index);
             // Best-effort: the disk tier is keyed on the chosen source *and the
             // identity that acquired it*, and status deliberately acquires
             // nothing — so a credential whose key depends on what acquiring
             // another one yields reports no expiry rather than a guessed one.
-            expires_at: match def.sources.get(step.index) {
+            let expires_at = match src {
                 Some(s) => cached_expiry(engine, rs, addr, def, s).await,
                 None => None,
-            },
-            login: Vec::new(),
-            needs_plugin: None,
-        },
+            };
+            Row {
+                addr: addr.format(),
+                state: State::Ok,
+                source: step.label.clone(),
+                expires_at,
+                login: Vec::new(),
+                needs_plugin: None,
+                reason: None,
+                sign_in: match src {
+                    Some(src) => sign_in_view(engine, addr, src).await,
+                    None => None,
+                },
+            }
+        }
         None => {
             let repairable = walk
                 .iter()
@@ -421,6 +628,10 @@ async fn row_for(
                     expires_at: None,
                     login: source_login(src).to_vec(),
                     needs_plugin: None,
+                    reason: step.skipped.clone(),
+                    // Signed in and still not applying (a session that
+                    // ended): what it last signed in to says which.
+                    sign_in: sign_in_view(engine, addr, src).await,
                 },
                 None => Row {
                     addr: addr.format(),
@@ -432,6 +643,9 @@ async fn row_for(
                     expires_at: None,
                     login: Vec::new(),
                     needs_plugin: None,
+                    // `heph auth explain` gives every source's.
+                    reason: None,
+                    sign_in: None,
                 },
             }
         }
@@ -456,9 +670,9 @@ async fn cached_expiry(
 /// or why status and explain cannot tell ([`Engine::stored_hit`]): the key
 /// of a source naming other credentials folds in theirs, computed from
 /// their declarations without acquiring them. Best-effort: a key that
-/// cannot be computed holds nothing as far as status and explain can tell. A
-/// `persist = False` credential holds nothing there: a run neither writes
-/// nor reads its entry.
+/// cannot be computed (signed out) holds nothing as far as status and
+/// explain can tell. A `persist = False` credential holds nothing there: a
+/// run neither writes nor reads its entry.
 async fn cached_hit(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
@@ -1222,12 +1436,24 @@ fn render_explain(addr: &Addr, steps: &[ExplainStep]) -> anyhow::Result<String> 
     Ok(out)
 }
 
+/// `--rechoose` re-asks one credential's choices: a bare one says to name
+/// it, rather than clap's "missing argument".
+fn rechoose_names_a_credential(args: &LoginArgs) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.rechoose || args.addr.is_some(),
+        "--rechoose makes one credential's choices again: name the credential, as in `heph auth \
+         login --rechoose <TARGET_ADDRESS>`"
+    );
+    Ok(())
+}
+
 async fn login(
     args: LoginArgs,
     sink: LogSink,
     session: &Arc<SessionSlot>,
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
+    rechoose_names_a_credential(&args)?;
     let (engine, shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     let label = match &args.addr {
         Some(a) => format!("Signing in to {a}"),
@@ -1238,16 +1464,206 @@ async fn login(
         None => Wanted::All(credential_matcher(None)?),
     };
     let dashboard = args.dashboard.dashboard;
-    run_with_progress(
+    let job = LoginJob {
+        wanted,
+        flags: LoginFlags {
+            force: args.force,
+            rechoose: args.rechoose,
+        },
+        fail_fast: global.fail_fast,
+        out: args.out.clone(),
+    };
+    run_with_progress_out(
         label,
         sink,
         session,
         global.no_tui,
+        &args.out,
         dashboard,
         shutdown,
-        move |ctx| login_body(engine, wanted, args.force, global.fail_fast, ctx),
+        move |ctx| login_body(engine, job, ctx, None),
     )
     .await
+}
+
+/// `--force` and `--rechoose`.
+#[derive(Debug, Clone, Copy, Default)]
+struct LoginFlags {
+    /// Sign in again, and make every choice again.
+    force: bool,
+    /// Make every choice again, without signing in again.
+    rechoose: bool,
+}
+
+/// One `heph auth login`: what it signs in to and how.
+struct LoginJob {
+    wanted: Wanted,
+    flags: LoginFlags,
+    fail_fast: bool,
+    out: output::JsonArgs<LoginRecord>,
+}
+
+/// `heph auth login --json`: one element per sign-in, in the order they ran.
+#[derive(Debug, serde::Serialize, output::Record)]
+pub struct LoginRecord {
+    /// The credential's address.
+    addr: String,
+    /// The source signed in to, as `heph auth status` names it.
+    source: String,
+    /// What happened.
+    outcome: LoginOutcome,
+    /// The sign-in commands run, each an argv; absent when none ran.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ran: Vec<Vec<String>>,
+    /// On `signed_in`, what the source signed in to; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in: Option<SignInView>,
+    /// On `choice_unavailable`, the choice heph could not ask; absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choice_unavailable: Option<ChoiceUnavailableView>,
+}
+
+/// How one sign-in ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginOutcome {
+    /// The source's sign-in commands ran.
+    Ran,
+    /// A source that signs in itself signed in.
+    SignedIn,
+    /// Re-checked under its lock, the source applies: another sign-in
+    /// landed while this one waited.
+    Applies,
+    /// A choice needed a terminal and there was none; the command exits 1.
+    ChoiceUnavailable,
+}
+
+/// A choice heph could not ask (no terminal), and how to answer it.
+#[derive(Debug, Clone, serde::Serialize, output::Shape)]
+pub struct ChoiceUnavailableView {
+    /// The credential being signed in.
+    addr: String,
+    /// What the choice is about (an account).
+    subject: String,
+    /// What is chosen (`role`).
+    id: String,
+    /// The options, as the source offered them.
+    options: Vec<String>,
+    /// The variable that answers it at `heph auth login`.
+    var: String,
+    /// The source's own way to make the answer permanent; absent when it
+    /// has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+impl From<&ChoiceUnavailable> for ChoiceUnavailableView {
+    fn from(c: &ChoiceUnavailable) -> Self {
+        Self {
+            addr: c.addr.clone(),
+            subject: c.subject.clone(),
+            id: c.id.clone(),
+            options: c.options.clone(),
+            var: c.var.clone(),
+            hint: c.hint.clone(),
+        }
+    }
+}
+
+/// Choices `heph auth login` could not ask, each already reported: the
+/// command exits 1 once every credential was tried.
+#[derive(Debug)]
+pub struct ChoicesUnavailable(pub Vec<ChoiceUnavailable>);
+
+impl std::fmt::Display for ChoicesUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, c) in self.0.iter().enumerate() {
+            if i > 0 {
+                writeln!(f)?;
+            }
+            c.fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ChoicesUnavailable {}
+
+/// The terminal a source that signs in itself uses, over the TUI: a hold
+/// pauses it (`Input` hands the keys and Ctrl-C to the command, `Output`
+/// keeps Ctrl-C heph's), a question is read from the terminal, and a
+/// notice goes through the sink so it never lands inside a frame.
+struct CliTerminal {
+    pauser: tui::app::Pauser,
+    sink: LogSink,
+    tty: bool,
+}
+
+impl CliTerminal {
+    fn new(ctx: &AppContext) -> Self {
+        use std::io::IsTerminal as _;
+        Self {
+            pauser: ctx.pauser(),
+            sink: ctx.sink().clone(),
+            tty: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        }
+    }
+}
+
+/// The longest answer read; a longer line is no option's number or value.
+const ANSWER_CAP: usize = 4096;
+
+#[async_trait::async_trait]
+impl LoginTerminal for CliTerminal {
+    fn is_terminal(&self) -> bool {
+        self.tty
+    }
+
+    async fn hold(&self, why: Hold) -> Box<dyn Send> {
+        let kind = match why {
+            Hold::Input => tui::PauseFor::Input,
+            Hold::Output => tui::PauseFor::Output,
+        };
+        Box::new(self.pauser.pause_for(kind).await)
+    }
+
+    async fn ask(&self, prompt: ChoicePrompt) -> anyhow::Result<Answer> {
+        use tokio::io::AsyncReadExt as _;
+        {
+            let mut err = std::io::stderr().lock();
+            for line in &prompt.lines {
+                writeln!(err, "{line}").context("printing the choice")?;
+            }
+            write!(err, "{}", prompt.question).context("printing the choice")?;
+            err.flush().context("printing the choice")?;
+        }
+        // An async reader of its own, not a blocking read of fd 0: dropped
+        // when a cancel ends the question, it leaves no thread parked on the
+        // terminal, and the TUI reads the keys again once it resumes.
+        let mut reader =
+            tui::tty::TtyReader::from_stdin().context("reading the answer from the terminal")?;
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = reader
+                .read(&mut byte)
+                .await
+                .context("reading the answer from the terminal")?;
+            match byte.first() {
+                _ if n == 0 && line.is_empty() => return Ok(Answer::Eof),
+                _ if n == 0 => break,
+                Some(b'\n') => break,
+                Some(&b) if line.len() < ANSWER_CAP => line.push(b),
+                _ => {}
+            }
+        }
+        Ok(Answer::Line(String::from_utf8_lossy(&line).into_owned()))
+    }
+
+    fn notice(&self, line: &str) {
+        self.sink.write_diagnostic(&format!("{line}\n"));
+    }
 }
 
 /// What `login` signs in to.
@@ -1258,13 +1674,21 @@ enum Wanted {
     All(Matcher),
 }
 
+/// The body of `heph auth login`. `terminal` is the one a source that signs
+/// in itself uses; `None` is this process's ([`CliTerminal`]).
 async fn login_body(
     engine: Arc<Engine>,
-    wanted: Wanted,
-    force: bool,
-    fail_fast: bool,
+    job: LoginJob,
     ctx: AppContext,
+    terminal: Option<Arc<dyn LoginTerminal>>,
 ) -> anyhow::Result<()> {
+    let LoginJob {
+        wanted,
+        flags,
+        fail_fast,
+        out,
+    } = job;
+    let terminal = terminal.unwrap_or_else(|| Arc::new(CliTerminal::new(&ctx)));
     let rs = request_state(&engine, &ctx);
     let gaps = crate::engine::Gaps::new("//...");
     let creds = match wanted {
@@ -1282,6 +1706,14 @@ async fn login_body(
     };
 
     let pauser = ctx.pauser();
+    // With the document on stdout, every line for a human goes to stderr
+    // instead, a sign-in command's stdout included.
+    let json = out.on_stdout();
+    let mut list = if out.enabled() {
+        Some(out.printer().start_list()?)
+    } else {
+        None
+    };
     let mut ran = 0usize;
     // Sign-ins this invocation already ran, so one that several credentials
     // share runs once. Without `--force` the walk below already mostly sees to
@@ -1290,7 +1722,15 @@ async fn login_body(
     // `--force` signs in to every chosen source regardless, and one credential
     // can list a command on two stale sources.
     let mut signed_in: std::collections::HashSet<LoginKey> = std::collections::HashSet::new();
-    for (addr, def) in &creds {
+    // The states of sources that sign in themselves this invocation signed
+    // in to, by (component, state digest): `--force` re-authenticates only
+    // the first login of each, so seven accounts behind one session get one
+    // device code, and every login still makes its own account's choices.
+    let mut states: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    // Choices heph could not ask: each is reported, the other credentials
+    // are still tried (unless `--fail-fast`), and the command exits 1.
+    let mut unavailable: Vec<ChoiceUnavailable> = Vec::new();
+    'creds: for (addr, def) in &creds {
         let walk = engine.walk_chain(&rs, addr, def).await?;
         let chosen = walk.iter().position(|s| s.skipped.is_none());
         // Sources the probe found *stale*: the ones it skipped before reaching
@@ -1310,15 +1750,16 @@ async fn login_body(
         // when that fails or hands back material no run would be handed (a
         // CLI serving its cached token, expired, exits 0). `--force` signs in
         // regardless, and forgets what the old session minted so the next
-        // build does not keep serving it.
+        // build does not keep serving it. `--rechoose` makes a source that
+        // signs in itself choose again, which needs its login.
         if let Some(step) = chosen.and_then(|i| walk.get(i))
-            && def
-                .sources
-                .get(step.index)
-                .is_some_and(|src| engine.has_sign_in(src))
+            && let Some(src) = def.sources.get(step.index)
+            && engine.has_sign_in(src)
         {
-            if force {
+            if flags.force {
                 engine.forget_credential(addr)?;
+                due.push(step.index);
+            } else if flags.rechoose && signs_in_itself(&engine, src)? {
                 due.push(step.index);
             } else {
                 let fails = match engine.acquire_credential_usable(&rs, addr, def).await {
@@ -1327,33 +1768,121 @@ async fn login_body(
                     Err(e) => Some(format!("{e:#}")),
                 };
                 if let Some(why) = fails {
-                    tui::paused!(ctx, {
-                        writeln!(
-                            std::io::stdout(),
-                            "{addr}: {} does not work here: {why}",
-                            step.label
-                        )
-                    })
-                    .context("writing the sign-in notice")?;
+                    say(
+                        &ctx,
+                        json,
+                        &format!("{addr}: {} does not work here: {why}", step.label),
+                    )
+                    .await?;
                     due.push(step.index);
                 }
             }
         }
-        for src in due.iter().filter_map(|&i| def.sources.get(i)) {
+        if flags.rechoose {
+            let mut chooses = false;
+            for src in due.iter().filter_map(|&i| def.sources.get(i)) {
+                chooses |= signs_in_itself(&engine, src)?;
+            }
+            if !chooses {
+                say(
+                    &ctx,
+                    json,
+                    &format!(
+                        "{addr}: --rechoose changes nothing here: no source of it signs in \
+                         itself, so none makes choices (a sign-in command chooses on its own)"
+                    ),
+                )
+                .await?;
+            }
+        }
+        for (index, src) in due
+            .iter()
+            .filter_map(|&i| def.sources.get(i).map(|src| (i, src)))
+        {
+            // A source that signs in itself: the engine drives its login,
+            // under its state's lock, with this process's terminal.
+            if let Some(sign_in) = engine.source_sign_in(src)? {
+                let first = states.insert((
+                    src.component().unwrap_or_default().to_owned(),
+                    sign_in.state.digest().to_owned(),
+                ));
+                let req = LoginRequest {
+                    reauth: flags.force && first,
+                    rechoose: flags.force || flags.rechoose,
+                };
+                let mut record = LoginRecord {
+                    addr: addr.format(),
+                    source: src.label(),
+                    outcome: LoginOutcome::Applies,
+                    ran: Vec::new(),
+                    sign_in: None,
+                    choice_unavailable: None,
+                };
+                match engine
+                    .run_source_login(&rs, addr, def, index, req, terminal.as_ref())
+                    .await
+                {
+                    Ok(SourceLogin::SignedIn { report, state_dir }) => {
+                        let view = SignInView::new(&report, &state_dir);
+                        if !json {
+                            say(
+                                &ctx,
+                                json,
+                                &format!("{addr}: {}", view.render(&addr.format())),
+                            )
+                            .await?;
+                        }
+                        record.outcome = LoginOutcome::SignedIn;
+                        record.sign_in = Some(view);
+                    }
+                    Ok(SourceLogin::Applies) => {
+                        say(
+                            &ctx,
+                            json,
+                            &format!(
+                                "{addr}: {} applies now: another sign-in landed while this one \
+                                 waited",
+                                src.label()
+                            ),
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        let Some(HostRefusal::ChoiceUnavailable(c)) =
+                            hcore::hmemoizer::find::<HostRefusal>(&e)
+                        else {
+                            return Err(e);
+                        };
+                        record.outcome = LoginOutcome::ChoiceUnavailable;
+                        record.choice_unavailable = Some(c.into());
+                        push_login_record(&mut list, &record)?;
+                        unavailable.push(c.clone());
+                        if fail_fast {
+                            break 'creds;
+                        }
+                        continue;
+                    }
+                }
+                push_login_record(&mut list, &record)?;
+                ran += 1;
+                continue;
+            }
+            let mut ran_here = Vec::new();
             for argv in source_login(src) {
                 if argv.is_empty() {
                     continue;
                 }
                 if !signed_in.insert(LoginKey::new(addr, src, argv)?) {
-                    tui::paused!(ctx, {
-                        writeln!(
-                            std::io::stdout(),
+                    say(
+                        &ctx,
+                        json,
+                        &format!(
                             "{addr}: `{}` already ran above (the same sign-in: same command, \
                              runner and source env)",
                             argv.join(" ")
-                        )
-                    })
-                    .context("writing the sign-in notice")?;
+                        ),
+                    )
+                    .await?;
                     continue;
                 }
                 // The vendor command gets the terminal for as long as it runs:
@@ -1365,33 +1894,95 @@ async fn login_body(
                 // command. A no-op on the line backend.
                 let status = {
                     let _terminal = pauser.pause_for(tui::PauseFor::Input).await;
-                    writeln!(std::io::stdout(), "{addr}: {}", argv.join(" "))
-                        .context("writing the sign-in command")?;
+                    let line = format!("{addr}: {}", argv.join(" "));
+                    if json {
+                        writeln!(std::io::stderr(), "{line}")
+                    } else {
+                        writeln!(std::io::stdout(), "{line}")
+                    }
+                    .context("writing the sign-in command")?;
                     // Through the engine's exec-runner seam, so a source whose
                     // tool lives in a devenv shell signs in *there* — the same
                     // place its probe looked. Stdio is inherited: a browser flow
                     // needs the terminal when there is one, and an agent needs
                     // to see the URL and code on its own output when there is
-                    // not.
-                    engine.run_login(&rs, addr, src, argv).await?
+                    // not. Under `--json` the command's stdout goes to stderr,
+                    // so stdout stays the document.
+                    engine.run_login_with(&rs, addr, src, argv, json).await?
                 };
                 if !status.success() {
                     anyhow::bail!("{addr}: `{}` exited with {status}", argv.join(" "));
                 }
                 ran += 1;
+                ran_here.push(argv.clone());
+            }
+            if !ran_here.is_empty() {
+                push_login_record(
+                    &mut list,
+                    &LoginRecord {
+                        addr: addr.format(),
+                        source: src.label(),
+                        outcome: LoginOutcome::Ran,
+                        ran: ran_here,
+                        sign_in: None,
+                        choice_unavailable: None,
+                    },
+                )?;
             }
         }
     }
-    if ran == 0 && gaps.is_empty() {
-        tui::paused!(ctx, {
-            writeln!(
-                std::io::stdout(),
-                "nothing to sign in to — every declared credential already applies here"
-            )
-        })
-        .context("writing the sign-in summary")?;
+    if ran == 0 && unavailable.is_empty() && gaps.is_empty() {
+        say(
+            &ctx,
+            json,
+            "nothing to sign in to — every declared credential already applies here",
+        )
+        .await?;
     }
-    crate::commands::errors::require_complete_selection(&gaps)
+    // Closed only when every credential was tried (D10): a walk with gaps,
+    // or a `--fail-fast` stop, leaves it open.
+    if let Some(list) = list
+        && gaps.is_empty()
+        && !(fail_fast && !unavailable.is_empty())
+    {
+        let cancelled = || rs.ctoken().is_cancelled();
+        list.finish(&cancelled)?;
+    }
+    crate::commands::errors::require_complete_selection(&gaps)?;
+    if !unavailable.is_empty() {
+        return Err(ChoicesUnavailable(unavailable).into());
+    }
+    Ok(())
+}
+
+/// Whether `src` signs in itself (and so may make choices).
+fn signs_in_itself(engine: &Engine, src: &SourceDecl) -> anyhow::Result<bool> {
+    Ok(engine.sign_in_decl(src)?.is_some())
+}
+
+/// Add `record` to `login --json`'s list, when there is one. A reader that
+/// left stops nothing: the sign-ins still run, and later pushes are no-ops.
+fn push_login_record<W: std::io::Write>(
+    list: &mut Option<output::ListWriter<'_, LoginRecord, W>>,
+    record: &LoginRecord,
+) -> anyhow::Result<()> {
+    if let Some(list) = list {
+        match list.push(record)? {
+            output::Flow::Continue | output::Flow::Stop => {}
+        }
+    }
+    Ok(())
+}
+
+/// A line for whoever runs `login`: stdout, with the TUI out of the way; under
+/// `--json`, stdout is the document, so stderr through the sink.
+async fn say(ctx: &AppContext, json: bool, line: &str) -> anyhow::Result<()> {
+    if json {
+        ctx.sink().write_diagnostic(&format!("{line}\n"));
+        return Ok(());
+    }
+    tui::paused!(ctx, { writeln!(std::io::stdout(), "{line}") })
+        .context("writing the sign-in notice")
 }
 
 /// What makes two sign-ins the same one: the command, where it runs, and the
@@ -1448,6 +2039,10 @@ pub struct LogoutRecord {
     /// The credential store's directory, now empty.
     #[serde(serialize_with = "output::ser::path")]
     cleared: std::path::PathBuf,
+    /// The root of the sign-in states, now empty: per user, so the sign-out
+    /// covers every checkout. Present even when nothing was there.
+    #[serde(serialize_with = "output::ser::path")]
+    state: std::path::PathBuf,
 }
 
 async fn logout(
@@ -1456,20 +2051,49 @@ async fn logout(
     global: &GlobalOptions,
 ) -> anyhow::Result<()> {
     let (engine, _shutdown) = bootstrap::new_lenient_engine(global, session)?;
+    let (record, removed) = sign_out(&engine).await?;
+    if args.out.enabled() {
+        return args.out.record(&record, &output::never_cancelled);
+    }
+    let mut out = format!(
+        "cleared {}\nsigned out of {removed} sign-in state(s) under {}",
+        record.cleared.display(),
+        record.state.display()
+    );
+    if removed > 0 {
+        out.push_str(": they are per user, so this signs you out in every checkout");
+    }
+    writeln!(std::io::stdout(), "{out}").context("printing the cleared store")
+}
+
+/// Clear the material store, then sign out of every source that signs in
+/// itself, each state under its lock (a login in progress finishes first,
+/// and this says so on stderr). Returns the record and how many states
+/// were removed.
+async fn sign_out(engine: &Arc<Engine>) -> anyhow::Result<(LogoutRecord, usize)> {
     // Both tiers. The process one is empty in a fresh `heph auth logout`, but
     // clearing only the disk would make this command mean something different
     // depending on who called it.
     engine.forget_credentials();
     let store = crate::engine::CredentialStore::new(&engine.home);
     store.clear()?;
-    if args.out.enabled() {
-        let record = LogoutRecord {
+    let rs = engine.new_state();
+    let states = engine
+        .logout_sign_in_states(&rs, |digest| {
+            // Best-effort, as any diagnostic: the wait goes on regardless.
+            drop(writeln!(
+                std::io::stderr(),
+                "waiting for a sign-in in progress to finish (state {digest})"
+            ));
+        })
+        .await?;
+    Ok((
+        LogoutRecord {
             cleared: store.root().to_path_buf(),
-        };
-        return args.out.record(&record, &output::never_cancelled);
-    }
-    writeln!(std::io::stdout(), "cleared {}", store.root().display())
-        .context("printing the cleared store")
+            state: states.root,
+        },
+        states.removed,
+    ))
 }
 
 /// The selection `credentials_matching` walks: the workspace, or `matcher`.
@@ -1526,6 +2150,7 @@ async fn credentials_matching(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::progress_app::run_with_progress;
     use crate::engine::Config;
     use crate::engine::provider::{
         ConfigRequest, ConfigResponse, GetError, GetRequest, GetResponse, ListPackageResponse,
@@ -2012,9 +2637,31 @@ mod tests {
         let session = Arc::new(SessionSlot::new());
         let sink = LogSink::new_direct_with(Arc::clone(&session));
         run_with_progress("t", sink, &session, true, false, shutdown, move |ctx| {
-            login_body(engine, Wanted::One(token()), force, false, ctx)
+            login_body(
+                engine,
+                login_job(
+                    Wanted::One(token()),
+                    LoginFlags {
+                        force,
+                        rechoose: false,
+                    },
+                    false,
+                ),
+                ctx,
+                None,
+            )
         })
         .await
+    }
+
+    /// A login job with no output flags unless `json`.
+    fn login_job(wanted: Wanted, flags: LoginFlags, json: bool) -> LoginJob {
+        LoginJob {
+            wanted,
+            flags,
+            fail_fast: false,
+            out: json_args(json),
+        }
     }
 
     /// The output flags as `--json` gives them, or as none does.
@@ -2024,6 +2671,26 @@ mod tests {
         } else {
             output::JsonArgs::default()
         }
+    }
+
+    /// A bare `--rechoose` parses, and says to name the credential.
+    #[test]
+    fn bare_rechoose_says_to_name_the_credential() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            login: LoginArgs,
+        }
+        let parse = |argv: &[&str]| {
+            <Cli as clap::Parser>::try_parse_from(argv)
+                .expect("parses")
+                .login
+        };
+        let e = rechoose_names_a_credential(&parse(&["login", "--rechoose"]))
+            .expect_err("no credential named");
+        assert!(format!("{e:#}").contains("name the credential"), "{e:#}");
+        rechoose_names_a_credential(&parse(&["login", "--rechoose", "//auth:a"]))
+            .expect("a credential named");
     }
 
     #[test]
@@ -2076,6 +2743,32 @@ mod tests {
         })?;
         output::check_keys(&LogoutRecord {
             cleared: "/home/.heph/auth".into(),
+            state: "/home/.heph/auth-state".into(),
+        })?;
+        output::check_keys(&LoginRecord {
+            addr: "//auth:aws".into(),
+            source: "fake.account".into(),
+            outcome: LoginOutcome::ChoiceUnavailable,
+            ran: vec![vec!["aws".into()]],
+            sign_in: Some(SignInView {
+                subject: "account 1".into(),
+                selections: vec![SelectionView {
+                    id: "role".into(),
+                    value: "dev".into(),
+                    from: ChoiceFromView::Prompt,
+                }],
+                session_expires: Some("2026-09-08T15:41:00+00:00".into()),
+                refreshable: true,
+                state: "/home/.heph/auth-state/0".into(),
+            }),
+            choice_unavailable: Some(ChoiceUnavailableView {
+                addr: "//auth:aws".into(),
+                subject: "account 1".into(),
+                id: "role".into(),
+                options: vec!["dev".into()],
+                var: "HEPH_FAKE_ROLE_1".into(),
+                hint: Some("set `role`".into()),
+            }),
         })
     }
 
@@ -2300,10 +2993,16 @@ mod tests {
         run_with_progress("t", sink, &session, true, false, shutdown, move |ctx| {
             login_body(
                 engine,
-                Wanted::All(Matcher::PackagePrefix(PkgBuf::from(""))),
-                true,
-                false,
+                login_job(
+                    Wanted::All(Matcher::PackagePrefix(PkgBuf::from(""))),
+                    LoginFlags {
+                        force: true,
+                        rechoose: false,
+                    },
+                    false,
+                ),
                 ctx,
+                None,
             )
         })
         .await?;
@@ -2442,6 +3141,8 @@ mod tests {
             expires_at: None,
             login: vec![],
             needs_plugin: None,
+            reason: None,
+            sign_in: None,
         }
     }
 
@@ -3013,6 +3714,8 @@ mod tests {
                 "login".to_string(),
             ]],
             needs_plugin: None,
+            reason: None,
+            sign_in: None,
         };
         let v: serde_json::Value = serde_json::to_value(&row).expect("serialize");
         assert_eq!(v["state"], "needs_sign_in");
@@ -3030,6 +3733,8 @@ mod tests {
             expires_at: Some("2026-09-08T15:41:00+00:00".to_string()),
             login: vec![],
             needs_plugin: None,
+            reason: None,
+            sign_in: None,
         };
         let v: serde_json::Value = serde_json::to_value(&row).expect("serialize");
         assert_eq!(v["expires_at"], "2026-09-08T15:41:00+00:00");
@@ -3044,5 +3749,452 @@ mod tests {
         assert_eq!(State::Ok.label(), "ok");
         assert_eq!(State::NeedsSignIn.label(), "needs sign-in");
         assert_eq!(State::Unavailable.label(), "unavailable");
+    }
+
+    mod sign_in {
+        //! `login`, `status` and `logout` over a source that signs in itself:
+        //! the engine's sign-in fixture (`fake.account`) and a scripted
+        //! terminal.
+
+        use super::*;
+        use crate::engine::sign_in_fixture::{Control, ScriptedTerminal};
+
+        /// A `fake.account` source: `account` in `session`, offering `roles`.
+        fn account(session: &str, account: &str, roles: &[&str]) -> Value {
+            Value::Map(
+                [
+                    ("kind".to_string(), s("fake.account")),
+                    (
+                        "config".to_string(),
+                        Value::Map(
+                            [
+                                ("session".to_string(), s(session)),
+                                ("account".to_string(), s(account)),
+                                (
+                                    "roles".to_string(),
+                                    Value::List(roles.iter().map(|r| s(r)).collect()),
+                                ),
+                            ]
+                            .into(),
+                        ),
+                    ),
+                ]
+                .into(),
+            )
+        }
+
+        /// An engine with the fixture's `fake` plugin, whose targets are the
+        /// credentials given, each `(addr, sources)`.
+        fn engine(
+            root: &std::path::Path,
+            control: &Arc<Control>,
+            credentials: Vec<(&str, Vec<Value>)>,
+        ) -> anyhow::Result<Arc<Engine>> {
+            let mut engine = Engine::new(Config {
+                parallelism: None,
+                ..Config::for_tests(root)
+            })?;
+            let control = Arc::clone(control);
+            engine.register_plugin("fake", move |_| {
+                Ok(crate::engine::sign_in_fixture::plugin(Arc::clone(&control)))
+            })?;
+            let present = Value::Map(
+                [(
+                    "env".to_string(),
+                    Value::Map([("TOKEN".to_string(), s("${token}"))].into()),
+                )]
+                .into(),
+            );
+            let targets = credentials
+                .into_iter()
+                .map(|(addr, sources)| pluginstatictarget::Target {
+                    addr: addr.to_string(),
+                    driver: DRIVER_NAME.to_string(),
+                    raw_config: [
+                        ("sources".to_string(), Value::List(sources)),
+                        ("present".to_string(), present.clone()),
+                    ]
+                    .into(),
+                    ..Default::default()
+                })
+                .collect();
+            let provider = pluginstatictarget::Provider::new(targets)?;
+            engine.register_provider(move |_| Box::new(provider))?;
+            Ok(Arc::new(engine))
+        }
+
+        fn all() -> Wanted {
+            Wanted::All(Matcher::PackagePrefix(PkgBuf::from("")))
+        }
+
+        fn one(addr: &str) -> Wanted {
+            Wanted::One(hmodel::htaddr::parse_addr(addr).expect("addr"))
+        }
+
+        const PLAIN: LoginFlags = LoginFlags {
+            force: false,
+            rechoose: false,
+        };
+        const FORCE: LoginFlags = LoginFlags {
+            force: true,
+            rechoose: false,
+        };
+        const RECHOOSE: LoginFlags = LoginFlags {
+            force: false,
+            rechoose: true,
+        };
+
+        /// `login` on the line backend with `terminal`; with `json`, the
+        /// document goes to `json`'s file.
+        async fn login(
+            engine: &Arc<Engine>,
+            wanted: Wanted,
+            flags: LoginFlags,
+            terminal: Arc<ScriptedTerminal>,
+            json: Option<&std::path::Path>,
+        ) -> anyhow::Result<()> {
+            let mut job = login_job(wanted, flags, json.is_some());
+            if let Some(path) = json {
+                job.out.write_to("--json-out", path)?;
+            }
+            let (shutdown, _rx) = hcore::shutdown::ShutdownTrigger::new();
+            let session = Arc::new(SessionSlot::new());
+            let sink = LogSink::new_direct_with(Arc::clone(&session));
+            let engine = Arc::clone(engine);
+            run_with_progress("t", sink, &session, true, false, shutdown, move |ctx| {
+                login_body(engine, job, ctx, Some(terminal))
+            })
+            .await
+        }
+
+        async fn rows(engine: &Arc<Engine>) -> anyhow::Result<Vec<Row>> {
+            let rs = engine.new_state();
+            let creds = credentials_matching(
+                engine,
+                &rs,
+                &Matcher::PackagePrefix(PkgBuf::from("")),
+                crate::engine::Discovery::keep_going_unless(
+                    true,
+                    &crate::engine::Gaps::new("//..."),
+                ),
+            )
+            .await?;
+            let mut rows = Vec::new();
+            for (addr, def) in &creds {
+                rows.push(row_for(engine, &rs, addr, def).await);
+            }
+            Ok(rows)
+        }
+
+        fn requests(control: &Control) -> Vec<(bool, bool)> {
+            control
+                .requests
+                .lock()
+                .iter()
+                .map(|r| (r.reauth, r.rechoose))
+                .collect()
+        }
+
+        /// `--force` over seven accounts behind one session is one device
+        /// code: `reauth` goes to the first login of the state only, and
+        /// `rechoose` to every one, so each account still makes its choice.
+        #[tokio::test]
+        async fn one_device_code_per_state() -> anyhow::Result<()> {
+            let root = hcore::fsutil::tempdir()?;
+            let control = Arc::new(Control::default());
+            let engine = engine(
+                root.path(),
+                &control,
+                vec![
+                    ("//auth:a", vec![account("s1", "111", &["dev"])]),
+                    ("//auth:b", vec![account("s1", "222", &["dev"])]),
+                    ("//auth:c", vec![account("s2", "333", &["dev"])]),
+                ],
+            )?;
+            let terminal = Arc::new(ScriptedTerminal::none());
+            login(&engine, all(), PLAIN, Arc::clone(&terminal), None).await?;
+            assert_eq!(
+                requests(&control),
+                [(false, false); 3],
+                "a stale login asks for neither"
+            );
+            control.requests.lock().clear();
+            login(&engine, all(), FORCE, terminal, None).await?;
+            assert_eq!(
+                requests(&control),
+                [(true, true), (false, true), (true, true)],
+                "one reauth per state (s1, then s2), a rechoose for each account"
+            );
+            Ok(())
+        }
+
+        /// `--rechoose` re-asks the stored choice and signs nobody in again:
+        /// `rechoose` without `reauth`, and the new answer is what status
+        /// reports.
+        #[tokio::test]
+        async fn rechoose_flag_does_not_reauth() -> anyhow::Result<()> {
+            let root = hcore::fsutil::tempdir()?;
+            let control = Arc::new(Control::default());
+            let engine = engine(
+                root.path(),
+                &control,
+                vec![("//auth:a", vec![account("s1", "111", &["dev", "ops"])])],
+            )?;
+            login(
+                &engine,
+                one("//auth:a"),
+                PLAIN,
+                Arc::new(ScriptedTerminal::tty(&["1"])),
+                None,
+            )
+            .await?;
+            // Without a flag, a source that applies is left alone.
+            login(
+                &engine,
+                one("//auth:a"),
+                PLAIN,
+                Arc::new(ScriptedTerminal::none()),
+                None,
+            )
+            .await?;
+            assert_eq!(requests(&control), [(false, false)]);
+            let terminal = Arc::new(ScriptedTerminal::tty(&["ops"]));
+            login(
+                &engine,
+                one("//auth:a"),
+                RECHOOSE,
+                Arc::clone(&terminal),
+                None,
+            )
+            .await?;
+            assert_eq!(requests(&control), [(false, false), (false, true)]);
+            assert_eq!(
+                terminal.holds.lock().as_slice(),
+                [Hold::Output],
+                "a choice keeps Ctrl-C heph's"
+            );
+            let rows = rows(&engine).await?;
+            let sign_in = rows
+                .first()
+                .and_then(|r| r.sign_in.clone())
+                .expect("signed in");
+            let [selection] = sign_in.selections.as_slice() else {
+                panic!("one selection: {sign_in:?}");
+            };
+            assert_eq!(
+                (selection.value.as_str(), selection.from),
+                ("ops", ChoiceFromView::Prompt)
+            );
+            Ok(())
+        }
+
+        /// `--rechoose` on a source whose sign-in only runs commands says it
+        /// changes nothing, and runs no sign-in for a source that works.
+        #[tokio::test]
+        async fn rechoose_on_a_command_sign_in_changes_nothing() -> anyhow::Result<()> {
+            let root = hcore::fsutil::tempdir()?;
+            let marker = root.path().join("signed-in");
+            let src = installed_exec_source(r#"echo '{"t":"tok"}'"#, &marker);
+            let engine = credential_engine(root.path(), vec![src])?;
+            let terminal = Arc::new(ScriptedTerminal::none());
+            login(&engine, one("//auth:token"), RECHOOSE, terminal, None).await?;
+            assert!(!marker.exists(), "no sign-in ran");
+            Ok(())
+        }
+
+        /// `status` before and after a sign-in: the probe's reason and the
+        /// command while signed out; then what was signed in to, each choice
+        /// and where it came from, whether the token refreshes, and the
+        /// state, in the table and in `--json`.
+        #[tokio::test]
+        async fn auth_status_shows_sign_in() -> anyhow::Result<()> {
+            let root = hcore::fsutil::tempdir()?;
+            let control = Arc::new(Control::default());
+            let engine = engine(
+                root.path(),
+                &control,
+                vec![("//auth:a", vec![account("s1", "111", &["dev"])])],
+            )?;
+            let before = rows(&engine).await?;
+            let row = before.first().expect("one row");
+            assert_eq!(row.state, State::NeedsSignIn);
+            assert_eq!(row.reason.as_deref(), Some("not signed in"));
+            assert!(row.sign_in.is_none());
+            let table = render_status(&before, true)?;
+            assert!(
+                table.contains("not signed in; run: heph auth login //auth:a"),
+                "{table}"
+            );
+
+            login(
+                &engine,
+                one("//auth:a"),
+                PLAIN,
+                Arc::new(ScriptedTerminal::none()),
+                None,
+            )
+            .await?;
+            let after = rows(&engine).await?;
+            let row = after.first().expect("one row");
+            assert_eq!(row.state, State::Ok);
+            let state = engine.sign_in_root()?;
+            let json = serde_json::to_value(row)?;
+            let sign_in = &json["sign_in"];
+            assert_eq!(sign_in["subject"], "account 111", "{json:#}");
+            assert_eq!(
+                sign_in["selections"],
+                serde_json::json!([{"id": "role", "value": "dev", "from": "only"}])
+            );
+            assert_eq!(sign_in["refreshable"], true);
+            assert!(sign_in.get("session_expires").is_none(), "{json:#}");
+            let dir = sign_in["state"].as_str().expect("a path");
+            assert!(
+                std::path::Path::new(dir).starts_with(&state),
+                "{dir} under {}",
+                state.display()
+            );
+            assert!(json.get("reason").is_none(), "{json:#}");
+            let table = render_status(&after, true)?;
+            assert!(
+                table.contains(&format!(
+                    "\n  signed in to account 111, role dev (the only option; change with \
+                     heph auth login --rechoose //auth:a), token refreshes until the session \
+                     ends; state {dir}\n"
+                )),
+                "{table}"
+            );
+            Ok(())
+        }
+
+        /// No terminal and two roles: `login --json` reports the choice as
+        /// fields (the variable that answers it, the options), still tries
+        /// the other credentials, closes the list, and fails.
+        #[tokio::test]
+        async fn choice_unavailable_reaches_json_as_fields() -> anyhow::Result<()> {
+            let root = hcore::fsutil::tempdir()?;
+            let control = Arc::new(Control::default());
+            let engine = engine(
+                root.path(),
+                &control,
+                vec![
+                    ("//auth:a", vec![account("s1", "111", &["dev", "ops"])]),
+                    ("//auth:b", vec![account("s1", "222", &["dev"])]),
+                ],
+            )?;
+            let out = root.path().join("login.json");
+            let err = login(
+                &engine,
+                all(),
+                PLAIN,
+                Arc::new(ScriptedTerminal::none()),
+                Some(&out),
+            )
+            .await
+            .expect_err("a choice nobody can make");
+            let unavailable = hcore::hmemoizer::find::<ChoicesUnavailable>(&err)
+                .expect("typed: ChoicesUnavailable");
+            assert_eq!(unavailable.0.len(), 1);
+            assert!(!crate::commands::errors::is_cancelled(&err), "exit 1");
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&out)?)?;
+            assert_eq!(
+                doc,
+                serde_json::json!([
+                    {
+                        "addr": "//auth:a",
+                        "source": "fake.account",
+                        "outcome": "choice_unavailable",
+                        "choice_unavailable": {
+                            "addr": "//auth:a",
+                            "subject": "account 111",
+                            "id": "role",
+                            "options": ["dev", "ops"],
+                            "var": "HEPH_FAKE_ROLE_111",
+                            "hint": "set `role` on the declaration",
+                        },
+                    },
+                    {
+                        "addr": "//auth:b",
+                        "source": "fake.account",
+                        "outcome": "signed_in",
+                        "sign_in": doc[1]["sign_in"].clone(),
+                    },
+                ]),
+                "{doc:#}"
+            );
+            assert_eq!(doc[1]["sign_in"]["selections"][0]["from"], "only");
+            Ok(())
+        }
+
+        /// Ctrl-C at the prompt ends the login as a cancel, which `main`
+        /// exits 130 with.
+        #[tokio::test]
+        async fn cancel_at_the_prompt_is_a_cancel() -> anyhow::Result<()> {
+            let root = hcore::fsutil::tempdir()?;
+            let control = Arc::new(Control::default());
+            let engine = engine(
+                root.path(),
+                &control,
+                vec![("//auth:a", vec![account("s1", "111", &["dev", "ops"])])],
+            )?;
+            // No answers: the prompt waits, as a human who never types.
+            let terminal = Arc::new(ScriptedTerminal::tty(&[]));
+            let running = tokio::spawn(enclose::enclose!((engine, terminal) async move {
+                login(&engine, one("//auth:a"), PLAIN, terminal, None).await
+            }));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                terminal.asking.notified(),
+            )
+            .await?;
+            engine.cancel_all_requests();
+            let err = tokio::time::timeout(std::time::Duration::from_secs(60), running)
+                .await??
+                .expect_err("cancelled");
+            assert!(crate::commands::errors::is_cancelled(&err), "{err:#}");
+            Ok(())
+        }
+
+        /// `logout` removes every sign-in state, and its record always
+        /// carries the state root, even when nothing was there.
+        #[tokio::test]
+        async fn logout_signs_out_and_reports_the_state_root() -> anyhow::Result<()> {
+            let root = hcore::fsutil::tempdir()?;
+            let control = Arc::new(Control::default());
+            let engine = engine(
+                root.path(),
+                &control,
+                vec![("//auth:a", vec![account("s1", "111", &["dev"])])],
+            )?;
+            let (record, removed) = sign_out(&engine).await?;
+            assert_eq!(removed, 0);
+            let json = serde_json::to_value(&record)?;
+            assert_eq!(
+                json["state"],
+                engine.sign_in_root()?.display().to_string(),
+                "{json:#}"
+            );
+
+            login(
+                &engine,
+                one("//auth:a"),
+                PLAIN,
+                Arc::new(ScriptedTerminal::none()),
+                None,
+            )
+            .await?;
+            assert_eq!(
+                rows(&engine).await?.first().map(|r| r.state),
+                Some(State::Ok)
+            );
+            let (_, removed) = sign_out(&engine).await?;
+            assert_eq!(removed, 1);
+            let row = rows(&engine).await?;
+            let row = row.first().expect("one row");
+            assert_eq!(
+                (row.state, row.reason.as_deref()),
+                (State::NeedsSignIn, Some("not signed in"))
+            );
+            Ok(())
+        }
     }
 }
