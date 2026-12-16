@@ -10,13 +10,14 @@
 use anyhow::Context as _;
 use hmodel::htpkg::PkgBuf;
 use hplugin::credential::kit::{
-    RenderCtx, accepts, check_template, decode_config, exact, helper_call, json_line, no_deferred,
-    path_string, render, require, rfc3339, shell_join, strings, template_requires,
+    RenderCtx, accepts, check_template, decode_config, exact, helper_call, helper_fields,
+    json_line, no_deferred, path_string, render, require, rfc3339, shell_join, strings,
+    template_requires,
 };
 use hplugin::credential::source::MaterialKindDecl;
 use hplugin::credential::{
-    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, EnvClaim, MergeRequest,
-    Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
+    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, EnvClaim, HelperField,
+    HelperFieldType, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -70,12 +71,24 @@ const AWS_SESSION_TOKEN: &[&str] = &["session_token", "SessionToken"];
 /// The helper fields this presenter reads (the auth plugin's `helper`
 /// presentation, minus its `presenter`). An unknown key is refused.
 #[derive(Debug, Default, serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 struct AwsConfig {
     profile: Option<String>,
     default: bool,
     role: Option<String>,
     session_name: Option<String>,
+}
+
+/// [`AwsConfig`]'s fields, as the declaration types them for a BUILD file.
+fn aws_helper_fields() -> Vec<HelperField> {
+    use HelperFieldType as T;
+    helper_fields(&[
+        ("profile", T::String),
+        ("default", T::Bool),
+        ("role", T::String),
+        ("session_name", T::String),
+    ])
 }
 
 impl AwsConfig {
@@ -264,6 +277,7 @@ impl CredentialPresenter for Aws {
                       profile — `profile = …` on each — rather than through AWS_* variables"
                     .to_string(),
             }),
+            helper_fields: aws_helper_fields(),
             ..PresenterDecl::default()
         }
     }

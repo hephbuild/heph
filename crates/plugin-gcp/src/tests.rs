@@ -2,6 +2,13 @@ use super::*;
 use hplugin::credential::Reservations;
 use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
 
+/// The settings the declaration types for a BUILD file are exactly the ones
+/// the presenter decodes, each with the type it decodes.
+#[test]
+fn gcp_declares_exactly_the_helper_settings_it_decodes() {
+    testing::assert_helper_fields_decode::<GcpConfig>(&Gcp.declaration().helper_fields);
+}
+
 #[test]
 fn gcp_speaks_the_executable_sourced_contract() {
     let m = material(&[("id_token", "jwt")], Some(1_893_456_000));

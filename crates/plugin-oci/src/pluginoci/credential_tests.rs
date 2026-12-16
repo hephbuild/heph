@@ -2,6 +2,13 @@ use super::*;
 use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
 use hplugin::credential::{Reservations, check_declaration, check_rendered};
 
+/// The settings the declaration types for a BUILD file are exactly the ones
+/// the presenter decodes, each with the type it decodes.
+#[test]
+fn docker_declares_exactly_the_helper_settings_it_decodes() {
+    testing::assert_helper_fields_decode::<DockerConfig>(&Docker.declaration().helper_fields);
+}
+
 fn docker_cfg(registries: &[&str]) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "registries": registries }))
 }

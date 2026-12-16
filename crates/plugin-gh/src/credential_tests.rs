@@ -2,6 +2,13 @@ use super::*;
 use hplugin::credential::kit::testing::{self, material, present_req, respond, text};
 use hplugin::credential::{Reservations, check_declaration, check_rendered};
 
+/// The settings the declaration types for a BUILD file are exactly the ones
+/// the presenter decodes, each with the type it decodes.
+#[test]
+fn git_declares_exactly_the_helper_settings_it_decodes() {
+    testing::assert_helper_fields_decode::<GitConfig>(&Git.declaration().helper_fields);
+}
+
 fn git_cfg(hosts: &[&str]) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "hosts": hosts }))
 }

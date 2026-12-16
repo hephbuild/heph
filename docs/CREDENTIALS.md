@@ -595,10 +595,25 @@ present = {"helper": "k8s.kubernetes", "files": {"kubeconfig": "..."}}
 
 `auth` reads nothing but `presenter`: the config is opaque to it, goes to the
 presenter as written, and is part of the source's resolution key in canonical
-(sorted) form. The presenter checks its own config when the credential is
-parsed, so an unknown key, a missing one or a value it cannot render fails
-there, in the presenter's words, on every machine. `heph tool plugins` lists
-the presenters a workspace has. Errors name what to write instead:
+(sorted) form.
+
+The config is typed all the same, from the presenters themselves. Each
+presenter declares the settings a helper naming it takes, each with its type
+(`PresenterDecl::helper_fields`: a string, a bool, an int, a list of strings,
+or one of a set of strings), and the engine types `helper` — in every
+signature and driver schema holding one — as one shorthand and one dict per
+registered presenter, the dict holding exactly that presenter's settings. So
+a key the named presenter does not take, or a value of the wrong type, fails
+evaluation naming the argument and the key (``argument `present` expected
+…, got map (`helper.bogus`: unknown field)``), and the editor flags it as it
+is typed. The `presenter` key picks the dict that judges the rest. A helper
+naming a component no registered plugin has is left open, so that resolving
+the credential can name the plugin to configure.
+
+The presenter still checks its own config when the credential is parsed, so
+a missing setting or a value it cannot render fails there, in the
+presenter's words, on every machine. `heph tool plugins` lists the
+presenters a workspace has. Errors name what to write instead:
 
 - no `presenter` key, an empty one, or a value that is neither a string nor a
   dict;

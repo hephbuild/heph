@@ -7,11 +7,12 @@
 //! configure the `oci` plugin is refused at parse, naming the component.
 
 use hplugin::credential::kit::{
-    accepts, decode_config, exact, is_write, json_line, no_deferred, path_string, require, strings,
+    accepts, decode_config, exact, helper_fields, is_write, json_line, no_deferred, path_string,
+    require, strings,
 };
 use hplugin::credential::{
-    CheckRequest, Claim, CredentialPresenter, PresentRequest, PresenterDecl, Rendered,
-    RespondRequest, UnmatchedRequest,
+    CheckRequest, Claim, CredentialPresenter, HelperFieldType, PresentRequest, PresenterDecl,
+    Rendered, RespondRequest, UnmatchedRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -40,6 +41,7 @@ const COMPONENT: &str = "oci.docker";
 /// The helper fields this presenter reads (the auth plugin's `helper`
 /// presentation, minus its `presenter`). An unknown key is refused.
 #[derive(Debug, Default, serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 struct DockerConfig {
     registries: Vec<String>,
@@ -80,6 +82,7 @@ impl CredentialPresenter for Docker {
             responds: true,
             reads_request: true,
             owned_names: strings(&[DOCKER_SUBDIR]),
+            helper_fields: helper_fields(&[("registries", HelperFieldType::Strings)]),
             ..PresenterDecl::default()
         }
     }

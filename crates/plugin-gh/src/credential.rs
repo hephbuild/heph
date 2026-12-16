@@ -7,11 +7,12 @@
 //! component.
 
 use hplugin::credential::kit::{
-    accepts, decode_config, helper_call, is_write, no_deferred, require, shell_join, strings,
+    accepts, decode_config, helper_call, helper_fields, is_write, no_deferred, require, shell_join,
+    strings,
 };
 use hplugin::credential::{
-    CheckRequest, Claim, CredentialPresenter, EnvName, PresentRequest, PresenterDecl, Rendered,
-    RespondRequest, UnmatchedRequest,
+    CheckRequest, Claim, CredentialPresenter, EnvName, HelperFieldType, PresentRequest,
+    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,6 +33,7 @@ const USERNAME: &[&str] = &["username", "user"];
 /// The helper fields this presenter reads (the auth plugin's `helper`
 /// presentation, minus its `presenter`). An unknown key is refused.
 #[derive(Debug, Default, serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 struct GitConfig {
     hosts: Vec<String>,
@@ -100,6 +102,7 @@ impl CredentialPresenter for Git {
             ],
             responds: true,
             reads_request: true,
+            helper_fields: helper_fields(&[("hosts", HelperFieldType::Strings)]),
             ..PresenterDecl::default()
         }
     }
