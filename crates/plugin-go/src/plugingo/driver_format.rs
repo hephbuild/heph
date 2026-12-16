@@ -41,7 +41,10 @@ const GOVET_TOOL_GROUP: &str = "govet_tool";
 
 /// Bump to invalidate cached format results when the cfg/tool contract changes
 /// in a way the tool's own input hash does not already capture.
-const GO_FORMAT_FORMAT_VERSION: u32 = 1;
+///
+/// 2: golangci-lint's formatters (spec D7), keyed on the module path and
+/// `run.go` (D19).
+const GO_FORMAT_FORMAT_VERSION: u32 = 2;
 
 /// The output group the fix driver declares its rewritten sources under.
 const SRC_OUTPUT_GROUP: &str = "src";
@@ -168,6 +171,14 @@ struct GoFormatSpec {
     /// is the package `.go` sources (one fs glob, see [`format_sources_addr`]);
     /// `govet_tool` the binary; `config` the optional `.golangci.yml`.
     deps: HashMap<String, Vec<String>>,
+    /// The package's module path: gci's `localmodule` section (heph-govet's
+    /// `-heph-module`). Empty leaves gci to golangci-lint's own lookup, which
+    /// finds no module in the sandbox.
+    module_path: String,
+    /// golangci-lint's `run.go` default: go.mod's `toolchain`, else `go` plus
+    /// its `go` directive (heph-govet's `-heph-run-go`), gofumpt's language
+    /// version. Empty is golangci-lint's fallback.
+    run_go: String,
     /// Exec runner this tool runs under: a target address producing a
     /// `runner.json`, so the tool runs inside a described environment (a devenv
     /// shell, a container) instead of on the bare host. Absent, or the literal
@@ -182,6 +193,12 @@ struct GoFormatSpec {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct GoFormatDef {
     check: bool,
+    /// `-heph-module`; empty passes no flag.
+    #[serde(default)]
+    module_path: String,
+    /// `-heph-run-go`; empty passes no flag.
+    #[serde(default)]
+    run_go: String,
     /// Exec runner for `gofmt`. Deliberately absent from `Hash` — see
     /// `plugingo::runner`: it reaches the cache key through the hashout of the
     /// input `parse` emits, exactly as a `hash_dep` does.
@@ -195,6 +212,8 @@ impl Hash for GoFormatDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         GO_FORMAT_FORMAT_VERSION.hash(state);
         self.check.hash(state);
+        self.module_path.hash(state);
+        self.run_go.hash(state);
     }
 }
 
@@ -322,6 +341,8 @@ impl ManagedDriver for GoFormatDriver {
 
         let def = GoFormatDef {
             check: self.check,
+            module_path: spec.module_path,
+            run_go: spec.run_go,
             runner,
             deps: DepGroups::of(&spec.deps),
         };
@@ -369,6 +390,12 @@ impl ManagedDriver for GoFormatDriver {
         if def.check {
             args.push(OsString::from("-check"));
         }
+        if !def.module_path.is_empty() {
+            args.push(OsString::from(format!("-heph-module={}", def.module_path)));
+        }
+        if !def.run_go.is_empty() {
+            args.push(OsString::from(format!("-heph-run-go={}", def.run_go)));
+        }
         args.push(arg_file(pkg_dir, &files)?);
 
         // A non-zero exit is not an error here: the outcome reads the code.
@@ -415,6 +442,26 @@ pub struct FormatParams<'a> {
     pub govet_addr: &'a Addr,
     /// `.golangci.yml` addr → `config` dep group. `None` → gofmt default.
     pub config_addr: Option<&'a Addr>,
+    /// The package's module path (gci's `localmodule`).
+    pub module_path: &'a str,
+    /// golangci-lint's `run.go` default from go.mod (gofumpt's language
+    /// version), as the lint targets get it.
+    pub run_go: &'a str,
+}
+
+/// The config both format specs share: the deps, the module path and `run.go`.
+fn base_config(p: &FormatParams) -> HashMap<String, Value> {
+    let mut config: HashMap<String, Value> = HashMap::new();
+    config.insert(
+        "deps".to_string(),
+        Value::Map(base_deps(p).into_iter().collect()),
+    );
+    config.insert(
+        "module_path".to_string(),
+        Value::String(p.module_path.to_string()),
+    );
+    config.insert("run_go".to_string(), Value::String(p.run_go.to_string()));
+    config
 }
 
 fn base_deps(p: &FormatParams) -> BTreeMap<String, Value> {
@@ -433,9 +480,7 @@ fn base_deps(p: &FormatParams) -> BTreeMap<String, Value> {
 
 /// Build the `format` (`go_format`) spec: reformats + rewrites in place.
 pub fn build_format_spec(p: FormatParams) -> TargetSpec {
-    let deps = base_deps(&p);
-    let mut config: HashMap<String, Value> = HashMap::new();
-    config.insert("deps".to_string(), Value::Map(deps.into_iter().collect()));
+    let config = base_config(&p);
     TargetSpec {
         addr: p.addr,
         driver: listed::DRIVER_FORMAT.to_string(),
@@ -452,9 +497,7 @@ pub fn build_format_spec(p: FormatParams) -> TargetSpec {
 
 /// Build the `format` (`go_format_check`) gate spec: fails on unformatted files.
 pub fn build_format_check_spec(p: FormatParams) -> TargetSpec {
-    let deps = base_deps(&p);
-    let mut config: HashMap<String, Value> = HashMap::new();
-    config.insert("deps".to_string(), Value::Map(deps.into_iter().collect()));
+    let config = base_config(&p);
     TargetSpec {
         addr: p.addr,
         driver: listed::DRIVER_FORMAT_CHECK.to_string(),
@@ -593,7 +636,41 @@ mod tests {
             addr: addr("format"),
             govet_addr: g,
             config_addr: cfg,
+            module_path: "example.com/m",
+            run_go: "go1.24",
         }
+    }
+
+    /// D19: a format target stages its sources, heph-govet and the config,
+    /// and no toolchain; the module path and `run.go` reach the def, and its
+    /// hash, as values.
+    #[tokio::test]
+    async fn format_stages_no_toolchain_and_keys_on_the_module() {
+        let cfg = Addr::new(
+            PkgBuf::from(""),
+            ".golangci.yml".to_string(),
+            Default::default(),
+        );
+        let def = parse_fix(build_format_spec(params(&govet(), Some(&cfg)))).await;
+        let mut staged: Vec<String> = def.inputs.iter().map(|i| i.r#ref.r#ref.format()).collect();
+        staged.sort_unstable();
+        let mut want = vec![
+            format_sources_addr("mylib").format(),
+            govet().format(),
+            cfg.format(),
+        ];
+        want.sort_unstable();
+        assert_eq!(staged, want, "sources, heph-govet and the config only");
+
+        let raw = def.def_de::<GoFormatDef>();
+        assert_eq!(raw.module_path, "example.com/m");
+        assert_eq!(raw.run_go, "go1.24");
+
+        let govet = govet();
+        let mut other = params(&govet, Some(&cfg));
+        other.module_path = "example.com/other";
+        let moved = parse_fix(build_format_spec(other)).await;
+        assert_ne!(def.hash, moved.hash, "the module path keys the target");
     }
 
     /// The plugin's `runner:` config-yaml option reaches a generated target.
@@ -698,7 +775,8 @@ mod tests {
     #[tokio::test]
     async fn def_hash_did_not_move_with_the_glob_sources() {
         let fix = parse_fix(build_format_spec(params(&govet(), None))).await;
-        assert_eq!(String::from_utf8_lossy(&fix.hash), "d1dd927ed529f768");
+        // Moved once since, with GO_FORMAT_FORMAT_VERSION 2 (D7/D19).
+        assert_eq!(String::from_utf8_lossy(&fix.hash), "88e465b3236a1567");
 
         let ct = hcore::hasync::StdCancellationToken::new();
         let check = GoFormatDriver::check()
@@ -715,7 +793,7 @@ mod tests {
             .await
             .expect("parse")
             .target_def;
-        assert_eq!(String::from_utf8_lossy(&check.hash), "8cd045b8efcef9bd");
+        assert_eq!(String::from_utf8_lossy(&check.hash), "2453c02064267d78");
     }
 
     /// The fix driver's one `in_place` output is the very glob its `""` group

@@ -3832,7 +3832,12 @@ impl ProviderInner {
     fn get_format(&self, addr: &Addr, kind: &GoPackageKind) -> anyhow::Result<Option<GetResponse>> {
         // `format` is listed for first-party packages only — stdlib/thirdparty
         // sources are vendored, not ours to rewrite.
-        let GoPackageKind::FirstParty { module_root, .. } = kind else {
+        let GoPackageKind::FirstParty {
+            module_root,
+            module_path,
+            ..
+        } = kind
+        else {
             return Ok(None);
         };
 
@@ -3867,10 +3872,16 @@ impl ProviderInner {
         }
 
         let govet_addr = self.govet_tool_addr()?;
+        let run_go = self.golangci_run_go(module_root)?;
+        // gci's `localmodule` and gofumpt's language version come from the
+        // package's module, as the lint targets get them (spec D19). Nothing
+        // else: a format target stages no toolchain.
         let params = crate::plugingo::driver_format::FormatParams {
             addr: addr.clone(),
             govet_addr: &govet_addr,
             config_addr: Some(&config_addr),
+            module_path,
+            run_go: &run_go,
         };
         let target_spec = if addr.name == "format" {
             crate::plugingo::driver_format::build_format_spec(params)
@@ -4076,18 +4087,9 @@ impl ProviderInner {
             let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
             // `run.go`'s default as the analyze units see it: go.mod's
             // `toolchain`, else its `go` directive (`-heph-run-go`).
-            let go_mod = self
-                .load_go_mod(module_root_path)
+            let run_go = self
+                .golangci_run_go(module_root_path)
                 .map_err(GetError::Other)?;
-            let run_go = go_mod.toolchain.clone().unwrap_or_else(|| {
-                format!(
-                    "go{}",
-                    go_mod
-                        .go_version
-                        .as_deref()
-                        .unwrap_or(crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION)
-                )
-            });
             let spec = crate::plugingo::driver_lint_inspect::build_lint_inspect_spec(
                 addr.clone(),
                 &analyze_addrs,
@@ -4340,6 +4342,22 @@ impl ProviderInner {
             )
             .await
             .map_err(unwrap_arc_err)
+    }
+
+    /// golangci-lint's `run.go` default for the module at `module_root`, as
+    /// heph-govet's `-heph-run-go` takes it: go.mod's `toolchain`, else `go`
+    /// plus its `go` directive.
+    fn golangci_run_go(&self, module_root: &Path) -> anyhow::Result<String> {
+        let go_mod = self.load_go_mod(module_root)?;
+        Ok(go_mod.toolchain.clone().unwrap_or_else(|| {
+            format!(
+                "go{}",
+                go_mod
+                    .go_version
+                    .as_deref()
+                    .unwrap_or(crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION)
+            )
+        }))
     }
 
     fn load_go_mod(&self, module_root: &Path) -> anyhow::Result<Arc<GoModData>> {
