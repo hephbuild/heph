@@ -1244,6 +1244,9 @@ fn shipped_names_match_the_name_map() {
                 ("go.lint", "go_lint"),
                 ("go.lint_gate", "go_lint_gate"),
                 ("go.lint_fix", "go_lint_fix"),
+                // Never had a flat name; listed so the shipped cdylib is held
+                // to registering it.
+                ("go.lint_facts", "go_lint_facts"),
                 ("go.format", "go_format"),
                 ("go.format_check", "go_format_check"),
             ],
