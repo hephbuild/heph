@@ -49,7 +49,7 @@ use std::sync::Arc;
 
 /// Output filenames (package-relative). Kept in sync between [`build_lint_spec`]
 /// (the declared outputs) and [`GoLintDriver::run`] (where they are written).
-const LINT_FACTS: &str = "lint.facts";
+pub(super) const LINT_FACTS: &str = "lint.facts";
 const LINT_REPORT: &str = "lint-report.json";
 
 /// Per-input `unpack_root` for the `report` dep group.
@@ -123,11 +123,11 @@ fn read_reports(
 }
 
 /// Dep group carrying the `heph-govet` unitchecker binary.
-const GOVET_TOOL_GROUP: &str = "govet_tool";
+pub(super) const GOVET_TOOL_GROUP: &str = "govet_tool";
 
 /// Dep group prefix for a dependency's serialized facts (parallel to the
 /// `lib_*` archive groups). `"github.com/foo/bar"` → `"facts_github_com_foo_bar"`.
-fn import_path_to_facts_group(import_path: &str) -> String {
+pub(super) fn import_path_to_facts_group(import_path: &str) -> String {
     let sanitized: String = import_path
         .chars()
         .map(|c| {
@@ -315,22 +315,22 @@ fn unitchecker_go_version(def: &GoLintDef) -> String {
 /// Field names serialize to the PascalCase keys the Go side expects.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct UnitcheckerConfig {
-    compiler: String,
-    dir: String,
-    import_path: String,
-    module_path: String,
-    go_version: String,
-    go_files: Vec<String>,
-    non_go_files: Vec<String>,
-    ignored_files: Vec<String>,
-    import_map: BTreeMap<String, String>,
-    package_file: BTreeMap<String, String>,
-    standard: BTreeMap<String, bool>,
-    package_vetx: BTreeMap<String, String>,
-    vetx_only: bool,
-    vetx_output: String,
-    succeed_on_typecheck_failure: bool,
+pub(super) struct UnitcheckerConfig {
+    pub compiler: String,
+    pub dir: String,
+    pub import_path: String,
+    pub module_path: String,
+    pub go_version: String,
+    pub go_files: Vec<String>,
+    pub non_go_files: Vec<String>,
+    pub ignored_files: Vec<String>,
+    pub import_map: BTreeMap<String, String>,
+    pub package_file: BTreeMap<String, String>,
+    pub standard: BTreeMap<String, bool>,
+    pub package_vetx: BTreeMap<String, String>,
+    pub vetx_only: bool,
+    pub vetx_output: String,
+    pub succeed_on_typecheck_failure: bool,
 }
 
 #[async_trait]
@@ -483,50 +483,14 @@ impl GoLintDriver {
         let pkg_dir = &req.sandbox_pkg_dir;
 
         // The govet binary (single staged file in its group).
-        let govet_bin = self
-            .single_staged_path(req, &def.deps, GOVET_TOOL_GROUP)
+        let govet_bin = single_staged_path(req, &def.deps, GOVET_TOOL_GROUP)
             .context("locate staged heph-govet binary (govet_tool dep not staged?)")?;
 
-        // Map each transitive import to its staged archive (type info) and, when
-        // present, its staged facts (interprocedural analysis input).
-        let mut package_file: BTreeMap<String, String> = BTreeMap::new();
-        let mut import_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut package_vetx: BTreeMap<String, String> = BTreeMap::new();
-        for ip in &def.import_paths {
-            let lib_group = crate::plugingo::addr_util::import_path_to_dep_group(ip);
-            let archive = self
-                .single_staged_path(req, &def.deps, &lib_group)
-                .with_context(|| format!("locate staged archive for lib {ip}"))?;
-            package_file.insert(ip.clone(), archive);
-            import_map.insert(ip.clone(), ip.clone());
-
-            // Facts are optional: stdlib (or any not-yet-linted) deps have no
-            // facts group. unitchecker (x/tools ≥ v0.50) reads an import's types
-            // from its vetx file too, so heph-govet stands in a types-only, no-facts
-            // vetx file for each such import, built from its archive above (see
-            // tools/heph-govet/vetx.go). Analyzers degrade to intra-package for that
-            // one dependency only.
-            let facts_group = import_path_to_facts_group(ip);
-            if let Ok(facts) = self.single_staged_path(req, &def.deps, &facts_group) {
-                // unitchecker gob-decodes whatever this points at, so a wrong file
-                // surfaces as a cryptic "decoding facts: unexpected EOF". The dep
-                // selects `|facts`, so the only staged file is the facts one — assert
-                // it rather than trust it.
-                anyhow::ensure!(
-                    facts.ends_with(LINT_FACTS),
-                    "staged facts for {ip} is {facts}, not a {LINT_FACTS} — the facts dep must \
-                     select the analyze target's `facts` output group"
-                );
-                package_vetx.insert(ip.clone(), facts);
-            }
-        }
-
-        // `unsafe` is a pseudo-package: it has no archive, so `go list` never reports
-        // it as a lib and it has no `lib_*` dep group. unitchecker still resolves it
-        // through ImportMap like any other import (the gc importer then returns
-        // `types.Unsafe` without opening a file), so a package importing `unsafe`
-        // fails with `can't resolve import ""` unless the map carries it.
-        import_map.insert("unsafe".to_string(), "unsafe".to_string());
+        let UnitImports {
+            package_file,
+            import_map,
+            package_vetx,
+        } = unit_imports(req, &def.deps, &def.import_paths)?;
 
         let go_files = def.deps.staged_paths(req, "")?;
         let vetx_output = pkg_dir.join(LINT_FACTS);
@@ -563,7 +527,7 @@ impl GoLintDriver {
         // It is a hashed input, so a config change re-keys this target and
         // re-lints. Passed by env because unitchecker rejects unknown flags.
         let mut env: HashMap<String, String> = HashMap::new();
-        if let Ok(config_path) = self.single_staged_path(req, &def.deps, "config") {
+        if let Ok(config_path) = single_staged_path(req, &def.deps, "config") {
             env.insert("HEPH_GOVET_GOLANGCI_CONFIG".to_string(), config_path);
         }
 
@@ -571,17 +535,16 @@ impl GoLintDriver {
         // exiting 0 even when findings exist. We capture that report; the gate
         // target decides pass/fail. This keeps facts produced and cached
         // regardless of findings.
-        let report = self
-            .exec_govet(
-                std::path::Path::new(&govet_bin),
-                govet_args(def, &req.sandbox_ws_dir, &cfg_path),
-                &env,
-                pkg_dir,
-                &mut log,
-                super::runner::runner_ref(req.request.request_id, def.runner.as_ref()),
-                ctoken,
-            )
-            .await?;
+        let report = exec_govet(
+            std::path::Path::new(&govet_bin),
+            govet_args(def, &req.sandbox_ws_dir, &cfg_path),
+            &env,
+            pkg_dir,
+            &mut log,
+            super::runner::runner_ref(req.request.request_id, def.runner.as_ref()),
+            ctoken,
+        )
+        .await?;
         // Checked here, where it is produced and before it is cached: a report
         // the gate and fixer would refuse (an older heph-govet's, or one with an
         // absolute sandbox path) fails this target instead of every consumer.
@@ -603,66 +566,120 @@ impl GoLintDriver {
 
         Ok(())
     }
+}
 
-    /// [`DepGroups::single_staged_path`] for a one-output group (lib archive,
-    /// facts, tool), rejecting a directory: read-only staging lists only a subtree *root* unless the
-    /// input opts into per-file staging, and handing that directory to `exec` fails
-    /// as a bare `Permission denied` far from the cause. Fail with the reason here.
-    fn single_staged_path(
-        &self,
-        req: &ManagedRunRequest<'_, '_>,
-        deps: &DepGroups,
-        group: &str,
-    ) -> anyhow::Result<String> {
-        let path = deps.single_staged_path(req, group)?;
-        anyhow::ensure!(
-            !std::path::Path::new(&path).is_dir(),
-            "staged path for dep group {group} is a directory ({path}), not a file — the input \
-             must opt into per-file staging (STAGE_PER_FILE_ANNOTATION) for its files to be listed"
-        );
-        Ok(path)
-    }
+/// The cfg's import maps of one analysis unit: each import path to its staged
+/// archive (type info) and, when its group is staged, its staged facts
+/// (interprocedural analysis input). Shared by `go.lint` and `go.lint_facts`.
+pub(super) struct UnitImports {
+    pub package_file: BTreeMap<String, String>,
+    pub import_map: BTreeMap<String, String>,
+    pub package_vetx: BTreeMap<String, String>,
+}
 
-    /// Run `heph-govet`, returning captured stdout (the report). A non-zero exit
-    /// means the tool itself failed (bad cfg, type-check error, an analyzer
-    /// error, a refused config) — findings do NOT fail here: heph-govet exits 0
-    /// for those.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one private helper threading a single `heph-govet` invocation; \
-                  grouping these into a struct would only move the argument list"
-    )]
-    async fn exec_govet(
-        &self,
-        govet_bin: &std::path::Path,
-        args: Vec<OsString>,
-        env: &HashMap<String, String>,
-        cwd: &std::path::Path,
-        log: &mut ToolLog<'_>,
-        runner: hexecrunner::RunnerRef<'_>,
-        ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> anyhow::Result<Vec<u8>> {
-        let output = run_captured(
-            govet_bin,
-            args,
-            env,
-            cwd,
-            ProcessGroup::Inherit,
-            runner,
-            ctoken,
-        )
-        .await
-        .context("wait for heph-govet")?;
-        if !output.status.success() {
-            // The tool's output goes to the target's log, whose tail the
-            // failure box renders, rather than into the message.
-            return Err(log.failed(&output).await.context("heph-govet failed"));
+/// [`UnitImports`] for `import_paths`, from the `lib_*` and `facts_*` dep
+/// groups of `deps`.
+pub(super) fn unit_imports(
+    req: &ManagedRunRequest<'_, '_>,
+    deps: &DepGroups,
+    import_paths: &[String],
+) -> anyhow::Result<UnitImports> {
+    let mut package_file: BTreeMap<String, String> = BTreeMap::new();
+    let mut import_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut package_vetx: BTreeMap<String, String> = BTreeMap::new();
+    for ip in import_paths {
+        let lib_group = crate::plugingo::addr_util::import_path_to_dep_group(ip);
+        let archive = single_staged_path(req, deps, &lib_group)
+            .with_context(|| format!("locate staged archive for lib {ip}"))?;
+        package_file.insert(ip.clone(), archive);
+        import_map.insert(ip.clone(), ip.clone());
+
+        // Facts are optional: an import with no facts group (`unsafe`, or a
+        // standard package under cgo, see `ProviderInner::lint_facts_addr`) gets
+        // none. unitchecker (x/tools ≥ v0.50) reads an import's types from its
+        // vetx file too, so heph-govet stands in a types-only, no-facts vetx file
+        // for each such import, built from its archive above (see
+        // tools/heph-govet/vetx.go). Analyzers degrade to intra-package for that
+        // one dependency only.
+        let facts_group = import_path_to_facts_group(ip);
+        if let Ok(facts) = single_staged_path(req, deps, &facts_group) {
+            // unitchecker gob-decodes whatever this points at, so a wrong file
+            // surfaces as a cryptic "decoding facts: unexpected EOF". The dep
+            // selects `|facts`, so the only staged file is the facts one — assert
+            // it rather than trust it.
+            anyhow::ensure!(
+                facts.ends_with(LINT_FACTS),
+                "staged facts for {ip} is {facts}, not a {LINT_FACTS} — the facts dep must \
+                 select the analyze target's `facts` output group"
+            );
+            package_vetx.insert(ip.clone(), facts);
         }
-        // stdout is the report — the target's `lint-report.json`, which
-        // `go_lint_gate` keys on — so it is data and never the log.
-        log.write(&output, Streams::STDERR).await;
-        Ok(output.stdout)
     }
+
+    // `unsafe` is a pseudo-package: it has no archive, so `go list` never reports
+    // it as a lib and it has no `lib_*` dep group. unitchecker still resolves it
+    // through ImportMap like any other import (the gc importer then returns
+    // `types.Unsafe` without opening a file), so a package importing `unsafe`
+    // fails with `can't resolve import ""` unless the map carries it.
+    import_map.insert("unsafe".to_string(), "unsafe".to_string());
+    Ok(UnitImports {
+        package_file,
+        import_map,
+        package_vetx,
+    })
+}
+
+/// [`DepGroups::single_staged_path`] for a one-output group (lib archive,
+/// facts, tool), rejecting a directory: read-only staging lists only a subtree *root* unless the
+/// input opts into per-file staging, and handing that directory to `exec` fails
+/// as a bare `Permission denied` far from the cause. Fail with the reason here.
+pub(super) fn single_staged_path(
+    req: &ManagedRunRequest<'_, '_>,
+    deps: &DepGroups,
+    group: &str,
+) -> anyhow::Result<String> {
+    let path = deps.single_staged_path(req, group)?;
+    anyhow::ensure!(
+        !std::path::Path::new(&path).is_dir(),
+        "staged path for dep group {group} is a directory ({path}), not a file — the input \
+         must opt into per-file staging (STAGE_PER_FILE_ANNOTATION) for its files to be listed"
+    );
+    Ok(path)
+}
+
+/// Run `heph-govet`, returning captured stdout (the report). A non-zero exit
+/// means the tool itself failed (bad cfg, type-check error, an analyzer
+/// error, a refused config) — findings do NOT fail here: heph-govet exits 0
+/// for those.
+pub(super) async fn exec_govet(
+    govet_bin: &std::path::Path,
+    args: Vec<OsString>,
+    env: &HashMap<String, String>,
+    cwd: &std::path::Path,
+    log: &mut ToolLog<'_>,
+    runner: hexecrunner::RunnerRef<'_>,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<Vec<u8>> {
+    let output = run_captured(
+        govet_bin,
+        args,
+        env,
+        cwd,
+        ProcessGroup::Inherit,
+        runner,
+        ctoken,
+    )
+    .await
+    .context("wait for heph-govet")?;
+    if !output.status.success() {
+        // The tool's output goes to the target's log, whose tail the
+        // failure box renders, rather than into the message.
+        return Err(log.failed(&output).await.context("heph-govet failed"));
+    }
+    // stdout is the report — the target's `lint-report.json`, which
+    // `go_lint_gate` keys on — so it is data and never the log.
+    log.write(&output, Streams::STDERR).await;
+    Ok(output.stdout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1530,68 +1547,19 @@ pub struct LintParams<'a> {
 pub fn build_lint_spec(p: LintParams) -> TargetSpec {
     let str_one = |a: &Addr| Value::List(vec![Value::String(a.format())]);
 
-    // Type information only, as a compile reads it (I4).
-    let mut deps: BTreeMap<String, Value> = p
-        .transitive_libs
-        .iter()
-        .map(|(import_path, dep_addr)| {
-            (
-                import_path_to_dep_group(import_path),
-                Value::List(vec![Value::String(lib_dep_ref(dep_addr, LibUse::Types))]),
-            )
-        })
-        .collect();
-    for (import_path, lint_addr) in p.facts_libs {
-        // `|facts` selects the analyze target's facts output ONLY. Without it the
-        // whole `_lint-analyze` target stages — facts *and* `lint-report.json` — and the
-        // consumer, which takes the single staged path of the group, gets whichever
-        // sorts first: `lint-report.json` (`-` < `.`). unitchecker then gob-decodes
-        // the JSON report as facts ("unexpected EOF"). The gate is explicit the same
-        // way (`|report`).
-        deps.insert(
-            import_path_to_facts_group(import_path),
-            Value::List(vec![Value::String(format!("{}|facts", lint_addr.format()))]),
-        );
-    }
+    let mut deps = unit_deps(p.transitive_libs, p.facts_libs, p.govet_addr);
     deps.insert(
         String::new(),
         Value::List(p.src_addrs.iter().cloned().map(Value::String).collect()),
     );
-    deps.insert(GOVET_TOOL_GROUP.to_string(), str_one(p.govet_addr));
     if let Some(cfg) = p.config_addr {
         deps.insert("config".to_string(), str_one(cfg));
     }
 
-    // Sorted for an order-independent cache key (see GoLintDef::hash).
-    let mut import_paths: Vec<String> =
-        p.transitive_libs.iter().map(|(ip, _)| ip.clone()).collect();
-    import_paths.sort();
-    let import_paths: Vec<Value> = import_paths.into_iter().map(Value::String).collect();
-
-    let mut config: HashMap<String, Value> = HashMap::new();
-    config.insert(
-        "import_path".to_string(),
-        Value::String(p.import_path.to_string()),
-    );
-    config.insert(
-        "module_path".to_string(),
-        Value::String(p.module_path.to_string()),
-    );
+    let mut config = unit_config(p.import_path, p.module_path, p.factors, p.transitive_libs);
     config.insert(
         "variant".to_string(),
         Value::String(p.variant.as_str().to_string()),
-    );
-    config.insert(
-        "cgo_enabled".to_string(),
-        Value::Bool(crate::plugingo::factors::cgo_required(
-            &p.factors.goos,
-            p.factors.race,
-        )),
-    );
-    config.insert("goos".to_string(), Value::String(p.factors.goos.clone()));
-    config.insert(
-        "goarch".to_string(),
-        Value::String(p.factors.goarch.clone()),
     );
     config.insert(
         "go_version".to_string(),
@@ -1606,31 +1574,6 @@ pub fn build_lint_spec(p: LintParams) -> TargetSpec {
     if let Some(run_go) = p.run_go {
         config.insert("run_go".to_string(), Value::String(run_go.to_string()));
     }
-    if !p.factors.build_tags.is_empty() {
-        config.insert(
-            "build_tags".to_string(),
-            Value::List(
-                p.factors
-                    .build_tags
-                    .iter()
-                    .map(|t| Value::String(t.clone()))
-                    .collect(),
-            ),
-        );
-    }
-    if !p.factors.goexperiment.is_empty() {
-        config.insert(
-            "goexperiment".to_string(),
-            Value::List(
-                p.factors
-                    .goexperiment
-                    .iter()
-                    .map(|t| Value::String(t.clone()))
-                    .collect(),
-            ),
-        );
-    }
-    config.insert("import_paths".to_string(), Value::List(import_paths));
     config.insert("deps".to_string(), Value::Map(deps.into_iter().collect()));
     config.insert(
         "out".to_string(),
@@ -1658,6 +1601,85 @@ pub fn build_lint_spec(p: LintParams) -> TargetSpec {
         approval: Default::default(),
         source: None,
     }
+}
+
+/// The dep groups every analysis unit (`go.lint` and `go.lint_facts`)
+/// shares: one `lib_*` archive group per transitive lib, one `facts_*` group
+/// per lib with facts, and the heph-govet tool. The unit's own sources and
+/// anything else are the caller's.
+pub(super) fn unit_deps(
+    transitive_libs: &[(String, Addr)],
+    facts_libs: &[(String, Addr)],
+    govet_addr: &Addr,
+) -> BTreeMap<String, Value> {
+    let str_one = |a: &Addr| Value::List(vec![Value::String(a.format())]);
+
+    // Type information only, as a compile reads it (go-early-export I4).
+    let mut deps: BTreeMap<String, Value> = transitive_libs
+        .iter()
+        .map(|(import_path, dep_addr)| {
+            (
+                import_path_to_dep_group(import_path),
+                Value::List(vec![Value::String(lib_dep_ref(dep_addr, LibUse::Types))]),
+            )
+        })
+        .collect();
+    for (import_path, lint_addr) in facts_libs {
+        // `|facts` selects the analyze target's facts output ONLY. Without it the
+        // whole `_lint-analyze` target stages — facts *and* `lint-report.json` — and the
+        // consumer, which takes the single staged path of the group, gets whichever
+        // sorts first: `lint-report.json` (`-` < `.`). unitchecker then gob-decodes
+        // the JSON report as facts ("unexpected EOF"). The gate is explicit the same
+        // way (`|report`).
+        deps.insert(
+            import_path_to_facts_group(import_path),
+            Value::List(vec![Value::String(format!("{}|facts", lint_addr.format()))]),
+        );
+    }
+    deps.insert(GOVET_TOOL_GROUP.to_string(), str_one(govet_addr));
+    deps
+}
+
+/// The config every analysis unit (`go.lint` and `go.lint_facts`) shares: the
+/// package, its module, the variant's coordinates and its imports.
+pub(super) fn unit_config(
+    import_path: &str,
+    module_path: &str,
+    factors: &Factors,
+    transitive_libs: &[(String, Addr)],
+) -> HashMap<String, Value> {
+    // Sorted for an order-independent cache key (see GoLintDef::hash).
+    let mut import_paths: Vec<String> = transitive_libs.iter().map(|(ip, _)| ip.clone()).collect();
+    import_paths.sort();
+    let import_paths: Vec<Value> = import_paths.into_iter().map(Value::String).collect();
+
+    let strings = |v: &[String]| Value::List(v.iter().map(|t| Value::String(t.clone())).collect());
+    let mut config: HashMap<String, Value> = HashMap::new();
+    config.insert(
+        "import_path".to_string(),
+        Value::String(import_path.to_string()),
+    );
+    config.insert(
+        "module_path".to_string(),
+        Value::String(module_path.to_string()),
+    );
+    config.insert(
+        "cgo_enabled".to_string(),
+        Value::Bool(crate::plugingo::factors::cgo_required(
+            &factors.goos,
+            factors.race,
+        )),
+    );
+    config.insert("goos".to_string(), Value::String(factors.goos.clone()));
+    config.insert("goarch".to_string(), Value::String(factors.goarch.clone()));
+    if !factors.build_tags.is_empty() {
+        config.insert("build_tags".to_string(), strings(&factors.build_tags));
+    }
+    if !factors.goexperiment.is_empty() {
+        config.insert("goexperiment".to_string(), strings(&factors.goexperiment));
+    }
+    config.insert("import_paths".to_string(), Value::List(import_paths));
+    config
 }
 
 /// The deps every report consumer (the gate and the fixer) declares: the
@@ -1813,18 +1835,17 @@ mod tests {
         let (out, err) = (Shared::default(), Shared::default());
         let mut log = ToolLog::Captured(RunLog::captured(Some(out.writer()), Some(err.writer())));
         let ct = hcore::hasync::StdCancellationToken::new();
-        let report = GoLintDriver::new()
-            .exec_govet(
-                &govet,
-                vec![OsString::from("-json")],
-                &HashMap::new(),
-                dir.path(),
-                &mut log,
-                hexecrunner::RunnerRef::local(),
-                &ct,
-            )
-            .await
-            .expect("govet");
+        let report = exec_govet(
+            &govet,
+            vec![OsString::from("-json")],
+            &HashMap::new(),
+            dir.path(),
+            &mut log,
+            hexecrunner::RunnerRef::local(),
+            &ct,
+        )
+        .await
+        .expect("govet");
         assert_eq!(report, b"{\"a\":{}}");
         assert_eq!(out.text(), "", "the report is data, never the log");
         assert_eq!(err.text(), "loading analyzers\n");
