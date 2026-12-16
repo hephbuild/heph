@@ -38,6 +38,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/tools/go/analysis/unitchecker"
+	"golang.org/x/tools/go/packages"
 
 	"github.com/golangci/golangci-lint/v2/pkg/result"
 )
@@ -69,6 +70,7 @@ type hephOptions struct {
 	cgoEnabled   string // -heph-cgo-enabled: 0 | 1
 	goexperiment string // -heph-goexperiment
 	runGo        string // -heph-run-go: go.mod's `toolchain` (e.g. go1.24.3); `run.go` over the cfg's GoVersion
+	factsOnly    bool   // -heph-facts-only=1: write facts, no report, no config (D12, facts.go)
 }
 
 // parseHephArgs splits heph-govet's own `-heph-<name>=<value>` flags (and
@@ -109,6 +111,11 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 			opts.cgoEnabled = value
 		case "heph-goexperiment":
 			opts.goexperiment = value
+		case "heph-facts-only":
+			if value != "0" && value != "1" {
+				return opts, nil, fmt.Errorf("-heph-facts-only=%q: want 0 or 1", value)
+			}
+			opts.factsOnly = value == "1"
 		case "heph-run-go":
 			if value == "" {
 				return opts, nil, fmt.Errorf("-heph-run-go is empty: give go.mod's toolchain (go1.24.3) or leave the flag out")
@@ -216,6 +223,11 @@ func main() {
 		fatal(err.Error())
 	}
 
+	if opts.factsOnly {
+		runFactsOnly(unit, opts, cfgPath, rest)
+		return
+	}
+
 	cfgLog := newRecLog("golangci-lint config")
 	// golangci-lint's `run.go` is go.mod's `toolchain` line when there is one,
 	// else its `go` directive (config.detectGoVersionFromGoMod). The cfg's
@@ -250,6 +262,30 @@ func main() {
 	}
 	os.Args = append([]string{os.Args[0]}, rest...)
 	unitchecker.Main(emit)
+}
+
+// factsOnlyGoVersion is `run.go` for a facts-only run of a package whose cfg
+// carries no GoVersion (the standard library, type-checked at the toolchain's
+// own language version): golangci-lint's own fallback, so the loader never
+// runs `go env`.
+const factsOnlyGoVersion = "go1.22"
+
+// runFactsOnly is the `_lint-facts` run (D12): golangci-lint's default config,
+// no `.golangci.yml` read, the fact producers alone, facts to cfg.VetxOutput
+// and nothing on stdout.
+func runFactsOnly(unit *unitchecker.Config, opts hephOptions, cfgPath string, rest []string) {
+	runGo := cmpOr(opts.runGo, cmpOr(unit.GoVersion, factsOnlyGoVersion))
+	files := unit.GoFiles
+	stub := []*packages.Package{{ID: unitID(unit), PkgPath: unit.ImportPath, GoFiles: files, CompiledGoFiles: files}}
+	analyzers, err := factsOnlyAnalyzers(unitStub{modulePath: unit.ModulePath, pkgs: stub}, runGo)
+	if err != nil {
+		fatal(err.Error())
+	}
+	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath); err != nil {
+		fatal(err.Error())
+	}
+	os.Args = append([]string{os.Args[0]}, rest...)
+	unitchecker.Main(analyzers...)
 }
 
 // readUnitConfig decodes the unitchecker cfg heph wrote.

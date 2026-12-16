@@ -124,6 +124,8 @@ type plan struct {
 	buildCache map[string]bool
 	// fixOnly is the issues only `max_per_file_from_linter` dropped (see process).
 	fixOnly map[*result.Issue]bool
+	// producers are the silent fact producers the enabled linters do not run (A15).
+	producers []*analysis.Analyzer
 }
 
 // fieldOf reads the unexported field name of the struct v points into,
@@ -279,8 +281,19 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 	}
 	runnerStub := []*packages.Package{{ID: unitID(unit), PkgPath: unit.ImportPath, GoFiles: files, CompiledGoFiles: compiled}}
 
+	// The fact producers are built first, so the lint's own settings are the
+	// last ones written to a shared analyzer (facts.go).
+	prodCfg, err := producerConfig(lc.cfg.Run.Go)
+	if err != nil {
+		return nil, err
+	}
+	pls, err := producerLinters(prodCfg, unit.ModulePath)
+	if err != nil {
+		return nil, err
+	}
+
 	var m *lintersdb.Manager
-	err := buildGolangci(unit.ModulePath, func() (err error) {
+	err = buildGolangci(unit.ModulePath, func() (err error) {
 		m, err = lintersdb.NewManager(p.log, lc.cfg, lintersdb.NewLinterBuilder())
 		return err
 	})
@@ -345,6 +358,27 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 		p.groups = append(p.groups, g)
 	}
 
+	// Every run writes the same facts whatever its config (spec A15).
+	var all []*analysis.Analyzer
+	cov := newFactCoverage()
+	enabledNames := map[string]bool{}
+	for _, g := range p.groups {
+		for _, l := range g.linters {
+			enabledNames[l.name] = true
+			all = append(all, l.analyzers...)
+		}
+		for _, a := range g.roots {
+			cov.add(a)
+		}
+	}
+	for _, pl := range pls {
+		all = append(all, pl.linter.analyzers...)
+	}
+	registerFactTypes(all)
+	if p.producers, err = silentProducers(pls, cov, enabledNames, prodCfg, stub); err != nil {
+		return nil, err
+	}
+
 	var runner *lint.Runner
 	err = buildGolangci(unit.ModulePath, func() (err error) {
 		runner, err = lint.NewRunner(p.log, lc.cfg, goutil.NewEnv(p.log), fsutils.NewLineCache(fsutils.NewFileCache()),
@@ -390,7 +424,7 @@ func (p *plan) emitAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name:     "heph_emit",
 		Doc:      "builds golangci-lint's issues from every enabled linter and writes heph's lint report",
-		Requires: roots,
+		Requires: append(roots, p.producers...),
 		Run:      p.emit,
 	}
 }
