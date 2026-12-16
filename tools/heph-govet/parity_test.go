@@ -456,10 +456,24 @@ func cmpFinding(a, b parityFinding) int {
 	return strings.Compare(a.String(), b.String())
 }
 
+// skipUnderRace skips a test that runs heph-govet over a module's whole
+// import closure, standard library included. Under -race every one of those
+// runs is the race-instrumented test binary, and T1 alone outran go test's
+// 10-minute timeout in CI. CI runs these tests in a step of their own, without
+// -race; the collectors' concurrency has its own race test
+// (TestCollectorsUnderConcurrency).
+func skipUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("lints whole import closures; CI runs it without -race")
+	}
+}
+
 func TestParityWithGolangciLint(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds golangci-lint")
 	}
+	skipUnderRace(t)
 	bin := buildOracle(t)
 	for _, c := range parityCases() {
 		t.Run(c.name, func(t *testing.T) {
