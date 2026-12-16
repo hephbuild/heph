@@ -473,8 +473,9 @@ async fn a13_findings(ws: &htestkit::Workspace) -> anyhow::Result<(String, Optio
 
 /// A13: heph-govet runs in an environment it resets, so a runner's `PATH`
 /// (a `go` on it) and golangci-lint's environment knobs change no finding.
-/// The control shows the knob would: usetesting's `t.Chdir` check, which
-/// `USETESTING_SKIP_GO_VERSION_CHECK` turns on below Go 1.24.
+/// [`lint_usetesting_reports_at_go_1_24`] shows the knob would: usetesting's
+/// `t.Chdir` check, which `USETESTING_SKIP_GO_VERSION_CHECK` turns on below
+/// Go 1.24.
 #[tokio::test]
 async fn lint_runner_environment_changes_no_finding() -> anyhow::Result<()> {
     require_go!();
@@ -528,7 +529,16 @@ async fn lint_runner_environment_changes_no_finding() -> anyhow::Result<()> {
     let (under_report, under_msg) = a13_findings(&under).await?;
     assert_eq!(under_report, host_report, "the runner moved the report");
     assert_eq!(under_msg, host_msg, "the runner moved the gate");
+    Ok(())
+}
 
+/// A13's control, apart from [`lint_runner_environment_changes_no_finding`]:
+/// the check the knob turns on below Go 1.24 does report at Go 1.24. A test
+/// of its own because every workspace compiles std, and a third workspace in
+/// that test put it over CI's 10-minute limit.
+#[tokio::test]
+async fn lint_usetesting_reports_at_go_1_24() -> anyhow::Result<()> {
+    require_go!();
     let control = a13_workspace("1.24", None)?;
     let (control_report, _) = a13_findings(&control).await?;
     assert!(
