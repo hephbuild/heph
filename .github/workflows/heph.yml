@@ -320,6 +320,21 @@ jobs:
         run: go test -race ./...
         background: true
 
+      # T1 and D12's facts control lint whole import closures, standard library
+      # included, by re-running the test binary as heph-govet once per package.
+      # Race-instrumented, T1 alone outran go test's 10-minute timeout, so both
+      # skip under -race (`skipUnderRace`) and run here, without it. cgo stays
+      # on: T1 has a cgo case. The timeout leaves room for this step's compile
+      # inside the job's 15 minutes, so a hang ends in go test's goroutine dump
+      # rather than a cancelled job.
+      - name: Test parity
+        working-directory: tools/heph-govet
+        env:
+          CGO_ENABLED: "1"
+          GOFLAGS: "-buildvcs=false"
+        run: go test -run '^(TestParityWithGolangciLint|TestFactsFromUnlintedDependencies)$' -timeout 10m .
+        background: true
+
       # `tools/stack-status` runs from `stack-status.yml`, after this workflow,
       # where a broken one only shows as a stack that will not merge. Its tests
       # run here instead: same toolchain, no build of its own.

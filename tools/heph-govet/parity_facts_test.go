@@ -196,6 +196,7 @@ func runFactsOnlyUnit(self string, p *listedPackage, exports, vetx map[string]st
 // "facts from unlinted dependencies" case shows golangci-lint agrees with the
 // findings; this shows they come from the facts-only runs.
 func TestFactsFromUnlintedDependencies(t *testing.T) {
+	skipUnderRace(t)
 	needs := []struct {
 		pkg, linter, text string
 	}{
