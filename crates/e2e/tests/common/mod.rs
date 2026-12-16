@@ -93,10 +93,29 @@ fn presenter_plugin_parts(
     let functions =
         hplugin_stabby::load_stable::decode_functions(name, named.into_iter().collect(), handle)
             .with_context(|| format!("the {name} plugin's functions across the ABI"))?;
-    Ok(PluginParts::default()
+    let parts = PluginParts::default()
         .with_presenters(presenters())
         .with_credential_decl(credential_decl())
-        .with_functions(functions))
+        .with_functions(functions);
+    // aws's source kinds (`aws.sso_account`), across the seam as its cdylib
+    // hands them over.
+    Ok(if name == hplugin_aws::PLUGIN {
+        parts.with_sources(
+            hplugin_aws::sources(name)
+                .into_iter()
+                .map(|s| {
+                    let local = s.name().to_owned();
+                    Arc::new(hplugin_stabby::credential::PluginSource::new(
+                        name,
+                        local,
+                        hplugin_sdk::stabby::make_dyn_source(s),
+                    )) as Arc<dyn hplugin::credential::source::CredentialSource>
+                })
+                .collect(),
+        )
+    } else {
+        parts
+    })
 }
 
 /// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
