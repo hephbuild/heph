@@ -45,6 +45,7 @@ pub mod credential_presenter;
 pub mod credential_refresh;
 pub(crate) mod credential_sandbox;
 pub mod credential_socket;
+pub mod credential_state;
 pub mod credential_store;
 mod cwd;
 pub mod deferred;
