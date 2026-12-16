@@ -15,7 +15,7 @@ use crate::plugingo::listed;
 use crate::plugingo::pkg_analysis::{
     GoPackage, PackageAddrs, decode_go_package, decode_package_addrs, find_module_for_import,
     is_stdlib_import_path, parse_go_mod_go_version, parse_go_mod_module_path,
-    parse_go_mod_requires, parse_go_sum_modules, path_in_prefix,
+    parse_go_mod_requires, parse_go_mod_toolchain, parse_go_sum_modules, path_in_prefix,
 };
 use crate::plugingo::target_attached::{self, TestBinary, UseCase};
 use crate::plugingo::target_bin;
@@ -212,6 +212,8 @@ pub(crate) struct GoModData {
     pub module_path: String,
     /// The `go` directive, the module's language version.
     pub go_version: Option<String>,
+    /// The `toolchain` directive's name as written (`go1.22.5`).
+    pub toolchain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2876,14 +2878,12 @@ impl ProviderInner {
                 // unless the config sets it, D4) is the module's `go` directive, as
                 // `go vet` passes it, never `gotool` (`host`, an addr). A go.mod
                 // without one gets golangci-lint's own default.
-                let lint_go_version = self
-                    .load_go_mod(&module_root)
-                    .map_err(GetError::Other)?
-                    .go_version
-                    .clone()
-                    .unwrap_or_else(|| {
-                        crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION.to_string()
-                    });
+                // golangci-lint reads `run.go` from go.mod's `toolchain` line first
+                // (D4): heph-govet's `-heph-run-go`, passed as written.
+                let go_mod = self.load_go_mod(&module_root).map_err(GetError::Other)?;
+                let lint_go_version = go_mod.go_version.clone().unwrap_or_else(|| {
+                    crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION.to_string()
+                });
 
                 let spec = crate::plugingo::driver_lint::build_lint_spec(
                     crate::plugingo::driver_lint::LintParams {
@@ -2893,6 +2893,7 @@ impl ProviderInner {
                         variant,
                         factors: &factors,
                         go_version: &lint_go_version,
+                        run_go: go_mod.toolchain.as_deref(),
                         transitive_libs: &libs,
                         facts_libs: &facts_libs,
                         src_addrs: &src_addrs,
@@ -4115,12 +4116,14 @@ impl ProviderInner {
                 requires,
                 module_path: parse_go_mod_module_path(&content).unwrap_or_default(),
                 go_version: parse_go_mod_go_version(&content),
+                toolchain: parse_go_mod_toolchain(&content),
             })
         } else {
             Arc::new(GoModData {
                 requires: Vec::new(),
                 module_path: String::new(),
                 go_version: None,
+                toolchain: None,
             })
         };
         let mut w = self.go_mod_cache.write();

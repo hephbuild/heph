@@ -185,6 +185,10 @@ struct GoLintSpec {
     /// Go release whose semantics drive the analysis (cfg `GoVersion`).
     #[spec(required)]
     go_version: String,
+    /// go.mod's `toolchain` name as written (`go1.22.5`), empty without one:
+    /// golangci-lint's `run.go` ahead of `go_version` (heph-govet's
+    /// `-heph-run-go`).
+    run_go: String,
     /// Variant build tags (affect which files are analyzed).
     build_tags: Vec<String>,
     /// Variant `GOEXPERIMENT` values (sorted).
@@ -225,6 +229,10 @@ struct GoLintDef {
     goos: String,
     goarch: String,
     go_version: String,
+    /// Empty without a `toolchain` line, and then left out of the raw def and
+    /// the hash, so a module without one keeps its key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    run_go: String,
     build_tags: Vec<String>,
     goexperiment: Vec<String>,
     cgo_enabled: bool,
@@ -270,6 +278,12 @@ impl Hash for GoLintDef {
         import_paths.len().hash(state);
         for ip in import_paths {
             ip.hash(state);
+        }
+        // `run.go` (go.mod's `toolchain`): linters gate on it (copyloopvar,
+        // intrange, revive's rules). Last and only when set, so a module
+        // without the line keeps its key and the two shapes cannot collide.
+        if !self.run_go.is_empty() {
+            self.run_go.hash(state);
         }
         // Sources, archives, facts and the govet binary arrive via inputs; the
         // engine hashes their content, so no per-file hashing here. A change to
@@ -351,6 +365,7 @@ impl ManagedDriver for GoLintDriver {
             goos: spec.goos,
             goarch: spec.goarch,
             go_version: spec.go_version,
+            run_go: spec.run_go,
             build_tags: spec.build_tags,
             goexperiment: spec.goexperiment,
             cgo_enabled: spec.cgo_enabled,
@@ -409,6 +424,9 @@ impl ManagedDriver for GoLintDriver {
 ///   def's coordinates. heph-govet sets them in its own environment and
 ///   re-reads `go/build`'s defaults, so a runner's environment never reaches the
 ///   lint (A9/A13).
+/// - `-heph-run-go`: go.mod's `toolchain` name, only when it has one;
+///   heph-govet refuses an empty value, and without the flag `run.go` is the
+///   cfg's `GoVersion` (the `go` directive).
 fn govet_args(
     def: &GoLintDef,
     ws_root: &std::path::Path,
@@ -417,15 +435,19 @@ fn govet_args(
     let flag = |name: &str, value: &str| OsString::from(format!("-heph-{name}={value}"));
     let mut root = OsString::from("-heph-root=");
     root.push(ws_root.as_os_str());
-    vec![
+    let mut args = vec![
         root,
         flag("variant", def.variant.as_str()),
         flag("goos", &def.goos),
         flag("goarch", &def.goarch),
         flag("cgo-enabled", if def.cgo_enabled { "1" } else { "0" }),
         flag("goexperiment", &def.goexperiment.join(",")),
-        OsString::from(cfg_path.as_os_str()),
-    ]
+    ];
+    if !def.run_go.is_empty() {
+        args.push(flag("run-go", &def.run_go));
+    }
+    args.push(OsString::from(cfg_path.as_os_str()));
+    args
 }
 
 impl GoLintDriver {
@@ -1440,6 +1462,8 @@ pub struct LintParams<'a> {
     pub variant: LintVariant,
     pub factors: &'a Factors,
     pub go_version: &'a str,
+    /// go.mod's `toolchain` name as written, when it has one (`run.go`).
+    pub run_go: Option<&'a str>,
     /// `(import_path, build_lib archive addr)` — `lib_*` dep groups + cfg
     /// PackageFile entries (type info for every transitive dependency).
     pub transitive_libs: &'a [(String, Addr)],
@@ -1521,6 +1545,9 @@ pub fn build_lint_spec(p: LintParams) -> TargetSpec {
         "go_version".to_string(),
         Value::String(p.go_version.to_string()),
     );
+    if let Some(run_go) = p.run_go {
+        config.insert("run_go".to_string(), Value::String(run_go.to_string()));
+    }
     if !p.factors.build_tags.is_empty() {
         config.insert(
             "build_tags".to_string(),
@@ -1825,6 +1852,7 @@ mod tests {
             variant: LintVariant::Plain,
             factors: &factors(),
             go_version: V,
+            run_go: None,
             transitive_libs: libs,
             facts_libs: facts,
             src_addrs: &["//mylib:a.go".to_string()],
@@ -2364,6 +2392,7 @@ mod tests {
             goos: "darwin".into(),
             goarch: "arm64".into(),
             go_version: V.into(),
+            run_go: String::new(),
             build_tags: vec![],
             goexperiment: vec!["aliastypeparams".into(), "synctest".into()],
             cgo_enabled: false,
@@ -2403,6 +2432,23 @@ mod tests {
         };
         let args = govet_args(&cgo, std::path::Path::new("/r"), std::path::Path::new("c"));
         assert!(args.iter().any(|a| a == "-heph-cgo-enabled=1"));
+
+        // go.mod's `toolchain` line goes as written, before the cfg; without
+        // one there is no flag (heph-govet refuses an empty value).
+        let toolchain = GoLintDef {
+            run_go: "go1.22.5".into(),
+            ..lint_def()
+        };
+        let args = govet_args(
+            &toolchain,
+            std::path::Path::new("/r"),
+            std::path::Path::new("c"),
+        );
+        let tail: Vec<&str> = args[args.len() - 2..]
+            .iter()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert_eq!(tail, vec!["-heph-run-go=go1.22.5", "c"]);
     }
 
     /// The cfg carries `ModulePath`, so musttag, gci and gomoddirectives read
@@ -2464,6 +2510,10 @@ mod tests {
                 goexperiment: vec![],
                 ..lint_def()
             },
+            GoLintDef {
+                run_go: "go1.22.5".into(),
+                ..lint_def()
+            },
         ];
         for (i, def) in moved.iter().enumerate() {
             assert_ne!(hash_of(def), base, "case {i} must move the def hash");
@@ -2486,6 +2536,7 @@ mod tests {
             variant: LintVariant::Xtest,
             factors: &race,
             go_version: V,
+            run_go: Some("go1.22.5"),
             transitive_libs: &[],
             facts_libs: &[],
             src_addrs: &[],
@@ -2507,6 +2558,10 @@ mod tests {
         assert_eq!(def.module_path, "example.com");
         assert_eq!(def.variant, LintVariant::Xtest);
         assert!(def.cgo_enabled, "a linux race build enables cgo");
+        assert_eq!(
+            def.run_go, "go1.22.5",
+            "go.mod's toolchain line, as written"
+        );
     }
 
     /// A report dep of the plain unit `_lint-analyze` in build `build`.
