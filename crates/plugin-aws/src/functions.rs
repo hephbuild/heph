@@ -13,7 +13,7 @@ use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
     ExecSource, common_params, exec_source_ty, login_ty, opt_argvs, opt_str_map, opt_string,
-    presentation_ty_with, pure_fn, req_string, req_strings, strs,
+    presentation_ty, presentation_ty_with, pure_fn, req_string, req_strings, strs,
 };
 use hplugin::credential::helper_dict_ty;
 use hplugin::function::{FnArgs, PluginFnDef};
@@ -62,6 +62,40 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              reports no expiry. It is exactly the `heph.auth.exec(...)` written out in \
              docs/plugins/aws.md.",
             sso_profile,
+        ),
+        pure_fn(
+            plugin,
+            crate::sso_account::NAME,
+            with_common(vec![
+                Param::required("account_id", ParamType::String),
+                Param::required("start_url", ParamType::String),
+                Param::required("sso_region", ParamType::String),
+                Param::required("tools", strs()),
+                Param::optional("role", ParamType::String, Value::Null()),
+                Param::optional(
+                    "session",
+                    ParamType::String,
+                    Value::String(SSO_SESSION.to_string()),
+                ),
+                Param::optional("bin", ParamType::String, Value::String(BIN.to_string())),
+                Param::optional("ttl", ParamType::String, Value::Null()),
+            ]),
+            sso_account_ty(plugin),
+            "A source over an IAM Identity Center (AWS SSO) account, with no profile in \
+             `~/.aws/config`: heph generates the AWS config in its per-user state and runs \
+             `<bin>` from its `tools` (one tool target or a list of them) with `HOME` and \
+             `AWS_CONFIG_FILE` there. `heph auth login` signs in to the session \
+             (`<bin> sso login --sso-session <session> --use-device-code`, aws CLI 2.22.0 or \
+             later) and picks the role: `role` when given, else the only role you have in \
+             `account_id`, else a choice it asks once and keeps (with no terminal, \
+             `HEPH_AWS_ROLE_<account_id>=<role>` answers it). A build runs `<bin> configure \
+             export-credentials` and yields kind `aws`; it never prompts, and a signed-out \
+             session fails with the `heph auth login` hint. `start_url` is the portal URL \
+             (`https://<directory>.awsapps.com/start`), `sso_region` the directory's region; \
+             accounts naming the same `start_url`, `sso_region` and `session` share one \
+             sign-in. Presented by default as `heph.aws.process()`; `present` replaces that. \
+             `ttl` bounds material that reports no expiry. See docs/plugins/aws.md.",
+            sso_account,
         ),
         pure_fn(
             plugin,
@@ -250,6 +284,98 @@ fn sso_profile(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
         .common(args)
         .present_unless_set(aws_process(&profile));
     Ok(source.build())
+}
+
+/// `heph.aws.sso_account`'s default session name.
+const SSO_SESSION: &str = "heph";
+
+/// What `heph.aws.sso_account` returns: the component source dict.
+fn sso_account_ty(plugin: &str) -> ParamType {
+    let s = || ParamType::String;
+    ParamType::strukt(vec![
+        (
+            "kind",
+            ParamType::literal(format!("{plugin}.{}", crate::sso_account::NAME)),
+        ),
+        (
+            "config",
+            ParamType::strukt(vec![
+                ("account_id", s()),
+                ("start_url", s()),
+                ("sso_region", s()),
+                ("session", s()),
+                ("role", s()),
+                ("bin", s()),
+                ("ttl", s()),
+            ]),
+        ),
+        ("tools", ParamType::list(s())),
+        ("when", s()),
+        ("credentials", strs()),
+        ("present", presentation_ty()),
+        ("hint", s()),
+    ])
+}
+
+/// `heph.aws.sso_account(...)`: the `<plugin>.sso_account` source, every
+/// argument checked here so a bad one is reported where it was written, and
+/// `start_url` normalised.
+fn sso_account(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    use crate::sso_account::check;
+    let func = display(plugin, crate::sso_account::NAME);
+    let refuse = |arg: &str, why: String| anyhow::anyhow!("{func}: `{arg}` {why}");
+    let account_id = req_string(args, &func, "account_id")?;
+    check::account_id(&account_id).map_err(|w| refuse("account_id", w))?;
+    let start_url = check::start_url(&req_string(args, &func, "start_url")?)
+        .map_err(|w| refuse("start_url", w))?;
+    let sso_region = req_string(args, &func, "sso_region")?;
+    check::sso_region(&sso_region).map_err(|w| refuse("sso_region", w))?;
+    let session = req_string(args, &func, "session")?;
+    check::session(&session).map_err(|w| refuse("session", w))?;
+    let role = opt_string(args, &func, "role")?;
+    if let Some(role) = &role {
+        check::role(role).map_err(|w| refuse("role", w))?;
+    }
+    let bin = req_string(args, &func, "bin")?;
+    check::bin(&bin).map_err(|w| refuse("bin", w))?;
+    let ttl = opt_string(args, &func, "ttl")?;
+    if let Some(ttl) = &ttl {
+        check::ttl(ttl).map_err(|w| refuse("ttl", w))?;
+    }
+    let tools = req_strings(args, &func, "tools")?;
+
+    let mut config = vec![
+        ("account_id", s(account_id)),
+        ("start_url", s(start_url)),
+        ("sso_region", s(sso_region)),
+        ("session", s(session)),
+        ("bin", s(bin)),
+    ];
+    config.extend(role.map(|r| ("role", s(r))));
+    config.extend(ttl.map(|t| ("ttl", s(t))));
+    let mut out = vec![
+        ("kind", s(format!("{plugin}.{}", crate::sso_account::NAME))),
+        ("config", map(config)),
+        ("tools", Value::List(tools.into_iter().map(s).collect())),
+    ];
+    let mut present = false;
+    for k in hplugin::credential::declare::COMMON_KEYS {
+        if let Some(v) = args.named.get(k)
+            && !matches!(v, Value::Null())
+        {
+            present |= k == "present";
+            out.push((k, v.clone()));
+        }
+    }
+    if !present {
+        out.push(("present", aws_process_default()));
+    }
+    Ok(map(out))
+}
+
+/// `heph.aws.process()`: the `[default]` profile.
+fn aws_process_default() -> Value {
+    map(vec![("helper", map(vec![("presenter", s(crate::PLUGIN))]))])
 }
 
 /// `heph.aws.process(profile = <profile>)`.

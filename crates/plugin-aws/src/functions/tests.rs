@@ -469,6 +469,7 @@ fn convenience_functions_are_pure() {
                 ],
             ),
             ("process", vec![("profile", s("ecr"))]),
+            ("sso_account", sso_account_args(&[])),
             (
                 "web_identity",
                 vec![("role", s("arn:aws:iam::123:role/deployer"))],
@@ -608,5 +609,144 @@ fn web_identity_refuses_default_without_a_profile_and_a_missing_role() {
             format!("{err:#}").contains(want),
             "{name} {args:?}: {err:#}"
         );
+    }
+}
+
+/// `heph.aws.sso_account`'s required arguments, then `extra` over them.
+fn sso_account_args<'a>(extra: &[(&'a str, Value)]) -> Vec<(&'a str, Value)> {
+    let mut args = vec![
+        ("account_id", s("123456789012")),
+        ("start_url", s("https://ACME.awsapps.com/start/#/")),
+        ("sso_region", s("eu-west-1")),
+        ("tools", s("//tools:aws")),
+    ];
+    for (k, v) in extra {
+        args.retain(|(n, _)| n != k);
+        args.push((k, v.clone()));
+    }
+    args
+}
+
+/// The component source dict: the config the source reads, `start_url`
+/// normalised, the tools, and `heph.aws.process()` unless `present` is
+/// given.
+#[test]
+fn sso_account_expands_to_the_component_source() -> anyhow::Result<()> {
+    assert_eq!(
+        expand("sso_account", &sso_account_args(&[]))?,
+        json!({
+            "kind": "aws.sso_account",
+            "config": {
+                "account_id": "123456789012",
+                "start_url": "https://acme.awsapps.com/start",
+                "sso_region": "eu-west-1",
+                "session": "heph",
+                "bin": "aws",
+            },
+            "tools": ["//tools:aws"],
+            "present": {"helper": {"presenter": "aws"}},
+        })
+    );
+    let got = expand(
+        "sso_account",
+        &sso_account_args(&[
+            ("role", s("Developer")),
+            ("session", s("acme")),
+            ("bin", s("aws2")),
+            ("ttl", s("30m")),
+            (
+                "tools",
+                Value::List(vec![s("//tools:aws"), s("//tools:py")]),
+            ),
+            ("when", s("!ci")),
+            ("hint", s("ask #infra")),
+            (
+                "present",
+                json_value(&json!({"env": {"K": "${access_key_id}"}})),
+            ),
+        ]),
+    )?;
+    assert_eq!(
+        got,
+        json!({
+            "kind": "aws.sso_account",
+            "config": {
+                "account_id": "123456789012",
+                "start_url": "https://acme.awsapps.com/start",
+                "sso_region": "eu-west-1",
+                "session": "acme",
+                "role": "Developer",
+                "bin": "aws2",
+                "ttl": "30m",
+            },
+            "tools": ["//tools:aws", "//tools:py"],
+            "when": "!ci",
+            "hint": "ask #infra",
+            "present": {"env": {"K": "${access_key_id}"}},
+        })
+    );
+    // The source reads exactly what the function wrote.
+    crate::sso_account::SsoAccount::from_config(&got["config"])?;
+    Ok(())
+}
+
+#[test]
+fn sso_account_refuses_bad_arguments_naming_them() {
+    let cases: Vec<(Vec<(&str, Value)>, &str)> = vec![
+        (
+            sso_account_args(&[("account_id", s("1234567890123"))]),
+            "heph.aws.sso_account: `account_id` must be the 12-digit",
+        ),
+        (
+            sso_account_args(&[("start_url", s("http://acme.awsapps.com/start"))]),
+            "heph.aws.sso_account: `start_url` must start with `https://`",
+        ),
+        (
+            sso_account_args(&[("start_url", s("https://a.awsapps.com/start\n[profile x]"))]),
+            "`start_url` may not hold whitespace",
+        ),
+        (
+            sso_account_args(&[("sso_region", s("eu west 1"))]),
+            "`sso_region` must be an AWS region",
+        ),
+        (
+            sso_account_args(&[("session", s("a]b"))]),
+            "`session` must be 1 to 64",
+        ),
+        (
+            sso_account_args(&[("role", s("Dev\nsso_role_name = Admin"))]),
+            "`role` must be an IAM role name",
+        ),
+        (
+            sso_account_args(&[("role", s(""))]),
+            "`role` must not be empty",
+        ),
+        (sso_account_args(&[("bin", s("bin/aws"))]), "`bin` must be"),
+        (
+            sso_account_args(&[("ttl", s("0s"))]),
+            "`ttl` must be at least 1s",
+        ),
+        (sso_account_args(&[("region", s("eu-west-1"))]), "region"),
+        (
+            sso_account_args(&[])
+                .into_iter()
+                .filter(|(k, _)| *k != "tools")
+                .collect(),
+            "tools",
+        ),
+    ];
+    for (args, want) in cases {
+        let err = expand("sso_account", &args).expect_err(want);
+        assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+    }
+}
+
+fn json_value(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::String(t) => s(t),
+        serde_json::Value::Object(m) => {
+            Value::Map(m.iter().map(|(k, v)| (k.clone(), json_value(v))).collect())
+        }
+        other => panic!("not needed here: {other}"),
     }
 }
