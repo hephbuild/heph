@@ -862,6 +862,26 @@ async fn lint_facts_are_cache_hits_across_a_config_edit() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// A std `_lint-facts` reads `<goroot>/src/<import_path>/<file>`: under the
+/// pinned SDK that GOROOT is the staged toolchain tool, so its `src/` must be
+/// staged with it (`support_files`). `unicode/utf8` imports nothing, so this
+/// builds no std archive.
+#[tokio::test]
+async fn lint_facts_of_std_read_the_pinned_sdks_sources() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_hermetic_tree_govet(common::fixture("with_dep")?)?;
+
+    let result = ws
+        .run("//@heph/go/std/unicode/utf8:_lint-facts@v=host,vp=\"\"")
+        .await?;
+    let paths = common::artifact_paths(&result);
+    assert!(
+        paths.iter().any(|p| p.ends_with("lint.facts")),
+        "the std package's facts come from the SDK's sources, got {paths:?}"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `format` reads its sources through an fs glob (`format_sources_pattern`).
 // These run the tree's heph-govet: no download, and the driver and the tool
