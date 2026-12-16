@@ -855,6 +855,96 @@ async fn lint_facts_are_cache_hits_across_a_config_edit() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Facts are an input of every importer's key, so the same package must give
+/// the same `lint.facts` bytes wherever its sandbox is: two workspaces, each
+/// cold, agree on every std, third-party and first-party facts file. Neither
+/// the sandbox path, the GOROOT nor any map's iteration order may reach them.
+#[tokio::test]
+async fn lint_facts_bytes_do_not_depend_on_the_sandbox() -> anyhow::Result<()> {
+    require_go!();
+    let workspace = || -> anyhow::Result<htestkit::Workspace> {
+        let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+        ws.write_file(
+            "go.mod",
+            "module example.com/with_dep\n\ngo 1.21\n\nrequire github.com/pkg/errors v0.9.1\n",
+        );
+        ws.write_file(
+            "go.sum",
+            "github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=\n\
+             github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=\n",
+        );
+        ws.write_file(
+            "lib/lib.go",
+            "package lib\n\nimport (\n\t\"fmt\"\n\n\t\"github.com/pkg/errors\"\n)\n\n\
+             func Greet(name string) string {\n\treturn fmt.Sprintf(\"hello, %s\", name)\n}\n\n\
+             func Fail() error {\n\treturn errors.New(\"x\")\n}\n",
+        );
+        Ok(ws)
+    };
+    let (a, b) = (workspace()?, workspace()?);
+    let target = "//cmd:_lint-analyze@v=host";
+    let facts = lint_facts_outcomes(&cache_outcomes(&a, target).await?);
+    cache_outcomes(&b, target).await?;
+    assert!(
+        facts
+            .iter()
+            .any(|(f, _)| f.contains("github.com/pkg/errors")),
+        "the third-party module has a `_lint-facts`: {facts:#?}"
+    );
+
+    // The host GOROOT is the same in both workspaces, so equality alone would
+    // not catch it: it must be absent.
+    let goroot = std::process::Command::new("go")
+        .args(["env", "GOROOT"])
+        .output()?
+        .stdout;
+    let goroot = String::from_utf8(goroot)?.trim().to_string();
+    let home = a.engine.home.to_string_lossy().into_owned();
+    let mut differ = Vec::new();
+    let mut absolute = Vec::new();
+    for addr in facts
+        .iter()
+        .map(|(f, _)| f.as_str())
+        .chain(["//lib:_lint-analyze@v=host"])
+    {
+        let in_a = facts_bytes(&*a.run(addr).await?);
+        let in_b = facts_bytes(&*b.run(addr).await?);
+        if in_a != in_b {
+            differ.push(addr);
+        }
+        let contains = |needle: &str| in_a.windows(needle.len()).any(|w| w == needle.as_bytes());
+        if contains(&goroot) || contains(&home) {
+            absolute.push(addr);
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "facts differ between sandboxes: {differ:#?}"
+    );
+    assert!(
+        absolute.is_empty(),
+        "facts name {goroot} or {home}: {absolute:#?}"
+    );
+    Ok(())
+}
+
+/// The bytes of the `lint.facts` a result holds.
+fn facts_bytes(result: &heph::engine::EResult) -> Vec<u8> {
+    use heph::hartifactcontent::WalkEntryKind;
+    let mut out = Vec::new();
+    for artifact in &result.artifacts {
+        for entry in artifact.walk().expect("walk artifacts") {
+            let entry = entry.expect("artifact entry");
+            if let (true, WalkEntryKind::File { mut data, .. }) =
+                (entry.path.ends_with("lint.facts"), entry.kind)
+            {
+                std::io::Read::read_to_end(&mut data, &mut out).expect("read facts");
+            }
+        }
+    }
+    out
+}
+
 /// A std `_lint-facts` reads `<goroot>/src/<import_path>/<file>`: under the
 /// pinned SDK that GOROOT is the staged toolchain tool, so its `src/` must be
 /// staged with it (`support_files`). `unicode/utf8` imports nothing, so this
