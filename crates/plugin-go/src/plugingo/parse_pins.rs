@@ -17,6 +17,7 @@ use super::driver_download::GoDownloadDriver;
 use super::driver_format::GoFormatDriver;
 use super::driver_golist::GoGolistDriver;
 use super::driver_lint::{GoLintDriver, GoLintFixDriver, GoLintGateDriver};
+use super::driver_lint_facts::GoLintFactsDriver;
 use super::driver_testmain::GoTestmainDriver;
 use super::toolchain::{GoToolchainDriver, HostPlatform};
 use hcore::htvalue::Value;
@@ -231,6 +232,46 @@ async fn lint() {
             17711523505509082636,
             1760905735178133697,
             11873931889542068434
+        )
+    );
+}
+
+/// A standard package's facts: the flavor that stages the toolchain.
+#[tokio::test]
+async fn lint_facts() {
+    let spec = spec(
+        "go_lint_facts",
+        &[
+            ("import_path", s("net/http")),
+            ("goos", s("linux")),
+            ("goarch", s("amd64")),
+            ("go_version", s("1.26.4")),
+            ("std_files", list(&["server.go", "client.go"])),
+            (
+                "import_paths",
+                list(&["io", "vendor/golang.org/x/net/http/httpguts"]),
+            ),
+            (
+                "deps",
+                groups(&[
+                    ("govet_tool", &["//@heph/go/govet:govet"]),
+                    ("lib_io", &["//@heph/go/std/io:build_lib"]),
+                    ("facts_io", &["//@heph/go/std/io:_lint-facts|facts"]),
+                ]),
+            ),
+            ("out", groups(&[("facts", &["lint.facts"])])),
+        ],
+    );
+    let driver = GoLintFactsDriver::new()
+        .with_default_runner(Some(RUNNER.to_string()))
+        .with_host(HOST);
+    assert_eq!(
+        pin(&driver, spec).await,
+        golden(
+            "48a8afb73e2e5ae6",
+            14913946007228788746,
+            13400901634279069699,
+            2915400158203626602
         )
     );
 }

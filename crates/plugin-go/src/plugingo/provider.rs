@@ -1021,6 +1021,7 @@ pub(crate) const RUNNER_AWARE_DRIVERS: &[&str] = &[
     "go.link",
     "go.download",
     "go.lint",
+    crate::plugingo::driver_lint_facts::DRIVER_LINT_FACTS,
     "go.format",
     "go.format_check",
 ];
@@ -1503,7 +1504,12 @@ const SPECIAL_TARGET_NAMES: &[&str] = &["_golist", "_go_mod", "download"];
 
 /// Non-test first-party/thirdparty target names this provider owns and resolves
 /// through `_golist` (see the `match addr.name` arms in `handle_get`).
-const GOLIST_TARGET_NAMES: &[&str] = &["build_lib", "build", "_lint-analyze"];
+const GOLIST_TARGET_NAMES: &[&str] = &[
+    "build_lib",
+    "build",
+    "_lint-analyze",
+    crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET,
+];
 
 /// Target names this provider owns that are **variant-free**: they carry no `@v`
 /// / `@vp` and are handled before variant resolution.
@@ -2153,6 +2159,9 @@ pub(crate) const PROBE_CONSUMER_DRIVERS: &[&str] = &[
     listed::DRIVER_COMPILE,
     listed::DRIVER_LINK,
     thirdparty::DRIVER_DOWNLOAD,
+    // A standard package's facts read its sources from the GOROOT; every
+    // other `_lint-facts` has no `go_version` and stages no toolchain.
+    crate::plugingo::driver_lint_facts::DRIVER_LINT_FACTS,
 ];
 
 /// Point a managed Go spec at its toolchain's probe (D27, D29):
@@ -2171,6 +2180,10 @@ fn apply_toolchain_probe(spec: &mut hplugin::provider::TargetSpec) -> anyhow::Re
         return Ok(());
     }
     let gotool = match spec.config.get("go_version") {
+        // A non-standard package's facts stage no toolchain.
+        None if spec.driver == crate::plugingo::driver_lint_facts::DRIVER_LINT_FACTS => {
+            return Ok(());
+        }
         Some(Value::String(v)) => v.as_str(),
         other => anyhow::bail!(
             "go provider: {} spec {} has no string `go_version` ({other:?})",
@@ -2623,6 +2636,17 @@ impl ProviderInner {
                 .map_err(GetError::Other);
         }
 
+        // A standard package's facts (D12): needs its `_golist` for the file
+        // names and imports, so it is resolved here rather than in the sync
+        // `get_stdlib`.
+        if let GoPackageKind::Stdlib { import_path } = &*kind
+            && addr.name == crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET
+        {
+            return self
+                .get_stdlib_lint_facts(&req, addr, import_path, &factors, &vref)
+                .await;
+        }
+
         // Stdlib — no go list needed for other targets
         if let GoPackageKind::Stdlib { import_path } = &*kind {
             return self.get_stdlib(addr.clone(), import_path, &factors, &vref);
@@ -2761,6 +2785,81 @@ impl ProviderInner {
                 };
                 Ok(GetResponse::new(spec))
             }
+            // The facts of a package nobody lints (D12): a third-party package,
+            // or a first-party one in a module with no golangci config (a linted
+            // module's `_lint-analyze` carries its facts). The plain unit only:
+            // importers compile against `build_lib`. No config input (A15).
+            crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET => {
+                if pkg.go_files.is_empty() {
+                    return Err(GetError::NotFound);
+                }
+                let (module_path, lang_version, run_go) = match &*kind {
+                    GoPackageKind::FirstParty { module_path, .. } => {
+                        if self.golangci_config_addr(&module_root).is_some() {
+                            return Err(GetError::NotFound);
+                        }
+                        // As `_lint-analyze` would type-check it, were it linted.
+                        let go_mod = self.load_go_mod(&module_root).map_err(GetError::Other)?;
+                        let lang = go_mod.go_version.clone().unwrap_or_else(|| {
+                            crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION.to_string()
+                        });
+                        (module_path.as_str(), lang, go_mod.toolchain.clone())
+                    }
+                    // golangci-lint type-checks a dependency at its module's
+                    // `go` directive (go/packages' `Module.GoVersion`), and the
+                    // inline analyzer records it as the callee's version. A
+                    // module without one: the toolchain's own, as there.
+                    GoPackageKind::ThirdParty { module, .. } => (
+                        module.as_str(),
+                        pkg.module
+                            .as_ref()
+                            .and_then(|m| m.go_version.clone())
+                            .unwrap_or_default(),
+                        None,
+                    ),
+                    GoPackageKind::Stdlib { .. } => return Err(GetError::NotFound),
+                };
+                let transitive = Arc::clone(&self)
+                    .collect_direct_libs(
+                        Arc::clone(&req.executor),
+                        &pkg.imports,
+                        &[],
+                        &vref,
+                        &module_root,
+                    )
+                    .await
+                    .map_err(GetError::Other)?;
+                let cgo_on = crate::plugingo::factors::cgo_required(&factors.goos, factors.race);
+                let facts_libs: Vec<(String, Addr)> = transitive
+                    .libs
+                    .iter()
+                    .filter_map(|(ip, dep)| {
+                        self.lint_facts_addr(dep, cgo_on).map(|a| (ip.clone(), a))
+                    })
+                    .collect();
+                let pkg_addrs = self
+                    .read_golist_package_addrs(Arc::clone(&req.executor), &golist_addr)
+                    .await
+                    .map_err(GetError::Other)?;
+                let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
+                let spec = crate::plugingo::driver_lint_facts::build_spec(
+                    crate::plugingo::driver_lint_facts::LintFactsParams {
+                        addr: addr.clone(),
+                        import_path: &import_path,
+                        module_path,
+                        factors: &factors,
+                        lang_version: &lang_version,
+                        run_go: run_go.as_deref(),
+                        libs: &transitive.libs,
+                        facts_libs: &facts_libs,
+                        sources: crate::plugingo::driver_lint_facts::FactsSources::Files(
+                            &pkg_addrs.go_files,
+                        ),
+                        govet_addr: &govet_addr,
+                    },
+                );
+                Ok(GetResponse::new(spec))
+            }
             // Analyze unit: runs heph-govet, produces `lint.facts` (consumed by
             // dependents) + `lint-report.json` (consumed by the gate).
             //
@@ -2829,44 +2928,12 @@ impl ProviderInner {
                     }
                 };
 
-                // One facts dep per first-party transitive lib: the analyze target
-                // of the unit its archive compiles (same package + factors), which
-                // produces the `lint.facts` this package consumes for
-                // interprocedural analysis. That is the plain unit, except for P
-                // itself in an external test package of a package with in-package
-                // tests, whose archive is the test lib.
-                //
-                // A dep is only linted if ITS module opts in with a golangci
-                // config, so a dep in a config-less module has no `_lint-analyze` target.
-                // Skip those (they degrade to no-facts, like stdlib) rather than
-                // wiring a dependency that would resolve to NotFound and break the
-                // importer's lint — the same module-root gate the dep's own `_lint-analyze`
-                // arm applies.
+                // One facts dep per direct lib (D12): see `lint_facts_addr`.
+                let cgo_on = crate::plugingo::factors::cgo_required(&factors.goos, factors.race);
                 let facts_libs: Vec<(String, Addr)> = libs
                     .iter()
-                    .filter(|(_, dep)| {
-                        is_firstparty_pkg(dep.package.as_str())
-                            && self
-                                .pkgs
-                                .find_go_mod(&self.workspace_root.join(dep.package.as_str()))
-                                .is_some_and(|(dep_module_root, _)| {
-                                    self.golangci_config_addr(&dep_module_root).is_some()
-                                })
-                    })
-                    .map(|(ip, dep)| {
-                        let unit = if dep.name == "build_test_lib" {
-                            LintVariant::Test
-                        } else {
-                            LintVariant::Plain
-                        };
-                        (
-                            ip.clone(),
-                            Addr::new(
-                                dep.package.clone(),
-                                unit.analyze_target_name().to_string(),
-                                dep.args.clone(),
-                            ),
-                        )
+                    .filter_map(|(ip, dep)| {
+                        self.lint_facts_addr(dep, cgo_on).map(|a| (ip.clone(), a))
                     })
                     .collect();
 
@@ -3542,6 +3609,71 @@ impl ProviderInner {
         }
     }
 
+    /// `_lint-facts` of a standard package (D12): sources from the toolchain's
+    /// GOROOT, imports from the std `_golist`, each import's facts from its own
+    /// `_lint-facts`. None under cgo: see [`Self::lint_facts_addr`].
+    async fn get_stdlib_lint_facts(
+        &self,
+        req: &GetRequest,
+        addr: &Addr,
+        import_path: &str,
+        factors: &Factors,
+        vref: &VariantRef,
+    ) -> Result<GetResponse, GetError> {
+        if crate::plugingo::factors::cgo_required(&factors.goos, factors.race) {
+            return Err(GetError::NotFound);
+        }
+        let golist_addr = self.make_addr_with_name(&addr.package, "_golist", &vref.listing());
+        let pkg = match self
+            .read_golist_package(Arc::clone(&req.executor), &golist_addr)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) if downcast_chain_ref::<NoGoFilesError>(&e).is_some() => {
+                return Err(GetError::NotFound);
+            }
+            Err(e) => return Err(GetError::Other(e)),
+        };
+        if pkg.go_files.is_empty() {
+            return Err(GetError::NotFound);
+        }
+        let mut imports: Vec<&str> = pkg
+            .imports
+            .iter()
+            .map(String::as_str)
+            .filter(|i| *i != "unsafe" && *i != "C")
+            .collect();
+        imports.sort_unstable();
+        imports.dedup();
+        let libs: Vec<(String, Addr)> = imports
+            .iter()
+            .map(|ip| (ip.to_string(), encode_stdlib(ip, vref)))
+            .collect();
+        let facts_libs: Vec<(String, Addr)> = libs
+            .iter()
+            .filter_map(|(ip, dep)| self.lint_facts_addr(dep, false).map(|a| (ip.clone(), a)))
+            .collect();
+        let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
+        let spec = crate::plugingo::driver_lint_facts::build_spec(
+            crate::plugingo::driver_lint_facts::LintFactsParams {
+                addr: addr.clone(),
+                import_path,
+                module_path: "",
+                factors,
+                lang_version: "",
+                run_go: None,
+                libs: &libs,
+                facts_libs: &facts_libs,
+                sources: crate::plugingo::driver_lint_facts::FactsSources::Std {
+                    go_version: &self.go_version,
+                    files: &pkg.go_files,
+                },
+                govet_addr: &govet_addr,
+            },
+        );
+        Ok(GetResponse::new(spec))
+    }
+
     /// Read and parse the single package from a `_golist` target's output artifact.
     async fn read_golist_package(
         &self,
@@ -3986,6 +4118,54 @@ impl ProviderInner {
             Some(&config_addr),
         );
         Ok(GetResponse::new(spec))
+    }
+
+    /// The target whose `lint.facts` an analysis unit reads for the import
+    /// whose archive is `dep` (a `build_lib`/`build_test_lib` addr), with the
+    /// same args (D12):
+    ///
+    /// - a first-party package in a module with a golangci config: its analyze
+    ///   unit, the one its archive compiles (the test unit for a test lib);
+    /// - any other package: its `_lint-facts`, the fixed producer set under the
+    ///   default config. The importer's config is not an input of it (A15), so
+    ///   a config edit does not move any `_lint-facts` key.
+    ///
+    /// None for a first-party test lib in a config-less module (only an xtest
+    /// of a test-only package imports one), and for a standard package under
+    /// cgo: a cgo standard package does not type-check from its `GoFiles`, so
+    /// the importer keeps the types-only stand-in for it.
+    fn lint_facts_addr(&self, dep: &Addr, cgo_on: bool) -> Option<Addr> {
+        use crate::plugingo::driver_lint::LintVariant;
+        use crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET;
+        let with_name = |name: &str| {
+            Some(Addr::new(
+                dep.package.clone(),
+                name.to_string(),
+                dep.args.clone(),
+            ))
+        };
+        let pkg = dep.package.as_str();
+        if pkg.starts_with("@heph/go/std/") {
+            return if cgo_on {
+                None
+            } else {
+                with_name(LINT_FACTS_TARGET)
+            };
+        }
+        let linted = is_firstparty_pkg(pkg)
+            && self
+                .pkgs
+                .find_go_mod(&self.workspace_root.join(pkg))
+                .is_some_and(|(dep_module_root, _)| {
+                    self.golangci_config_addr(&dep_module_root).is_some()
+                });
+        let test_lib = dep.name == "build_test_lib";
+        match (linted, test_lib) {
+            (true, true) => with_name(LintVariant::Test.analyze_target_name()),
+            (true, false) => with_name(LintVariant::Plain.analyze_target_name()),
+            (false, true) => None,
+            (false, false) => with_name(LINT_FACTS_TARGET),
+        }
     }
 
     /// The addr of the module's golangci-lint config, if the module root (the
@@ -5904,6 +6084,205 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
+    /// The `facts_<ip>` dep of a spec, without its `|facts` selector.
+    fn facts_dep(spec: &hplugin::provider::TargetSpec, import_path: &str) -> Option<String> {
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("expected deps map");
+        };
+        let group = crate::plugingo::driver_lint::import_path_to_facts_group(import_path);
+        match deps.get(&group)? {
+            Value::List(items) => match items.as_slice() {
+                [Value::String(s)] => Some(
+                    s.strip_suffix("|facts")
+                        .unwrap_or_else(|| panic!("{group} must select |facts: {s}"))
+                        .to_string(),
+                ),
+                other => panic!("{group}: one dep expected, got {other:?}"),
+            },
+            other => panic!("{group} must be a list, got {other:?}"),
+        }
+    }
+
+    /// D12: an analyzed package reads facts for its std imports too, from
+    /// `_lint-facts` (same args as the archive); a std `_lint-facts` reads its
+    /// own imports' the same way, has no labels, no config and no report, and
+    /// names its toolchain and the `_golist` file names.
+    #[tokio::test]
+    async fn test_lint_facts_wiring_for_std_imports() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+
+        let analyze = provider_get(&p, make_addr("cmd", "_lint-analyze"))
+            .await
+            .unwrap()
+            .target_spec;
+        let fmt_facts = facts_dep(&analyze, "fmt").expect("cmd reads fmt's facts");
+        let lib_build = analyze
+            .config
+            .get("deps")
+            .and_then(|d| match d {
+                Value::Map(m) => {
+                    m.get(&crate::plugingo::addr_util::import_path_to_dep_group("fmt"))
+                }
+                _ => None,
+            })
+            .cloned();
+        let Some(Value::List(lib_build)) = lib_build else {
+            panic!("lib_fmt group");
+        };
+        let Value::String(lib_build) = &lib_build[0] else {
+            panic!("lib_fmt string");
+        };
+        assert_eq!(
+            fmt_facts,
+            lib_build.replace(":build_lib", ":_lint-facts"),
+            "fmt's facts come from its `_lint-facts`, at the archive's args"
+        );
+
+        let fmt_addr = hmodel::htaddr::parse_addr(&fmt_facts).unwrap();
+        let spec = provider_get(&p, fmt_addr).await.unwrap().target_spec;
+        assert_eq!(spec.driver, "go.lint_facts");
+        assert!(spec.labels.is_empty(), "reached only as a dep");
+        assert!(!spec.config.contains_key("lang_version"));
+        assert!(matches!(spec.config.get("go_version"), Some(Value::String(v)) if !v.is_empty()));
+        assert!(matches!(spec.config.get("std_files"), Some(Value::List(f))
+            if f.iter().any(|f| matches!(f, Value::String(f) if f == "print.go"))));
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("deps map");
+        };
+        assert!(!deps.contains_key("config"), "no config input (A15)");
+        assert!(!deps.contains_key(""), "std sources come from the GOROOT");
+        // fmt imports io (and its facts) and never `unsafe`'s.
+        assert!(
+            facts_dep(&spec, "io").is_some_and(|a| a.contains("@heph/go/std/io:_lint-facts")),
+            "{deps:?}"
+        );
+        assert!(facts_dep(&spec, "unsafe").is_none());
+        let Some(Value::Map(out)) = spec.config.get("out") else {
+            panic!("out map");
+        };
+        assert_eq!(out.keys().collect::<Vec<_>>(), vec!["facts"]);
+    }
+
+    /// A15: `_lint-facts` does not depend on the config — the same spec under
+    /// two different `.golangci.yml`s, while `_lint-analyze` moves.
+    #[tokio::test]
+    async fn test_lint_facts_spec_ignores_the_config() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        let get = |yml: &'static str| {
+            let root = sandbox.path().to_path_buf();
+            async move {
+                std::fs::write(root.join(".golangci.yml"), yml).unwrap();
+                let p = provider_with_govet(root, GOVET_SOURCE_ADDR);
+                let analyze = provider_get(&p, make_addr("cmd", "_lint-analyze"))
+                    .await
+                    .unwrap()
+                    .target_spec;
+                let fmt = hmodel::htaddr::parse_addr(&facts_dep(&analyze, "fmt").unwrap()).unwrap();
+                provider_get(&p, fmt).await.unwrap().target_spec
+            }
+        };
+        let a = get("linters:\n  default: standard\n").await;
+        let b = get("linters:\n  default: all\n").await;
+        assert_eq!(a.config, b.config);
+        assert_eq!(a.addr, b.addr);
+    }
+
+    /// An unlinted first-party package (its module has no config) has a
+    /// `_lint-facts`, type-checked at the module's `go` directive; in a linted
+    /// module it has none (its `_lint-analyze` carries the facts).
+    #[tokio::test]
+    async fn test_lint_facts_first_party_only_without_config() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let spec = provider_get(&p, make_addr("lib", "_lint-facts"))
+            .await
+            .unwrap()
+            .target_spec;
+        assert_eq!(spec.driver, "go.lint_facts");
+        assert!(
+            !spec.config.contains_key("go_version"),
+            "no toolchain staged"
+        );
+        assert!(matches!(spec.config.get("lang_version"), Some(Value::String(v)) if !v.is_empty()));
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("deps map");
+        };
+        assert!(deps.contains_key(""), "sources staged as the default group");
+
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        assert!(matches!(
+            provider_get(&p, make_addr("lib", "_lint-facts")).await,
+            Err(GetError::NotFound)
+        ));
+    }
+
+    /// Which target an import's facts come from, by kind of package (D12).
+    #[test]
+    fn test_lint_facts_addr_by_kind() {
+        let sandbox = copy_fixture("with_dep");
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let args = VariantRef::new("host", "").to_args();
+        let lib =
+            |pkg: &str, name: &str| Addr::new(PkgBuf::from(pkg), name.to_string(), args.clone());
+        let name = |a: Option<Addr>| a.map(|a| a.name.clone());
+        let std = lib("@heph/go/std/fmt", "build_lib");
+        assert_eq!(
+            name(p.inner.lint_facts_addr(&std, false)).as_deref(),
+            Some("_lint-facts")
+        );
+        assert_eq!(
+            p.inner.lint_facts_addr(&std, false).unwrap().args,
+            std.args,
+            "same args as the archive"
+        );
+        assert_eq!(
+            name(p.inner.lint_facts_addr(&std, true)),
+            None,
+            "no std facts under cgo"
+        );
+        let tp = lib(
+            "@heph/go/thirdparty/github.com/pkg/errors@v0.9.1",
+            "build_lib",
+        );
+        assert_eq!(
+            name(p.inner.lint_facts_addr(&tp, true)).as_deref(),
+            Some("_lint-facts")
+        );
+        let first = lib("lib", "build_lib");
+        assert_eq!(
+            name(p.inner.lint_facts_addr(&first, false)).as_deref(),
+            Some("_lint-facts")
+        );
+        assert_eq!(
+            name(
+                p.inner
+                    .lint_facts_addr(&lib("lib", "build_test_lib"), false)
+            ),
+            None
+        );
+
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        assert_eq!(
+            name(p.inner.lint_facts_addr(&first, false)).as_deref(),
+            Some("_lint-analyze")
+        );
+        assert_eq!(
+            name(
+                p.inner
+                    .lint_facts_addr(&lib("lib", "build_test_lib"), false)
+            )
+            .as_deref(),
+            Some("_lint-analyze-test")
+        );
+    }
+
     #[tokio::test]
     async fn test_with_dep_lint_driver_and_facts_wiring() {
         require_go!();
@@ -7316,6 +7695,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             make_addr("lib", "build_lib"),
             make_addr("cmd", "build"),
             make_bare_addr("@heph/go/thirdparty/example.com/x@v1.0.0", "download"),
+            // A standard package's facts read its GOROOT sources.
+            make_addr("@heph/go/std/fmt", "_lint-facts"),
         ] {
             let resp = provider_get(&p, addr.clone())
                 .await
