@@ -155,6 +155,7 @@ mod tests {
                 path: "github.com/go-logr/logr".to_string(),
                 version: Some("v1.4.2".to_string()),
                 dir: Some("/home/user/go/pkg/mod/github.com/go-logr/logr@v1.4.2".to_string()),
+                go_version: None,
             }),
             match_: vec![],
             incomplete: false,

@@ -301,6 +301,11 @@ pub struct GoModule {
     pub version: Option<String>,
     #[serde(rename = "Dir")]
     pub dir: Option<String>,
+    /// The module's `go` directive (`1.21`), absent when it has none: the
+    /// language version golangci-lint type-checks a dependency at, so a
+    /// third-party `_lint-facts` does too (D12).
+    #[serde(rename = "GoVersion", default)]
+    pub go_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
