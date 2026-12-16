@@ -40,6 +40,7 @@ import (
 	"golang.org/x/tools/go/analysis/unitchecker"
 	"golang.org/x/tools/go/packages"
 
+	"github.com/golangci/golangci-lint/v2/pkg/goutil"
 	"github.com/golangci/golangci-lint/v2/pkg/result"
 )
 
@@ -257,7 +258,7 @@ func main() {
 
 	// unitchecker reads every direct import's types from its vetx file; give the
 	// imports heph has no facts for (stdlib, unlinted modules) one. See vetx.go.
-	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath); err != nil {
+	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath, ""); err != nil {
 		fatal(err.Error())
 	}
 	os.Args = append([]string{os.Args[0]}, rest...)
@@ -265,9 +266,9 @@ func main() {
 }
 
 // factsOnlyGoVersion is `run.go` for a facts-only run of a package whose cfg
-// carries no GoVersion (the standard library, type-checked at the toolchain's
-// own language version): golangci-lint's own fallback, so the loader never
-// runs `go env`.
+// carries no GoVersion (the standard library, type-checked at heph-govet's
+// own Go version; see runFactsOnly): golangci-lint's own fallback, so the
+// loader never runs `go env`.
 const factsOnlyGoVersion = "go1.22"
 
 // runFactsOnly is the `_lint-facts` run (D12): golangci-lint's default config,
@@ -281,7 +282,16 @@ func runFactsOnly(unit *unitchecker.Config, opts hephOptions, cfgPath string, re
 	if err != nil {
 		fatal(err.Error())
 	}
-	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath); err != nil {
+	// A package with no GoVersion (the standard library) is type-checked at
+	// heph-govet's own Go version, as golangci-lint's loader does for a
+	// package outside any module (goutil.CleanRuntimeVersion). The version is
+	// recorded in facts (the inline analyzer's callee version), so an empty
+	// one would make a std function inlinable into any file.
+	goVersion, err := goutil.CleanRuntimeVersion()
+	if err != nil {
+		fatal(err.Error())
+	}
+	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath, goVersion); err != nil {
 		fatal(err.Error())
 	}
 	os.Args = append([]string{os.Args[0]}, rest...)
