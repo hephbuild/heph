@@ -6060,71 +6060,123 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// D12: an analyzed package reads facts for its std imports too, from
-    /// `_lint-facts` (same args as the archive); a std `_lint-facts` reads its
-    /// own imports' the same way, has no labels, no config and no report, and
-    /// names its toolchain and the `_golist` file names.
+    /// The `std_facts` dep of a spec (`<addr>|facts`) and its
+    /// `std_facts_imports`, or `None` when it reads no std facts.
+    fn std_facts_dep(spec: &hplugin::provider::TargetSpec) -> Option<(String, Vec<String>)> {
+        use crate::plugingo::driver_lint_std_facts::STD_FACTS_GROUP;
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("expected deps map");
+        };
+        let addr = match deps.get(STD_FACTS_GROUP)? {
+            Value::List(items) => match items.as_slice() {
+                [Value::String(s)] => s.clone(),
+                other => panic!("{STD_FACTS_GROUP}: one dep expected, got {other:?}"),
+            },
+            other => panic!("{STD_FACTS_GROUP} must be a list, got {other:?}"),
+        };
+        let imports = match spec.config.get("std_facts_imports") {
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => panic!("std_facts_imports entry {other:?}"),
+                })
+                .collect(),
+            other => panic!("std_facts_imports must be a list beside the dep, got {other:?}"),
+        };
+        Some((addr, imports))
+    }
+
+    /// D12 (one std facts target): an analyzed package, and an unlinted
+    /// package's `_lint-facts`, read every std import's facts from ONE
+    /// `@heph/go/std:_lint-facts` dep (its `facts` output, at the archive's
+    /// args) plus the hashed list of std imports; no per-package std
+    /// `_lint-facts` exists, and the std target is a `go.lint_std_facts` with no
+    /// labels and only the govet tool as a dep.
     #[tokio::test]
     async fn test_lint_facts_wiring_for_std_imports() {
         require_go!();
         let sandbox = copy_fixture("with_dep");
+        let std_addr = crate::plugingo::driver_lint_std_facts::std_facts_addr(
+            VariantRef::new("host", "").to_args(),
+        );
+        let want_dep = format!("{}|facts", std_addr.format());
+
+        // An unlinted first-party package's `_lint-facts` (lib imports fmt).
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let lib_facts = provider_get(&p, make_addr("lib", "_lint-facts"))
+            .await
+            .unwrap()
+            .target_spec;
+        assert_eq!(
+            std_facts_dep(&lib_facts),
+            Some((want_dep.clone(), vec!["fmt".to_string()]))
+        );
+        assert!(facts_dep(&lib_facts, "fmt").is_none(), "no per-import std dep");
+
         enable_golangci(sandbox.path());
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
-
         let analyze = provider_get(&p, make_addr("cmd", "_lint-analyze"))
             .await
             .unwrap()
             .target_spec;
-        let fmt_facts = facts_dep(&analyze, "fmt").expect("cmd reads fmt's facts");
-        let lib_build = analyze
-            .config
-            .get("deps")
-            .and_then(|d| match d {
-                Value::Map(m) => {
-                    m.get(&crate::plugingo::addr_util::import_path_to_dep_group("fmt"))
-                }
-                _ => None,
-            })
-            .cloned();
-        let Some(Value::List(lib_build)) = lib_build else {
-            panic!("lib_fmt group");
+        let (dep, imports) = std_facts_dep(&analyze).expect("cmd reads std facts");
+        assert_eq!(dep, want_dep);
+        assert_eq!(imports, vec!["fmt".to_string()]);
+        assert!(facts_dep(&analyze, "fmt").is_none(), "no per-import std dep");
+        // The analyze unit still compiles against fmt's archive.
+        let Some(Value::Map(deps)) = analyze.config.get("deps") else {
+            panic!("deps map");
         };
-        let Value::String(lib_build) = &lib_build[0] else {
-            panic!("lib_fmt string");
-        };
-        assert_eq!(
-            fmt_facts,
-            lib_build.replace(":build_lib", ":_lint-facts"),
-            "fmt's facts come from its `_lint-facts`, at the archive's args"
+        assert!(
+            deps.contains_key(&crate::plugingo::addr_util::import_path_to_dep_group("fmt")),
+            "{deps:?}"
         );
 
-        let fmt_addr = hmodel::htaddr::parse_addr(&fmt_facts).unwrap();
-        let spec = provider_get(&p, fmt_addr).await.unwrap().target_spec;
-        assert_eq!(spec.driver, "go.lint_facts");
+        // Per-package std `_lint-facts` are gone.
+        assert!(matches!(
+            provider_get(&p, make_addr("@heph/go/std/fmt", "_lint-facts")).await,
+            Err(GetError::NotFound)
+        ));
+
+        let spec = provider_get(&p, std_addr).await.unwrap().target_spec;
+        assert_eq!(spec.driver, "go.lint_std_facts");
         assert!(spec.labels.is_empty(), "reached only as a dep");
-        assert!(!spec.config.contains_key("lang_version"));
         assert!(matches!(spec.config.get("go_version"), Some(Value::String(v)) if !v.is_empty()));
-        assert!(matches!(spec.config.get("std_files"), Some(Value::List(f))
-            if f.iter().any(|f| matches!(f, Value::String(f) if f == "print.go"))));
+        assert!(!spec.config.contains_key("race"));
         let Some(Value::Map(deps)) = spec.config.get("deps") else {
             panic!("deps map");
         };
-        assert!(!deps.contains_key("config"), "no config input (A15)");
-        assert!(!deps.contains_key(""), "std sources come from the GOROOT");
-        // fmt imports io (and its facts) and never `unsafe`'s.
-        assert!(
-            facts_dep(&spec, "io").is_some_and(|a| a.contains("@heph/go/std/io:_lint-facts")),
-            "{deps:?}"
+        assert_eq!(
+            deps.keys().collect::<Vec<_>>(),
+            vec!["govet_tool"],
+            "no config, no sources, no per-package deps (A15)"
         );
-        assert!(facts_dep(&spec, "unsafe").is_none());
-        let Some(Value::Map(out)) = spec.config.get("out") else {
-            panic!("out map");
-        };
-        assert_eq!(out.keys().collect::<Vec<_>>(), vec!["facts"]);
+
+        // Race: a std facts target exists only where race needs no cgo
+        // (darwin); elsewhere none, and the analyze unit wires none.
+        let race_args = VariantRef::new("host", "").with_race(true).to_args();
+        let race_std = crate::plugingo::driver_lint_std_facts::std_facts_addr(race_args.clone());
+        let host_goos = crate::plugingo::toolchain::HostPlatform::current().goos;
+        let race_got = provider_get(&p, race_std).await;
+        if crate::plugingo::factors::cgo_required(host_goos, true) {
+            assert!(matches!(race_got, Err(GetError::NotFound)));
+            let race_analyze = provider_get(
+                &p,
+                Addr::new(PkgBuf::from("cmd"), "_lint-analyze".to_string(), race_args),
+            )
+            .await
+            .unwrap()
+            .target_spec;
+            assert!(std_facts_dep(&race_analyze).is_none());
+        } else {
+            let spec = race_got.unwrap().target_spec;
+            assert!(matches!(spec.config.get("race"), Some(Value::Bool(true))));
+        }
     }
 
-    /// A15: `_lint-facts` does not depend on the config — the same spec under
-    /// two different `.golangci.yml`s, while `_lint-analyze` moves.
+    /// A15: the std `_lint-facts` does not depend on the config — the same spec
+    /// under two different `.golangci.yml`s, while `_lint-analyze` moves.
     #[tokio::test]
     async fn test_lint_facts_spec_ignores_the_config() {
         require_go!();
@@ -6138,8 +6190,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                     .await
                     .unwrap()
                     .target_spec;
-                let fmt = hmodel::htaddr::parse_addr(&facts_dep(&analyze, "fmt").unwrap()).unwrap();
-                provider_get(&p, fmt).await.unwrap().target_spec
+                let (std, _) = std_facts_dep(&analyze).unwrap();
+                let std = hmodel::htaddr::parse_addr(std.strip_suffix("|facts").unwrap()).unwrap();
+                provider_get(&p, std).await.unwrap().target_spec
             }
         };
         let a = get("linters:\n  default: standard\n").await;
@@ -6190,13 +6243,13 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let name = |a: Option<Addr>| a.map(|a| a.name.clone());
         let std = lib("@heph/go/std/fmt", "build_lib");
         assert_eq!(
-            name(p.inner.lint_facts_addr(&std, false)).as_deref(),
-            Some("_lint-facts")
-        );
-        assert_eq!(
-            p.inner.lint_facts_addr(&std, false).unwrap().args,
-            std.args,
-            "same args as the archive"
+            p.inner.lint_facts_addr(&std, false),
+            Some(Addr::new(
+                PkgBuf::from(crate::plugingo::target_std::STD_PKG),
+                "_lint-facts".to_string(),
+                std.args.clone()
+            )),
+            "every std package: the one std facts target, at the archive's args"
         );
         assert_eq!(
             name(p.inner.lint_facts_addr(&std, true)),
@@ -7653,8 +7706,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             make_addr("lib", "build_lib"),
             make_addr("cmd", "build"),
             make_bare_addr("@heph/go/thirdparty/example.com/x@v1.0.0", "download"),
-            // A standard package's facts read its GOROOT sources.
-            make_addr("@heph/go/std/fmt", "_lint-facts"),
+            // The standard library's facts read the GOROOT's sources.
+            make_addr(crate::plugingo::target_std::STD_PKG, "_lint-facts"),
         ] {
             let resp = provider_get(&p, addr.clone())
                 .await
