@@ -1,33 +1,27 @@
 //! `go.lint_facts` — the facts of a package nobody lints (D12, A15).
 //!
 //! A linted package's `_lint-analyze` target writes its facts for its
-//! importers. Everything else an analyzed package imports — the standard
-//! library, third-party modules, first-party packages in a module with no
-//! golangci config — gets a `_lint-facts` target of this driver instead: the
-//! same heph-govet, in facts-only mode (`-heph-facts-only=1`), running the
-//! fixed fact-producer set under golangci-lint's default config. It writes
-//! `lint.facts` and nothing else: no report, no labels, and no config input.
+//! importers. Everything else an analyzed package imports — third-party
+//! modules, first-party packages in a module with no golangci config — gets a
+//! `_lint-facts` target of this driver instead: the same heph-govet, in
+//! facts-only mode (`-heph-facts-only=1`), running the fixed fact-producer
+//! set under golangci-lint's default config. It writes `lint.facts` and
+//! nothing else: no report, no labels, and no config input. The standard
+//! library's facts come from one `go.lint_std_facts` target per variant
+//! instead (`driver_lint_std_facts`).
 //!
 //! The config is not an input **by construction**: the spec has no `config`
 //! field and no `report` output, so a `.golangci.yml` edit cannot move a
 //! `_lint-facts` key (A15). That is why this is its own driver rather than a
-//! mode of `go.lint`, whose `go_version` is also the *language* version while
-//! the probe machinery reads `go_version` as the toolchain selector.
+//! mode of `go.lint`.
 //!
-//! Sources:
-//!
-//! - std: the files live in the toolchain's GOROOT, not the workspace. The
-//!   spec names the toolchain (`go_version`, plus `toolchain_probe` for a
-//!   launcher) and the file names (`std_files`, from the std `_golist`); the
-//!   run reads `<goroot>/src/<import_path>/<file>`. The toolchain is a hashed
-//!   tool input, so its content keys the target.
-//! - everything else: the `.go` files staged as the default dep group, as
-//!   `go.lint` does.
+//! Sources: the `.go` files staged as the default dep group, as `go.lint`
+//! does.
 
-use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
+use crate::plugingo::deps::{DepGroups, dep_inputs};
 use crate::plugingo::driver_lint::{
-    GOVET_TOOL_GROUP, LINT_FACTS, UnitImports, UnitcheckerConfig, exec_govet, single_staged_path,
-    unit_imports,
+    GOVET_TOOL_GROUP, LINT_FACTS, UnitImports, UnitcheckerConfig, exec_govet, hash_sorted,
+    single_staged_path, unit_dep_shape, unit_imports,
 };
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
 use crate::plugingo::tool_log::{ToolLog, echo_failure};
@@ -38,8 +32,8 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hplugin::driver::targetdef::path::CodegenMode;
 use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
-    ParseRequest, ParseResponse, TargetAddr,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
+    ParseResponse, TargetAddr,
 };
 use hplugin::htspec::Spec;
 use std::collections::{BTreeMap, HashMap};
@@ -50,32 +44,21 @@ use std::sync::Arc;
 /// The driver's registered name.
 pub(crate) const DRIVER_LINT_FACTS: &str = "go.lint_facts";
 
-/// The target every unlinted package's facts come from.
+/// The target every unlinted package's facts come from (and, at the bare std
+/// package, the standard library's: see `driver_lint_std_facts`).
 pub(crate) const LINT_FACTS_TARGET: &str = "_lint-facts";
 
 pub struct GoLintFactsDriver {
     /// Default exec runner for heph-govet, from the plugin's `runner:` option.
     /// See [`crate::plugingo::runner`].
     default_runner: Option<String>,
-    /// The platform the pinned SDK runs on (its address's `os`/`arch`).
-    host: crate::plugingo::toolchain::HostPlatform,
 }
 
 impl GoLintFactsDriver {
     pub fn new() -> Self {
         Self {
             default_runner: None,
-            host: crate::plugingo::toolchain::HostPlatform::current(),
         }
-    }
-
-    /// Parse as though running on `host`, so a pinned def hash holds on any
-    /// machine.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_host(mut self, host: crate::plugingo::toolchain::HostPlatform) -> Self {
-        self.host = host;
-        self
     }
 
     /// Set the driver-wide default runner (the plugin's `runner:` option).
@@ -119,19 +102,14 @@ struct GoLintFactsSpec {
     goexperiment: Vec<String>,
     /// `CGO_ENABLED` for these coordinates (see `factors::cgo_required`).
     cgo_enabled: bool,
-    /// Path of the package's module (cfg `ModulePath`). Empty for std.
+    /// Path of the package's module (cfg `ModulePath`).
     module_path: String,
     /// Import paths of the direct imports, each mapping to a `lib_*` dep group
     /// and, when it has facts, a `facts_*` one.
     import_paths: Vec<String>,
-    /// Std only: the Go toolchain selector (a version, `host`, or a target
-    /// address) whose GOROOT holds the sources.
-    go_version: String,
-    /// Std only: a launcher toolchain's probe record (D27).
-    #[spec(ty = hcore::htvalue::signature::ParamType::String)]
-    toolchain_probe: Option<Deferred<String>>,
-    /// Std only: the package's `.go` file names, in `<goroot>/src/<import_path>`.
-    std_files: Vec<String>,
+    /// The standard imports whose facts come from the std facts target (the
+    /// `std_facts` dep group).
+    std_facts_imports: Vec<String>,
     /// Dependencies, grouped by name → list of target addresses.
     deps: HashMap<String, Vec<String>>,
     /// Declared outputs, grouped by name → list of output paths.
@@ -140,17 +118,6 @@ struct GoLintFactsSpec {
     runner: String,
     /// Resource reservation. Never hashed.
     resources: hplugin::driver::Resources,
-}
-
-/// Where a std package's sources come from: the toolchain's GOROOT.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct StdSources {
-    go_version: String,
-    /// The toolchain tool's address, formatted.
-    toolchain: String,
-    /// Only whether it is set reaches the hash (D35).
-    toolchain_probe: Option<Deferred<String>>,
-    files: Vec<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -165,7 +132,8 @@ struct GoLintFactsDef {
     cgo_enabled: bool,
     module_path: String,
     import_paths: Vec<String>,
-    std: Option<StdSources>,
+    #[serde(default)]
+    std_facts_imports: Vec<String>,
     /// Absent from `Hash`: see `plugingo::runner`.
     runner: Option<TargetAddr>,
     /// Absent from `Hash`: see [`DepGroups`].
@@ -175,7 +143,10 @@ struct GoLintFactsDef {
 
 /// Bump to invalidate every cached `go.lint_facts` result when the cfg shape
 /// or the run changes in a way the inputs do not capture.
-const GO_LINT_FACTS_FORMAT_VERSION: u32 = 1;
+///
+/// 2: std mode left for `go.lint_std_facts`; std imports' facts are read from
+/// its directory (`std_facts_imports`).
+const GO_LINT_FACTS_FORMAT_VERSION: u32 = 2;
 
 impl Hash for GoLintFactsDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -189,32 +160,11 @@ impl Hash for GoLintFactsDef {
         self.cgo_enabled.hash(state);
         self.module_path.hash(state);
         // Order-invariant, as `go.lint`'s.
-        let mut import_paths: Vec<&str> = self.import_paths.iter().map(String::as_str).collect();
-        import_paths.sort_unstable();
-        import_paths.len().hash(state);
-        for ip in import_paths {
-            ip.hash(state);
-        }
+        hash_sorted(&self.import_paths, state);
         self.run_go.hash(state);
-        match &self.std {
-            None => 0u8.hash(state),
-            Some(std) => {
-                1u8.hash(state);
-                // The toolchain's content reaches the key through its tool
-                // input's hashout; never the probe reference's text (D35).
-                std.go_version.hash(state);
-                std.toolchain.hash(state);
-                std.toolchain_probe.is_some().hash(state);
-                let mut files: Vec<&str> = std.files.iter().map(String::as_str).collect();
-                files.sort_unstable();
-                files.len().hash(state);
-                for f in files {
-                    f.hash(state);
-                }
-            }
-        }
-        // Sources (non-std), archives, dep facts and the govet binary arrive
-        // as hashed inputs. No golangci config, anywhere (A15).
+        hash_sorted(&self.std_facts_imports, state);
+        // Sources, archives, dep facts and the govet binary arrive as hashed
+        // inputs. No golangci config, anywhere (A15).
     }
 }
 
@@ -239,41 +189,8 @@ impl ManagedDriver for GoLintFactsDriver {
         let spec =
             GoLintFactsSpec::from(&req.target_spec.config).context("parse go.lint_facts config")?;
 
-        // Per-file read-only staging for the tool, as `go.lint`.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| {
-            if group == GOVET_TOOL_GROUP {
-                DepShape::staged(&[
-                    hdriver_support::stage::READ_ONLY_ANNOTATION,
-                    hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
-                ])
-            } else {
-                DepShape::staged(&[])
-            }
-        })?;
-
-        let std = match (spec.go_version.is_empty(), spec.std_files.is_empty()) {
-            (true, true) => None,
-            (false, false) => {
-                let (toolchain, toolchain_name) =
-                    crate::plugingo::toolchain::action_toolchain_input(
-                        &spec.go_version,
-                        self.host,
-                    )?;
-                inputs.push(toolchain);
-                Some(StdSources {
-                    go_version: spec.go_version,
-                    toolchain: toolchain_name,
-                    toolchain_probe: spec.toolchain_probe,
-                    files: spec.std_files,
-                })
-            }
-            _ => anyhow::bail!(
-                "go.lint_facts: `go_version` and `std_files` go together (a standard package's \
-                 sources are read from the toolchain); got go_version={:?} and {} std_files",
-                spec.go_version,
-                spec.std_files.len()
-            ),
-        };
+        // As `go.lint` stages them (see `unit_dep_shape`).
+        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| unit_dep_shape(group))?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
@@ -293,7 +210,7 @@ impl ManagedDriver for GoLintFactsDriver {
             cgo_enabled: spec.cgo_enabled,
             module_path: spec.module_path,
             import_paths: spec.import_paths,
-            std,
+            std_facts_imports: spec.std_facts_imports,
             runner,
             deps: DepGroups::of(&spec.deps),
         };
@@ -336,23 +253,10 @@ impl ManagedDriver for GoLintFactsDriver {
     }
 }
 
-/// Where a `_lint-facts` target's sources come from.
-pub(crate) enum FactsSources<'a> {
-    /// The workspace (or module cache) files `_golist` resolved.
-    Files(&'a [String]),
-    /// A standard package: the toolchain selector and the file names in
-    /// `<goroot>/src/<import_path>`.
-    Std {
-        go_version: &'a str,
-        files: &'a [String],
-    },
-}
-
 /// Parameters for [`build_spec`].
 pub(crate) struct LintFactsParams<'a> {
     pub addr: hmodel::htaddr::Addr,
     pub import_path: &'a str,
-    /// Empty for std.
     pub module_path: &'a str,
     pub factors: &'a crate::plugingo::factors::Factors,
     /// Empty: the toolchain's own language version.
@@ -362,7 +266,8 @@ pub(crate) struct LintFactsParams<'a> {
     pub libs: &'a [(String, hmodel::htaddr::Addr)],
     /// `(import_path, facts addr)` of the imports with facts.
     pub facts_libs: &'a [(String, hmodel::htaddr::Addr)],
-    pub sources: FactsSources<'a>,
+    /// The workspace (or module cache) files `_golist` resolved.
+    pub sources: &'a [String],
     pub govet_addr: &'a hmodel::htaddr::Addr,
 }
 
@@ -373,20 +278,14 @@ pub(crate) fn build_spec(p: LintFactsParams) -> hplugin::provider::TargetSpec {
     let strings = |v: &[String]| Value::List(v.iter().cloned().map(Value::String).collect());
 
     let mut deps = crate::plugingo::driver_lint::unit_deps(p.libs, p.facts_libs, p.govet_addr);
-    let mut config =
-        crate::plugingo::driver_lint::unit_config(p.import_path, p.module_path, p.factors, p.libs);
-    match p.sources {
-        FactsSources::Files(src) => {
-            deps.insert(String::new(), strings(src));
-        }
-        FactsSources::Std { go_version, files } => {
-            config.insert(
-                "go_version".to_string(),
-                Value::String(go_version.to_string()),
-            );
-            config.insert("std_files".to_string(), strings(files));
-        }
-    }
+    let mut config = crate::plugingo::driver_lint::unit_config(
+        p.import_path,
+        p.module_path,
+        p.factors,
+        p.libs,
+        p.facts_libs,
+    );
+    deps.insert(String::new(), strings(p.sources));
     if !p.lang_version.is_empty() {
         config.insert(
             "lang_version".to_string(),
@@ -453,58 +352,26 @@ async fn run_inner(
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<()> {
     let def = req.request.target.def_de::<GoLintFactsDef>();
-    // GOROOT from the toolchain tool, for std only. Built before `req` is
-    // borrowed mutably.
-    let toolchain = def.std.as_ref().map(|std| {
-        crate::plugingo::toolchain::resolve_consumer_toolchain(req, std.toolchain_probe.as_ref())
-    });
     let pkg_dir = req.sandbox_pkg_dir.clone();
     let ws_root = req.sandbox_ws_dir.clone();
     let govet_bin = single_staged_path(req, &def.deps, GOVET_TOOL_GROUP)
         .context("locate staged heph-govet binary (govet_tool dep not staged?)")?;
     let UnitImports {
         package_file,
-        mut import_map,
+        import_map,
         package_vetx,
-    } = unit_imports(req, &def.deps, &def.import_paths)?;
-
-    let (dir, go_files, env) = match (&def.std, toolchain) {
-        (Some(std), Some(toolchain)) => {
-            let goroot = toolchain.await?.goroot;
-            let dir = goroot.join("src").join(&def.import_path);
-            // heph-govet names a file under its GOROOT `$GOROOT/...` in the
-            // facts' export data. A launcher's GOROOT is the host's and a
-            // pinned SDK's is in the sandbox: either way, not part of the
-            // bytes. heph-govet is built `-trimpath`, so it knows no GOROOT
-            // of its own; this is the only place it learns it.
-            let env =
-                HashMap::from([("GOROOT".to_string(), goroot.to_string_lossy().into_owned())]);
-            let files = std
-                .files
-                .iter()
-                .map(|f| dir.join(f).to_string_lossy().into_owned())
-                .collect();
-            // std's vendored x/ packages: `go list` reports the resolved
-            // `vendor/golang.org/x/...` path, the source imports
-            // `golang.org/x/...`.
-            for ip in &def.import_paths {
-                if let Some(src) = ip.strip_prefix("vendor/") {
-                    import_map.insert(src.to_string(), ip.clone());
-                }
-            }
-            (dir, files, env)
-        }
-        _ => (
-            pkg_dir.clone(),
-            def.deps.staged_paths(req, "")?,
-            HashMap::new(),
-        ),
-    };
+    } = unit_imports(
+        req,
+        &def.deps,
+        &def.import_paths,
+        &def.std_facts_imports,
+    )?;
+    let go_files = def.deps.staged_paths(req, "")?;
 
     let vetx_output = pkg_dir.join(LINT_FACTS);
     let cfg = UnitcheckerConfig {
         compiler: "gc".to_string(),
-        dir: dir.to_string_lossy().into_owned(),
+        dir: pkg_dir.to_string_lossy().into_owned(),
         import_path: def.import_path.clone(),
         module_path: def.module_path.clone(),
         go_version: if def.lang_version.is_empty() {
@@ -534,7 +401,7 @@ async fn run_inner(
     let stdout = exec_govet(
         std::path::Path::new(&govet_bin),
         govet_args(def, &ws_root, &cfg_path),
-        &env,
+        &HashMap::new(),
         &pkg_dir,
         &mut log,
         super::runner::runner_ref(req.request.request_id, def.runner.as_ref()),
@@ -560,12 +427,6 @@ mod tests {
     use hcore::htvalue::Value;
     use hmodel::htaddr::Addr;
     use hmodel::htpkg::PkgBuf;
-
-    const HOST: crate::plugingo::toolchain::HostPlatform =
-        crate::plugingo::toolchain::HostPlatform {
-            goos: "linux",
-            goarch: "amd64",
-        };
 
     fn strings(v: &[&str]) -> Value {
         Value::List(v.iter().map(|s| Value::String(s.to_string())).collect())
@@ -631,7 +492,6 @@ mod tests {
     async fn parse(spec: hplugin::provider::TargetSpec) -> anyhow::Result<TargetDef> {
         let ct = hcore::hasync::StdCancellationToken::new();
         Ok(GoLintFactsDriver::new()
-            .with_host(HOST)
             .parse(
                 ParseRequest {
                     request_id: "t".to_string(),
@@ -645,13 +505,6 @@ mod tests {
 
     async fn hash(overrides: &[(&str, Value)]) -> Vec<u8> {
         parse(spec(overrides)).await.expect("parse").hash
-    }
-
-    fn std_overrides(go_version: &str, files: &[&str]) -> Vec<(&'static str, Value)> {
-        vec![
-            ("go_version", Value::String(go_version.to_string())),
-            ("std_files", strings(files)),
-        ]
     }
 
     /// Every coordinate that changes the facts moves the key; nothing else in
@@ -698,46 +551,34 @@ mod tests {
         assert_eq!(parse(res).await.expect("parse").hash, base);
     }
 
-    /// A standard package's key moves on its toolchain and on its file set,
-    /// and its file order does not matter.
+    /// Which standard imports read the std facts directory moves the key, in
+    /// any order.
     #[tokio::test]
-    async fn std_def_hash_moves_on_toolchain_and_files() {
-        let base = hash(&std_overrides("1.26.4", &["a.go", "b.go"])).await;
-        assert_ne!(base, hash(&[]).await, "std and non-std must not collide");
-        assert_ne!(
-            base,
-            hash(&std_overrides("1.26.5", &["a.go", "b.go"])).await
-        );
-        assert_ne!(base, hash(&std_overrides("1.26.4", &["a.go"])).await);
+    async fn std_facts_imports_move_the_key_in_any_order() {
+        let base = hash(&[]).await;
+        let both = hash(&[("std_facts_imports", strings(&["fmt", "io"]))]).await;
+        assert_ne!(base, both);
         assert_eq!(
-            base,
-            hash(&std_overrides("1.26.4", &["b.go", "a.go"])).await
+            both,
+            hash(&[("std_facts_imports", strings(&["io", "fmt"]))]).await
         );
     }
 
-    /// The std flavor stages the toolchain as a tool; the other does not.
+    /// The std mode is gone: a toolchain or std file names are refused, and
+    /// no toolchain is staged.
     #[tokio::test]
-    async fn only_std_stages_the_toolchain() {
-        let plain = parse(spec(&[])).await.expect("parse");
-        let std = parse(spec(&std_overrides("1.26.4", &["a.go"])))
-            .await
-            .expect("parse");
-        assert_eq!(std.inputs.len(), plain.inputs.len() + 1);
-    }
-
-    /// `go_version` and `std_files` go together: one without the other is a
-    /// generator bug, refused rather than half-applied.
-    #[tokio::test]
-    async fn std_fields_go_together() {
-        let only_version = parse(spec(&[("go_version", Value::String("1.26.4".into()))])).await;
+    async fn no_std_mode() {
+        for (k, v) in [
+            ("go_version", Value::String("1.26.4".into())),
+            ("std_files", strings(&["a.go"])),
+        ] {
+            assert!(parse(spec(&[(k, v)])).await.is_err(), "{k} must be refused");
+        }
+        let def = parse(spec(&[])).await.expect("parse");
         assert!(
-            only_version.is_err(),
-            "go_version without std_files must be refused"
-        );
-        let only_files = parse(spec(&[("std_files", strings(&["a.go"]))])).await;
-        assert!(
-            only_files.is_err(),
-            "std_files without go_version must be refused"
+            !def.inputs
+                .iter()
+                .any(|i| i.origin_id == crate::plugingo::toolchain::TOOLCHAIN_TOOL_ORIGIN)
         );
     }
 
@@ -753,8 +594,9 @@ mod tests {
         assert!(parse(s).await.is_err());
     }
 
-    /// The generated spec: no labels, the facts output only, std sources as
-    /// names plus a toolchain, non-std ones as the default dep group.
+    /// The generated spec: no labels, the facts output only, sources as the
+    /// default dep group, a third-party import's facts as its own group and
+    /// every standard import's as the one std facts group.
     #[test]
     fn build_spec_shapes() {
         let factors = crate::plugingo::factors::Factors {
@@ -767,56 +609,61 @@ mod tests {
             "govet".into(),
             Default::default(),
         );
-        let libs = vec![(
-            "io".to_string(),
+        let lib = |pkg: &str| Addr::new(PkgBuf::from(pkg), "build_lib".into(), Default::default());
+        let facts_of = |pkg: &str| {
             Addr::new(
-                PkgBuf::from("@heph/go/std/io"),
-                "build_lib".into(),
-                Default::default(),
-            ),
-        )];
-        let facts = vec![(
-            "io".to_string(),
-            Addr::new(
-                PkgBuf::from("@heph/go/std/io"),
+                PkgBuf::from(pkg),
                 LINT_FACTS_TARGET.into(),
                 Default::default(),
+            )
+        };
+        let std_facts =
+            crate::plugingo::driver_lint_std_facts::std_facts_addr(Default::default());
+        let libs = vec![
+            ("example.com/dep".to_string(), lib("@heph/go/thirdparty/dep")),
+            ("io".to_string(), lib("@heph/go/std/io")),
+            ("os".to_string(), lib("@heph/go/std/os")),
+        ];
+        let facts = vec![
+            (
+                "example.com/dep".to_string(),
+                facts_of("@heph/go/thirdparty/dep"),
             ),
-        )];
-        let files = vec!["print.go".to_string()];
+            ("io".to_string(), std_facts.clone()),
+            ("os".to_string(), std_facts),
+        ];
+        let files = vec!["//m/p:a.go".to_string()];
         let s = build_spec(LintFactsParams {
-            addr: Addr::new(
-                PkgBuf::from("@heph/go/std/fmt"),
-                LINT_FACTS_TARGET.into(),
-                Default::default(),
-            ),
-            import_path: "fmt",
-            module_path: "",
+            addr: facts_of("m/p"),
+            import_path: "example.com/m/p",
+            module_path: "example.com/m",
             factors: &factors,
             lang_version: "",
             run_go: None,
             libs: &libs,
             facts_libs: &facts,
-            sources: FactsSources::Std {
-                go_version: "1.26.4",
-                files: &files,
-            },
+            sources: &files,
             govet_addr: &govet,
         });
         assert_eq!(s.driver, DRIVER_LINT_FACTS);
         assert!(s.labels.is_empty());
-        assert!(
-            !s.config.contains_key("lang_version"),
-            "std: the toolchain's version"
-        );
-        assert!(matches!(s.config.get("std_files"), Some(Value::List(l)) if l.len() == 1));
+        assert!(!s.config.contains_key("lang_version"));
+        assert!(!s.config.contains_key("go_version"));
+        assert!(matches!(s.config.get("std_facts_imports"), Some(Value::List(l))
+            if *l == vec![Value::String("io".into()), Value::String("os".into())]));
         let Some(Value::Map(deps)) = s.config.get("deps") else {
             panic!("deps map");
         };
-        assert!(!deps.contains_key(""), "std sources are not staged");
+        assert!(deps.contains_key(""), "sources are staged");
         assert!(!deps.contains_key("config"));
-        assert!(matches!(deps.get("facts_io"), Some(Value::List(l))
+        assert!(matches!(deps.get("facts_example_com_dep"), Some(Value::List(l))
             if matches!(&l[0], Value::String(a) if a.ends_with(":_lint-facts|facts"))));
+        assert!(!deps.contains_key("facts_io"), "no per-package std facts");
+        assert!(matches!(
+            deps.get(crate::plugingo::driver_lint_std_facts::STD_FACTS_GROUP),
+            Some(Value::List(l)) if l.len() == 1
+                && matches!(&l[0], Value::String(a) if a.ends_with("@heph/go/std:_lint-facts|facts"))
+        ));
         let Some(Value::Map(out)) = s.config.get("out") else {
             panic!("out map");
         };
