@@ -7,39 +7,52 @@ package main
 //
 // Invocation (by the heph go_format / go_format_check drivers):
 //
-//	HEPH_GOVET_GOLANGCI_CONFIG=/path/.golangci.yml heph-govet -format [-check] a.go b.go …
+//	HEPH_GOVET_GOLANGCI_CONFIG=/path/.golangci.yml heph-govet -format [-check] \
+//	    [-heph-module=example.com/m] [-heph-run-go=go1.24.3] a.go b.go …
 //
 // -format   rewrites each file in place (the driver declares them codegen=in_place);
 // -check    writes nothing, prints files that would change, exits 1 if any do.
 //
-// Formatters and their settings come from the `.golangci.yml` `formatters:`
-// block. With none enabled we default to gofmt (the standard baseline) so a
-// `format` target is useful with zero config.
+// The output is golangci-lint's (spec D7): its `pkg/goformatters`
+// meta-formatter, built from the `.golangci.yml` `formatters:` block as
+// `golangci-lint fmt` builds it — gofmt, gofumpt, goimports, swaggo, gci and
+// golines, in that order, and plain gofmt (no simplify) when none is enabled.
+// Three things differ, and only in what the formatters may read (D19):
+//
+//   - goimports and swaggo never add or remove an import (exemption E6): that
+//     needs the module graph, which a per-package sandbox does not have;
+//   - gci's `localmodule` is the def's module path (-heph-module), not `go env
+//     GOMOD`;
+//   - gofumpt's language version is `run.go` from the def (-heph-run-go,
+//     go.mod's toolchain or go line), not `go env`.
 
 import (
 	"bytes"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/token"
 	"os"
-	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
+	"unsafe"
 
-	golangcigofmt "github.com/golangci/gofmt"
 	"github.com/golangci/golangci-lint/v2/pkg/config"
-	"github.com/golangci/golangci-lint/v2/pkg/fsutils"
+	"github.com/golangci/golangci-lint/v2/pkg/goformat"
+	"github.com/golangci/golangci-lint/v2/pkg/goformatters"
 	"github.com/golangci/golangci-lint/v2/pkg/result/processors"
-	"golang.org/x/tools/imports"
-	gofumpt "mvdan.cc/gofumpt/format"
 )
 
 // runFormat implements `heph-govet -format …`. args is os.Args[2:] (everything
 // after the `-format` subcommand token).
 func runFormat(args []string) {
+	opts, rest, err := parseHephArgs(args)
+	if err != nil {
+		fatal(err.Error())
+	}
 	fs := flag.NewFlagSet("format", flag.ContinueOnError)
 	check := fs.Bool("check", false, "report files that need formatting; do not rewrite")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(rest); err != nil {
 		fatal(err.Error())
 	}
 	// Expand `@listfile` response-file args (one path per line) so a package
@@ -51,15 +64,17 @@ func runFormat(args []string) {
 	}
 
 	log := newRecLog("golangci-lint config")
-	lc, err := loadFormatConfig(os.Getenv(configEnvVar), log)
+	lc, err := loadFormatConfig(os.Getenv(configEnvVar), cmpOr(opts.runGo, formatGoVersion), log)
 	if err != nil {
 		fatal(err.Error())
 	}
 	if err := log.check(false); err != nil {
 		fatal(err.Error())
 	}
-	enabled := enabledFormatters(lc.cfg.Formatters.Enable)
-
+	f, err := newFormatter(lc.cfg, opts.module)
+	if err != nil {
+		fatal(err.Error())
+	}
 	skip, err := newFormatSkip(lc.cfg)
 	if err != nil {
 		fatal(err.Error())
@@ -78,9 +93,9 @@ func runFormat(args []string) {
 		} else if excluded {
 			continue
 		}
-		out, err := formatBytes(file, src, enabled, &lc.cfg.Formatters)
+		out, err := f.format(file, src)
 		if err != nil {
-			fatal(fmt.Sprintf("format %s: %v", file, err))
+			fatal(err.Error())
 		}
 		if bytes.Equal(src, out) {
 			continue
@@ -129,147 +144,89 @@ func expandArgFiles(args []string) ([]string, error) {
 	return out, nil
 }
 
+// formatter is golangci-lint's meta-formatter and the log it warns into.
+type formatter struct {
+	meta *goformatters.MetaFormatter
+	log  *recLog
+}
+
+// newFormatter builds golangci-lint's meta-formatter for cfg, as `golangci-lint
+// fmt` does, with goimports format-only and gci's module from modulePath. An
+// unknown formatter name or a bad gci section fails, as it fails golangci-lint.
+func newFormatter(cfg *config.Config, modulePath string) (*formatter, error) {
+	formatOnlyImports()
+	f := &formatter{log: newRecLog("golangci-lint formatters")}
+	err := buildGolangci(modulePath, func() error {
+		var err error
+		f.meta, err = goformatters.NewMetaFormatter(f.log, &cfg.Formatters, &cfg.Run)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%s: build golangci-lint's formatters: %w", configEnvVar, err)
+	}
+	return f, nil
+}
+
+// format is golangci-lint's output for one file. A formatter that fails on
+// the file is skipped with a warning, and the others still run: golangci-lint
+// does the same, and its `fmt` exits 0.
+func (f *formatter) format(file string, src []byte) ([]byte, error) {
+	out := f.meta.Format(file, src)
+	if err := f.log.check(false); err != nil {
+		return nil, fmt.Errorf("format %s: %w", file, err)
+	}
+	return out, nil
+}
+
+//go:linkname importsFixImports golang.org/x/tools/internal/imports.fixImports
+var importsFixImports func(*token.FileSet, *ast.File, string, unsafe.Pointer) error
+
+// formatOnlyImports makes every goimports pass in this process format-only
+// (spec D19, exemption E6): golangci-lint's goimports and swaggo formatters
+// call `imports.Process` without FormatOnly, which adds and removes imports
+// from the module graph. x/tools keeps the import fixer in a variable as an
+// extension point ("DO NOT REMOVE: used internally at Google"); a fixer that
+// does nothing is exactly FormatOnly, since that flag only skips the fixer.
+// The last parameter is x/tools' internal *ProcessEnv, never read here.
+func formatOnlyImports() {
+	importsFixImports = func(*token.FileSet, *ast.File, string, unsafe.Pointer) error { return nil }
+}
+
 // formatSkip decides which files formatting leaves untouched: golangci-lint
 // v2's `formatters.exclusions`, through golangci-lint's own code (its `fmt`
-// command's): generated files (mode "lax" by default, "strict", or "disable")
-// and whole-file path regexes, matched against the path relative to the
-// config file's directory.
+// command's, pkg/goformat): generated files (mode "lax" by default, "strict",
+// or "disable") and whole-file path regexes, matched against the path relative
+// to the config's base path.
 type formatSkip struct {
 	generated *processors.GeneratedFileMatcher
-	base      string // absolute
-	paths     []*regexp.Regexp
+	paths     goformat.RunnerOptions
 }
 
 // newFormatSkip compiles the exclusion config once. An invalid path regex fails
 // loudly rather than silently formatting a file the config meant to exempt.
-//
-// The path half mirrors goformat.NewRunnerOptions/MatchAnyPattern, which
-// heph-govet cannot import: that package links a terminal diff colorizer.
 func newFormatSkip(cfg *config.Config) (formatSkip, error) {
-	s := formatSkip{generated: processors.NewGeneratedFileMatcher(cfg.Formatters.Exclusions.Generated)}
-	base, err := filepath.Abs(cfg.GetBasePath())
+	paths, err := goformat.NewRunnerOptions(cfg, false, false, false)
 	if err != nil {
-		return s, fmt.Errorf("formatters.exclusions.paths: base path: %w", err)
+		return formatSkip{}, fmt.Errorf("formatters.exclusions.paths: %w", err)
 	}
-	s.base = base
-	for _, p := range cfg.Formatters.Exclusions.Paths {
-		re, err := regexp.Compile(fsutils.NormalizePathInRegex(p))
-		if err != nil {
-			return s, fmt.Errorf("formatters.exclusions.paths: compile path pattern %q: %w", p, err)
-		}
-		s.paths = append(s.paths, re)
-	}
-	return s, nil
+	return formatSkip{
+		generated: processors.NewGeneratedFileMatcher(cfg.Formatters.Exclusions.Generated),
+		paths:     paths,
+	}, nil
 }
 
 // excluded reports whether file, whose contents are src, is skipped from
-// formatting. golangci-lint checks the path first, then the contents.
+// formatting. golangci-lint checks the path first (goformat's walk), then the
+// contents (its process).
 func (s formatSkip) excluded(file string, src []byte) (bool, error) {
-	if len(s.paths) > 0 {
-		abs, err := filepath.Abs(file)
-		if err != nil {
-			return false, fmt.Errorf("formatters.exclusions.paths: %w", err)
-		}
-		rel, err := filepath.Rel(s.base, abs)
-		if err != nil {
-			return false, fmt.Errorf("formatters.exclusions.paths: %w", err)
-		}
-		for _, re := range s.paths {
-			if re.MatchString(rel) {
-				return true, nil
-			}
-		}
+	if match, err := s.paths.MatchAnyPattern(file); err != nil {
+		return false, fmt.Errorf("formatters.exclusions.paths: %w", err)
+	} else if match {
+		return true, nil
 	}
 	match, err := s.generated.IsGeneratedFile(file, src)
 	if err != nil {
 		return false, fmt.Errorf("detect a generated file %s: %w", file, err)
 	}
 	return match, nil
-}
-
-// enabledFormatters resolves the formatter list from `formatters.enable`,
-// defaulting to gofmt when none are configured. Unknown names fail loudly.
-func enabledFormatters(enable []string) []string {
-	if len(enable) == 0 {
-		return []string{"gofmt"}
-	}
-	known := map[string]bool{"gofmt": true, "gofumpt": true, "goimports": true}
-	var unknown []string
-	for _, n := range enable {
-		if !known[n] {
-			unknown = append(unknown, n)
-		}
-	}
-	if len(unknown) > 0 {
-		sort.Strings(unknown)
-		fatal(fmt.Sprintf(
-			"unsupported formatters in %s: %v (only gofmt, gofumpt, goimports are available)",
-			configEnvVar, unknown,
-		))
-	}
-	return enable
-}
-
-// formatBytes applies the enabled formatters to one file's bytes, in a fixed
-// order (imports → gofmt → gofumpt) regardless of the order they were listed, so
-// the result is deterministic. Each stage takes the previous stage's output.
-func formatBytes(filename string, src []byte, enabled []string, fc *config.Formatters) ([]byte, error) {
-	on := map[string]bool{}
-	for _, n := range enabled {
-		on[n] = true
-	}
-	out := src
-
-	if on["goimports"] {
-		// LocalPrefix drives the "local" import group; comma-separated.
-		imports.LocalPrefix = strings.Join(fc.Settings.GoImports.LocalPrefixes, ",")
-		// FormatOnly: sort/group/drop existing imports only. Adding missing
-		// imports needs the module graph (breaks the hermetic per-package
-		// sandbox), so it is intentionally not attempted here.
-		res, err := imports.Process(filename, out, &imports.Options{
-			FormatOnly: true,
-			Comments:   true,
-			TabIndent:  true,
-			TabWidth:   8,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("goimports: %w", err)
-		}
-		out = res
-	}
-
-	if on["gofmt"] {
-		var rules []golangcigofmt.RewriteRule
-		for _, r := range fc.Settings.GoFmt.RewriteRules {
-			rules = append(rules, golangcigofmt.RewriteRule{Pattern: r.Pattern, Replacement: r.Replacement})
-		}
-		// Simplify defaults to true in golangci-lint's config defaults.
-		res, err := golangcigofmt.Source(filename, out, golangcigofmt.Options{
-			NeedSimplify: fc.Settings.GoFmt.Simplify,
-			RewriteRules: rules,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("gofmt: %w", err)
-		}
-		out = res
-	}
-
-	if on["gofumpt"] {
-		s := fc.Settings.GoFumpt
-		res, err := gofumpt.Source(out, gofumpt.Options{
-			ModulePath: s.ModulePath,
-			ExtraRules: s.ExtraRules,
-			Extra: gofumpt.Extra{
-				GroupParams:   s.Extra.GroupParams,
-				ClotheReturns: s.Extra.ClotheReturns,
-				BalanceCalls:  s.Extra.BalanceCalls,
-			},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("gofumpt: %w", err)
-		}
-		out = res
-	}
-
-	return out, nil
 }
