@@ -67,7 +67,7 @@ const LINT_REPORT: &str = "lint-report.json";
 ///
 /// (The `facts_*` groups don't need this: those reports come from *different*
 /// packages, so their paths already differ.)
-fn report_unpack_root(i: usize) -> String {
+pub(super) fn report_unpack_root(i: usize) -> String {
     format!("lint_report_{i}")
 }
 
@@ -97,7 +97,7 @@ fn report_consumer_inputs(
 /// golangci-lint would lint ([`select_reports`]). The `i`-th report dep is of
 /// build `builds[i]` (none given: one build). `driver` names the consumer in
 /// the error when none is staged.
-fn read_reports(
+pub(super) fn read_reports(
     deps: &DepGroups,
     builds: &[String],
     req: &ManagedRunRequest<'_, '_>,
@@ -1072,6 +1072,51 @@ struct ReportMeta {
     max_issues_per_linter: i64,
     /// `issues.max-same-issues`; 0 or less is no limit.
     max_same_issues: i64,
+    /// What golangci-lint's processors dropped, by reason (A16/A17). Display
+    /// only: never part of pass/fail or of the fixer's edits. Absent in a
+    /// report with nothing suppressed; a reason this heph does not know is
+    /// kept and printed as is (a new reason is not a version bump).
+    #[serde(default)]
+    suppressed: BTreeMap<String, Suppressed>,
+}
+
+/// The findings one reason suppressed: `count` in all, `sample` the first of
+/// them in a stable order, `omitted` the rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(super) struct Suppressed {
+    pub(super) count: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) omitted: u64,
+    #[serde(default)]
+    pub(super) sample: Vec<SuppressedRecord>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// One suppression record. A per-finding record names the finding
+/// (`linter`, `posn`, `message`); a per-file one (`generated`,
+/// `path_exclusion`) its `file` and `count`. `by` is the directive, rule or
+/// pattern that suppressed it, `at` where that is written (config:line or
+/// file:line). Every field is optional, so a record of a reason this heph does
+/// not know still decodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(super) struct SuppressedRecord {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) linter: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) posn: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) file: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) count: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) by: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) at: String,
 }
 
 /// One finding. `linter` is the golangci-lint linter that found it, the name a
@@ -1185,7 +1230,7 @@ struct StagedReport {
 
 /// The reports golangci-lint would lint, and the caps their config sets.
 #[derive(Debug)]
-struct SelectedReports {
+pub(super) struct SelectedReports {
     reports: Vec<LintReport>,
     max_issues_per_linter: i64,
     max_same_issues: i64,
@@ -1255,11 +1300,17 @@ struct GateFindings {
     shown: Vec<String>,
     /// One line per cap that hid something.
     hidden: Vec<String>,
+    /// The findings the selected reports' processors suppressed, every reason
+    /// summed (A18). The discarded plain variant's records are not counted:
+    /// they went with its report (A3).
+    suppressed: u64,
 }
 
 impl GateFindings {
     /// The gate's failure message, or `None` when there is nothing to report.
-    fn message(&self) -> Option<String> {
+    /// It ends with the suppressed count and the command that lists them, for
+    /// package `pkg` (A18).
+    fn message(&self, pkg: &str) -> Option<String> {
         if self.total == 0 {
             return None;
         }
@@ -1268,8 +1319,59 @@ impl GateFindings {
             msg.push('\n');
             msg.push_str(line);
         }
+        msg.push_str(&format!(
+            "\n{} suppressed; heph inspect lint //{pkg}",
+            self.suppressed
+        ));
         Some(msg)
     }
+}
+
+/// The suppressed findings of the selected reports, every reason summed. A
+/// report is one analysis unit, so a file two builds both compile counts in
+/// each, as its findings would before the gate's dedupe; records carry only a
+/// sample, so they cannot be deduped the same way.
+fn suppressed_total(selected: &SelectedReports) -> u64 {
+    selected
+        .reports
+        .iter()
+        .flat_map(|r| r.meta.suppressed.values())
+        .map(|s| s.count)
+        .sum()
+}
+
+/// The selected reports' suppression records merged by reason: counts summed,
+/// samples concatenated, sorted and deduplicated (one finding seen by two
+/// units is one record), then cut to `cap` with the rest counted as omitted.
+pub(super) fn merged_suppressed(
+    selected: &SelectedReports,
+    cap: usize,
+) -> BTreeMap<String, Suppressed> {
+    let mut out: BTreeMap<String, Suppressed> = BTreeMap::new();
+    for (reason, s) in selected.reports.iter().flat_map(|r| &r.meta.suppressed) {
+        let m = out.entry(reason.clone()).or_default();
+        m.count += s.count;
+        m.sample.extend(s.sample.iter().cloned());
+    }
+    for m in out.values_mut() {
+        let key = |r: &SuppressedRecord| {
+            (
+                r.file.clone(),
+                r.posn.clone(),
+                r.linter.clone(),
+                r.message.clone(),
+                r.by.clone(),
+                r.at.clone(),
+                r.count,
+            )
+        };
+        m.sample.sort_by_key(key);
+        m.sample.dedup();
+        m.sample.truncate(cap);
+        let shown: u64 = m.sample.iter().map(|r| r.count.max(1)).sum();
+        m.omitted = m.count.saturating_sub(shown);
+    }
+    out
 }
 
 /// Union the selected reports' findings and apply golangci-lint's issue caps to
@@ -1336,12 +1438,13 @@ fn gate_findings(selected: &SelectedReports) -> GateFindings {
         total: findings.len(),
         shown,
         hidden,
+        suppressed: suppressed_total(selected),
     }
 }
 
 /// The `report_builds` of a gate or fixer spec, checked against its `report`
 /// deps: one build per report, or none at all (every report of one build).
-fn report_builds(
+pub(super) fn report_builds(
     deps: &HashMap<String, Vec<String>>,
     builds: Vec<String>,
     driver: &str,
@@ -1434,7 +1537,8 @@ impl ManagedDriver for GoLintGateDriver {
         // fails. See `gate_findings` for the dedupe, the order and the caps.
         let def = req.request.target.def_de::<GoLintGateDef>();
         let selected = read_reports(&def.deps, &def.report_builds, &req, "go_lint_gate")?;
-        if let Some(msg) = gate_findings(&selected).message() {
+        let pkg = req.request.target.addr.package.as_str();
+        if let Some(msg) = gate_findings(&selected).message(pkg) {
             anyhow::bail!("{msg}");
         }
         Ok(ManagedRunResponse::default())
@@ -2563,7 +2667,56 @@ mod tests {
     fn gate_report_with_only_the_marker_has_no_findings() {
         let g = gate_of(&[("", report_of(serde_json::json!({})))]);
         assert_eq!(g.total, 0);
-        assert_eq!(g.message(), None);
+        assert_eq!(g.message("p"), None);
+    }
+
+    /// A report with suppression records under `heph:meta.suppressed`.
+    fn report_with_suppressed(
+        variant: &str,
+        pkgs: serde_json::Value,
+        suppressed: serde_json::Value,
+    ) -> Vec<u8> {
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&v2_report(variant, true, 50, 3, pkgs)).unwrap();
+        doc[REPORT_META_KEY]["suppressed"] = suppressed;
+        serde_json::to_vec(&doc).unwrap()
+    }
+
+    /// A18: the failing gate's message ends with the suppressed count of the
+    /// reports it kept and the command that lists them. The plain report its
+    /// test variant replaces (A3) takes its records with it; an unknown reason
+    /// still counts.
+    #[test]
+    fn gate_message_counts_the_kept_reports_suppressions() {
+        let findings = serde_json::json!({"example.com/m": {"errcheck": [
+            finding("errcheck", "m/a.go", 1, "unchecked error"),
+        ]}});
+        let plain = report_with_suppressed(
+            "plain",
+            findings.clone(),
+            serde_json::json!({"nolint": {"count": 100, "sample": []}}),
+        );
+        let test = report_with_suppressed(
+            "test",
+            findings.clone(),
+            serde_json::json!({
+                "nolint": {"count": 2, "sample": [
+                    {"linter": "gosec", "posn": "m/a.go:9:2", "message": "G101", "by": "//nolint:gosec", "at": "m/a.go:9"},
+                    {"linter": "gosec", "posn": "m/b.go:3:2", "message": "G101", "by": "//nolint:gosec", "at": "m/b.go:3"},
+                ]},
+                "some_future_reason": {"count": 1},
+            }),
+        );
+        // A report with no `suppressed` key at all decodes, and counts 0.
+        let other_build = report_of(findings);
+
+        let g = gate_of(&[("v=a", plain), ("v=a", test), ("v=b", other_build)]);
+        assert_eq!(g.suppressed, 3, "the dropped plain report's 100 are not counted");
+        let msg = g.message("m").unwrap();
+        assert!(
+            msg.ends_with("\n3 suppressed; heph inspect lint //m"),
+            "{msg}"
+        );
     }
 
     /// T8 (I6): the gate prints the linter the report names, the name a
@@ -2634,7 +2787,7 @@ mod tests {
             serde_json::json!({"m": {"gosec": [finding("gosec", "m/a.go", 1, "x")]}}),
         ))
         .unwrap();
-        doc[REPORT_META_KEY]["suppressed"] = serde_json::json!([{"reason": "nolint"}]);
+        doc[REPORT_META_KEY]["some_later_key"] = serde_json::json!([{"reason": "nolint"}]);
         let r = parse_report(&serde_json::to_vec(&doc).unwrap()).unwrap();
         assert_eq!(r.findings.len(), 1);
     }
@@ -2720,10 +2873,12 @@ mod tests {
             "the first three after the (file, line, col) sort"
         );
         assert_eq!(g.hidden, vec!["2 more hidden by max-same-issues: 3"]);
-        let msg = g.message().unwrap();
+        let msg = g.message("m").unwrap();
         assert!(msg.starts_with("lint found 5 issue(s):"), "{msg}");
         assert!(
-            msg.ends_with("2 more hidden by max-same-issues: 3"),
+            msg.ends_with(
+                "2 more hidden by max-same-issues: 3\n0 suppressed; heph inspect lint //m"
+            ),
             "{msg}"
         );
 
@@ -3537,7 +3692,7 @@ mod tests {
         let only = report_of(serde_json::json!({"example.com/mylib": {"gofmt": [
             with_fix(8, 40, true),
         ]}}));
-        assert_eq!(gate_of(&[("", only)]).message(), None);
+        assert_eq!(gate_of(&[("", only)]).message("p"), None);
     }
 
     #[test]
