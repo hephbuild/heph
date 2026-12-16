@@ -1694,6 +1694,14 @@ async fn go_format_unchanged_sources_hit_old_cache_entry() -> anyhow::Result<()>
         .map(|f| format!("{:?}", heph::pluginfs::file_addr(f).format()))
         .collect::<Vec<_>>()
         .join(", ");
+    // The coordinates the provider passes (D19): copied as written, so the
+    // hand-built target is the same def.
+    let field = |name: &str| -> String {
+        match spec.config.get(name) {
+            Some(Value::String(s)) => format!("{s:?}"),
+            other => panic!("field {name}: {other:?}"),
+        }
+    };
     ws.write_build_file(
         "lib",
         &format!(
@@ -1701,9 +1709,13 @@ async fn go_format_unchanged_sources_hit_old_cache_entry() -> anyhow::Result<()>
 target(
     name = "old_format",
     driver = "go.format",
+    module_path = {},
+    run_go = {},
     deps = {{"": [{old_sources}], "govet_tool": [{}], "config": [{}]}},
 )
 "#,
+            field("module_path"),
+            field("run_go"),
             group("govet_tool"),
             group("config")
         ),
