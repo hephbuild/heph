@@ -294,13 +294,22 @@ pub struct Extras {
     /// the command here, unchanged, and keeps `pins_presented_files`'
     /// default, so heph takes it to pin the presented credential files.
     pub pinning_runner: bool,
+    /// The engine's sign-in fixture as plugin `fake` (component
+    /// `fake.account`), steered through this control.
+    pub sign_in: Option<Arc<heph::engine::sign_in_fixture::Control>>,
+    /// Serve that fixture across the plugin seam (the stable-ABI handle a
+    /// cdylib hands the host), not in process.
+    pub sign_in_through_seam: bool,
 }
 
 impl Extras {
     /// Whether these add nothing [`reopen`](Workspace::reopen) could not
     /// rebuild: it keeps the parallelism.
     fn is_empty(&self) -> bool {
-        !self.oci_runner && self.fake_fuse_dirs.is_none() && !self.pinning_runner
+        !self.oci_runner
+            && self.fake_fuse_dirs.is_none()
+            && !self.pinning_runner
+            && self.sign_in.is_none()
     }
 }
 
@@ -403,6 +412,12 @@ impl Workspace {
         Self::build_with(None, false, Vec::new(), Some(timing), extras)
     }
 
+    /// The usual engine plus `extras`. Such a workspace cannot be
+    /// [`reopen`](Self::reopen)ed.
+    pub fn with_extras(extras: Extras) -> Self {
+        Self::build_with(None, false, Vec::new(), None, extras)
+    }
+
     fn build(
         p: Option<usize>,
         keep_failed_sandboxes: bool,
@@ -430,6 +445,8 @@ impl Workspace {
             fake_fuse_dirs,
             parallelism,
             pinning_runner,
+            sign_in,
+            sign_in_through_seam,
         } = extras;
         let p = p.or(parallelism);
         let builder = WorkspaceBuilder::new()
@@ -463,6 +480,24 @@ impl Workspace {
                 let mut parts = PluginParts::default();
                 parts.runners.push(Arc::new(PinningRunner));
                 Ok(parts)
+            })
+        } else {
+            builder
+        };
+        let builder = if let Some(control) = sign_in {
+            builder.with_plugin("fake", move |_| {
+                let source = heph::engine::sign_in_fixture::source(control);
+                let source: Arc<dyn hplugin::credential::source::CredentialSource> =
+                    if sign_in_through_seam {
+                        Arc::new(hplugin_stabby::credential::PluginSource::new(
+                            "fake",
+                            "account".to_owned(),
+                            hplugin_sdk::stabby::make_dyn_source(source),
+                        ))
+                    } else {
+                        source
+                    };
+                Ok(PluginParts::default().with_sources(vec![source]))
             })
         } else {
             builder
