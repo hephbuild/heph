@@ -9,6 +9,7 @@ mod driver_golist;
 mod driver_link;
 mod driver_lint;
 mod driver_lint_facts;
+mod driver_lint_inspect;
 mod driver_lint_std_facts;
 mod driver_testmain;
 mod embed;
@@ -46,6 +47,7 @@ pub use driver_golist::GoGolistDriver;
 pub use driver_link::GoLinkDriver;
 pub use driver_lint::{GoLintDriver, GoLintFixDriver, GoLintGateDriver};
 pub use driver_lint_facts::GoLintFactsDriver;
+pub use driver_lint_inspect::GoLintInspectDriver;
 pub use driver_lint_std_facts::GoLintStdFactsDriver;
 pub use driver_testmain::GoTestmainDriver;
 // For `plugingo-e2e`, which swaps in one finding a counting `go`
@@ -104,6 +106,8 @@ pub fn managed_drivers(
         Box::new(GoLintGateDriver::new()),
         // Fix: applies the report's suggested fixes back into source (codegen).
         Box::new(GoLintFixDriver::new()),
+        // Inspect: what a package's lint enables and suppresses (A18).
+        Box::new(GoLintInspectDriver::new().with_default_runner(runner.clone())),
         // Formatters (gofmt/gofumpt/goimports) via heph-govet's -format mode.
         Box::new(GoFormatDriver::fix().with_default_runner(runner.clone())),
         Box::new(GoFormatDriver::check().with_default_runner(runner)),

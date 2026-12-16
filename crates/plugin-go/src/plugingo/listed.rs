@@ -48,6 +48,8 @@ pub(crate) const DRIVER_EXEC: &str = "exec";
 pub(crate) const DRIVER_LINT_FIX: &str = "go.lint_fix";
 /// `lint-check`.
 pub(crate) const DRIVER_LINT_GATE: &str = "go.lint_gate";
+/// `lint-inspect` (never listed).
+pub(crate) const DRIVER_LINT_INSPECT: &str = "go.lint_inspect";
 /// `format`.
 pub(crate) const DRIVER_FORMAT: &str = "go.format";
 /// `format-check`.
