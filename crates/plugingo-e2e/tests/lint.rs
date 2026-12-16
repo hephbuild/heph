@@ -708,7 +708,8 @@ provider_state(
 
 // ---------------------------------------------------------------------------
 // Facts everywhere (D12): every package a linted unit imports, std and
-// third-party included, contributes its facts through a `_lint-facts` target.
+// third-party included, contributes its facts through a `_lint-facts` target;
+// the whole standard library through one, `@heph/go/std:_lint-facts`.
 // ---------------------------------------------------------------------------
 
 /// Builds `addr` in one request; every target's cache outcome in that request,
@@ -732,7 +733,9 @@ async fn cache_outcomes(
     drop(result?);
     let bg = rs.bg_pending();
     drop(rs);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Sandbox cleanup: ~10ms alone, but up to 40s when `cargo test` runs this
+    // file's rows as threads of one process, each removing cold sandboxes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while bg.load(std::sync::atomic::Ordering::Acquire) > 0 {
         assert!(
             std::time::Instant::now() < deadline,
@@ -761,7 +764,8 @@ fn lint_facts_outcomes(outcomes: &[(String, CacheOutcomeKind)]) -> Vec<(String, 
 }
 
 /// D12: SA1019 on a deprecated standard function needs `io/ioutil`'s
-/// `deprecated` facts, which only a std `_lint-facts` provides: with the
+/// `deprecated` facts, which only the std facts target
+/// (`@heph/go/std:_lint-facts`) provides: with the
 /// types-only stub the finding is silently missing. golangci reports it
 /// (`go 1.21` is past the deprecation in 1.16).
 #[tokio::test]
@@ -827,8 +831,8 @@ async fn lint_facts_are_cache_hits_across_a_config_edit() -> anyhow::Result<()> 
     assert!(
         cold_facts
             .iter()
-            .any(|(a, _)| a.contains("@heph/go/std/fmt:_lint-facts")),
-        "cmd imports fmt, whose facts come from its `_lint-facts`: {cold:#?}"
+            .any(|(a, _)| a.starts_with("//@heph/go/std:_lint-facts@")),
+        "cmd imports fmt, whose facts come from the std facts target: {cold:#?}"
     );
 
     let warm = cache_outcomes(&ws, target).await?;
@@ -898,6 +902,12 @@ async fn lint_facts_bytes_do_not_depend_on_the_sandbox() -> anyhow::Result<()> {
             .any(|(f, _)| f.contains("github.com/pkg/errors")),
         "the third-party module has a `_lint-facts`: {facts:#?}"
     );
+    assert!(
+        facts
+            .iter()
+            .any(|(f, _)| f.starts_with("//@heph/go/std:_lint-facts@")),
+        "the std facts target is compared too: {facts:#?}"
+    );
 
     // The host GOROOT is the same in both workspaces, so equality alone would
     // not catch it: it must be absent.
@@ -916,10 +926,14 @@ async fn lint_facts_bytes_do_not_depend_on_the_sandbox() -> anyhow::Result<()> {
     {
         let in_a = facts_bytes(&*a.run(addr).await?);
         let in_b = facts_bytes(&*b.run(addr).await?);
+        assert!(!in_a.is_empty(), "{addr} holds no facts file");
         if in_a != in_b {
             differ.push(addr);
         }
-        let contains = |needle: &str| in_a.windows(needle.len()).any(|w| w == needle.as_bytes());
+        let contains = |needle: &str| {
+            in_a.iter()
+                .any(|(_, bytes)| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        };
         if contains(&goroot) || contains(&home) {
             absolute.push(addr);
         }
@@ -935,39 +949,99 @@ async fn lint_facts_bytes_do_not_depend_on_the_sandbox() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The bytes of the `lint.facts` a result holds.
-fn facts_bytes(result: &heph::engine::EResult) -> Vec<u8> {
+/// Every facts file a result holds (a unit's `lint.facts`, the std facts
+/// target's `std-facts/<import path>.facts`), with its bytes, by path.
+fn facts_bytes(result: &heph::engine::EResult) -> Vec<(String, Vec<u8>)> {
     use heph::hartifactcontent::WalkEntryKind;
     let mut out = Vec::new();
     for artifact in &result.artifacts {
         for entry in artifact.walk().expect("walk artifacts") {
             let entry = entry.expect("artifact entry");
+            let path = entry.path.to_string_lossy().into_owned();
             if let (true, WalkEntryKind::File { mut data, .. }) =
-                (entry.path.ends_with("lint.facts"), entry.kind)
+                (path.ends_with(".facts"), entry.kind)
             {
-                std::io::Read::read_to_end(&mut data, &mut out).expect("read facts");
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut data, &mut bytes).expect("read facts");
+                out.push((path, bytes));
             }
         }
     }
+    out.sort();
     out
 }
 
-/// A std `_lint-facts` reads `<goroot>/src/<import_path>/<file>`: under the
-/// pinned SDK that GOROOT is the staged toolchain tool, so its `src/` must be
-/// staged with it (`support_files`). `unicode/utf8` imports nothing, so this
-/// builds no std archive.
+/// The std facts target lists std with the staged toolchain's `go list` and
+/// reads `<goroot>/src/<import_path>/<file>`: under the pinned SDK that GOROOT
+/// is the staged toolchain tool, so its `src/` must be staged with it
+/// (`support_files`). It builds no std archive.
 #[tokio::test]
 async fn lint_facts_of_std_read_the_pinned_sdks_sources() -> anyhow::Result<()> {
     require_go!();
     let ws = common::make_workspace_hermetic_tree_govet(common::fixture("with_dep")?)?;
 
-    let result = ws
-        .run("//@heph/go/std/unicode/utf8:_lint-facts@v=host,vp=\"\"")
-        .await?;
+    let outcomes = cache_outcomes(&ws, "//@heph/go/std:_lint-facts@v=host,vp=\"\"").await?;
+    let archives: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.contains(":build_lib") || a.contains(":install"))
+        .collect();
+    assert!(archives.is_empty(), "no std archive: {archives:#?}");
+    let result = ws.run("//@heph/go/std:_lint-facts@v=host,vp=\"\"").await?;
     let paths = common::artifact_paths(&result);
+    for ip in ["unicode/utf8", "fmt", "net/http"] {
+        let want = std::path::Path::new("@heph/go/std/std-facts").join(format!("{ip}.facts"));
+        assert!(
+            paths.iter().any(|p| p.ends_with(&want)),
+            "{ip}'s facts come from the SDK's sources, got {} paths, e.g. {:?}",
+            paths.len(),
+            paths.first()
+        );
+    }
+    Ok(())
+}
+
+/// One std facts target per variant: an importer of `net/http` (about 180 std
+/// packages deep) gets exactly one `@heph/go/std:_lint-facts`, no per-package
+/// std `_lint-facts`, and no std `build_lib` beyond its own direct import. The
+/// per-package wiring built ~560 more targets for this.
+#[tokio::test]
+async fn lint_creates_one_std_facts_target() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"net/http\"\n\n\
+         // Get gets url.\n\
+         func Get(url string) (*http.Response, error) { return http.Get(url) }\n",
+    );
+
+    let outcomes = cache_outcomes(&ws, "//lib:_lint-analyze@v=host").await?;
+    let std_facts: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.starts_with("//@heph/go/std:_lint-facts@"))
+        .collect();
+    assert_eq!(std_facts.len(), 1, "one std facts target: {std_facts:#?}");
+    let per_package: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.starts_with("//@heph/go/std/") && a.contains(":_lint-facts"))
+        .collect();
     assert!(
-        paths.iter().any(|p| p.ends_with("lint.facts")),
-        "the std package's facts come from the SDK's sources, got {paths:?}"
+        per_package.is_empty(),
+        "no per-package std facts: {} of them, e.g. {:?}",
+        per_package.len(),
+        per_package.first()
+    );
+    let std_libs: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.starts_with("//@heph/go/std/") && a.contains(":build_lib"))
+        .map(|(a, _)| a.as_str())
+        .collect();
+    assert!(
+        std_libs
+            .iter()
+            .all(|a| a.starts_with("//@heph/go/std/net/http:build_lib@")),
+        "only the analyzed package's direct std import compiles: {} std build_lib, {std_libs:#?}",
+        std_libs.len()
     );
     Ok(())
 }
