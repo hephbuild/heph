@@ -15,7 +15,7 @@ use crate::plugingo::listed;
 use crate::plugingo::pkg_analysis::{
     GoPackage, PackageAddrs, decode_go_package, decode_package_addrs, find_module_for_import,
     is_stdlib_import_path, parse_go_mod_go_version, parse_go_mod_module_path,
-    parse_go_mod_requires, parse_go_sum_modules, path_in_prefix,
+    parse_go_mod_requires, parse_go_mod_toolchain, parse_go_sum_modules, path_in_prefix,
 };
 use crate::plugingo::target_attached::{self, TestBinary, UseCase};
 use crate::plugingo::target_bin;
@@ -212,6 +212,8 @@ pub(crate) struct GoModData {
     pub module_path: String,
     /// The `go` directive, the module's language version.
     pub go_version: Option<String>,
+    /// The `toolchain` directive's name as written (`go1.22.5`).
+    pub toolchain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2873,6 +2875,12 @@ impl ProviderInner {
                     GoPackageKind::ThirdParty { module, .. } => module.as_str(),
                     GoPackageKind::Stdlib { .. } => return Err(GetError::NotFound),
                 };
+                // golangci-lint's `run.go` (D4), never `gotool` (`host`, an addr).
+                // Its own input, not the cfg's `GoVersion`: that is a language
+                // version, and `run.go` keeps the patch gosec's rules gate on.
+                let run_go = self
+                    .golangci_run_go(&module_root)
+                    .map_err(GetError::Other)?;
 
                 let spec = crate::plugingo::driver_lint::build_lint_spec(
                     crate::plugingo::driver_lint::LintParams {
@@ -2883,6 +2891,7 @@ impl ProviderInner {
                         factors: &factors,
                         go_version: &self.go_version,
                         module: pkg.module.as_ref(),
+                        run_go: Some(&run_go),
                         transitive_libs: &libs,
                         facts_libs: &facts_libs,
                         src_addrs: &src_addrs,
@@ -4068,6 +4077,22 @@ impl ProviderInner {
             .map_err(unwrap_arc_err)
     }
 
+    /// golangci-lint's `run.go` default for the module at `module_root`, as
+    /// heph-govet's `-heph-run-go` takes it: go.mod's `toolchain`, else `go`
+    /// plus its `go` directive.
+    fn golangci_run_go(&self, module_root: &Path) -> anyhow::Result<String> {
+        let go_mod = self.load_go_mod(module_root)?;
+        Ok(go_mod.toolchain.clone().unwrap_or_else(|| {
+            format!(
+                "go{}",
+                go_mod
+                    .go_version
+                    .as_deref()
+                    .unwrap_or(crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION)
+            )
+        }))
+    }
+
     fn load_go_mod(&self, module_root: &Path) -> anyhow::Result<Arc<GoModData>> {
         let go_mod_path = module_root.join("go.mod");
         if let Some(hit) = self.go_mod_cache.read().get(&go_mod_path) {
@@ -4109,12 +4134,14 @@ impl ProviderInner {
                 requires,
                 module_path: parse_go_mod_module_path(&content).unwrap_or_default(),
                 go_version: parse_go_mod_go_version(&content),
+                toolchain: parse_go_mod_toolchain(&content),
             })
         } else {
             Arc::new(GoModData {
                 requires: Vec::new(),
                 module_path: String::new(),
                 go_version: None,
+                toolchain: None,
             })
         };
         let mut w = self.go_mod_cache.write();
@@ -6514,6 +6541,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         // The module's `go` directive, never `gotool`.
         assert_eq!(config_str(&plain.target_spec, "module_go_version"), "1.21");
         assert_eq!(config_str(&test.target_spec, "module_go_version"), "1.21");
+        assert_eq!(config_str(&plain.target_spec, "run_go"), "go1.21");
         assert_eq!(src_basenames(&plain.target_spec), ["pkgb.go"]);
         let out = match plain.target_spec.config.get("out") {
             Some(Value::Map(m)) => m.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
