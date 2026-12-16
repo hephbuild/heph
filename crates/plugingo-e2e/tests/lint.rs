@@ -203,20 +203,13 @@ async fn lint_default_all_reports_gosec_and_forbidigo() -> anyhow::Result<()> {
     require_go!();
     let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
     ws.write_file("cmd/main.go", T10_MAIN);
-    // `all`, minus the linters heph-govet cannot run yet. Each fails the
-    // analyze outright rather than changing the findings:
-    // - contextcheck is refused until its findings are known to match
-    //   golangci's, which analyzes every loaded package at once (O18);
-    // - depguard (its default `$gostd` rule) and gocritic (its embedded
-    //   ruleguard rules type-check against `fmt`) read GOROOT, which the
-    //   sandbox does not give a `-trimpath` heph-govet (layer 3, D15);
-    // - gomodguard and gomodguard_v2 read `go.mod`, which is not staged, and
-    //   gomoddirectives runs `go list -m` (layer 3, D15).
+    // `all`, minus contextcheck: heph-govet refuses it until its findings
+    // are known to match golangci's, which analyzes every loaded package at
+    // once (O18, D24). The toolchain and go.mod linters run on what the
+    // provider stages (D15).
     ws.write_file(
         ".golangci.yml",
-        "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n\
-         \x20   - depguard\n    - gocritic\n    - gomodguard\n    - gomodguard_v2\n\
-         \x20   - gomoddirectives\n",
+        "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n",
     );
 
     let Err(err) = ws.run("//cmd:lint-check").await else {
