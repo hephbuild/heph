@@ -474,6 +474,9 @@ pub const PRESENTER_MERGE: u32 = 4;
 pub const PRESENTER_RESPOND: u32 = 5;
 /// `check(&CheckRequest)` → `Vec<Claim>`.
 pub const PRESENTER_CHECK: u32 = 6;
+/// `serve(&ServeRequest)` → `ServeResponse` (since 0.26.0). Called only on
+/// a presenter whose declaration has a `listener`.
+pub const PRESENTER_SERVE: u32 = 7;
 
 /// An owned, ABI-stable handle to a plugin's credential presenter.
 pub type DynCredentialPresenter =

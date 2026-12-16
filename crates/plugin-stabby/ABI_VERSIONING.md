@@ -241,7 +241,8 @@ skipped in silence.
 
 ## History of breaks
 
-- **0.26.0** (break, layout) — remote cache backends.
+- **0.26.0** (break, layout) — remote cache backends, and a presenter's
+  HTTP listener.
   `PluginComponents` gains `cache_backends` (`NamedBackend`: a
   `StableCacheBackend` under its local name). Three frozen methods, each a
   dispatch on a method id: `call`, synchronous, for `BACKEND_DECLARATION`
@@ -272,6 +273,22 @@ skipped in silence.
   A presenter's `MaterialKindDecl` gains `aliases` (other spellings of a
   field, by its canonical name; absent reads as none), which the host's
   kind check and every reader of the field honour.
+  In the same version (it was never released apart): `PresenterDecl` gains
+  `listener` (`ListenerDecl`: the request `headers` the host forwards, by
+  name, whether it forwards the `body`, at most 64 KiB, and an
+  `unreachable_hint` the host appends to its warning for a consumer that
+  runs through a runner; left out of the JSON when unset, absent reads as
+  none). For each credential presented
+  through such a presenter as a helper, the host binds `127.0.0.1` on a
+  kernel-picked port for the run's life and hands `present` a
+  `ListenerHandle` in `PresentRequest.listener` (the address and a secret
+  minted per listener; absent reads as none, and a presenter that declares
+  a listener refuses then); each request goes to the presenter method
+  `PRESENTER_SERVE` (7): a `ServeRequest` (method, path, query, the declared
+  headers, the body when declared, the listener's secret, the current
+  material or why there is none, the presenter's config) answered by a
+  `ServeResponse` (status, headers, body). A method id and serde-default
+  fields, not a layout of their own.
   Every request and reply struct
   (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
   as its default, so a field added in a patch decodes at both ends.

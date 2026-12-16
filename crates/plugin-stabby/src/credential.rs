@@ -14,8 +14,8 @@ use crate::abi::{
     CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND,
     DynCredentialPresenter, DynCredentialSource, DynSourceContext, PRESENTER_CHECK,
     PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
-    PRESENTER_RESPOND, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS, StableCredentialPresenterDyn,
-    StableCredentialSourceDyn, StableSourceContext,
+    PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS,
+    StableCredentialPresenterDyn, StableCredentialSourceDyn, StableSourceContext,
 };
 use crate::credential_wire::{self, ERR, OK, Reply};
 use crate::seam::panic_text;
@@ -29,7 +29,7 @@ use hplugin::credential::source::{
 };
 use hplugin::credential::{
     AcceptedField, CheckRequest, Claim, CredentialPresenter, MergeRequest, Merged, PresentRequest,
-    PresenterDecl, Rendered, RespondRequest,
+    PresenterDecl, Rendered, RespondRequest, ServeRequest, ServeResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -162,6 +162,10 @@ impl CredentialPresenter for PluginPresenter {
 
     fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         self.call(PRESENTER_RESPOND, "respond", Stage::Run, request(req)?)
+    }
+
+    fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+        self.call(PRESENTER_SERVE, "serve", Stage::Run, request(req)?)
     }
 }
 

@@ -511,6 +511,7 @@ pub mod testing {
             dir: PathBuf::from("/s/.heph/auth/c"),
             files: BTreeMap::new(),
             helper: Some(call()),
+            listener: None,
         }
     }
 

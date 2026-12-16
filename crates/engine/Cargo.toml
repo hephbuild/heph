@@ -48,6 +48,12 @@ enclose = "1"
 flate2 = "1.1.11"
 futures = "0.3.34"
 glob = "0.3"
+# A credential presenter's HTTP listener (`credential_listener`): an HTTP/1.1
+# server on 127.0.0.1. The same hyper reqwest already pulls in, with its
+# server half on; no new crate reaches the lockfile.
+http-body-util = "0.1"
+hyper = { version = "1.12", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 indexmap = "2"
 object_store = { version = "0.14.2", features = ["http", "tokio"] }
 # The object-store backend kit, for core's own `http(s)://`, `file://` and

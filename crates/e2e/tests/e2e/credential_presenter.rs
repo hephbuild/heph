@@ -79,6 +79,7 @@ fn request(dir: &Path, rendered: &serde_json::Value) -> PresentRequest {
         dir: dir.to_path_buf(),
         files: BTreeMap::new(),
         helper: None,
+        listener: None,
     }
 }
 
@@ -445,5 +446,95 @@ target(name = "a", driver = "bash", out = "o.txt", cache = False,
     let msg = format!("{e:#}");
     assert!(msg.contains("`auth.nope`"), "{msg}");
     assert!(!marker.exists(), "nothing acquired");
+    Ok(())
+}
+
+/// A presenter declaring a listener that fails to present, quoting the
+/// listener's secret in its error, and keeps the secret for the test.
+struct Leaky {
+    secret: Arc<std::sync::OnceLock<String>>,
+}
+
+impl CredentialPresenter for Leaky {
+    fn name(&self) -> &str {
+        "leaky"
+    }
+
+    fn declaration(&self) -> PresenterDecl {
+        PresenterDecl {
+            listener: Some(hplugin::credential::ListenerDecl::default()),
+            ..PresenterDecl::default()
+        }
+    }
+
+    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+        let secret = req
+            .listener
+            .as_ref()
+            .map(|l| l.secret.clone())
+            .unwrap_or_default();
+        // The first presentation's: a later one fails the same way.
+        drop(self.secret.set(secret.clone()));
+        anyhow::bail!("leaky cannot present with {secret}")
+    }
+}
+
+/// The listener's secret is scrubbed out of the consumer's failure like the
+/// material (I7), from the moment the listener is opened: a presenter that
+/// fails quoting it leaves it in neither `run --json` nor `inspect failure
+/// --json`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listeners_secret_is_scrubbed_from_the_consumers_failure() -> anyhow::Result<()> {
+    let secret = Arc::new(std::sync::OnceLock::new());
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .with_plugin(PLUGIN, {
+            let secret = Arc::clone(&secret);
+            move |_| {
+                Ok(
+                    heph::engine::PluginParts::default().with_presenters(vec![Arc::new(Leaky {
+                        secret: Arc::clone(&secret),
+                    })]),
+                )
+            }
+        })
+        .build()?;
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"leaky-material\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"helper": {{"presenter": "{PLUGIN}.leaky"}}}})"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["true > o.txt"])"#,
+    );
+    let addr = heph::htaddr::parse_addr("//app:a")?;
+    let m = heph::htmatcher::Matcher::Addr(addr.clone());
+    let run = crate::run_json::run_json(&ws.engine, &m, &["--json"], None).await;
+    assert!(run.res.is_err(), "//app:a must fail");
+    ws.engine.failure_slots().writes_drained().await;
+    let secret = secret.get().cloned().expect("presented");
+    assert!(secret.len() >= 32, "{secret}");
+    let entries = serde_json::to_string(&run.entries)?;
+    assert!(
+        entries.contains("leaky cannot present with [redacted]"),
+        "the failure, its secret scrubbed: {entries}"
+    );
+    for (what, text) in [
+        ("run --json", entries.clone()),
+        ("the report", run.report.clone()),
+        (
+            "inspect failure --json",
+            crate::failure_secrets::inspect_json(&ws.engine, "//app:a")?,
+        ),
+    ] {
+        assert!(!text.contains(&secret), "{what} holds the secret:\n{text}");
+    }
     Ok(())
 }
