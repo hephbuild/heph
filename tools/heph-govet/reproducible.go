@@ -20,19 +20,29 @@ package main
 //     (rawVetxEnv), then puts its facts in canonical order (gobcanon.go) and
 //     writes cfg.VetxOutput. The child is the whole run; the parent only waits
 //     for it and rewrites the file.
+//   - Gob numbers a type the first time any encoder in the process sends it,
+//     and writes that id into the stream. A process that writes one facts
+//     file numbers its types in the order that file holds them; one that
+//     writes many (`-std-facts`, stdfacts.go) in the order its packages
+//     happen to finish. fixGobTypeIDs numbers every type a fact can send
+//     before any facts are written, in the producers' order, so the ids are
+//     the same in every run.
 
 import (
 	"encoding/binary"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -129,6 +139,71 @@ func canonicalVetx(data []byte) error {
 		return fmt.Errorf("vetx header claims 12+%d+%d bytes, file has %d", typesLen, factsLen, len(data))
 	}
 	return canonicalGob(data[12+typesLen:])
+}
+
+// fixGobTypeIDs has gob number, in order, every type that encoding a value of
+// one of facts can send: each type reachable through gob-encoded (exported)
+// fields, and through a GobEncoder's payload, which is a gob stream of its own
+// (x/tools' inline.Callee and inline.shadowMap) held in fields gob does not
+// see. Encoding a zero value numbers a type and its whole field tree; a
+// GobEncoder's zero value is encoded by hand too, to number its payload's
+// types. An interface held anywhere in that tree is an error: the types it
+// may hold are only known when one is encoded, and would be numbered then.
+func fixGobTypeIDs(facts []reflect.Type) error {
+	seen := map[reflect.Type]bool{}
+	var visit func(t reflect.Type, path string) error
+	visit = func(t reflect.Type, path string) error {
+		for t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		if seen[t] {
+			return nil
+		}
+		seen[t] = true
+		switch t.Kind() {
+		case reflect.Interface:
+			return fmt.Errorf("fact field %s is an interface (%s): gob would number its dynamic types as a run first encodes them, and facts files would differ between runs", path, t)
+		case reflect.Chan, reflect.Func, reflect.UnsafePointer:
+			return nil // gob neither sends nor numbers these
+		}
+		zero := reflect.New(t).Interface()
+		// An error (a struct with no exported field) leaves nothing a fact
+		// can send: gob refuses the same value inside a fact.
+		_ = gob.NewEncoder(io.Discard).Encode(zero)
+		enc, nested := zero.(gob.GobEncoder)
+		if nested {
+			if _, err := enc.GobEncode(); err != nil {
+				return fmt.Errorf("gob-encode a zero %s (%s): %w", t, path, err)
+			}
+		}
+		switch t.Kind() {
+		case reflect.Struct:
+			for i := range t.NumField() {
+				f := t.Field(i)
+				// A GobEncoder's payload is in fields gob does not read.
+				if !f.IsExported() && !nested {
+					continue
+				}
+				if err := visit(f.Type, path+"."+f.Name); err != nil {
+					return err
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			return visit(t.Elem(), path+"[]")
+		case reflect.Map:
+			if err := visit(t.Key(), path+"[key]"); err != nil {
+				return err
+			}
+			return visit(t.Elem(), path+"[value]")
+		}
+		return nil
+	}
+	for _, f := range facts {
+		if err := visit(f, f.String()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // trimAnalyzer runs after every analyzer in reqs and renames the package's

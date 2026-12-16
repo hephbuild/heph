@@ -405,7 +405,9 @@ func decodeFacts(t *testing.T, path string) []decodedFact {
 		for _, pl := range pls {
 			all = append(all, pl.linter.analyzers...)
 		}
-		registerFactTypes(all)
+		if err := registerFactTypes(all); err != nil {
+			t.Fatal(err)
+		}
 	})
 	data := readFile(t, path)
 	if len(data) < 12 || string(data[:4]) != vetxMagic {
