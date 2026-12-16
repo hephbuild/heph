@@ -320,6 +320,122 @@ async fn lint_nolint_directive_in_a_test_file_is_used() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The `lint-inspect.json` document a result holds.
+fn lint_inspect_doc(result: &heph::engine::EResult) -> serde_json::Value {
+    use heph::hartifactcontent::WalkEntryKind;
+    let mut out = Vec::new();
+    for artifact in &result.artifacts {
+        for entry in artifact.walk().expect("walk artifacts") {
+            let entry = entry.expect("artifact entry");
+            if let (true, WalkEntryKind::File { mut data, .. }) =
+                (entry.path.ends_with("lint-inspect.json"), entry.kind)
+            {
+                std::io::Read::read_to_end(&mut data, &mut out).expect("read document");
+            }
+        }
+    }
+    serde_json::from_slice(&out).expect("lint-inspect.json is a JSON document")
+}
+
+/// A18: after a passing `lint-check`, `lint-inspect` (what `heph inspect
+/// lint` prints) reads the reports the gate cached and executes nothing
+/// upstream. Its document names the config line that enabled each linter
+/// and the `//nolint` directive that suppressed a finding, with its
+/// position; `--json` passes this document through as written. A failing
+/// gate then names the suppressed count and the command.
+#[tokio::test]
+async fn lint_inspect_explains_a_passing_gate_from_its_cache() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/fail.go",
+        "package lib\n\nfunc fail() error { return nil }\n",
+    );
+    ws.write_file(
+        "lib/lib_test.go",
+        "package lib\n\nimport \"testing\"\n\nfunc TestFail(t *testing.T) {\n\
+         \tfail() //nolint:errcheck // the test ignores it\n\t_ = t\n}\n",
+    );
+    // `enable` is on line 6.
+    ws.write_file(".golangci.yml", &only_linters("errcheck, nolintlint", true));
+    assert_eq!(gate_message(&ws, "lib").await, None, "the gate passes");
+
+    let outcomes = cache_outcomes(&ws, "//lib:lint-inspect").await?;
+    let upstream_misses: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, o)| !a.ends_with(":lint-inspect") && *o == CacheOutcomeKind::Miss)
+        .collect();
+    assert!(
+        upstream_misses.is_empty(),
+        "lint-inspect reads the gate's cached reports: {outcomes:#?}"
+    );
+    assert!(
+        outcomes
+            .iter()
+            .any(|(a, _)| a.starts_with("//lib:_lint-analyze")),
+        "the reports are its inputs: {outcomes:#?}"
+    );
+
+    let doc = lint_inspect_doc(&*ws.run("//lib:lint-inspect").await?);
+    let shown = serde_json::to_string_pretty(&doc)?;
+    assert_eq!(doc["schema"], 1, "{shown}");
+    assert_eq!(doc["config"], ".golangci.yml", "{shown}");
+    assert_eq!(doc["default"], "none", "{shown}");
+    for name in ["errcheck", "nolintlint"] {
+        let linter = doc["linters"]
+            .as_array()
+            .and_then(|ls| ls.iter().find(|l| l["name"] == name))
+            .unwrap_or_else(|| panic!("{name} is enabled: {shown}"));
+        assert_eq!(linter["at"], ".golangci.yml:6", "{shown}");
+    }
+    let nolint = &doc["suppressed"]["nolint"];
+    // The test variant of every build sees the directive: one suppression.
+    assert_eq!(nolint["count"], 1, "{shown}");
+    assert!(nolint.get("omitted").is_none(), "{shown}");
+    let record = &nolint["sample"][0];
+    assert_eq!(record["linter"], "errcheck", "{shown}");
+    assert!(
+        record["posn"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("lib/lib_test.go:6:")),
+        "{shown}"
+    );
+    assert!(
+        record["by"]
+            .as_str()
+            .is_some_and(|b| b.starts_with("//nolint:errcheck")),
+        "{shown}"
+    );
+    assert_eq!(record["at"], "lib/lib_test.go:6", "{shown}");
+
+    let text = doc["text"].as_str().expect("a text string");
+    for want in [
+        "config: .golangci.yml (version 2)",
+        "linters.enable at .golangci.yml:6",
+        "suppressed: 1\n",
+        "  nolint: 1\n",
+        "by //nolint:errcheck",
+        "at lib/lib_test.go:6",
+    ] {
+        assert!(text.contains(want), "{want:?} not in:\n{text}");
+    }
+
+    // An unsuppressed finding fails the gate, which counts the suppressed
+    // one and names the command.
+    ws.write_file(
+        "lib/fail.go",
+        "package lib\n\nfunc fail() error { return nil }\n\nfunc use() { fail() }\n",
+    );
+    let msg = gate_message(&ws, "lib")
+        .await
+        .expect("the unchecked call fails the gate");
+    assert!(
+        msg.ends_with("\n1 suppressed; heph inspect lint //lib"),
+        "{msg}"
+    );
+    Ok(())
+}
+
 /// A3: an external test package (`package lib_test`) is linted as its own
 /// package, and its findings fail the gate; `run.tests: false` drops it.
 #[tokio::test]
