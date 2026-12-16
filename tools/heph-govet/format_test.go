@@ -1,9 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/golangci/golangci-lint/v2/pkg/config"
@@ -47,7 +47,7 @@ func formatCfg(t *testing.T, dir, body string) *config.Config {
 			t.Fatal(err)
 		}
 	}
-	lc, err := loadFormatConfig(path, newRecLog("test"))
+	lc, err := loadFormatConfig(path, formatGoVersion, newRecLog("test"))
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
@@ -144,126 +144,147 @@ func TestFormatConfigWithoutVersionIsRefused(t *testing.T) {
 	if err := os.WriteFile(path, []byte("formatters:\n  enable: [gofmt]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadFormatConfig(path, newRecLog("test")); err == nil {
+	if _, err := loadFormatConfig(path, formatGoVersion, newRecLog("test")); err == nil {
 		t.Fatal("a config with no `version: \"2\"` must be refused")
 	}
 }
 
-func TestEnabledFormattersDefaultsToGofmt(t *testing.T) {
-	got := enabledFormatters(nil)
-	if len(got) != 1 || got[0] != "gofmt" {
-		t.Fatalf("default should be [gofmt], got %v", got)
+// formatWith formats src as f.go with the formatters body's `formatters:`
+// block configures ("" is no config), and gci's module set to module.
+func formatWith(t *testing.T, body, module, src string) string {
+	t.Helper()
+	f, err := newFormatter(formatCfg(t, t.TempDir(), body), module)
+	if err != nil {
+		t.Fatalf("build the formatters: %v", err)
 	}
-}
-
-// defaultFormatters is golangci-lint's defaults for the formatters block.
-func defaultFormatters(t *testing.T) *config.Formatters {
-	return &formatCfg(t, t.TempDir(), "").Formatters
-}
-
-func TestFormatBytesGofmtReformats(t *testing.T) {
-	// Badly spaced but valid Go.
-	src := []byte("package p\nfunc  f( ){\n}\n")
-	out, err := formatBytes("f.go", src, []string{"gofmt"}, defaultFormatters(t))
+	out, err := f.format("f.go", []byte(src))
 	if err != nil {
 		t.Fatalf("format: %v", err)
 	}
-	if bytes.Equal(src, out) {
+	return string(out)
+}
+
+// enable is a config enabling the formatters names, with settings appended
+// under `formatters:` as given.
+func enable(settings string, names ...string) string {
+	return "version: \"2\"\nformatters:\n  enable: [" + strings.Join(names, ", ") + "]\n" + settings
+}
+
+// With none enabled, golangci-lint's meta-formatter is plain gofmt: it
+// reformats but does not simplify.
+func TestFormatWithoutFormattersIsPlainGofmt(t *testing.T) {
+	src := "package p\nfunc  f(s []int, a int) []int { return s[a:len(s)] }\n"
+	for _, body := range []string{"", "version: \"2\"\n"} {
+		out := formatWith(t, body, "", src)
+		if out == src || !strings.Contains(out, "s[a:len(s)]") {
+			t.Fatalf("config %q: want gofmt without -s, got %q", body, out)
+		}
+	}
+}
+
+func TestFormatGofmtReformats(t *testing.T) {
+	// Badly spaced but valid Go.
+	src := "package p\nfunc  f( ){\n}\n"
+	out := formatWith(t, enable("", "gofmt"), "", src)
+	if out == src {
 		t.Fatal("gofmt should have reformatted")
 	}
 	// Idempotent: formatting the formatted output is a no-op.
-	out2, err := formatBytes("f.go", out, []string{"gofmt"}, defaultFormatters(t))
-	if err != nil {
-		t.Fatalf("format2: %v", err)
-	}
-	if !bytes.Equal(out, out2) {
+	if again := formatWith(t, enable("", "gofmt"), "", out); again != out {
 		t.Fatal("gofmt must be idempotent")
 	}
 }
 
 // gofmt's -s is on unless the config turns it off: golangci's default for
 // `formatters.settings.gofmt.simplify` is true.
-func TestFormatBytesGofmtSimplify(t *testing.T) {
+func TestFormatGofmtSimplify(t *testing.T) {
 	// `s[a:len(s)]` simplifies to `s[a:]` only under -s.
-	src := []byte("package p\n\nfunc f(s []int, a int) []int { return s[a:len(s)] }\n")
-	simplified, err := formatBytes("f.go", src, []string{"gofmt"}, defaultFormatters(t))
-	if err != nil {
-		t.Fatalf("simplify: %v", err)
+	src := "package p\n\nfunc f(s []int, a int) []int { return s[a:len(s)] }\n"
+	if out := formatWith(t, enable("", "gofmt"), "", src); !strings.Contains(out, "s[a:]") {
+		t.Fatalf("simplify is the default, and rewrites s[a:len(s)] -> s[a:]: %s", out)
 	}
-	if !bytes.Contains(simplified, []byte("s[a:]")) {
-		t.Fatalf("simplify is the default, and rewrites s[a:len(s)] -> s[a:]: %s", simplified)
-	}
-
-	cfg := formatCfg(t, t.TempDir(), "version: \"2\"\nformatters:\n  settings:\n    gofmt:\n      simplify: false\n")
-	plain, err := formatBytes("f.go", src, []string{"gofmt"}, &cfg.Formatters)
-	if err != nil {
-		t.Fatalf("plain: %v", err)
-	}
-	if !bytes.Contains(plain, []byte("s[a:len(s)]")) {
-		t.Fatalf("with simplify: false the slice expr should be untouched: %s", plain)
+	off := enable("  settings:\n    gofmt:\n      simplify: false\n", "gofmt")
+	if out := formatWith(t, off, "", src); !strings.Contains(out, "s[a:len(s)]") {
+		t.Fatalf("with simplify: false the slice expr should be untouched: %s", out)
 	}
 }
 
-func TestFormatBytesGofumpt(t *testing.T) {
-	// gofumpt removes the blank line at the start of a block — a rule beyond gofmt.
-	src := []byte("package p\n\nfunc f() {\n\n\tx := 1\n\t_ = x\n}\n")
-	gofmted, err := formatBytes("f.go", src, []string{"gofmt"}, defaultFormatters(t))
-	if err != nil {
-		t.Fatalf("gofmt: %v", err)
+// gofmt's rewrite rules reach gofmt from the config.
+func TestFormatGofmtRewriteRules(t *testing.T) {
+	body := enable("  settings:\n    gofmt:\n      rewrite-rules:\n        - pattern: 'interface{}'\n"+
+		"          replacement: 'any'\n", "gofmt")
+	if out := formatWith(t, body, "", "package p\n\nvar x interface{}\n"); !strings.Contains(out, "var x any") {
+		t.Fatalf("the rewrite rule should turn interface{} into any: %q", out)
 	}
-	if !bytes.Contains(gofmted, []byte("{\n\n")) {
+}
+
+func TestFormatGofumpt(t *testing.T) {
+	// gofumpt removes the blank line at the start of a block — a rule beyond gofmt.
+	src := "package p\n\nfunc f() {\n\n\tx := 1\n\t_ = x\n}\n"
+	if out := formatWith(t, enable("", "gofmt"), "", src); !strings.Contains(out, "{\n\n") {
 		t.Fatal("precondition: gofmt keeps the leading blank line")
 	}
-	fumpted, err := formatBytes("f.go", src, []string{"gofumpt"}, defaultFormatters(t))
-	if err != nil {
-		t.Fatalf("gofumpt: %v", err)
-	}
-	if bytes.Contains(fumpted, []byte("{\n\n")) {
-		t.Fatalf("gofumpt should drop the leading blank line: %q", fumpted)
+	if out := formatWith(t, enable("", "gofumpt"), "", src); strings.Contains(out, "{\n\n") {
+		t.Fatalf("gofumpt should drop the leading blank line: %q", out)
 	}
 }
 
 // gofumpt's `extra.group-params` reaches gofumpt from the config.
-func TestFormatBytesGofumptExtraGroupParams(t *testing.T) {
-	src := []byte("package p\n\nfunc f(a int, b int) {}\n")
-	off, err := formatBytes("f.go", src, []string{"gofumpt"}, defaultFormatters(t))
-	if err != nil {
-		t.Fatalf("gofumpt: %v", err)
+func TestFormatGofumptExtraGroupParams(t *testing.T) {
+	src := "package p\n\nfunc f(a int, b int) {}\n"
+	if out := formatWith(t, enable("", "gofumpt"), "", src); out != src {
+		t.Fatalf("without extra rules the params stay apart: %q", out)
 	}
-	if !bytes.Equal(off, src) {
-		t.Fatalf("without extra rules the params stay apart: %q", off)
-	}
-	cfg := formatCfg(t, t.TempDir(), "version: \"2\"\nformatters:\n  settings:\n    gofumpt:\n      extra:\n        group-params: true\n")
-	on, err := formatBytes("f.go", src, []string{"gofumpt"}, &cfg.Formatters)
-	if err != nil {
-		t.Fatalf("gofumpt: %v", err)
-	}
-	if !bytes.Contains(on, []byte("f(a, b int)")) {
-		t.Fatalf("group-params should join the params: %q", on)
+	on := enable("  settings:\n    gofumpt:\n      extra:\n        group-params: true\n", "gofumpt")
+	if out := formatWith(t, on, "", src); !strings.Contains(out, "f(a, b int)") {
+		t.Fatalf("group-params should join the params: %q", out)
 	}
 }
 
-func TestFormatBytesGoimportsSortsExisting(t *testing.T) {
-	// Out-of-order, still-used imports get sorted; FormatOnly means none added.
-	src := []byte("package p\n\nimport (\n\t\"os\"\n\t\"fmt\"\n)\n\nfunc f() { fmt.Fprintln(os.Stdout) }\n")
-	out, err := formatBytes("f.go", src, []string{"goimports"}, defaultFormatters(t))
-	if err != nil {
-		t.Fatalf("goimports: %v", err)
-	}
-	fmtIdx := bytes.Index(out, []byte(`"fmt"`))
-	osIdx := bytes.Index(out, []byte(`"os"`))
+func TestFormatGoimportsSortsExisting(t *testing.T) {
+	src := "package p\n\nimport (\n\t\"os\"\n\t\"fmt\"\n)\n\nfunc f() { fmt.Fprintln(os.Stdout) }\n"
+	out := formatWith(t, enable("", "goimports"), "", src)
+	fmtIdx, osIdx := strings.Index(out, `"fmt"`), strings.Index(out, `"os"`)
 	if fmtIdx == -1 || osIdx == -1 || fmtIdx > osIdx {
 		t.Fatalf("goimports should sort fmt before os: %s", out)
 	}
 }
 
-func TestFormatBytesNoopWhenAlreadyFormatted(t *testing.T) {
-	src := []byte("package p\n")
-	out, err := formatBytes("f.go", src, []string{"gofmt", "gofumpt", "goimports"}, defaultFormatters(t))
-	if err != nil {
-		t.Fatalf("format: %v", err)
+// golines' max-len reaches golines from the config.
+func TestFormatGolinesMaxLen(t *testing.T) {
+	src := "package p\n\nfunc f(aaaaaaaaaa, bbbbbbbbbb, cccccccccc, dddddddddd string) {}\n"
+	if out := formatWith(t, enable("", "golines"), "", src); out != src {
+		t.Fatalf("under golines' default max-len (100) the line stays: %q", out)
 	}
-	if !bytes.Equal(src, out) {
+	short := enable("  settings:\n    golines:\n      max-len: 40\n", "golines")
+	if out := formatWith(t, short, "", src); !strings.Contains(out, "(\n\taaaaaaaaaa,") {
+		t.Fatalf("max-len: 40 should split the parameters: %q", out)
+	}
+}
+
+func TestFormatNoopWhenAlreadyFormatted(t *testing.T) {
+	src := "package p\n"
+	out := formatWith(t, enable("", "gofmt", "gofumpt", "goimports", "gci", "golines", "swaggo"), "example.com/m", src)
+	if out != src {
 		t.Fatalf("already-formatted file must be unchanged, got %q", out)
+	}
+}
+
+// An unknown formatter fails, as it fails golangci-lint: its loader refuses it.
+func TestFormatUnknownFormatterFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".golangci.yml")
+	writeGo(t, path, enable("", "gofmt", "nope"))
+	_, err := loadFormatConfig(path, formatGoVersion, newRecLog("test"))
+	if err == nil || !strings.Contains(err.Error(), "nope is not a formatter") {
+		t.Fatalf("want an error naming the formatter, got %v", err)
+	}
+}
+
+// A file a formatter cannot parse is left as it is, with a warning, and the
+// other formatters still run: golangci-lint's `fmt` does the same, and exits 0.
+func TestFormatUnparsableFileIsLeftAlone(t *testing.T) {
+	src := "package p\n\nfunc f( {\n"
+	if out := formatWith(t, enable("", "gofmt", "gofumpt"), "", src); out != src {
+		t.Fatalf("an unparsable file must be unchanged, got %q", out)
 	}
 }

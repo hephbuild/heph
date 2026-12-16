@@ -31,174 +31,176 @@ github.com/Djarvur/go-err113 v0.1.1 MIT [text 16]
 github.com/Masterminds/semver/v3 v3.5.0 MIT [text 17]
 github.com/MirrexOne/unqueryvet v1.5.4 MIT [text 18]
 github.com/OpenPeeDeeP/depguard/v2 v2.2.1 GPL-3.0 [text 19]
-github.com/alecthomas/go-check-sumtype v0.5.1-0.20260828200218-ae6904d28606 MIT OR Unlicense [text 20]
-github.com/alexkohler/nakedret/v2 v2.0.6 MIT [text 21]
-github.com/alexkohler/prealloc v1.1.0 MIT [text 21]
-github.com/alfatraining/structtag v1.0.0 BSD-3-Clause [text 22]
-github.com/alingse/asasalint v0.0.11 MIT [text 23]
-github.com/alingse/nilnesserr v0.2.0 MIT [text 24]
-github.com/ashanbrown/forbidigo/v2 v2.3.1 Apache-2.0 [text 25]
-github.com/ashanbrown/makezero/v2 v2.2.1 Apache-2.0 [text 25]
-github.com/beorn7/perks v1.0.1 MIT [text 26]
-github.com/bkielbasa/cyclop v1.2.3 MIT [text 27]
-github.com/blizzy78/varnamelen v0.8.0 MIT [text 28]
-github.com/bombsimon/wsl/v4 v4.7.0 MIT [text 29]
-github.com/bombsimon/wsl/v5 v5.9.0 MIT [text 30]
-github.com/breml/bidichk v0.3.3 MIT [text 31]
-github.com/breml/errchkjson v0.4.1 MIT [text 32]
-github.com/butuzov/ireturn v0.4.1 MIT [text 33]
-github.com/butuzov/mirror v1.3.3 MIT [text 33]
-github.com/catenacyber/perfsprint v0.10.1 MIT [text 34]
-github.com/ccojocar/zxcvbn-go v1.0.4 MIT [text 35]
-github.com/cespare/xxhash/v2 v2.3.0 MIT [text 36]
-github.com/charithe/durationcheck v0.0.11 Apache-2.0 [text 37]
-github.com/ckaznocha/intrange v0.3.1 MIT [text 38]
-github.com/curioswitch/go-reassign v0.3.0 MIT [text 39]
-github.com/daixiang0/gci v0.13.7 BSD-3-Clause [text 40]
-github.com/dave/dst v0.27.3 BSD-3-Clause [text 41]
-github.com/denis-tingaikin/go-header v0.5.0 GPL-3.0 [text 42]
-github.com/ettle/strcase v0.2.0 MIT [text 43]
-github.com/fatih/color v1.19.0 MIT [text 44]
-github.com/fatih/structtag v1.2.0 BSD-3-Clause [text 22]
-github.com/firefart/nonamedreturns v1.0.8 GPL-3.0 [text 45]
-github.com/fsnotify/fsnotify v1.9.0 BSD-3-Clause [text 46]
-github.com/fzipp/gocyclo v0.6.0 BSD-3-Clause [text 47]
-github.com/ghostiam/protogetter v1.0.1 MIT [text 48]
-github.com/go-critic/go-critic v0.15.0 MIT [text 49]
-github.com/go-toolsmith/astcast v1.1.0 MIT [text 50]
-github.com/go-toolsmith/astcopy v1.1.0 MIT [text 50]
-github.com/go-toolsmith/astequal v1.2.0 MIT [text 51]
-github.com/go-toolsmith/astfmt v1.1.0 MIT [text 50]
-github.com/go-toolsmith/astp v1.1.0 MIT [text 50]
-github.com/go-toolsmith/strparse v1.1.0 MIT [text 50]
-github.com/go-toolsmith/typep v1.1.0 MIT [text 50]
-github.com/go-viper/mapstructure/v2 v2.5.0 MIT [text 52]
-github.com/gobwas/glob v0.2.3 MIT [text 53]
-github.com/godoc-lint/godoc-lint v0.11.4 MIT [text 54]
-github.com/golang/protobuf v1.5.3 BSD-3-Clause [text 55]
-github.com/golangci/asciicheck v0.5.0 MIT [text 56]
-github.com/golangci/canonicalheader v0.0.0-20260827115959-a25c71c521f6 MIT [text 57]
-github.com/golangci/dupl v0.0.0-20260401084720-c99c5cf5c202 MIT [text 58]
-github.com/golangci/go-printf-func-name v0.1.1 MIT [text 59]
-github.com/golangci/gofmt v0.0.0-20260820135601-e84e05053792 BSD-3-Clause [text 60]
-github.com/golangci/golangci-lint/v2 v2.14.0 GPL-3.0 [text 45]
-github.com/golangci/golines v0.15.0 MIT [text 61]
-github.com/golangci/misspell v0.8.0 MIT [text 62]
-github.com/golangci/plugin-module-register v0.1.2 Apache-2.0 [text 63]
-github.com/golangci/revgrep v0.8.0 Apache-2.0 [text 64]
-github.com/golangci/rowserrcheck v0.0.0-20260419091836-c5f79b8a11ba MIT [text 65]
-github.com/golangci/swaggoswag v0.0.0-20250504205917-77f2aca3143e MIT [text 66]
-github.com/golangci/unconvert v0.0.0-20250410112200-a129a6e6413e BSD-3-Clause [text 67]
-github.com/google/go-cmp v0.7.0 BSD-3-Clause [text 68]
-github.com/gordonklaus/ineffassign v0.2.0 MIT [text 69]
-github.com/gostaticanalysis/analysisutil v0.7.1 MIT [text 70]
-github.com/gostaticanalysis/comment v1.5.0 MIT [text 71]
-github.com/gostaticanalysis/forcetypeassert v0.2.0 MIT [text 70]
-github.com/gostaticanalysis/nilerr v0.1.2 MIT [text 70]
-github.com/hashicorp/go-immutable-radix/v2 v2.1.0 MPL-2.0 [text 72]
-github.com/hashicorp/go-version v1.9.0 MPL-2.0 [text 73]
-github.com/hashicorp/golang-lru/v2 v2.0.7 MPL-2.0 [text 74]
-github.com/hashicorp/hcl v1.0.0 MPL-2.0 [text 75]
-github.com/hexops/gotextdiff v1.0.3 BSD-3-Clause [text 76]
-github.com/jgautheron/goconst v1.11.0 MIT [text 77]
-github.com/jjti/go-spancheck v0.6.5 MIT [text 78]
-github.com/julz/importas v0.2.0 Apache-2.0 [text 37]
-github.com/karamaru-alpha/copyloopvar v1.2.2 MIT [text 79]
-github.com/kisielk/errcheck v1.20.0 MIT [text 80]
-github.com/kkHAIKE/contextcheck v1.1.6 Apache-2.0 [text 81]
-github.com/kulti/thelper v0.7.1 MIT [text 82]
-github.com/kunwardeep/paralleltest v1.0.15 MIT [text 83]
-github.com/ldez/exptostd v0.4.5 Apache-2.0 [text 84]
-github.com/ldez/gomoddirectives v0.10.0 Apache-2.0 [text 84]
-github.com/ldez/grignotin v0.10.1 Apache-2.0 [text 85]
-github.com/ldez/structtags v0.6.1 GPL-3.0 [text 45]
-github.com/ldez/tagliatelle v0.8.0 Apache-2.0 [text 86]
-github.com/ldez/usetesting v0.5.0 Apache-2.0 [text 84]
-github.com/leonklingele/grouper v1.1.2 GPL-3.0 [text 45]
-github.com/macabu/inamedparam v0.2.0 MIT [text 87]
-github.com/magiconair/properties v1.8.6 BSD-2-Clause [text 88]
-github.com/manuelarte/embeddedstructfieldcheck v0.4.0 Apache-2.0 [text 37]
-github.com/manuelarte/funcorder v0.6.0 Apache-2.0 [text 37]
-github.com/maratori/testableexamples v1.0.1 MIT [text 89]
-github.com/maratori/testpackage v1.1.2 MIT [text 90]
-github.com/matoous/godox v1.1.0 MIT [text 91]
-github.com/mattn/go-colorable v0.1.15 MIT [text 92]
-github.com/mattn/go-isatty v0.0.22 MIT [text 93]
-github.com/matttproud/golang_protobuf_extensions v1.0.1 Apache-2.0 [text 94]
-github.com/mgechev/revive v1.17.0 MIT [text 95]
-github.com/mitchellh/go-homedir v1.1.0 MIT [text 52]
-github.com/mitchellh/mapstructure v1.5.0 MIT [text 52]
-github.com/moricho/tparallel v0.3.2 MIT [text 96]
-github.com/nakabonne/nestif v0.3.1 BSD-2-Clause [text 97]
-github.com/nishanths/exhaustive v0.13.0 BSD-2-Clause [text 98]
-github.com/nishanths/predeclared v0.2.2 BSD-3-Clause [text 99]
-github.com/nunnatsa/ginkgolinter v0.24.0 MIT [text 100]
-github.com/pelletier/go-toml/v2 v2.4.3 MIT [text 101]
-github.com/prometheus/client_golang v1.12.1 Apache-2.0 [text 102]
-github.com/prometheus/client_model v0.2.0 Apache-2.0 [text 103]
-github.com/prometheus/common v0.32.1 Apache-2.0 [text 104]
-github.com/prometheus/procfs v0.7.3 Apache-2.0 [text 105]
-github.com/quasilyte/go-ruleguard v0.4.5 BSD-3-Clause [text 106]
-github.com/quasilyte/go-ruleguard/dsl v0.3.23 BSD-3-Clause [text 106]
-github.com/quasilyte/gogrep v0.5.0 BSD-3-Clause [text 107]
-github.com/quasilyte/regex/syntax v0.0.0-20210819130434-b3f0c404a727 MIT [text 108]
-github.com/quasilyte/stdinfo v0.0.0-20220114132959-f7386bf02567 MIT [text 109]
-github.com/raeperd/recvcheck v0.3.1 MIT [text 110]
-github.com/rogpeppe/go-internal v1.16.0 BSD-3-Clause [text 111]
-github.com/ryancurrah/gomodguard v1.4.1 MIT [text 112]
-github.com/ryancurrah/gomodguard/v2 v2.1.3 MIT [text 112]
-github.com/ryanrolds/sqlclosecheck v0.6.0 MIT [text 113]
-github.com/sanposhiho/wastedassign/v2 v2.1.0 MIT [text 114]
-github.com/sashamelentyev/interfacebloat v1.1.0 MIT [text 115]
-github.com/sashamelentyev/usestdlibvars v1.29.0 MIT [text 115]
-github.com/securego/gosec/v2 v2.29.0 Apache-2.0 [text 116]
-github.com/sirupsen/logrus v1.10.2 MIT [text 117]
-github.com/sivchari/containedctx v1.0.3 MIT [text 118]
-github.com/sonatard/noctx v0.5.1 MIT [text 119]
-github.com/sourcegraph/go-diff v0.9.0 MIT [text 120]
-github.com/spf13/afero v1.15.0 Apache-2.0 [text 121]
-github.com/spf13/cast v1.5.0 MIT [text 122]
-github.com/spf13/jwalterweatherman v1.1.0 MIT [text 122]
-github.com/spf13/pflag v1.0.10 BSD-3-Clause [text 123]
-github.com/spf13/viper v1.12.0 MIT [text 122]
-github.com/ssgreg/nlreturn/v2 v2.2.1 MIT [text 124]
-github.com/stbenjam/no-sprintf-host-port v0.3.1 MIT [text 125]
-github.com/stretchr/objx v0.5.3 MIT [text 126]
-github.com/stretchr/testify v1.12.1 MIT [text 127]
-github.com/subosito/gotenv v1.4.1 MIT [text 128]
-github.com/tetafro/godot v1.5.6 MIT [text 129]
-github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c MIT [text 65]
-github.com/timonwong/loggercheck v0.12.0 MIT [text 130]
-github.com/tomarrell/wrapcheck/v2 v2.12.0 MIT [text 131]
-github.com/tommy-muehle/go-mnd/v2 v2.5.1 MIT [text 132]
-github.com/ultraware/funlen v0.2.0 MIT [text 133]
-github.com/ultraware/whitespace v0.2.0 MIT [text 133]
-github.com/uudashr/gocognit v1.2.1 MIT [text 134]
-github.com/uudashr/iface v1.5.1 Apache-2.0 [text 135]
+github.com/alecthomas/chroma/v2 v2.27.0 MIT [text 20]
+github.com/alecthomas/go-check-sumtype v0.5.1-0.20260828200218-ae6904d28606 MIT OR Unlicense [text 21]
+github.com/alexkohler/nakedret/v2 v2.0.6 MIT [text 22]
+github.com/alexkohler/prealloc v1.1.0 MIT [text 22]
+github.com/alfatraining/structtag v1.0.0 BSD-3-Clause [text 23]
+github.com/alingse/asasalint v0.0.11 MIT [text 24]
+github.com/alingse/nilnesserr v0.2.0 MIT [text 25]
+github.com/ashanbrown/forbidigo/v2 v2.3.1 Apache-2.0 [text 26]
+github.com/ashanbrown/makezero/v2 v2.2.1 Apache-2.0 [text 26]
+github.com/beorn7/perks v1.0.1 MIT [text 27]
+github.com/bkielbasa/cyclop v1.2.3 MIT [text 28]
+github.com/blizzy78/varnamelen v0.8.0 MIT [text 29]
+github.com/bombsimon/wsl/v4 v4.7.0 MIT [text 30]
+github.com/bombsimon/wsl/v5 v5.9.0 MIT [text 31]
+github.com/breml/bidichk v0.3.3 MIT [text 32]
+github.com/breml/errchkjson v0.4.1 MIT [text 33]
+github.com/butuzov/ireturn v0.4.1 MIT [text 34]
+github.com/butuzov/mirror v1.3.3 MIT [text 34]
+github.com/catenacyber/perfsprint v0.10.1 MIT [text 35]
+github.com/ccojocar/zxcvbn-go v1.0.4 MIT [text 36]
+github.com/cespare/xxhash/v2 v2.3.0 MIT [text 37]
+github.com/charithe/durationcheck v0.0.11 Apache-2.0 [text 38]
+github.com/ckaznocha/intrange v0.3.1 MIT [text 39]
+github.com/curioswitch/go-reassign v0.3.0 MIT [text 40]
+github.com/daixiang0/gci v0.13.7 BSD-3-Clause [text 41]
+github.com/dave/dst v0.27.3 BSD-3-Clause [text 42]
+github.com/denis-tingaikin/go-header v0.5.0 GPL-3.0 [text 43]
+github.com/dlclark/regexp2/v2 v2.2.1 MIT [text 44]
+github.com/ettle/strcase v0.2.0 MIT [text 45]
+github.com/fatih/color v1.19.0 MIT [text 46]
+github.com/fatih/structtag v1.2.0 BSD-3-Clause [text 23]
+github.com/firefart/nonamedreturns v1.0.8 GPL-3.0 [text 47]
+github.com/fsnotify/fsnotify v1.9.0 BSD-3-Clause [text 48]
+github.com/fzipp/gocyclo v0.6.0 BSD-3-Clause [text 49]
+github.com/ghostiam/protogetter v1.0.1 MIT [text 50]
+github.com/go-critic/go-critic v0.15.0 MIT [text 51]
+github.com/go-toolsmith/astcast v1.1.0 MIT [text 52]
+github.com/go-toolsmith/astcopy v1.1.0 MIT [text 52]
+github.com/go-toolsmith/astequal v1.2.0 MIT [text 53]
+github.com/go-toolsmith/astfmt v1.1.0 MIT [text 52]
+github.com/go-toolsmith/astp v1.1.0 MIT [text 52]
+github.com/go-toolsmith/strparse v1.1.0 MIT [text 52]
+github.com/go-toolsmith/typep v1.1.0 MIT [text 52]
+github.com/go-viper/mapstructure/v2 v2.5.0 MIT [text 54]
+github.com/gobwas/glob v0.2.3 MIT [text 55]
+github.com/godoc-lint/godoc-lint v0.11.4 MIT [text 56]
+github.com/golang/protobuf v1.5.3 BSD-3-Clause [text 57]
+github.com/golangci/asciicheck v0.5.0 MIT [text 58]
+github.com/golangci/canonicalheader v0.0.0-20260827115959-a25c71c521f6 MIT [text 59]
+github.com/golangci/dupl v0.0.0-20260401084720-c99c5cf5c202 MIT [text 60]
+github.com/golangci/go-printf-func-name v0.1.1 MIT [text 61]
+github.com/golangci/gofmt v0.0.0-20260820135601-e84e05053792 BSD-3-Clause [text 62]
+github.com/golangci/golangci-lint/v2 v2.14.0 GPL-3.0 [text 47]
+github.com/golangci/golines v0.15.0 MIT [text 63]
+github.com/golangci/misspell v0.8.0 MIT [text 64]
+github.com/golangci/plugin-module-register v0.1.2 Apache-2.0 [text 65]
+github.com/golangci/revgrep v0.8.0 Apache-2.0 [text 66]
+github.com/golangci/rowserrcheck v0.0.0-20260419091836-c5f79b8a11ba MIT [text 67]
+github.com/golangci/swaggoswag v0.0.0-20250504205917-77f2aca3143e MIT [text 68]
+github.com/golangci/unconvert v0.0.0-20250410112200-a129a6e6413e BSD-3-Clause [text 69]
+github.com/google/go-cmp v0.7.0 BSD-3-Clause [text 70]
+github.com/gordonklaus/ineffassign v0.2.0 MIT [text 71]
+github.com/gostaticanalysis/analysisutil v0.7.1 MIT [text 72]
+github.com/gostaticanalysis/comment v1.5.0 MIT [text 73]
+github.com/gostaticanalysis/forcetypeassert v0.2.0 MIT [text 72]
+github.com/gostaticanalysis/nilerr v0.1.2 MIT [text 72]
+github.com/hashicorp/go-immutable-radix/v2 v2.1.0 MPL-2.0 [text 74]
+github.com/hashicorp/go-version v1.9.0 MPL-2.0 [text 75]
+github.com/hashicorp/golang-lru/v2 v2.0.7 MPL-2.0 [text 76]
+github.com/hashicorp/hcl v1.0.0 MPL-2.0 [text 77]
+github.com/hexops/gotextdiff v1.0.3 BSD-3-Clause [text 78]
+github.com/jgautheron/goconst v1.11.0 MIT [text 79]
+github.com/jjti/go-spancheck v0.6.5 MIT [text 80]
+github.com/julz/importas v0.2.0 Apache-2.0 [text 38]
+github.com/karamaru-alpha/copyloopvar v1.2.2 MIT [text 81]
+github.com/kisielk/errcheck v1.20.0 MIT [text 82]
+github.com/kkHAIKE/contextcheck v1.1.6 Apache-2.0 [text 83]
+github.com/kulti/thelper v0.7.1 MIT [text 84]
+github.com/kunwardeep/paralleltest v1.0.15 MIT [text 85]
+github.com/ldez/exptostd v0.4.5 Apache-2.0 [text 86]
+github.com/ldez/gomoddirectives v0.10.0 Apache-2.0 [text 86]
+github.com/ldez/grignotin v0.10.1 Apache-2.0 [text 87]
+github.com/ldez/structtags v0.6.1 GPL-3.0 [text 47]
+github.com/ldez/tagliatelle v0.8.0 Apache-2.0 [text 88]
+github.com/ldez/usetesting v0.5.0 Apache-2.0 [text 86]
+github.com/leonklingele/grouper v1.1.2 GPL-3.0 [text 47]
+github.com/macabu/inamedparam v0.2.0 MIT [text 89]
+github.com/magiconair/properties v1.8.6 BSD-2-Clause [text 90]
+github.com/manuelarte/embeddedstructfieldcheck v0.4.0 Apache-2.0 [text 38]
+github.com/manuelarte/funcorder v0.6.0 Apache-2.0 [text 38]
+github.com/maratori/testableexamples v1.0.1 MIT [text 91]
+github.com/maratori/testpackage v1.1.2 MIT [text 92]
+github.com/matoous/godox v1.1.0 MIT [text 93]
+github.com/mattn/go-colorable v0.1.15 MIT [text 94]
+github.com/mattn/go-isatty v0.0.22 MIT [text 95]
+github.com/matttproud/golang_protobuf_extensions v1.0.1 Apache-2.0 [text 96]
+github.com/mgechev/revive v1.17.0 MIT [text 97]
+github.com/mitchellh/go-homedir v1.1.0 MIT [text 54]
+github.com/mitchellh/mapstructure v1.5.0 MIT [text 54]
+github.com/moricho/tparallel v0.3.2 MIT [text 98]
+github.com/nakabonne/nestif v0.3.1 BSD-2-Clause [text 99]
+github.com/nishanths/exhaustive v0.13.0 BSD-2-Clause [text 100]
+github.com/nishanths/predeclared v0.2.2 BSD-3-Clause [text 101]
+github.com/nunnatsa/ginkgolinter v0.24.0 MIT [text 102]
+github.com/pelletier/go-toml/v2 v2.4.3 MIT [text 103]
+github.com/prometheus/client_golang v1.12.1 Apache-2.0 [text 104]
+github.com/prometheus/client_model v0.2.0 Apache-2.0 [text 105]
+github.com/prometheus/common v0.32.1 Apache-2.0 [text 106]
+github.com/prometheus/procfs v0.7.3 Apache-2.0 [text 107]
+github.com/quasilyte/go-ruleguard v0.4.5 BSD-3-Clause [text 108]
+github.com/quasilyte/go-ruleguard/dsl v0.3.23 BSD-3-Clause [text 108]
+github.com/quasilyte/gogrep v0.5.0 BSD-3-Clause [text 109]
+github.com/quasilyte/regex/syntax v0.0.0-20210819130434-b3f0c404a727 MIT [text 110]
+github.com/quasilyte/stdinfo v0.0.0-20220114132959-f7386bf02567 MIT [text 111]
+github.com/raeperd/recvcheck v0.3.1 MIT [text 112]
+github.com/rogpeppe/go-internal v1.16.0 BSD-3-Clause [text 113]
+github.com/ryancurrah/gomodguard v1.4.1 MIT [text 114]
+github.com/ryancurrah/gomodguard/v2 v2.1.3 MIT [text 114]
+github.com/ryanrolds/sqlclosecheck v0.6.0 MIT [text 115]
+github.com/sanposhiho/wastedassign/v2 v2.1.0 MIT [text 116]
+github.com/sashamelentyev/interfacebloat v1.1.0 MIT [text 117]
+github.com/sashamelentyev/usestdlibvars v1.29.0 MIT [text 117]
+github.com/securego/gosec/v2 v2.29.0 Apache-2.0 [text 118]
+github.com/sirupsen/logrus v1.10.2 MIT [text 119]
+github.com/sivchari/containedctx v1.0.3 MIT [text 120]
+github.com/sonatard/noctx v0.5.1 MIT [text 121]
+github.com/sourcegraph/go-diff v0.9.0 MIT [text 122]
+github.com/spf13/afero v1.15.0 Apache-2.0 [text 123]
+github.com/spf13/cast v1.5.0 MIT [text 124]
+github.com/spf13/jwalterweatherman v1.1.0 MIT [text 124]
+github.com/spf13/pflag v1.0.10 BSD-3-Clause [text 125]
+github.com/spf13/viper v1.12.0 MIT [text 124]
+github.com/ssgreg/nlreturn/v2 v2.2.1 MIT [text 126]
+github.com/stbenjam/no-sprintf-host-port v0.3.1 MIT [text 127]
+github.com/stretchr/objx v0.5.3 MIT [text 128]
+github.com/stretchr/testify v1.12.1 MIT [text 129]
+github.com/subosito/gotenv v1.4.1 MIT [text 130]
+github.com/tetafro/godot v1.5.6 MIT [text 131]
+github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c MIT [text 67]
+github.com/timonwong/loggercheck v0.12.0 MIT [text 132]
+github.com/tomarrell/wrapcheck/v2 v2.12.0 MIT [text 133]
+github.com/tommy-muehle/go-mnd/v2 v2.5.1 MIT [text 134]
+github.com/ultraware/funlen v0.2.0 MIT [text 135]
+github.com/ultraware/whitespace v0.2.0 MIT [text 135]
+github.com/uudashr/gocognit v1.2.1 MIT [text 136]
+github.com/uudashr/iface v1.5.1 Apache-2.0 [text 137]
 github.com/xen0n/gosmopolitan v1.3.0 GPL-3.0 [text 19]
-github.com/yagipy/maintidx v1.0.0 MIT [text 136]
-github.com/yeya24/promlinter v0.3.0 Apache-2.0 [text 37]
-github.com/ykadowak/zerologlint v0.1.5 MIT [text 137]
-gitlab.com/bosi/decorder v0.4.2 MIT [text 138]
-go-simpler.org/musttag v0.14.0 MPL-2.0 [text 139]
-go-simpler.org/sloglint v0.12.0 MPL-2.0 [text 139]
-go.augendre.info/arangolint v0.4.0 MIT [text 140]
-go.augendre.info/fatcontext v0.10.1 MIT [text 141]
-go.uber.org/multierr v1.10.0 MIT [text 142]
-go.uber.org/zap v1.27.0 MIT [text 143]
-go.yaml.in/yaml/v3 v3.0.5 Apache-2.0 [text 144]
+github.com/yagipy/maintidx v1.0.0 MIT [text 138]
+github.com/yeya24/promlinter v0.3.0 Apache-2.0 [text 38]
+github.com/ykadowak/zerologlint v0.1.5 MIT [text 139]
+gitlab.com/bosi/decorder v0.4.2 MIT [text 140]
+go-simpler.org/musttag v0.14.0 MPL-2.0 [text 141]
+go-simpler.org/sloglint v0.12.0 MPL-2.0 [text 141]
+go.augendre.info/arangolint v0.4.0 MIT [text 142]
+go.augendre.info/fatcontext v0.10.1 MIT [text 143]
+go.uber.org/multierr v1.10.0 MIT [text 144]
+go.uber.org/zap v1.27.0 MIT [text 145]
+go.yaml.in/yaml/v3 v3.0.5 Apache-2.0 [text 146]
 golang.org/x/exp/typeparams v0.0.0-20261120182113-8801fbdfac81 BSD-3-Clause [text 1]
-golang.org/x/mod v0.41.0 BSD-3-Clause [text 145]
-golang.org/x/sync v0.25.0 BSD-3-Clause [text 145]
-golang.org/x/sys v0.48.0 BSD-3-Clause [text 145]
-golang.org/x/text v0.41.0 BSD-3-Clause [text 145]
-golang.org/x/tools v0.50.0 BSD-3-Clause [text 145]
-google.golang.org/protobuf v1.36.12 BSD-3-Clause [text 146]
-gopkg.in/ini.v1 v1.67.0 Apache-2.0 [text 147]
-gopkg.in/yaml.v3 v3.0.1 Apache-2.0 [text 144]
-honnef.co/go/tools v0.8.1 BSD-3-Clause AND MIT [text 148]
-mvdan.cc/gofumpt v0.12.0 BSD-3-Clause [text 149]
-mvdan.cc/unparam v0.0.0-20260823230713-2fa3d841b0c8 BSD-3-Clause [text 150]
+golang.org/x/mod v0.41.0 BSD-3-Clause [text 147]
+golang.org/x/sync v0.25.0 BSD-3-Clause [text 147]
+golang.org/x/sys v0.48.0 BSD-3-Clause [text 147]
+golang.org/x/text v0.41.0 BSD-3-Clause [text 147]
+golang.org/x/tools v0.50.0 BSD-3-Clause [text 147]
+google.golang.org/protobuf v1.36.12 BSD-3-Clause [text 148]
+gopkg.in/ini.v1 v1.67.0 Apache-2.0 [text 149]
+gopkg.in/yaml.v3 v3.0.1 Apache-2.0 [text 146]
+honnef.co/go/tools v0.8.1 BSD-3-Clause AND MIT [text 150]
+mvdan.cc/gofumpt v0.12.0 BSD-3-Clause [text 151]
+mvdan.cc/unparam v0.0.0-20260823230713-2fa3d841b0c8 BSD-3-Clause [text 152]
 
 == Text 1: BSD-3-Clause ==
 
@@ -1567,7 +1569,133 @@ the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <http://www.gnu.org/philosophy/why-not-lgpl.html>.
 
-== Text 20: MIT OR Unlicense ==
+== Text 20: MIT ==
+
+Applies to:
+  github.com/alecthomas/chroma/v2
+
+--- COPYING ---
+
+Copyright (C) 2017 Alec Thomas
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+// formatters/svg/font_liberation_mono.go
+
+Digitized data copyright (c) 2010 Google Corporation
+with Reserved Font Arimo, Tinos and Cousine.
+Copyright (c) 2012 Red Hat, Inc.
+with Reserved Font Name Liberation.
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://openfontlicense.org
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+
+== Text 21: MIT OR Unlicense ==
 
 Applies to:
   github.com/alecthomas/go-check-sumtype
@@ -1629,7 +1757,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 For more information, please refer to <http://unlicense.org/>
 
-== Text 21: MIT ==
+== Text 22: MIT ==
 
 Applies to:
   github.com/alexkohler/nakedret/v2
@@ -1659,7 +1787,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 22: BSD-3-Clause ==
+== Text 23: BSD-3-Clause ==
 
 Applies to:
   github.com/alfatraining/structtag
@@ -1728,7 +1856,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 The Go gopher was designed by Renee French. http://reneefrench.blogspot.com/ The design is licensed under the Creative Commons 3.0 Attributions license. Read this article for more details: https://blog.golang.org/gopher
 
-== Text 23: MIT ==
+== Text 24: MIT ==
 
 Applies to:
   github.com/alingse/asasalint
@@ -1757,7 +1885,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 24: MIT ==
+== Text 25: MIT ==
 
 Applies to:
   github.com/alingse/nilnesserr
@@ -1786,7 +1914,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 25: Apache-2.0 ==
+== Text 26: Apache-2.0 ==
 
 Applies to:
   github.com/ashanbrown/forbidigo/v2
@@ -1808,7 +1936,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-== Text 26: MIT ==
+== Text 27: MIT ==
 
 Applies to:
   github.com/beorn7/perks
@@ -1836,7 +1964,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 27: MIT ==
+== Text 28: MIT ==
 
 Applies to:
   github.com/bkielbasa/cyclop
@@ -1865,7 +1993,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 28: MIT ==
+== Text 29: MIT ==
 
 Applies to:
   github.com/blizzy78/varnamelen
@@ -1891,7 +2019,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 29: MIT ==
+== Text 30: MIT ==
 
 Applies to:
   github.com/bombsimon/wsl/v4
@@ -1920,7 +2048,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 30: MIT ==
+== Text 31: MIT ==
 
 Applies to:
   github.com/bombsimon/wsl/v5
@@ -1949,7 +2077,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 31: MIT ==
+== Text 32: MIT ==
 
 Applies to:
   github.com/breml/bidichk
@@ -1978,7 +2106,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 32: MIT ==
+== Text 33: MIT ==
 
 Applies to:
   github.com/breml/errchkjson
@@ -2007,7 +2135,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 33: MIT ==
+== Text 34: MIT ==
 
 Applies to:
   github.com/butuzov/ireturn
@@ -2037,7 +2165,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 34: MIT ==
+== Text 35: MIT ==
 
 Applies to:
   github.com/catenacyber/perfsprint
@@ -2066,7 +2194,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 35: MIT ==
+== Text 36: MIT ==
 
 Applies to:
   github.com/ccojocar/zxcvbn-go
@@ -2094,7 +2222,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 36: MIT ==
+== Text 37: MIT ==
 
 Applies to:
   github.com/cespare/xxhash/v2
@@ -2124,7 +2252,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 37: Apache-2.0 ==
+== Text 38: Apache-2.0 ==
 
 Applies to:
   github.com/charithe/durationcheck
@@ -2337,7 +2465,7 @@ Applies to:
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 38: MIT ==
+== Text 39: MIT ==
 
 Applies to:
   github.com/ckaznocha/intrange
@@ -2366,7 +2494,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 39: MIT ==
+== Text 40: MIT ==
 
 Applies to:
   github.com/curioswitch/go-reassign
@@ -2395,7 +2523,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 40: BSD-3-Clause ==
+== Text 41: BSD-3-Clause ==
 
 Applies to:
   github.com/daixiang0/gci
@@ -2432,7 +2560,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 41: BSD-3-Clause ==
+== Text 42: BSD-3-Clause ==
 
 Applies to:
   github.com/dave/dst
@@ -2491,7 +2619,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 42: GPL-3.0 ==
+== Text 43: GPL-3.0 ==
 
 Applies to:
   github.com/denis-tingaikin/go-header
@@ -3173,7 +3301,36 @@ the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
 
-== Text 43: MIT ==
+== Text 44: MIT ==
+
+Applies to:
+  github.com/dlclark/regexp2/v2
+
+--- LICENSE ---
+
+The MIT License (MIT)
+
+Copyright (c) Doug Clark
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+== Text 45: MIT ==
 
 Applies to:
   github.com/ettle/strcase
@@ -3202,7 +3359,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 44: MIT ==
+== Text 46: MIT ==
 
 Applies to:
   github.com/fatih/color
@@ -3230,7 +3387,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 45: GPL-3.0 ==
+== Text 47: GPL-3.0 ==
 
 Applies to:
   github.com/firefart/nonamedreturns
@@ -3915,7 +4072,7 @@ the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
 
-== Text 46: BSD-3-Clause ==
+== Text 48: BSD-3-Clause ==
 
 Applies to:
   github.com/fsnotify/fsnotify
@@ -3948,7 +4105,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 47: BSD-3-Clause ==
+== Text 49: BSD-3-Clause ==
 
 Applies to:
   github.com/fzipp/gocyclo
@@ -3983,7 +4140,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 48: MIT ==
+== Text 50: MIT ==
 
 Applies to:
   github.com/ghostiam/protogetter
@@ -4012,7 +4169,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 49: MIT ==
+== Text 51: MIT ==
 
 Applies to:
   github.com/go-critic/go-critic
@@ -4041,7 +4198,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 50: MIT ==
+== Text 52: MIT ==
 
 Applies to:
   github.com/go-toolsmith/astcast
@@ -4075,7 +4232,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 51: MIT ==
+== Text 53: MIT ==
 
 Applies to:
   github.com/go-toolsmith/astequal
@@ -4104,7 +4261,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 52: MIT ==
+== Text 54: MIT ==
 
 Applies to:
   github.com/go-viper/mapstructure/v2
@@ -4135,7 +4292,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-== Text 53: MIT ==
+== Text 55: MIT ==
 
 Applies to:
   github.com/gobwas/glob
@@ -4164,7 +4321,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 54: MIT ==
+== Text 56: MIT ==
 
 Applies to:
   github.com/godoc-lint/godoc-lint
@@ -4193,7 +4350,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 55: BSD-3-Clause ==
+== Text 57: BSD-3-Clause ==
 
 Applies to:
   github.com/golang/protobuf
@@ -4228,7 +4385,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 56: MIT ==
+== Text 58: MIT ==
 
 Applies to:
   github.com/golangci/asciicheck
@@ -4257,7 +4414,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 57: MIT ==
+== Text 59: MIT ==
 
 Applies to:
   github.com/golangci/canonicalheader
@@ -4286,7 +4443,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 58: MIT ==
+== Text 60: MIT ==
 
 Applies to:
   github.com/golangci/dupl
@@ -4315,7 +4472,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 59: MIT ==
+== Text 61: MIT ==
 
 Applies to:
   github.com/golangci/go-printf-func-name
@@ -4345,7 +4502,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 60: BSD-3-Clause ==
+== Text 62: BSD-3-Clause ==
 
 Applies to:
   github.com/golangci/gofmt
@@ -4380,7 +4537,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 61: MIT ==
+== Text 63: MIT ==
 
 Applies to:
   github.com/golangci/golines
@@ -4410,7 +4567,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 62: MIT ==
+== Text 64: MIT ==
 
 Applies to:
   github.com/golangci/misspell
@@ -4439,7 +4596,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 63: Apache-2.0 ==
+== Text 65: Apache-2.0 ==
 
 Applies to:
   github.com/golangci/plugin-module-register
@@ -4648,7 +4805,7 @@ Applies to:
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 64: Apache-2.0 ==
+== Text 66: Apache-2.0 ==
 
 Applies to:
   github.com/golangci/revgrep
@@ -4857,7 +5014,7 @@ Applies to:
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 65: MIT ==
+== Text 67: MIT ==
 
 Applies to:
   github.com/golangci/rowserrcheck
@@ -4887,7 +5044,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 66: MIT ==
+== Text 68: MIT ==
 
 Applies to:
   github.com/golangci/swaggoswag
@@ -4916,7 +5073,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 67: BSD-3-Clause ==
+== Text 69: BSD-3-Clause ==
 
 Applies to:
   github.com/golangci/unconvert
@@ -4951,7 +5108,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 68: BSD-3-Clause ==
+== Text 70: BSD-3-Clause ==
 
 Applies to:
   github.com/google/go-cmp
@@ -4986,7 +5143,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 69: MIT ==
+== Text 71: MIT ==
 
 Applies to:
   github.com/gordonklaus/ineffassign
@@ -5015,7 +5172,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 70: MIT ==
+== Text 72: MIT ==
 
 Applies to:
   github.com/gostaticanalysis/analysisutil
@@ -5046,7 +5203,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 71: MIT ==
+== Text 73: MIT ==
 
 Applies to:
   github.com/gostaticanalysis/comment
@@ -5075,7 +5232,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 72: MPL-2.0 ==
+== Text 74: MPL-2.0 ==
 
 Applies to:
   github.com/hashicorp/go-immutable-radix/v2
@@ -5447,7 +5604,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
       With Secondary Licenses", as defined by
       the Mozilla Public License, v. 2.0.
 
-== Text 73: MPL-2.0 ==
+== Text 75: MPL-2.0 ==
 
 Applies to:
   github.com/hashicorp/go-version
@@ -5810,7 +5967,7 @@ Exhibit B - “Incompatible With Secondary Licenses” Notice
       With Secondary Licenses”, as defined by
       the Mozilla Public License, v. 2.0.
 
-== Text 74: MPL-2.0 ==
+== Text 76: MPL-2.0 ==
 
 Applies to:
   github.com/hashicorp/golang-lru/v2
@@ -6182,7 +6339,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
       With Secondary Licenses", as defined by
       the Mozilla Public License, v. 2.0.
 
-== Text 75: MPL-2.0 ==
+== Text 77: MPL-2.0 ==
 
 Applies to:
   github.com/hashicorp/hcl
@@ -6543,7 +6700,7 @@ Exhibit B - “Incompatible With Secondary Licenses” Notice
       With Secondary Licenses”, as defined by
       the Mozilla Public License, v. 2.0.
 
-== Text 76: BSD-3-Clause ==
+== Text 78: BSD-3-Clause ==
 
 Applies to:
   github.com/hexops/gotextdiff
@@ -6578,7 +6735,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 77: MIT ==
+== Text 79: MIT ==
 
 Applies to:
   github.com/jgautheron/goconst
@@ -6607,7 +6764,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 78: MIT ==
+== Text 80: MIT ==
 
 Applies to:
   github.com/jjti/go-spancheck
@@ -6636,7 +6793,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 79: MIT ==
+== Text 81: MIT ==
 
 Applies to:
   github.com/karamaru-alpha/copyloopvar
@@ -6665,7 +6822,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 80: MIT ==
+== Text 82: MIT ==
 
 Applies to:
   github.com/kisielk/errcheck
@@ -6695,7 +6852,7 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 81: Apache-2.0 ==
+== Text 83: Apache-2.0 ==
 
 Applies to:
   github.com/kkHAIKE/contextcheck
@@ -6904,7 +7061,7 @@ Applies to:
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 82: MIT ==
+== Text 84: MIT ==
 
 Applies to:
   github.com/kulti/thelper
@@ -6933,7 +7090,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 83: MIT ==
+== Text 85: MIT ==
 
 Applies to:
   github.com/kunwardeep/paralleltest
@@ -6962,7 +7119,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 84: Apache-2.0 ==
+== Text 86: Apache-2.0 ==
 
 Applies to:
   github.com/ldez/exptostd
@@ -7162,7 +7319,7 @@ Applies to:
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 85: Apache-2.0 ==
+== Text 87: Apache-2.0 ==
 
 Applies to:
   github.com/ldez/grignotin
@@ -7371,7 +7528,7 @@ Applies to:
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 86: Apache-2.0 ==
+== Text 88: Apache-2.0 ==
 
 Applies to:
   github.com/ldez/tagliatelle
@@ -7569,7 +7726,7 @@ Applies to:
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 87: MIT ==
+== Text 89: MIT ==
 
 Applies to:
   github.com/macabu/inamedparam
@@ -7598,7 +7755,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 88: BSD-2-Clause ==
+== Text 90: BSD-2-Clause ==
 
 Applies to:
   github.com/magiconair/properties
@@ -7630,7 +7787,7 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 89: MIT ==
+== Text 91: MIT ==
 
 Applies to:
   github.com/maratori/testableexamples
@@ -7659,7 +7816,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 90: MIT ==
+== Text 92: MIT ==
 
 Applies to:
   github.com/maratori/testpackage
@@ -7688,7 +7845,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 91: MIT ==
+== Text 93: MIT ==
 
 Applies to:
   github.com/matoous/godox
@@ -7717,7 +7874,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 92: MIT ==
+== Text 94: MIT ==
 
 Applies to:
   github.com/mattn/go-colorable
@@ -7746,7 +7903,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 93: MIT ==
+== Text 95: MIT ==
 
 Applies to:
   github.com/mattn/go-isatty
@@ -7763,7 +7920,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 94: Apache-2.0 ==
+== Text 96: Apache-2.0 ==
 
 Applies to:
   github.com/matttproud/golang_protobuf_extensions
@@ -7976,7 +8133,7 @@ Applies to:
 
 Copyright 2012 Matt T. Proud (matt.proud@gmail.com)
 
-== Text 95: MIT ==
+== Text 97: MIT ==
 
 Applies to:
   github.com/mgechev/revive
@@ -8005,7 +8162,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 96: MIT ==
+== Text 98: MIT ==
 
 Applies to:
   github.com/moricho/tparallel
@@ -8034,7 +8191,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 97: BSD-2-Clause ==
+== Text 99: BSD-2-Clause ==
 
 Applies to:
   github.com/nakabonne/nestif
@@ -8067,7 +8224,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 98: BSD-2-Clause ==
+== Text 100: BSD-2-Clause ==
 
 Applies to:
   github.com/nishanths/exhaustive
@@ -8100,7 +8257,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 99: BSD-3-Clause ==
+== Text 101: BSD-3-Clause ==
 
 Applies to:
   github.com/nishanths/predeclared
@@ -8137,7 +8294,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 100: MIT ==
+== Text 102: MIT ==
 
 Applies to:
   github.com/nunnatsa/ginkgolinter
@@ -8166,7 +8323,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 101: MIT ==
+== Text 103: MIT ==
 
 Applies to:
   github.com/pelletier/go-toml/v2
@@ -8196,7 +8353,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 102: Apache-2.0 ==
+== Text 104: Apache-2.0 ==
 
 Applies to:
   github.com/prometheus/client_golang
@@ -8431,7 +8588,7 @@ https://github.com/matttproud/golang_protobuf_extensions
 Copyright 2013 Matt T. Proud
 Licensed under the Apache License, Version 2.0
 
-== Text 103: Apache-2.0 ==
+== Text 105: Apache-2.0 ==
 
 Applies to:
   github.com/prometheus/client_model
@@ -8648,7 +8805,7 @@ Copyright 2012-2015 The Prometheus Authors
 This product includes software developed at
 SoundCloud Ltd. (http://soundcloud.com/).
 
-== Text 104: Apache-2.0 ==
+== Text 106: Apache-2.0 ==
 
 Applies to:
   github.com/prometheus/common
@@ -8865,7 +9022,7 @@ Copyright 2015 The Prometheus Authors
 This product includes software developed at
 SoundCloud Ltd. (http://soundcloud.com/).
 
-== Text 105: Apache-2.0 ==
+== Text 107: Apache-2.0 ==
 
 Applies to:
   github.com/prometheus/procfs
@@ -9084,7 +9241,7 @@ Copyright 2014-2015 The Prometheus Authors
 This product includes software developed at
 SoundCloud Ltd. (http://soundcloud.com/).
 
-== Text 106: BSD-3-Clause ==
+== Text 108: BSD-3-Clause ==
 
 Applies to:
   github.com/quasilyte/go-ruleguard
@@ -9122,7 +9279,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 107: BSD-3-Clause ==
+== Text 109: BSD-3-Clause ==
 
 Applies to:
   github.com/quasilyte/gogrep
@@ -9163,7 +9320,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 108: MIT ==
+== Text 110: MIT ==
 
 Applies to:
   github.com/quasilyte/regex/syntax
@@ -9192,7 +9349,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 109: MIT ==
+== Text 111: MIT ==
 
 Applies to:
   github.com/quasilyte/stdinfo
@@ -9221,7 +9378,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 110: MIT ==
+== Text 112: MIT ==
 
 Applies to:
   github.com/raeperd/recvcheck
@@ -9250,7 +9407,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 111: BSD-3-Clause ==
+== Text 113: BSD-3-Clause ==
 
 Applies to:
   github.com/rogpeppe/go-internal
@@ -9285,7 +9442,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 112: MIT ==
+== Text 114: MIT ==
 
 Applies to:
   github.com/ryancurrah/gomodguard
@@ -9315,7 +9472,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 113: MIT ==
+== Text 115: MIT ==
 
 Applies to:
   github.com/ryanrolds/sqlclosecheck
@@ -9342,7 +9499,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 114: MIT ==
+== Text 116: MIT ==
 
 Applies to:
   github.com/sanposhiho/wastedassign/v2
@@ -9371,7 +9528,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 115: MIT ==
+== Text 117: MIT ==
 
 Applies to:
   github.com/sashamelentyev/interfacebloat
@@ -9401,7 +9558,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 116: Apache-2.0 ==
+== Text 118: Apache-2.0 ==
 
 Applies to:
   github.com/securego/gosec/v2
@@ -9563,7 +9720,7 @@ such warranty or additional liability.
 
 END OF TERMS AND CONDITIONS
 
-== Text 117: MIT ==
+== Text 119: MIT ==
 
 Applies to:
   github.com/sirupsen/logrus
@@ -9592,7 +9749,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-== Text 118: MIT ==
+== Text 120: MIT ==
 
 Applies to:
   github.com/sivchari/containedctx
@@ -9621,7 +9778,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 119: MIT ==
+== Text 121: MIT ==
 
 Applies to:
   github.com/sonatard/noctx
@@ -9650,7 +9807,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 120: MIT ==
+== Text 122: MIT ==
 
 Applies to:
   github.com/sourcegraph/go-diff
@@ -9704,7 +9861,7 @@ DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 121: Apache-2.0 ==
+== Text 123: Apache-2.0 ==
 
 Applies to:
   github.com/spf13/afero
@@ -9886,7 +10043,7 @@ Applies to:
       incurred by, or claims asserted against, such Contributor by reason
       of your accepting any such warranty or additional liability.
 
-== Text 122: MIT ==
+== Text 124: MIT ==
 
 Applies to:
   github.com/spf13/cast
@@ -9917,7 +10074,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 123: BSD-3-Clause ==
+== Text 125: BSD-3-Clause ==
 
 Applies to:
   github.com/spf13/pflag
@@ -9953,7 +10110,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 124: MIT ==
+== Text 126: MIT ==
 
 Applies to:
   github.com/ssgreg/nlreturn/v2
@@ -9982,7 +10139,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 125: MIT ==
+== Text 127: MIT ==
 
 Applies to:
   github.com/stbenjam/no-sprintf-host-port
@@ -10011,7 +10168,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 126: MIT ==
+== Text 128: MIT ==
 
 Applies to:
   github.com/stretchr/objx
@@ -10041,7 +10198,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 127: MIT ==
+== Text 129: MIT ==
 
 Applies to:
   github.com/stretchr/testify
@@ -10070,7 +10227,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 128: MIT ==
+== Text 130: MIT ==
 
 Applies to:
   github.com/subosito/gotenv
@@ -10099,7 +10256,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-== Text 129: MIT ==
+== Text 131: MIT ==
 
 Applies to:
   github.com/tetafro/godot
@@ -10128,7 +10285,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 130: MIT ==
+== Text 132: MIT ==
 
 Applies to:
   github.com/timonwong/loggercheck
@@ -10157,7 +10314,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 131: MIT ==
+== Text 133: MIT ==
 
 Applies to:
   github.com/tomarrell/wrapcheck/v2
@@ -10186,7 +10343,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 132: MIT ==
+== Text 134: MIT ==
 
 Applies to:
   github.com/tommy-muehle/go-mnd/v2
@@ -10215,7 +10372,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 133: MIT ==
+== Text 135: MIT ==
 
 Applies to:
   github.com/ultraware/funlen
@@ -10231,7 +10388,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 134: MIT ==
+== Text 136: MIT ==
 
 Applies to:
   github.com/uudashr/gocognit
@@ -10260,7 +10417,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 135: Apache-2.0 ==
+== Text 137: Apache-2.0 ==
 
 Applies to:
   github.com/uudashr/iface
@@ -10469,7 +10626,7 @@ Applies to:
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 136: MIT ==
+== Text 138: MIT ==
 
 Applies to:
   github.com/yagipy/maintidx
@@ -10498,7 +10655,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-== Text 137: MIT ==
+== Text 139: MIT ==
 
 Applies to:
   github.com/ykadowak/zerologlint
@@ -10527,7 +10684,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 138: MIT ==
+== Text 140: MIT ==
 
 Applies to:
   gitlab.com/bosi/decorder
@@ -10551,7 +10708,7 @@ WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEM
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-== Text 139: MPL-2.0 ==
+== Text 141: MPL-2.0 ==
 
 Applies to:
   go-simpler.org/musttag
@@ -10933,7 +11090,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
 
-== Text 140: MIT ==
+== Text 142: MIT ==
 
 Applies to:
   go.augendre.info/arangolint
@@ -10962,7 +11119,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 141: MIT ==
+== Text 143: MIT ==
 
 Applies to:
   go.augendre.info/fatcontext
@@ -10991,7 +11148,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== Text 142: MIT ==
+== Text 144: MIT ==
 
 Applies to:
   go.uber.org/multierr
@@ -11018,7 +11175,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-== Text 143: MIT ==
+== Text 145: MIT ==
 
 Applies to:
   go.uber.org/zap
@@ -11045,7 +11202,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-== Text 144: Apache-2.0 ==
+== Text 146: Apache-2.0 ==
 
 Applies to:
   go.yaml.in/yaml/v3
@@ -11120,7 +11277,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-== Text 145: BSD-3-Clause ==
+== Text 147: BSD-3-Clause ==
 
 Applies to:
   golang.org/x/mod
@@ -11184,7 +11341,7 @@ infringement, or inducement of patent infringement, then any patent
 rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
-== Text 146: BSD-3-Clause ==
+== Text 148: BSD-3-Clause ==
 
 Applies to:
   google.golang.org/protobuf
@@ -11244,7 +11401,7 @@ infringement, or inducement of patent infringement, then any patent
 rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
-== Text 147: Apache-2.0 ==
+== Text 149: Apache-2.0 ==
 
 Applies to:
   gopkg.in/ini.v1
@@ -11443,7 +11600,7 @@ third-party archives.
    See the License for the specific language governing permissions and
    limitations under the License.
 
-== Text 148: BSD-3-Clause AND MIT ==
+== Text 150: BSD-3-Clause AND MIT ==
 
 Applies to:
   honnef.co/go/tools
@@ -11595,7 +11752,7 @@ resulting binaries. These projects are:
     (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 149: BSD-3-Clause ==
+== Text 151: BSD-3-Clause ==
 
 Applies to:
   mvdan.cc/gofumpt
@@ -11660,7 +11817,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-== Text 150: BSD-3-Clause ==
+== Text 152: BSD-3-Clause ==
 
 Applies to:
   mvdan.cc/unparam
