@@ -290,7 +290,10 @@ async fn lint_std_facts() {
             ("goos", s("linux")),
             ("goarch", s("amd64")),
             ("go_version", s("1.26.4")),
-            ("deps", groups(&[("govet_tool", &["//@heph/go/govet:govet"])])),
+            (
+                "deps",
+                groups(&[("govet_tool", &["//@heph/go/govet:govet"])]),
+            ),
         ],
     );
     let driver = GoLintStdFactsDriver::new()

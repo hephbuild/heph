@@ -29,11 +29,11 @@ use crate::plugingo::driver_lint::{GOVET_TOOL_GROUP, exec_govet, single_staged_p
 use crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET;
 use crate::plugingo::parse_util::{def_hash, pkg_path};
 use crate::plugingo::tool_log::{ProcessGroup, ToolLog, echo_failure, run_captured};
-use hdriver_support::run_log::Streams;
 use anyhow::Context;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
+use hdriver_support::run_log::Streams;
 use hmodel::htaddr::Addr;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
 use hplugin::driver::targetdef::{CacheConfig, Output, TargetDef};
@@ -386,10 +386,7 @@ async fn run_inner(
 
     // heph-govet trims file names against GOROOT, which it learns only here
     // (it is built `-trimpath`). Nothing else: it resets the rest itself.
-    let govet_env = HashMap::from([(
-        "GOROOT".to_string(),
-        goroot.to_string_lossy().into_owned(),
-    )]);
+    let govet_env = HashMap::from([("GOROOT".to_string(), goroot.to_string_lossy().into_owned())]);
     let out_dir = pkg_dir.join(STD_FACTS_DIR);
     let stdout = exec_govet(
         std::path::Path::new(&govet_bin),
@@ -562,7 +559,10 @@ mod tests {
     async fn spec_refuses_anything_of_a_consumer() {
         for (k, v) in [
             ("config", Value::String("//:.golangci.yml".into())),
-            ("import_paths", Value::List(vec![Value::String("fmt".into())])),
+            (
+                "import_paths",
+                Value::List(vec![Value::String("fmt".into())]),
+            ),
             ("build_tags", Value::List(vec![Value::String("foo".into())])),
         ] {
             assert!(parse(spec(&[(k, v)])).await.is_err(), "{k} must be refused");
