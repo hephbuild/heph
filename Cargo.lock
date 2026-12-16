@@ -5077,6 +5077,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "attach",
+ "base64 0.22.1",
  "chrono",
  "config",
  "core",

@@ -526,6 +526,23 @@ pub const CONTEXT_RESOLVES: u32 = 3;
 pub const CONTEXT_RUN_COMMAND: u32 = 4;
 /// `kinds()`: empty request, every registered `MaterialKindDecl` as JSON.
 pub const CONTEXT_KINDS: u32 = 5;
+/// `state_dir()` (`call`, since 0.26.0): empty request, an optional path
+/// string.
+pub const CONTEXT_STATE_DIR: u32 = 6;
+/// `state_read(rel)` (`invoke`): a JSON string, optional base64 bytes.
+pub const CONTEXT_STATE_READ: u32 = 7;
+/// `state_write(rel, bytes)` (`invoke`): a JSON `[rel, base64]`, `null`.
+pub const CONTEXT_STATE_WRITE: u32 = 8;
+/// `choice(id, scope)` (`invoke`): a JSON `[id, scope]`, an optional string.
+pub const CONTEXT_CHOICE: u32 = 9;
+/// `run_interactive(&CommandRequest)` (`invoke`) → `CommandExit`. Answers an
+/// error outside `SOURCE_LOGIN`.
+pub const CONTEXT_RUN_INTERACTIVE: u32 = 10;
+/// `choose(&ChoiceRequest)` (`invoke`) → `Chosen`. Answers an error outside
+/// `SOURCE_LOGIN`.
+pub const CONTEXT_CHOOSE: u32 = 11;
+/// `state_remove(rel)` (`invoke`): a JSON string, `null`.
+pub const CONTEXT_STATE_REMOVE: u32 = 12;
 
 /// An owned, ABI-stable handle to the host's source context, handed into
 /// each `probe` / `acquire`.
@@ -556,6 +573,14 @@ pub const SOURCE_YIELDS: u32 = 1;
 pub const SOURCE_PROBE: u32 = 2;
 /// `acquire(ctx, &config)` → `Acquired`.
 pub const SOURCE_ACQUIRE: u32 = 3;
+/// `sign_in().map(|s| s.decl(&config))` (`call`, since 0.26.0, at parse):
+/// the config, an optional `SignInDecl`. An error is the declaration's,
+/// never read as "no sign-in".
+pub const SOURCE_SIGN_IN: u32 = 4;
+/// `sign_in()?.login(ctx, &config, req)` (`invoke`): a JSON
+/// `[config, LoginRequest]` → `SignInReport`. The only call whose context
+/// answers `CONTEXT_RUN_INTERACTIVE` and `CONTEXT_CHOOSE`.
+pub const SOURCE_LOGIN: u32 = 5;
 
 /// An owned, ABI-stable handle to a plugin's credential source kind.
 pub type DynCredentialSource =

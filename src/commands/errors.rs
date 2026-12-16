@@ -1579,6 +1579,7 @@ mod tests {
             source: "exec(cli)".to_owned(),
             login: vec![],
             remember: false,
+            reason: None,
         });
         assert_eq!(
             render_anyhow_to_string(&e, false).as_deref(),
