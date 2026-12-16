@@ -69,6 +69,7 @@ func TestRefusedKeysNameTheKeyAndLine(t *testing.T) {
 		{"issues.new-from-patch", "issues:\n  new-from-patch: x.patch\n", 4, "//nolint"},
 		{"issues.new", "issues:\n  new: true\n", 4, "//nolint"},
 		{"run.build-tags", "run:\n  build-tags: [integration]\n", 4, "Declare the tags on the Go targets"},
+		{"issues.fix", "issues:\n  fix: true\n", 4, "`lint` target"},
 		{"run.relative-path-mode", "run:\n  relative-path-mode: gitroot\n", 4, "Use `cfg`"},
 		{"run.relative-path-mode", "run:\n  relative-path-mode: wd\n", 4, "Use `cfg`"},
 		{"linters.settings.custom", "linters:\n  settings:\n    custom:\n      mine:\n        path: x.so\n", 5, "builtin linters only"},

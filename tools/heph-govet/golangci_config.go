@@ -95,7 +95,7 @@ var runIssuesKeys = map[string]keyClass{
 	"issues.new-from-patch":        keyRefused,
 	"issues.whole-files":           keyIgnored, // only narrows the new-from-* modes, which are refused
 	"issues.new":                   keyRefused,
-	"issues.fix":                   keyIgnored, // heph's own fixer applies the report's suggested fixes
+	"issues.fix":                   keyRefused, // D25: heph's `lint` target applies the fixes
 }
 
 // refusedKey is one refusal: whether the loaded config sets it, and the way
@@ -118,6 +118,9 @@ var refusedKeys = []refusedKey{
 	{"run.build-tags", func(c *config.Config) bool { return len(c.Run.BuildTags) > 0 }, "heph lints each " +
 		"package with the build tags of the target it builds, so a lint-only tag set would lint files no " +
 		"target compiles. Declare the tags on the Go targets instead"},
+	{"issues.fix", func(c *config.Config) bool { return c.Issues.NeedFix }, "heph's lint check only " +
+		"reports, and never writes to the workspace. Remove the key and run the package's `lint` target " +
+		"(`go_lint_fix`), which applies the suggested fixes"},
 }
 
 // lintConfig is a loaded golangci-lint config plus what heph-govet needs to
