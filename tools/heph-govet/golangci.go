@@ -292,6 +292,7 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 		return nil, err
 	}
 
+	forceRuleguardFailOn(lc.cfg)
 	var m *lintersdb.Manager
 	err = buildGolangci(unit.ModulePath, func() (err error) {
 		m, err = lintersdb.NewManager(p.log, lc.cfg, lintersdb.NewLinterBuilder())
@@ -308,6 +309,9 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 		return nil, &refusalError{msg: "linter `contextcheck` is not supported yet: golangci-lint analyzes it " +
 			"over every loaded package and heph-govet sees one, so its findings are not yet known to match. " +
 			"Disable it with `linters.disable: [contextcheck]`"}
+	}
+	if err := checkStaging(lc, enabled, opts); err != nil {
+		return nil, err
 	}
 	ordered, err := m.GetOptimizedLinters()
 	if err != nil {

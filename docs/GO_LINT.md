@@ -79,10 +79,16 @@ forward:
   [contextcheck]`. Across modules heph would report a finding golangci-lint
   does not.
 
-**Linters that need the Go toolchain or files the config names do not run
-yet.** gomodguard, gomodguard_v2, gomoddirectives, depguard with `$gostd`,
-and gocritic fail the analysis. goimports as a linter fails it too. Under
-`default: all`, disable them for now.
+**Linters that need the Go toolchain or files the config names run with
+them staged.** When the config enables gomodguard, gomodguard_v2,
+gomoddirectives, revive, depguard or gocritic (or `default: all|fast`), the
+lint targets get the workspace's Go toolchain and the module's `go.mod`, and
+the `go` commands those linters start run offline (`GOPROXY=off`). Files the
+config names (gocritic's ruleguard rules, goheader's `template-path`, the
+`go.mod` of a gomodguard_v2 local replace) are inputs of the lint targets; a
+path outside the workspace is an error. goheader refuses the year templates
+(`{{YEAR}}`, `{{MOD-YEAR}}`, `{{YEAR-RANGE}}`, `{{MOD-YEAR-RANGE}}`): their
+value would depend on git history.
 
 **Test files are linted.** With `run.tests: true` (the default), a package is
 linted with its `_test.go` files, and its external `_test` package is linted
