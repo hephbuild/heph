@@ -4091,9 +4091,8 @@ impl ProviderInner {
         };
         let pkg = dep.package.as_str();
         if pkg.starts_with("@heph/go/std/") {
-            return (!cgo_on).then(|| {
-                crate::plugingo::driver_lint_std_facts::std_facts_addr(dep.args.clone())
-            });
+            return (!cgo_on)
+                .then(|| crate::plugingo::driver_lint_std_facts::std_facts_addr(dep.args.clone()));
         }
         let linted = is_firstparty_pkg(pkg)
             && self
@@ -6112,7 +6111,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             std_facts_dep(&lib_facts),
             Some((want_dep.clone(), vec!["fmt".to_string()]))
         );
-        assert!(facts_dep(&lib_facts, "fmt").is_none(), "no per-import std dep");
+        assert!(
+            facts_dep(&lib_facts, "fmt").is_none(),
+            "no per-import std dep"
+        );
 
         enable_golangci(sandbox.path());
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
@@ -6123,7 +6125,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let (dep, imports) = std_facts_dep(&analyze).expect("cmd reads std facts");
         assert_eq!(dep, want_dep);
         assert_eq!(imports, vec!["fmt".to_string()]);
-        assert!(facts_dep(&analyze, "fmt").is_none(), "no per-import std dep");
+        assert!(
+            facts_dep(&analyze, "fmt").is_none(),
+            "no per-import std dep"
+        );
         // The analyze unit still compiles against fmt's archive.
         let Some(Value::Map(deps)) = analyze.config.get("deps") else {
             panic!("deps map");

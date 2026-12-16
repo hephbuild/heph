@@ -496,12 +496,7 @@ impl GoLintDriver {
             package_file,
             import_map,
             package_vetx,
-        } = unit_imports(
-            req,
-            &def.deps,
-            &def.import_paths,
-            &def.std_facts_imports,
-        )?;
+        } = unit_imports(req, &def.deps, &def.import_paths, &def.std_facts_imports)?;
 
         let go_files = def.deps.staged_paths(req, "")?;
         let vetx_output = pkg_dir.join(LINT_FACTS);

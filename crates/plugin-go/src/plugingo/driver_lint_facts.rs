@@ -360,12 +360,7 @@ async fn run_inner(
         package_file,
         import_map,
         package_vetx,
-    } = unit_imports(
-        req,
-        &def.deps,
-        &def.import_paths,
-        &def.std_facts_imports,
-    )?;
+    } = unit_imports(req, &def.deps, &def.import_paths, &def.std_facts_imports)?;
     let go_files = def.deps.staged_paths(req, "")?;
 
     let vetx_output = pkg_dir.join(LINT_FACTS);
@@ -617,10 +612,12 @@ mod tests {
                 Default::default(),
             )
         };
-        let std_facts =
-            crate::plugingo::driver_lint_std_facts::std_facts_addr(Default::default());
+        let std_facts = crate::plugingo::driver_lint_std_facts::std_facts_addr(Default::default());
         let libs = vec![
-            ("example.com/dep".to_string(), lib("@heph/go/thirdparty/dep")),
+            (
+                "example.com/dep".to_string(),
+                lib("@heph/go/thirdparty/dep"),
+            ),
             ("io".to_string(), lib("@heph/go/std/io")),
             ("os".to_string(), lib("@heph/go/std/os")),
         ];
@@ -649,15 +646,19 @@ mod tests {
         assert!(s.labels.is_empty());
         assert!(!s.config.contains_key("lang_version"));
         assert!(!s.config.contains_key("go_version"));
-        assert!(matches!(s.config.get("std_facts_imports"), Some(Value::List(l))
-            if *l == vec![Value::String("io".into()), Value::String("os".into())]));
+        assert!(
+            matches!(s.config.get("std_facts_imports"), Some(Value::List(l))
+            if *l == vec![Value::String("io".into()), Value::String("os".into())])
+        );
         let Some(Value::Map(deps)) = s.config.get("deps") else {
             panic!("deps map");
         };
         assert!(deps.contains_key(""), "sources are staged");
         assert!(!deps.contains_key("config"));
-        assert!(matches!(deps.get("facts_example_com_dep"), Some(Value::List(l))
-            if matches!(&l[0], Value::String(a) if a.ends_with(":_lint-facts|facts"))));
+        assert!(
+            matches!(deps.get("facts_example_com_dep"), Some(Value::List(l))
+            if matches!(&l[0], Value::String(a) if a.ends_with(":_lint-facts|facts")))
+        );
         assert!(!deps.contains_key("facts_io"), "no per-package std facts");
         assert!(matches!(
             deps.get(crate::plugingo::driver_lint_std_facts::STD_FACTS_GROUP),
