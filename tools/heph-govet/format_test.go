@@ -280,11 +280,15 @@ func TestFormatUnknownFormatterFails(t *testing.T) {
 	}
 }
 
-// A file a formatter cannot parse is left as it is, with a warning, and the
-// other formatters still run: golangci-lint's `fmt` does the same, and exits 0.
-func TestFormatUnparsableFileIsLeftAlone(t *testing.T) {
-	src := "package p\n\nfunc f( {\n"
-	if out := formatWith(t, enable("", "gofmt", "gofumpt"), "", src); out != src {
-		t.Fatalf("an unparsable file must be unchanged, got %q", out)
+// A file a formatter cannot parse fails the run, naming the formatter, where
+// golangci-lint's `fmt` warns and exits 0 (format.go).
+func TestFormatUnparsableFileFails(t *testing.T) {
+	f, err := newFormatter(formatCfg(t, t.TempDir(), enable("", "gofmt", "gofumpt")), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.format("f.go", []byte("package p\n\nfunc f( {\n"))
+	if err == nil || !strings.Contains(err.Error(), "(gofmt) formatting file f.go") {
+		t.Fatalf("want gofmt's failure, got %v", err)
 	}
 }

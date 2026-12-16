@@ -33,6 +33,7 @@ import (
 	"go/ast"
 	"go/token"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"unsafe"
@@ -168,12 +169,18 @@ func newFormatter(cfg *config.Config, modulePath string) (*formatter, error) {
 }
 
 // format is golangci-lint's output for one file. A formatter that fails on
-// the file is skipped with a warning, and the others still run: golangci-lint
-// does the same, and its `fmt` exits 0.
+// the file fails the run. golangci-lint's `fmt` instead warns, skips that
+// formatter and exits 0; heph keeps the failure, so `format-check` does not
+// pass a file nothing could format, and the fixer fails with the formatter's
+// message (failure outputs, D12).
 func (f *formatter) format(file string, src []byte) ([]byte, error) {
 	out := f.meta.Format(file, src)
-	if err := f.log.check(false); err != nil {
-		return nil, fmt.Errorf("format %s: %w", file, err)
+	f.log.mu.Lock()
+	failed := slices.Concat(f.log.errs, f.log.warns)
+	f.log.errs, f.log.warns = nil, nil
+	f.log.mu.Unlock()
+	if len(failed) > 0 {
+		return nil, fmt.Errorf("format %s: %s", file, strings.Join(failed, "; "))
 	}
 	return out, nil
 }
