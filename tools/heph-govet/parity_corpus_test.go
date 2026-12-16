@@ -329,6 +329,108 @@ func One(s string) int {
 	"cg/plain.go": "package cg\n\nimport \"os\"\n\n// Plain is the package's Go-only file.\nfunc Plain() { os.Remove(\"p\") }\n",
 }
 
+// unlintedFactsModule's findings all need the facts of a package heph does not
+// lint (D12): io/ioutil's deprecation (SA1019), a printf wrapper two hops deep
+// in a replaced module nobody lints (outer.Logf -> inner.Logf -> fmt.Printf),
+// and that module's enum (exhaustive). inner also imports `unsafe`, which has
+// no archive and no facts-only run.
+var unlintedFactsModule = map[string]string{
+	"go.mod": "module " + parityModulePath + "\n\ngo 1.24\n\nrequire example.com/lib v0.0.0\n\n" +
+		"replace example.com/lib => ./lib\n",
+	"lib/go.mod": "module example.com/lib\n\ngo 1.24\n",
+	"lib/inner/inner.go": `// Package inner is the printf wrapper's first hop.
+package inner
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+// Logf wraps fmt.Printf.
+func Logf(format string, args ...any) { fmt.Printf(format, args...) }
+
+// Size is unsafe's.
+func Size() uintptr { return unsafe.Sizeof(0) }
+`,
+	"lib/outer/outer.go": `// Package outer is the printf wrapper's second hop.
+package outer
+
+import "example.com/lib/inner"
+
+// Logf wraps inner.Logf.
+func Logf(format string, args ...any) { inner.Logf(format, args...) }
+`,
+	"lib/enum/enum.go": `// Package enum declares an enum.
+package enum
+
+// Color is an enum.
+type Color int
+
+// The colors.
+const (
+	Red Color = iota
+	Green
+)
+`,
+	"u/u.go": `// Package u uses its dependencies' facts.
+package u
+
+import (
+	"io"
+	"io/ioutil"
+	"unsafe"
+
+	"example.com/lib/enum"
+	"example.com/lib/outer"
+)
+
+// Read uses a deprecated function.
+func Read(r io.Reader) ([]byte, error) { return ioutil.ReadAll(r) }
+
+// Log misuses a printf wrapper.
+func Log(s string) { outer.Logf("%d\n", s) }
+
+// Name misses a case.
+func Name(c enum.Color) string {
+	switch c {
+	case enum.Red:
+		return "red"
+	}
+	return ""
+}
+
+// Size is unsafe's.
+func Size() uintptr { return unsafe.Sizeof(0) }
+`,
+}
+
+// cgoStdModule imports cgo packages of the standard library: plugin on every
+// platform, net and os/user where they use cgo (Linux). net.Error.Temporary's
+// deprecation comes from net's facts.
+var cgoStdModule = map[string]string{
+	"s/s.go": `// Package s imports cgo packages of the standard library.
+package s
+
+import (
+	"net"
+	"os/user"
+	"plugin"
+)
+
+// Temp asks a deprecated question.
+func Temp(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Temporary()
+}
+
+// Open opens a plugin.
+func Open(p string) (*plugin.Plugin, error) { return plugin.Open(p) }
+
+// Me is the current user.
+func Me() (*user.User, error) { return user.Current() }
+`,
+}
+
 // toolchainModule's `toolchain` line is golangci-lint's `run.go` (1.22.5), its
 // `go` directive the type checker's (1.21): revive skips range-val-address
 // from Go 1.22, so the finding is absent only if run.go is the toolchain's.
@@ -476,6 +578,13 @@ linters:
 			exempt: []exemption{{only: "heph", linter: "contextcheck", file: "r/r.go", text: "`NoCtx`",
 				reason: "O18: facts from another linted module's root, pending the user"}},
 			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [govet, contextcheck]\n")},
+		// D12: facts from packages heph does not lint (the standard library, a
+		// replaced module) reach the linted ones, as golangci-lint's fact
+		// actions for every import do.
+		{name: "facts from unlinted dependencies", module: unlintedFactsModule, minFindings: 3,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n  enable: [exhaustive]\n")},
+		{name: "facts from cgo std packages", module: cgoStdModule, minFindings: 1, cgo: true,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n")},
 		// goimports is left out: as a linter it runs imports.Process without
 		// FormatOnly, which asks the go command for package names and fails the
 		// run in heph-govet (no subprocess, T6). Layer 5 (D7/D19) owns it.
