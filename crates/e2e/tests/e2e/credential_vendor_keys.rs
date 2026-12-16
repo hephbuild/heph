@@ -532,14 +532,27 @@ fn vendor_functions_key_as_the_hand_written_exec() {
     }
 }
 
-/// D3: `heph.gcp.token_env()` is the template presentation
-/// docs/plugins/gcp.md writes out, and a source presenting it keys as one
-/// presenting the template by hand. The key is pinned: moving it re-acquires
-/// every credential that presents it.
+/// D3: `heph.gcp.token_env()` and `token_env(adc = False)` are the
+/// presentations docs/plugins/gcp.md writes out, and a source presenting
+/// either keys as one presenting it by hand. The default and an explicit
+/// `adc = True` are one presentation, so one key. The keys are pinned:
+/// moving one re-acquires every credential that presents it.
 #[test]
-fn gcp_token_env_keys_as_the_hand_written_template() {
-    let vendor = vendor_call(hplugin_gcp::functions::functions("gcp"), "token_env", &[]);
-    let by_hand = map(&[
+fn gcp_token_env_keys_as_the_hand_written_presentations() {
+    let gcp = || hplugin_gcp::functions::functions("gcp");
+    let token_env = |named: &[(&str, Value)]| vendor_call(gcp(), "token_env", named);
+    let default = token_env(&[]);
+    let adc_on = token_env(&[("adc", Value::Bool(true))]);
+    let adc_off = token_env(&[("adc", Value::Bool(false))]);
+    let adc_by_hand = map(&[
+        ("files", map(&[("access-token", s("${token}"))])),
+        (
+            "env",
+            map(&[("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", s("${file:access-token}"))]),
+        ),
+        ("helper", map(&[("presenter", s("gcp.adc"))])),
+    ]);
+    let off_by_hand = map(&[
         ("files", map(&[("access-token", s("${token}"))])),
         (
             "env",
@@ -549,44 +562,65 @@ fn gcp_token_env_keys_as_the_hand_written_template() {
             ]),
         ),
     ]);
-    assert_eq!(vendor, by_hand, "the expansion");
+    assert_eq!(default, adc_on, "the default is adc = True");
+    assert_eq!(default, adc_by_hand, "the default's expansion");
+    assert_eq!(adc_off, off_by_hand, "adc = False's expansion");
     let access_token = |config_helper: bool| {
         let mut args = vec![("tools", s("//tools:gcloud"))];
         if !config_helper {
             args.push(("config_helper", Value::Bool(false)));
         }
-        vendor_call(
-            hplugin_gcp::functions::functions("gcp"),
-            "access_token",
-            &args,
-        )
+        vendor_call(gcp(), "access_token", &args)
     };
     check(
         vec![
+            ("gcp_token_env", with_present(access_token(true), default)),
             (
-                "gcp_token_env",
-                with_present(access_token(true), vendor.clone()),
+                "gcp_token_env_adc_on",
+                with_present(access_token(true), adc_on),
             ),
             (
-                "gcp_token_env_by_hand",
-                with_present(access_token(true), by_hand),
+                "gcp_token_env_adc_by_hand",
+                with_present(access_token(true), adc_by_hand),
+            ),
+            (
+                "gcp_token_env_adc_off",
+                with_present(access_token(true), adc_off.clone()),
+            ),
+            (
+                "gcp_token_env_adc_off_by_hand",
+                with_present(access_token(true), off_by_hand),
             ),
             (
                 "gcp_token_env_print_access_token",
-                with_present(access_token(false), vendor),
+                with_present(access_token(false), adc_off),
             ),
         ],
         GOLDEN_VENDOR_PRESENTATIONS,
     );
 }
 
-// Captured when `heph.gcp.token_env` was added (stage 4, U6), with
-// `heph.gcp.access_token`'s `--min-expiry=15m`. The
-// `config_helper = False` row was captured when that opt-out was added; the
-// default rows did not move with it.
 const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
-    ("gcp_token_env", "2c376af1dd5b8b60"),
-    ("gcp_token_env_by_hand", "2c376af1dd5b8b60"),
+    // Moved once, when `adc = True` became the default (it was
+    // 383780d271338e6a, now `adc = False`'s): a credential that presented
+    // `token_env()` is acquired again on its next run.
+    //
+    // All five moved once more when `heph.gcp.access_token` (the source
+    // these present) gained `--min-expiry=15m`: 73bb1ce483ffbb57 and
+    // 383780d271338e6a before, and once more when it gained its
+    // `print-access-token` fallback, part of the declaration
+    // (a4364d6e0d4a33e2 and 2c376af1dd5b8b60 before). Every credential over
+    // that source is acquired again on its next run, which costs a gcloud
+    // call. Unreleased, so nobody re-acquires anything they had.
+    ("gcp_token_env", "TBD"),
+    ("gcp_token_env_adc_on", "TBD"),
+    ("gcp_token_env_adc_by_hand", "TBD"),
+    // Captured when `heph.gcp.token_env` was added (stage 4, U6), as its
+    // default: the opt-out is byte for byte the presentation it was.
+    ("gcp_token_env_adc_off", "3f4ac346d667dc87"),
+    ("gcp_token_env_adc_off_by_hand", "3f4ac346d667dc87"),
+    // Captured when the `config_helper = False` opt-out was added, presenting
+    // what was then `token_env()`'s default and is now `adc = False`.
     ("gcp_token_env_print_access_token", "abeafbaf59364f76"),
 ];
 

@@ -356,13 +356,20 @@ fn convenience_functions_are_pure() {
             &[("audience", s("//a")), ("impersonate", s("sa@p.iam"))],
         )
         .unwrap_or_else(|e| panic!("workload_identity: {e:#}"));
+        let a = expand("token_env", &[("adc", Value::Bool(false))])
+            .unwrap_or_else(|e| panic!("token_env(adc = False): {e:#}"));
         let every: Vec<String> = functions("gcp").into_iter().map(|d| d.name).collect();
         assert_eq!(
             every,
             ["access_token", "token_env", "workload_identity"],
             "every function is rendered"
         );
-        json!({ "access_token": v, "token_env": p, "workload_identity": w })
+        json!({
+            "access_token": v,
+            "token_env": p,
+            "token_env_no_adc": a,
+            "workload_identity": w,
+        })
     });
 }
 
@@ -414,14 +421,14 @@ fn the_document_is_the_file_sourced_external_account_form() {
     );
 }
 
-/// D3: `token_env` is the template docs/plugins/gcp.md writes out: the token
-/// in a file gcloud reads through `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, and in
-/// `GOOGLE_OAUTH_ACCESS_TOKEN`. No helper: nothing calls back for a fresh
-/// token, so it is a snapshot.
+/// D3: `token_env(adc = False)` is the template docs/plugins/gcp.md writes
+/// out: the token in a file gcloud reads through
+/// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, and in `GOOGLE_OAUTH_ACCESS_TOKEN`. No
+/// helper: nothing calls back for a fresh token, so it is a snapshot.
 #[test]
-fn token_env_presents_the_token_file_and_the_variable() -> anyhow::Result<()> {
+fn token_env_without_adc_presents_the_token_file_and_the_variable() -> anyhow::Result<()> {
     assert_eq!(
-        expand("token_env", &[])?,
+        expand("token_env", &[("adc", Value::Bool(false))])?,
         json!({
             "files": {"access-token": "${token}"},
             "env": {
@@ -430,6 +437,34 @@ fn token_env_presents_the_token_file_and_the_variable() -> anyhow::Result<()> {
             },
         })
     );
+    Ok(())
+}
+
+/// The default, ADC: the token file for gcloud, the `gcp.adc` helper for
+/// ADC, and no `GOOGLE_OAUTH_ACCESS_TOKEN`, which Terraform would prefer
+/// over ADC and which never renews. Written or not, `adc = True` is one
+/// presentation, so one resolution key.
+#[test]
+fn token_env_defaults_to_adc_and_drops_the_snapshot_variable() -> anyhow::Result<()> {
+    assert_eq!(
+        expand("token_env", &[])?,
+        json!({
+            "files": {"access-token": "${token}"},
+            "env": {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:access-token}"},
+            "helper": {"presenter": "gcp.adc"},
+        })
+    );
+    assert_eq!(
+        expand("token_env", &[("adc", Value::Bool(true))])?,
+        expand("token_env", &[])?
+    );
+    // Under another configured name, the presenter is that plugin's.
+    let other = functions("google")
+        .into_iter()
+        .find(|d| d.name == "token_env")
+        .expect("token_env");
+    let got = canonical(&call(&other, &[])?);
+    assert_eq!(got["helper"], json!({"presenter": "google.adc"}));
     Ok(())
 }
 
@@ -452,7 +487,7 @@ fn token_env_reads_only_the_bearer_token() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `token_env` takes no argument: one given is refused, naming it.
+/// `token_env` takes no argument but `adc`: another is refused, naming it.
 #[test]
 fn token_env_refuses_an_argument() {
     let err = expand("token_env", &[("file", s("t"))]).expect_err("an argument");
