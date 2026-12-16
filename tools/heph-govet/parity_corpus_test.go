@@ -1,11 +1,9 @@
 package main
 
 // T1's corpus: fixture modules crossed with configs. Left out on purpose:
-// the `_lint-facts` cases (layer 2), and gomodguard, gomodguard_v2,
-// gomoddirectives, depguard and gocritic, which need D15's toolchain staging
-// (layer 3). With them goes a go.mod finding across packages: only
-// gomoddirectives and gomodguard report on go.mod, and heph-govet finds no
-// go.mod without D15's staging (golangci-lint asks `go env GOMOD`).
+// the `_lint-facts` cases (layer 2) and contextcheck under `default: all`
+// (D24, its own case). The D15 toolchain linters run on the staged Go
+// (runHeph passes it as the heph provider does).
 
 // corpusModule is a module with a finding for every linter T1's configs name,
 // in plain, test and xtest files, behind //nolint, in a generated file, and
@@ -166,10 +164,19 @@ func B() int {
 `,
 }
 
-// layer1Disabled is what `default: all` cannot run in layer 1: contextcheck
-// (O18, its own case) and the D15 toolchain linters.
-const layer1Disabled = "  disable:\n    - contextcheck\n    - gomodguard\n    - gomodguard_v2\n" +
-	"    - gomoddirectives\n    - depguard\n    - gocritic\n"
+// layer1Disabled is what `default: all` cannot run: contextcheck, refused
+// (D24) and compared in its own case.
+const layer1Disabled = "  disable:\n    - contextcheck\n"
+
+// goModModule has a go.mod finding (gomoddirectives' local replace) and three
+// packages: heph-govet reports it from each package's run, golangci-lint once,
+// and the gate's union keeps one.
+var goModModule = map[string]string{
+	"go.mod": "module " + parityModulePath + "\n\ngo 1.24\n\nreplace example.com/x => ./x\n",
+	"a/a.go": "package a\n\n// A is one.\nfunc A() int { return 1 }\n",
+	"b/b.go": "package b\n\n// B is two.\nfunc B() int { return 2 }\n",
+	"c/c.go": "package c\n\n// C is three.\nfunc C() int { return 3 }\n",
+}
 
 // contextModule exercises contextcheck (D8, O18) within a package and across
 // packages: c calls d's functions, which do and do not take a context.
@@ -483,6 +490,8 @@ func parityCases() []parityCase {
 		{name: "no config", module: corpusModule, minFindings: 10},
 		{name: "default standard", module: corpusModule, minFindings: 10,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n")},
+		{name: "go.mod finding across packages", module: goModModule, minFindings: 1,
+			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [gomoddirectives, gomodguard]\n")},
 		{name: "default all", module: corpusModule, minFindings: 25,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: all\n" + layer1Disabled)},
 		{name: "default fast", module: corpusModule, minFindings: 8,

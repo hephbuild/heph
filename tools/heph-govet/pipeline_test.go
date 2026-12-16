@@ -15,12 +15,9 @@ import (
 	"testing"
 )
 
-// allConfig is `default: all` minus what layer 1 cannot run: contextcheck is
-// refused until its parity is measured (O18); the go.mod linters, and depguard
-// whose default rule expands `$gostd` from $GOROOT/src, need the staged Go
-// toolchain and go.mod (D15), which arrive with the provider's staging.
-const allConfig = "version: \"2\"\nlinters:\n  default: all\n  disable:\n" +
-	"    - contextcheck\n    - gomodguard\n    - gomodguard_v2\n    - gomoddirectives\n    - depguard\n"
+// allConfig is `default: all` minus contextcheck, which is refused (D24). The
+// D15 toolchain linters run on the Go the harness stages.
+const allConfig = "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n"
 
 // glDebugAll turns on every golangci-lint debug trace (GL_DEBUG, read when the
 // process starts).
