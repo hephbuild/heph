@@ -389,6 +389,9 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 			continue
 		}
 		for _, f := range r.report.all() {
+			if f.FixOnly {
+				continue // the fixer's only (D26); golangci-lint without --fix drops it
+			}
 			pf := parityFinding{File: f.File, Line: f.Line, Column: f.Column, Linter: f.Linter, Message: f.Message}
 			if !seen[pf] {
 				seen[pf] = true

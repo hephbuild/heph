@@ -234,6 +234,39 @@ func TestReportMetaAndPaths(t *testing.T) {
 	}
 }
 
+// D26: golangci-lint keeps one gofmt finding per file (max_per_file_from_linter)
+// unless it fixes. The report has every one of a file's hunks, all but the
+// first marked fix_only, each with its edit: the gate reports the first, the
+// fixer applies them all.
+func TestPerFileFormatterCapIsFixOnly(t *testing.T) {
+	src := "package p\n\nfunc A() {\nx:=1\n\t_ = x\n}\n\n\n\n\n\n\nfunc B() {\ny:=2\n\t_ = y\n}\n"
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files:  map[string]string{"p.go": src},
+		config: cfgBody("version: \"2\"\nlinters:\n  default: none\nformatters:\n  enable: [gofmt]\n"),
+	})
+	got := r.mustReport(t).all()
+	// Three hunks: the two statements and the run of blank lines.
+	if len(got) != 3 {
+		t.Fatalf("want three gofmt findings, got %+v", got)
+	}
+	for i, f := range got {
+		if f.Linter != "gofmt" || len(f.SuggestedFixes) == 0 {
+			t.Errorf("finding %d: %+v, want a gofmt finding with a fix", i, f)
+		}
+		if want := i > 0; f.FixOnly != want {
+			t.Errorf("finding %d (%s): fix_only %v, want %v", i, f.Posn, f.FixOnly, want)
+		}
+	}
+	// A cap that drops nothing marks nothing.
+	r = lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files:  map[string]string{"p.go": "package p\n\nfunc A() {\nx:=1\n\t_ = x\n}\n"},
+		config: cfgBody("version: \"2\"\nlinters:\n  default: none\nformatters:\n  enable: [gofmt]\n"),
+	})
+	if got := r.mustReport(t).all(); len(got) != 1 || got[0].FixOnly {
+		t.Fatalf("want one reported gofmt finding, got %+v", got)
+	}
+}
+
 // D13: the report is uncapped. golangci-lint would show 3 of five identical
 // errcheck findings (max-same-issues) and 2 of them under
 // max-issues-per-linter: 2; the report has all five and carries the caps for

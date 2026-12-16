@@ -20,7 +20,9 @@ package main
 // in an import path). A package with no findings has no entry. Within a
 // linter, findings are in golangci-lint's order. Every path is relative to
 // -heph-root when it is given. `posn` is golangci-lint's `file:line:col`, or
-// `file:line` when the column is 0; `start`/`end` are byte offsets.
+// `file:line` when the column is 0; `start`/`end` are byte offsets. A finding
+// with `"fix_only": true` is one golangci-lint's per-file formatter cap drops:
+// only the fixer reads it (spec D26).
 
 import (
 	"encoding/json"
@@ -62,6 +64,11 @@ type reportFinding struct {
 	Message        string       `json:"message"`
 	LineRange      *reportRange `json:"line_range,omitempty"`
 	SuggestedFixes []reportFix  `json:"suggested_fixes,omitempty"`
+	// FixOnly marks a finding golangci-lint's `max_per_file_from_linter`
+	// drops (one finding per file from each formatter linter). The gate does
+	// not report it; the fixer applies it, as `golangci-lint run --fix` lifts
+	// that cap (spec D26).
+	FixOnly bool `json:"fix_only,omitempty"`
 }
 
 type reportRange struct {
@@ -129,6 +136,7 @@ func (p *plan) finding(is *result.Issue) (reportFinding, error) {
 		Line:    is.Pos.Line,
 		Column:  is.Pos.Column,
 		Message: is.Text,
+		FixOnly: p.fixOnly[is],
 	}
 	if is.LineRange != nil {
 		f.LineRange = &reportRange{From: is.LineRange.From, To: is.LineRange.To}
