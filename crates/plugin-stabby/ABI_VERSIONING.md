@@ -260,7 +260,14 @@ skipped in silence.
   `kinds` it knows, `content_selectors`, `env_prefixes` and `owned_names`
   it reserves, and its claim rules (`uniform_claims`, `env_claim`); the
   host refuses a clash with any registered declaration, whichever loaded
-  first. Source methods `SOURCE_YIELDS` (1,
+  first. It also carries `helper_fields`: the settings a helper naming the
+  presenter takes, each `{"name", "ty"}` with `ty` one of `"string"`,
+  `"bool"`, `"int"`, `"strings"` or `{"one_of": [...]}` (a serde default:
+  absent is none), from which the host types a presentation's `helper`.
+  And `ParamType` gains `named` (7, a string beside `kind`): a type the
+  host defines by name once every plugin has registered (a presentation's
+  `helper` is `credential.helper`), standing for `kind` until then; a peer
+  that skips it reads `kind`, the same fallback. Source methods `SOURCE_YIELDS` (1,
   synchronous, at parse), `SOURCE_PROBE` and `SOURCE_ACQUIRE` (2, 3), which
   get a `StableSourceContext` the host answers: `CONTEXT_ROOT`,
   `CONTEXT_ENV` (synchronous), `CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`

@@ -3,6 +3,13 @@ use hplugin::credential::kit::testing::{self, json, material, present_req, respo
 use hplugin::credential::{MergePart, Reservations, check_merged};
 use std::path::PathBuf;
 
+/// The settings the declaration types for a BUILD file are exactly the ones
+/// the presenter decodes, each with the type it decodes.
+#[test]
+fn aws_declares_exactly_the_helper_settings_it_decodes() {
+    testing::assert_helper_fields_decode::<AwsConfig>(&Aws.declaration().helper_fields);
+}
+
 /// AWS rejects anything but `Version: 1`, and re-invokes against
 /// `Expiration`.
 #[test]

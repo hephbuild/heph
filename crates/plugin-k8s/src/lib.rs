@@ -12,11 +12,12 @@
 
 use anyhow::Context as _;
 use hplugin::credential::kit::{
-    accepts, exact, helper_call, json_line, no_deferred, path_string, require, rfc3339, strings,
+    accepts, exact, helper_call, helper_fields, json_line, no_deferred, path_string, require,
+    rfc3339, strings,
 };
 use hplugin::credential::{
-    CheckRequest, Claim, ConfigSection, CredentialPresenter, MergeRequest, Merged, PresentRequest,
-    PresenterDecl, Rendered, RespondRequest,
+    CheckRequest, Claim, ConfigSection, CredentialPresenter, HelperFieldType, MergeRequest, Merged,
+    PresentRequest, PresenterDecl, Rendered, RespondRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -128,6 +129,7 @@ impl CredentialPresenter for Kubernetes {
             // The cluster's context names one user: a source presenting
             // another would reach no identity on the machine it wins on.
             uniform_claims: true,
+            helper_fields: helper_fields(&[(USER_KEY, HelperFieldType::String)]),
             ..PresenterDecl::default()
         }
     }

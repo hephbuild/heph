@@ -3,6 +3,17 @@ use hplugin::credential::kit::testing::{self, json, material, present_req, respo
 use hplugin::credential::{HelperCall, MergePart, Reservations};
 use std::path::PathBuf;
 
+/// The one setting the presenter reads (`config_user`) is the one the
+/// declaration types for a BUILD file, with the type it reads.
+#[test]
+fn kubernetes_declares_exactly_the_helper_setting_it_reads() {
+    let fields = Kubernetes.declaration().helper_fields;
+    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, [USER_KEY]);
+    let sample = testing::helper_config_sample(&fields);
+    assert_eq!(config_user(&sample).expect("reads"), Some("x"));
+}
+
 #[test]
 fn kubernetes_speaks_the_exec_credential_object() {
     let m = material(&[("token", "t")], Some(1_893_456_000));

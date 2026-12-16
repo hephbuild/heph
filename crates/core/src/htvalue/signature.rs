@@ -25,7 +25,12 @@ pub enum ParamType {
     /// String-keyed map; value type boxed.
     Map(Box<ParamType>),
     /// Accepts any one of several types, e.g. `cache` being `bool | map[bool]`.
-    /// Rendered as the members joined by ` | `; matches if any member matches.
+    /// Rendered as the members joined by ` | `; matches if any member matches,
+    /// except a dict carrying a tag: when struct members are told apart by a
+    /// field typed as one [`ParamType::Literal`] and the dict has that field
+    /// with that literal, only those members judge it (a discriminated
+    /// union), so a looser member cannot accept a mistake inside the member
+    /// the dict names.
     Union(Vec<ParamType>),
     /// A record with named, heterogeneously-typed fields. Unlike [`ParamType::Map`]
     /// (homogeneous value type, arbitrary keys), a struct fixes a known set of
@@ -37,6 +42,17 @@ pub enum ParamType {
     /// [`ParamType::Union`] of literals ([`ParamType::one_of`]), rendered
     /// `"caller" | "tree_root" | …`.
     Literal(String),
+    /// The type a registry defines under `name`, known only once every plugin
+    /// has registered (e.g. a type built from what the registered components
+    /// declare). Until it is resolved ([`ParamType::resolve_named`]) it stands
+    /// for `fallback`: it renders, matches and describes a mismatch as
+    /// `fallback` does, so a signature read outside a registry (a unit test,
+    /// a plugin checking its own call) is checked as loosely as `fallback`
+    /// says, never more strictly than the resolved type.
+    Named {
+        name: String,
+        fallback: Box<ParamType>,
+    },
 }
 
 /// One named field of a [`ParamType::Struct`].
@@ -95,6 +111,68 @@ impl ParamType {
         ParamType::union(literals.into_iter().map(ParamType::literal).collect())
     }
 
+    /// Convenience: the type a registry defines as `name`, `fallback` until
+    /// then ([`ParamType::Named`]).
+    pub fn named(name: impl Into<String>, fallback: ParamType) -> ParamType {
+        ParamType::Named {
+            name: name.into(),
+            fallback: Box::new(fallback),
+        }
+    }
+
+    /// Replace every [`ParamType::Named`] in this type by its definition:
+    /// `define(name)`, or its own fallback when `define` has none. What is
+    /// left holds no `Named`, so a reader of a resolved type never meets one.
+    /// A definition is taken as it is, not resolved again.
+    pub fn resolve_named(&mut self, define: &impl Fn(&str) -> Option<ParamType>) {
+        match self {
+            ParamType::Named { name, fallback } => {
+                let resolved = match define(name) {
+                    Some(t) => t,
+                    None => {
+                        let mut t = std::mem::replace(fallback.as_mut(), ParamType::Null);
+                        t.resolve_named(define);
+                        t
+                    }
+                };
+                *self = resolved;
+            }
+            ParamType::List(inner) | ParamType::Map(inner) => inner.resolve_named(define),
+            ParamType::Union(types) => {
+                types.iter_mut().for_each(|t| t.resolve_named(define));
+                // A member resolved to a union is spliced in, as `union` does.
+                if types.iter().any(|t| matches!(t, ParamType::Union(_))) {
+                    *self = ParamType::union(std::mem::take(types));
+                }
+            }
+            ParamType::Struct(fields) => fields.iter_mut().for_each(|f| f.ty.resolve_named(define)),
+            ParamType::String
+            | ParamType::Bool
+            | ParamType::Int
+            | ParamType::Uint
+            | ParamType::Float
+            | ParamType::Null
+            | ParamType::Literal(_) => {}
+        }
+    }
+
+    /// Whether a [`ParamType::Named`] appears anywhere in this type.
+    pub fn has_named(&self) -> bool {
+        match self {
+            ParamType::Named { .. } => true,
+            ParamType::List(inner) | ParamType::Map(inner) => inner.has_named(),
+            ParamType::Union(types) => types.iter().any(ParamType::has_named),
+            ParamType::Struct(fields) => fields.iter().any(|f| f.ty.has_named()),
+            ParamType::String
+            | ParamType::Bool
+            | ParamType::Int
+            | ParamType::Uint
+            | ParamType::Float
+            | ParamType::Null
+            | ParamType::Literal(_) => false,
+        }
+    }
+
     /// Convenience: a struct with the given `(name, type)` fields.
     pub fn strukt(fields: Vec<(&str, ParamType)>) -> ParamType {
         ParamType::Struct(
@@ -133,6 +211,7 @@ impl ParamType {
                 format!("struct({rendered})")
             }
             ParamType::Literal(l) => format!("{l:?}"),
+            ParamType::Named { fallback, .. } => fallback.render(),
         }
     }
 
@@ -143,6 +222,7 @@ impl ParamType {
     pub fn literals(&self) -> Vec<&str> {
         match self {
             ParamType::Literal(l) => vec![l.as_str()],
+            ParamType::Named { fallback, .. } => fallback.literals(),
             ParamType::Union(types) => {
                 let mut out: Vec<&str> = Vec::new();
                 for l in types.iter().flat_map(ParamType::literals) {
@@ -159,8 +239,10 @@ impl ParamType {
     /// Whether `v` structurally matches this type. Recurses into `List`/`Map`
     /// element types; an empty list/map trivially matches.
     pub fn matches(&self, v: &Value) -> bool {
-        if let ParamType::Union(types) = self {
-            return types.iter().any(|t| t.matches(v));
+        match self {
+            ParamType::Union(types) => return Self::judges(types, v).any(|t| t.matches(v)),
+            ParamType::Named { fallback, .. } => return fallback.matches(v),
+            _ => {}
         }
         match (self, v) {
             (ParamType::String, Value::String(_)) => true,
@@ -213,13 +295,16 @@ impl ParamType {
 
     /// The path to the first entry of container `v` that does not match, and
     /// what is there. `None` when the container's own shape is the mismatch,
-    /// or a union has more than one member of that shape (descending into the
-    /// wrong one would name the wrong entry). Map keys are visited in sorted
-    /// order, so the answer does not depend on hash order.
+    /// or a union has more than one member that could judge `v` — the
+    /// members its tag picks ([`Self::tag_agrees`]), or without one, the
+    /// members of its shape — since descending into the wrong one would name
+    /// the wrong entry. Map keys are visited in sorted order, so the answer
+    /// does not depend on hash order.
     fn first_mismatch(&self, v: &Value) -> Option<(String, String)> {
         let ty = match self {
+            ParamType::Named { fallback, .. } => return fallback.first_mismatch(v),
             ParamType::Union(types) => {
-                let mut fits = types.iter().filter(|t| t.holds_shape_of(v));
+                let mut fits = Self::judges(types, v).filter(|t| t.holds_shape_of(v));
                 let only = fits.next()?;
                 if fits.next().is_some() {
                     return None;
@@ -257,11 +342,43 @@ impl ParamType {
 
     /// Whether `v` has the container shape this (non-union) type describes.
     fn holds_shape_of(&self, v: &Value) -> bool {
-        matches!(
-            (self, v),
-            (ParamType::List(_), Value::List(_))
-                | (ParamType::Map(_) | ParamType::Struct(_), Value::Map(_))
-        )
+        match self {
+            ParamType::Named { fallback, .. } => fallback.holds_shape_of(v),
+            _ => matches!(
+                (self, v),
+                (ParamType::List(_), Value::List(_))
+                    | (ParamType::Map(_) | ParamType::Struct(_), Value::Map(_))
+            ),
+        }
+    }
+
+    /// The members of a union with `types` that judge `v`: the ones its tag
+    /// picks ([`Self::tag_agrees`]) when it picks any, every member
+    /// otherwise. So another member accepting any dict does not accept a
+    /// mistake inside the member a dict names.
+    pub fn judges<'a>(types: &'a [ParamType], v: &Value) -> impl Iterator<Item = &'a ParamType> {
+        let tagged = types.iter().any(|t| t.tag_agrees(v));
+        types.iter().filter(move |t| !tagged || t.tag_agrees(v))
+    }
+
+    /// Whether this is a struct with a tag — at least one field typed as a
+    /// single [`ParamType::Literal`] — and dict `v` carries every tag field
+    /// with its literal: the member of a union of structs that `v` says it is
+    /// (`{"kind": "a", …}` against `struct(kind: "a", …) | struct(kind: "b", …)`),
+    /// which alone judges it, and inside which a mismatch can be named.
+    fn tag_agrees(&self, v: &Value) -> bool {
+        let (ParamType::Struct(fields), Value::Map(m)) = (self, v) else {
+            return false;
+        };
+        let mut tags = fields
+            .iter()
+            .filter_map(|f| match &f.ty {
+                ParamType::Literal(l) => Some((&f.name, l)),
+                _ => None,
+            })
+            .peekable();
+        tags.peek().is_some()
+            && tags.all(|(name, l)| matches!(m.get(name), Some(Value::String(s)) if s == l))
     }
 }
 
@@ -470,6 +587,28 @@ impl FnSignature {
         Ok((out_positional, out_named))
     }
 
+    /// [`ParamType::resolve_named`] over every parameter's type and the
+    /// return type.
+    pub fn resolve_named(&mut self, define: &impl Fn(&str) -> Option<ParamType>) {
+        self.positional
+            .iter_mut()
+            .chain(self.named.iter_mut())
+            .chain(self.variadic.iter_mut())
+            .for_each(|p| p.ty.resolve_named(define));
+        self.returns.resolve_named(define);
+    }
+
+    /// Whether any parameter's type or the return type holds a
+    /// [`ParamType::Named`].
+    pub fn has_named(&self) -> bool {
+        self.positional
+            .iter()
+            .chain(&self.named)
+            .chain(&self.variadic)
+            .any(|p| p.ty.has_named())
+            || self.returns.has_named()
+    }
+
     /// Validate a function's return value against its declared return type.
     pub fn validate_return(&self, fn_display: &str, v: &Value) -> anyhow::Result<()> {
         if !self.returns.matches(v) {
@@ -633,6 +772,108 @@ mod tests {
         assert_eq!(ambiguous.describe_mismatch(&map(&[("a", s("x"))])), "map");
         // Scalars keep their kind.
         assert_eq!(ParamType::String.describe_mismatch(&Value::Int(1)), "int");
+    }
+
+    /// A union of structs told apart by a literal field: a dict naming one
+    /// member by its tag has the mismatch inside that member named; without
+    /// a tag, or with one no member has, nothing is guessed.
+    #[test]
+    fn a_tagged_union_names_the_mismatch_inside_the_member_the_tag_picks() {
+        let ty = ParamType::union(vec![
+            ParamType::one_of(["one", "two"]),
+            ParamType::strukt(vec![
+                ("kind", ParamType::literal("one")),
+                ("hosts", ParamType::list(ParamType::String)),
+            ]),
+            ParamType::strukt(vec![
+                ("kind", ParamType::literal("two")),
+                ("user", ParamType::String),
+            ]),
+        ]);
+        let ok = map(&[("kind", s("two")), ("user", s("u"))]);
+        assert!(ty.matches(&ok));
+        let unknown = map(&[("kind", s("two")), ("hosts", s("h"))]);
+        assert!(!ty.matches(&unknown));
+        assert_eq!(
+            ty.describe_mismatch(&unknown),
+            "map (`hosts`: unknown field)"
+        );
+        let wrong = map(&[("kind", s("one")), ("hosts", s("h"))]);
+        assert_eq!(ty.describe_mismatch(&wrong), "map (`hosts`: string)");
+        for untagged in [
+            map(&[("hosts", s("h"))]),
+            map(&[("kind", s("three")), ("hosts", s("h"))]),
+            map(&[("kind", Value::Int(1))]),
+        ] {
+            assert_eq!(ty.describe_mismatch(&untagged), "map", "{untagged:?}");
+        }
+
+        // Beside a member taking any dict, the tag still decides: a dict
+        // naming a member is judged by it alone; any other goes to the
+        // catch-all.
+        let open = ParamType::union(vec![ty, ParamType::map(ParamType::String)]);
+        assert!(open.matches(&ok));
+        assert!(!open.matches(&unknown));
+        assert_eq!(
+            open.describe_mismatch(&unknown),
+            "map (`hosts`: unknown field)"
+        );
+        assert!(open.matches(&map(&[("kind", s("three")), ("any", s("x"))])));
+        assert!(open.matches(&map(&[("any", s("x"))])));
+    }
+
+    /// A named type stands for its fallback until it is resolved, and is
+    /// replaced by its definition — or its fallback — when it is, wherever
+    /// it sits; a definition that is a union is spliced into an enclosing
+    /// one.
+    #[test]
+    fn a_named_type_is_its_fallback_until_resolved() {
+        let loose = ParamType::union(vec![ParamType::String, ParamType::map(ParamType::String)]);
+        let named = ParamType::named("t", loose.clone());
+        assert_eq!(named.render(), loose.render());
+        let dict = map(&[("any", s("x"))]);
+        assert!(named.matches(&dict));
+        assert!(!named.matches(&Value::Int(1)));
+        assert!(named.has_named());
+
+        let strict = ParamType::union(vec![
+            ParamType::literal("a"),
+            ParamType::strukt(vec![("only", ParamType::String)]),
+        ]);
+        let mut ty = ParamType::strukt(vec![
+            ("x", named.clone()),
+            (
+                "y",
+                ParamType::list(ParamType::named("other", ParamType::Int)),
+            ),
+            ("z", ParamType::union(vec![ParamType::Null, named.clone()])),
+        ]);
+        let mut sig = FnSignature {
+            positional: vec![Param::required("p", named.clone())],
+            named: vec![],
+            variadic: None,
+            returns: ty.clone(),
+        };
+        let define = |n: &str| (n == "t").then(|| strict.clone());
+        ty.resolve_named(&define);
+        sig.resolve_named(&define);
+        assert!(!ty.has_named() && !sig.has_named());
+        let expected = ParamType::strukt(vec![
+            ("x", strict.clone()),
+            ("y", ParamType::list(ParamType::Int)),
+            (
+                "z",
+                ParamType::union(vec![
+                    ParamType::Null,
+                    ParamType::literal("a"),
+                    ParamType::strukt(vec![("only", ParamType::String)]),
+                ]),
+            ),
+        ]);
+        assert_eq!(ty, expected);
+        assert_eq!(sig.returns, expected);
+        assert_eq!(sig.positional[0].ty, strict);
+        assert!(!strict.matches(&dict));
     }
 
     /// A quoted user string is cut at 64 characters, by character, not byte.

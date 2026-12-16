@@ -344,6 +344,15 @@ pub fn strings(names: &[&str]) -> Vec<String> {
     names.iter().map(|n| (*n).to_string()).collect()
 }
 
+/// Helper settings, for a declaration's
+/// [`helper_fields`](super::PresenterDecl::helper_fields).
+pub fn helper_fields(fields: &[(&str, super::HelperFieldType)]) -> Vec<super::HelperField> {
+    fields
+        .iter()
+        .map(|(name, ty)| super::HelperField::new(*name, ty.clone()))
+        .collect()
+}
+
 /// A path as an environment value.
 pub fn path_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -392,8 +401,49 @@ pub fn json_line(doc: &serde_json::Value) -> Vec<u8> {
 pub mod testing {
     use super::super::CredentialPresenter;
     use super::super::{CheckRequest, Claim, HelperCall, Material, PresentRequest, RespondRequest};
-    use std::collections::BTreeMap;
+    use super::super::{HelperField, HelperFieldType};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
+
+    /// A helper config setting every one of `fields` to a value of its
+    /// declared type.
+    pub fn helper_config_sample(fields: &[HelperField]) -> serde_json::Value {
+        fields
+            .iter()
+            .map(|f| {
+                let v = match &f.ty {
+                    HelperFieldType::String => serde_json::json!("x"),
+                    HelperFieldType::Bool => serde_json::json!(true),
+                    HelperFieldType::Int => serde_json::json!(1),
+                    HelperFieldType::Strings => serde_json::json!(["x"]),
+                    HelperFieldType::OneOf(values) => serde_json::json!(values.first()),
+                };
+                (f.name.clone(), v)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    /// Assert that a presenter's declared `fields` are exactly the settings
+    /// its config type `C` decodes, each with the type it decodes: a config
+    /// setting every field to a value of its declared type decodes, and
+    /// `C::default()` serializes to exactly the declared names.
+    pub fn assert_helper_fields_decode<C>(fields: &[HelperField])
+    where
+        C: serde::de::DeserializeOwned + serde::Serialize + Default,
+    {
+        let sample = helper_config_sample(fields);
+        let _decodes: C = C::deserialize(&sample).expect("the declared settings decode");
+        let decoded = serde_json::to_value(C::default()).expect("serialize the config");
+        let decoded: BTreeSet<&str> = decoded
+            .as_object()
+            .expect("a config is a struct")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let declared: BTreeSet<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(declared, decoded, "declared helper fields vs the config's");
+    }
 
     /// Material holding these fields.
     pub fn material(pairs: &[(&str, &str)], expires_at: Option<u64>) -> Material {

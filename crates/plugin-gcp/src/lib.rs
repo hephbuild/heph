@@ -7,12 +7,12 @@
 //! plugin is refused at parse, naming the component.
 
 use hplugin::credential::kit::{
-    accepts, decode_config, exact, helper_call, json_line, no_deferred, path_string, require,
-    shell_join, strings,
+    accepts, decode_config, exact, helper_call, helper_fields, json_line, no_deferred, path_string,
+    require, shell_join, strings,
 };
 use hplugin::credential::{
-    CheckRequest, Claim, CredentialPresenter, EnvClaim, PresentRequest, PresenterDecl, Rendered,
-    RespondRequest,
+    CheckRequest, Claim, CredentialPresenter, EnvClaim, HelperFieldType, PresentRequest,
+    PresenterDecl, Rendered, RespondRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -45,6 +45,7 @@ const GCP_CONTENT_SELECTORS: &[&str] = &[
 /// The helper fields this presenter reads (the auth plugin's `helper`
 /// presentation, minus its `presenter`). An unknown key is refused.
 #[derive(Debug, Default, serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 struct GcpConfig {
     audience: Option<String>,
@@ -100,6 +101,10 @@ impl CredentialPresenter for Gcp {
                       `gcp` helper's document is too"
                     .to_string(),
             }),
+            helper_fields: helper_fields(&[
+                ("audience", HelperFieldType::String),
+                ("impersonate", HelperFieldType::String),
+            ]),
             ..PresenterDecl::default()
         }
     }

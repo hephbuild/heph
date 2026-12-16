@@ -535,6 +535,7 @@ fn key_ty(t: &ParamType) -> Ty {
     fn field(t: &ParamType) -> Ty {
         match t {
             ParamType::Struct(_) => Ty::dict(Ty::string(), Ty::any()),
+            ParamType::Named { fallback, .. } => field(fallback),
             ParamType::Float => Ty::union2(Ty::int(), Ty::float()),
             ParamType::Union(members) => Ty::unions(members.iter().map(field).collect()),
             ParamType::List(inner) => Ty::list(field(inner)),
@@ -1283,6 +1284,7 @@ pub(crate) mod tests {
                 )
                 .collect(),
             ParamType::Union(members) => members.iter().flat_map(samples).collect(),
+            ParamType::Named { fallback, .. } => samples(fallback),
             ParamType::Struct(fields) => fields
                 .iter()
                 .flat_map(|f| {
