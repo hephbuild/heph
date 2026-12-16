@@ -1501,11 +1501,26 @@ jobs:
           echo "plugingo-e2e: $total tests"
           echo "total=$total" >> "$GITHUB_OUTPUT"
 
+      # The tree's heph-govet, built once for every shard: the suite's lint
+      # tests run it (`HEPH_E2E_TREE_GOVET`, `crates/plugingo-e2e/tests/common`),
+      # and it links golangci-lint, whose cold build in every test process
+      # that lints cost each shard minutes. Same command as the suite's own
+      # build, under the same devenv Go the shards test with. It rides in the
+      # archive's artifact, whose name no `heph*` release pattern matches.
+      - name: Build heph-govet for the shards
+        shell: devenv shell bash -- -e {0}
+        working-directory: tools/heph-govet
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o "$GITHUB_WORKSPACE/go-e2e-govet" .
+
       - name: Upload archive
         uses: actions/upload-artifact@v7
         with:
           name: go-e2e-archive
-          path: go-e2e.tar.zst
+          path: |
+            go-e2e.tar.zst
+            go-e2e-govet
           retention-days: 1
           # Already zstd-compressed.
           compression-level: 0
@@ -1592,6 +1607,9 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
+          # Built by `go_e2e_build`; an artifact keeps no file mode.
+          chmod +x go-e2e-govet
+          export HEPH_E2E_TREE_GOVET="$PWD/go-e2e-govet"
           echo "plugingo-e2e, partition slice:$SHARD/3"
           cargo nextest run --archive-file go-e2e.tar.zst --workspace-remap . \
             --partition "slice:$SHARD/3" --no-fail-fast --no-tests=fail --color never 2>&1 | tee nextest.log
