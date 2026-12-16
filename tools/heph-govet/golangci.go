@@ -374,7 +374,9 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 	for _, pl := range pls {
 		all = append(all, pl.linter.analyzers...)
 	}
-	registerFactTypes(all)
+	if err := registerFactTypes(all); err != nil {
+		return nil, err
+	}
 	if p.producers, err = silentProducers(pls, cov, enabledNames, prodCfg, stub); err != nil {
 		return nil, err
 	}

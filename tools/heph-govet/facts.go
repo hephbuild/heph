@@ -106,8 +106,10 @@ func producerLinters(cfg *config.Config, modulePath string) ([]producerLinter, e
 // registerFactTypes gob-registers the fact types of every analyzer reachable
 // from as (spec A5). unitchecker registers only those of the analyzers it
 // runs; a facts file written by a run with another config must still decode.
-func registerFactTypes(as []*analysis.Analyzer) {
+// It then fixes their gob type ids (fixGobTypeIDs), in the same order.
+func registerFactTypes(as []*analysis.Analyzer) error {
 	seen := map[*analysis.Analyzer]bool{}
+	var facts []reflect.Type
 	var walk func(a *analysis.Analyzer)
 	walk = func(a *analysis.Analyzer) {
 		if seen[a] {
@@ -116,6 +118,7 @@ func registerFactTypes(as []*analysis.Analyzer) {
 		seen[a] = true
 		for _, f := range a.FactTypes {
 			gob.Register(f)
+			facts = append(facts, reflect.TypeOf(f))
 		}
 		for _, r := range a.Requires {
 			walk(r)
@@ -124,6 +127,7 @@ func registerFactTypes(as []*analysis.Analyzer) {
 	for _, a := range as {
 		walk(a)
 	}
+	return fixGobTypeIDs(facts)
 }
 
 // factCoverage is what the lint's own analyzers already run: their closure
@@ -236,7 +240,9 @@ func factsOnlyAnalyzers(unit unitStub, runGo string) ([]*analysis.Analyzer, erro
 	for _, pl := range pls {
 		all = append(all, pl.linter.analyzers...)
 	}
-	registerFactTypes(all)
+	if err := registerFactTypes(all); err != nil {
+		return nil, err
+	}
 	return silentProducers(pls, newFactCoverage(), nil, cfg, unit.pkgs)
 }
 
