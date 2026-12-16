@@ -285,16 +285,42 @@ func TestFactsOnlyUnsafe(t *testing.T) {
 	}
 }
 
-// TestFactsOnlyDeterministicBytes (A15): two facts-only runs over the same
-// package in the same workspace write the same bytes. The package declares no
-// enum: exhaustive's enum fact holds maps, which gob encodes in map iteration
-// order, so a package with an enum of two or more members gets different
-// bytes on each run (the decoded facts are equal; see TestFactsOnlyRun).
+// TestFactsOnlyDeterministicBytes (A15, reproducible.go): facts-only and lint
+// runs over the same package write the same bytes, three times in one
+// workspace and once in another. The package declares enums: exhaustive's
+// enum fact holds maps, which gob writes in map iteration order, and the
+// export data names the sandbox's files.
 func TestFactsOnlyDeterministicBytes(t *testing.T) {
-	files := map[string]string{"p.go": `// Package p exports facts without maps.
+	files := map[string]string{"p.go": `// Package p exports facts, enums among them.
 package p
 
 import "fmt"
+
+// Color is an enum.
+type Color int
+
+// The colors.
+const (
+	Red Color = iota
+	Green
+	Blue
+	Cyan
+	Magenta
+	Yellow
+	Black
+	White
+)
+
+// Mode is another enum, its values shared by several names.
+type Mode string
+
+// The modes.
+const (
+	ModeA  Mode = "a"
+	ModeB  Mode = "b"
+	ModeA2 Mode = "a"
+	ModeC  Mode = "c"
+)
 
 // Logf wraps fmt.Printf.
 func Logf(format string, args ...any) { fmt.Printf(format, args...) }
@@ -310,22 +336,44 @@ func Exit() { panic("exit") }
 // Pure is pure.
 func Pure(a, b int) int { return a + b }
 `}
-	root := t.TempDir()
-	var runs [][]byte
-	for range 3 {
-		res := lintUnitIn(t, root, unit{importPath: "p", files: files, args: []string{"-heph-facts-only=1"}})
-		if res.code != 0 {
-			t.Fatalf("facts-only: exit %d\n%s", res.code, res.stderr)
-		}
-		runs = append(runs, readFile(t, res.vetxOut))
-	}
-	if len(decodeFacts(t, filepath.Join(root, "p", "lint.facts"))) < 3 {
-		t.Fatal("the package exports too few facts for the test to mean anything")
-	}
-	for i, r := range runs[1:] {
-		if !bytes.Equal(runs[0], r) {
-			t.Errorf("facts-only run %d wrote different bytes than run 0", i+1)
-		}
+	for _, mode := range []struct {
+		name   string
+		config *string
+		args   []string
+	}{
+		{"facts-only", nil, []string{"-heph-facts-only=1"}},
+		{"lint", cfgBody("version: \"2\"\nlinters:\n  default: standard\n  enable: [exhaustive]\n"), nil},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			root := t.TempDir()
+			var runs [][]byte
+			for _, r := range []string{root, root, root, t.TempDir()} {
+				res := lintUnitIn(t, r, unit{importPath: "p", files: files, config: mode.config, args: mode.args})
+				if res.code != 0 {
+					t.Fatalf("exit %d\n%s", res.code, res.stderr)
+				}
+				data := readFile(t, res.vetxOut)
+				if bytes.Contains(data, []byte(r)) {
+					t.Errorf("the facts file names the workspace %s", r)
+				}
+				runs = append(runs, data)
+			}
+			facts := decodeFacts(t, filepath.Join(root, "p", "lint.facts"))
+			enums := 0
+			for _, f := range facts {
+				if strings.HasSuffix(reflect.TypeOf(f.Fact).String(), "enumMembersFact") {
+					enums++
+				}
+			}
+			if len(facts) < 5 || enums != 2 {
+				t.Fatalf("%d facts, %d enum facts: the package does not exercise what the test is for", len(facts), enums)
+			}
+			for i, r := range runs[1:] {
+				if !bytes.Equal(runs[0], r) {
+					t.Errorf("run %d wrote different bytes than run 0", i+1)
+				}
+			}
+		})
 	}
 }
 

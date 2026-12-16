@@ -442,7 +442,12 @@ func (p *plan) emit(pass *analysis.Pass) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return nil, p.report(issues)
+	if err := p.report(issues); err != nil {
+		return nil, err
+	}
+	// Every other analyzer has run and the report is written: rename the
+	// files for the facts file's export (reproducible.go).
+	return nil, trimFileNames(pass.Fset, pass.Files, p.opts.root)
 }
 
 // unorderedReporters are the issue reporters whose issues golangci-lint
