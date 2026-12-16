@@ -121,6 +121,8 @@ type plan struct {
 	report     func([]*result.Issue) error
 	// buildCache is the cfg's compiled files outside -heph-root (see newPlan).
 	buildCache map[string]bool
+	// fixOnly is the issues only `max_per_file_from_linter` dropped (see process).
+	fixOnly map[*result.Issue]bool
 }
 
 // fieldOf reads the unexported field name of the struct v points into,
@@ -532,6 +534,10 @@ func outsideFile(f *token.File, p token.Pos) bool {
 // process runs the kept processors in order, then each one's Finish, as
 // golangci-lint's processLintResults does. A processor error fails the run
 // (spec A12); golangci-lint would warn and keep that processor's input.
+//
+// The issues `max_per_file_from_linter` drops stay in the result, in their
+// place, and are recorded in p.fixOnly: golangci-lint `--fix` lifts that cap
+// (NeedFix), so heph's fixer applies them while the gate skips them (D26).
 func (p *plan) process(issues []*result.Issue) ([]*result.Issue, error) {
 	if len(issues) != 0 {
 		for _, proc := range p.processors {
@@ -541,6 +547,19 @@ func (p *plan) process(issues []*result.Issue) ([]*result.Issue, error) {
 			}
 			if out == nil {
 				out = []*result.Issue{}
+			}
+			if proc.Name() == "max_per_file_from_linter" && len(out) != len(issues) {
+				kept := make(map[*result.Issue]bool, len(out))
+				for _, is := range out {
+					kept[is] = true
+				}
+				p.fixOnly = map[*result.Issue]bool{}
+				for _, is := range issues {
+					if !kept[is] {
+						p.fixOnly[is] = true
+					}
+				}
+				out = issues
 			}
 			issues = out
 			if proc.Name() == "cgo" {

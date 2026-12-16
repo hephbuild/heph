@@ -682,7 +682,11 @@ const GO_LINT_GATE_FORMAT_VERSION: u32 = 2;
 //    "<package ID>": {"<linter>": [{"linter": "gosec", "posn": "p/a.go:10:7",
 //                                   "file": "p/a.go", "line": 10, "column": 7,
 //                                   "message": "…", "suggested_fixes": [{"edits":
-//                                   [{"filename", "start", "end", "new"}]}]}]}}
+//                                   [{"filename", "start", "end", "new"}]}],
+//                                   "fix_only": true}]}}
+//
+// `fix_only` (absent = false) marks a finding only golangci-lint's per-file
+// formatter cap drops: the fixer applies it, the gate never shows it (D26).
 //
 // heph-govet is the only code that knows golangci-lint: it attributes each
 // finding to its linter (I6) and hands the gate the config's caps and
@@ -792,6 +796,11 @@ struct ReportFinding {
     message: String,
     #[serde(default)]
     suggested_fixes: Vec<ReportFix>,
+    /// A finding golangci-lint's `max_per_file_from_linter` drops (one per file
+    /// from each formatter linter): the gate skips it, the fixer applies it, as
+    /// `golangci-lint run --fix` lifts that cap (D26).
+    #[serde(default)]
+    fix_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -973,8 +982,12 @@ impl GateFindings {
 /// `max-issues-per-linter`. A limit of 0 or less is no limit. Caps only shorten
 /// the message: `total` counts every finding.
 fn gate_findings(selected: &SelectedReports) -> GateFindings {
-    let mut findings: Vec<&ReportFinding> =
-        selected.reports.iter().flat_map(|r| &r.findings).collect();
+    let mut findings: Vec<&ReportFinding> = selected
+        .reports
+        .iter()
+        .flat_map(|r| &r.findings)
+        .filter(|f| !f.fix_only)
+        .collect();
     fn key(f: &ReportFinding) -> (&str, u64, u64, &str, &str) {
         (&f.file, f.line, f.column, &f.linter, &f.message)
     }
@@ -2603,6 +2616,48 @@ mod tests {
         assert_eq!(a[0].start, 5);
         assert_eq!(a[0].end, 14);
         assert_eq!(a[0].new, "b");
+    }
+
+    /// D26: golangci-lint keeps one finding per file from a formatter linter,
+    /// except under `--fix`. heph-govet marks the rest `fix_only`: the gate
+    /// neither counts nor shows them, the fixer applies them.
+    #[test]
+    fn fix_only_findings_are_fixed_but_not_gated() {
+        let with_fix = |line: u64, start: usize, fix_only: bool| {
+            let mut f = finding(
+                "gofmt",
+                "mylib/a.go",
+                line,
+                "File is not properly formatted",
+            );
+            f["suggested_fixes"] = serde_json::json!([{"message": "", "edits": [
+                {"filename": "mylib/a.go", "start": start, "end": start + 1, "new": "x"}]}]);
+            if fix_only {
+                f["fix_only"] = serde_json::json!(true);
+            }
+            f
+        };
+        let json = report_of(serde_json::json!({"example.com/mylib": {"gofmt": [
+            with_fix(3, 10, false), with_fix(8, 40, true), with_fix(12, 70, true),
+        ]}}));
+
+        let g = gate_of(&[("", json.clone())]);
+        assert_eq!(g.total, 1, "only the capped-in finding fails the gate");
+        assert_eq!(
+            g.shown,
+            vec!["mylib/a.go:3:1: File is not properly formatted (gofmt)".to_string()]
+        );
+        assert!(g.hidden.is_empty(), "a fix_only finding is no cap's: {g:?}");
+
+        let edits = report_edits(&parse_report(&json).unwrap());
+        let starts: Vec<usize> = edits["a.go"].iter().map(|e| e.start).collect();
+        assert_eq!(starts, vec![10, 40, 70], "the fixer applies every hunk");
+
+        // A report of fix_only findings alone passes the gate.
+        let only = report_of(serde_json::json!({"example.com/mylib": {"gofmt": [
+            with_fix(8, 40, true),
+        ]}}));
+        assert_eq!(gate_of(&[("", only)]).message(), None);
     }
 
     #[test]
