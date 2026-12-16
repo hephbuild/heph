@@ -27,6 +27,9 @@
 //! which export-data-only linting cannot do.
 
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
+use crate::plugingo::driver_lint_std_facts::{
+    STD_FACTS_GROUP, is_std_facts_addr, staged_std_facts_path,
+};
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
 use crate::plugingo::tool_log::{ProcessGroup, ToolLog, echo_failure, run_captured};
 use anyhow::Context;
@@ -208,6 +211,9 @@ struct GoLintSpec {
     /// `lib_<sanitized>` dep group (archive, for type info) and, when the dep is
     /// itself linted, a `facts_<sanitized>` group (its serialized facts).
     import_paths: Vec<String>,
+    /// The standard imports whose facts come from the std facts target (the
+    /// `std_facts` dep group, one directory for all of them).
+    std_facts_imports: Vec<String>,
     /// Dependencies, grouped by name → list of target addresses.
     deps: HashMap<String, Vec<String>>,
     /// Declared outputs, grouped by name → list of output paths.
@@ -239,6 +245,8 @@ struct GoLintDef {
     module_path: String,
     variant: LintVariant,
     import_paths: Vec<String>,
+    #[serde(default)]
+    std_facts_imports: Vec<String>,
     /// Exec runner for this target's tool. Deliberately absent from `Hash` —
     /// see `plugingo::runner`: it reaches the cache key through the hashout of
     /// the input `parse` emits, exactly as a `hash_dep` does.
@@ -254,7 +262,21 @@ struct GoLintDef {
 ///
 /// 2: the cfg carries `ModulePath`, heph-govet takes the `-heph-*` flags and
 /// writes report v2.
-const GO_LINT_FORMAT_VERSION: u32 = 2;
+/// 3: a standard import's facts come from the std facts directory
+/// (`std_facts_imports`), not a per-package `_lint-facts`.
+const GO_LINT_FORMAT_VERSION: u32 = 3;
+
+/// Hash `items` as a sorted view, with its length: the provider's import
+/// walks dedup through per-process-randomized sets, so iteration order must
+/// not reach a key.
+pub(super) fn hash_sorted<H: Hasher>(items: &[String], state: &mut H) {
+    let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.len().hash(state);
+    for s in sorted {
+        s.hash(state);
+    }
+}
 
 impl Hash for GoLintDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -273,12 +295,10 @@ impl Hash for GoLintDef {
         // Order-invariant, exactly as `go_compile` does: the closure walk dedups
         // through a per-process-randomized HashSet, so hash a sorted view or the
         // cache key flips every run.
-        let mut import_paths: Vec<&str> = self.import_paths.iter().map(String::as_str).collect();
-        import_paths.sort_unstable();
-        import_paths.len().hash(state);
-        for ip in import_paths {
-            ip.hash(state);
-        }
+        hash_sorted(&self.import_paths, state);
+        // Which imports read the std facts directory: the directory is one
+        // input, so the files read from it are named here.
+        hash_sorted(&self.std_facts_imports, state);
         // `run.go` (go.mod's `toolchain`): linters gate on it (copyloopvar,
         // intrange, revive's rules). Last and only when set, so a module
         // without the line keeps its key and the two shapes cannot collide.
@@ -334,22 +354,7 @@ impl ManagedDriver for GoLintDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLintSpec::from(&req.target_spec.config).context("parse go_lint config")?;
 
-        // The govet binary is staged read-only (one tool, shared, hardlinked) and
-        // **per-file**: without that, staging symlinks the whole subtree in and
-        // records only its root *directory* in the list file, so
-        // `single_staged_path` would hand a directory to exec (EACCES). Per-file
-        // staging hardlinks each file and lists it, so the path we exec is the
-        // binary itself.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| {
-            if group == GOVET_TOOL_GROUP {
-                DepShape::staged(&[
-                    hdriver_support::stage::READ_ONLY_ANNOTATION,
-                    hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
-                ])
-            } else {
-                DepShape::staged(&[])
-            }
-        })?;
+        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| unit_dep_shape(group))?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
@@ -372,6 +377,7 @@ impl ManagedDriver for GoLintDriver {
             module_path: spec.module_path,
             variant,
             import_paths: spec.import_paths,
+            std_facts_imports: spec.std_facts_imports,
             deps: DepGroups::of(&spec.deps),
         };
 
@@ -470,7 +476,12 @@ impl GoLintDriver {
             package_file,
             import_map,
             package_vetx,
-        } = unit_imports(req, &def.deps, &def.import_paths)?;
+        } = unit_imports(
+            req,
+            &def.deps,
+            &def.import_paths,
+            &def.std_facts_imports,
+        )?;
 
         let go_files = def.deps.staged_paths(req, "")?;
         let vetx_output = pkg_dir.join(LINT_FACTS);
@@ -557,12 +568,38 @@ pub(super) struct UnitImports {
     pub package_vetx: BTreeMap<String, String>,
 }
 
+/// How an analysis unit (`go.lint`, `go.lint_facts`) stages a dep group.
+///
+/// - The govet binary is staged read-only (one tool, shared, hardlinked) and
+///   **per-file**: without that, staging symlinks the whole subtree in and
+///   records only its root *directory* in the list file, so
+///   `single_staged_path` would hand a directory to exec (EACCES). Per-file
+///   staging hardlinks each file and lists it, so the path we exec is the
+///   binary itself.
+/// - The std facts directory is read-only and **not** per file: it holds
+///   every standard package's facts (megabytes), materialized once in the
+///   shared stage and linked in as one subtree; the unit opens the files it
+///   needs by path ([`staged_std_facts_path`]).
+/// - Everything else is copied in.
+pub(super) fn unit_dep_shape(group: &str) -> DepShape {
+    match group {
+        GOVET_TOOL_GROUP => DepShape::staged(&[
+            hdriver_support::stage::READ_ONLY_ANNOTATION,
+            hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+        ]),
+        STD_FACTS_GROUP => DepShape::staged(&[hdriver_support::stage::READ_ONLY_ANNOTATION]),
+        _ => DepShape::staged(&[]),
+    }
+}
+
 /// [`UnitImports`] for `import_paths`, from the `lib_*` and `facts_*` dep
-/// groups of `deps`.
+/// groups of `deps`, and for `std_facts_imports` from the staged std facts
+/// directory.
 pub(super) fn unit_imports(
     req: &ManagedRunRequest<'_, '_>,
     deps: &DepGroups,
     import_paths: &[String],
+    std_facts_imports: &[String],
 ) -> anyhow::Result<UnitImports> {
     let mut package_file: BTreeMap<String, String> = BTreeMap::new();
     let mut import_map: BTreeMap<String, String> = BTreeMap::new();
@@ -594,6 +631,15 @@ pub(super) fn unit_imports(
             );
             package_vetx.insert(ip.clone(), facts);
         }
+    }
+    for ip in std_facts_imports {
+        let facts = staged_std_facts_path(&req.sandbox_ws_dir, ip);
+        anyhow::ensure!(
+            facts.is_file(),
+            "no std facts for {ip} at {facts:?}: the std facts target ({STD_FACTS_GROUP} dep \
+             group) wrote none for it, or was not staged"
+        );
+        package_vetx.insert(ip.clone(), facts.to_string_lossy().into_owned());
     }
 
     // `unsafe` is a pseudo-package: it has no archive, so `go list` never reports
@@ -1533,7 +1579,13 @@ pub fn build_lint_spec(p: LintParams) -> TargetSpec {
         deps.insert("config".to_string(), str_one(cfg));
     }
 
-    let mut config = unit_config(p.import_path, p.module_path, p.factors, p.transitive_libs);
+    let mut config = unit_config(
+        p.import_path,
+        p.module_path,
+        p.factors,
+        p.transitive_libs,
+        p.facts_libs,
+    );
     config.insert(
         "variant".to_string(),
         Value::String(p.variant.as_str().to_string()),
@@ -1589,7 +1641,15 @@ pub(super) fn unit_deps(
         .iter()
         .map(|(import_path, dep_addr)| (import_path_to_dep_group(import_path), str_one(dep_addr)))
         .collect();
+    let mut std_facts: Option<&Addr> = None;
     for (import_path, lint_addr) in facts_libs {
+        // Every standard import's facts are in the one std facts target: one
+        // dep, whatever the number of std imports (see `unit_config`'s
+        // `std_facts_imports`).
+        if is_std_facts_addr(lint_addr) {
+            std_facts.get_or_insert(lint_addr);
+            continue;
+        }
         // `|facts` selects the analyze target's facts output ONLY. Without it the
         // whole `_lint-analyze` target stages — facts *and* `lint-report.json` — and the
         // consumer, which takes the single staged path of the group, gets whichever
@@ -1601,17 +1661,25 @@ pub(super) fn unit_deps(
             Value::List(vec![Value::String(format!("{}|facts", lint_addr.format()))]),
         );
     }
+    if let Some(std_facts) = std_facts {
+        deps.insert(
+            STD_FACTS_GROUP.to_string(),
+            Value::List(vec![Value::String(format!("{}|facts", std_facts.format()))]),
+        );
+    }
     deps.insert(GOVET_TOOL_GROUP.to_string(), str_one(govet_addr));
     deps
 }
 
 /// The config every analysis unit (`go.lint` and `go.lint_facts`) shares: the
-/// package, its module, the variant's coordinates and its imports.
+/// package, its module, the variant's coordinates, its imports, and which of
+/// them read their facts from the std facts directory.
 pub(super) fn unit_config(
     import_path: &str,
     module_path: &str,
     factors: &Factors,
     transitive_libs: &[(String, Addr)],
+    facts_libs: &[(String, Addr)],
 ) -> HashMap<String, Value> {
     // Sorted for an order-independent cache key (see GoLintDef::hash).
     let mut import_paths: Vec<String> = transitive_libs.iter().map(|(ip, _)| ip.clone()).collect();
@@ -1644,6 +1712,24 @@ pub(super) fn unit_config(
         config.insert("goexperiment".to_string(), strings(&factors.goexperiment));
     }
     config.insert("import_paths".to_string(), Value::List(import_paths));
+    let mut std_facts_imports: Vec<&str> = facts_libs
+        .iter()
+        .filter(|(_, a)| is_std_facts_addr(a))
+        .map(|(ip, _)| ip.as_str())
+        .collect();
+    if !std_facts_imports.is_empty() {
+        std_facts_imports.sort_unstable();
+        std_facts_imports.dedup();
+        config.insert(
+            "std_facts_imports".to_string(),
+            Value::List(
+                std_facts_imports
+                    .into_iter()
+                    .map(|ip| Value::String(ip.to_string()))
+                    .collect(),
+            ),
+        );
+    }
     config
 }
 
@@ -2469,6 +2555,7 @@ mod tests {
             module_path: "example.com/m".into(),
             variant: LintVariant::Test,
             import_paths: vec![],
+            std_facts_imports: vec![],
             runner: None,
             deps: DepGroups::default(),
         }

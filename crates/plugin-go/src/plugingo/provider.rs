@@ -1022,6 +1022,7 @@ pub(crate) const RUNNER_AWARE_DRIVERS: &[&str] = &[
     "go.download",
     "go.lint",
     crate::plugingo::driver_lint_facts::DRIVER_LINT_FACTS,
+    crate::plugingo::driver_lint_std_facts::DRIVER_LINT_STD_FACTS,
     "go.format",
     "go.format_check",
 ];
@@ -2159,9 +2160,8 @@ pub(crate) const PROBE_CONSUMER_DRIVERS: &[&str] = &[
     listed::DRIVER_COMPILE,
     listed::DRIVER_LINK,
     thirdparty::DRIVER_DOWNLOAD,
-    // A standard package's facts read its sources from the GOROOT; every
-    // other `_lint-facts` has no `go_version` and stages no toolchain.
-    crate::plugingo::driver_lint_facts::DRIVER_LINT_FACTS,
+    // The standard library's facts list std with the toolchain's `go`.
+    crate::plugingo::driver_lint_std_facts::DRIVER_LINT_STD_FACTS,
 ];
 
 /// Point a managed Go spec at its toolchain's probe (D27, D29):
@@ -2180,10 +2180,6 @@ fn apply_toolchain_probe(spec: &mut hplugin::provider::TargetSpec) -> anyhow::Re
         return Ok(());
     }
     let gotool = match spec.config.get("go_version") {
-        // A non-standard package's facts stage no toolchain.
-        None if spec.driver == crate::plugingo::driver_lint_facts::DRIVER_LINT_FACTS => {
-            return Ok(());
-        }
         Some(Value::String(v)) => v.as_str(),
         other => anyhow::bail!(
             "go provider: {} spec {} has no string `go_version` ({other:?})",
@@ -2369,6 +2365,28 @@ impl ProviderInner {
                 target_std::install_spec(addr.clone(), &factors, &self.go_version, &self.cctool)
                     .map_err(GetError::Other)?;
             return Ok(GetResponse::new(spec));
+        }
+
+        // The standard library's facts, one target per variant beside
+        // `install` (see `driver_lint_std_facts`). None under cgo: see
+        // [`Self::lint_facts_addr`].
+        if crate::plugingo::driver_lint_std_facts::is_std_facts_addr(addr) {
+            let (factors, _vref) =
+                variant::resolve(addr, &req.states, "", req.executor.as_ref(), true)
+                    .await
+                    .map_err(GetError::Other)?;
+            if crate::plugingo::factors::cgo_required(&factors.goos, factors.race) {
+                return Err(GetError::NotFound);
+            }
+            let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
+            return Ok(GetResponse::new(
+                crate::plugingo::driver_lint_std_facts::build_spec(
+                    addr.clone(),
+                    &factors,
+                    &self.go_version,
+                    &govet_addr,
+                ),
+            ));
         }
 
         let kind = match self.pkgs.decode(&addr.package) {
@@ -2636,17 +2654,6 @@ impl ProviderInner {
                 .map_err(GetError::Other);
         }
 
-        // A standard package's facts (D12): needs its `_golist` for the file
-        // names and imports, so it is resolved here rather than in the sync
-        // `get_stdlib`.
-        if let GoPackageKind::Stdlib { import_path } = &*kind
-            && addr.name == crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET
-        {
-            return self
-                .get_stdlib_lint_facts(&req, addr, import_path, &factors, &vref)
-                .await;
-        }
-
         // Stdlib — no go list needed for other targets
         if let GoPackageKind::Stdlib { import_path } = &*kind {
             return self.get_stdlib(addr.clone(), import_path, &factors, &vref);
@@ -2852,9 +2859,7 @@ impl ProviderInner {
                         run_go: run_go.as_deref(),
                         libs: &transitive.libs,
                         facts_libs: &facts_libs,
-                        sources: crate::plugingo::driver_lint_facts::FactsSources::Files(
-                            &pkg_addrs.go_files,
-                        ),
+                        sources: &pkg_addrs.go_files,
                         govet_addr: &govet_addr,
                     },
                 );
@@ -3609,71 +3614,6 @@ impl ProviderInner {
         }
     }
 
-    /// `_lint-facts` of a standard package (D12): sources from the toolchain's
-    /// GOROOT, imports from the std `_golist`, each import's facts from its own
-    /// `_lint-facts`. None under cgo: see [`Self::lint_facts_addr`].
-    async fn get_stdlib_lint_facts(
-        &self,
-        req: &GetRequest,
-        addr: &Addr,
-        import_path: &str,
-        factors: &Factors,
-        vref: &VariantRef,
-    ) -> Result<GetResponse, GetError> {
-        if crate::plugingo::factors::cgo_required(&factors.goos, factors.race) {
-            return Err(GetError::NotFound);
-        }
-        let golist_addr = self.make_addr_with_name(&addr.package, "_golist", &vref.listing());
-        let pkg = match self
-            .read_golist_package(Arc::clone(&req.executor), &golist_addr)
-            .await
-        {
-            Ok(p) => p,
-            Err(e) if downcast_chain_ref::<NoGoFilesError>(&e).is_some() => {
-                return Err(GetError::NotFound);
-            }
-            Err(e) => return Err(GetError::Other(e)),
-        };
-        if pkg.go_files.is_empty() {
-            return Err(GetError::NotFound);
-        }
-        let mut imports: Vec<&str> = pkg
-            .imports
-            .iter()
-            .map(String::as_str)
-            .filter(|i| *i != "unsafe" && *i != "C")
-            .collect();
-        imports.sort_unstable();
-        imports.dedup();
-        let libs: Vec<(String, Addr)> = imports
-            .iter()
-            .map(|ip| (ip.to_string(), encode_stdlib(ip, vref)))
-            .collect();
-        let facts_libs: Vec<(String, Addr)> = libs
-            .iter()
-            .filter_map(|(ip, dep)| self.lint_facts_addr(dep, false).map(|a| (ip.clone(), a)))
-            .collect();
-        let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
-        let spec = crate::plugingo::driver_lint_facts::build_spec(
-            crate::plugingo::driver_lint_facts::LintFactsParams {
-                addr: addr.clone(),
-                import_path,
-                module_path: "",
-                factors,
-                lang_version: "",
-                run_go: None,
-                libs: &libs,
-                facts_libs: &facts_libs,
-                sources: crate::plugingo::driver_lint_facts::FactsSources::Std {
-                    go_version: &self.go_version,
-                    files: &pkg.go_files,
-                },
-                govet_addr: &govet_addr,
-            },
-        );
-        Ok(GetResponse::new(spec))
-    }
-
     /// Read and parse the single package from a `_golist` target's output artifact.
     async fn read_golist_package(
         &self,
@@ -4126,6 +4066,9 @@ impl ProviderInner {
     ///
     /// - a first-party package in a module with a golangci config: its analyze
     ///   unit, the one its archive compiles (the test unit for a test lib);
+    /// - a standard package: the one std facts target of its variant
+    ///   (`@heph/go/std:_lint-facts`), whose directory holds every standard
+    ///   package's facts;
     /// - any other package: its `_lint-facts`, the fixed producer set under the
     ///   default config. The importer's config is not an input of it (A15), so
     ///   a config edit does not move any `_lint-facts` key.
@@ -4146,11 +4089,9 @@ impl ProviderInner {
         };
         let pkg = dep.package.as_str();
         if pkg.starts_with("@heph/go/std/") {
-            return if cgo_on {
-                None
-            } else {
-                with_name(LINT_FACTS_TARGET)
-            };
+            return (!cgo_on).then(|| {
+                crate::plugingo::driver_lint_std_facts::std_facts_addr(dep.args.clone())
+            });
         }
         let linted = is_firstparty_pkg(pkg)
             && self
