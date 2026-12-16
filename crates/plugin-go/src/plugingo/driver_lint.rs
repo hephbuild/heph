@@ -3545,6 +3545,35 @@ mod tests {
         );
     }
 
+    // D15: gomoddirectives and gomodguard report a go.mod finding from every
+    // unit they run on (the test and xtest units here, in two build variants);
+    // golangci-lint lists it once, and so does the gate.
+    #[test]
+    fn gate_lists_a_go_mod_finding_once_across_units() {
+        let unit = |variant: &str, pkg: &str| {
+            v2_report(
+                variant,
+                true,
+                50,
+                3,
+                serde_json::json!({pkg: {
+                    "gomoddirectives": [finding("gomoddirectives", "go.mod", 5, "replacement are not allowed: example.com/x")],
+                }}),
+            )
+        };
+        let g = gate_of(&[
+            ("linux", unit("test", "m")),
+            ("linux", unit("xtest", "m_test")),
+            ("darwin", unit("test", "m")),
+            ("darwin", unit("xtest", "m_test")),
+        ]);
+        assert_eq!(g.total, 1, "{g:?}");
+        assert_eq!(
+            g.shown,
+            vec!["go.mod:5:1: replacement are not allowed: example.com/x (gomoddirectives)"]
+        );
+    }
+
     /// A report with one suggested fix over `[start, end)` of `a.go`.
     fn one_fix_report(start: usize, end: usize, new: &str) -> LintReport {
         fix_report(serde_json::json!([{"message": "f", "edits": [
