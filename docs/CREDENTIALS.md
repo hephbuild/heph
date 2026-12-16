@@ -908,7 +908,9 @@ reads it once is not visible to it.
 - **Environment variables are snapshots.** Every variable holding material is
   handed over once. The Terraform (and OpenTofu) google provider's
   `GOOGLE_OAUTH_ACCESS_TOKEN`, for one, is a snapshot: an apply that outlives
-  the token fails with it expired.
+  the token fails with it expired. `heph.gcp.token_env()` presents it empty
+  for that reason, and serves the token through ADC; only
+  `token_env(adc = False)` sets it.
 - **A run without log capture** (an invocation run, such as an
   interactive rollout) keeps the scrub needles it started with for the
   terminal and the session recording: a refreshed token the target itself
@@ -1124,6 +1126,80 @@ so the two cannot disagree. Before presenters were named, a helper named a
 *dialect* (`"dialect": "docker"`); the dialects are gone, and the old
 shorthands are now the components above: `"docker"` is `"oci.docker"`,
 `"git"` is `"gh.git"`, `"kubernetes"` is `"k8s.kubernetes"`.
+
+### A presenter's HTTP listener
+
+Some tools take a credential only from an HTTP endpoint they are pointed at
+by a variable or a file, not from material handed to them directly. A
+presenter serves one by declaring a `listener` (`PresenterDecl::listener`: the
+request headers it wants handed to it, and whether it wants the body). The
+protocol is the presenter's. The host knows only that it is HTTP/1.1.
+
+- **Who binds it.** The host. For each credential a run presents through such
+  a presenter (as its `helper`), it binds `127.0.0.1` on a port the kernel
+  picks, and mints a random secret for it. A plugin cdylib has no reactor to
+  serve one from. One presentation serves at most one listener: a second
+  presenter declaring one on the same presentation is refused.
+- **What the target sees.** The address, `127.0.0.1:<port>`, and the secret
+  reach the presenter's `present` (`PresentRequest::listener`), which renders
+  them into its declared `env` and `files`. So they pass every check any
+  presented value does: declared names only, no content selector, no clash
+  with the target's own `env`. Like all presented values, they reach no hash,
+  so a port and a secret that move on every run move no key. A presenter
+  that declares a listener refuses to present when the host hands it none.
+  The secret is scrubbed from the run's log.
+- **What the host checks of every request.** Its `Host` is exactly the bound
+  `127.0.0.1:<port>`, or it is refused (403) before any material is fetched:
+  a web page that rebinds its own name to 127.0.0.1 is same-origin with
+  itself, so a header the presenter requires does not stop it, but the
+  `Host` it sends does. And nothing is answered once the run has ended.
+- **What a request reaches.** The method, the path, the query, the declared
+  headers, the body when declared (at most 64 KiB, else a 413) and the
+  listener's secret go to the presenter's `serve`, with the credential's
+  current material. That material comes from the run's live hold, exactly as
+  the helper socket reads it: valid material is served as held, lapsed
+  material is refreshed from the source the host chose (once for every
+  request waiting on it), and a failed refresh reaches `serve` as its reason
+  (`material_error`). A client that closes its connection while that refresh
+  runs does not cancel it. The host writes back the status, headers and body
+  `serve` answers, bounded like a render. A presenter error, an over-long
+  answer or one that is no valid HTTP response is a 500 that names the
+  credential and the presenter. Each request is logged at debug (credential,
+  presenter, method, path, status; never a body).
+- **What `serve` must never answer.** Anything that selects content: a
+  project, a region, an account to work in. Those are the consumer's hashed
+  inputs, and a presentation reaches no hash. The host cannot check what an
+  answer means, so the rule is the presenter's to keep: answer what the
+  protocol needs to hand over the material, and refuse everything else (404),
+  as `gcp.adc` does.
+- **How long it lives.** As long as the helper socket: owned by the run's
+  frame, closed when the run exits, is cancelled or is abandoned on a timeout.
+  It refuses at once when the frame lets go; its connections, a request
+  waiting on a refresh or an idle one, are cut at the runtime's next poll of
+  them, and the port is released. At most 32 connections at once, 10 seconds
+  to send a request's headers, and one answer per connection.
+- **Who may ask. Anyone on this machine, while the run lasts, unless the
+  presenter requires the secret.** The helper socket checks the caller's uid
+  and a per-credential token. A TCP port carries no uid. A presenter whose
+  tool reads a file can render the secret into it and refuse a request
+  without it, as `gcp.adc` does: then only a process that can read that file
+  (the target, anything it runs, another process of the same user) can get
+  the material. One whose tool sends nothing heph could hand it can only
+  require what the real endpoint requires (a header, say), which stops a
+  proxied request but not a local process: any local process, any user's,
+  could read the token from it, on a laptop or on a shared CI runner alike.
+  Whatever the presenter requires, a local process can deny the run its
+  token by holding all 32 connections.
+- **Runners.** A target whose runner isolates the network (a container) has
+  its own `127.0.0.1` and cannot reach the listener, as it cannot reach the
+  helper socket. heph cannot tell which runners do, so it warns when a
+  listener is presented to any run with a runner, naming the credential and
+  the address, followed by the presenter's remedy when it declares one
+  (`ListenerDecl.unreachable_hint`; `gcp.adc`'s names `adc = False`).
+
+| Presenter | What it serves |
+|---|---|
+| `gcp.adc` | an `external_account_authorized_user` token endpoint, first in Application Default Credentials' search: [docs/plugins/gcp.md](plugins/gcp.md#laptop-application-default-credentials) |
 
 ### Template vocabulary
 
@@ -2381,7 +2457,7 @@ environment could already ask for it. It does not protect against a malicious
 target in the same workspace. It does not remove long-lived secrets where a
 provider offers no alternative.
 
-Three limits worth naming, because each is a place someone will otherwise assume
+Four limits worth naming, because each is a place someone will otherwise assume
 more than is true:
 
 - **Do not name a credential-source target in `deps`, and do not build it
@@ -2398,6 +2474,13 @@ more than is true:
   ended, a CI OIDC endpoint gone), the refresh fails with that source's error
   rather than falling through to the next source. A source only a walk can run
   again is refused as `RefreshCannot`.
+- **A presenter's HTTP listener checks no caller's uid.** While its run
+  lasts, any local process that finds the port can ask whatever the presenter
+  answers without its secret (`gcp.adc` answers nothing without it, and
+  its secret is in a 0600 file the user's own processes can read), and can
+  hold its connections to deny the run its token (see
+  [A presenter's HTTP listener](#a-presenters-http-listener)). The helper
+  socket is the presentation that checks its caller.
 - **An acquire subprocess gets a fixed environment**: `PATH`, `HOME`, `TMPDIR`,
   `LANG`, `LC_ALL`, `TERM`, plus its source's own `env` and whatever its own
   `credentials` present. Not the
