@@ -359,20 +359,53 @@ fn tree_govet_addr() -> String {
     )
 }
 
-/// `tools/heph-govet` built from this tree, once per test process.
-///
-/// Built into the shared `CARGO_TARGET_TMPDIR` and renamed into place, so test
-/// processes running at once (nextest runs one per test) each publish a complete
-/// binary and a reader never sees a partial one. Always rebuilt rather than
-/// reused: a binary left by another tree would be the stale tool this exists to
-/// avoid, and Go's build cache makes the rebuild a link step.
+/// Names a `tools/heph-govet` already built from this tree, for the suite to
+/// use instead of building one. CI's `go_e2e_build` job builds it once, with
+/// the same command as [`build_tree_govet`], and every `go_e2e` shard sets
+/// this: heph-govet links golangci-lint (~220 modules), and a cold build of it
+/// in each test process that lints, several at once on one runner, cost a
+/// shard minutes.
+const TREE_GOVET_ENV: &str = "HEPH_E2E_TREE_GOVET";
+
+/// `tools/heph-govet` built from this tree, once per test process, or the
+/// prebuilt one [`TREE_GOVET_ENV`] names.
 fn tree_govet_bin() -> anyhow::Result<&'static str> {
     static BIN: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| build_tree_govet().map_err(|e| format!("{e:#}")))
-        .as_deref()
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    BIN.get_or_init(|| {
+        let bin = match std::env::var_os(TREE_GOVET_ENV) {
+            Some(path) => prebuilt_tree_govet(PathBuf::from(path)),
+            None => build_tree_govet(),
+        };
+        bin.map_err(|e| format!("{e:#}"))
+    })
+    .as_deref()
+    .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// The heph-govet [`TREE_GOVET_ENV`] names. A missing file is an error, not a
+/// fallback build: the variable is set to skip that build.
+fn prebuilt_tree_govet(path: PathBuf) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        path.is_file(),
+        "{TREE_GOVET_ENV}={} is not a file",
+        path.display()
+    );
+    path.into_os_string()
+        .into_string()
+        .map_err(|p| anyhow::anyhow!("{TREE_GOVET_ENV}={} is not UTF-8", p.display()))
+}
+
+/// Builds `tools/heph-govet` into the shared `CARGO_TARGET_TMPDIR`.
+///
+/// Test processes running at once (nextest runs one per test) take a lock
+/// around the build, so on a cold Go build cache one of them compiles
+/// golangci-lint and the others find it cached, rather than all compiling it
+/// side by side. Each renames its binary into place, so a reader never sees a
+/// partial one. Always rebuilt rather than reused: a binary left by another
+/// tree would be the stale tool this exists to avoid, and with the cache warm
+/// the rebuild is a link step.
+///
+/// CI's `go_e2e_build` job runs the same `go build` (see [`TREE_GOVET_ENV`]).
 fn build_tree_govet() -> anyhow::Result<String> {
     // Runtime first, as `testdata` does: CI runs this suite from a nextest archive
     // on another runner, where `--workspace-remap` sets the env var.
@@ -382,6 +415,12 @@ fn build_tree_govet() -> anyhow::Result<String> {
     let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let lock_path = dir.join("heph-govet.lock");
+    let lock = std::fs::File::create(&lock_path)
+        .with_context(|| format!("create {}", lock_path.display()))?;
+    // Released when `lock` drops, at the end of this function.
+    lock.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
     let tmp = dir.join(format!("heph-govet.{}", std::process::id()));
     let out = std::process::Command::new("go")
         .args(["build", "-trimpath", "-o"])
