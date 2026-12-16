@@ -14,6 +14,8 @@ dist="$GITHUB_WORKSPACE/dist"
 mkdir -p "$dist"
 
 name="heph-govet_${GOOS}_${GOARCH}"
-go build -ldflags="-s -w" -o "$dist/$name" .
+# -trimpath (D15): no path of the build host in the binary. heph-govet then has
+# no GOROOT of its own, and the linters that read one get heph's staged Go.
+go build -trimpath -ldflags="-s -w" -o "$dist/$name" .
 sha256sum "$dist/$name" | cut -d' ' -f1 > "$dist/$name.sha256"
 echo "$name $(cat "$dist/$name.sha256")"
