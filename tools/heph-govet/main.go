@@ -18,7 +18,9 @@
 //	HEPH_GOVET_GOLANGCI_CONFIG=/ws/m/.golangci.yml heph-govet \
 //	    [-heph-root=/ws] [-heph-variant=plain|test|xtest] \
 //	    [-heph-goos=linux] [-heph-goarch=amd64] [-heph-cgo-enabled=0|1] \
-//	    [-heph-goexperiment=…] [-heph-run-go=go1.24.3] [-json] <unitchecker.cfg>
+//	    [-heph-goexperiment=…] [-heph-run-go=go1.24.3] \
+//	    [-heph-goroot=/sb/go -heph-gomod=/ws/m/go.mod -heph-gotmp=/sb/tmp] \
+//	    [-json] <unitchecker.cfg>
 //
 // It writes facts to cfg.VetxOutput and the lint report (report.go) to stdout,
 // exiting 0 whether or not there are findings: the heph gate decides
@@ -34,6 +36,7 @@ import (
 	"fmt"
 	"go/build"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -72,6 +75,9 @@ type hephOptions struct {
 	goexperiment string // -heph-goexperiment
 	runGo        string // -heph-run-go: go.mod's `toolchain` (e.g. go1.24.3); `run.go` over the cfg's GoVersion
 	factsOnly    bool   // -heph-facts-only=1: write facts, no report, no config (D12, facts.go)
+	goroot       string // -heph-goroot: the staged Go toolchain (D15, staging.go)
+	gomod        string // -heph-gomod: the module's staged go.mod; the working directory is its directory
+	gotmp        string // -heph-gotmp: a sandbox directory for the toolchain's caches
 }
 
 // parseHephArgs splits heph-govet's own `-heph-<name>=<value>` flags (and
@@ -122,9 +128,21 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 				return opts, nil, fmt.Errorf("-heph-run-go is empty: give go.mod's toolchain (go1.24.3) or leave the flag out")
 			}
 			opts.runGo = value
+		case "heph-goroot":
+			opts.goroot = value
+		case "heph-gomod":
+			opts.gomod = value
+		case "heph-gotmp":
+			opts.gotmp = value
 		default:
 			return opts, nil, fmt.Errorf("unknown flag -%s", name)
 		}
+	}
+	if opts.goroot != "" && (opts.gomod == "" || opts.gotmp == "") {
+		return opts, nil, fmt.Errorf("-heph-goroot needs -heph-gomod and -heph-gotmp")
+	}
+	if err := opts.absPaths(); err != nil {
+		return opts, nil, err
 	}
 	return opts, rest, nil
 }
@@ -179,6 +197,11 @@ func resetEnv(opts hephOptions) {
 	if opts.cgoEnabled != "" {
 		build.Default.CgoEnabled = opts.cgoEnabled == "1"
 	}
+	if opts.goroot != "" {
+		if err := pinToolchainEnv(opts); err != nil {
+			fatal(err.Error())
+		}
+	}
 }
 
 func main() {
@@ -227,7 +250,11 @@ func main() {
 	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") {
 		fatal("usage: heph-govet [-heph-<flag>=<value>…] <unitchecker.cfg>")
 	}
-	cfgPath := rest[0]
+	// Absolute: unitchecker reads it after enterModule changes directory.
+	cfgPath, err := filepath.Abs(rest[0])
+	if err != nil {
+		fatal(err.Error())
+	}
 	unit, err := readUnitConfig(cfgPath)
 	if err != nil {
 		fatal(err.Error())
@@ -255,6 +282,9 @@ func main() {
 	}
 	// The loader logs deprecated keys as warnings: print them, as golangci-lint does.
 	if err := cfgLog.check(false); err != nil {
+		fatal(err.Error())
+	}
+	if err := enterModule(opts, os.Getenv(configEnvVar)); err != nil {
 		fatal(err.Error())
 	}
 	p, err := newPlan(lc, unit, opts)

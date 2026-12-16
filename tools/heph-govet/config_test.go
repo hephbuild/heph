@@ -180,7 +180,7 @@ func TestDefaultGroupsAreGolangcis(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				p, err := newPlan(lc, unit, hephOptions{variant: "plain"})
+				p, err := newPlan(lc, unit, stagedOpts(t))
 				if group == "none" && extra == "" {
 					// golangci-lint refuses to run nothing, and so does heph-govet.
 					if err == nil || !strings.Contains(err.Error(), "no linters enabled") {

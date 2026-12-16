@@ -1,0 +1,308 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const stagingGoMod = "module example.com/p\n\ngo 1.24\n"
+
+// stagingUnit is one package over p.go, with root's go.mod and config.
+func stagingUnit(config *string, src string) unit {
+	return unit{importPath: "example.com/p", module: "example.com/p", config: config,
+		files: map[string]string{"p.go": src}, extra: map[string]string{"go.mod": stagingGoMod}}
+}
+
+// D15: a linter that reads the toolchain or go.mod, run without them, is a
+// refusal naming it (exit 2), not a run that quietly loses its input.
+func TestToolchainLintersNeedTheStagedToolchain(t *testing.T) {
+	for _, name := range toolchainLinters {
+		t.Run(name, func(t *testing.T) {
+			u := stagingUnit(linterConfig("", name), "package p\n")
+			u.bare = true
+			r := lintUnit(t, u)
+			if r.code != 2 || r.stdout != "" {
+				t.Fatalf("exit %d, stdout %q; want exit 2 and no report\nstderr:\n%s", r.code, r.stdout, r.stderr)
+			}
+			if want := "linter `" + name + "` reads the Go toolchain"; !strings.Contains(r.stderr, want) {
+				t.Errorf("stderr does not say %q:\n%s", want, r.stderr)
+			}
+		})
+	}
+}
+
+// D15/D34: the staged go runs in the pinned environment whatever the runner's:
+// GOFLAGS, GOWORK, GOTOOLCHAIN and GOENV from outside would each fail
+// gomoddirectives' `go list -m`, and it reports the local replace.
+func TestStagedToolchainEnvironmentIsPinned(t *testing.T) {
+	u := stagingUnit(linterConfig("", "gomoddirectives"), "package p\n")
+	u.extra["go.mod"] = stagingGoMod + "\nrequire example.com/x v0.0.0\n\nreplace example.com/x => ./x\n"
+	u.extra["x/go.mod"] = "module example.com/x\n\ngo 1.24\n"
+	u.env = append(os.Environ(), "GOFLAGS=-mod=vendor", "GOWORK="+filepath.Join(t.TempDir(), "go.work"),
+		"GOTOOLCHAIN=go1.999.0", "GOENV="+filepath.Join(t.TempDir(), "env"), "GOPROXY=https://proxy.invalid")
+	r := lintUnit(t, u)
+	var got []string
+	for _, f := range r.mustReport(t).all() {
+		got = append(got, f.File+": "+f.Message)
+	}
+	if want := "go.mod: local replacement are not allowed: example.com/x"; !strings.Contains(strings.Join(got, "\n"), want) {
+		t.Fatalf("findings %q do not include %q\nstderr:\n%s", got, want, r.stderr)
+	}
+}
+
+// D15: gomodguard runs `go env -json` with GOPROXY=off and reads the staged
+// go.mod: an import of a blocked module is reported.
+func TestGomodguardRunsOffline(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"go.mod":     stagingGoMod + "\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => ./dep\n",
+		"dep/go.mod": "module example.com/dep\n\ngo 1.24\n",
+		"dep/dep.go": "package dep\n\nconst X = 1\n",
+	}
+	for name, body := range files {
+		writeGo(t, filepath.Join(root, name), body)
+	}
+	cmd := exec.Command("go", "list", "-export", "-f", "{{.Export}}", "example.com/dep")
+	cmd.Dir = root
+	cmd.Env = goEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list -export: %v", err)
+	}
+	u := stagingUnit(linterConfig("  settings:\n    gomodguard:\n      blocked:\n        modules:\n"+
+		"          - example.com/dep:\n              reason: test\n", "gomodguard"),
+		"package p\n\nimport \"example.com/dep\"\n\nvar _ = dep.X\n")
+	u.extra = nil // root's go.mod above
+	u.packages = map[string]string{"example.com/dep": strings.TrimSpace(string(out))}
+	r := lintUnitIn(t, root, u)
+	findings := r.mustReport(t).all()
+	if len(findings) != 1 || findings[0].Linter != "gomodguard" || !strings.Contains(findings[0].Message, "example.com/dep") {
+		t.Fatalf("want gomodguard's blocked import, got %+v\nstderr:\n%s", findings, r.stderr)
+	}
+}
+
+// D16/A19: each year token is refused, naming it and the way forward; a
+// template with a fixed year, or a YEAR the config defines, runs.
+func TestGoheaderYearTokensAreRefused(t *testing.T) {
+	cfg := func(settings string) *string {
+		return linterConfig("  settings:\n    goheader:\n"+settings, "goheader")
+	}
+	src := "// Copyright 2024 Acme\n\npackage p\n"
+	for _, tc := range []struct{ name, settings, token string }{
+		{"year", "      template: 'Copyright {{ YEAR }} Acme'\n", "YEAR"},
+		{"year-range", "      template: 'Copyright {{year-range}} Acme'\n", "YEAR-RANGE"},
+		{"mod-year", "      template: 'Copyright {{ MOD-YEAR }} Acme'\n", "MOD-YEAR"},
+		{"mod-year-range", "      template: 'Copyright {{ MOD-YEAR-RANGE }} Acme'\n", "MOD-YEAR-RANGE"},
+		{"in a value", "      values:\n        const:\n          HOLDER: 'Acme {{ YEAR }}'\n" +
+			"      template: 'Copyright {{ HOLDER }}'\n", "YEAR"},
+		{"mod-year defined", "      values:\n        const:\n          MOD-YEAR: '2024'\n" +
+			"      template: 'Copyright {{ MOD-YEAR }} Acme'\n", "MOD-YEAR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := lintUnit(t, stagingUnit(cfg(tc.settings), src))
+			if r.code != 2 || r.stdout != "" {
+				t.Fatalf("exit %d, stdout %q; want exit 2\nstderr:\n%s", r.code, r.stdout, r.stderr)
+			}
+			for _, want := range []string{"`{{ " + tc.token + " }}`", ".golangci.yml:", "regexp"} {
+				if !strings.Contains(r.stderr, want) {
+					t.Errorf("stderr does not say %q:\n%s", want, r.stderr)
+				}
+			}
+		})
+	}
+	for _, tc := range []struct{ name, settings string }{
+		{"plain", "      template: 'Copyright 2024 Acme'\n"},
+		{"year defined", "      values:\n        regexp:\n          YEAR: '20\\d\\d'\n" +
+			"      template: 'Copyright {{ YEAR-RANGE }} Acme'\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := lintUnit(t, stagingUnit(cfg(tc.settings), src))
+			if got := r.mustReport(t).all(); len(got) != 0 {
+				t.Errorf("want no findings, got %+v", got)
+			}
+		})
+	}
+	// The template file is read for its tokens too.
+	u := stagingUnit(cfg("      template-path: header.txt\n"), src)
+	u.extra["header.txt"] = "Copyright {{ YEAR }} Acme\n"
+	if r := lintUnit(t, u); r.code != 2 || !strings.Contains(r.stderr, "`{{ YEAR }}`") {
+		t.Errorf("template-path's YEAR: exit %d, want 2\nstderr:\n%s", r.code, r.stderr)
+	}
+}
+
+// D18: a relative goheader template-path resolves against the module root,
+// where golangci-lint runs, though heph runs heph-govet in the package's
+// directory and stages no toolchain for a goheader-only config (goheader is
+// not a D15 trigger).
+func TestGoheaderTemplatePathIsRelativeToTheModuleRoot(t *testing.T) {
+	u := stagingUnit(linterConfig("  settings:\n    goheader:\n      template-path: header.txt\n", "goheader"),
+		"// Copyright 2023 Other\n\npackage p\n")
+	u.extra["header.txt"] = "Copyright 2024 Acme\n"
+	u.bare = true
+	r := lintUnit(t, u)
+	got := r.mustReport(t).all()
+	if len(got) != 1 || got[0].Linter != "goheader" {
+		t.Fatalf("want one goheader finding, got %+v\nstderr:\n%s", got, r.stderr)
+	}
+}
+
+const ruleguardConfig = "  settings:\n    gocritic:\n      enabled-checks: [ruleguard]\n" +
+	"      settings:\n        ruleguard:\n          rules: '%s'\n"
+
+func ruleguardUnit(rules string, files map[string]string) unit {
+	u := stagingUnit(linterConfig(strings.Replace(ruleguardConfig, "%s", rules, 1), "gocritic"),
+		"package p\n\nimport \"fmt\"\n\nfunc F() { fmt.Println(1) }\n")
+	for name, body := range files {
+		u.extra[name] = body
+	}
+	return u
+}
+
+const ruleFile = "//go:build ruleguard\n\npackage gorules\n\nimport \"github.com/quasilyte/go-ruleguard/dsl\"\n\n" +
+	"func noPrintln(m dsl.Matcher) {\n\tm.Match(`fmt.Println($*_)`).Report(`no Println`)\n}\n"
+
+// A14: a rule file runs against the staged GOROOT, a rule file ruleguard
+// cannot load fails the run instead of being skipped (failOn: all, whatever
+// the config says), and a rule bundle import is refused.
+func TestRuleguardFailsClosed(t *testing.T) {
+	// An import error only: `failOn: dsl` would skip the file and lint
+	// without it; heph-govet's `all` fails the run.
+	bad := strings.Replace(ruleFile, "import \"github.com/quasilyte/go-ruleguard/dsl\"",
+		"import (\n\t\"github.com/quasilyte/go-ruleguard/dsl\"\n\t_ \"nosuchstdpkg\"\n)", 1)
+	u := ruleguardUnit("rules/*.go", map[string]string{"rules/rules.go": bad})
+	u.config = cfgBody(*u.config + "          failOn: dsl\n")
+	r := lintUnit(t, u)
+	if r.code == 0 || !strings.Contains(r.stderr, "ruleguard init error") {
+		t.Fatalf("a rule file ruleguard cannot load must fail the run, got exit %d\nstdout:\n%s\nstderr:\n%s",
+			r.code, r.stdout, r.stderr)
+	}
+
+	bundle := strings.Replace(ruleFile, "import \"github.com/quasilyte/go-ruleguard/dsl\"",
+		"import (\n\t\"github.com/quasilyte/go-ruleguard/dsl\"\n\tquasilyterules \"github.com/quasilyte/ruleguard-rules-test\"\n)", 1) +
+		"\nfunc init() { dsl.ImportRules(\"\", quasilyterules.Bundle) }\n"
+	r = lintUnit(t, ruleguardUnit("rules.go", map[string]string{"rules.go": bundle}))
+	if r.code != 2 || !strings.Contains(r.stderr, "rule bundles are not supported") ||
+		!strings.Contains(r.stderr, "github.com/quasilyte/ruleguard-rules-test") {
+		t.Fatalf("a rule bundle import: exit %d, want 2 naming it\nstderr:\n%s", r.code, r.stderr)
+	}
+}
+
+// D18: a file the config names outside the workspace is refused, whether
+// named by an absolute path, by `..` or through a symlink.
+func TestNamedFilesOutsideTheWorkspaceAreRefused(t *testing.T) {
+	outside := t.TempDir()
+	writeGo(t, filepath.Join(outside, "rules.go"), ruleFile)
+	writeGo(t, filepath.Join(outside, "header.txt"), "Copyright 2024 Acme\n")
+	writeGo(t, filepath.Join(outside, "x", "go.mod"), "module example.com/x\n\ngo 1.24\n")
+
+	check := func(t *testing.T, root string, u unit, want string) {
+		t.Helper()
+		r := lintUnitIn(t, root, u)
+		if r.code != 2 || !strings.Contains(r.stderr, "outside the workspace") || !strings.Contains(r.stderr, want) {
+			t.Fatalf("exit %d, want 2 naming %q outside the workspace\nstderr:\n%s", r.code, want, r.stderr)
+		}
+	}
+	t.Run("ruleguard absolute", func(t *testing.T) {
+		check(t, t.TempDir(), ruleguardUnit(filepath.Join(outside, "*.go"), nil), "ruleguard.rules")
+	})
+	t.Run("ruleguard dotdot", func(t *testing.T) {
+		parent := t.TempDir()
+		writeGo(t, filepath.Join(parent, "rules.go"), ruleFile)
+		root := filepath.Join(parent, "ws")
+		check(t, root, ruleguardUnit("../rules.go", nil), "../rules.go")
+	})
+	t.Run("ruleguard symlink", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Symlink(filepath.Join(outside, "rules.go"), filepath.Join(root, "rules.go")); err != nil {
+			t.Fatal(err)
+		}
+		check(t, root, ruleguardUnit("rules.go", nil), "a symlink to")
+	})
+	t.Run("goheader template-path", func(t *testing.T) {
+		u := stagingUnit(linterConfig("  settings:\n    goheader:\n      template-path: "+
+			filepath.Join(outside, "header.txt")+"\n", "goheader"), "package p\n")
+		check(t, t.TempDir(), u, "template-path")
+	})
+	t.Run("gomodguard_v2 local replace", func(t *testing.T) {
+		parent := t.TempDir()
+		writeGo(t, filepath.Join(parent, "x", "go.mod"), "module example.com/x\n\ngo 1.24\n")
+		u := stagingUnit(linterConfig("", "gomodguard_v2"), "package p\n")
+		u.extra["go.mod"] = stagingGoMod + "\nrequire example.com/x v0.0.0\n\nreplace example.com/x => ../x\n"
+		check(t, filepath.Join(parent, "ws"), u, "gomodguard_v2")
+	})
+	t.Run("inside passes", func(t *testing.T) {
+		u := stagingUnit(linterConfig("  settings:\n    goheader:\n      template-path: ${config-path}/h.txt\n",
+			"goheader"), "// Copyright 2023 Acme\n\npackage p\n")
+		u.extra["h.txt"] = "Copyright 2024 Acme\n"
+		got := lintUnit(t, u).mustReport(t).all()
+		if len(got) != 1 || got[0].Linter != "goheader" {
+			t.Fatalf("want goheader's finding from the template inside, got %+v", got)
+		}
+	})
+}
+
+// D15: gocritic type-checks its embedded rules against the staged GOROOT's
+// `fmt`, and reports.
+func TestGocriticRunsOnTheStagedGoroot(t *testing.T) {
+	r := lintUnit(t, stagingUnit(linterConfig("", "gocritic"),
+		"package p\n\nfunc F(x int) int {\n\tx = x + 1\n\treturn x\n}\n"))
+	got := r.mustReport(t).all()
+	if len(got) != 1 || got[0].Linter != "gocritic" || !strings.Contains(got[0].Message, "assignOp") {
+		t.Fatalf("want gocritic's assignOp, got %+v\nstderr:\n%s", got, r.stderr)
+	}
+}
+
+// A14: whatever the config's `failOn`, ruleguard's becomes `all`.
+func TestRuleguardFailOnIsForced(t *testing.T) {
+	lc, err := loadYAML(t, "version: \"2\"\nlinters:\n  settings:\n    gocritic:\n      settings:\n"+
+		"        ruleguard:\n          rules: r.go\n          failOn: dsl\n          failOnError: false\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forceRuleguardFailOn(lc.cfg)
+	params := lc.cfg.Linters.Settings.Gocritic.SettingsPerCheck["ruleguard"]
+	var failOn []string
+	for k, v := range params {
+		if strings.EqualFold(k, "failOn") {
+			failOn = append(failOn, k+"="+v.(string))
+		}
+	}
+	if len(failOn) != 1 || failOn[0] != "failon=all" {
+		t.Fatalf("ruleguard's failOn settings are %q, want [failon=all]", failOn)
+	}
+}
+
+// D15: heph-govet built as CI builds it (govet-build.sh, -trimpath) carries
+// no path of the build host: not its module directory, not its GOROOT, which
+// is why the toolchain comes from -heph-goroot.
+func TestTrimpathBuildHasNoHostPath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds heph-govet")
+	}
+	bin := filepath.Join(t.TempDir(), "heph-govet")
+	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, ".")
+	cmd.Env = append(os.Environ(), "GOFLAGS=-buildvcs=false")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build -trimpath: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot, err := testGoroot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{wd, goroot} {
+		if strings.Contains(string(data), p) {
+			t.Errorf("the -trimpath binary contains the host path %s", p)
+		}
+	}
+}

@@ -144,11 +144,14 @@ func TestAnalyzerErrorWritesNoReport(t *testing.T) {
 }
 
 // A4: a silent-fallback linter's warning logged while it runs fails the run:
-// gomoddirectives cannot run `go list -m` with PATH reset.
+// gomoddirectives cannot run `go list -m` with a staged GOROOT that has no go.
 func TestRunWarningFromAFallbackLinterFails(t *testing.T) {
-	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+	root := t.TempDir()
+	r := lintUnitIn(t, root, unit{importPath: "example.com/p", module: "example.com/p",
 		files: map[string]string{"p.go": "package p\n"}, extra: map[string]string{"go.mod": "module example.com/p\n\ngo 1.24\n"},
 		config: linterConfig("", "gomoddirectives"),
+		args: []string{"-heph-goroot=" + t.TempDir(), "-heph-gomod=" + filepath.Join(root, "go.mod"),
+			"-heph-gotmp=" + t.TempDir()},
 	})
 	if r.code != 1 || r.stdout != "" {
 		t.Fatalf("exit %d, stdout %q; want exit 1 and no report\nstderr:\n%s", r.code, r.stdout, r.stderr)
