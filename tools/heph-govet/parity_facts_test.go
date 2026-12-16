@@ -142,8 +142,8 @@ func factsOnly(t *testing.T, self string, p *listedPackage, exports, vetx map[st
 // runFactsOnlyUnit writes p's cfg as the `_lint-facts` target does (the
 // standard library's carries no GoVersion: the toolchain's own language
 // version) and runs heph-govet over it. The run must exit 0 with nothing on
-// stdout (no report).
-func runFactsOnlyUnit(self string, p *listedPackage, exports, vetx map[string]string, base string) (string, error) {
+// stdout (no report). args are heph-govet flags before the cfg.
+func runFactsOnlyUnit(self string, p *listedPackage, exports, vetx map[string]string, base string, args ...string) (string, error) {
 	importMap, packageVetx := listedImports(p, vetx)
 	goVersion, modulePath := "", ""
 	if p.Module != nil {
@@ -173,7 +173,7 @@ func runFactsOnlyUnit(self string, p *listedPackage, exports, vetx map[string]st
 	if err := os.WriteFile(cfgPath, data, 0o644); err != nil {
 		return "", err
 	}
-	cmd := exec.Command(self, "-heph-facts-only=1", cfgPath)
+	cmd := exec.Command(self, slices.Concat([]string{"-heph-facts-only=1"}, args, []string{cfgPath})...)
 	cmd.Dir = filepath.Dir(cfgPath)
 	cmd.Env = append(os.Environ(), reexecEnv+"=1")
 	var stdout, stderr bytes.Buffer

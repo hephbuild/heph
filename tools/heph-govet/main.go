@@ -189,6 +189,11 @@ func main() {
 		runFormat(os.Args[2:])
 		return
 	}
+	// The standard library's facts, every package in one run. See stdfacts.go.
+	if len(os.Args) > 1 && os.Args[1] == "-std-facts" {
+		runStdFacts(os.Args[2:])
+		return
+	}
 	// gosec resolves a name shared by two imports in map order: refuse to
 	// run if the hook that gives each import its own name did not take
 	// (D59, gosec_imports.go).
