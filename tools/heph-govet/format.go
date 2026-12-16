@@ -19,8 +19,9 @@ package main
 // golines, in that order, and plain gofmt (no simplify) when none is enabled.
 // Three things differ, and only in what the formatters may read (D19):
 //
-//   - goimports and swaggo never add or remove an import (exemption E6): that
-//     needs the module graph, which a per-package sandbox does not have;
+//   - goimports and swaggo never add, remove or name an import (exemption
+//     E6): that needs the module graph, which a per-package sandbox does not
+//     have. The goimports linter in a lint run is held to the same rule;
 //   - gci's `localmodule` is the def's module path (-heph-module), not `go env
 //     GOMOD`;
 //   - gofumpt's language version is `run.go` from the def (-heph-run-go,
@@ -155,7 +156,6 @@ type formatter struct {
 // fmt` does, with goimports format-only and gci's module from modulePath. An
 // unknown formatter name or a bad gci section fails, as it fails golangci-lint.
 func newFormatter(cfg *config.Config, modulePath string) (*formatter, error) {
-	formatOnlyImports()
 	f := &formatter{log: newRecLog("golangci-lint formatters")}
 	err := buildGolangci(modulePath, func() error {
 		var err error
@@ -195,9 +195,18 @@ var importsFixImports func(*token.FileSet, *ast.File, string, unsafe.Pointer) er
 // extension point ("DO NOT REMOVE: used internally at Google"); a fixer that
 // does nothing is exactly FormatOnly, since that flag only skips the fixer.
 // The last parameter is x/tools' internal *ProcessEnv, never read here.
+//
+// It holds in every mode, from init: the goimports linter (`formatters:
+// enable: [goimports]` reported by a lint run) calls the same imports.Process,
+// and without the hook it asks the go command for package names, which a
+// lint run has no PATH to find (resetEnv) unless a trigger linter staged Go
+// (D15). The linter then reports exactly what -format rewrites (T1's
+// "goimports linter" cases).
 func formatOnlyImports() {
 	importsFixImports = func(*token.FileSet, *ast.File, string, unsafe.Pointer) error { return nil }
 }
+
+func init() { formatOnlyImports() }
 
 // formatSkip decides which files formatting leaves untouched: golangci-lint
 // v2's `formatters.exclusions`, through golangci-lint's own code (its `fmt`
