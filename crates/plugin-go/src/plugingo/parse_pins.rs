@@ -18,6 +18,7 @@ use super::driver_format::GoFormatDriver;
 use super::driver_golist::GoGolistDriver;
 use super::driver_lint::{GoLintDriver, GoLintFixDriver, GoLintGateDriver};
 use super::driver_lint_facts::GoLintFactsDriver;
+use super::driver_lint_inspect::GoLintInspectDriver;
 use super::driver_lint_std_facts::GoLintStdFactsDriver;
 use super::driver_testmain::GoTestmainDriver;
 use super::toolchain::{GoToolchainDriver, HostPlatform};
@@ -357,6 +358,36 @@ async fn lint_fix() {
             561984990895316533,
             7464485803555944410,
             14804639945453709835
+        )
+    );
+}
+
+#[tokio::test]
+async fn lint_inspect() {
+    let spec = spec(
+        "go_lint_inspect",
+        &[
+            (
+                "deps",
+                groups(&[
+                    ("report", &["//app/lib:analyze_a", "//app/lib:analyze_b"]),
+                    ("govet_tool", &["//@heph/go/govet:govet"]),
+                    ("config", &["//:.golangci.yml"]),
+                ]),
+            ),
+            ("report_builds", list(&["v=a", "v=b"])),
+            ("module_path", s("example.com/app")),
+            ("run_go", s("go1.22")),
+        ],
+    );
+    let driver = GoLintInspectDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    assert_eq!(
+        pin(&driver, spec).await,
+        golden(
+            "199c57a4241ac0f7",
+            185385327930870833,
+            13739605340419288250,
+            11090311864318981379
         )
     );
 }

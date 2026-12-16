@@ -6,6 +6,7 @@ use crate::plugingo::cc_toolchain;
 use crate::plugingo::delve;
 use crate::plugingo::driver_link;
 use crate::plugingo::driver_lint::LintVariant;
+use crate::plugingo::driver_lint_inspect::LINT_INSPECT_TARGET;
 use crate::plugingo::errors::NoGoFilesError;
 use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, current_goos};
 use crate::plugingo::gocache;
@@ -1597,6 +1598,7 @@ fn is_known_go_target_name(name: &str) -> bool {
         || GOLIST_TARGET_NAMES.contains(&name)
         || VARIANT_FREE_TARGET_NAMES.contains(&name)
         || VARIANT_AGGREGATE_TARGET_NAMES.contains(&name)
+        || name == LINT_INSPECT_TARGET
         || TEST_TARGET_NAMES.contains(&name)
 }
 
@@ -2522,7 +2524,11 @@ impl ProviderInner {
         // per-variant `_lint-analyze` units (see `VARIANT_AGGREGATE_TARGET_NAMES`).
         // They carry no variant of their own, so they also resolve before variant
         // resolution; they enumerate the ancestry variants themselves.
-        if VARIANT_AGGREGATE_TARGET_NAMES.contains(&addr.name.as_str()) {
+        // `lint-inspect` reads the same reports, so it resolves the same way;
+        // it is never listed (only `inspect lint` reaches it).
+        if VARIANT_AGGREGATE_TARGET_NAMES.contains(&addr.name.as_str())
+            || addr.name == LINT_INSPECT_TARGET
+        {
             // provider_state(provider="go", lint=False) opts the package out of the
             // user-facing lint targets. Gate before the aggregate resolves so a
             // skipped package never fans out a `go list` per ancestry variant purely
@@ -4058,6 +4064,36 @@ impl ProviderInner {
                 addr.clone(),
                 &analyze_addrs,
                 Some(&config_addr),
+            );
+            return Ok(GetResponse::new(spec));
+        }
+
+        if addr.name == LINT_INSPECT_TARGET {
+            let GoPackageKind::FirstParty { module_path, .. } = kind else {
+                return Err(GetError::NotFound);
+            };
+            let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
+            // `run.go`'s default as the analyze units see it: go.mod's
+            // `toolchain`, else its `go` directive (`-heph-run-go`).
+            let go_mod = self
+                .load_go_mod(module_root_path)
+                .map_err(GetError::Other)?;
+            let run_go = go_mod.toolchain.clone().unwrap_or_else(|| {
+                format!(
+                    "go{}",
+                    go_mod
+                        .go_version
+                        .as_deref()
+                        .unwrap_or(crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION)
+                )
+            });
+            let spec = crate::plugingo::driver_lint_inspect::build_lint_inspect_spec(
+                addr.clone(),
+                &analyze_addrs,
+                &govet_addr,
+                &config_addr,
+                module_path,
+                &run_go,
             );
             return Ok(GetResponse::new(spec));
         }
@@ -6885,7 +6921,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let sandbox = copy_fixture("with_test_cycle");
         enable_golangci(sandbox.path());
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
-        for name in ["lint-check", "lint"] {
+        for name in ["lint-check", "lint", LINT_INSPECT_TARGET] {
             let resp = provider_get(&p, make_bare_addr("pkgb", name))
                 .await
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -7479,6 +7515,34 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     // A `.golangci.yaml` (the other YAML extension) opts a module in just as
     // `.golangci.yml` does.
+    /// A18: `lint-inspect` resolves where `lint-check` does, with the
+    /// heph-govet binary and the config staged beside the reports, and the
+    /// module's path and `run.go`; it carries no label and is never listed, so
+    /// no selection runs it.
+    #[tokio::test]
+    async fn test_lint_inspect_resolves_unlisted() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let resp = provider_get(&p, make_bare_addr("cmd", LINT_INSPECT_TARGET))
+            .await
+            .expect("lint-inspect resolves where lint-check does");
+        let spec = &resp.target_spec;
+        assert_eq!(spec.driver, listed::DRIVER_LINT_INSPECT);
+        assert!(spec.labels.is_empty(), "{:?}", spec.labels);
+        assert_eq!(dep_group(spec, "govet_tool").len(), 1);
+        assert_eq!(dep_group(spec, "config").len(), 1);
+        assert!(!dep_group(spec, "report").is_empty());
+        assert!(!config_str(spec, "module_path").is_empty());
+        assert!(config_str(spec, "run_go").starts_with("go1."));
+        let names = provider_list(&p, "cmd").await;
+        assert!(
+            !names.iter().any(|n| n == LINT_INSPECT_TARGET),
+            "lint-inspect is never listed: {names:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_lint_enabled_by_golangci_yaml_extension() {
         require_go!();

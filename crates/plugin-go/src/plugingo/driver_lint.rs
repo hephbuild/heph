@@ -2711,7 +2711,10 @@ mod tests {
         let other_build = report_of(findings);
 
         let g = gate_of(&[("v=a", plain), ("v=a", test), ("v=b", other_build)]);
-        assert_eq!(g.suppressed, 3, "the dropped plain report's 100 are not counted");
+        assert_eq!(
+            g.suppressed, 3,
+            "the dropped plain report's 100 are not counted"
+        );
         let msg = g.message("m").unwrap();
         assert!(
             msg.ends_with("\n3 suppressed; heph inspect lint //m"),

@@ -1248,6 +1248,8 @@ fn shipped_names_match_the_name_map() {
                 // to registering it.
                 ("go.lint_facts", "go_lint_facts"),
                 ("go.lint_std_facts", "go_lint_std_facts"),
+                // Likewise (`lint-inspect`, A18).
+                ("go.lint_inspect", "go_lint_inspect"),
                 ("go.format", "go_format"),
                 ("go.format_check", "go_format_check"),
             ],
