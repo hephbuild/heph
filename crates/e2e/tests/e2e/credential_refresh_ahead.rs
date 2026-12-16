@@ -1051,7 +1051,8 @@ async fn token_env_file_is_refreshed_under_fuse() -> anyhow::Result<()> {
 
 /// The Goal, GKE-shaped: `heph.gcp.access_token` over a fake gcloud with
 /// `ttl = "20s"` (it reports no `token_expiry`), presented with
-/// `heph.gcp.token_env()`. The consumer carries gcloud as a tool and asks
+/// `heph.gcp.token_env(adc = False)`, whose variable is the snapshot this
+/// compares the file against. The consumer carries gcloud as a tool and asks
 /// it for the token again and again, as a long deploy's
 /// `gke-gcloud-auth-plugin` does; the fake honours
 /// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one does. Mid-run, gcloud
@@ -1089,7 +1090,7 @@ printf '{{"credential":{{"access_token":"ya29.t%s"}}}}' "$n"
         "auth",
         r#"target(name = "c", driver = "auth.credential",
        sources = [heph.gcp.access_token(tools = "//tools:gcloud", ttl = "20s",
-                                         present = heph.gcp.token_env())])
+                                         present = heph.gcp.token_env(adc = False))])
 "#,
     );
     // What it saw goes outside the sandbox: an uncached target's output

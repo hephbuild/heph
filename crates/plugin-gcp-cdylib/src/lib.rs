@@ -1,10 +1,12 @@
 //! The gcp plugin as a loadable cdylib behind the stable ABI.
 //!
 //! Exports a single stabby `create` entry that hands back the plugin's
-//! credential presenter (`gcp`, executable-sourced external-account
-//! credentials) and its `gs://` remote cache backend (`gcs`) as ABI-stable
-//! handles, and its BUILD functions (`heph.gcp.access_token`,
-//! `heph.gcp.token_env`, `heph.gcp.workload_identity`). No provider, no
+//! credential presenters (`gcp`, executable-sourced external-account
+//! credentials; `gcp.adc`, an access token handed to Application Default
+//! Credentials through the host's listener) and its `gs://` remote cache backend
+//! (`gcs`) as ABI-stable handles, and its BUILD functions
+//! (`heph.gcp.access_token`, `heph.gcp.token_env`,
+//! `heph.gcp.workload_identity`). No provider, no
 //! driver, no hook. The host registers them exactly as a builtin's, under the
 //! same declaration and render checks.
 //!

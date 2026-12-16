@@ -61,11 +61,16 @@ fn write_credential(ws: &Workspace, source: &str, print: &str) {
 
 /// `//app:a`'s output, under [`BOUND`].
 async fn consumer_output(ws: &Workspace) -> anyhow::Result<String> {
+    consumer_output_on(&ws.engine).await
+}
+
+/// [`consumer_output`], run on `engine`.
+async fn consumer_output_on(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
     let addr = heph::htaddr::parse_addr("//app:a")?;
     let r = tokio::time::timeout(
         BOUND,
-        Arc::clone(&ws.engine).result_addr(
-            ws.engine.new_state(),
+        Arc::clone(engine).result_addr(
+            engine.new_state(),
             &addr,
             OutputMatcher::All,
             &ResultOptions::default(),
@@ -233,11 +238,13 @@ async fn gcp_access_token_without_config_helper_reads_print_access_token() -> an
     Ok(())
 }
 
-/// `heph.gcp.token_env()` presents the access token as a file named by
-/// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` and as `GOOGLE_OAUTH_ACCESS_TOKEN`, both
-/// the token `heph.gcp.access_token` acquired.
+/// `heph.gcp.token_env(adc = False)` presents the access token as a file
+/// named by `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` and as
+/// `GOOGLE_OAUTH_ACCESS_TOKEN`, both the token `heph.gcp.access_token`
+/// acquired.
 #[tokio::test]
-async fn gcp_token_env_presents_the_token_file_and_the_variable() -> anyhow::Result<()> {
+async fn gcp_token_env_without_adc_presents_the_token_file_and_the_variable() -> anyhow::Result<()>
+{
     let ws = Workspace::new();
     write_fake_cli(
         &ws,
@@ -247,7 +254,8 @@ async fn gcp_token_env_presents_the_token_file_and_the_variable() -> anyhow::Res
     );
     write_credential(
         &ws,
-        r#"heph.gcp.access_token(tools = "//tools:gcloud", present = heph.gcp.token_env())"#,
+        r#"heph.gcp.access_token(tools = "//tools:gcloud",
+              present = heph.gcp.token_env(adc = False))"#,
         r#"\"$(cat \"$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE\"):$GOOGLE_OAUTH_ACCESS_TOKEN\""#,
     );
     assert_eq!(consumer_output(&ws).await?, "ya29.fake:ya29.fake");
@@ -290,6 +298,332 @@ target(name = "gcloud", driver = "bash", out = "gcloud",
         "{got:?}"
     );
     Ok(())
+}
+
+/// What a consumer of the listener sources before its own lines: bash's own
+/// `/dev/tcp`, so no HTTP client need be on its `PATH`. It reads the listener's
+/// address (`$HP`) and secret (`$RT`) from the presented ADC document, as a
+/// library does. `post FORM` prints the status and the body on one line for a
+/// form POSTed to `/token`, as an ADC library refreshes the authorized-user
+/// document; `ask PATH HEADERS` does the same for a GET.
+const PROBE_LIB: &str = r#"
+adc=$(cat "$GOOGLE_APPLICATION_CREDENTIALS")
+[[ $adc =~ \"token_url\":\"http://([^/\"]+)/token\" ]] && HP=${BASH_REMATCH[1]}
+[[ $adc =~ \"refresh_token\":\"([^\"]+)\" ]] && RT=${BASH_REMATCH[1]}
+send() {
+  local status line
+  exec 3<>"/dev/tcp/${HP%:*}/${HP##*:}"
+  printf "$@" >&3
+  read -r _ status _ <&3
+  while IFS= read -r line <&3 && [ "${line%$'\r'}" != "" ]; do :; done
+  printf '%s %s\n' "$status" "$(cat <&3)"
+  exec 3<&-
+}
+ask() {
+  send 'GET %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n' "$1" "$HP" "$2"
+}
+post() {
+  send 'POST /token HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "$HP" "${#1}" "$1"
+}
+"#;
+
+/// What the consumer of [`gcp_token_env_with_adc_serves_the_token`] runs,
+/// after [`PROBE_LIB`]. The last request is a GCE metadata client's.
+const ADC_PROBE: &str = r#"
+echo "host=$HP"
+echo "oauth=${GOOGLE_OAUTH_ACCESS_TOKEN-unset}"
+echo "tf=${GOOGLE_CREDENTIALS-unset},${GOOGLE_CLOUD_KEYFILE_JSON-unset},${GCLOUD_KEYFILE_JSON-unset}"
+echo "file=$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")"
+echo "adc=$adc"
+post "grant_type=refresh_token&refresh_token=$RT"
+post "grant_type=refresh_token&refresh_token=guess"
+ask /computeMetadata/v1/instance/service-accounts/default/token $'Metadata-Flavor: Google\r\n'
+"#;
+
+/// `heph.gcp.token_env()`, ADC by default: ADC's first source,
+/// `GOOGLE_APPLICATION_CREDENTIALS`, names an authorized-user document whose
+/// refresh goes to heph's loopback token endpoint with the run's secret: the
+/// target POSTs that form, as a library does, and gets the acquired token;
+/// a guessed secret gets a 401, and a GCE metadata client's request a 404,
+/// neither with the token. gcloud's token file is still there;
+/// `GOOGLE_OAUTH_ACCESS_TOKEN`, the non-renewing snapshot Terraform prefers
+/// over ADC, is empty, as are Terraform's other credential variables.
+#[tokio::test]
+async fn gcp_token_env_with_adc_serves_the_token() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_adc_credential(&ws);
+    write_probe_consumer(&ws, "cache = False");
+    let out = consumer_output(&ws).await?;
+    let lines: Vec<&str> = out.lines().collect();
+    let [host, oauth, tf, file, adc, refreshed, guessed, metadata] = lines.as_slice() else {
+        panic!("unexpected output:\n{out}");
+    };
+    let address = host.strip_prefix("host=").expect(&out);
+    let port = address.strip_prefix("127.0.0.1:").expect(&out);
+    assert!(port.parse::<u16>().is_ok_and(|p| p != 0), "{out}");
+    // Set, and empty: unset to Terraform, which falls to ADC.
+    assert_eq!(*oauth, "oauth=", "{out}");
+    assert_eq!(*tf, "tf=,,", "{out}");
+    assert_eq!(*file, "file=ya29.fake", "{out}");
+    let adc: serde_json::Value =
+        serde_json::from_str(adc.strip_prefix("adc=").expect(&out)).context("the ADC document")?;
+    let secret = adc["refresh_token"].as_str().expect(&out);
+    assert!(secret.len() >= 32, "{out}");
+    assert_eq!(
+        adc,
+        serde_json::json!({
+            "type": "external_account_authorized_user",
+            "client_id": "heph",
+            "client_secret": "heph-listener",
+            "refresh_token": secret,
+            "token_url": format!("http://{address}/token"),
+        })
+    );
+    assert!(
+        refreshed.starts_with("200 ") && refreshed.contains(r#""access_token":"ya29.fake""#),
+        "{out}"
+    );
+    assert!(refreshed.contains(r#""token_type":"Bearer""#), "{out}");
+    for refused in [(guessed, "401 "), (metadata, "404 ")] {
+        assert!(
+            refused.0.starts_with(refused.1) && !refused.0.contains("ya29"),
+            "{out}"
+        );
+    }
+    Ok(())
+}
+
+/// `//auth:c`: a fake gcloud's token presented with `token_env()`, whose
+/// default is ADC.
+fn write_adc_credential(ws: &Workspace) {
+    write_fake_cli(
+        ws,
+        "gcloud",
+        "config config-helper --format=json --min-expiry=15m",
+        r#"{"credential":{"access_token":"ya29.fake","token_expiry":"2099-01-01T00:00:00Z"}}"#,
+    );
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "c", driver = "auth.credential", sources = [
+    heph.gcp.access_token(tools = "//tools:gcloud",
+                          present = heph.gcp.token_env()),
+])"#,
+    );
+}
+
+/// `//app:a`, running [`ADC_PROBE`] with `extra` on the target.
+fn write_probe_consumer(ws: &Workspace, extra: &str) {
+    write_script_consumer(ws, ADC_PROBE, extra);
+}
+
+/// `//app:a`, running `script` after [`PROBE_LIB`], its stdout into its
+/// output, with `extra` on the target.
+fn write_script_consumer(ws: &Workspace, script: &str, extra: &str) {
+    ws.write_file("app/probe.sh", &format!("{PROBE_LIB}{script}"));
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "a", driver = "bash", out = "o.txt", {extra},
+       credentials = ["//auth:c"],
+       deps = {{"s": "//@heph/fs:file@f=app/probe.sh"}},
+       run = [". $SRC_S > o.txt"])"#
+        ),
+    );
+}
+
+/// The listener's port and secret move on every run and reach no key: two
+/// runs, on two engines, present different listeners, and the consumer's
+/// def hash and hashin are the same before and after.
+#[tokio::test]
+async fn gcp_adc_listener_reaches_no_key() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_adc_credential(&ws);
+    write_probe_consumer(&ws, "cache = False");
+    let engine = Arc::clone(&ws.engine);
+    let before = consumer_hashes(&engine).await?;
+    let first = consumer_output(&ws).await?;
+    let reopened = ws.reopen()?;
+    assert_eq!(
+        consumer_hashes(&reopened).await?,
+        before,
+        "def hash and hashin"
+    );
+    let second = consumer_output_on(&reopened).await?;
+    let adc = |out: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix("adc="))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("no document in:\n{out}"))
+    };
+    assert_ne!(adc(&first), adc(&second), "each run its own listener");
+    assert_eq!(
+        consumer_hashes(&reopened).await?,
+        before,
+        "def hash and hashin"
+    );
+    Ok(())
+}
+
+/// A `GOOGLE_APPLICATION_CREDENTIALS` the target sets itself would outrank
+/// the presented document in silence: it is refused, naming the variable.
+#[tokio::test]
+async fn gcp_adc_refuses_a_target_setting_the_adc_variable() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_adc_credential(&ws);
+    write_probe_consumer(
+        &ws,
+        r#"cache = False, env = {"GOOGLE_APPLICATION_CREDENTIALS": "/home/me/adc.json"}"#,
+    );
+    let e = format!(
+        "{:#}",
+        consumer_output(&ws)
+            .await
+            .expect_err("the target's own ADC")
+    );
+    assert!(
+        e.contains("presents `GOOGLE_APPLICATION_CREDENTIALS`, but this target already sets it"),
+        "{e}"
+    );
+    Ok(())
+}
+
+/// A Terraform credential variable the target inherits would outrank ADC,
+/// and so heph, in silence: presented empty, an inherited one clashes and
+/// is refused, naming the variable.
+#[tokio::test]
+async fn gcp_adc_refuses_an_inherited_terraform_token() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_adc_credential(&ws);
+    write_probe_consumer(
+        &ws,
+        r#"cache = False, env = {"GOOGLE_OAUTH_ACCESS_TOKEN": "ya29.someone-elses"}"#,
+    );
+    let e = format!(
+        "{:#}",
+        consumer_output(&ws)
+            .await
+            .expect_err("the target's own Terraform token")
+    );
+    assert!(
+        e.contains("presents `GOOGLE_OAUTH_ACCESS_TOKEN`, but this target already sets it"),
+        "{e}"
+    );
+    Ok(())
+}
+
+/// The hand-written form docs/plugins/gcp.md documents evaluates, and its
+/// token endpoint answers the presented secret with the token.
+#[tokio::test]
+async fn gcp_adc_hand_written_helper_serves_the_token() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_fake_cli(
+        &ws,
+        "gcloud",
+        "config config-helper --format=json --min-expiry=15m",
+        r#"{"credential":{"access_token":"ya29.fake","token_expiry":"2099-01-01T00:00:00Z"}}"#,
+    );
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "c", driver = "auth.credential", sources = [
+    heph.gcp.access_token(tools = "//tools:gcloud", present = {
+        "files": {"access-token": "${token}"},
+        "env": {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:access-token}"},
+        "helper": {"presenter": "gcp.adc"},
+    }),
+])"#,
+    );
+    write_script_consumer(
+        &ws,
+        r#"
+post "grant_type=refresh_token&refresh_token=$RT"
+"#,
+        "cache = False",
+    );
+    let out = consumer_output(&ws).await?;
+    assert!(
+        out.starts_with("200 ") && out.contains(r#""access_token":"ya29.fake""#),
+        "{out}"
+    );
+    Ok(())
+}
+
+/// The listener's secret, which the presented document holds, is scrubbed
+/// like the material from everything a failed run leaves: its log, the CI
+/// box and report, `run --json` and `inspect failure --json`. The run prints
+/// the document, and the secret spelled out one character at a time so the
+/// test can read it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gcp_adc_secret_is_scrubbed_from_a_failure() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_adc_credential(&ws);
+    ws.write_file(
+        "app/fail.sh",
+        r#"
+adc=$(cat "$GOOGLE_APPLICATION_CREDENTIALS")
+echo "adc=$adc"
+echo "adc=$adc" >&2
+[[ $adc =~ \"refresh_token\":\"([^\"]+)\" ]] && rt=${BASH_REMATCH[1]}
+spelled=""
+for ((i = 0; i < ${#rt}; i++)); do spelled+="${rt:i:1}-"; done
+echo "spelled=$spelled"
+exit 3
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"],
+       deps = {"s": "//@heph/fs:file@f=app/fail.sh"},
+       run = [". $SRC_S"])"#,
+    );
+    let addr = heph::htaddr::parse_addr("//app:a")?;
+    let m = heph::htmatcher::Matcher::Addr(addr.clone());
+    let run = crate::run_json::run_json(&ws.engine, &m, &["--json"], None).await;
+    assert!(run.res.is_err(), "//app:a must fail");
+    ws.engine.failure_slots().writes_drained().await;
+    let log = std::fs::read_to_string(ws.engine.failure_slots().slot_dir(&addr).join("log.txt"))
+        .context("//app:a's log")?;
+    let secret: String = log
+        .lines()
+        .find_map(|l| l.strip_prefix("spelled="))
+        .unwrap_or_else(|| panic!("no spelled secret in:\n{log}"))
+        .replace('-', "");
+    assert!(secret.len() >= 32, "{log}");
+    assert!(
+        log.contains(r#""refresh_token":"[redacted]""#),
+        "the document, its secret scrubbed: {log}"
+    );
+    assert!(
+        run.boxes.contains("[redacted]"),
+        "the CI box's tail: {}",
+        run.boxes
+    );
+    for (what, text) in [
+        ("the log", log.clone()),
+        ("the CI boxes", run.boxes.clone()),
+        ("the report", run.report.clone()),
+        ("run --json", serde_json::to_string(&run.entries)?),
+        (
+            "inspect failure --json",
+            crate::failure_secrets::inspect_json(&ws.engine, "//app:a")?,
+        ),
+    ] {
+        assert!(!text.contains(&secret), "{what} holds the secret:\n{text}");
+    }
+    Ok(())
+}
+
+/// The consumer's def hash and hashin.
+async fn consumer_hashes(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<(Vec<u8>, String)> {
+    let addr = heph::htaddr::parse_addr("//app:a")?;
+    let def = Arc::clone(engine)
+        .get_def(engine.new_state(), &addr)
+        .await?;
+    let hashin = Arc::clone(engine)
+        .meta(engine.new_state(), &addr)
+        .await?
+        .hashin;
+    Ok((def.target_def.hash.clone(), hashin))
 }
 
 /// D3: a vendor function exists only once its plugin is configured, and the
