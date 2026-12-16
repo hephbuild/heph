@@ -963,10 +963,11 @@ impl LoginContext for EngineLoginCtx<'_> {
         // generation written before `login` made the directory.
         let cwd = sign_in.state.dir().to_path_buf();
         let tty = self.terminal.is_terminal();
-        let stdout = if tty {
-            hproc::proc_exec::StdioSpec::Inherit
-        } else {
-            // `--json` stdout stays JSON: the device code goes to stderr.
+        // Always heph's stderr, never its stdout: `--json` stdout stays JSON
+        // (a terminal on stdin and stderr says nothing about stdout), and the
+        // device code reaches whoever reads stderr. With a terminal, stderr
+        // is it.
+        let stdout = {
             use std::os::fd::AsFd as _;
             hproc::proc_exec::StdioSpec::Fd(
                 std::io::stderr()
