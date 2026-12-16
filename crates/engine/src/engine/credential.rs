@@ -3060,8 +3060,8 @@ impl Engine {
     /// for a target, which core resolves.
     fn source_component<'s>(
         &'s self,
-        source: &SourceDecl,
-    ) -> anyhow::Result<Option<(&'static str, &'s Arc<dyn CredentialSource>)>> {
+        source: &'s SourceDecl,
+    ) -> anyhow::Result<Option<(&'s str, &'s Arc<dyn CredentialSource>)>> {
         let Some(component) = source.component() else {
             return Ok(None);
         };
