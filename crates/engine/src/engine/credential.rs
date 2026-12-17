@@ -2252,8 +2252,15 @@ impl Engine {
         let target_source = match self.source_component(source)? {
             Some(_) => None,
             None => {
-                let target =
-                    self.parse_credential_addr(source.target().unwrap_or_default(), addr)?;
+                // No component is a target; one that is neither is a
+                // declaration the parser let through, never an empty address.
+                let Some(raw) = source.target() else {
+                    anyhow::bail!(
+                        "credential {addr}: source {label} names neither a source kind nor a \
+                         target"
+                    );
+                };
+                let target = self.parse_credential_addr(raw, addr)?;
                 let resolved = self
                     .resolve_target_source(rs, &target, &inner, lock_wait)
                     .await
@@ -3228,7 +3235,7 @@ impl Engine {
         let mut derived_from = Vec::new();
         let mut keyed = std::collections::BTreeMap::new();
         let producer_chain = chain.for_producer();
-        for cred in self.closure_credentials(rs, target).await? {
+        for cred in self.producer_closure_credentials(rs, target).await? {
             let got = self
                 .acquire_credential_within(rs, &cred, &producer_chain, lock_wait)
                 .await
@@ -3256,29 +3263,68 @@ impl Engine {
     }
 
     /// Every credential `producer`'s dependency closure uses — its own and
-    /// those of each target it reaches through its inputs, transitively —
-    /// sorted by address, without duplicates. Credentials are not walked
-    /// into: what one was derived from is its own `derived_from`.
-    async fn closure_credentials(
+    /// those of each target it reaches through its inputs (deps, tools and
+    /// runners alike), transitively — sorted by address, without
+    /// duplicates. Credentials are not walked into: what one was derived
+    /// from is its own `derived_from`.
+    ///
+    /// What a producer-sourced credential's key folds, and what
+    /// `heph auth`'s walk from a producer reaches. Walked once per producer
+    /// per request, however many consumers acquire its credential.
+    pub async fn producer_closure_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         producer: &Addr,
     ) -> anyhow::Result<Vec<Addr>> {
-        let mut found: std::collections::BTreeMap<String, Addr> = std::collections::BTreeMap::new();
+        let found = rs
+            .data
+            .mem_producer_closure
+            .once(
+                crate::engine::request_state::AddrKey(producer.clone()),
+                enclose::enclose!((self => engine, rs, producer) move || async move {
+                    engine.walk_closure_credentials(&rs, &producer).await
+                }),
+            )
+            .await
+            .map_err(hcore::hmemoizer::unwrap_arc_err)?;
+        Ok(found.to_vec())
+    }
+
+    /// [`producer_closure_credentials`](Self::producer_closure_credentials)'
+    /// walk, breadth first, each level's targets resolved concurrently. The
+    /// order the levels resolve in reaches nothing: what is found is sorted.
+    async fn walk_closure_credentials(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        producer: &Addr,
+    ) -> anyhow::Result<Arc<[Addr]>> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let concurrency = crate::engine::fanout::discovery_concurrency();
+        let mut found: BTreeMap<String, Addr> = BTreeMap::new();
         let mut visited: rustc_hash::FxHashSet<Addr> = rustc_hash::FxHashSet::default();
         visited.insert(producer.clone());
-        let mut queue = std::collections::VecDeque::from([producer.clone()]);
-        while let Some(node) = queue.pop_front() {
-            let inputs = Arc::clone(self)
-                .expanded_inputs_for(rs.with_parent(node.clone()), &node)
-                .await
-                .with_context(|| format!("resolve the inputs of {node}"))?;
-            for (input, def) in inputs.with_defs() {
-                if is_credential_input(input) {
-                    let cred = &input.r#ref.r#ref;
-                    found.entry(cred.format()).or_insert_with(|| cred.clone());
-                } else if visited.insert(def.target_def.addr.clone()) {
-                    queue.push_back(def.target_def.addr.clone());
+        let mut level = vec![producer.clone()];
+        while !level.is_empty() {
+            let resolved: Vec<_> = futures::stream::iter(std::mem::take(&mut level))
+                .map(|node| {
+                    enclose::enclose!((self => engine, rs) async move {
+                        Arc::clone(&engine)
+                            .expanded_inputs_for(rs.with_parent(node.clone()), &node)
+                            .await
+                            .with_context(|| format!("resolve the inputs of {node}"))
+                    })
+                })
+                .buffer_unordered(concurrency)
+                .try_collect()
+                .await?;
+            for inputs in &resolved {
+                for (input, def) in inputs.with_defs() {
+                    if is_credential_input(input) {
+                        let cred = &input.r#ref.r#ref;
+                        found.entry(cred.format()).or_insert_with(|| cred.clone());
+                    } else if visited.insert(def.target_def.addr.clone()) {
+                        level.push(def.target_def.addr.clone());
+                    }
                 }
             }
         }
@@ -3309,8 +3355,9 @@ impl Engine {
     /// identity than the run's, or none. The material diverged when the run
     /// held one under another key than `keyed` (what the producer's key was
     /// computed from) names for it. The runs of the producer's deps hold
-    /// theirs out of sight; their keys are the ones `keyed` names unless
-    /// one was forgotten and acquired again under another while they ran.
+    /// theirs out of sight, so it diverged too when any cell `keyed` was
+    /// read from no longer holds the key it names once the run ends: one was
+    /// forgotten, or acquired again under another key, while they ran.
     async fn material_from_producer(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -3389,6 +3436,16 @@ impl Engine {
             derived_from.extend(id.derived_from.iter().cloned());
             derived_from.push(id.addr);
         }
+        // The deps' runs held theirs out of sight, from the same cells the
+        // closure was keyed from (`Chain::for_producer`: no parents). A cell
+        // that no longer holds the key it was keyed on was forgotten or
+        // filled again under another while they ran (a chain falling back
+        // after a lapse), and a dep may have run with that other identity.
+        diverged |= keyed.iter().any(|(cred, key)| {
+            self.credential_cache
+                .peek(cred, &[])
+                .is_none_or(|now| now.key != *key)
+        });
 
         let material = read_producer_outputs(&artifacts, self.credential_store(), key)
             .with_context(|| format!("read credential material from {target}"));

@@ -1508,7 +1508,12 @@ too, resolved before the store is looked up:
 
 A parent's key carries its environment digest (below), so another job's
 environment keys the derived credential apart. Credentials whose source is
-not a target key as they always have.
+not a target key as they always have, except one whose source's
+`credentials` names a delegation or a producer credential: its parent's key
+moved, so its own does too. After upgrading, each of these is fetched once
+more, which can mean an interactive sign-in. The closure includes the
+credentials of deps that are cached and never run, so signing in again to
+any of them mints the producer's credential again as well.
 
 What that costs: one walk over the producer's dependency closure (each node's
 inputs, memoised for the request) and one acquisition per credential it
@@ -1542,7 +1547,12 @@ its run once it ends: what the run held, not what the process cache holds by
 then. One forgotten and acquired again while the producer waited (under
 another source) is named with what it was derived under, and what the
 producer minted from it is not written to disk, since its key names the
-identity acquired before the run. An entry written before the store
+identity acquired before the run. A dep's run holds its credentials out of
+the producer's sight, so heph checks the process cache instead: if any
+credential the key was computed from no longer holds the key it had when the
+run ends (forgotten, or acquired again under another source while the deps
+ran), the material is not written to disk either. It is still handed to this
+run. An entry written before the store
 recorded `derived_from` (store format 1) is never served: what it was derived
 under is unknown. The first acquisition after the upgrade replaces it.
 
