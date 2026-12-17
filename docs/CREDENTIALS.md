@@ -1872,9 +1872,37 @@ delegates to, the producer target a target source runs (drill into it for its
 deps and the credentials it uses), an `exec` source's `tools` and `runner`,
 and a component source's `tools`, each marked with its source's position in the chain. A row
 already on the trail is marked `↺`, so a loop through credentials ends there.
-`heph inspect revdeps <credential>` lists the targets that name it; a producer
-or a delegated credential is reached through a credential's sources, not its
-inputs, and has no revdeps edge from it.
+
+`heph inspect deps <credential>` lists the same rows without the explorer,
+read by the same walk:
+
+```
+$ heph inspect deps //auth:kube
+//auth:vault   (credential, needed by source 1)
+//tools:kubectl   (tool of source 1)
+//auth:_kube   (producer of source 2)
+```
+
+`--json` gives each row `origin` (`source_credentials`, `delegate`,
+`producer`, `source_tools`, `source_runner`), `source` (the source's position,
+from 1) and `hashed: false`. A row whose ref names no target is marked
+`missing`, and the command exits 1, as for a target's missing dep.
+
+`heph inspect revdeps <target>` follows the same edges backwards. Besides the
+targets that declare it as an input (for a credential, the targets that name
+it), it lists each credential one of whose sources reaches it, saying how:
+
+```
+$ heph inspect revdeps //auth:_kube
+//auth:kube   (credential, source 2 runs it as its producer)
+```
+
+and `--json` gives that row `via: [{"source": 2, "origin": "producer"}]`. A
+delegated credential lists the credential delegating to it (`source 1
+delegates to it`), a credential a source needs lists that credential (`source
+1 needs it`), and a source's tool or runner lists it too. None of these is a
+graph edge: they are read from the credential's declaration, so nothing about
+them reaches a hash.
 
 **A build never signs anyone in.** It fails with the exact command to run, and a
 human runs `heph auth login`, where heph owns the terminal because it is the only

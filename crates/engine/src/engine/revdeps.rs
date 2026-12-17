@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use enclose::enclose;
 use futures::{Stream, TryStreamExt};
 use hcore::hmemoizer::downcast_chain_ref;
@@ -7,16 +8,32 @@ use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
 
 use crate::engine::Engine;
+use crate::engine::credential_reach::{self, ReachKind};
 use crate::engine::discovery::{Discovery, GapScope, Gaps, Stage, is_cancellation, provider_of};
 use crate::engine::error::CycleError;
 use crate::engine::query::skip_unresolvable;
 use crate::engine::request_state::RequestState;
+
+/// A target that uses the one revdeps was asked about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependent {
+    pub addr: Addr,
+    /// Empty when the dependent declares the target as a direct input. A
+    /// credential declares none: set, it is how the credential's sources
+    /// reach the target, each `(source, kind)` once, in chain order.
+    pub via: Vec<(usize, ReachKind)>,
+}
 
 impl Engine {
     /// Stream every target in `scope` that declares `target` as a direct
     /// dependency — the reverse of `get_direct_def`'s inputs. This answers
     /// "which targets reference this one", the precise inverse of the build
     /// graph edge.
+    ///
+    /// A credential is a dependent too when one of its sources reaches
+    /// `target` ([`credential_reach::reached`]): read from its declaration,
+    /// like the explorer's expansion, never from a graph edge, so nothing
+    /// about it reaches the build graph or a hash.
     ///
     /// Candidates are consumed straight off the query stream and resolved
     /// concurrently (bounded by `concurrency`); dependents are yielded as they
@@ -29,7 +46,7 @@ impl Engine {
         target: Addr,
         scope: &'a Matcher,
         discovery: Discovery,
-    ) -> impl Stream<Item = anyhow::Result<Addr>> + 'a {
+    ) -> impl Stream<Item = anyhow::Result<Dependent>> + 'a {
         // Cap in-flight def resolutions; the engine's own semaphores gate the
         // real work, this just bounds the orchestration set held off the stream.
         let concurrency = crate::engine::fanout::discovery_concurrency();
@@ -62,7 +79,7 @@ async fn resolve_dependent(
     candidate: Addr,
     target: &Addr,
     gaps: Option<&Gaps>,
-) -> anyhow::Result<Option<Addr>> {
+) -> anyhow::Result<Option<Dependent>> {
     let res = Arc::clone(engine)
         .get_direct_def(rs.clone(), &candidate)
         .await;
@@ -88,7 +105,32 @@ async fn resolve_dependent(
         .inputs
         .iter()
         .any(|input| input.r#ref.r#ref == *target);
-    Ok(uses.then_some(candidate))
+    if uses {
+        return Ok(Some(Dependent {
+            addr: candidate,
+            via: Vec::new(),
+        }));
+    }
+    // A credential's def has no inputs; its sources say what it reaches.
+    // The spec is memoized: the def above resolved it.
+    let spec = Arc::clone(engine)
+        .get_spec(rs.clone(), &candidate)
+        .await
+        .with_context(|| format!("resolving {}", candidate.format()))?;
+    if !credential_reach::is_credential_spec(&spec.spec) {
+        return Ok(None);
+    }
+    let via: Vec<_> = credential_reach::reached(engine, rs, &candidate, &spec.spec)
+        .await
+        .with_context(|| format!("reading the sources of credential {}", candidate.format()))?
+        .into_iter()
+        .filter(|r| r.r#ref.r#ref == *target)
+        .map(|r| (r.source, r.kind))
+        .collect();
+    Ok((!via.is_empty()).then_some(Dependent {
+        addr: candidate,
+        via,
+    }))
 }
 
 #[cfg(test)]
@@ -146,11 +188,11 @@ mod tests {
         target: Addr,
         scope: Matcher,
     ) -> anyhow::Result<Vec<String>> {
-        let dependents: Vec<Addr> = engine
+        let dependents: Vec<Dependent> = engine
             .revdeps(rs, target, &scope, Discovery::Complete)
             .try_collect()
             .await?;
-        let mut dependents: Vec<String> = dependents.iter().map(|a| a.format()).collect();
+        let mut dependents: Vec<String> = dependents.iter().map(|d| d.addr.format()).collect();
         dependents.sort();
         Ok(dependents)
     }
@@ -169,6 +211,94 @@ mod tests {
 
         let users = collect_sorted(Arc::clone(&engine), rs, core, all()).await?;
         assert_eq!(users, vec!["//app:a".to_string(), "//app:b".to_string()]);
+        Ok(())
+    }
+
+    /// A credential's def has no inputs, yet it uses what its sources reach:
+    /// the credential a source needs, the credential it delegates to, the
+    /// producer it runs, its tools. Each is a revdeps edge to the credential,
+    /// saying through which source and as what.
+    #[tokio::test]
+    async fn a_credential_uses_what_its_sources_reach() -> anyhow::Result<()> {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let list = |items: &[&str]| Value::List(items.iter().map(|i| s(i)).collect());
+        let map = |entries: Vec<(&str, Value)>| {
+            Value::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            )
+        };
+        let credential = |a: &str, sources: Vec<Value>| pluginstatictarget::Target {
+            addr: a.to_string(),
+            driver: hbuiltins::plugincredential::DRIVER_NAME.to_string(),
+            raw_config: [
+                ("sources".to_string(), Value::List(sources)),
+                (
+                    "present".to_string(),
+                    map(vec![("env", map(vec![("TOKEN", s("${value}"))]))]),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let (engine, _root) = make_engine(vec![
+            credential(
+                "//auth:kube",
+                vec![
+                    map(vec![
+                        ("kind", s("exec")),
+                        ("run", list(&["kubectl-token"])),
+                        ("tools", list(&["//tools:kubectl"])),
+                        ("credentials", list(&["//auth:vault"])),
+                    ]),
+                    s("//auth:_kube"),
+                ],
+            ),
+            credential(
+                "//auth:vault",
+                vec![map(vec![("kind", s("env")), ("names", list(&["VALUE"]))])],
+            ),
+            credential("//auth:gcp", vec![s("//auth:kube")]),
+            target("//auth:_kube", &[]),
+            target("//tools:kubectl", &[]),
+            target("//app:a", &["//tools:kubectl"]),
+        ])?;
+        let users = |of: &str| {
+            let engine = Arc::clone(&engine);
+            let of = parse_addr(of).expect("addr");
+            async move {
+                let mut found: Vec<(String, Vec<(usize, ReachKind)>)> = Arc::clone(&engine)
+                    .revdeps(engine.new_state(), of, &all(), Discovery::Complete)
+                    .map_ok(|d| (d.addr.format(), d.via))
+                    .try_collect()
+                    .await?;
+                found.sort_by(|a, b| a.0.cmp(&b.0));
+                anyhow::Ok(found)
+            }
+        };
+        let kube = || "//auth:kube".to_string();
+        assert_eq!(
+            users("//auth:_kube").await?,
+            [(kube(), vec![(2, ReachKind::Producer)])]
+        );
+        assert_eq!(
+            users("//auth:vault").await?,
+            [(kube(), vec![(1, ReachKind::Needs)])]
+        );
+        assert_eq!(
+            users("//tools:kubectl").await?,
+            [
+                ("//app:a".to_string(), vec![]),
+                (kube(), vec![(1, ReachKind::Tool)]),
+            ]
+        );
+        assert_eq!(
+            users("//auth:kube").await?,
+            [("//auth:gcp".to_string(), vec![(1, ReachKind::Delegate)])]
+        );
         Ok(())
     }
 
@@ -224,7 +354,7 @@ mod tests {
         let scope = all();
 
         let gaps = Gaps::new("//...");
-        let users: Vec<Addr> = Arc::clone(&engine)
+        let users: Vec<Dependent> = Arc::clone(&engine)
             .revdeps(
                 engine.new_state(),
                 core.clone(),
@@ -233,7 +363,13 @@ mod tests {
             )
             .try_collect()
             .await?;
-        assert_eq!(users, [parse_addr("//app:a")?]);
+        assert_eq!(
+            users,
+            [Dependent {
+                addr: parse_addr("//app:a")?,
+                via: Vec::new()
+            }]
+        );
         let report = gaps.report();
         assert_eq!(report.skipped, 1, "{report:?}");
         assert_eq!(
@@ -241,7 +377,7 @@ mod tests {
             GapScope::Target(parse_addr("//go/broken:x")?)
         );
 
-        let complete: anyhow::Result<Vec<Addr>> = Arc::clone(&engine)
+        let complete: anyhow::Result<Vec<Dependent>> = Arc::clone(&engine)
             .revdeps(engine.new_state(), core, &scope, Discovery::Complete)
             .try_collect()
             .await;

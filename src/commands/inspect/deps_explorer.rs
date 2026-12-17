@@ -36,9 +36,9 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::commands::bootstrap::ShutdownTrigger;
 use crate::engine::Engine;
+use crate::engine::credential_reach::{self, ReachKind};
 use crate::htaddr::Addr;
 use crate::tui::LogSink;
-use hbuiltins::plugincredential::{DRIVER_NAME, parse_declaration};
 
 /// Summary of a target, captured the first time a level is visited.
 #[derive(Clone, Debug)]
@@ -57,26 +57,16 @@ pub(crate) struct Dep {
     pub edge: Edge,
 }
 
-/// Why a row sits under its level's target. The `usize` of the edges under
-/// a credential is the source's position in its `sources`, counted from 1.
+/// Why a row sits under its level's target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Edge {
     /// An input of the target that is not a credential.
     Input,
     /// A credential the target names (`credentials = [...]`).
     Credential,
-    /// A credential the source needs to run (its own `credentials`).
-    SourceNeeds(usize),
-    /// The credential the source delegates to (a target source whose
-    /// target is a credential).
-    Delegates(usize),
-    /// The target the source runs for its material (a target source whose
-    /// target is not a credential).
-    Producer(usize),
-    /// A tool the source's command comes from.
-    Tool(usize),
-    /// The runner the source's command runs under.
-    Runner(usize),
+    /// Under a credential: how the source at this position in its
+    /// `sources`, counted from 1, reaches the row.
+    Reach(ReachKind, usize),
 }
 
 impl Edge {
@@ -84,20 +74,17 @@ impl Edge {
     pub(crate) fn is_credential(self) -> bool {
         matches!(
             self,
-            Self::Credential | Self::SourceNeeds(_) | Self::Delegates(_)
+            Self::Credential | Self::Reach(ReachKind::Needs | ReachKind::Delegate, _)
         )
     }
 
     /// What the row is, as its list says it; `None` for an ordinary input.
+    /// A credential's rows say it as `inspect deps` does.
     fn note(self) -> Option<String> {
         Some(match self {
             Self::Input => return None,
             Self::Credential => "credential".to_string(),
-            Self::SourceNeeds(n) => format!("credential, needed by source {n}"),
-            Self::Delegates(n) => format!("credential, source {n} delegates to it"),
-            Self::Producer(n) => format!("producer of source {n}"),
-            Self::Tool(n) => format!("tool of source {n}"),
-            Self::Runner(n) => format!("runner of source {n}"),
+            Self::Reach(kind, n) => super::deps::reach_note(kind, n),
         })
     }
 }
@@ -299,8 +286,8 @@ async fn fetch_node(engine: &Arc<Engine>, addr: &Addr) -> anyhow::Result<NodeInf
         .get_spec(rs.clone(), addr)
         .await
         .with_context(|| format!("resolving {}", addr.format()))?;
-    if spec.driver == DRIVER_NAME {
-        return credential_node(engine, &rs, addr, &spec)
+    if credential_reach::is_credential_spec(&spec.spec) {
+        return credential_node(engine, &rs, addr, &spec.spec)
             .await
             .with_context(|| format!("reading the sources of credential {}", addr.format()));
     }
@@ -326,50 +313,20 @@ async fn fetch_node(engine: &Arc<Engine>, addr: &Addr) -> anyhow::Result<NodeInf
     })
 }
 
-/// A credential's level, read from its declaration alone: for each source in
-/// chain order, every alternative a detecting source may stand for, the
-/// credentials it needs, the target it names (the credential it delegates to,
-/// or the producer it runs), its tools and its runner. The host is not
-/// consulted, so every source shows whether or not it applies here. An
-/// address that does not parse is left out: acquiring reports it.
+/// A credential's level: what its sources reach, read from its declaration
+/// alone by the walk `inspect deps` and `inspect revdeps` share
+/// ([`credential_reach::reached`]). The host is not consulted, so every
+/// source shows whether or not it applies here.
 async fn credential_node(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
     addr: &Addr,
     spec: &hplugin::provider::TargetSpec,
 ) -> anyhow::Result<NodeInfo> {
-    let def = parse_declaration(spec)?;
-    let parse = |raw: &str| {
-        crate::engine::driver::TargetAddr::parse(raw, &addr.package)
-            .ok()
-            .map(|t| t.r#ref)
-    };
-    let mut deps = Vec::new();
-    for (i, decl) in def.sources.iter().enumerate() {
-        let n = i + 1;
-        for src in decl.alternatives() {
-            for a in src.credentials.iter().filter_map(|raw| parse(raw)) {
-                push_dep(&mut deps, a, Edge::SourceNeeds(n));
-            }
-            if let Some(a) = src.target().and_then(parse) {
-                let delegates = matches!(
-                    Arc::clone(engine).get_spec(rs.clone(), &a).await,
-                    Ok(s) if s.driver == DRIVER_NAME
-                );
-                let edge = if delegates {
-                    Edge::Delegates(n)
-                } else {
-                    Edge::Producer(n)
-                };
-                push_dep(&mut deps, a, edge);
-            }
-            for a in src.tools().iter().filter_map(|raw| parse(raw)) {
-                push_dep(&mut deps, a, Edge::Tool(n));
-            }
-            if let Some(a) = src.runner().and_then(parse) {
-                push_dep(&mut deps, a, Edge::Runner(n));
-            }
-        }
+    let reached = credential_reach::reached(engine, rs, addr, spec).await?;
+    let mut deps = Vec::with_capacity(reached.len());
+    for r in reached {
+        push_dep(&mut deps, r.r#ref.r#ref, Edge::Reach(r.kind, r.source));
     }
     Ok(NodeInfo {
         credential: true,
@@ -860,12 +817,12 @@ mod tests {
         assert_eq!(row_text(&cred, true), "//pkg:tok ↺   credential");
         let tool = Dep {
             addr: addr("cli"),
-            edge: Edge::Tool(2),
+            edge: Edge::Reach(ReachKind::Tool, 2),
         };
         assert_eq!(row_text(&tool, false), "//pkg:cli   tool of source 2");
-        assert!(!Edge::Producer(1).is_credential());
-        assert!(Edge::Delegates(1).is_credential());
-        assert!(Edge::SourceNeeds(1).is_credential());
+        assert!(!Edge::Reach(ReachKind::Producer, 1).is_credential());
+        assert!(Edge::Reach(ReachKind::Delegate, 1).is_credential());
+        assert!(Edge::Reach(ReachKind::Needs, 1).is_credential());
     }
 
     fn s(v: &str) -> hcore::htvalue::Value {
@@ -900,7 +857,7 @@ mod tests {
         let present = map(vec![("env", map(vec![("TOKEN", s("${value}"))]))]);
         let credential = |a: &str, sources: Vec<hcore::htvalue::Value>| Target {
             addr: a.to_string(),
-            driver: DRIVER_NAME.to_string(),
+            driver: hbuiltins::plugincredential::DRIVER_NAME.to_string(),
             raw_config: [
                 ("sources".to_string(), hcore::htvalue::Value::List(sources)),
                 ("present".to_string(), present.clone()),
@@ -973,9 +930,15 @@ mod tests {
         assert_eq!(
             rows(&kube),
             [
-                ("//auth:vault".to_string(), Edge::SourceNeeds(1)),
-                ("//tools:kubectl".to_string(), Edge::Tool(1)),
-                ("//auth:_kube".to_string(), Edge::Producer(2)),
+                ("//auth:vault".to_string(), Edge::Reach(ReachKind::Needs, 1)),
+                (
+                    "//tools:kubectl".to_string(),
+                    Edge::Reach(ReachKind::Tool, 1)
+                ),
+                (
+                    "//auth:_kube".to_string(),
+                    Edge::Reach(ReachKind::Producer, 2)
+                ),
             ]
         );
 
@@ -987,7 +950,10 @@ mod tests {
         let gcp = fetch_node(&engine, &a("//auth:gcp")).await?;
         assert_eq!(
             rows(&gcp),
-            [("//auth:kube".to_string(), Edge::Delegates(1))]
+            [(
+                "//auth:kube".to_string(),
+                Edge::Reach(ReachKind::Delegate, 1)
+            )]
         );
 
         let mut e = Explorer::new(a("//app:use"), consumer);

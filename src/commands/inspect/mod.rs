@@ -10,7 +10,7 @@ mod labels;
 mod outputs;
 mod packages;
 mod path;
-mod revdeps;
+pub(crate) mod revdeps;
 mod spec;
 pub(crate) mod states;
 
@@ -120,20 +120,27 @@ pub enum InspectCommands {
     ///
     /// Resolves the target's def and prints the ref of each declared input,
     /// one per line; a credential the target names is followed by
-    /// `(credential)`. Pass -i/--interactive to browse the dependency tree in
-    /// a TUI, where a credential expands into what its sources reach.
+    /// `(credential)`. A credential declares no inputs: its deps are what its
+    /// sources reach, each followed by how (`(producer of source 2)`), read
+    /// from its declaration without acquiring it. Pass -i/--interactive to
+    /// browse the dependency tree in a TUI, where a credential expands the
+    /// same way.
     ///
     /// Examples:
     ///
     /// `heph inspect deps //cmd/server:bin`
     ///
     /// `heph inspect deps //cmd/server:bin -i`
+    ///
+    /// `heph inspect deps //auth:kube`
     Deps(deps::Args),
     /// Print the targets that depend on a target ("where is this used?")
     ///
     /// The reverse of `deps`: scans the workspace (or `--scope` packages) and
     /// prints every target that declares the given target as a direct input,
-    /// one per line.
+    /// one per line, and every credential one of whose sources reaches it
+    /// (as a needed or delegated credential, a producer, a tool or a runner),
+    /// followed by how.
     ///
     /// Examples:
     ///
