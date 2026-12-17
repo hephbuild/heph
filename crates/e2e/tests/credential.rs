@@ -3808,17 +3808,27 @@ target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
             .flat_map(|f| f.record.diagnostic.hints.iter())
             .map(|h| h.text.as_str())
             .collect();
-        assert!(
-            hints
-                .iter()
-                .any(|h| h.contains("renew the source's own session")),
-            "the lapse's own advice: {hints:?}"
-        );
         assert_eq!(
             hints.contains(&command),
             offered,
             "login {login:?}: {hints:?}"
         );
+        // Offered, the command comes first and the advice after it says
+        // why; not offered, the lapse's whole advice.
+        let advice = hints.iter().position(|h| {
+            h.contains(if offered {
+                "that renews the source's session"
+            } else {
+                "renew the source's own session"
+            })
+        });
+        assert!(advice.is_some(), "the lapse's own advice: {hints:?}");
+        if offered {
+            assert!(
+                hints.iter().position(|h| *h == command) < advice,
+                "the command first: {hints:?}"
+            );
+        }
     }
     Ok(())
 }
