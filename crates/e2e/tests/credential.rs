@@ -3741,6 +3741,78 @@ target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
     Ok(())
 }
 
+/// The reported shape: a producer (a kubeconfig target) whose own credential's
+/// source (a gcloud login) hands back expired material. When that source
+/// declares a sign-in, the failure offers `heph auth login` for the lapsed
+/// credential, the command that renews its session; when it declares none,
+/// it offers no command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lapse_whose_source_signs_in_offers_heph_auth_login() -> anyhow::Result<()> {
+    let command = "run `heph auth login //auth:t`";
+    for (login, offered) in [(r#", login = ["true"]"#, true), ("", false)] {
+        let ws = sandbox_pool_ws(1)?;
+        ws.write_build_file(
+            "auth",
+            &format!(
+                r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"stale\",\"expires\":\"1\"}}'"],
+           fields = {{"token": "token"}}, expires = "expires"{login})],
+       present = {{"env": {{"T": "${{token}}"}}}})
+target(name = "fetch", driver = "bash", cache = False, credentials = ["//auth:t"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"%s\",\"expires_in\":600}}' \"$T\" > cred.json"])
+target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
+       present = {{"env": {{"K": "${{token}}"}}}})
+"#
+            ),
+        );
+        ws.write_build_file(
+            "app",
+            r#"target(name = "c", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:kube"], run = ["printf '%s' \"$K\" > o.txt"])"#,
+        );
+
+        // The recorded failure, as a renderer reads it: `run` flattens it to
+        // its message.
+        let rs = ws.engine.new_state();
+        let addr = heph::htaddr::parse_addr("//app:c")?;
+        let run = tokio::time::timeout(
+            NESTED_DEADLINE,
+            ws.engine.clone().result_addr(
+                rs.clone(),
+                &addr,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            ),
+        )
+        .await
+        .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))?;
+        assert!(
+            run.is_err(),
+            "a producer handed lapsed material must fail its consumer"
+        );
+        let failures = rs.take_failures();
+        let hints: Vec<&str> = failures
+            .iter()
+            .flat_map(|f| f.record.diagnostic.hints.iter())
+            .map(|h| h.text.as_str())
+            .collect();
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.contains("renew the source's own session")),
+            "the lapse's own advice: {hints:?}"
+        );
+        assert_eq!(
+            hints.contains(&command),
+            offered,
+            "login {login:?}: {hints:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Material its source hands back already lapsed fails the run after one
 /// acquisition, typed, naming the credential and the source (acquiring again
 /// hands back the same), and gives back every pool.
