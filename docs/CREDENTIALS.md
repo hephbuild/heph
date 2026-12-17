@@ -1784,6 +1784,19 @@ restores reproducibility, not access control.
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper <presenter>` | hidden. Forwards the calling tool's operation and stdin to the run, and prints the named presenter's answer, in whichever credential-helper protocol that presenter speaks; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
 
+`heph inspect deps <addr>` lists each credential a target names as a row:
+`//auth:aws   (credential)` in the text output, `origin: "credentials"` and
+`hashed: false` in `--json`. In the explorer (`heph inspect deps -i`) the row
+is marked `credential`, and drilling into it lists what its sources reach, read
+from its declaration, building and acquiring nothing: each source's own `credentials`, the credential a target source
+delegates to, the producer target a target source runs (drill into it for its
+deps and the credentials it uses), an `exec` source's `tools` and `runner`,
+and a component source's `tools`, each marked with its source's position in the chain. A row
+already on the trail is marked `↺`, so a loop through credentials ends there.
+`heph inspect revdeps <credential>` lists the targets that name it; a producer
+or a delegated credential is reached through a credential's sources, not its
+inputs, and has no revdeps edge from it.
+
 **A build never signs anyone in.** It fails with the exact command to run, and a
 human runs `heph auth login`, where heph owns the terminal because it is the only
 thing using it. That removes a seam (nothing has to hand a child process the

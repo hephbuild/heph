@@ -686,8 +686,12 @@ them.
 | `origin` | where the target declared the input: the option it is listed in (`deps`, `runtime_deps`, `hash_deps`, `tools`, `scratch`, `credentials`, `runner`) or the reference it came from (`read` for `${read://…}`, `src` for `${src://…}`, `runtime_read` for `${runtime_read://…}`); null when the driver did not say. New values come without notice |
 | `hashed` | whether the input's content reaches the target's cache key: false for a `${runtime_read://…}` reference, whose value is read only when the target runs, and for a credential |
 
-The text output (one ref per line) is unchanged; `origin` and `hashed` are in
-the JSON only.
+The text output is one ref per line, the ref first. A line says in
+parentheses, three spaces after the ref, what the ref does not: `(credential)`
+for a credential the target names (`origin: "credentials"` in the JSON), and
+`(missing: …)` for a ref that does not resolve. A script that takes each
+line's first field still reads every ref. The other origins, and `hashed`, are
+in the JSON only.
 
 A target with a declared dep that does not exist still lists its deps: the
 list holds every ref of the target's own def, with `missing` set on each that

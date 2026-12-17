@@ -119,8 +119,9 @@ pub enum InspectCommands {
     /// Print a target's input dependencies
     ///
     /// Resolves the target's def and prints the ref of each declared input,
-    /// one per line. Pass -i/--interactive to browse the dependency tree in a
-    /// TUI.
+    /// one per line; a credential the target names is followed by
+    /// `(credential)`. Pass -i/--interactive to browse the dependency tree in
+    /// a TUI, where a credential expands into what its sources reach.
     ///
     /// Examples:
     ///
