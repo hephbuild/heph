@@ -228,6 +228,63 @@ async fn absent_generation_is_signed_out_before_store() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `//auth:<name>`'s sign-in as `heph auth status` reads it.
+async fn sign_in_status(
+    ws: &Workspace,
+    name: &str,
+) -> anyhow::Result<Option<heph::engine::credential::CredentialSignInStatus>> {
+    let rs = ws.engine.new_state();
+    let spec = Arc::clone(&ws.engine)
+        .get_spec(Arc::clone(&rs), &addr(name))
+        .await?;
+    let def = parse_for_fetch(&spec)?;
+    let src = def.sources.first().expect("source");
+    ws.engine.sign_in_status(&rs, &addr(name), src).await
+}
+
+/// Accounts sharing session `s1`: each reports its own account and its own
+/// stored role, or none chosen, whichever signed in last; all three name the
+/// same state; signed out, none reports a sign-in.
+#[tokio::test]
+async fn sign_in_status_is_each_credentials_own() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(
+        &control,
+        &[
+            ("a", account("111", &["dev"], "")),
+            ("b", account("222", &["ops"], "")),
+            ("c", account("333", &["dev"], "")),
+        ],
+    );
+    assert!(sign_in_status(&ws, "a").await?.is_none(), "signed out");
+    for name in ["a", "b"] {
+        signed_in(login(&ws, name, PLAIN, &ScriptedTerminal::none()).await?);
+    }
+    next_invocation(&ws);
+    let a = sign_in_status(&ws, "a").await?.expect("a signed-in state");
+    let b = sign_in_status(&ws, "b").await?.expect("a signed-in state");
+    let c = sign_in_status(&ws, "c").await?.expect("a signed-in state");
+    let role = |s: &heph::engine::credential::CredentialSignInStatus| {
+        s.selections
+            .iter()
+            .map(|(id, c)| (id.clone(), c.value.clone(), c.from))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(a.subject, "account 111");
+    assert_eq!(role(&a), [("role".into(), "dev".into(), ChoiceFrom::Only)]);
+    assert!(a.unchosen.is_empty());
+    assert_eq!(b.subject, "account 222");
+    assert_eq!(role(&b), [("role".into(), "ops".into(), ChoiceFrom::Only)]);
+    assert_eq!(c.subject, "account 333");
+    assert!(c.selections.is_empty());
+    assert_eq!(c.unchosen, ["role"]);
+    assert_eq!(a.state_dir, b.state_dir);
+    assert_eq!(a.state_dir, c.state_dir);
+    assert_eq!(a.session.subject, "session s1");
+    assert_eq!(a.session.session_expires, None);
+    Ok(())
+}
+
 /// I-S7: a run reads a state's generation once, whatever number of
 /// credentials and consumers share it.
 #[tokio::test]
@@ -631,6 +688,237 @@ target(name = "d", driver = "auth.credential", ttl = "1h",
         field(&after, "t"),
         "tok-2",
         "the derived credential re-keyed"
+    );
+    Ok(())
+}
+
+/// The store files of `addr`'s entries, by the `addr` each records.
+fn store_files_of(ws: &Workspace, addr: &Addr) -> anyhow::Result<Vec<PathBuf>> {
+    let root = ws.engine.home.join("auth");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&root)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if v.pointer("/addr").and_then(serde_json::Value::as_str) == Some(&addr.format()) {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// `heph auth login --force` removes what was derived under the credential
+/// from disk, not only re-keys it: the file of an entry minted under the old
+/// session is gone, rather than left unreachable until it expires.
+#[tokio::test]
+async fn a_forced_login_removes_derived_entries_from_disk() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    ws.write_build_file(
+        "derived",
+        r#"
+target(name = "d", driver = "auth.credential", ttl = "1h",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"%s\"}' \"$TOKEN_A\""],
+                                 fields = {"t": "t"}, credentials = ["//auth:a"])],
+       present = {"env": {"T": "${t}"}})
+"#,
+    );
+    let d = parse_addr("//derived:d")?;
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    ws.engine
+        .acquire_credential(&ws.engine.new_state(), &d, &Chain::root())
+        .await?;
+    let files = store_files_of(&ws, &d)?;
+    assert_eq!(files.len(), 1, "the derived entry is on disk: {files:?}");
+
+    signed_in(login(&ws, "a", FORCE, &ScriptedTerminal::none()).await?);
+    assert!(
+        files.iter().all(|f| !f.exists()),
+        "the derived entry's file is removed by the forced login"
+    );
+    assert_eq!(store_files_of(&ws, &d)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+/// What brings `heph auth login` to sign `//auth:a` in again, once
+/// a credential derived under it is on disk.
+#[derive(Clone, Copy, Debug)]
+enum SignsInAgain {
+    /// The session was logged out: the source has nothing to read.
+    SignedOut,
+    /// The login fails after its sign-in step.
+    Fails,
+    /// The session hands back material that has already lapsed: the
+    /// re-check finds it and signs in again, re-authenticating.
+    Lapsed,
+}
+
+/// Every way a login other than `--force` signs in again removes what was
+/// derived under the credential from disk, as `--force` does: a plain login
+/// on a signed-out session, and a login that ends without finishing.
+async fn a_plain_login_removes_derived_entries(why: SignsInAgain) -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    ws.write_build_file(
+        "derived",
+        r#"
+target(name = "d", driver = "auth.credential", ttl = "1h",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"%s\"}' \"$TOKEN_A\""],
+                                 fields = {"t": "t"}, credentials = ["//auth:a"])],
+       present = {"env": {"T": "${t}"}})
+"#,
+    );
+    let d = parse_addr("//derived:d")?;
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    ws.engine
+        .acquire_credential(&ws.engine.new_state(), &d, &Chain::root())
+        .await?;
+    let files = store_files_of(&ws, &d)?;
+    assert_eq!(files.len(), 1, "{why:?}: the derived entry is on disk");
+
+    match why {
+        SignsInAgain::SignedOut => {
+            let rs = ws.engine.new_state();
+            ws.engine.logout_sign_in_states(&rs, |_| {}).await?;
+            next_invocation(&ws);
+            signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+        }
+        SignsInAgain::Fails => {
+            control.fail_after_choice.store(true, Ordering::SeqCst);
+            // Re-choosing skips the re-check, which finds the session fine.
+            let rechoose = LoginRequest {
+                reauth: false,
+                rechoose: true,
+            };
+            login(&ws, "a", rechoose, &ScriptedTerminal::tty(&["dev"]))
+                .await
+                .expect_err("fails after the choice");
+        }
+        SignsInAgain::Lapsed => {
+            // `a`'s own entry gone (expired, or swept) while `d`'s is still
+            // on disk: the re-check acquires `a` from its session rather
+            // than being served the entry the first login left.
+            let own = store_files_of(&ws, &addr("a"))?;
+            assert!(!own.is_empty(), "`a`'s entry is on disk");
+            for f in own {
+                std::fs::remove_file(&f)?;
+            }
+            next_invocation(&ws);
+            control.lapsed.store(true, Ordering::SeqCst);
+            signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+            assert_eq!(
+                control.requests.lock().last().map(|r| r.reauth),
+                Some(true),
+                "the lapsed session is signed in to again, re-authenticating"
+            );
+        }
+    }
+    assert!(
+        files.iter().all(|f| !f.exists()),
+        "{why:?}: the derived entry's file is removed by the login"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_after_a_logout_removes_derived_entries_from_disk() -> anyhow::Result<()> {
+    a_plain_login_removes_derived_entries(SignsInAgain::SignedOut).await
+}
+
+#[tokio::test]
+async fn a_failed_login_removes_derived_entries_from_disk() -> anyhow::Result<()> {
+    a_plain_login_removes_derived_entries(SignsInAgain::Fails).await
+}
+
+#[tokio::test]
+async fn a_login_on_a_lapsed_session_removes_derived_entries_from_disk() -> anyhow::Result<()> {
+    a_plain_login_removes_derived_entries(SignsInAgain::Lapsed).await
+}
+
+/// A credential a producer target mints from one account of a shared
+/// session is keyed under that account's key, and so under the session's
+/// generation: logging out another account of the session, and signing that
+/// one in again, leaves nothing the old session minted servable.
+#[tokio::test]
+async fn a_producer_credential_from_a_shared_session_does_not_outlive_it() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(
+        &control,
+        &[
+            ("a", account("111", &["dev"], "")),
+            ("b", account("222", &["dev"], "")),
+        ],
+    );
+    ws.write_build_file(
+        "kube",
+        r#"
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:b"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$TOKEN_B\" > cred.json"])
+target(name = "kcb", driver = "auth.credential", sources = ["//kube:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    let kcb = parse_addr("//kube:kcb")?;
+    for name in ["a", "b"] {
+        signed_in(login(&ws, name, PLAIN, &ScriptedTerminal::none()).await?);
+    }
+    let rs = ws.engine.new_state();
+    let first = ws
+        .engine
+        .acquire_credential(&rs, &kcb, &Chain::root())
+        .await?;
+    let old = field(&acquire(&ws, "b").await?, "token");
+    assert_eq!(field(&first, "token"), format!("kc-{old}"));
+
+    // `heph auth logout //auth:a`: a's material, and the session it signs
+    // in through, which is b's too.
+    next_invocation(&ws);
+    ws.engine.forget_credential(&addr("a"))?;
+    let rs = ws.engine.new_state();
+    let spec = Arc::clone(&ws.engine)
+        .get_spec(Arc::clone(&rs), &addr("a"))
+        .await?;
+    let def = parse_for_fetch(&spec)?;
+    let state = ws
+        .engine
+        .source_sign_in(def.sources.first().expect("source"))?
+        .expect("a sign-in")
+        .state;
+    assert!(ws.engine.logout_sign_in_state(&rs, &state, || {}).await?);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+
+    // b was never forgotten, but the session it signed in through is gone:
+    // what it minted under the old one is not served, b asks for a sign-in.
+    next_invocation(&ws);
+    let e = match ws
+        .engine
+        .acquire_credential(&ws.engine.new_state(), &kcb, &Chain::root())
+        .await
+    {
+        Ok(served) => anyhow::bail!(
+            "the old session's material was served: {}",
+            field(&served, "token")
+        ),
+        Err(e) => e,
+    };
+    assert_eq!(auth_required(&e).addr, addr("b"), "{e:#}");
+
+    signed_in(login(&ws, "b", PLAIN, &ScriptedTerminal::none()).await?);
+    next_invocation(&ws);
+    let rs = ws.engine.new_state();
+    let after = ws
+        .engine
+        .acquire_credential(&rs, &kcb, &Chain::root())
+        .await?;
+    let new = field(&acquire(&ws, "b").await?, "token");
+    assert_ne!(new, old, "the new session mints a new token");
+    assert_eq!(
+        field(&after, "token"),
+        format!("kc-{new}"),
+        "minted again from the new session"
     );
     Ok(())
 }
@@ -1120,6 +1408,56 @@ async fn login_drives_component_source_through_the_seam() -> anyhow::Result<()> 
             Some(HostRefusal::ChoiceUnavailable(_))
         ),
         "{e:#}"
+    );
+    Ok(())
+}
+
+/// `Engine::stored_key`, what `heph auth status` and `explain` read the
+/// store with, is the key acquisition files under: for a source that signs
+/// in itself, the generation folded in. A source naming `credentials`, and a
+/// target source, have none to give without acquiring.
+#[tokio::test]
+async fn stored_key_is_the_key_acquisition_files_under() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    ws.write_build_file(
+        "derived",
+        r#"
+target(name = "d", driver = "auth.credential", ttl = "1h",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"%s\"}' \"$TOKEN_A\""],
+                                 fields = {"t": "t"}, credentials = ["//auth:a"])],
+       present = {"env": {"T": "${t}"}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:a"],
+       present = {"env": {"ALIAS": "${token}"}})
+"#,
+    );
+    let first_source = |addr: Addr| {
+        let ws = &ws;
+        async move {
+            let rs = ws.engine.new_state();
+            let spec = Arc::clone(&ws.engine).get_spec(rs.clone(), &addr).await?;
+            let def = parse_for_fetch(&spec)?;
+            let source = def.sources.first().cloned().expect("a source");
+            ws.engine.stored_key(&rs, &addr, &source).await
+        }
+    };
+
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let got = acquire(&ws, "a").await?;
+    assert_eq!(first_source(addr("a")).await?, Some(got.key.clone()));
+
+    // A new sign-in moves both.
+    signed_in(login(&ws, "a", FORCE, &ScriptedTerminal::none()).await?);
+    next_invocation(&ws);
+    let again = acquire(&ws, "a").await?;
+    assert_ne!(again.key, got.key, "the generation moved the key");
+    assert_eq!(first_source(addr("a")).await?, Some(again.key));
+
+    assert_eq!(first_source(parse_addr("//derived:d")?).await?, None);
+    assert_eq!(
+        first_source(parse_addr("//derived:alias")?).await?,
+        None,
+        "a target source's key folds what acquiring its target yields"
     );
     Ok(())
 }
