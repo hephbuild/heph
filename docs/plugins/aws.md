@@ -224,10 +224,12 @@ acquire allowlist (`PATH`, `TMPDIR`, `LANG`, `LC_ALL`, `TERM`). Only the
 login also gets the display variables (`DISPLAY`, `BROWSER`, …), so the CLI
 can open a browser. An ambient `AWS_PROFILE` or `AWS_REGION` never reaches it.
 
-`heph auth logout` deletes these directories (every session of this user,
-for every checkout). That is the sign-out: heph never runs `aws sso logout`.
-On a shared or reused machine (a self-hosted runner), run it at the end of the
-job.
+`heph auth logout --all` deletes these directories (every session of this
+user, for every checkout); `heph auth logout <addr>` deletes the one its
+credential signs in through, which signs out every account behind that SSO
+session. That is the sign-out: heph never runs `aws sso logout`. On a shared
+or reused machine (a self-hosted runner), run `heph auth logout --all` at the
+end of the job.
 
 #### Proxies and CA bundles
 
@@ -261,8 +263,10 @@ in the environment heph runs in. The `ca_bundle` and proxy settings of
 
 - `credential //auth:aws needs a sign-in (aws.sso_account(from //tools:aws)): not signed in`:
   never signed in on this machine, or logged out. Run `heph auth login //auth:aws`.
-- `…: SSO session ended at <time>`: the session ended and the CLI can no
-  longer refresh it. `heph auth login //auth:aws` signs in again.
+- `…: the SSO access token expired at <time> and cannot be renewed`: the
+  token file holds no refresh token, or its client registration
+  (`registrationExpiresAt`) ended, so the CLI cannot get a new access token.
+  `heph auth login //auth:aws` signs in again.
 - `…: no role chosen for account <id>`: signed in to the session (by another
   account's login), but no role for this one yet. `heph auth login` asks.
 - A build fails running `aws configure export-credentials` for a stored role
@@ -544,10 +548,20 @@ heph auth status                 # one row per credential; non-zero unless all a
 heph auth login //auth:aws       # signs in with a device code, then picks the role
 ```
 
-A build never signs in: with the SSO session ended it fails with
-``credential //auth:aws needs a sign-in (aws.sso_account(from //tools:aws)): SSO session ended at …``
+A build never signs in: with an access token the CLI cannot renew it fails with
+``credential //auth:aws needs a sign-in (aws.sso_account(from //tools:aws)): the SSO access token expired at … and cannot be renewed``
 and the hint ``run `heph auth login //auth:aws` ``. Credentials sharing one
 SSO session sign in once per `heph auth login`.
+
+`heph auth status` reports each `sso_account` credential's own account and
+role (declared, else the role stored for that account, else `no role
+chosen`), and the session its accounts share once, under the table. For the
+session it reports the access token's `expiresAt` as `token expires`, and
+`renewed on use` while the token file holds a refresh token whose client
+registration (`registrationExpiresAt`) has not ended. It never reports when
+the session ends (`session end unknown`, no `session_expires` in `--json`):
+the IAM Identity Center session's end is not in the token file, and
+`registrationExpiresAt` is the CLI's client registration, not the session.
 
 On Actions, the job needs the token permission, and the role's trust policy
 must accept GitHub's issuer (`token.actions.githubusercontent.com`) with
