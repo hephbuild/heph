@@ -5649,6 +5649,53 @@ pub fn source_config_key_for_tests(source: &SourceDecl, root: &Path) -> anyhow::
     source_config_key(source, root)
 }
 
+impl Engine {
+    /// The store key a run's acquisition of `addr` through `source`, with
+    /// nothing up the chain (a credential a target names), files its
+    /// material under: for `heph auth status` and `explain`, which read the
+    /// store and run nothing.
+    ///
+    /// Computed by what acquisition keys with ([`source_config_key`],
+    /// `resolution_key`), so it moves when they do. `Ok(None)` when the key
+    /// is known only by acquiring:
+    /// - a source naming `credentials`: its key folds in each one's, which
+    ///   moves with what acquiring it yields (a parent's environment digest,
+    ///   D22);
+    /// - a target source, a delegation or a producer: what its material is
+    ///   derived under is known once the target is read or run.
+    ///
+    /// Material a source derived from host environment values (D22) is never
+    /// stored, so this key finds nothing for it, as a run's store lookup
+    /// does not.
+    pub fn stored_key(&self, addr: &Addr, source: &SourceDecl) -> anyhow::Result<Option<String>> {
+        if !source.credentials.is_empty() || source.target().is_some() {
+            return Ok(None);
+        }
+        // A root acquisition's chain holds no keys: no parents.
+        Ok(Some(crate::engine::credential_store::resolution_key(
+            &addr.format(),
+            &source_config_key(source, &self.cfg.root)
+                .with_context(|| format!("credential {addr} via {}", source.label()))?,
+            &[],
+        )))
+    }
+
+    /// The store entry a run acquiring `addr` through `source` would be
+    /// handed instead of running it, looked up as a run looks it up; `None`
+    /// when there is none, or its key is known only by acquiring
+    /// ([`stored_key`](Self::stored_key)).
+    pub fn stored_hit(
+        &self,
+        addr: &Addr,
+        source: &SourceDecl,
+    ) -> anyhow::Result<Option<crate::engine::credential_store::Hit>> {
+        let Some(key) = self.stored_key(addr, source)? else {
+            return Ok(None);
+        };
+        Ok(StoreHit::Usable.get(&self.credential_store(), &key, self.wall_clock.now()))
+    }
+}
+
 /// Where a run's presented credential files go: beside the workspace directory,
 /// never inside it. See the module docs — output collection walks the workspace
 /// directory and packs every regular file it finds.
