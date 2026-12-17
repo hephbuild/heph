@@ -21,9 +21,13 @@
 //! The cause travels typed in [`CredentialLapsed`], never read back from its
 //! text.
 
-use super::{HeldCredential, HeldCredentials};
+use super::{HeldCredential, HeldCredentials, ResolvedCredential};
+use crate::engine::Engine;
+use crate::engine::request_state::RequestState;
 use hcore::diagnostic::{Hint, HintKind};
 use hmodel::htaddr::Addr;
+use hplugin::diagnostic::{Boundary, StageContext as _};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// Acquisitions before a run whose material keeps being outlived by its wait
@@ -238,6 +242,63 @@ impl LapseWatch {
             };
         };
         LapseVerdict::Failed(Box::new(h.lapse(consumer, now, cause)))
+    }
+}
+
+impl Engine {
+    /// Acquire `resolved` for `consumer`, then take what `wait` takes before
+    /// the run can start (its execute lock and admission; nothing, for an
+    /// invocation), and check the material once that is in hand
+    /// ([`LapseWatch`]). Material the wait outlived is acquired again, with
+    /// what `wait` took handed back first: acquiring can build a producer
+    /// that needs it.
+    ///
+    /// An acquisition's failure carries the [`Boundary::Credentials`] stage
+    /// of `consumer`, and a failure of `wait` is returned as it is. A lapse
+    /// that fails the run is the inner `Err`, typed and unframed: a caller
+    /// frames it as its place in the chain wants. A producer's run is
+    /// already named by the frame its consumer's acquisition adds over it,
+    /// so a stage naming it again would only repeat the address.
+    ///
+    /// `wait` is a closure returning a `Send` future rather than an async
+    /// closure: the callers sit under `async_recursion`, whose `Send` bound
+    /// an async closure's future does not prove.
+    pub(crate) async fn acquire_usable<T, F, Fut>(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        resolved: Vec<ResolvedCredential>,
+        mut wait: F,
+    ) -> anyhow::Result<Result<(HeldCredentials, T), Box<CredentialLapsed>>>
+    where
+        F: FnMut() -> Fut + Send,
+        Fut: std::future::Future<Output = anyhow::Result<T>> + Send,
+        T: Send,
+    {
+        let mut resolved = resolved;
+        let mut watch = LapseWatch::default();
+        loop {
+            hcore::hmemoizer::set_phase("execute:credential_acquire");
+            let credentials = self
+                .acquire_credentials(rs, consumer, resolved)
+                .await
+                .stage(Boundary::Credentials, consumer)?;
+            let held = wait().await?;
+            // The engine's wall clock, which the cell and the store age
+            // material by: one clock decides whether material is still good.
+            let lapsed = match watch.check(consumer, &credentials, self.wall_clock.now()) {
+                LapseVerdict::Usable => return Ok(Ok((credentials, held))),
+                LapseVerdict::Failed(e) => return Ok(Err(e)),
+                LapseVerdict::AcquireAgain { credential } => credential,
+            };
+            tracing::debug!(
+                addr = %consumer,
+                credential = %lapsed,
+                "credential material lapsed while the run waited to start; acquiring it again"
+            );
+            drop(held);
+            resolved = credentials.into_resolved();
+        }
     }
 }
 

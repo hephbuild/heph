@@ -1131,76 +1131,62 @@ impl Engine {
         def: &LinkedTargetDef,
         resolved: Vec<crate::engine::ResolvedCredential>,
     ) -> anyhow::Result<Admitted> {
-        use crate::engine::credential::{LapseVerdict, LapseWatch};
         let elapsed_ms = |since: std::time::Instant| {
             u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
         };
-        let mut resolved = resolved;
-        let mut watch = LapseWatch::default();
-        loop {
-            hcore::hmemoizer::set_phase("execute:credential_acquire");
-            let credentials = self
-                .acquire_credentials(rs, addr, resolved)
-                .await
-                .stage(Boundary::Credentials, addr)?;
+        let admitted = self
+            .acquire_usable(rs, addr, resolved, move || async move {
+                // One run of this target at a time, in any process: its
+                // sandbox is per addr. After deps and credentials (holding it
+                // across a build could deadlock with a forced rebuild of that
+                // build). Returned to the caller, which holds it until the
+                // outputs are cached. See `ResultLock::lock_execute`.
+                hcore::hmemoizer::set_phase("execute:execute_lock");
+                let execute_guard = self
+                    .acquire_with_notice(
+                        rs,
+                        addr,
+                        None,
+                        self.result_lock().lock_execute(addr, rs.ctoken()),
+                    )
+                    .await?;
 
-            // One run of this target at a time, in any process: its sandbox
-            // is per addr. After deps and credentials (holding it across a
-            // build could deadlock with a forced rebuild of that build).
-            // Returned to the caller, which holds it until the outputs are
-            // cached. See `ResultLock::lock_execute`.
-            hcore::hmemoizer::set_phase("execute:execute_lock");
-            let execute_guard = self
-                .acquire_with_notice(
-                    rs,
-                    addr,
-                    None,
-                    self.result_lock().lock_execute(addr, rs.ctoken()),
-                )
-                .await?;
-
-            // Admission AFTER dep resolution so nothing is reserved while
-            // waiting for deps — prevents the classic diamond deadlock where
-            // mid-nodes hold capacity while waiting for a leaf that also needs
-            // some.
-            hcore::hmemoizer::set_phase("execute:semaphore_acquire");
-            let admit_started = std::time::Instant::now();
-            let mut reservation = self
-                .admit(rs, addr, &def.target.demand, driver.managed)
-                .await?;
-            // On `ExecuteStart`, so a wait under the notice threshold (which
-            // announces nothing) is still answerable from the stream.
-            let queued_ms = elapsed_ms(admit_started);
-            // The sandbox slot outlives the run: it rides in the sandbox's
-            // teardown into its removal. Split off before anything reads the
-            // grant, so it is never part of the allotment or `reserved`.
-            let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
-
-            // The engine's wall clock, which the cell and the store age
-            // material by: one clock decides whether material is still good.
-            let lapsed = match watch.check(addr, &credentials, self.wall_clock.now()) {
-                LapseVerdict::Usable => {
-                    return Ok(Admitted {
-                        credentials,
-                        execute_guard,
-                        reservation,
-                        sandbox_slot,
-                        queued_ms,
-                    });
-                }
-                LapseVerdict::Failed(e) => return Err(anyhow::Error::new(*e)),
-                LapseVerdict::AcquireAgain { credential } => credential,
-            };
-            tracing::debug!(
-                addr = %addr,
-                credential = %lapsed,
-                "credential material lapsed while the run waited to start; acquiring it again"
-            );
-            drop(reservation);
-            drop(sandbox_slot);
-            drop(execute_guard);
-            resolved = credentials.into_resolved();
-        }
+                // Admission AFTER dep resolution so nothing is reserved while
+                // waiting for deps — prevents the classic diamond deadlock
+                // where mid-nodes hold capacity while waiting for a leaf that
+                // also needs some.
+                hcore::hmemoizer::set_phase("execute:semaphore_acquire");
+                let admit_started = std::time::Instant::now();
+                let mut reservation = self
+                    .admit(rs, addr, &def.target.demand, driver.managed)
+                    .await?;
+                // On `ExecuteStart`, so a wait under the notice threshold
+                // (which announces nothing) is still answerable from the
+                // stream.
+                let queued_ms = elapsed_ms(admit_started);
+                // The sandbox slot outlives the run: it rides in the
+                // sandbox's teardown into its removal. Split off before
+                // anything reads the grant, so it is never part of the
+                // allotment or `reserved`.
+                let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
+                anyhow::Ok(Slots {
+                    reservation,
+                    sandbox_slot,
+                    execute_guard,
+                    queued_ms,
+                })
+            })
+            .await?;
+        // No stage over a lapse: a producer's run is named by the frame its
+        // consumer's acquisition adds over this failure.
+        let (credentials, slots) = admitted.map_err(|e| anyhow::Error::new(*e))?;
+        Ok(Admitted {
+            credentials,
+            execute_guard: slots.execute_guard,
+            reservation: slots.reservation,
+            sandbox_slot: slots.sandbox_slot,
+            queued_ms: slots.queued_ms,
+        })
     }
 
     /// Own the teardown of the sandbox `dir` just claimed as `generation`,
@@ -1416,6 +1402,16 @@ struct Admitted {
     /// makes no sandbox.
     sandbox_slot: Option<crate::engine::resource_pool::Reservation>,
     /// How long admission took, the wait for a sandbox slot included.
+    queued_ms: u64,
+}
+
+/// What [`Engine::admit_with_credentials`] takes after the material: given
+/// back in this field order when the material lapsed while it waited (the
+/// grant, the sandbox slot, then the execute lock).
+struct Slots {
+    reservation: crate::engine::resource_pool::Reservation,
+    sandbox_slot: Option<crate::engine::resource_pool::Reservation>,
+    execute_guard: crate::engine::result_lock::ExecuteGuard,
     queued_ms: u64,
 }
 
