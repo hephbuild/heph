@@ -21,9 +21,13 @@
 //! The cause travels typed in [`CredentialLapsed`], never read back from its
 //! text.
 
-use super::{HeldCredential, HeldCredentials};
+use super::{HeldCredential, HeldCredentials, ResolvedCredential};
+use crate::engine::Engine;
+use crate::engine::request_state::RequestState;
 use hcore::diagnostic::{Hint, HintKind};
 use hmodel::htaddr::Addr;
+use hplugin::diagnostic::{Boundary, StageContext as _};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// Acquisitions before a run whose material keeps being outlived by its wait
@@ -238,6 +242,101 @@ impl LapseWatch {
             };
         };
         LapseVerdict::Failed(Box::new(h.lapse(consumer, now, cause)))
+    }
+}
+
+impl Engine {
+    /// Acquire `resolved` for `consumer`, then take what `wait` takes before
+    /// the run can start (its execute lock and admission; nothing, for an
+    /// invocation), and check the material once that is in hand
+    /// ([`LapseWatch`]). Material the wait outlived is refreshed in place,
+    /// keeping what `wait` took ([`Engine::refresh_lapsed`]); only material
+    /// that cannot be refreshed in place is acquired again, with what `wait`
+    /// took handed back first: acquiring can build a producer that needs it.
+    ///
+    /// An acquisition's failure carries the [`Boundary::Credentials`] stage
+    /// of `consumer`, and a failure of `wait` is returned as it is. A lapse
+    /// that fails the run is the inner `Err`, typed and unframed: a caller
+    /// frames it as its place in the chain wants. A producer's run is
+    /// already named by the frame its consumer's acquisition adds over it,
+    /// so a stage naming it again would only repeat the address.
+    ///
+    /// `wait` is a closure returning a `Send` future rather than an async
+    /// closure: the callers sit under `async_recursion`, whose `Send` bound
+    /// an async closure's future does not prove.
+    pub(crate) async fn acquire_usable<T, F, Fut>(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        resolved: Vec<ResolvedCredential>,
+        mut wait: F,
+    ) -> anyhow::Result<Result<(HeldCredentials, T), Box<CredentialLapsed>>>
+    where
+        F: FnMut() -> Fut + Send,
+        Fut: std::future::Future<Output = anyhow::Result<T>> + Send,
+        T: Send,
+    {
+        let mut resolved = resolved;
+        let mut watch = LapseWatch::default();
+        loop {
+            hcore::hmemoizer::set_phase("execute:credential_acquire");
+            let credentials = self
+                .acquire_credentials(rs, consumer, resolved)
+                .await
+                .stage(Boundary::Credentials, consumer)?;
+            let held = wait().await?;
+            let mut credentials = credentials;
+            loop {
+                // The engine's wall clock, which the cell and the store age
+                // material by: one clock decides whether material is still
+                // good. Each check after a refresh is a round of its own.
+                let lapsed = match watch.check(consumer, &credentials, self.wall_clock.now()) {
+                    LapseVerdict::Usable => return Ok(Ok((credentials, held))),
+                    LapseVerdict::Failed(e) => return Ok(Err(e)),
+                    LapseVerdict::AcquireAgain { credential } => credential,
+                };
+                tracing::debug!(
+                    addr = %consumer,
+                    credential = %lapsed,
+                    "credential material lapsed while the run waited to start; refreshing it \
+                     in place"
+                );
+                // In place, keeping what `wait` took (D-W17): a refresh walks
+                // nothing and builds nothing, so nothing it waits on waits
+                // for what is held here. Only a refresh that cannot run in
+                // place hands it all back; any other error is the source's,
+                // and the run fails rather than running a failing command a
+                // second time.
+                hcore::hmemoizer::set_phase("execute:credential_refresh");
+                match self.refresh_lapsed(rs, consumer, &mut credentials).await {
+                    // A refresh is an acquisition: the next check counts it
+                    // as a round.
+                    Ok(()) => {}
+                    // A3: a refresh that gave up on another process's lock
+                    // at `W` (D33) is handled as one that cannot run in
+                    // place. The flight it detached from runs on; this run
+                    // hands its slots back rather than hold them behind a
+                    // sign-in in another terminal.
+                    Err(e)
+                        if hcore::hmemoizer::find::<super::RefreshCannot>(&e).is_some()
+                            || hcore::hmemoizer::find::<super::CredentialLockBusy>(&e)
+                                .is_some() =>
+                    {
+                        tracing::debug!(
+                            addr = %consumer,
+                            credential = %lapsed,
+                            error = %e,
+                            "credential cannot be refreshed in place now; acquiring it again \
+                             with everything handed back"
+                        );
+                        break;
+                    }
+                    Err(e) => return Err(e).stage(Boundary::Credentials, consumer),
+                }
+            }
+            drop(held);
+            resolved = credentials.into_resolved();
+        }
     }
 }
 

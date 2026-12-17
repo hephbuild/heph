@@ -1174,135 +1174,77 @@ impl Engine {
         resolved: Vec<crate::engine::ResolvedCredential>,
         scratch: RunScratch<'_>,
     ) -> anyhow::Result<Admitted> {
-        use crate::engine::credential::{LapseVerdict, LapseWatch};
         let elapsed_ms = |since: std::time::Instant| {
             u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
         };
-        let mut resolved = resolved;
-        let mut watch = LapseWatch::default();
-        loop {
-            hcore::hmemoizer::set_phase("execute:credential_acquire");
-            let credentials = self
-                .acquire_credentials(rs, addr, resolved)
-                .await
-                .stage(Boundary::Credentials, addr)?;
+        let admitted = self
+            .acquire_usable(rs, addr, resolved, move || async move {
+                // Scratch slots, after the credentials and before the worker
+                // permit — see `acquire_scratch` for why the permit side is
+                // load-bearing. After the credentials, because a credential's
+                // producer may declare the same slot: acquiring it while holding
+                // the slot would wait on itself, at any `-j`.
+                //
+                // The guards ride to the end of the run in `Admitted`.
+                hcore::hmemoizer::set_phase("execute:scratch_acquire");
+                let (scratch_mounts, scratch_guards) = self
+                    .acquire_scratch(rs, addr, scratch.resolved, scratch.no_scratch)
+                    .await
+                    .stage(Boundary::AcquireScratch, addr)?;
 
-            // Scratch slots, after the credentials and before the worker
-            // permit — see `acquire_scratch` for why the permit side is
-            // load-bearing. After the credentials, because a credential's
-            // producer may declare the same slot: acquiring it while holding
-            // the slot would wait on itself, at any `-j`.
-            //
-            // The guards ride to the end of the run in `Admitted`.
-            hcore::hmemoizer::set_phase("execute:scratch_acquire");
-            let (scratch_mounts, scratch_guards) = self
-                .acquire_scratch(rs, addr, scratch.resolved, scratch.no_scratch)
-                .await
-                .stage(Boundary::AcquireScratch, addr)?;
+                // One run of this target at a time, in any process: its sandbox
+                // is per addr. After deps and credentials (holding it across a
+                // build could deadlock with a forced rebuild of that build).
+                // Returned to the caller, which holds it until the outputs are
+                // cached. See `ResultLock::lock_execute`.
+                hcore::hmemoizer::set_phase("execute:execute_lock");
+                let execute_guard = self
+                    .acquire_with_notice(
+                        rs,
+                        addr,
+                        None,
+                        self.result_lock().lock_execute(addr, rs.ctoken()),
+                    )
+                    .await?;
 
-            // One run of this target at a time, in any process: its sandbox
-            // is per addr. After deps and credentials (holding it across a
-            // build could deadlock with a forced rebuild of that build).
-            // Returned to the caller, which holds it until the outputs are
-            // cached. See `ResultLock::lock_execute`.
-            hcore::hmemoizer::set_phase("execute:execute_lock");
-            let execute_guard = self
-                .acquire_with_notice(
-                    rs,
-                    addr,
-                    None,
-                    self.result_lock().lock_execute(addr, rs.ctoken()),
-                )
-                .await?;
-
-            // Admission AFTER dep resolution so nothing is reserved while
-            // waiting for deps — prevents the classic diamond deadlock where
-            // mid-nodes hold capacity while waiting for a leaf that also needs
-            // some.
-            hcore::hmemoizer::set_phase("execute:semaphore_acquire");
-            let admit_started = std::time::Instant::now();
-            let mut reservation = self
-                .admit(rs, addr, &def.target.demand, driver.managed)
-                .await?;
-            // On `ExecuteStart`, so a wait under the notice threshold (which
-            // announces nothing) is still answerable from the stream.
-            let queued_ms = elapsed_ms(admit_started);
-            // The sandbox slot outlives the run: it rides in the sandbox's
-            // teardown into its removal. Split off before anything reads the
-            // grant, so it is never part of the allotment or `reserved`.
-            let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
-
-            let mut credentials = credentials;
-            loop {
-                // The engine's wall clock, which the cell and the store age
-                // material by: one clock decides whether material is still
-                // good. Each check after a refresh is a round of its own.
-                let lapsed = match watch.check(addr, &credentials, self.wall_clock.now()) {
-                    LapseVerdict::Usable => {
-                        return Ok(Admitted {
-                            credentials,
-                            scratch_mounts,
-                            scratch_guards,
-                            execute_guard,
-                            reservation,
-                            sandbox_slot,
-                            queued_ms,
-                        });
-                    }
-                    LapseVerdict::Failed(e) => return Err(anyhow::Error::new(*e)),
-                    LapseVerdict::AcquireAgain { credential } => credential,
-                };
-                tracing::debug!(
-                    addr = %addr,
-                    credential = %lapsed,
-                    "credential material lapsed while the run waited to start; refreshing it \
-                     in place"
-                );
-                // In place, keeping the slots, the execute lock and the
-                // admission (D-W17): a refresh walks nothing and builds
-                // nothing, so nothing it waits on waits for what is held
-                // here. Only a refresh that cannot run in place hands it all
-                // back; any other error is the source's, and the run fails
-                // rather than running a failing command a second time.
-                hcore::hmemoizer::set_phase("execute:credential_refresh");
-                match self.refresh_lapsed(rs, addr, &mut credentials).await {
-                    // A refresh is an acquisition: the next check counts it
-                    // as a round.
-                    Ok(()) => {}
-                    // A3: a refresh that gave up on another process's lock
-                    // at `W` (D33) is handled as one that cannot run in
-                    // place. The flight it detached from runs on; this run
-                    // hands its slots back rather than hold them behind a
-                    // sign-in in another terminal.
-                    Err(e)
-                        if hcore::hmemoizer::find::<crate::engine::credential::RefreshCannot>(
-                            &e,
-                        )
-                        .is_some()
-                            || hcore::hmemoizer::find::<
-                                crate::engine::credential::CredentialLockBusy,
-                            >(&e)
-                            .is_some() =>
-                    {
-                        tracing::debug!(
-                            addr = %addr,
-                            credential = %lapsed,
-                            error = %e,
-                            "credential cannot be refreshed in place now; acquiring it again \
-                             with everything handed back"
-                        );
-                        break;
-                    }
-                    Err(e) => return Err(e).stage(Boundary::Credentials, addr),
-                }
-            }
-            drop(reservation);
-            drop(sandbox_slot);
-            drop(execute_guard);
-            drop(scratch_guards);
-            drop(scratch_mounts);
-            resolved = credentials.into_resolved();
-        }
+                // Admission AFTER dep resolution so nothing is reserved while
+                // waiting for deps — prevents the classic diamond deadlock where
+                // mid-nodes hold capacity while waiting for a leaf that also needs
+                // some.
+                hcore::hmemoizer::set_phase("execute:semaphore_acquire");
+                let admit_started = std::time::Instant::now();
+                let mut reservation = self
+                    .admit(rs, addr, &def.target.demand, driver.managed)
+                    .await?;
+                // On `ExecuteStart`, so a wait under the notice threshold (which
+                // announces nothing) is still answerable from the stream.
+                let queued_ms = elapsed_ms(admit_started);
+                // The sandbox slot outlives the run: it rides in the sandbox's
+                // teardown into its removal. Split off before anything reads the
+                // grant, so it is never part of the allotment or `reserved`.
+                let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
+                anyhow::Ok(Slots {
+                    reservation,
+                    sandbox_slot,
+                    execute_guard,
+                    scratch_guards,
+                    scratch_mounts,
+                    queued_ms,
+                })
+            })
+            .await?;
+        // No stage over a lapse: a producer's run is named by the frame its
+        // consumer's acquisition adds over this failure.
+        let (credentials, slots) = admitted.map_err(|e| anyhow::Error::new(*e))?;
+        Ok(Admitted {
+            credentials,
+            scratch_mounts: slots.scratch_mounts,
+            scratch_guards: slots.scratch_guards,
+            execute_guard: slots.execute_guard,
+            reservation: slots.reservation,
+            sandbox_slot: slots.sandbox_slot,
+            queued_ms: slots.queued_ms,
+        })
     }
 
     /// Own the teardown of the sandbox `dir` just claimed as `generation`,
@@ -1530,6 +1472,19 @@ struct Admitted {
     /// makes no sandbox.
     sandbox_slot: Option<crate::engine::resource_pool::Reservation>,
     /// How long admission took, the wait for a sandbox slot included.
+    queued_ms: u64,
+}
+
+/// What [`Engine::admit_with_credentials`] takes after the material: given
+/// back in this field order when the material lapsed while it waited and
+/// cannot be refreshed in place (the grant, the sandbox slot, the execute
+/// lock, then the scratch slots).
+struct Slots {
+    reservation: crate::engine::resource_pool::Reservation,
+    sandbox_slot: Option<crate::engine::resource_pool::Reservation>,
+    execute_guard: crate::engine::result_lock::ExecuteGuard,
+    scratch_guards: Vec<crate::engine::scratch::ScratchGuard>,
+    scratch_mounts: Vec<crate::engine::driver::ScratchMount>,
     queued_ms: u64,
 }
 

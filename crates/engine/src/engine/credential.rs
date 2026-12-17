@@ -74,7 +74,6 @@ pub use crate::engine::credential_store::{CredentialStore, Material};
 #[path = "credential_lapse.rs"]
 mod lapse;
 pub use lapse::{CredentialLapsed, LapseCause};
-pub(crate) use lapse::{LapseVerdict, LapseWatch};
 
 /// A reference resolved against its declaration.
 #[derive(Debug, Clone)]
