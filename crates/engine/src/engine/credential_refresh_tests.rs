@@ -41,6 +41,7 @@ fn env_def() -> CredentialDef {
         }],
         present: None,
         ttl: None,
+        persist: true,
     }
 }
 
@@ -60,6 +61,7 @@ fn login_def() -> CredentialDef {
         }],
         present: None,
         ttl: None,
+        persist: true,
     }
 }
 
@@ -85,6 +87,7 @@ fn token(clock: &Clock, value: &str, life: Duration) -> Material {
 fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acquired {
     Acquired {
         env_derived: false,
+        memory_only: false,
         material,
         source: "env(X)".to_string(),
         source_index: 0,

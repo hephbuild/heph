@@ -406,6 +406,7 @@ async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Resu
     // What the run holds: the timer's material, under its key.
     let held = Acquired {
         env_derived: false,
+        memory_only: false,
         material: hplugin::credential::Material {
             fields: [("token".to_string(), "t2".to_string())].into(),
             expires_at: Some(exp),

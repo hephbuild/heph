@@ -487,6 +487,7 @@ mod tests {
                 sources: vec![source(None), source(Some(HINT))],
                 present: None,
                 ttl: None,
+                persist: true,
             },
             deferred: vec![],
         }
@@ -501,6 +502,7 @@ mod tests {
     fn held(started: u64, got: u64, expires: u64) -> HeldCredentials {
         let acquired = Acquired {
             env_derived: false,
+            memory_only: false,
             material: Material {
                 fields: [("token".to_string(), "t".to_string())].into(),
                 expires_at: Some(expires),

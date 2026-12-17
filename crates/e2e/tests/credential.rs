@@ -3133,6 +3133,182 @@ target(name = "t", driver = "auth.credential",
     Ok(())
 }
 
+/// Every file under the credential store whose bytes contain `needle`.
+fn store_files_holding(ws: &Workspace, needle: &str) -> Vec<std::path::PathBuf> {
+    walkdir(&ws.engine.home.join("auth"))
+        .into_iter()
+        .filter(|f| {
+            std::fs::read(f)
+                .is_ok_and(|body| body.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        })
+        .collect()
+}
+
+/// `persist = False` keeps material in the acquiring process only: nothing
+/// of it reaches the disk tier, the process reuses it, and the next process
+/// acquires it again. A default credential beside it is still written, so
+/// the store exists and the absence means something.
+#[tokio::test]
+async fn a_persist_false_credential_stays_off_disk_and_each_process_acquires_it()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let (mem_runs, disk_runs) = (ws.dir.path().join("mem"), ws.dir.path().join("disk"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{disk}
+target(name = "mem", driver = "auth.credential", persist = False,
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> {m}; printf '{{\"token\":\"memsecret\",\"expires_in\":3600}}'"],
+           fields = {{"token": "token"}}, expires = "expires_in")],
+       present = {{"env": {{"MEM": "${{token}}"}}}})
+"#,
+            disk = counting_credential("disk", &disk_runs, "disksecret", "DISK"),
+            m = mem_runs.display(),
+        ),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            field_of(&acquire_on(&ws.engine, "//auth:mem").await?, "token"),
+            "memsecret"
+        );
+        acquire_on(&ws.engine, "//auth:disk").await?;
+    }
+    assert_eq!(
+        [acquisitions(&mem_runs), acquisitions(&disk_runs)],
+        [1, 1],
+        "the process tier serves both"
+    );
+    assert_eq!(
+        store_keys_of(&ws, "//auth:disk")?.len(),
+        1,
+        "the default persists"
+    );
+    assert!(store_keys_of(&ws, "//auth:mem")?.is_empty());
+    assert!(store_files_holding(&ws, "memsecret").is_empty());
+
+    let next = ws.reopen()?;
+    let got = acquire_on(&next, "//auth:mem").await?;
+    assert!(!got.from_disk && got.memory_only);
+    acquire_on(&next, "//auth:disk").await?;
+    assert_eq!(
+        [acquisitions(&mem_runs), acquisitions(&disk_runs)],
+        [2, 1],
+        "the next process acquires the memory-only credential again, and reads the other \
+         from disk"
+    );
+    assert!(store_files_holding(&ws, "memsecret").is_empty());
+    Ok(())
+}
+
+/// What is derived from a `persist = False` credential is not written
+/// either: a delegation to it, a producer whose closure uses it, and a
+/// source naming it in `credentials`, each persisted by default. The next
+/// process acquires each again, from the root's next token.
+#[tokio::test]
+async fn what_is_derived_from_a_persist_false_credential_stays_off_disk() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let (root_runs, disk_runs) = (ws.dir.path().join("root"), ws.dir.path().join("disk"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{disk}
+target(name = "root", driver = "auth.credential", persist = False,
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{r}'; printf '{{\"token\":\"rootsecret%s\"}}' \"$(($(wc -l < '{r}')))\""],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"ROOT": "${{token}}"}}}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:root"],
+       present = {{"env": {{"ALIAS": "${{token}}"}}}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:root"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$ROOT\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+target(name = "child", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"child-%s\"}}' \"$ROOT\""],
+           fields = {{"token": "token"}}, credentials = ["//auth:root"])],
+       ttl = "10m",
+       present = {{"env": {{"CHILD": "${{token}}"}}}})
+"#,
+            disk = counting_credential("disk", &disk_runs, "disksecret", "DISK"),
+            r = root_runs.display(),
+        ),
+    );
+    let derived = ["//auth:root", "//auth:alias", "//auth:kc", "//auth:child"];
+    let tokens = async |engine: &Arc<heph::engine::Engine>| -> anyhow::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for addr in derived {
+            let got = acquire_on(engine, addr).await?;
+            assert!(got.memory_only && !got.from_disk, "{addr}");
+            out.push(field_of(&got, "token"));
+        }
+        Ok(out)
+    };
+    assert_eq!(
+        tokens(&ws.engine).await?,
+        [
+            "rootsecret1",
+            "rootsecret1",
+            "kc-rootsecret1",
+            "child-rootsecret1"
+        ]
+    );
+    acquire_on(&ws.engine, "//auth:disk").await?;
+    assert_eq!(
+        store_keys_of(&ws, "//auth:disk")?.len(),
+        1,
+        "the default persists"
+    );
+    for addr in derived {
+        assert!(store_keys_of(&ws, addr)?.is_empty(), "{addr} is on disk");
+    }
+    assert!(store_files_holding(&ws, "rootsecret1").is_empty());
+
+    let next = ws.reopen()?;
+    assert_eq!(
+        tokens(&next).await?,
+        [
+            "rootsecret2",
+            "rootsecret2",
+            "kc-rootsecret2",
+            "child-rootsecret2"
+        ],
+        "each is acquired again from the root's next token"
+    );
+    assert!(store_files_holding(&ws, "rootsecret").is_empty());
+    Ok(())
+}
+
+/// An entry written before the credential declared `persist = False` is not
+/// served after: the option is not in the key, so the store is not read.
+#[tokio::test]
+async fn persist_false_ignores_an_entry_written_before_it() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let runs = ws.dir.path().join("runs");
+    let build = |persist: &str| {
+        format!(
+            r#"target(name = "t", driver = "auth.credential", persist = {persist},
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> {c}; printf '{{\"token\":\"v\",\"expires_in\":3600}}'"],
+           fields = {{"token": "token"}}, expires = "expires_in")],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            c = runs.display()
+        )
+    };
+    ws.write_build_file("auth", &build("True"));
+    acquire_on(&ws.engine, "//auth:t").await?;
+    assert_eq!(store_keys_of(&ws, "//auth:t")?.len(), 1);
+
+    ws.write_build_file("auth", &build("False"));
+    let next = ws.reopen()?;
+    assert!(!acquire_on(&next, "//auth:t").await?.from_disk);
+    assert_eq!(acquisitions(&runs), 2, "the old entry is not served");
+    Ok(())
+}
+
 /// Forgetting a credential (`heph auth logout <addr>`, `login --force`)
 /// drops what was derived under it too, in both tiers: a kubeconfig a
 /// producer target minted with `gcp`'s token, and a credential whose source

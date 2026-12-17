@@ -74,6 +74,7 @@ fn def() -> CredentialDef {
         }],
         present: None,
         ttl: None,
+        persist: true,
     }
 }
 
@@ -87,6 +88,7 @@ fn now_secs() -> u64 {
 fn acquired(material: Material) -> Acquired {
     Acquired {
         env_derived: false,
+        memory_only: false,
         material,
         source: "exec(test)".to_string(),
         source_index: 0,

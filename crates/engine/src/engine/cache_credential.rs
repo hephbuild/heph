@@ -1698,12 +1698,7 @@ impl Engine {
         let def = crate::engine::credential::parse_for_fetch(&spec).ok()?;
         def.sources.get(acquired.source_index)?;
         // A cache credential is acquired under the root chain (above).
-        Some(Refresher::new(
-            self,
-            def,
-            acquired.source_index,
-            &Chain::root(),
-        ))
+        Some(Refresher::new(self, def, acquired, &Chain::root()))
     }
 }
 
@@ -2438,6 +2433,7 @@ mod tests {
         let home = hcore::fsutil::tempdir().expect("home");
         let lapsed = Acquired {
             env_derived: false,
+            memory_only: false,
             material: Material {
                 expires_at: Some(1),
                 ..material(&[("token", "T")])
@@ -2567,6 +2563,7 @@ mod tests {
             let cell = set.credential_cells().next().expect("a credential cell");
             let acquired = Acquired {
                 env_derived: false,
+                memory_only: false,
                 material: (*material).clone(),
                 source: "exec(sh)".into(),
                 source_index: 0,

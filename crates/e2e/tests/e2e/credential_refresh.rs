@@ -28,6 +28,7 @@ const CRED: &str = "//auth:c";
 pub(crate) fn never_acquired() -> Acquired {
     Acquired {
         env_derived: false,
+        memory_only: false,
         material: hplugin::credential::Material {
             expires_at: Some(1),
             ..Default::default()
