@@ -530,6 +530,12 @@ which then fills in only for sources that set none, so a chain can bound each
 source by its own token's life. Like the credential's, set it under the real
 lifetime. It reaches the resolution key, in whole seconds, only when set.
 
+The `ttl` is counted from heph's acquire, not from when the token was minted. A
+command that prints a cached token can hand back one that is already part-way
+through its life, so for such a command set `ttl` under the shortest remaining
+life the command guarantees, not the token's full life. Better still, read the
+expiry the command reports.
+
 **Which expiry wins.** A reported expiry wins over a declared `ttl`: the
 source's `expires` (or, on `http`, a JWT's `exp`) first, then the source's
 `ttl`, then the credential's `ttl`. A `ttl` only fills in for material that
@@ -1413,7 +1419,8 @@ result(addr)
       → credential resolve  (which declaration, is the set coherent?)
       → credential acquire  ← material in memory; a producer source builds here
       → execute lock → admission (cpu and a sandbox slot, at once)
-      → (material lapsed while waiting? hand both back, acquire again)
+      → (material lapsed? hand both back, acquire again — or fail at once if the
+         source handed it back unusable, or handed back the same expiry again)
       → sandbox claim
       → credential present  ← files written 0600, beside the workspace dir
       → driver run
@@ -1438,7 +1445,21 @@ a producer comes before the consumer's queue wait rather than after it, and
 material can lapse during that wait. Lapsed material (expired, or inside its skew
 margin) is never presented: the run hands back its lock, cpu and sandbox slot and
 acquires again, and fails naming the credential after three rounds rather than
-looping when the material lives shorter than the wait.
+looping when the material lives shorter than the wait. That failure states how
+long the material had left when it was acquired and how long the run waited.
+
+Acquiring again only helps when the source mints fresh material. Two cases fail
+at once instead, naming the source (its index and `hint`):
+
+- the source handed back material that was already expired, or inside its skew
+  margin, before the run waited at all;
+- after a lapse, the source handed back material with the same expiry as the
+  material that lapsed. It is serving a cache, and running it again will not
+  change that.
+
+Both mean the source's own session needs renewing, or the command needs telling
+to renew material near its expiry. An invoked entrypoint (`entrypoint = True`)
+runs the same check, with no wait between acquiring and presenting.
 
 ## Caching acquired material
 
