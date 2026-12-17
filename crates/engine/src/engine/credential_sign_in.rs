@@ -25,8 +25,9 @@ use anyhow::Context as _;
 use hcore::hasync::{Cancellable as _, StdCancellationToken};
 use hmodel::htaddr::Addr;
 use hplugin::credential::source::{
-    ChoiceRequest, Chosen, CommandExit, CommandOutput, CommandRequest, HostRefusal, LoginContext,
-    LoginRequest, MaterialKindDecl, SignInDecl, SignInReport, SourceContext,
+    ChoiceFrom, ChoiceRequest, Chosen, CommandExit, CommandOutput, CommandRequest, HostRefusal,
+    LoginContext, LoginRequest, MaterialKindDecl, SessionStatus, SignInDecl, SignInReport,
+    SourceContext,
 };
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -75,6 +76,61 @@ pub enum SourceLogin {
         state_dir: PathBuf,
     },
 }
+
+/// One credential's sign-in as [`Engine::sign_in_status`] reads it: the
+/// source's own part, each of its choices answered by the host, and the
+/// session of the state it shares with every declaration keyed to it.
+#[derive(Debug, Clone)]
+pub struct CredentialSignInStatus {
+    /// What this credential signs in to.
+    pub subject: String,
+    /// Each choice answered: declared, else the stored answer.
+    pub selections: Vec<(String, Chosen)>,
+    /// The ids of the choices neither declared nor stored.
+    pub unchosen: Vec<String>,
+    /// The state's session, as the source reads it now.
+    pub session: SessionStatus,
+    /// The state's directory: equal for every credential sharing it.
+    pub state_dir: PathBuf,
+}
+
+/// `heph auth login` signed in to `credential`'s chosen source and, judged
+/// again as a run would judge it, the source still fails or still hands
+/// back material no run is handed. The context on that failure: a sign-in
+/// hint for `credential` would send the user back to the same command, so
+/// [`chain_hints`](crate::engine::chain_hints) drops those and offers
+/// [`hint`](Self::hint) instead. A sign-in hint for another credential (a
+/// parent the source needs) stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedInAndStillFails {
+    pub credential: Addr,
+    /// The chosen source's label, e.g. `exec(tool)`.
+    pub source: String,
+}
+
+impl SignedInAndStillFails {
+    /// What to do, now that signing in again is known not to help.
+    pub fn hint(&self) -> hcore::diagnostic::Hint {
+        hcore::diagnostic::Hint::new(
+            hcore::diagnostic::HintKind::Other,
+            "signing in did not fix it, so signing in again will not either: check the source's \
+             own session and configuration outside heph (the account, profile or project its \
+             tool is set to), then run the build again",
+        )
+    }
+}
+
+impl std::fmt::Display for SignedInAndStillFails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "credential {}: signed in to {}, and it still does not work",
+            self.credential, self.source
+        )
+    }
+}
+
+impl std::error::Error for SignedInAndStillFails {}
 
 /// Host variables a sign-in command needs to reach the user's display and
 /// browser, beside the acquire allowlist (I-S9). `XDG_CONFIG_HOME` and
@@ -284,6 +340,101 @@ impl Engine {
         Ok(generation.clone())
     }
 
+    /// What `src`'s state says now about `addr`'s sign-in, for `heph auth
+    /// status`; `None` for a source that does not sign in itself, or whose
+    /// state is signed out. The source reports its own part and its
+    /// session's, and names its choices; the host answers each choice from
+    /// the declaration or `choices.json`, so a credential reports its own
+    /// answer, never the one the last sign-in to the shared state made.
+    /// Bounded as a probe is; it runs no command.
+    pub async fn sign_in_status(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        src: &SourceDecl,
+    ) -> anyhow::Result<Option<CredentialSignInStatus>> {
+        let Some(sign_in) = self.source_sign_in(src)? else {
+            return Ok(None);
+        };
+        if self.sign_in_generation(rs, &sign_in.state).await?.is_none() {
+            return Ok(None);
+        }
+        let Some((component, kind)) = self.source_component(src)? else {
+            return Ok(None);
+        };
+        let signer = kind.sign_in().ok_or_else(|| {
+            anyhow::anyhow!(
+                "credential source `{component}` declares a sign-in and implements none"
+            )
+        })?;
+        let config = src.config()?;
+        // A probe's context: it resolved no runner, so it runs no command.
+        let runners = WalkRunners::default();
+        let ctx = EngineSourceCtx {
+            engine: self,
+            rs,
+            addr,
+            source: src,
+            runners: &runners,
+            sign_in: Some(&sign_in),
+        };
+        let bound = super::PROBE_BOUND;
+        let status = tokio::time::timeout(bound, signer.status(&ctx, &config))
+            .await
+            .map_err(|_elapsed| {
+                anyhow::anyhow!(
+                    "credential source `{component}` did not report its sign-in within {}s",
+                    bound.as_secs()
+                )
+            })?
+            .with_context(|| format!("the sign-in status of `{component}`"))?;
+
+        let state = sign_in.state.clone();
+        let slots = status.choices;
+        let answered = hcore::blocking::run(move || -> anyhow::Result<_> {
+            slots
+                .into_iter()
+                .map(|slot| {
+                    let stored = match slot.declared {
+                        Some(_) => None,
+                        None => state.stored_choice(&slot.id, &slot.scope)?,
+                    };
+                    Ok((slot, stored))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
+        .await
+        .with_context(|| format!("reading the stored choices of {addr}"))?;
+        let mut selections = Vec::with_capacity(answered.len());
+        let mut unchosen = Vec::new();
+        for (slot, stored) in answered {
+            match (slot.declared, stored) {
+                (Some(value), _) => selections.push((
+                    slot.id,
+                    Chosen {
+                        value,
+                        from: ChoiceFrom::Declared,
+                    },
+                )),
+                (None, Some(stored)) => selections.push((
+                    slot.id,
+                    Chosen {
+                        value: stored.value,
+                        from: stored.from,
+                    },
+                )),
+                (None, None) => unchosen.push(slot.id),
+            }
+        }
+        Ok(Some(CredentialSignInStatus {
+            subject: status.subject,
+            selections,
+            unchosen,
+            session: status.session,
+            state_dir: sign_in.state.dir().to_path_buf(),
+        }))
+    }
+
     /// How many generations this engine read from disk.
     #[cfg(any(test, feature = "test-support"))]
     pub fn sign_in_generation_reads_for_tests(&self) -> usize {
@@ -346,6 +497,25 @@ impl Engine {
     ) -> anyhow::Result<credential_state::LoggedOutStates> {
         let root = self.sign_in_root()?;
         credential_state::logout_states(&root, self.sign_in_locks()?, on_wait, rs.ctoken()).await
+    }
+
+    /// Remove one sign-in state, under its lock (`heph auth logout <addr>`):
+    /// every credential that signs in through it is signed out, in every
+    /// checkout, since the state is the session and not the credential.
+    /// `on_wait` is told when a login in progress holds it. `false` when it
+    /// was signed out already.
+    pub async fn logout_sign_in_state(
+        &self,
+        rs: &RequestState,
+        state: &SignInState,
+        on_wait: impl FnOnce() + Send,
+    ) -> anyhow::Result<bool> {
+        let removed =
+            credential_state::logout_state(state, self.sign_in_locks()?, on_wait, rs.ctoken())
+                .await?;
+        // What this request read before is no longer the state's.
+        rs.data.sign_in_generations.forget(state.digest());
+        Ok(removed)
     }
 
     /// Sign the source at `index` of `addr`'s chain in, driving its own
@@ -437,12 +607,13 @@ impl Engine {
                     match checked {
                         Recheck::Applies => return Ok(SourceLogin::Applies),
                         // The source's own command ran against what the state
-                        // holds and failed: the session a source would trust
-                        // because it looks fresh (a token revoked at the
-                        // portal) is what failed. A probe's skip ("no role
-                        // chosen") keeps `reauth` off: the session is fine, a
-                        // choice is what is missing.
-                        Recheck::CommandFailed => req.reauth = true,
+                        // holds and failed, or handed back material already
+                        // lapsed: the session a source would trust because it
+                        // looks fresh (a token revoked at the portal) is what
+                        // failed. A probe's skip ("no role chosen") keeps
+                        // `reauth` off: the session is fine, a choice is what
+                        // is missing.
+                        Recheck::CommandFailed | Recheck::Lapsed => req.reauth = true,
                         Recheck::ProbeSkipped | Recheck::Failed => {}
                     }
                     break locked;
@@ -571,7 +742,15 @@ impl Engine {
                 .await
         };
         match acquired.await {
-            Ok(_) => Recheck::Applies,
+            // Judged as a run judges it: material a run would not be handed
+            // is the session failing, not the source applying.
+            Ok(acquired) => match self.judge_got(addr, def, acquired, self.wall_clock.now()) {
+                Ok(_) => Recheck::Applies,
+                Err(e) => {
+                    tracing::debug!(%addr, error = %e, "sign-in re-check: material lapsed");
+                    Recheck::Lapsed
+                }
+            },
             Err(e) => {
                 tracing::debug!(%addr, error = %format!("{e:#}"), "sign-in re-check: acquire failed");
                 // Typed: the host saw the source's command fail (either
@@ -772,6 +951,9 @@ enum Recheck {
     ProbeSkipped,
     /// The acquire ran a command of the source's own, and it failed.
     CommandFailed,
+    /// The acquire succeeded with material a run would not be handed
+    /// (`CredentialLapsed`): the session the source serves from is spent.
+    Lapsed,
     /// Anything else: a probe or acquire error of heph's own, or a source
     /// that needs tools first.
     Failed,

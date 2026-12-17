@@ -1348,6 +1348,26 @@ pub async fn logout_states(
     })
 }
 
+/// Remove one sign-in state, under its lock (waiting for a login in
+/// progress; `on_wait` is told). `false` when it was not there: signed out
+/// already. Every other state is left alone, and so is what an interrupted
+/// logout left (the next whole logout sweeps it). A symlinked root is
+/// refused, never followed.
+pub async fn logout_state(
+    state: &SignInState,
+    locks: &StateLocks,
+    on_wait: impl FnOnce() + Send,
+    ctoken: Ctoken<'_>,
+) -> anyhow::Result<bool> {
+    let guard = state.lock(locks, on_wait, ctoken).await?;
+    let (root, digest) = (state.root().to_path_buf(), state.digest().to_owned());
+    let removed = hcore::blocking::run(move || logout_one(&root, &digest))
+        .await
+        .context("signing out")?;
+    drop(guard);
+    Ok(removed)
+}
+
 #[cfg(test)]
 #[path = "credential_state_tests.rs"]
 mod tests;
