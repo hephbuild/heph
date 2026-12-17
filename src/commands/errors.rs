@@ -1410,8 +1410,9 @@ mod tests {
 
     /// The reported run: a producer's own credential whose source has a
     /// sign-in handed back material that had already expired. The failure
-    /// offers `heph auth login` for that credential, after the lapse's own
-    /// advice; a source with no sign-in is offered no command.
+    /// offers `heph auth login` for that credential first, then says why it
+    /// is the fix; a source with no sign-in is offered no command, and the
+    /// lapse's whole advice.
     #[test]
     fn a_lapse_whose_source_signs_in_offers_heph_auth_login() {
         use crate::engine::credential::{AcquireFailed, CredentialLapsed, LapseCause};
@@ -1442,18 +1443,27 @@ mod tests {
             );
             render_anyhow_to_string(&e, false).expect("rendered")
         };
-        let without = "error: credentials for //tools:kubectl\n\
+        let failure = "error: credentials for //tools:kubectl\n\
              ├─▶ credential //tools:kubeconfig via target(//tools:_kubeconfig)\n\
              ╰─▶ credential //auth:cloud: source 2 (\"local CLI session\") handed back \
-             material that had already expired\n\
-             help: a run is handed no material this close to its expiry, and a source that \
-             serves cached material until it expires hands back the same when run again: renew \
-             the source's own session, or have it renew material that is near its expiry\n";
+             material that had already expired\n";
         assert_eq!(
             render(true),
-            format!("{without}help: run `heph auth login //auth:cloud`\n")
+            format!(
+                "{failure}help: run `heph auth login //auth:cloud`\n\
+                 help: that renews the source's session: a run is handed no material this close \
+                 to its expiry, and the source hands back the same until it is renewed\n"
+            )
         );
-        assert_eq!(render(false), without);
+        assert_eq!(
+            render(false),
+            format!(
+                "{failure}help: a run is handed no material this close to its expiry, and a \
+                 source that serves cached material until it expires hands back the same when \
+                 run again: renew the source's own session, or have it renew material that is \
+                 near its expiry\n"
+            )
+        );
     }
 
     /// A cause of several lines goes on under its own glyph's column; a

@@ -154,7 +154,8 @@ pub(crate) fn scrub_line(text: &str, scrub: &Scrub) -> String {
 /// about its run, what the engine saw beside it (a credential's refresh
 /// ahead failed, R-I8), a sign-in's command, a fresh invocation ID, how to
 /// break a credential loop, the fix that fits why material lapsed before its
-/// run started (and the sign-in that renews a lapsed source's session), and a
+/// run started (after the sign-in that renews a lapsed source's session,
+/// when one does), and a
 /// sign-in that may repair a failed source.
 ///
 /// Every renderer's one source: [`compact`] appends them to a record's
@@ -179,8 +180,8 @@ pub fn chain_hints(e: &anyhow::Error) -> Vec<Hint> {
         hints.push(l.hint());
     }
     if let Some(l) = hcore::hmemoizer::find::<crate::engine::credential::CredentialLapsed>(e) {
-        hints.push(l.hint());
-        hints.extend(l.sign_in_hint());
+        // `hints` puts the sign-in first when it offers one.
+        hints.extend(l.hints());
     }
     if let Some(h) = downcast_chain_ref::<crate::engine::credential::AcquireFailed>(e)
         .and_then(crate::engine::credential::AcquireFailed::hint)

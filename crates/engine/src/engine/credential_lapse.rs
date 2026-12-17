@@ -94,7 +94,29 @@ impl CredentialLapsed {
         (self.sign_in && repairs).then(|| super::sign_in_hint(&self.credential))
     }
 
-    /// What to do about it.
+    /// What to do about it, in the order to say it. With the sign-in
+    /// offered ([`sign_in_hint`](Self::sign_in_hint)) the command comes
+    /// first, and the advice after it only says why: the command is the
+    /// renewal. Otherwise [`hint`](Self::hint) alone.
+    pub fn hints(&self) -> Vec<Hint> {
+        let Some(sign_in) = self.sign_in_hint() else {
+            return vec![self.hint()];
+        };
+        let why = match self.cause {
+            LapseCause::LapsedWhenGot => {
+                "that renews the source's session: a run is handed no material this close to its \
+                 expiry, and the source hands back the same until it is renewed"
+            }
+            // `sign_in_hint` offers nothing for a wait.
+            LapseCause::SameAgain | LapseCause::OutlivedByWait { .. } => {
+                "that renews the source's session: running the source again hands back the same \
+                 material"
+            }
+        };
+        vec![sign_in, Hint::new(HintKind::Other, why)]
+    }
+
+    /// What to do about it, without the sign-in: the advice alone.
     pub fn hint(&self) -> Hint {
         let text = match self.cause {
             LapseCause::LapsedWhenGot => {
@@ -643,22 +665,46 @@ mod tests {
     /// credential when a sign-in can repair the cause: material handed back
     /// lapsed, at once or again. A wait that outlived the material is not
     /// the session's doing, and a source with no sign-in has no command.
+    /// Offered, the command comes first and the advice after it only says
+    /// why; not offered, the advice alone, the wait's unchanged.
     #[test]
     fn a_lapse_offers_the_sign_in_only_when_one_repairs_it() {
+        let texts = |e: &CredentialLapsed| -> Vec<String> {
+            e.hints().into_iter().map(|h| h.text).collect()
+        };
         let consumer = addr("consumer");
         let mut e =
             failed(LapseWatch::default().check(&consumer, &held(T0, T0 + 2, T0 + 1), at(T0 + 2)));
         assert!(!e.sign_in, "the engine fills it, not the check");
         assert_eq!(e.sign_in_hint(), None);
+        assert_eq!(texts(&e), [e.hint().text]);
         e.sign_in = true;
         assert_eq!(
             e.sign_in_hint().map(|h| h.text),
             Some("run `heph auth login //auth:c`".to_owned())
         );
+        assert_eq!(
+            texts(&e),
+            [
+                "run `heph auth login //auth:c`",
+                "that renews the source's session: a run is handed no material this close to \
+                 its expiry, and the source hands back the same until it is renewed",
+            ]
+        );
         e.cause = LapseCause::SameAgain;
         assert!(e.sign_in_hint().is_some());
+        assert_eq!(
+            texts(&e),
+            [
+                "run `heph auth login //auth:c`",
+                "that renews the source's session: running the source again hands back the \
+                 same material",
+            ]
+        );
         e.cause = LapseCause::OutlivedByWait { rounds: MAX_ROUNDS };
         assert_eq!(e.sign_in_hint(), None);
+        assert_eq!(texts(&e), [e.hint().text]);
+        assert!(texts(&e)[0].contains("`ttl`"), "{:?}", texts(&e));
     }
 
     /// Material still usable when the run is about to start lets it start,

@@ -1480,9 +1480,10 @@ at once instead, naming the source (its index and `hint`):
 
 Both mean the source's own session needs renewing, or the command needs telling
 to renew material near its expiry. When the source has a sign-in (`login`
-commands), the failure also offers
-`heph auth login <credential>`, the lapsed credential's address, as a `help:`
-line of its own. It is carried typed (`CredentialLapsed.sign_in`), never read
+commands), the failure offers
+`heph auth login <credential>`, the lapsed credential's address, as its first
+`help:` line, and the line after it only says why that is the renewal. It is
+carried typed (`CredentialLapsed.sign_in`), never read
 from the message. A lapse whose wait outlived the material offers no command:
 no sign-in shortens a wait. An invoked entrypoint (`entrypoint = True`)
 runs the same check, with no wait between acquiring and presenting.
