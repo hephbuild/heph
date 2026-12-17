@@ -1537,9 +1537,24 @@ records `derived_from`, the addresses of every credential its material was
 derived under (transitively, so one pass over the store finds them), and each
 process-tier cell holds the same list. A producer's credentials, its own and
 its deps', are acquired before its key is computed (see above), so the list
-names each of them, a dep's included. An entry written before the store
+names each of them, a dep's included. The producer's own are read again from
+its run once it ends: what the run held, not what the process cache holds by
+then. One forgotten and acquired again while the producer waited (under
+another source) is named with what it was derived under, and what the
+producer minted from it is not written to disk, since its key names the
+identity acquired before the run. An entry written before the store
 recorded `derived_from` (store format 1) is never served: what it was derived
 under is unknown. The first acquisition after the upgrade replaces it.
+
+A forced login does not stop a build already running in another terminal,
+and that build can write material derived under the old token after the
+login ends: a producer or a source naming `credentials` that was minting from
+it when the login landed stores what it mints. Its key is the parent's
+configuration, which the login does not change, so it is served until it
+expires: run the forced login once that build ends, or run it again. The
+store cannot tell the old token from one acquired again under the same
+configuration, and keying derived material on its parent's material instead
+would mint it again on every refresh of the parent.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so two different tokens behind one declaration would share a

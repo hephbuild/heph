@@ -45,6 +45,8 @@ pub(crate) struct Executed {
     /// its outputs, their host paths) carries it on its slot, so its box
     /// leaves out the tail the user already saw.
     pub streamed: bool,
+    /// The identity of each credential the run held.
+    pub credentials: Vec<crate::engine::credential::HeldIdentity>,
 }
 
 impl Engine {
@@ -137,6 +139,9 @@ impl Engine {
         } = self
             .admit_with_credentials(&rs, addr, &driver, def, resolved_credentials)
             .await?;
+        // What a producer's credential is derived from: the identities this
+        // run holds, not what a cell holds once it ends.
+        let held_identities = credentials.identities();
 
         // This target resolves again: its last failure no longer describes it.
         // Under the execute lock, before the sandbox exists, so a failure of
@@ -538,6 +543,7 @@ impl Engine {
                 execute_guard,
                 live_log,
                 streamed,
+                credentials: held_identities,
             },
         )
     }

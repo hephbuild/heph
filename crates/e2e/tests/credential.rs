@@ -3136,8 +3136,9 @@ target(name = "t", driver = "auth.credential",
 /// Forgetting a credential (`heph auth logout <addr>`, `login --force`)
 /// drops what was derived under it too, in both tiers: a kubeconfig a
 /// producer target minted with `gcp`'s token, and a credential whose source
-/// consumed that kubeconfig, are acquired again on their next use, from the
-/// new `gcp` token. A credential derived from nothing forgotten is kept.
+/// consumed that kubeconfig, and a delegation to a delegation to `gcp`, are
+/// acquired again on their next use, from the new `gcp` token. A credential
+/// derived from nothing forgotten is kept.
 #[tokio::test]
 async fn forgetting_a_credential_drops_what_was_derived_under_it() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3164,6 +3165,10 @@ target(name = "deep", driver = "auth.credential",
            fields = {{"token": "token"}}, credentials = ["//auth:kubeconfig"])],
        ttl = "10m",
        present = {{"env": {{"DEEP": "${{token}}"}}}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:gcp"],
+       present = {{"env": {{"ALIAS": "${{token}}"}}}})
+target(name = "alias2", driver = "auth.credential", sources = ["//auth:alias"],
+       present = {{"env": {{"ALIAS2": "${{token}}"}}}})
 "#,
             other = counting_credential("other", &other_runs, "o", "OTHER"),
             g = gcp_runs.display(),
@@ -3173,15 +3178,15 @@ target(name = "deep", driver = "auth.credential",
     ws.write_build_file(
         "app",
         r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
-       credentials = ["//auth:deep", "//auth:other"],
-       run = ["printf '%s %s' \"$DEEP\" \"$OTHER\" > o.txt"])"#,
+       credentials = ["//auth:deep", "//auth:other", "//auth:alias2"],
+       run = ["printf '%s %s %s' \"$DEEP\" \"$OTHER\" \"$ALIAS2\" > o.txt"])"#,
     );
     let gcp = heph::htaddr::parse_addr("//auth:gcp")?;
     let counts = || [&gcp_runs, &deep_runs, &other_runs].map(|p| acquisitions(p.as_path()));
 
     assert_eq!(
         common::run_drain(&ws.engine, "//app:x").await,
-        "deep-kc-g1 o"
+        "deep-kc-g1 o g1"
     );
     assert_eq!(counts(), [1, 1, 1]);
 
@@ -3191,8 +3196,9 @@ target(name = "deep", driver = "auth.credential",
     next.forget_credential(&gcp)?;
     assert_eq!(
         common::run_drain(&next, "//app:x").await,
-        "deep-kc-g2 o",
-        "the kubeconfig and what consumed it are minted again from the new gcp token"
+        "deep-kc-g2 o g2",
+        "the kubeconfig, what consumed it, and a delegation to a delegation to gcp are \
+         acquired again from the new gcp token"
     );
     assert_eq!(counts(), [2, 2, 1], "gcp, deep re-acquired; other served");
 
@@ -3200,7 +3206,7 @@ target(name = "deep", driver = "auth.credential",
     ws.engine.forget_credential(&gcp)?;
     assert_eq!(
         common::run_drain(&ws.engine, "//app:x").await,
-        "deep-kc-g3 o",
+        "deep-kc-g3 o g3",
         "the cells derived under gcp are dropped with it"
     );
     assert_eq!(counts(), [3, 3, 1]);
@@ -3383,6 +3389,108 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
         field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
         "kc-g2",
         "forgetting what the dep used mints the producer's credential again"
+    );
+    Ok(())
+}
+
+/// What a producer's credential is derived from is what its run held, not
+/// what a cell holds once the run ends: `j` is forgotten while the producer's
+/// dep runs, so the producer's run acquires it again, under its other source
+/// (another key, derived from `g2` rather than `g`), and forgotten again
+/// while the producer runs, so no cell holds it when the run ends. The
+/// credential is derived from `g2` all the same, so forgetting `g2` mints it
+/// again; and it is not written to disk under the key the first `j`
+/// computed, which a later run holding that `j` would be served it under.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_is_derived_from_what_its_run_held() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let gates = tempfile::tempdir()?;
+    let gate = |name: &str| gates.path().join(name);
+    let (dep_started, dep_go) = (gate("dep-started"), gate("dep-go"));
+    let (mint_started, mint_go) = (gate("mint-started"), gate("mint-go"));
+    let mint_runs = gate("mint-runs");
+    let token = |name: &str, var: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{name}\"}}'"],
+           fields = {{"token": "token"}})],
+       ttl = "10m", present = {{"env": {{"{var}": "${{token}}"}}}})
+"#
+        )
+    };
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{g}{g2}
+target(name = "j", driver = "auth.credential",
+       sources = [
+           heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"j-%s\"}}' \"$G\""],
+               fields = {{"token": "token"}}, credentials = ["//auth:g"],
+               when = "env:HEPH_E2E_F4_FIRST_SOURCE"),
+           heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"j-%s\"}}' \"$G2\""],
+               fields = {{"token": "token"}}, credentials = ["//auth:g2"]),
+       ],
+       ttl = "10m", present = {{"env": {{"J": "${{token}}"}}}})
+target(name = "dep", driver = "bash", cache = False, out = "d.txt",
+       run = ["touch '{dep_started}'; while [ ! -e '{dep_go}' ]; do sleep 0.02; done; printf d > d.txt"])
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:j"],
+       deps = {{"d": ["//auth:dep"]}}, out = {{"credential": "cred.json"}},
+       run = ["echo x >> '{mint_runs}'; touch '{mint_started}'; while [ ! -e '{mint_go}' ]; do sleep 0.02; done; printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$J\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            g = token("g", "G"),
+            g2 = token("g2", "G2"),
+            dep_started = dep_started.display(),
+            dep_go = dep_go.display(),
+            mint_runs = mint_runs.display(),
+            mint_started = mint_started.display(),
+            mint_go = mint_go.display(),
+        ),
+    );
+    let j = heph::htaddr::parse_addr("//auth:j")?;
+    let first_source = EnvVar::set("HEPH_E2E_F4_FIRST_SOURCE", "1");
+    let acquiring = tokio::spawn({
+        let engine = Arc::clone(&ws.engine);
+        async move { acquire_on(&engine, "//auth:kc").await }
+    });
+    let scenario = async {
+        // `kc`'s key is computed from `j` = j-g; its producer's dep runs.
+        wait_for(&dep_started).await?;
+        ws.engine.forget_credential(&j)?;
+        drop(first_source);
+        std::fs::write(&dep_go, "")?;
+        // The producer's run acquired `j` again: j-g2, under another key.
+        wait_for(&mint_started).await?;
+        ws.engine.forget_credential(&j)?;
+        std::fs::write(&mint_go, "")?;
+        anyhow::Ok(acquiring.await??)
+    };
+    let got = tokio::time::timeout(std::time::Duration::from_secs(120), scenario)
+        .await
+        .context("the producer's acquisition hung")??;
+    assert_eq!(field_of(&got, "token"), "kc-j-g2");
+    assert!(
+        got.derived_from.iter().any(|a| a == "//auth:g2"),
+        "derived from what the run held: {:?}",
+        got.derived_from
+    );
+    assert_eq!(
+        store_keys_of(&ws, "//auth:kc")?,
+        Vec::<String>::new(),
+        "minted under another `j` than its key names: not written to disk"
+    );
+
+    ws.engine
+        .forget_credential(&heph::htaddr::parse_addr("//auth:g2")?)?;
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-j-g2"
+    );
+    assert_eq!(
+        acquisitions(&mint_runs),
+        2,
+        "forgetting what the run's `j` was derived from mints `kc` again"
     );
     Ok(())
 }

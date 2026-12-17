@@ -166,7 +166,7 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
                         acquired_at: SystemTime::now(),
                         key: "k".to_string(),
                         from_disk: false,
-                        derived_from: Vec::new(),
+                        derived_from: Vec::new().into(),
                     },
                 )
             })

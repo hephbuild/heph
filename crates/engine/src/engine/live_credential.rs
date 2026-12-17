@@ -1299,7 +1299,7 @@ async fn fetch(
             acquired_at: hit.acquired_at,
             key: key.to_string(),
             from_disk: true,
-            derived_from: hit.derived_from,
+            derived_from: hit.derived_from.into(),
         };
         cell.publish(a.clone());
         return Fetched::Acquired(a);

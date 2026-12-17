@@ -141,7 +141,7 @@ fn acquired(material: Material) -> Acquired {
         acquired_at: SystemTime::now() - Duration::from_secs(7200),
         key: "k".to_string(),
         from_disk: false,
-        derived_from: Vec::new(),
+        derived_from: Vec::new().into(),
     }
 }
 

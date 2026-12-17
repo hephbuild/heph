@@ -37,7 +37,7 @@ pub(crate) fn never_acquired() -> Acquired {
         acquired_at: UNIX_EPOCH,
         key: "never-acquired".to_string(),
         from_disk: false,
-        derived_from: Vec::new(),
+        derived_from: Vec::new().into(),
     }
 }
 

@@ -132,6 +132,20 @@ impl HeldCredentials {
             .map(|h| (h.acquired.key.as_str(), h.acquired.material.secrets()))
     }
 
+    /// Which identity of each credential the run holds: what a producer's
+    /// credential is derived from, read from the run rather than from a cell
+    /// another request may have dropped or refilled meanwhile.
+    pub(crate) fn identities(&self) -> Vec<HeldIdentity> {
+        self.held
+            .iter()
+            .map(|h| HeldIdentity {
+                addr: h.rc.addr.format(),
+                key: h.acquired.key.clone(),
+                derived_from: Arc::clone(&h.acquired.derived_from),
+            })
+            .collect()
+    }
+
     /// Hold each credential's spawn values in the plugin log set's history
     /// (HE2): a refresh of another credential handed the same value then
     /// leaves it scrubbed while this one still holds it.
@@ -180,6 +194,16 @@ impl HeldCredentials {
     pub(crate) fn into_resolved(self) -> Vec<ResolvedCredential> {
         self.held.into_iter().map(|h| h.rc).collect()
     }
+}
+
+/// One credential a run held: its address, the key its material was
+/// acquired under, and what that material was derived under
+/// ([`Acquired::derived_from`]).
+#[derive(Debug, Clone)]
+pub(crate) struct HeldIdentity {
+    pub addr: String,
+    pub key: String,
+    pub derived_from: Arc<[String]>,
 }
 
 /// What led to a credential: the addresses already being acquired, and the
@@ -436,13 +460,57 @@ pub struct Acquired {
     /// The addresses of every credential this material was derived under,
     /// transitively, sorted and without duplicates: those its source named,
     /// the one it delegated to, those its producer target named, and theirs.
-    /// Forgetting any of them forgets this too, in both tiers.
-    pub derived_from: Vec<String>,
+    /// Forgetting any of them forgets this too, in both tiers. Shared: every
+    /// run holding this material, and every credential derived from it,
+    /// reads the same list.
+    pub derived_from: Arc<[String]>,
     /// Whether the material was derived from host environment values the
     /// declaration names (D22): its own source's, or the credential it
     /// delegated to's. Such material is never written to disk, and its key
     /// moves with those values. A store hit is never env-derived.
     pub env_derived: bool,
+}
+
+/// What one source's acquisition yielded.
+struct SourceYield {
+    material: Material,
+    /// A producer's run held another identity of one of its credentials
+    /// than the key it is filed under names: the material is not persisted.
+    diverged: bool,
+}
+
+impl From<Material> for SourceYield {
+    fn from(material: Material) -> Self {
+        Self {
+            material,
+            diverged: false,
+        }
+    }
+}
+
+impl Acquired {
+    /// A store entry served under `key` as source `index`'s material, derived
+    /// under what this acquisition named (`derived_from`) and what the entry
+    /// recorded.
+    fn stored(
+        hit: crate::engine::credential_store::Hit,
+        index: usize,
+        key: String,
+        mut derived_from: Vec<String>,
+    ) -> Self {
+        derived_from.extend(hit.derived_from);
+        settle(&mut derived_from);
+        Self {
+            material: hit.material,
+            source: hit.source,
+            source_index: index,
+            acquired_at: hit.acquired_at,
+            key,
+            from_disk: true,
+            derived_from: derived_from.into(),
+            env_derived: false,
+        }
+    }
 }
 
 /// A target source, resolved before its key is: what it was derived from,
@@ -462,8 +530,14 @@ enum TargetSourceKind {
     /// Another credential, already acquired: its material is this one's on
     /// a store miss, so the delegate is acquired once.
     Delegated(Box<Acquired>),
-    /// A producer target, run on a store miss.
-    Producer(Addr),
+    /// A producer target, run on a store miss. `keyed` is the key each
+    /// credential its closure uses was acquired under for this one's key, by
+    /// address: a run holding another identity mints what that key does not
+    /// name.
+    Producer {
+        target: Addr,
+        keyed: std::collections::BTreeMap<String, String>,
+    },
 }
 
 /// What [`Engine::rerun_without_engine`] came to.
@@ -1201,13 +1275,11 @@ pub(crate) struct CredentialCell {
     pub(crate) live: crate::engine::live_credential::CellLive,
 }
 
-/// `a` and `b` as one [`Acquired::derived_from`]: sorted, without
+/// `v` as an [`Acquired::derived_from`] is kept: sorted, without
 /// duplicates, so an entry re-put with the same parents is the same entry.
-fn settled(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
-    a.extend(b);
-    a.sort_unstable();
-    a.dedup();
-    a
+fn settle(v: &mut Vec<String>) {
+    v.sort_unstable();
+    v.dedup();
 }
 
 /// Whether material expiring at `new` expires later than material expiring
@@ -2167,7 +2239,7 @@ impl Engine {
                     }
                 })?;
             derived_from.push(cred_addr.format());
-            derived_from.extend(got.derived_from);
+            derived_from.extend(got.derived_from.iter().cloned());
             inner = inner.with_key(got.key);
         }
 
@@ -2219,16 +2291,12 @@ impl Engine {
         // margin instead of the sixty it was written to have.
         if let Some(hit) = stand_in.get(&store, &key, now) {
             redact_plugin_logs(&key, &hit.material);
-            return Ok(Walked::Acquired(Acquired {
-                material: hit.material,
-                source: hit.source,
-                source_index: index,
-                acquired_at: hit.acquired_at,
+            return Ok(Walked::Acquired(Acquired::stored(
+                hit,
+                index,
                 key,
-                from_disk: true,
-                derived_from: settled(derived_from, hit.derived_from),
-                env_derived: false,
-            }));
+                derived_from,
+            )));
         }
 
         // A command run from tools runs in the kept sandbox, and preparing it
@@ -2267,16 +2335,12 @@ impl Engine {
         // written the entry.
         if let Some(hit) = stand_in.get(&store, &key, self.wall_clock.now()) {
             redact_plugin_logs(&key, &hit.material);
-            return Ok(Walked::Acquired(Acquired {
-                material: hit.material,
-                source: hit.source,
-                source_index: index,
-                acquired_at: hit.acquired_at,
+            return Ok(Walked::Acquired(Acquired::stored(
+                hit,
+                index,
                 key,
-                from_disk: true,
-                derived_from: settled(derived_from, hit.derived_from),
-                env_derived: false,
-            }));
+                derived_from,
+            )));
         }
 
         // A live refresh's command counts against the process cap (R-I13);
@@ -2292,7 +2356,10 @@ impl Engine {
             &target_kind,
             Some(TargetSourceKind::Delegated(got)) if got.env_derived
         );
-        let mut material = self
+        let SourceYield {
+            mut material,
+            diverged,
+        } = self
             .acquire_from(
                 rs,
                 addr,
@@ -2359,8 +2426,13 @@ impl Engine {
                 .any(|p| p.starts_with(store.staged_files_dir(&key)));
         // A delegation to env-derived material is not written either; a
         // producer whose closure used some is, under a key that folds the
-        // digest through `producer-credential:<addr>:<key>`.
-        let persist = !env_derived;
+        // digest through `producer-credential:<addr>:<key>`. Nor is what a
+        // producer minted holding another identity of one of its credentials
+        // than the key names (one forgotten and acquired again under another
+        // source or sign-in meanwhile): that key would serve it to a later
+        // run holding the identity the key does name. This run still holds
+        // it, as its own process's cell does.
+        let persist = !env_derived && !diverged;
         if persist && material.expires_at.is_some() && staged {
             let durable = store
                 .promote_staged(&key)
@@ -2371,7 +2443,7 @@ impl Engine {
                 }
             }
         }
-        let derived_from = settled(derived_from, Vec::new());
+        settle(&mut derived_from);
         if persist {
             store
                 .put(
@@ -2392,7 +2464,7 @@ impl Engine {
             acquired_at,
             key,
             from_disk: false,
-            derived_from,
+            derived_from: derived_from.into(),
             env_derived,
         }))
     }
@@ -3007,7 +3079,8 @@ impl Engine {
     }
 
     /// A target source comes as `target`, resolved before the key; a
-    /// producer adds the credentials its run held to `derived_from`.
+    /// producer adds the credentials its run held to `derived_from`, and
+    /// says whether they diverged from what the key names.
     #[expect(
         clippy::too_many_arguments,
         reason = "one source of one chain, as walked"
@@ -3022,14 +3095,14 @@ impl Engine {
         lock_wait: Option<std::time::Duration>,
         target: Option<TargetSourceKind>,
         derived_from: &mut Vec<String>,
-    ) -> anyhow::Result<Material> {
+    ) -> anyhow::Result<SourceYield> {
         match target {
             // Delegation: that credential's material, under this one's
             // presentation.
-            Some(TargetSourceKind::Delegated(got)) => return Ok(got.material),
-            Some(TargetSourceKind::Producer(producer)) => {
+            Some(TargetSourceKind::Delegated(got)) => return Ok(got.material.into()),
+            Some(TargetSourceKind::Producer { target, keyed }) => {
                 return self
-                    .material_from_producer(rs, &producer, key, derived_from)
+                    .material_from_producer(rs, &target, &keyed, key, derived_from)
                     .await;
             }
             None => {}
@@ -3050,7 +3123,7 @@ impl Engine {
             lock_wait,
         };
         match kind.acquire(&ctx, &config).await? {
-            SourceAcquired::Material(m) => Ok(m),
+            SourceAcquired::Material(m) => Ok(m.into()),
             // Typed, never text: the same refusal a stale session gets, so
             // `heph auth login` is what the error offers.
             SourceAcquired::NeedsLogin { argv } => Err(AuthRequiredError {
@@ -3153,6 +3226,7 @@ impl Engine {
             hex::encode(&def.target_def.hash)
         )];
         let mut derived_from = Vec::new();
+        let mut keyed = std::collections::BTreeMap::new();
         let producer_chain = chain.for_producer();
         for cred in self.closure_credentials(rs, target).await? {
             let got = self
@@ -3167,13 +3241,17 @@ impl Engine {
                 })?;
             let cred = cred.format();
             parents.push(format!("producer-credential:{cred}:{}", got.key));
+            derived_from.extend(got.derived_from.iter().cloned());
+            keyed.insert(cred.clone(), got.key);
             derived_from.push(cred);
-            derived_from.extend(got.derived_from);
         }
         Ok(TargetSource {
             parents,
             derived_from,
-            kind: TargetSourceKind::Producer(target.clone()),
+            kind: TargetSourceKind::Producer {
+                target: target.clone(),
+                keyed,
+            },
         })
     }
 
@@ -3225,15 +3303,22 @@ impl Engine {
     /// because nothing up the stack holds any of them: a consumer acquires
     /// before its execute lock and admission (`Engine::acquire_credentials`).
     ///
-    /// Adds to `derived_from` each credential the target names, and what each
-    /// was derived under, as the run's acquisition left it in its cell.
+    /// Adds to `derived_from` each credential the run held and what each was
+    /// derived under, read from the run itself: a cell another request
+    /// dropped (`heph auth logout`) or refilled meanwhile would name another
+    /// identity than the run's, or none. The material diverged when the run
+    /// held one under another key than `keyed` (what the producer's key was
+    /// computed from) names for it. The runs of the producer's deps hold
+    /// theirs out of sight; their keys are the ones `keyed` names unless
+    /// one was forgotten and acquired again under another while they ran.
     async fn material_from_producer(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &Addr,
+        keyed: &std::collections::BTreeMap<String, String>,
         key: &str,
         derived_from: &mut Vec<String>,
-    ) -> anyhow::Result<Material> {
+    ) -> anyhow::Result<SourceYield> {
         let spec = Arc::clone(self).get_spec(rs.clone(), target).await?;
         let def = Arc::clone(self).get_def(rs.clone(), target).await?;
         if def.target_def.cache.enabled {
@@ -3294,23 +3379,15 @@ impl Engine {
             teardown,
             sandbox_guards: guards,
             execute_guard: _execute_guard,
+            credentials: held,
             ..
         } = run?;
 
-        // The run acquired them as any consumer's does, under the chain of
-        // its consumer (no parent keys): that cell holds what each was
-        // derived under. One forgotten meanwhile leaves its address alone.
-        for cred in def
-            .target_def
-            .inputs
-            .iter()
-            .filter(|i| is_credential_input(i))
-        {
-            let cred = cred.r#ref.r#ref.format();
-            if let Some(got) = self.credential_cache.peek(&cred, &[]) {
-                derived_from.extend(got.derived_from);
-            }
-            derived_from.push(cred);
+        let mut diverged = false;
+        for id in held {
+            diverged |= keyed.get(&id.addr) != Some(&id.key);
+            derived_from.extend(id.derived_from.iter().cloned());
+            derived_from.push(id.addr);
         }
 
         let material = read_producer_outputs(&artifacts, self.credential_store(), key)
@@ -3318,7 +3395,10 @@ impl Engine {
 
         drop(guards);
         teardown.complete(target.format());
-        material
+        Ok(SourceYield {
+            material: material?,
+            diverged,
+        })
     }
 
     /// Run an inline `exec` source's command and return its stdout.
@@ -5655,9 +5735,10 @@ impl Engine {
     /// material under: for `heph auth status` and `explain`, which read the
     /// store and run nothing.
     ///
-    /// Computed by what acquisition keys with ([`source_config_key`],
-    /// `resolution_key`), so it moves when they do. `Ok(None)` when the key
-    /// is known only by acquiring:
+    /// Computed by the function acquisition keys with
+    /// ([`source_store_key`](Self::source_store_key)), over the parents a
+    /// root acquisition has (none), so it moves when acquisition's does.
+    /// `Ok(None)` when the key is known only by acquiring:
     /// - a source naming `credentials`: its key folds in each one's, which
     ///   moves with what acquiring it yields (a parent's environment digest,
     ///   D22);
@@ -5672,12 +5753,9 @@ impl Engine {
             return Ok(None);
         }
         // A root acquisition's chain holds no keys: no parents.
-        Ok(Some(crate::engine::credential_store::resolution_key(
-            &addr.format(),
-            &source_config_key(source, &self.cfg.root)
-                .with_context(|| format!("credential {addr} via {}", source.label()))?,
-            &[],
-        )))
+        self.source_store_key(addr, source, &[])
+            .with_context(|| format!("credential {addr} via {}", source.label()))
+            .map(Some)
     }
 
     /// The store entry a run acquiring `addr` through `source` would be
@@ -6072,7 +6150,7 @@ mod tests {
             acquired_at: SystemTime::UNIX_EPOCH,
             key: "k".to_string(),
             from_disk: false,
-            derived_from: Vec::new(),
+            derived_from: Vec::new().into(),
         };
         let held = |cell: &CredentialCell| {
             cell.current

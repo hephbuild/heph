@@ -91,7 +91,7 @@ fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acqu
         acquired_at: clock.wall() - ago,
         key: key.to_string(),
         from_disk: false,
-        derived_from: Vec::new(),
+        derived_from: Vec::new().into(),
     }
 }
 
