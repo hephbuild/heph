@@ -198,6 +198,15 @@ Several credentials of one vendor on one target, such as two AWS accounts each
 on its own profile, follow that vendor's presenter's rules: see
 [Two AWS accounts on one target](plugins/aws.md#two-aws-accounts-on-one-target).
 
+A credential target (`driver = "auth.credential"`) takes these options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `sources` | required | The ordered chain (see [The chain](#the-chain)). At least one entry. |
+| `present` | none | The presentation of every source that does not set its own (see [Presentation](#presentation)). |
+| `ttl` | none | A lifetime for material whose source reports none; set it under the true lifetime. Material with no expiry is never written to disk (see [Caching acquired material](#caching-acquired-material)). |
+| `persist` | `True` | `False` keeps the material, and what is derived from it, in the acquiring process's memory only: never written to `<home>/auth/`, acquired again by each `heph`. Reaches no hash (see [What is on disk](#what-is-on-disk)). |
+
 ## The chain
 
 > A probe answers **"is this source applicable here?"**, not **"will it
@@ -1510,7 +1519,8 @@ process cache hands out only usable material.
   inventing a mechanism, only owning one — with one difference worth stating:
   `<home>` is the *workspace's* home (`.heph` unless `homeDir` says
   otherwise), not a user-level directory, so credentials are per checkout and
-  `rm -rf .heph` is a logout.
+  `rm -rf .heph` is a logout. `persist = False` on a credential keeps it, and
+  what is derived from it, out of this tier (see [What is on disk](#what-is-on-disk)).
 - **No daemon.** Same reasoning as the local build cache.
 
 An `exec` source's `env` is keyed with `${workspace}` rendered, so two checkouts
@@ -1698,6 +1708,62 @@ is skipped — and only after its entry is read again under that lock, so an
 acquisition's fresh write is never taken for the stale entry it replaced. An
 orphan therefore lasts until the first `heph` process to acquire a credential
 after it lapses, not until logout.
+
+### What is on disk
+
+heph's material store, `<home>/auth/` (the workspace's home), holds
+credential state in plaintext, protected by its modes: one `<key>.json`
+entry per resolution key (the address, the source that won, the material's
+fields and expiry, the credentials it was derived under), and a producer's
+files under `files/<key>/`, staged under `files/live/<pid>/` until promoted.
+Directories are `0700`, entries and files `0600`.
+
+A store root found with looser modes (an older heph, a `mkdir -p` in a setup
+script) is tightened to `0700` when heph writes to it. Nothing else heph
+writes holds material: a presentation's files live in the run's sandbox and
+go with it, and no artifact, event or def carries material.
+
+**Kept out of Time Machine.** On macOS the store root carries the extended
+attribute `tmutil addexclusion` sets
+(`com.apple.metadata:com_apple_backup_excludeItem`), so Time Machine leaves
+it, and everything under it, out of backups: material must not reach a
+backup disk that outlives its expiry. heph sets it when it creates or opens
+the root and it lacks it, so a root an older heph made is marked the next
+time it is used. A filesystem without extended attributes, or a refusal, is
+a warning, never a failure; `tmutil isexcluded <dir>` says whether it took.
+Linux has no standard marker that backup tools honour, so nothing is set
+there: exclude `<home>/auth` in the backup tool's own configuration.
+
+**`persist = False` keeps a credential off disk.** On a credential,
+`persist = False` (default `True`) keeps its material in the acquiring
+process's memory only: it is never written to `<home>/auth/` and never read
+from it, so each `heph` process acquires it again (which can mean running its
+source's command, or a producer, once per process). What is derived from it
+stays off disk too: a credential delegating to it, a producer credential
+whose dependency closure uses it, and a credential whose source's
+`credentials` names it.
+
+```python
+target(
+    name    = "prod",
+    driver  = "auth.credential",
+    sources = [heph.auth.exec(["vault", "kv", "get", "-field=token", "secret/prod"],
+                              kind = "bearer", ttl = "10m")],
+    persist = False,   # each heph asks vault again; nothing under <home>/auth
+)
+```
+
+- An entry written before `persist = False` was declared is not served, but
+  it stays on disk until it lapses and the store's sweep removes it, or
+  `heph auth logout` does.
+- A memory-only producer's files are never promoted: they stay staged under
+  `<home>/auth/files/live/<pid>/` for the run, and the next `heph` sweeps
+  them once the process is gone.
+- The flag reaches no hash, not even the credential's def hash: it says where
+  material is kept, never which identity or what it is. Setting or clearing
+  it rebuilds nothing.
+- `heph auth status` and `heph auth explain` report nothing held on disk for
+  such a credential.
 
 ## Live state: `cache.max_age_local`
 
