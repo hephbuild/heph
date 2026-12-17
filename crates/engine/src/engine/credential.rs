@@ -2317,8 +2317,8 @@ impl Engine {
 
         // A target source is keyed on what it was derived from, resolved
         // here, before the store: the credential it delegates to, or the
-        // producer's definition and the credentials its dependency closure
-        // uses. Its key otherwise names only the target, so a delegate's
+        // producer's definition, the credentials its dependency closure
+        // uses and what its hashed inputs hold. Its key otherwise names only the target, so a delegate's
         // other identity, an edited producer or a re-signed-in parent would
         // be served what the old one minted until it expired.
         let target_source = match self.source_component(source)? {
