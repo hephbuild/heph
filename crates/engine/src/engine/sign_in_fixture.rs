@@ -12,6 +12,8 @@
 //! - `cli` (string, optional): a program run as `<cli> login` by `login`
 //!   (interactive) and `<cli> acquire` by `acquire`, with
 //!   `HOME=<state>/home`; a non-zero exit fails either.
+//! - `role` (string, optional): the declaration's own answer to `role`, so
+//!   no choice is asked (`ChoiceFrom::Declared`).
 //! - `fail_after_choice` (bool): `login` fails once the role is stored.
 //! - `swallow_refusal` (bool): `login` ignores a refused `choose`.
 //!
@@ -23,9 +25,9 @@ use crate::engine::PluginParts;
 use crate::engine::credential_state::{Answer, ChoicePrompt, Hold, LoginTerminal};
 use hplugin::credential::Material;
 use hplugin::credential::source::{
-    Acquired, ChoiceFrom, ChoiceRequest, Chosen, CommandRequest, CredentialSource, LoginContext,
-    LoginRequest, MaterialKindDecl, ProbeOutcome, SignIn, SignInDecl, SignInReport, SourceContext,
-    Yield,
+    Acquired, ChoiceFrom, ChoiceRequest, ChoiceSlot, Chosen, CommandRequest, CredentialSource,
+    LoginContext, LoginRequest, MaterialKindDecl, ProbeOutcome, SessionStatus, SignIn, SignInDecl,
+    SignInReport, SignInStatus, SourceContext, Yield,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -50,6 +52,36 @@ pub struct Control {
     /// Every login fails once its role is stored, as the config's
     /// `fail_after_choice` does for one declaration.
     pub fail_after_choice: std::sync::atomic::AtomicBool,
+    /// Every acquire hands back material that expired in 1970, as a CLI
+    /// serving its cached token does once its session cannot renew it. A
+    /// login that re-authenticates clears it, unless
+    /// [`lapse_survives_reauth`](Self::lapse_survives_reauth).
+    pub lapsed: std::sync::atomic::AtomicBool,
+    /// A re-authenticating login leaves [`lapsed`](Self::lapsed) set: a
+    /// session the sign-in does not repair.
+    pub lapse_survives_reauth: std::sync::atomic::AtomicBool,
+    /// When the session's access token expires (RFC 3339), as a login's
+    /// report and `status` say it; unknown when unset.
+    pub token_expires: parking_lot::Mutex<Option<String>>,
+    /// The session's tool cannot renew its token on use: a login's report
+    /// and `status` say `refreshable: false`.
+    pub not_refreshable: std::sync::atomic::AtomicBool,
+    /// `status` fails, as a state whose files cannot be read does.
+    pub status_fails: std::sync::atomic::AtomicBool,
+}
+
+impl Control {
+    fn refreshable(&self) -> bool {
+        !self.not_refreshable.load(Ordering::SeqCst)
+    }
+}
+
+/// The declaration's own `role`, when it names one.
+fn declared_role(config: &serde_json::Value) -> Option<String> {
+    config
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 /// Plugin `fake`, serving component `fake.account`.
@@ -161,7 +193,11 @@ impl CredentialSource for FakeAccount {
                 reason: Some("no session token".to_owned()),
             });
         };
-        let Some(role) = ctx.choice("role", account).await? else {
+        let role = match declared_role(config) {
+            Some(role) => Some(role),
+            None => ctx.choice("role", account).await?,
+        };
+        let Some(role) = role else {
             return Ok(Acquired::NeedsLogin {
                 argv: Vec::new(),
                 reason: Some(format!("no role chosen for account {account}")),
@@ -170,11 +206,15 @@ impl CredentialSource for FakeAccount {
         if let Some(req) = cli_request(ctx, config, "acquire")? {
             ctx.run_command(req).await?;
         }
-        let expires = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            + 3600;
+        let expires = if self.control.lapsed.load(Ordering::SeqCst) {
+            1
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                + 3600
+        };
         Ok(Acquired::Material(Material {
             fields: [
                 (
@@ -231,15 +271,25 @@ impl SignIn for FakeAccount {
             ctx.state_write("home/token", format!("tok-{n}").as_bytes())
                 .await?;
         }
-        let chosen = ctx
-            .choose(ChoiceRequest {
-                id: "role".to_owned(),
-                scope: account.to_owned(),
-                subject: format!("account {account}"),
-                options: strings(config, "roles"),
-                hint: Some("set `role` on the declaration".to_owned()),
-            })
-            .await;
+        if req.reauth && !self.control.lapse_survives_reauth.load(Ordering::SeqCst) {
+            self.control.lapsed.store(false, Ordering::SeqCst);
+        }
+        let chosen = match declared_role(config) {
+            Some(value) => Ok(Chosen {
+                value,
+                from: ChoiceFrom::Declared,
+            }),
+            None => {
+                ctx.choose(ChoiceRequest {
+                    id: "role".to_owned(),
+                    scope: account.to_owned(),
+                    subject: format!("account {account}"),
+                    options: strings(config, "roles"),
+                    hint: Some("set `role` on the declaration".to_owned()),
+                })
+                .await
+            }
+        };
         let chosen = match chosen {
             // A source that ignores the host's refusal (which no source
             // should): the host still ends the login with it.
@@ -258,7 +308,34 @@ impl SignIn for FakeAccount {
             subject: format!("account {account}"),
             selections: vec![("role".to_owned(), chosen)],
             session_expires: None,
-            refreshable: true,
+            refreshable: self.control.refreshable(),
+            token_expires: self.control.token_expires.lock().clone(),
+        })
+    }
+
+    async fn status(
+        &self,
+        _ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<SignInStatus> {
+        anyhow::ensure!(
+            !self.control.status_fails.load(Ordering::SeqCst),
+            "fake.account: the session file is torn"
+        );
+        let account = text(config, "account")?;
+        Ok(SignInStatus {
+            subject: format!("account {account}"),
+            choices: vec![ChoiceSlot {
+                id: "role".to_owned(),
+                scope: account.to_owned(),
+                declared: declared_role(config),
+            }],
+            session: SessionStatus {
+                subject: format!("session {}", text(config, "session")?),
+                token_expires: self.control.token_expires.lock().clone(),
+                session_expires: None,
+                refreshable: self.control.refreshable(),
+            },
         })
     }
 }

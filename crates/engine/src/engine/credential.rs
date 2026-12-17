@@ -68,7 +68,9 @@ pub use crate::engine::credential_store::{CredentialStore, Material};
 
 #[path = "credential_sign_in.rs"]
 mod sign_in;
-pub use sign_in::{SignInGenerations, SourceLogin, SourceSignIn};
+pub use sign_in::{
+    CredentialSignInStatus, SignInGenerations, SignedInAndStillFails, SourceLogin, SourceSignIn,
+};
 
 #[path = "credential_lapse.rs"]
 mod lapse;
@@ -1303,7 +1305,7 @@ pub fn source_login(src: &SourceDecl) -> &[Vec<String>] {
 ///
 /// Both flags false *and* the annotation. The flags alone are the scratch shape
 /// too, so the annotation is what tells them apart.
-pub(crate) fn is_credential_input(i: &Input) -> bool {
+pub fn is_credential_input(i: &Input) -> bool {
     !i.hashed && !i.runtime && is_credential(&i.annotations)
 }
 
@@ -4449,9 +4451,9 @@ impl Engine {
     }
 
     /// Drop everything held for one credential, and everything derived under
-    /// it, in this process and on disk. `heph auth login --force`. Returns
-    /// what the disk tier held: a fresh `heph` holds nothing in its process
-    /// tier.
+    /// it, in this process and on disk. `heph auth login --force` and `heph
+    /// auth logout <addr>`. Returns what the disk tier held: a fresh `heph`
+    /// holds nothing in its process tier.
     pub fn forget_credential(
         &self,
         addr: &Addr,

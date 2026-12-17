@@ -158,10 +158,19 @@ pub(crate) fn scrub_line(text: &str, scrub: &Scrub) -> String {
 /// when one does), and a
 /// sign-in that may repair a failed source.
 ///
+/// When `heph auth login` already signed in to a credential and it still
+/// fails ([`SignedInAndStillFails`]), no hint offers that credential's
+/// sign-in again: the failure's own hint says to look past it instead.
+///
 /// Every renderer's one source: [`compact`] appends them to a record's
 /// hints, and the CLI prints them under an error no record carries.
 /// Unscrubbed: a caller that shows them beside scrubbed text scrubs them.
 pub fn chain_hints(e: &anyhow::Error) -> Vec<Hint> {
+    use crate::engine::credential::{AcquireFailed, AuthRequiredError, SignedInAndStillFails};
+    let still_fails = hcore::hmemoizer::find::<SignedInAndStillFails>(e);
+    // A sign-in hint for `addr`, unless signing in to it already failed to
+    // help.
+    let offers = |addr: &Addr| still_fails.is_none_or(|s| s.credential != *addr);
     let mut hints = Vec::new();
     if let Some(h) = downcast_chain_ref::<hplugin::error::RunHints>(e) {
         hints.extend(h.hints.iter().cloned());
@@ -170,7 +179,7 @@ pub fn chain_hints(e: &anyhow::Error) -> Vec<Hint> {
         hints.extend(h.0.iter().cloned());
     }
     // The command is a hint of its own, never glued to the sentence.
-    if let Some(a) = downcast_chain_ref::<crate::engine::credential::AuthRequiredError>(e) {
+    if let Some(a) = sign_in_frame::<AuthRequiredError>(e, still_fails, |a| &a.addr) {
         hints.push(a.hint());
     }
     if let Some(u) = downcast_chain_ref::<crate::engine::invoke::InvocationInUse>(e) {
@@ -180,15 +189,42 @@ pub fn chain_hints(e: &anyhow::Error) -> Vec<Hint> {
         hints.push(l.hint());
     }
     if let Some(l) = hcore::hmemoizer::find::<crate::engine::credential::CredentialLapsed>(e) {
-        // `hints` puts the sign-in first when it offers one.
-        hints.extend(l.hints());
+        // `hints` puts the sign-in first when it offers one; a login that
+        // already signed in to this credential gets the lapse's own advice
+        // alone.
+        if offers(&l.credential) {
+            hints.extend(l.hints());
+        } else {
+            hints.push(l.hint());
+        }
     }
-    if let Some(h) = downcast_chain_ref::<crate::engine::credential::AcquireFailed>(e)
-        .and_then(crate::engine::credential::AcquireFailed::hint)
+    if let Some(h) =
+        sign_in_frame::<AcquireFailed>(e, still_fails, |f| &f.addr).and_then(AcquireFailed::hint)
     {
         hints.push(h);
     }
+    if let Some(s) = still_fails {
+        hints.push(s.hint());
+    }
     hints
+}
+
+/// The `T` on `e`'s chain whose sign-in hint [`chain_hints`] offers: the
+/// first, as ever, or with `still_fails` the first for another credential
+/// than the one signing in to did not repair (a parent its source needs).
+fn sign_in_frame<'e, T: std::error::Error + Send + Sync + 'static>(
+    e: &'e anyhow::Error,
+    still_fails: Option<&crate::engine::credential::SignedInAndStillFails>,
+    addr: impl Fn(&T) -> &Addr,
+) -> Option<&'e T> {
+    let Some(s) = still_fails else {
+        return downcast_chain_ref::<T>(e);
+    };
+    hcore::hmemoizer::walk(e, &mut |f| match f.downcast_ref::<T>() {
+        Some(t) if *addr(t) != s.credential => std::ops::ControlFlow::Break(t),
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .break_value()
 }
 
 /// `e`, recorded against `culprit` and reached through `entry`, compacted:
@@ -2711,6 +2747,73 @@ mod tests {
             let rec = compact(&e, &target("//d:t"), &addr("//d:t"), &Scrub::default());
             let at = rec.diagnostic.location.as_ref().expect("a location");
             assert_eq!(at.stale, changed, "{at:?}");
+        }
+    }
+
+    /// Once signing in to a credential did not repair it, no hint offers its
+    /// sign-in again, whichever frame would (a failed acquisition, a source
+    /// that needs a sign-in, lapsed material); the marker's own hint does.
+    /// A parent credential's sign-in still is, and without the marker every
+    /// frame offers its own as before.
+    #[test]
+    fn signed_in_and_still_fails_drops_only_that_credentials_sign_in_hints() {
+        use crate::engine::credential::{
+            AcquireFailed, AuthRequiredError, CredentialLapsed, LapseCause, SignedInAndStillFails,
+        };
+        let me = addr("//auth:me");
+        let parent = addr("//auth:parent");
+        let login = |a: &Addr| Hint::new(HintKind::Other, format!("run `heph auth login {a}`"));
+        let still = SignedInAndStillFails {
+            credential: me.clone(),
+            source: "exec(tool)".to_owned(),
+        };
+        let failed = |a: &Addr| AcquireFailed {
+            addr: a.clone(),
+            source: "exec(tool)".to_owned(),
+            sign_in: true,
+        };
+        let lapsed = CredentialLapsed {
+            credential: me.clone(),
+            consumer: me.clone(),
+            source_index: 0,
+            source: "exec(tool)".to_owned(),
+            source_hint: None,
+            left: None,
+            waited: std::time::Duration::ZERO,
+            cause: LapseCause::LapsedWhenGot,
+            sign_in: true,
+        };
+        let required = |a: &Addr| AuthRequiredError {
+            addr: a.clone(),
+            source: "exec(tool)".to_owned(),
+            login: Vec::new(),
+            reason: None,
+        };
+
+        // Each frame for the credential signed in to.
+        for e in [
+            anyhow::anyhow!("exit 1").context(failed(&me)),
+            anyhow::Error::new(lapsed.clone()),
+            anyhow::Error::new(required(&me)),
+        ] {
+            let without = chain_hints(&e);
+            assert!(without.contains(&login(&me)), "{without:?}");
+            let hints = chain_hints(&e.context(still.clone()));
+            assert!(!hints.contains(&login(&me)), "{hints:?}");
+            assert!(hints.contains(&still.hint()), "{hints:?}");
+        }
+
+        // A parent the source needs, under the credential's own failure (one
+        // level down, as its own acquisition's shared error rides: anyhow
+        // tells two contexts of a type on one level apart only that way).
+        for e in [
+            hcore::hmemoizer::nest(anyhow::anyhow!("exit 1").context(failed(&parent)))
+                .context(failed(&me)),
+            anyhow::Error::new(required(&parent)),
+        ] {
+            let hints = chain_hints(&e.context(still.clone()));
+            assert!(hints.contains(&login(&parent)), "{hints:?}");
+            assert!(!hints.contains(&login(&me)), "{hints:?}");
         }
     }
 }

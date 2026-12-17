@@ -300,6 +300,7 @@ fn state_format_unknown_refused() {
         selections: vec![("role".into(), chosen.clone())],
         session_expires: None,
         refreshable: true,
+        token_expires: Some("2026-12-17T10:55:38+00:00".into()),
     };
     state.write_meta(&report).unwrap();
     let meta = state.read_meta().unwrap().unwrap();
@@ -996,6 +997,61 @@ async fn logout_read_only_subtree() {
     assert_eq!(out.removed, 2);
     assert_eq!(std::fs::read_dir(state.root()).unwrap().count(), 0);
     assert_eq!(state.generation().unwrap(), None);
+}
+
+/// `logout <addr>` removes the one state, under its lock, and leaves every
+/// other state alone; a state that is not there is "already signed out".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logout_one_state_leaves_the_others() {
+    let (home, state) = fresh();
+    state.bump_generation().unwrap();
+    let other = SignInState::new(state.root(), "c", &parts(&["q"])).unwrap();
+    other.bump_generation().unwrap();
+    let ct = StdCancellationToken::new();
+    let login_locks = locks_for(home.path());
+    let guard = state
+        .lock(&login_locks, || panic!("free"), &ct)
+        .await
+        .unwrap();
+    let waited = Arc::new(AtomicUsize::new(0));
+    let logout = {
+        let (state, home, waited) = (
+            state.clone(),
+            home.path().to_path_buf(),
+            Arc::clone(&waited),
+        );
+        tokio::spawn(async move {
+            let ct = StdCancellationToken::new();
+            logout_state(
+                &state,
+                &locks_for(&home),
+                move || {
+                    waited.fetch_add(1, Ordering::SeqCst);
+                },
+                &ct,
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(waited.load(Ordering::SeqCst), 1, "told it waits");
+    assert!(state.dir().exists(), "removed under a held lock");
+    drop(guard);
+    let removed = tokio::time::timeout(Duration::from_secs(10), logout)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(removed);
+    assert_eq!(state.generation().unwrap(), None, "signed out");
+    assert!(
+        other.generation().unwrap().is_some(),
+        "another session is kept"
+    );
+    let again = logout_state(&state, &locks_for(home.path()), || {}, &ct)
+        .await
+        .unwrap();
+    assert!(!again, "signed out already");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
