@@ -1413,6 +1413,18 @@ and writes it only through the host: paths are `/`-separated parts of
 know is refused, never read as empty), and `tmp/` is the source's scratch,
 which the host empties before and after every login, however it ends.
 
+What the vendor tool writes there is its own sign-in, in its own format: the
+AWS CLI's SSO token cache (`home/.aws/sso/cache/`, see
+[aws](plugins/aws.md#what-heph-writes-and-where)) holds the session's refresh
+token in plaintext, exactly as that CLI keeps it outside heph, and it stays
+until `heph auth logout`. heph does not encrypt it: the tool has to read it.
+An `exec` source over a vendor CLI (`heph.gcp.access_token`, whose gcloud
+keeps its credential database in `~/.config/gcloud` or `CLOUDSDK_CONFIG`)
+leaves the tool's sign-in wherever the tool keeps it; heph neither moves nor
+marks it. heph's own store holds only acquired material, short-lived by rule
+(see [What is on disk](#what-is-on-disk)): no source hands a vendor refresh
+token to the engine as material.
+
 **The generation.** A random value the host keeps beside the state. Login
 replaces it under the state's lock before its first change and again however
 it ends: signed in, failed or cancelled. A build reads it once per
@@ -1426,7 +1438,7 @@ of one run two keys. One accepted exemption: a login process killed outright
 (SIGKILL, a crash) runs nothing on its way out, so the generation it set
 before calling the source stays current until the next login, and material
 another run minted under it during the login can be served until it expires.
-`heph auth login --force` (or `heph auth logout`) ends it. No `generation` means signed out: the build
+`heph auth login --force` (or `heph auth logout <addr>`, or `--all`) ends it. No `generation` means signed out: the build
 fails with `heph auth login <addr>` before any store lookup, whatever else
 the directory holds, and the next login empties it first. No other source's
 key moves. Nothing about the state, the generation or a choice reaches a
@@ -1465,7 +1477,7 @@ choice is asked.
 another sign-in to the same state), re-checks the source unless a flag asks
 otherwise, and calls `login` with `reauth` (`--force`) and `rechoose`
 (`--force` or `--rechoose <addr>`). If the re-check ran the source's own
-command and it failed, `reauth` is set too: the session the source would
+command and it failed, or handed back material already lapsed, `reauth` is set too: the session the source would
 trust because it looks fresh is what failed (a token revoked at the portal).
 A probe's skip, such as a choice not made yet, leaves it off. Several credentials sharing one state sign
 in once per invocation: under `--force`, only the first login of each state
@@ -1474,11 +1486,40 @@ source whose sign-in only runs commands changes nothing, and says so. It
 prints the report:
 
 ```
-//auth:aws: signed in to account 123456789012 at https://acme.awsapps.com/start, role Developer (stored; change with heph auth login --rechoose //auth:aws), token refreshes until the session ends; state ~/.heph/auth-state/3f2a…
+//auth:aws: signed in to account 123456789012 at https://acme.awsapps.com/start, role Developer (stored; change with heph auth login --rechoose //auth:aws); token expires 2026-12-17T10:55:38+00:00, renewed on use; session end unknown; state ~/.heph/auth-state/3f2a…
 ```
 
-`heph auth status` prints the same line under the credential's row, and a row
-that needs a sign-in names the probe's reason (`not signed in; run: heph auth
+`token expires` is the access token's expiry; a token past it that the
+source's tool can renew (`renewed on use`) still works. `session ends` is
+printed only when the source can learn when the session itself ends, and
+reads `session end unknown` otherwise.
+
+`heph auth status` asks each source, without running anything, what its
+state says now about *that* credential, because a state is shared: every
+declaration naming the same parts (accounts under one SSO session) shares one
+sign-in. Under each row it prints the credential's own part, its subject and
+each choice answered (declared, else its stored answer, else `no <id>
+chosen`); the session is the state's, printed once under the table with the
+credentials that use it:
+
+```
+//auth:dev     needs sign-in  aws.sso_account(...)  no role chosen for account 333333333333; run: heph auth login //auth:dev
+  account 333333333333 at https://acme.awsapps.com/start, no role chosen; sign-in session 1
+//auth:stage1  ok             aws.sso_account(...)  not checked
+  signed in to account 111111111111 at https://acme.awsapps.com/start, role Admin (chosen; change with heph auth login --rechoose //auth:stage1); sign-in session 1
+
+sign-in sessions:
+  1. SSO session `heph` at https://acme.awsapps.com/start (us-west-2): token expires 2026-12-17T10:55:38+00:00, renewed on use; session end unknown; state ~/.heph/auth-state/16da…
+     used by //auth:dev, //auth:stage1 (in this listing)
+```
+
+`used by` names the credentials *in this listing* that use the session, and
+says so on every listing, the unnarrowed one included: a state is per user,
+so a credential outside the selection (`heph auth status //auth/dev/...`), or
+in another checkout, may use it too, and `heph auth logout` of any of them
+signs every one of them out.
+
+A row that needs a sign-in names the probe's reason (`not signed in; run: heph auth
 login //auth:aws`). The source's interactive command (a device-code prompt)
 writes to stderr, never stdout, so `--json` stdout stays the document; a
 terminal is held as the TUI pause for input (the command owns the keys and
@@ -1489,19 +1530,85 @@ and the remaining credentials are still signed in (unless `--fail-fast`);
 the command then exits 1. A build that finds the source signed out, or its
 session ended, fails with the usual `heph auth login` hint; it never prompts.
 
-**`heph auth logout`** clears the material store, then each state directory:
-it takes the state's lock, renames the directory away atomically, and deletes
-it. A login in progress finishes first. A symlinked `~/.heph/auth-state` is
-refused, by login and logout alike, with an error naming the link and its
-target: heph keeps the state only in a real directory, so that logout removes
-everything login wrote. The states are per user, so this signs you out in
-every checkout, and the command says so when it removed any. `--json` always carries `state`, the
-root, even when nothing was there.
+**`heph auth logout <addr>...`** forgets each named credential's material
+(both tiers, under any source or parent identity) and what was derived under
+it (see below), then removes the state of
+each of its sources that signs in itself; **`heph auth logout --all`** clears
+the whole material store, then every state directory. A bare `heph auth
+logout` is a usage error (exit 2): forgetting everything is asked for by name.
+On a target that is not a credential, logout is refused naming the
+credentials it reaches, and suggests logging out only those the others are
+derived under. Each state is
+removed the same way: logout takes the state's lock, renames the directory
+away atomically, and deletes it. A login in progress finishes first. A
+symlinked `~/.heph/auth-state` is refused, by login and logout alike, with an
+error naming the link and its target: heph keeps the state only in a real
+directory, so that logout removes everything login wrote. The states are per
+user, so either form signs you out in every checkout, and the command says so,
+once, when it removed any. `--json` always carries `state`, the root, even when
+nothing was there.
+
+A state is a session, not a credential: accounts behind one SSO session share
+it. Logging out one of them signs out every credential that signs in through
+that state, and the command says so once, after the lines that name the
+states. Two
+credentials named together that share a state remove it once; the second
+says whose state it was. Their stored entries stay on disk, but they are
+keyed under the generation that is now gone, so none is served again.
+
+Logging out a credential, or `heph auth login --force`, also forgets material
+*derived* under it, in both tiers: a credential whose source named this one in
+its `credentials`, delegated to it (`sources = ["//auth:this"]`), or is
+produced by a target whose dependency closure used it (`credentials = [...]`
+on the producer, or on any target it reaches through its deps,
+transitively), and anything derived under those, transitively. A derived
+credential's key folds its parents' keys, which are computed from
+configuration, not from the parents' material, so without this a kubeconfig
+minted with the old token would be served until it expired. Each store entry
+records `derived_from`, the addresses of every credential its material was
+derived under (transitively, so one pass over the store finds them), and each
+process-tier cell holds the same list. The line says what went: `//tools:gcp:
+forgot 1 cached entry, and 2 derived from it (//tools:kubeconfig-a,
+//tools:kubeconfig-b)`; `--json` lists them as `credentials[].derived[]`,
+`{addr, forgotten}`. A producer's credentials, its own and its deps', are
+acquired before its key is computed (see "Caching acquired material"), so
+the list names each of them, a dep's included. The producer's own are read
+again from its run once it ends: what the run held, not what the process
+cache holds by then. One forgotten and acquired again by another request
+while the producer waited (under another source, or another sign-in) is named with what it was
+derived under, and what the producer minted from it is not written to disk,
+since its key names the identity acquired before the run. A dep's run holds
+its credentials out of the producer's sight, so heph checks the process
+cache instead: if any credential the key was computed from no longer holds
+the key it had when the run ends (forgotten, or acquired again under
+another source while the deps ran), the material is not written to disk
+either. It is still handed to this run. An entry written before the
+store recorded `derived_from` (store format 1) is never served: what it was
+derived under is unknown. The first acquisition after the upgrade replaces
+it.
 
 A running heph (a long build, a watch, the editor) keeps material it already
 holds after a logout or a re-login until that material expires. On a reused
 self-hosted runner, the state and a stored choice outlive the job:
-`heph auth logout` at the end of the job is the reset.
+`heph auth logout --all` at the end of the job is the reset.
+
+After upgrading heph, don't keep running an older heph on the same home
+(`<home>/auth`) or the same `~/.heph/auth-state`. The store format differs, so
+each fetches again what the other filed; and an older heph's logout does not
+drop derived entries, so a kubeconfig this version filed under a credential
+the older one logged out stays in the store, and this version serves it.
+
+A logout does not stop a build already running in another terminal, and that
+build can write material derived under the old token after the logout ends:
+a producer or a source naming `credentials` that was minting from it when the
+logout landed stores what it mints. When the parent signs in itself, that
+material is keyed under the generation the logout ended, and nothing serves
+it again. When the parent is a plain or argv source, its key is the parent's
+configuration, which the logout does not change, so it is served until it
+expires: run the logout once that build ends, or run it again. The store
+cannot tell the old token from one acquired again under the same
+configuration, and keying derived material on its parent's material instead
+would mint it again on every refresh of the parent.
 
 ### What to list in `plugins:`
 
@@ -1634,7 +1741,7 @@ at once instead, naming the source (its index and `hint`):
 
 Both mean the source's own session needs renewing, or the command needs telling
 to renew material near its expiry. When the source has a sign-in (`login`
-commands), the failure offers
+commands, or a source that signs in itself), the failure offers
 `heph auth login <credential>`, the lapsed credential's address, as its first
 `help:` line, and the line after it only says why that is the renewal. It is
 carried typed (`CredentialLapsed.sign_in`), never read
@@ -1684,43 +1791,6 @@ identity it carries, until it expires or `heph auth login --force <addr>`
 forgets it. This is the same accepted exemption as an `exec` source's files.
 The definition joined the key in one release, so every stored producer entry
 was fetched once more after that upgrade.
-
-`heph auth login --force` also forgets material *derived* under the
-credential, in both tiers: a credential whose source named this one in its
-`credentials`, delegated to it (`sources = ["//auth:this"]`), or is
-produced by a target whose dependency closure used it (`credentials = [...]`
-on the producer, or on any target it reaches through its deps,
-transitively), and anything derived under those, transitively. A derived
-credential's key folds its parents' keys, which are computed from
-configuration, not from the parents' material, so without this a kubeconfig
-minted with the old token would be served until it expired. Each store entry
-records `derived_from`, the addresses of every credential its material was
-derived under (transitively, so one pass over the store finds them), and each
-process-tier cell holds the same list. A producer's credentials, its own and
-its deps', are acquired before its key is computed (see above), so the list
-names each of them, a dep's included. The producer's own are read again from
-its run once it ends: what the run held, not what the process cache holds by
-then. One forgotten and acquired again by another request while the producer
-waited (under another source) is named with what it was derived under, and
-what the producer minted from it is not written to disk, since its key names
-the identity acquired before the run. A dep's run holds its credentials out
-of the producer's sight, so heph checks the process cache instead: if any
-credential the key was computed from no longer holds the key it had when the
-run ends (forgotten, or acquired again under another source while the deps
-ran), the material is not written to disk either. It is still handed to this
-run. An entry written before the store
-recorded `derived_from` (store format 1) is never served: what it was derived
-under is unknown. The first acquisition after the upgrade replaces it.
-
-A forced login does not stop a build already running in another terminal,
-and that build can write material derived under the old token after the
-login ends: a producer or a source naming `credentials` that was minting from
-it when the login landed stores what it mints. Its key is the parent's
-configuration, which the login does not change, so it is served until it
-expires: run the forced login once that build ends, or run it again. The
-store cannot tell the old token from one acquired again under the same
-configuration, and keying derived material on its parent's material instead
-would mint it again on every refresh of the parent.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so two different tokens behind one declaration would share a
@@ -1783,8 +1853,14 @@ declare (the network, a host file), and runtime-only deps. An uncached
 input-less leaf whose output is not a function of its definition (`date >
 out`) keys the producer's credential apart in every process: no typed signal
 says a run is pure, so it is over-keyed, the safe way. When a producer's
-credential is stale for a reason none of this sees, `heph auth logout` clears
-the store and the next acquire runs the producer again.
+credential is stale for a reason none of this sees, `heph auth logout <cred>`
+forgets it and the next acquire runs the producer again. `heph auth login
+--force` does nothing for it: its source is a target, which does not sign in.
+
+A parent's key carries its sign-in generation (for a source that signs in
+itself), so a re-login, or a logout of the session it signs in through, keys
+every credential derived under it apart: a delegation, a producer's, and one
+whose source's `credentials` names it.
 
 What that costs: the inputs resolve after the closure's credentials (so a
 loop through one fails as a loop before any input is built), as the
@@ -1815,8 +1891,8 @@ credentials are acquired again by every process rather than failing.
 A known gap: entries an older heph wrote for an `env` or `oidc` source whose
 credential declared a `ttl` are still on disk, and are served until that `ttl`
 runs out, because the disk tier is looked up before the source is asked
-anything. They age out within the `ttl`; `heph auth logout` clears them at
-once.
+anything. They age out within the `ttl`; `heph auth logout <addr>` (or
+`--all`) clears them at once.
 
 **Material with no expiry is never written to disk.** A one-hour session token
 cached for an hour is a convenience; a long-lived API token written to
@@ -1860,22 +1936,22 @@ after it lapses, not until logout.
 
 ### What is on disk
 
-heph's material store, `<home>/auth/` (the workspace's home), holds
-credential state in plaintext, protected by its modes: one `<key>.json`
-entry per resolution key (the address, the source that won, the material's
-fields and expiry, the credentials it was derived under), and a producer's
-files under `files/<key>/`, staged under `files/live/<pid>/` until promoted.
-Directories are `0700`, entries and files `0600`.
+Two roots hold credential state, both in plaintext, protected by their modes:
+
+| Where | What | Modes |
+|---|---|---|
+| `<home>/auth/` (the workspace's home) | heph's material store: one `<key>.json` entry per resolution key (the address, the source that won, the material's fields and expiry, the credentials it was derived under); a producer's files under `files/<key>/`, staged under `files/live/<pid>/` until promoted | directories `0700`, entries and files `0600` |
+| `~/.heph/auth-state/<digest>/` (per user) | a signing-in source's state: the host's bookkeeping and the vendor tool's own sign-in (see "State" under [Sources that sign in themselves](#sources-that-sign-in-themselves)) | directories `0700`, files `0600` |
 
 A store root found with looser modes (an older heph, a `mkdir -p` in a setup
 script) is tightened to `0700` when heph writes to it. Nothing else heph
 writes holds material: a presentation's files live in the run's sandbox and
 go with it, and no artifact, event or def carries material.
 
-**Kept out of backups.** Material must not reach a backup disk that outlives
-its expiry, so the store root is marked twice:
+**Kept out of backups.** Material and sign-in files must not reach a backup
+disk that outlives their expiry, so both roots are marked:
 
-- **`CACHEDIR.TAG`, on Linux and macOS.** The root holds a
+- **`CACHEDIR.TAG`, on Linux and macOS (the store root).** The root holds a
   [Cache Directory Tag](https://bford.info/cachedir/): a file named
   `CACHEDIR.TAG` starting with `Signature: 8a477f597d28d172789f06886806bc55`.
   borg (`--exclude-caches`), restic (`--exclude-caches`), GNU tar
@@ -1889,17 +1965,19 @@ its expiry, so the store root is marked twice:
   root that is itself a link is used but not marked (neither the tag nor the
   Time Machine attribute below).
   A failure to write it is logged at debug, never a failure. The store's own
-  walks pass over it, and `heph auth logout`, which removes the whole root,
-  gets it back with the next write.
-- **Time Machine, on macOS.** Time Machine ignores the tag, so the root also
-  carries the extended attribute `tmutil addexclusion` sets
+  walks pass over it, and a logout that removes the whole root gets it back
+  with the next write.
+- **Time Machine, on macOS (both roots).** Time Machine ignores the tag, so
+  each root also carries the extended attribute `tmutil addexclusion` sets
   (`com.apple.metadata:com_apple_backup_excludeItem`), and Time Machine
-  leaves it, and everything under it, out. Set under the same rule as the
-  tag. A filesystem without extended attributes, or a refusal, is a warning,
-  never a failure; `tmutil isexcluded <dir>` says whether it took.
+  leaves it, and everything under it, out. heph sets it when it creates or
+  opens a root that lacks it, so a root an older heph made is marked the
+  next time it is used. A filesystem without extended attributes, or a
+  refusal, is a warning, never a failure; `tmutil isexcluded <dir>` says
+  whether it took.
 
-A backup tool that honours neither still copies the root: exclude
-`<home>/auth` in its own configuration.
+A backup tool that honours neither still copies the roots: exclude
+`<home>/auth` and `~/.heph/auth-state` in its own configuration.
 
 **`persist = False` keeps a credential off disk.** On a credential,
 `persist = False` (default `True`) keeps its material in the acquiring
@@ -1922,7 +2000,7 @@ target(
 
 - An entry written before `persist = False` was declared is not served, but
   it stays on disk until it lapses and the store's sweep removes it, or
-  `heph auth logout` does.
+  `heph auth logout <addr>` (or `--all`) does.
 - A memory-only producer's files are never promoted: they stay staged under
   `<home>/auth/files/live/<pid>/` for the run, and the next `heph` sweeps
   them once the process is gone.
@@ -1931,6 +2009,8 @@ target(
   it rebuilds nothing.
 - `heph auth status` and `heph auth explain` report nothing held on disk for
   such a credential.
+- It does not reach a signing-in source's state: the vendor tool's sign-in
+  under `~/.heph/auth-state` is kept until `heph auth logout` either way.
 
 ## Live state: `cache.max_age_local`
 
@@ -2710,11 +2790,33 @@ restores reproducibility, not access control.
 
 | Command | Does |
 |---|---|
-| `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin, reason, sign_in}` per credential (`expires_at`, `login`, `needs_plugin`, `reason` and `sign_in` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. `reason`, on `needs_sign_in`: why the source does not apply, as its probe said. `sign_in`, for a source that signs in itself and is signed in: `{subject, selections, session_expires, refreshable, state}`, its last sign-in's report; `selections` is `[{id, value, from}]` with `from` one of `declared`, `env`, `stored`, `only`, `prompt`; `session_expires` (RFC 3339) absent when the source cannot tell; `state` the state's directory. |
+| `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. Runs no source and builds no producer: `ok` means the chosen source's probe passed (its tool is installed, its variable set), and the row says what else is known. `held, expires <at>` when the credential store holds material from that source a run would still be handed; `not checked` otherwise, with one line under the table saying so: a session behind the source that has ended (a CLI whose login lapsed) still reads `ok`, and `heph auth login <addr>` runs the source and signs in again if it has. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, material, login, needs_plugin, reason, sign_in}` per credential (`expires_at`, `material`, `login`, `needs_plugin`, `reason` and `sign_in` absent when they do not apply); `material`, on `ok` only, is `held` or `not_checked`, as the row says; the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. `reason`, on `needs_sign_in`: why the source does not apply, as its probe said. `sign_in`, for a source that signs in itself and whose state is signed in: `{subject, selections, unchosen, session, token_expires, session_expires, refreshable, state, shared_with}`, as the state says now. `subject`, `selections` and `unchosen` are this credential's own: `selections` is `[{id, value, from}]`, each choice answered (declared, else its stored answer, `from` being where that answer came from: one of `declared`, `env`, `stored`, `only`, `prompt`), and `unchosen` the ids of its choices not answered (absent when none). The rest is the state's, shared by every credential naming the same session: `session` what it is; `token_expires` (RFC 3339) its access token's expiry, absent when the source cannot tell; `session_expires` (RFC 3339) when the session ends, absent when the source cannot tell (never the access token's expiry); `refreshable` whether the source's tool can renew the token on use; `state` the state's directory; `shared_with` the other credentials in this listing using the same state, absent when none. `shared_with` is listing-scoped: a narrowed selection, or another checkout, may hold more credentials on the same state, and logging out any of them signs them all out. To group rows that share a sign-in, an agent groups them by `sign_in.state`, the state's identity, not by `shared_with`. |
 | `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches, refresh, expiry}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), one per remote cache naming the credential (see "Remote caches"), and the refresh-ahead prediction from material already held (absent when nothing holds it; see "Predicting it" under "Refresh ahead"); it exits 0 when nothing applies. |
-| `heph auth login [addr] [--force \| --rechoose]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails or hands back material a run would not be handed (already expired, or inside its skew margin: the run's `CredentialLapsed`, see "Where it enters a run") — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire, and a CLI that exits 0 with its cached token, expired, by the check. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. A source that signs in itself is signed in through the engine (see "Sources that sign in themselves"), once per state under `--force`, and prints its report. `--force` runs the chosen source's login regardless and forgets the credential's cached material, and what was derived under it (see "Caching acquired material"). `--rechoose` (with an address) makes a source's choices again without a new sign-in. Never requires a terminal. `--json` is an array, one `{addr, source, outcome, ran, sign_in, choice_unavailable}` per sign-in in the order they ran: `outcome` is `ran` (the source's commands ran; `ran` lists each argv), `signed_in` (`sign_in` as in `status`), `applies` (re-checked under its lock, another sign-in had landed) or `choice_unavailable` (`choice_unavailable` is `{addr, subject, id, options, var, hint}`: the choice, its options, and the variable that answers it); `[]` when nothing needed signing in to. With the document on stdout, every line for a human and a sign-in command's own stdout go to stderr. Exits 0 when every sign-in succeeded, 1 on a failure or a choice heph could not ask (the list is still closed when every credential was tried), and 130 when cancelled (Ctrl-C at a prompt included). |
-| `heph auth logout` | clears the disk tier, then signs out of every source that signs in itself (each state under its lock; per user, so every checkout). `--json` is `{cleared, state}`: the store's directory and the root of the sign-in states, always present. |
+| `heph auth login [addr] [--force \| --rechoose]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails or hands back material a run would not be handed (already expired, or inside its skew margin: the run's `CredentialLapsed`, see "Where it enters a run") — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire, and a CLI that exits 0 with its cached token, expired, by the check. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. A source that signs in itself is signed in through the engine (see "Sources that sign in themselves"), once per state under `--force`, and prints its report. `--force` runs the chosen source's login regardless and forgets the credential's cached material. `--rechoose` (with an address) makes a source's choices again without a new sign-in. Never requires a terminal. `--json` is an array, one `{addr, source, outcome, ran, sign_in, choice_unavailable}` per sign-in in the order they ran: `outcome` is `ran` (the source's commands ran; `ran` lists each argv), `signed_in` (`sign_in` as in `status`), `applies` (re-checked under its lock, another sign-in had landed) or `choice_unavailable` (`choice_unavailable` is `{addr, subject, id, options, var, hint}`: the choice, its options, and the variable that answers it); `[]` when nothing needed signing in to. With the document on stdout, every line for a human and a sign-in command's own stdout go to stderr. Exits 0 when every sign-in succeeded, 1 on a failure or a choice heph could not ask (the list is still closed when every credential was tried), and 130 when cancelled (Ctrl-C at a prompt included). An address that is not a credential is refused, naming the credentials it reaches (see below). |
+| `heph auth logout <addr>... \| --all` | with credentials named: forgets each one's material in both tiers, and what was derived under it, then signs out of the state of each of its sources that signs in itself (each state under its lock; per user, so every checkout; a state shared by several credentials signs them all out, and is removed once). Every other credential and state is left alone. With `--all`: clears the disk tier, then signs out of every source that signs in itself. A bare `logout` is a usage error (exit 2) naming `--all`, and so is naming credentials and `--all` together. An address that is not a credential is refused before anything is forgotten. `--json` is `{cleared, state, credentials}`: the store's directory (emptied with `--all`; with credentials named, the directory their entries were removed from, not an emptied store) and the root of the sign-in states, always present; `credentials`, empty with `--all`, one `{addr, forgotten, derived, signed_out}` per credential named, in order: `forgotten` the number of store entries removed, `derived` one `{addr, forgotten}` per credential derived under it whose entries went with it, `signed_out` one `{source, state, outcome}` per source that signs in itself, `outcome` `signed_out` or `not_signed_in`. |
 | `heph __auth-helper <presenter>` | hidden. Forwards the calling tool's operation and stdin to the run, and prints the named presenter's answer, in whichever credential-helper protocol that presenter speaks; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
+
+`login` and `logout` on a target that is not a credential (the `kubectl` wrapper
+that uses one, the producer behind one) are refused, and the refusal names what
+they do act on: the credentials the target names, then under each, depth first,
+the ones each of its sources reaches — its own `credentials`, the credential a
+target source delegates to, the ones a producer target names — each marked
+`which signs in` or `which has no sign-in of its own`:
+
+```
+error: //tools:kubectl is a `bash` target, not a credential
+  it uses //tools:kubeconfig, which has no sign-in of its own
+    whose source target(//tools:_kubeconfig) uses //tools:gcp, which signs in
+help: run `heph auth login //tools:gcp`
+```
+
+The walk reads specs and definitions only; it builds and acquires nothing. Each
+address is walked once (a repeat says `(above)`, so a loop ends), no deeper than
+eight credentials, and a producer whose definition does not resolve is said in
+place. `logout`'s `help:` names only the credentials reached that the others
+are derived under (`//tools:gcp` above, since logging it out drops the
+kubeconfig made from it), each with a source the walk found no credential
+under; `login`'s names each one that signs in. A target that names no credential says `and uses no credentials`.
 
 **A build never signs anyone in.** It fails with the exact command to run, and a
 human runs `heph auth login`, where heph owns the terminal because it is the only
