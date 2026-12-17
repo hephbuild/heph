@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use clap_complete::engine::ArgValueCompleter;
-use std::io::Write as _;
 
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
@@ -157,17 +156,14 @@ async fn execute_async(
                 res => res,
             };
             crate::commands::errors::finalize(&ctx, &rs, res, None, |def| {
-                let rows = def
-                    .target_def
-                    .inputs
-                    .iter()
-                    .map(|input| DepRow::new(input, None));
+                let inputs = &def.target_def.inputs;
                 if json.enabled() {
+                    let rows = inputs.iter().map(|input| DepRow::new(input, None));
                     return json.list_iter(rows, &cancelled);
                 }
                 let mut stdout = std::io::stdout().lock();
-                for row in rows {
-                    writeln!(stdout, "{}", row.r#ref).context("printing the deps")?;
+                for input in inputs {
+                    plain_line(&mut stdout, input, None).context("printing the deps")?;
                 }
                 Ok(())
             })
@@ -203,24 +199,20 @@ async fn marking_missing(
     for input in &def.target_def.inputs {
         missing.push(engine.missing_target(rs, &input.r#ref.r#ref).await);
     }
-    let rows = def
-        .target_def
-        .inputs
-        .iter()
-        .zip(&missing)
-        .map(|(input, m)| DepRow::new(input, m.as_ref().map(|m| m.message.as_str())));
     let cancelled = || rs.ctoken().is_cancelled();
     crate::tui::paused!(ctx, {
         if json.enabled() {
+            let rows = def
+                .target_def
+                .inputs
+                .iter()
+                .zip(&missing)
+                .map(|(input, m)| DepRow::new(input, why(m)));
             json.list_iter(rows, &cancelled)?;
         } else {
             let mut stdout = std::io::stdout().lock();
-            for row in rows {
-                match row.missing {
-                    Some(why) => writeln!(stdout, "{}   (missing: {why})", row.r#ref),
-                    None => writeln!(stdout, "{}", row.r#ref),
-                }
-                .context("printing the deps")?;
+            for (input, m) in def.target_def.inputs.iter().zip(&missing) {
+                plain_line(&mut stdout, input, why(m)).context("printing the deps")?;
             }
         }
     });
@@ -229,6 +221,34 @@ async fn marking_missing(
         // Every declared ref resolved: what failed was another one (a
         // transitive dep's), so `get_def`'s error is the answer.
         None => failed().await,
+    }
+}
+
+/// Why a ref is missing, as its row says it.
+fn why(m: &Option<crate::engine::MissingTarget>) -> Option<&str> {
+    m.as_ref().map(|m| m.message.as_str())
+}
+
+/// One line of the text listing: the ref, then in parentheses, three spaces
+/// on, whatever about the input its ref does not say: that it is a
+/// credential the target names (`credentials = [...]`), which the target is
+/// handed at run and whose content reaches no key, and why it is missing.
+/// The ref stays the line's first field, so a script that takes the first
+/// field still gets every ref.
+fn plain_line(
+    out: &mut impl std::io::Write,
+    input: &Input,
+    missing: Option<&str>,
+) -> std::io::Result<()> {
+    let r = &input.r#ref;
+    match (
+        crate::engine::credential::is_credential_input(input),
+        missing,
+    ) {
+        (false, None) => writeln!(out, "{r}"),
+        (true, None) => writeln!(out, "{r}   (credential)"),
+        (false, Some(why)) => writeln!(out, "{r}   (missing: {why})"),
+        (true, Some(why)) => writeln!(out, "{r}   (credential, missing: {why})"),
     }
 }
 
