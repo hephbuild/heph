@@ -3207,6 +3207,242 @@ target(name = "deep", driver = "auth.credential",
     Ok(())
 }
 
+/// `addr`'s material, acquired by name in a request of its own on `engine`.
+async fn acquire_on(
+    engine: &Arc<heph::engine::Engine>,
+    addr: &str,
+) -> anyhow::Result<heph::engine::credential::Acquired> {
+    let addr = heph::htaddr::parse_addr(addr)?;
+    engine
+        .acquire_credential(
+            &engine.new_state(),
+            &addr,
+            &heph::engine::credential::Chain::root(),
+        )
+        .await
+}
+
+/// `acquired`'s field `name`, or empty.
+fn field_of(acquired: &heph::engine::credential::Acquired, name: &str) -> String {
+    acquired
+        .material
+        .fields
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// D22 through a delegation: material a credential delegates to, read from
+/// the job's environment, keys the delegating credential under the
+/// delegate's digest-folded key and is never written to disk. The next job
+/// on a reused machine is handed its own identity, not the last job's.
+#[tokio::test]
+async fn a_delegation_to_environment_material_follows_the_next_jobs_identity() -> anyhow::Result<()>
+{
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "job", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_O1_DELEGATE"])], ttl = "10m",
+       present = {"env": {"JOB": "${heph_e2e_o1_delegate}"}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:job"],
+       present = {"env": {"ALIAS": "${heph_e2e_o1_delegate}"}})
+"#,
+    );
+    {
+        let _job = EnvVar::set("HEPH_E2E_O1_DELEGATE", "o1-delegate-job-1");
+        let got = acquire_on(&ws.engine, "//auth:alias").await?;
+        assert_eq!(field_of(&got, "heph_e2e_o1_delegate"), "o1-delegate-job-1");
+    }
+    let _job = EnvVar::set("HEPH_E2E_O1_DELEGATE", "o1-delegate-job-2");
+    let next = ws.reopen()?;
+    let got = acquire_on(&next, "//auth:alias").await?;
+    assert_eq!(
+        field_of(&got, "heph_e2e_o1_delegate"),
+        "o1-delegate-job-2",
+        "the second job is handed its own identity"
+    );
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(
+            !body.contains("o1-delegate-job-1"),
+            "the first job's material is at rest in {}",
+            f.display()
+        );
+    }
+    Ok(())
+}
+
+/// D22 through a producer: a producer target minting from material read from
+/// the job's environment is keyed under that material's digest-folded key,
+/// so the next job's producer runs again with the next job's identity.
+#[tokio::test]
+async fn a_producer_of_environment_material_follows_the_next_jobs_identity() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "job", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_O1_PRODUCER"])], ttl = "10m",
+       present = {"env": {"JOB": "${heph_e2e_o1_producer}"}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:job"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$JOB\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    {
+        let _job = EnvVar::set("HEPH_E2E_O1_PRODUCER", "job-1");
+        assert_eq!(
+            field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+            "kc-job-1"
+        );
+    }
+    let _job = EnvVar::set("HEPH_E2E_O1_PRODUCER", "job-2");
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-job-2",
+        "the producer runs again under the second job's identity"
+    );
+    Ok(())
+}
+
+/// Editing a producer target (pointing it at another cluster) keys its
+/// credential apart: the next `heph` runs the edited producer rather than
+/// serving what the old one minted until it expires.
+#[tokio::test]
+async fn editing_a_producer_target_mints_its_credential_again() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let build = |version: &str| {
+        format!(
+            r#"
+target(name = "mint", driver = "bash", cache = False, out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-{version}\",\"expires_in\":3600}}' > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#
+        )
+    };
+    ws.write_build_file("auth", &build("v1"));
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-v1"
+    );
+    ws.write_build_file("auth", &build("v2"));
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-v2",
+        "the edited producer's material, not the old one's"
+    );
+    Ok(())
+}
+
+/// A producer that names no credential itself, but depends on an uncached
+/// target that uses one and writes a token the producer embeds, is derived
+/// from that credential: forgetting it mints the producer's credential again.
+#[tokio::test]
+async fn a_producer_is_derived_from_the_credentials_its_deps_use() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let gcp_runs = ws.dir.path().join("gcp-runs");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "gcp", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{g}'; printf '{{\"token\":\"g%s\"}}' \"$(($(wc -l < '{g}')))\""],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"GCP": "${{token}}"}}}})
+target(name = "tok", driver = "bash", cache = False, credentials = ["//auth:gcp"],
+       out = "tok.txt", run = ["printf '%s' \"$GCP\" > tok.txt"])
+target(name = "mint", driver = "bash", cache = False, deps = {{"tok": ["//auth:tok"]}},
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$(cat $SRC_TOK)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            g = gcp_runs.display(),
+        ),
+    );
+    let first = acquire_on(&ws.engine, "//auth:kc").await?;
+    assert_eq!(field_of(&first, "token"), "kc-g1");
+    assert!(
+        first.derived_from.iter().any(|a| a == "//auth:gcp"),
+        "derived from what its dep used: {:?}",
+        first.derived_from
+    );
+
+    let next = ws.reopen()?;
+    next.forget_credential(&heph::htaddr::parse_addr("//auth:gcp")?)?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-g2",
+        "forgetting what the dep used mints the producer's credential again"
+    );
+    Ok(())
+}
+
+/// The keys a target source files its credential under: a delegation's
+/// parents are its delegate's key, a producer's are its driver and def hash
+/// and then each credential its dependency closure uses, by address.
+#[tokio::test]
+async fn target_source_keys_fold_what_they_were_derived_from() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "g", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"token\":\"g\"}'"],
+                                 fields = {"token": "token"})],
+       ttl = "10m",
+       present = {"env": {"G": "${token}"}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:g"],
+       present = {"env": {"ALIAS": "${token}"}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:g"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$G\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    let g = acquire_on(&ws.engine, "//auth:g").await?;
+    let alias = acquire_on(&ws.engine, "//auth:alias").await?;
+    assert_eq!(
+        alias.key,
+        first_source_key(&ws, "//auth:alias", &[format!("delegate:{}", g.key)]).await?
+    );
+
+    let kc = acquire_on(&ws.engine, "//auth:kc").await?;
+    let mint = Arc::clone(&ws.engine)
+        .get_def(
+            ws.engine.new_state(),
+            &heph::htaddr::parse_addr("//auth:mint")?,
+        )
+        .await?;
+    assert_eq!(
+        kc.key,
+        first_source_key(
+            &ws,
+            "//auth:kc",
+            &[
+                format!(
+                    "producer:{}:{}",
+                    mint.driver,
+                    hex::encode(&mint.target_def.hash)
+                ),
+                format!("producer-credential://auth:g:{}", g.key),
+            ]
+        )
+        .await?
+    );
+    Ok(())
+}
+
 /// A producer's non-`credential` output groups are material too, so the
 /// no-expiry-at-rest rule covers them.
 #[tokio::test]

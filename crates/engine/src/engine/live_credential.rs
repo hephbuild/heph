@@ -1292,6 +1292,7 @@ async fn fetch(
     };
     if let Some(hit) = fresher.filter(|h| expires_later(h.material.expires_at, baseline)) {
         let a = Acquired {
+            env_derived: false,
             material: hit.material,
             source: hit.source,
             source_index: refresher.source_index,

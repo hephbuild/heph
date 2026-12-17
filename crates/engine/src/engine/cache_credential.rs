@@ -2437,6 +2437,7 @@ mod tests {
         let cell = http_cell(&addr);
         let home = hcore::fsutil::tempdir().expect("home");
         let lapsed = Acquired {
+            env_derived: false,
             material: Material {
                 expires_at: Some(1),
                 ..material(&[("token", "T")])
@@ -2565,6 +2566,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("build {uri}: {e:#}"));
             let cell = set.credential_cells().next().expect("a credential cell");
             let acquired = Acquired {
+                env_derived: false,
                 material: (*material).clone(),
                 source: "exec(sh)".into(),
                 source_index: 0,

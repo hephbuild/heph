@@ -37,6 +37,7 @@ fn token(value: &str, life: u64) -> Material {
 
 fn acquired(material: Material, key: &str) -> Acquired {
     Acquired {
+        env_derived: false,
         material,
         source: "env(X)".to_string(),
         source_index: 0,

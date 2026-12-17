@@ -84,6 +84,7 @@ fn token(clock: &Clock, value: &str, life: Duration) -> Material {
 /// `material`, acquired `ago` before the clock's now.
 fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acquired {
     Acquired {
+        env_derived: false,
         material,
         source: "env(X)".to_string(),
         source_index: 0,

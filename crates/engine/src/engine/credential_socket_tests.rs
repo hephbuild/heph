@@ -134,6 +134,7 @@ fn lapsed(token: &str) -> Material {
 
 fn acquired(material: Material) -> Acquired {
     Acquired {
+        env_derived: false,
         material,
         source: "exec(test)".to_string(),
         source_index: 0,

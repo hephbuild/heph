@@ -1490,6 +1490,33 @@ process cache hands out only usable material.
   `rm -rf .heph` is a logout.
 - **No daemon.** Same reasoning as the local build cache.
 
+A credential whose source is a **target** keys on what it was derived from
+too, resolved before the store is looked up:
+
+- A **delegation** (`sources = ["//auth:other"]`) folds in the delegate's key
+  (`delegate:<key>`). The delegate is acquired first, every time, and its
+  material is the delegating credential's on a store miss.
+- A **producer** folds in its driver and def hash
+  (`producer:<driver>:<hash>`), so editing it (pointing it at another
+  cluster) mints its credential again rather than serving the old one until
+  it expires. Then, by address, the key of each credential its dependency
+  closure uses (`producer-credential:<addr>:<key>`): the producer's own
+  `credentials`, and those of every target it reaches through its deps,
+  transitively. Each is acquired here under the chain the producer's run, and
+  each dep's, is handed it from (no parent keys), so the key names the
+  identity the runs use.
+
+A parent's key carries its environment digest (below), so another job's
+environment keys the derived credential apart. Credentials whose source is
+not a target key as they always have.
+
+What that costs: one walk over the producer's dependency closure (each node's
+inputs, memoised for the request) and one acquisition per credential it
+finds, on a store hit as well as a miss, once per process per credential. A
+credential used by a dep that is cached, and so never runs, is acquired too:
+a producer's credential can fail on it where it used to be served from the
+store.
+
 An `exec` source's `env` is keyed with `${workspace}` rendered, so two checkouts
 sharing one heph home never share material. The *contents* of the files its
 command reads are not keyed: a committed `tools/aws/config` that changes keeps
@@ -1499,20 +1526,20 @@ forgets the cached material, or wait for it to expire.
 
 `heph auth login --force` also forgets material *derived* under the
 credential, in both tiers: a credential whose source named this one in its
-`credentials`, delegated to it (`sources = ["//auth:this"]`), or is a
-producer target that named it (`credentials = [...]` on the target), and
-anything derived under those, transitively. A derived credential's key is
-computed from configuration, not from the parent's material, so without this
-a kubeconfig minted with the old token would be served until it expired. Each
-store entry records `derived_from`, the addresses of every credential its
-material was derived under (transitively, so one pass over the store finds
-them), and each process-tier cell holds the same list. A producer's own
-credentials are read from the cells its run left (the consumer chain's): the
-credentials its deps used are not followed, since a dep is an ordinary
-target. An entry written before the store recorded `derived_from` (store
-format 1) is never served: what it was derived under is unknown. The first
-acquisition after the upgrade replaces it under the same key; the key itself
-did not move.
+`credentials`, delegated to it (`sources = ["//auth:this"]`), or is
+produced by a target whose dependency closure used it (`credentials = [...]`
+on the producer, or on any target it reaches through its deps,
+transitively), and anything derived under those, transitively. A derived
+credential's key folds its parents' keys, which are computed from
+configuration, not from the parents' material, so without this a kubeconfig
+minted with the old token would be served until it expired. Each store entry
+records `derived_from`, the addresses of every credential its material was
+derived under (transitively, so one pass over the store finds them), and each
+process-tier cell holds the same list. A producer's credentials, its own and
+its deps', are acquired before its key is computed (see above), so the list
+names each of them, a dep's included. An entry written before the store
+recorded `derived_from` (store format 1) is never served: what it was derived
+under is unknown. The first acquisition after the upgrade replaces it.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so two different tokens behind one declaration would share a
@@ -1530,8 +1557,11 @@ expansion in a path do not count: an `exec` or `file` source is persisted as
 before. Such material is still kept for the process, and the key it is handed
 out under folds in a digest of the values read (for a request, of the
 expanded request), so a credential acquired *through* it keys apart when the
-values change. An `http` or `socket` source that reads no variable keys on its
-declaration, which then is the request, and is persisted like any other.
+values change. A credential that delegates to such material is not written to
+disk either, and keys apart with it; a producer whose dependency closure used
+some is written, under a key that folds the digest. An `http` or `socket`
+source that reads no variable keys on its declaration, which then is the
+request, and is persisted like any other.
 
 That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,
 `<home>/auth.key`: 32 random bytes at mode `0600`, created on the first acquire
@@ -2101,12 +2131,15 @@ that tail reaches everything the failure does — the message, `run --json`,
 command that prints a secret it was not handed by heph (its own vendor token,
 say) has it recorded. Its stdout is the credential and is never recorded.
 
-One residual is accepted (E11): when a credential's source is a **target** (a
-producer), the credentials that target itself declares (`credentials = [...]`
-on the producer) are scrubbed from the producer's own records and log, not from
-the consumer's. A consumer whose failure or log quotes the producer's
-credentials shows them unscrubbed. The producer's material, what the credential
-presents, is scrubbed as usual; only the producer's own identity is not.
+When a credential's source is a **target** (a producer), the credentials its
+dependency closure uses (`credentials = [...]` on the producer or on a target
+it reaches through its deps) are acquired under the consumer's chain before
+the producer's key is computed, so they are scrubbed from the consumer's
+recorded failure as well as from the producer's own records and log. One
+residual is accepted (E11): the consumer's *log* is not scrubbed of them. A
+consumer whose log quotes the producer's credentials shows them unscrubbed.
+The producer's material, what the credential presents, is scrubbed as usual;
+only the producer's own identity is not.
 
 **A plugin's log lines are scrubbed too.** A cdylib plugin's `tracing` reaches
 the host through its log sink, and a presenter, a source or a driver in one
