@@ -13,6 +13,14 @@
 //! No daemon. Same reasoning as the local build cache: a disk store plus the
 //! vendor CLIs' own caches already deliver the property people want.
 //!
+//! A credential declaring `persist = False` never reaches the disk tier, in
+//! either direction: its material, and what is derived from it
+//! (`Acquired::memory_only`), is neither written here nor read from here, so
+//! each process acquires it again. The caller decides that; this store only
+//! sees the `put`s it is handed. On macOS the root is excluded from Time
+//! Machine ([`exclude_from_backup`]). See "What is on disk" in
+//! `docs/CREDENTIALS.md`.
+//!
 //! # Two rules about what is written
 //!
 //! **Material with no expiry is never written to disk.** A one-hour session token
