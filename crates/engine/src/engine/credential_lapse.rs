@@ -20,10 +20,16 @@
 //! The first two fail at once, naming the source; only the third is retried.
 //! The cause travels typed in [`CredentialLapsed`], never read back from its
 //! text.
+//!
+//! `heph auth login` asks the same question of a chosen source before it
+//! decides the source works here ([`Engine::acquire_credential_usable`]),
+//! with the same check ([`Got::lapsed_when_got`]): a source a run would
+//! fail on is never one login leaves alone.
 
-use super::{HeldCredential, HeldCredentials, ResolvedCredential};
+use super::{Acquired, Chain, HeldCredential, HeldCredentials, ResolvedCredential};
 use crate::engine::Engine;
 use crate::engine::request_state::RequestState;
+use hbuiltins::plugincredential::CredentialDef;
 use hcore::diagnostic::{Hint, HintKind};
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{Boundary, StageContext as _};
@@ -69,9 +75,25 @@ pub struct CredentialLapsed {
     /// From the acquisition returning to the check that found it lapsed.
     pub waited: Duration,
     pub cause: LapseCause,
+    /// The winning source has a sign-in (`login` commands): `heph auth
+    /// login <credential>` renews the session it serves from, so
+    /// [`sign_in_hint`](Self::sign_in_hint) offers it.
+    pub sign_in: bool,
 }
 
 impl CredentialLapsed {
+    /// The command that renews the source's session, when the source has a
+    /// sign-in and the cause is one a sign-in repairs: material handed back
+    /// lapsed, at once or again. Material its wait outlived is no session's
+    /// fault, and no sign-in shortens the wait.
+    pub fn sign_in_hint(&self) -> Option<Hint> {
+        let repairs = match self.cause {
+            LapseCause::LapsedWhenGot | LapseCause::SameAgain => true,
+            LapseCause::OutlivedByWait { .. } => false,
+        };
+        (self.sign_in && repairs).then(|| super::sign_in_hint(&self.credential))
+    }
+
     /// What to do about it.
     pub fn hint(&self) -> Hint {
         let text = match self.cause {
@@ -149,7 +171,19 @@ impl std::fmt::Display for CredentialLapsed {
 
 impl std::error::Error for CredentialLapsed {}
 
-impl HeldCredential {
+/// One credential's material as its acquisition returned it: what a run
+/// holds across its wait ([`HeldCredential`]), or what `heph auth login`
+/// acquired to ask whether the source works. Both are judged here, by the
+/// same code.
+struct Got<'a> {
+    credential: &'a Addr,
+    def: &'a CredentialDef,
+    acquired: &'a Acquired,
+    /// When its acquisition returned, on the engine's wall clock.
+    got_at: SystemTime,
+}
+
+impl Got<'_> {
     /// Whether its material is usable at `now`: not expired, and not inside
     /// its skew margin.
     fn usable_at(&self, now: SystemTime) -> bool {
@@ -158,16 +192,23 @@ impl HeldCredential {
             .usable_at(now, self.acquired.acquired_at)
     }
 
-    /// This credential's lapse, as measured at `now`.
+    /// The lapse that fails at once ([`LapseCause::LapsedWhenGot`]), when
+    /// the material was no longer usable when its acquisition returned;
+    /// measured at `now`.
+    fn lapsed_when_got(&self, consumer: &Addr, now: SystemTime) -> Option<CredentialLapsed> {
+        (!self.usable_at(self.got_at)).then(|| self.lapse(consumer, now, LapseCause::LapsedWhenGot))
+    }
+
+    /// This credential's lapse, as measured at `now`. `sign_in` is the
+    /// engine's to fill ([`Engine::with_sign_in`]).
     fn lapse(&self, consumer: &Addr, now: SystemTime, cause: LapseCause) -> CredentialLapsed {
         let source_index = self.acquired.source_index;
         CredentialLapsed {
-            credential: self.rc.addr.clone(),
+            credential: self.credential.clone(),
             consumer: consumer.clone(),
             source_index,
             source: self.acquired.source.clone(),
             source_hint: self
-                .rc
                 .def
                 .sources
                 .get(source_index)
@@ -179,7 +220,29 @@ impl HeldCredential {
                 .and_then(|e| e.duration_since(self.got_at).ok()),
             waited: now.duration_since(self.got_at).unwrap_or(Duration::ZERO),
             cause,
+            sign_in: false,
         }
+    }
+}
+
+impl HeldCredential {
+    fn got(&self) -> Got<'_> {
+        Got {
+            credential: &self.rc.addr,
+            def: &self.rc.def,
+            acquired: &self.acquired,
+            got_at: self.got_at,
+        }
+    }
+}
+
+impl HeldCredentials {
+    /// The declaration `credential` was held under.
+    fn def_of(&self, credential: &Addr) -> Option<&CredentialDef> {
+        self.held
+            .iter()
+            .find(|h| h.rc.addr == *credential)
+            .map(|h| &h.rc.def)
     }
 }
 
@@ -214,14 +277,14 @@ impl LapseWatch {
         now: SystemTime,
     ) -> LapseVerdict {
         self.rounds = self.rounds.saturating_add(1);
-        if let Some(h) = held.held.iter().find(|h| !h.usable_at(h.got_at)) {
-            return LapseVerdict::Failed(Box::new(h.lapse(
-                consumer,
-                now,
-                LapseCause::LapsedWhenGot,
-            )));
+        if let Some(e) = held
+            .held
+            .iter()
+            .find_map(|h| h.got().lapsed_when_got(consumer, now))
+        {
+            return LapseVerdict::Failed(Box::new(e));
         }
-        let Some(h) = held.held.iter().find(|h| !h.usable_at(now)) else {
+        let Some(h) = held.held.iter().find(|h| !h.got().usable_at(now)) else {
             return LapseVerdict::Usable;
         };
         let expires_at = h.acquired.material.expires_at;
@@ -241,7 +304,7 @@ impl LapseWatch {
                 credential: h.rc.addr.clone(),
             };
         };
-        LapseVerdict::Failed(Box::new(h.lapse(consumer, now, cause)))
+        LapseVerdict::Failed(Box::new(h.got().lapse(consumer, now, cause)))
     }
 }
 
@@ -288,7 +351,10 @@ impl Engine {
             // material by: one clock decides whether material is still good.
             let lapsed = match watch.check(consumer, &credentials, self.wall_clock.now()) {
                 LapseVerdict::Usable => return Ok(Ok((credentials, held))),
-                LapseVerdict::Failed(e) => return Ok(Err(e)),
+                LapseVerdict::Failed(e) => {
+                    let def = credentials.def_of(&e.credential);
+                    return Ok(Err(self.with_sign_in(e, def)));
+                }
                 LapseVerdict::AcquireAgain { credential } => credential,
             };
             tracing::debug!(
@@ -299,6 +365,64 @@ impl Engine {
             drop(held);
             resolved = credentials.into_resolved();
         }
+    }
+
+    /// Acquire credential `addr`, declared as `def`, on its own, and judge
+    /// what it hands back as a run of a consumer judges it the moment its
+    /// acquisition returns ([`Got::lapsed_when_got`]): material already
+    /// expired or inside its skew margin is the inner `Err`, the
+    /// [`CredentialLapsed`] ([`LapseCause::LapsedWhenGot`]) a run would fail
+    /// with, `sign_in` filled. Nothing waits here, so nothing else can lapse.
+    ///
+    /// `heph auth login` asks this whether the chosen source works here:
+    /// an acquisition that succeeds with material no run would be handed (a
+    /// CLI that exits 0 with its cached token, already expired) does not. The
+    /// lapse names `addr` as its own
+    /// consumer: nothing else consumes it here.
+    pub async fn acquire_credential_usable(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &CredentialDef,
+    ) -> anyhow::Result<Result<Acquired, Box<CredentialLapsed>>> {
+        let acquired = self.acquire_credential(rs, addr, &Chain::root()).await?;
+        Ok(self.judge_got(addr, def, acquired, self.wall_clock.now()))
+    }
+
+    /// `acquired`, `addr`'s material (declared as `def`) whose acquisition
+    /// returned at `got_at`, or why no run would be handed it: the check of
+    /// [`acquire_credential_usable`](Self::acquire_credential_usable), for a
+    /// caller that acquired by another path (a sign-in's re-check).
+    pub(crate) fn judge_got(
+        &self,
+        addr: &Addr,
+        def: &CredentialDef,
+        acquired: Acquired,
+        got_at: SystemTime,
+    ) -> Result<Acquired, Box<CredentialLapsed>> {
+        let got = Got {
+            credential: addr,
+            def,
+            acquired: &acquired,
+            got_at,
+        };
+        match got.lapsed_when_got(addr, got_at) {
+            None => Ok(acquired),
+            Some(e) => Err(self.with_sign_in(Box::new(e), Some(def))),
+        }
+    }
+
+    /// `e`, with whether its source has a sign-in: a fact of the source
+    /// `def` declares.
+    fn with_sign_in(
+        &self,
+        mut e: Box<CredentialLapsed>,
+        def: Option<&CredentialDef>,
+    ) -> Box<CredentialLapsed> {
+        e.sign_in = def
+            .and_then(|d| d.sources.get(e.source_index))
+            .is_some_and(|src| !super::source_login(src).is_empty());
+        e
     }
 }
 
@@ -473,6 +597,28 @@ mod tests {
              material had 1m40s left when acquired, and the run waited 1m20s"
         );
         assert!(e.hint().text.contains("`ttl`"));
+    }
+
+    /// A source with a sign-in is offered `heph auth login` for the lapsed
+    /// credential when a sign-in can repair the cause: material handed back
+    /// lapsed, at once or again. A wait that outlived the material is not
+    /// the session's doing, and a source with no sign-in has no command.
+    #[test]
+    fn a_lapse_offers_the_sign_in_only_when_one_repairs_it() {
+        let consumer = addr("consumer");
+        let mut e =
+            failed(LapseWatch::default().check(&consumer, &held(T0, T0 + 2, T0 + 1), at(T0 + 2)));
+        assert!(!e.sign_in, "the engine fills it, not the check");
+        assert_eq!(e.sign_in_hint(), None);
+        e.sign_in = true;
+        assert_eq!(
+            e.sign_in_hint().map(|h| h.text),
+            Some("run `heph auth login //auth:c`".to_owned())
+        );
+        e.cause = LapseCause::SameAgain;
+        assert!(e.sign_in_hint().is_some());
+        e.cause = LapseCause::OutlivedByWait { rounds: MAX_ROUNDS };
+        assert_eq!(e.sign_in_hint(), None);
     }
 
     /// Material still usable when the run is about to start lets it start,

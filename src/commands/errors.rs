@@ -1379,6 +1379,8 @@ mod tests {
             left: Some(Duration::from_secs(300)),
             waited: Duration::from_secs(360),
             cause: LapseCause::OutlivedByWait { rounds: 3 },
+            // No sign-in shortens a wait: offered no command even so.
+            sign_in: true,
         };
         // The producer's run reaches the consumer's acquisition through a
         // memoizer: shared, behind the adapter the walker descends into.
@@ -1403,6 +1405,53 @@ mod tests {
                  or build fewer targets at once\n"
             )
         );
+    }
+
+    /// The reported run: a producer's own credential whose source has a
+    /// sign-in handed back material that had already expired. The failure
+    /// offers `heph auth login` for that credential, after the lapse's own
+    /// advice; a source with no sign-in is offered no command.
+    #[test]
+    fn a_lapse_whose_source_signs_in_offers_heph_auth_login() {
+        use crate::engine::credential::{AcquireFailed, CredentialLapsed, LapseCause};
+        use std::time::Duration;
+        let addr = |s: &str| crate::htaddr::parse_addr(s).expect("addr");
+        let render = |sign_in: bool| {
+            let lapsed = CredentialLapsed {
+                credential: addr("//auth:cloud"),
+                consumer: addr("//tools:_kubeconfig"),
+                source_index: 1,
+                source: "exec(cli)".to_owned(),
+                source_hint: Some("local CLI session".to_owned()),
+                left: None,
+                waited: Duration::ZERO,
+                cause: LapseCause::LapsedWhenGot,
+                sign_in,
+            };
+            let e = crate::hmemoizer::nest(anyhow::Error::new(lapsed)).context(AcquireFailed {
+                addr: addr("//tools:kubeconfig"),
+                source: "target(//tools:_kubeconfig)".to_owned(),
+                sign_in: false,
+            });
+            let e = hplugin::diagnostic::with_stage(
+                e,
+                hplugin::diagnostic::Boundary::Credentials,
+                &addr("//tools:kubectl"),
+            );
+            render_anyhow_to_string(&e, false).expect("rendered")
+        };
+        let without = "error: credentials for //tools:kubectl\n\
+             ├─▶ credential //tools:kubeconfig via target(//tools:_kubeconfig)\n\
+             ╰─▶ credential //auth:cloud: source 2 (\"local CLI session\") handed back \
+             material that had already expired\n\
+             help: a run is handed no material this close to its expiry, and a source that \
+             serves cached material until it expires hands back the same when run again: renew \
+             the source's own session, or have it renew material that is near its expiry\n";
+        assert_eq!(
+            render(true),
+            format!("{without}help: run `heph auth login //auth:cloud`\n")
+        );
+        assert_eq!(render(false), without);
     }
 
     /// A cause of several lines goes on under its own glyph's column; a

@@ -26,7 +26,7 @@ use crate::commands::bootstrap;
 use crate::commands::progress_app::{
     DashboardArgs, request_state, run_with_progress, run_with_progress_out,
 };
-use crate::engine::credential::{Chain, parse_for_fetch, source_login};
+use crate::engine::credential::{parse_for_fetch, source_login};
 use crate::engine::credential_presenter::PresenterPluginMissing;
 use crate::engine::{Engine, get_cwp};
 use crate::tui::session::SessionSlot;
@@ -1255,7 +1255,9 @@ async fn login_body(
         // The chosen source's probe only asks whether its tool is *there*, so
         // an expired session behind a tool that is installed reads as fine. If
         // it has a sign-in to offer, find out the way a build would — by
-        // acquiring — and sign in when that fails. `--force` signs in
+        // acquiring, and judging the material as a run does — and sign in
+        // when that fails or hands back material no run would be handed (a
+        // CLI serving its cached token, expired, exits 0). `--force` signs in
         // regardless, and forgets what the old session minted so the next
         // build does not keep serving it.
         if let Some(step) = chosen.and_then(|i| walk.get(i))
@@ -1267,16 +1269,23 @@ async fn login_body(
             if force {
                 engine.forget_credential(addr)?;
                 due.push(step.index);
-            } else if let Err(e) = engine.acquire_credential(&rs, addr, &Chain::root()).await {
-                tui::paused!(ctx, {
-                    writeln!(
-                        std::io::stdout(),
-                        "{addr}: {} does not work here: {e:#}",
-                        step.label
-                    )
-                })
-                .context("writing the sign-in notice")?;
-                due.push(step.index);
+            } else {
+                let fails = match engine.acquire_credential_usable(&rs, addr, def).await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(lapsed)) => Some(lapsed.to_string()),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                if let Some(why) = fails {
+                    tui::paused!(ctx, {
+                        writeln!(
+                            std::io::stdout(),
+                            "{addr}: {} does not work here: {why}",
+                            step.label
+                        )
+                    })
+                    .context("writing the sign-in notice")?;
+                    due.push(step.index);
+                }
             }
         }
         for src in due.iter().filter_map(|&i| def.sources.get(i)) {
@@ -2043,6 +2052,46 @@ mod tests {
         let expired = installed_exec_source("echo 'session expired' >&2; exit 1", &marker);
         run_login(credential_engine(root.path(), vec![expired])?).await?;
         assert!(marker.exists(), "the chosen source's sign-in ran");
+        Ok(())
+    }
+
+    /// The other half of that bug: a source can exit 0 and hand back material
+    /// that has already expired (seen from gcloud's `config-helper`, cause
+    /// unknown). A run fails on that material (`CredentialLapsed`), so login must
+    /// count it as "does not work here" and sign in, and the material the
+    /// source hands back after the sign-in is what is served next, not the
+    /// expired one.
+    #[tokio::test]
+    async fn login_signs_in_when_the_chosen_source_hands_back_expired_material()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let marker = root.path().join("signed-in");
+        // `"1"` is a unix timestamp in 1970; after the sign-in, one in 2100.
+        let run = format!(
+            r#"if [ -e '{m}' ]; then e=4102444800; else e=1; fi; printf '{{"t":"tok","e":"%s"}}' "$e""#,
+            m = marker.display()
+        );
+        let mut src = match installed_exec_source(&run, &marker) {
+            Value::Map(m) => m,
+            other => panic!("a source is a map, got {other:?}"),
+        };
+        src.insert("expires".to_string(), s("e"));
+        let engine = credential_engine(root.path(), vec![Value::Map(src)])?;
+        run_login(Arc::clone(&engine)).await?;
+        assert!(marker.exists(), "the chosen source's sign-in ran");
+
+        let acquired = engine
+            .acquire_credential(
+                &engine.new_state(),
+                &token(),
+                &crate::engine::credential::Chain::root(),
+            )
+            .await?;
+        assert_eq!(
+            acquired.material.expires_at,
+            Some(4_102_444_800),
+            "after the sign-in, the source's fresh material is served"
+        );
         Ok(())
     }
 
