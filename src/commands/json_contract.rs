@@ -450,7 +450,6 @@ mod tests {
             "StateRow" => Derived(inspect::states::StateRow::__OUTPUT_SHAPE),
             "DepOrigin" => Derived(inspect::deps::DepOrigin::__OUTPUT_SHAPE),
             "RevdepVia" => Derived(inspect::revdeps::RevdepVia::__OUTPUT_SHAPE),
-            "ViaOrigin" => Derived(inspect::revdeps::ViaOrigin::__OUTPUT_SHAPE),
             "BlockedOn" => Derived(session::BlockedOn::__OUTPUT_SHAPE),
             "SessionState" => Derived(session::SessionState::__OUTPUT_SHAPE),
             "Progress" => Derived(session::list::Progress::__OUTPUT_SHAPE),

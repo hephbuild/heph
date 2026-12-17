@@ -119,12 +119,13 @@ pub enum InspectCommands {
     /// Print a target's input dependencies
     ///
     /// Resolves the target's def and prints the ref of each declared input,
-    /// one per line; a credential the target names is followed by
-    /// `(credential)`. A credential declares no inputs: its deps are what its
-    /// sources reach, each followed by how (`(producer of source 2)`), read
-    /// from its declaration without acquiring it. Pass -i/--interactive to
-    /// browse the dependency tree in a TUI, where a credential expands the
-    /// same way.
+    /// one per line, a credential the target names included. A credential
+    /// declares no inputs: its deps are what its sources reach, read from its
+    /// declaration without acquiring it. The lines are bare refs, so they pipe
+    /// into another command; --json says what each row is (its `origin`, and
+    /// under a credential its `source`), and -i/--interactive browses the
+    /// dependency tree in a TUI, marking credentials and how a credential's
+    /// sources reach each row (`source 2's producer`).
     ///
     /// Examples:
     ///
@@ -139,8 +140,9 @@ pub enum InspectCommands {
     /// The reverse of `deps`: scans the workspace (or `--scope` packages) and
     /// prints every target that declares the given target as a direct input,
     /// one per line, and every credential one of whose sources reaches it
-    /// (as a needed or delegated credential, a producer, a tool or a runner),
-    /// followed by how.
+    /// (as a needed or delegated credential, a producer, a tool or a runner).
+    /// The lines are bare addresses; --json's `via` says how a credential's
+    /// sources reach the target.
     ///
     /// Examples:
     ///

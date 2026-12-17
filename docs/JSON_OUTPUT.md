@@ -688,18 +688,18 @@ its sources reach, in chain order (see `docs/CREDENTIALS.md`).
 | `hashed` | whether the input's content reaches the target's cache key: false for a `${runtime_read://…}` reference, whose value is read only when the target runs, for a credential, and under a credential |
 | `source` | under a credential, the position of the source that reaches the ref in its `sources`, from 1; absent on a target's own input |
 
-The text output is one ref per line, the ref first. A line says in
-parentheses, three spaces after the ref, what the ref does not: `(credential)`
-for a credential the target names (`origin: "credentials"` in the JSON), and
-`(missing: …)` for a ref that does not resolve. A script that takes each
-line's first field still reads every ref. The other origins, and `hashed`, are
-in the JSON only.
+The text output is one ref per line, the bare ref, so it pipes into another
+command: a credential the target names, and a credential's rows, are a ref
+like any other. The one mark is `(missing: …)`, in parentheses three spaces
+after a ref that does not resolve; a script that takes each line's first
+field still reads every ref. `origin`, `hashed` and `source` are in the JSON
+only (and the interactive explorer, `-i`, marks a credential and says how a
+credential's source reaches each row, `source 2's producer`).
 
 A target with a declared dep that does not exist still lists its deps: the
 list holds every ref of the target's own def, with `missing` set on each that
 does not resolve, and is closed. The command then exits 1 with the first
 missing ref's error. Every `missing` is null on a run that exits 0.
-A credential's rows read in text as `//tools:kubectl   (tool of source 1)`.
 
 ### `heph inspect revdeps`
 
@@ -710,9 +710,9 @@ One element per dependent, in the order they are found.
 | `addr` | a target that declares the given target as a direct input, or a credential one of whose sources reaches it |
 | `via` | for a credential, each way its sources reach the target, `{source, origin}`, with the same values as `source` and `origin` in `inspect deps` of the credential; absent for a target that declares it as an input |
 
-The text output is one address per line; a credential's line adds, in
-parentheses three spaces on, how its sources reach the target:
-`(credential, source 2 runs it as its producer)`.
+The text output is one bare address per line, a credential's too, so it
+pipes into another command; how a credential's sources reach the target is
+`via`, in the JSON only.
 
 ### Commands without JSON
 

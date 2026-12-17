@@ -1784,44 +1784,52 @@ restores reproducibility, not access control.
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper <presenter>` | hidden. Forwards the calling tool's operation and stdin to the run, and prints the named presenter's answer, in whichever credential-helper protocol that presenter speaks; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
 
-`heph inspect deps <addr>` lists each credential a target names as a row:
-`//auth:aws   (credential)` in the text output, `origin: "credentials"` and
+`heph inspect deps <addr>` lists each credential a target names as a row: its
+bare ref in the text output, like any input's, so the listing pipes into
+another command (`| xargs heph run`); `origin: "credentials"` and
 `hashed: false` in `--json`. In the explorer (`heph inspect deps -i`) the row
 is marked `credential`, and drilling into it lists what its sources reach, read
-from its declaration, building and acquiring nothing: each source's own `credentials`, the credential a target source
-delegates to, the producer target a target source runs (drill into it for its
-deps and the credentials it uses), an `exec` source's `tools` and `runner`,
-and a component source's `tools`, each marked with its source's position in the chain. A row
-already on the trail is marked `↺`, so a loop through credentials ends there.
+from its declaration, building and acquiring nothing: each source's own
+`credentials`, the credential a target source delegates to, the producer
+target a target source runs (drill into it for its deps and the credentials it
+uses), and an `exec` source's `tools` and `runner`. Each is marked with the
+source's position
+in the chain and the role the row plays for it: `source 1's credential`,
+`source 1's delegate`, `source 2's producer`, `source 1's tool`,
+`source 3's runner`. A row already on the trail is marked `↺`, so a loop
+through credentials ends there.
 
 `heph inspect deps <credential>` lists the same rows without the explorer,
-read by the same walk:
+read by the same walk, as bare refs:
 
 ```
 $ heph inspect deps //auth:kube
-//auth:vault   (credential, needed by source 1)
-//tools:kubectl   (tool of source 1)
-//auth:_kube   (producer of source 2)
+//auth:vault
+//tools:kubectl
+//auth:_kube
 ```
 
 `--json` gives each row `origin` (`source_credentials`, `delegate`,
-`producer`, `source_tools`, `source_runner`), `source` (the source's position,
-from 1) and `hashed: false`. A row whose ref names no target is marked
-`missing`, and the command exits 1, as for a target's missing dep.
+`producer`, `source_tools`, `source_runner`: the roles above), `source` (the
+source's position, from 1) and `hashed: false`. A row whose ref names no
+target is marked `(missing: …)` in the text and `missing` in `--json`, and
+the command exits 1, as for a target's missing dep.
 
 `heph inspect revdeps <target>` follows the same edges backwards. Besides the
 targets that declare it as an input (for a credential, the targets that name
-it), it lists each credential one of whose sources reaches it, saying how:
+it), it lists each credential one of whose sources reaches it, a bare address
+in the text output:
 
 ```
 $ heph inspect revdeps //auth:_kube
-//auth:kube   (credential, source 2 runs it as its producer)
+//auth:kube
 ```
 
-and `--json` gives that row `via: [{"source": 2, "origin": "producer"}]`. A
-delegated credential lists the credential delegating to it (`source 1
-delegates to it`), a credential a source needs lists that credential (`source
-1 needs it`), and a source's tool or runner lists it too. None of these is a
+and `--json` says how: that row has `via: [{"source": 2, "origin":
+"producer"}]` (the target is source 2's producer). A delegated credential
+lists the credential delegating to it (`delegate`), a credential a source
+needs lists that credential (`source_credentials`), and a source's tool or
+runner lists it too (`source_tools`, `source_runner`). None of these is a
 graph edge: they are read from the credential's declaration, so nothing about
 them reaches a hash.
 

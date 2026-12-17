@@ -9,7 +9,8 @@
 //! A credential a target names is a row marked `credential`. Drilling into it
 //! lists what its sources reach, read from its declaration: the credentials a
 //! source needs, the credential it delegates to or the producer target it
-//! runs, its tools and its runner, each marked with its source. Nothing is
+//! runs, its tools and its runner, each marked with its source and the role
+//! the row plays for it (`source 2's producer`). Nothing is
 //! built or acquired. A row already on the trail is marked `↺`, so a loop
 //! through credentials reads as one.
 //!
@@ -79,14 +80,27 @@ impl Edge {
     }
 
     /// What the row is, as its list says it; `None` for an ordinary input.
-    /// A credential's rows say it as `inspect deps` does.
     fn note(self) -> Option<String> {
         Some(match self {
             Self::Input => return None,
             Self::Credential => "credential".to_string(),
-            Self::Reach(kind, n) => super::deps::reach_note(kind, n),
+            Self::Reach(kind, n) => reach_note(kind, n),
         })
     }
+}
+
+/// A credential's row, as the role the row plays for the source at position
+/// `source`: `source N's <role>`, the role named as `--json`'s `origin` names
+/// it (`source_credentials` is a credential, `delegate` a delegate, …).
+fn reach_note(kind: ReachKind, source: usize) -> String {
+    let role = match kind {
+        ReachKind::Needs => "credential",
+        ReachKind::Delegate => "delegate",
+        ReachKind::Producer => "producer",
+        ReachKind::Tool => "tool",
+        ReachKind::Runner => "runner",
+    };
+    format!("source {source}'s {role}")
 }
 
 /// One column in the drill chain: a target plus its dependency list cursor.
@@ -819,7 +833,17 @@ mod tests {
             addr: addr("cli"),
             edge: Edge::Reach(ReachKind::Tool, 2),
         };
-        assert_eq!(row_text(&tool, false), "//pkg:cli   tool of source 2");
+        assert_eq!(row_text(&tool, false), "//pkg:cli   source 2's tool");
+        // Every reach reads the same way: whose, then what.
+        for (kind, note) in [
+            (ReachKind::Needs, "source 1's credential"),
+            (ReachKind::Delegate, "source 1's delegate"),
+            (ReachKind::Producer, "source 1's producer"),
+            (ReachKind::Tool, "source 1's tool"),
+            (ReachKind::Runner, "source 1's runner"),
+        ] {
+            assert_eq!(Edge::Reach(kind, 1).note().as_deref(), Some(note));
+        }
         assert!(!Edge::Reach(ReachKind::Producer, 1).is_credential());
         assert!(Edge::Reach(ReachKind::Delegate, 1).is_credential());
         assert!(Edge::Reach(ReachKind::Needs, 1).is_credential());
@@ -845,7 +869,8 @@ mod tests {
     /// The user's shape, with a loop: `//app:use` (bash) uses `//auth:kube`,
     /// whose source 1 is an `exec` with a tool that needs `//auth:vault`, and
     /// whose source 2 is the producer `//auth:_kube` (bash), which uses
-    /// `//auth:gcp`, which delegates to `//auth:kube`.
+    /// `//auth:gcp`, which delegates to `//auth:kube`; its source 3 runs
+    /// under the runner `//tools:devenv`.
     fn engine(root: &std::path::Path) -> anyhow::Result<Arc<Engine>> {
         use hbuiltins::pluginstatictarget::{Provider, Target};
         let mut engine = Engine::new(crate::engine::Config {
@@ -886,6 +911,11 @@ mod tests {
                         ("credentials", list(&["//auth:vault"])),
                     ]),
                     s("//auth:_kube"),
+                    map(vec![
+                        ("kind", s("exec")),
+                        ("run", list(&["kube-token"])),
+                        ("runner", s("//tools:devenv")),
+                    ]),
                 ],
             ),
             credential(
@@ -895,6 +925,7 @@ mod tests {
             credential("//auth:gcp", vec![s("//auth:kube")]),
             bash("//auth:_kube", &["//auth:gcp"]),
             bash("//tools:kubectl", &[]),
+            bash("//tools:devenv", &[]),
             bash("//app:use", &["//auth:kube"]),
         ])?;
         engine.register_provider(move |_| Box::new(provider))?;
@@ -939,7 +970,16 @@ mod tests {
                     "//auth:_kube".to_string(),
                     Edge::Reach(ReachKind::Producer, 2)
                 ),
+                (
+                    "//tools:devenv".to_string(),
+                    Edge::Reach(ReachKind::Runner, 3)
+                ),
             ]
+        );
+        let runner = &kube.deps[3];
+        assert_eq!(
+            row_text(runner, false),
+            "//tools:devenv   source 3's runner"
         );
 
         let producer = fetch_node(&engine, &a("//auth:_kube")).await?;
