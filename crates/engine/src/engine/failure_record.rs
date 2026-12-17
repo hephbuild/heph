@@ -149,6 +149,45 @@ pub(crate) fn scrub_line(text: &str, scrub: &Scrub) -> String {
     bound_text(&scrubbed, hcore::diagnostic::MESSAGE_CAP, &mut false)
 }
 
+/// What the typed errors on `e`'s chain say to do about it, in the order a
+/// record lists them after its diagnostic's own: a builtin driver's hints
+/// about its run, what the engine saw beside it (a credential's refresh
+/// ahead failed, R-I8), a sign-in's command, a fresh invocation ID, how to
+/// break a credential loop, the fix that fits why material lapsed before its
+/// run started, and a sign-in that may repair a failed source.
+///
+/// Every renderer's one source: [`compact`] appends them to a record's
+/// hints, and the CLI prints them under an error no record carries.
+/// Unscrubbed: a caller that shows them beside scrubbed text scrubs them.
+pub fn chain_hints(e: &anyhow::Error) -> Vec<Hint> {
+    let mut hints = Vec::new();
+    if let Some(h) = downcast_chain_ref::<hplugin::error::RunHints>(e) {
+        hints.extend(h.hints.iter().cloned());
+    }
+    if let Some(h) = downcast_chain_ref::<hplugin::diagnostic::HintFrame>(e) {
+        hints.extend(h.0.iter().cloned());
+    }
+    // The command is a hint of its own, never glued to the sentence.
+    if let Some(a) = downcast_chain_ref::<crate::engine::credential::AuthRequiredError>(e) {
+        hints.push(a.hint());
+    }
+    if let Some(u) = downcast_chain_ref::<crate::engine::invoke::InvocationInUse>(e) {
+        hints.push(u.hint());
+    }
+    if let Some(l) = downcast_chain_ref::<crate::engine::credential::CredentialLoop>(e) {
+        hints.push(l.hint());
+    }
+    if let Some(l) = hcore::hmemoizer::find::<crate::engine::credential::CredentialLapsed>(e) {
+        hints.push(l.hint());
+    }
+    if let Some(h) = downcast_chain_ref::<crate::engine::credential::AcquireFailed>(e)
+        .and_then(crate::engine::credential::AcquireFailed::hint)
+    {
+        hints.push(h);
+    }
+    hints
+}
+
 /// `e`, recorded against `culprit` and reached through `entry`, compacted:
 /// scrubbed of `scrub`, within every cap, with the typed facts a renderer
 /// reads.
@@ -257,39 +296,9 @@ pub(crate) fn compact_as(
     {
         diagnostic.addr = Some(addr.format());
     }
-    // A builtin driver's hints about its run (a spawn's `declare_tool`): scrubbed with
-    // the rest of the record below, so a program word is the scrubbed one.
-    if let Some(h) = downcast_chain_ref::<hplugin::error::RunHints>(e) {
-        diagnostic.hints.extend(h.hints.iter().cloned());
-    }
-    // What the engine saw beside the run (a credential's refresh ahead
-    // failed, R-I8).
-    if let Some(h) = downcast_chain_ref::<hplugin::diagnostic::HintFrame>(e) {
-        diagnostic.hints.extend(h.0.iter().cloned());
-    }
-    // A credential that needs a sign-in: the command is a hint of its own,
-    // never glued to the sentence.
-    if let Some(a) = downcast_chain_ref::<crate::engine::credential::AuthRequiredError>(e) {
-        diagnostic.hints.push(a.hint());
-    }
-    // An invocation ID a live invocation holds: pick a fresh one.
-    if let Some(u) = downcast_chain_ref::<crate::engine::invoke::InvocationInUse>(e) {
-        diagnostic.hints.push(u.hint());
-    }
-    // A credential loop: how to break it.
-    if let Some(l) = downcast_chain_ref::<crate::engine::credential::CredentialLoop>(e) {
-        diagnostic.hints.push(l.hint());
-    }
-    // Material that lapsed before the run started: the fix that fits why.
-    if let Some(l) = hcore::hmemoizer::find::<crate::engine::credential::CredentialLapsed>(e) {
-        diagnostic.hints.push(l.hint());
-    }
-    // A source with a sign-in whose command failed: the sign-in may repair it.
-    if let Some(h) = downcast_chain_ref::<crate::engine::credential::AcquireFailed>(e)
-        .and_then(crate::engine::credential::AcquireFailed::hint)
-    {
-        diagnostic.hints.push(h);
-    }
+    // Scrubbed with the rest of the record below, so a program word in a
+    // hint is the scrubbed one.
+    diagnostic.hints.extend(chain_hints(e));
 
     let mut rec = FailureRecord::new(diagnostic);
     rec.addr = culprit.and_then(Culprit::target).map(Addr::format);
