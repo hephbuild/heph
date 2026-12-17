@@ -437,28 +437,26 @@ async fn row_for(
 }
 
 /// The expiry of a cached entry for this credential + source, when one exists.
-fn cached_expiry(
-    engine: &Arc<Engine>,
-    addr: &Addr,
-    source: &hbuiltins::plugincredential::SourceDecl,
-) -> Option<String> {
+fn cached_expiry(engine: &Engine, addr: &Addr, source: &SourceDecl) -> Option<String> {
     rfc3339(cached_hit(engine, addr, source)?.material.expires_at?)
 }
 
-/// The usable cached entry for this credential + source, when one exists.
-/// Best-effort like [`cached_expiry`]: keyed as a root acquire of `source`.
+/// The store entry a run acquiring `addr` through `source` would be handed,
+/// when one exists ([`Engine::stored_hit`]). Best-effort: a key known only
+/// by acquiring, or one that cannot be computed, holds nothing as far as
+/// status and explain can tell.
 fn cached_hit(
-    engine: &Arc<Engine>,
+    engine: &Engine,
     addr: &Addr,
-    source: &hbuiltins::plugincredential::SourceDecl,
+    source: &SourceDecl,
 ) -> Option<crate::engine::credential_store::Hit> {
-    let store = crate::engine::CredentialStore::new(&engine.home);
-    let key = crate::engine::credential_store::resolution_key(
-        &addr.format(),
-        &serde_json::to_string(&source.kind).unwrap_or_default(),
-        &[],
-    );
-    store.get(&key, std::time::SystemTime::now())
+    match engine.stored_hit(addr, source) {
+        Ok(hit) => hit,
+        Err(err) => {
+            tracing::debug!(%addr, source = %source.label(), error = %format!("{err:#}"), "no store key for the chosen source");
+            None
+        }
+    }
 }
 
 /// Unix seconds as RFC 3339, `None` past what a timestamp holds.
@@ -1665,6 +1663,16 @@ mod tests {
         credentials: Vec<(&str, Vec<Value>)>,
         present: &Value,
     ) -> anyhow::Result<Arc<Engine>> {
+        presenting_engine_with(root, credentials, present, None)
+    }
+
+    /// [`presenting_engine`], each credential declaring `ttl` when given.
+    fn presenting_engine_with(
+        root: &std::path::Path,
+        credentials: Vec<(&str, Vec<Value>)>,
+        present: &Value,
+        ttl: Option<&str>,
+    ) -> anyhow::Result<Arc<Engine>> {
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root)
@@ -1678,7 +1686,9 @@ mod tests {
                     ("sources".to_string(), Value::List(sources)),
                     ("present".to_string(), present.clone()),
                 ]
-                .into(),
+                .into_iter()
+                .chain(ttl.map(|ttl| ("ttl".to_string(), s(ttl))))
+                .collect(),
                 ..Default::default()
             })
             .collect();
@@ -2598,31 +2608,58 @@ mod tests {
         Ok(serde_json::from_slice(&out)?)
     }
 
-    /// Material in the credential store for `//auth:token`'s first source,
-    /// living an hour from `acquired_at`, its expiry filled in by a `ttl`.
-    fn store_ttl_material(engine: &Engine, acquired_at: u64) -> anyhow::Result<()> {
-        let def_source = hbuiltins::plugincredential::SourceDecl::parse(&env_source("PATH"))?;
-        let key = crate::engine::credential_store::resolution_key(
-            &token().format(),
-            &serde_json::to_string(&def_source.kind)?,
-            &[],
-        );
-        let material = hplugin::credential::Material {
-            fields: [("token".to_owned(), "t1".to_owned())].into(),
-            expires_at: Some(acquired_at + 3600),
-            expiry_note: Some(hplugin::credential::ExpiryNote::Ttl),
-            ..Default::default()
-        };
-        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(acquired_at);
-        crate::engine::CredentialStore::new(&engine.home).put(
-            &key,
-            &token().format(),
-            "env",
-            &[],
-            &material,
-            at,
-        )?;
-        Ok(())
+    /// An `exec` source the probe chooses, yielding `{"token": "t1"}`: under
+    /// a credential with a `ttl`, what it yields is stored.
+    fn stored_exec_source() -> Value {
+        Value::Map(
+            [
+                ("kind".to_string(), s("exec")),
+                (
+                    "run".to_string(),
+                    Value::List(vec![s("sh"), s("-c"), s(r#"printf '{"token":"t1"}'"#)]),
+                ),
+                (
+                    "fields".to_string(),
+                    Value::Map([("token".to_string(), s("token"))].into()),
+                ),
+            ]
+            .into(),
+        )
+    }
+
+    /// `//auth:token` from [`stored_exec_source`], living an hour, presented
+    /// through `present`.
+    fn stored_engine(root: &std::path::Path, present: &Value) -> anyhow::Result<Arc<Engine>> {
+        presenting_engine_with(
+            root,
+            vec![("//auth:token", vec![stored_exec_source()])],
+            present,
+            Some("1h"),
+        )
+    }
+
+    /// What a run in another process leaves: `//auth:token` acquired by a
+    /// second engine `make` builds on the same workspace, its material filed
+    /// in the store by acquisition itself. Its expiry and when it was
+    /// acquired, in unix seconds.
+    async fn acquired_elsewhere(
+        make: impl FnOnce() -> anyhow::Result<Arc<Engine>>,
+    ) -> anyhow::Result<(u64, u64)> {
+        let other = make()?;
+        let rs = other.new_state();
+        let got = other
+            .acquire_credential(&rs, &token(), &crate::engine::credential::Chain::root())
+            .await?;
+        anyhow::ensure!(!got.from_disk, "a first acquisition runs the source");
+        let expires_at = got
+            .material
+            .expires_at
+            .context("the ttl gives it an expiry")?;
+        let acquired_at = got
+            .acquired_at
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        Ok((expires_at, acquired_at))
     }
 
     /// R-D13: `explain --json` carries the refresh prediction and the expiry
@@ -2632,11 +2669,6 @@ mod tests {
     /// refresh is `not_predicted{nothing_held}` and the expiry absent.
     #[tokio::test]
     async fn auth_explain_json_has_refresh_and_expiry() -> anyhow::Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        let expires = rfc3339(now + 3600).expect("rfc3339");
-
         let root = tempfile::tempdir()?;
         let files = Value::Map(
             [(
@@ -2645,11 +2677,8 @@ mod tests {
             )]
             .into(),
         );
-        let engine = presenting_engine(
-            root.path(),
-            vec![("//auth:token", vec![env_source("PATH")])],
-            &files,
-        )?;
+        let make = || stored_engine(root.path(), &files);
+        let engine = make()?;
         let doc = explain_json(&engine).await?;
         assert_eq!(
             doc["refresh"],
@@ -2662,7 +2691,9 @@ mod tests {
         );
         assert!(doc.get("expiry").is_none(), "{doc}");
 
-        store_ttl_material(&engine, now)?;
+        // Material a run left in the store.
+        let (expires_at, _) = acquired_elsewhere(make).await?;
+        let expires = rfc3339(expires_at).expect("rfc3339");
         let doc = explain_json(&engine).await?;
         // An hour's life: the 60s skew margin plus the 5 min lead cap.
         let lead = 360;
@@ -2671,7 +2702,7 @@ mod tests {
             serde_json::json!({
                 "mode": "file_rewrite",
                 "lead_secs": lead,
-                "point": rfc3339(now + 3600 - lead).expect("rfc3339"),
+                "point": rfc3339(expires_at - lead).expect("rfc3339"),
                 "from": "store",
             }),
             "{doc}"
@@ -2683,8 +2714,17 @@ mod tests {
         );
 
         let root = tempfile::tempdir()?;
-        let engine = credential_engine(root.path(), vec![env_source("PATH")])?;
-        store_ttl_material(&engine, now)?;
+        let env = Value::Map(
+            [(
+                "env".to_string(),
+                Value::Map([("TOKEN".to_string(), s("${token}"))].into()),
+            )]
+            .into(),
+        );
+        let make = || stored_engine(root.path(), &env);
+        let engine = make()?;
+        let (expires_at, _) = acquired_elsewhere(make).await?;
+        let expires = rfc3339(expires_at).expect("rfc3339");
         let doc = explain_json(&engine).await?;
         assert_eq!(
             doc["refresh"],
