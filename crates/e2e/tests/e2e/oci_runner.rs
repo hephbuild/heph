@@ -29,19 +29,32 @@
 //! that could never pass is here, and it runs anywhere a daemon does.
 
 use crate::common;
+use crate::oci_docker::DaemonCleanup;
 
 use hplugin_oci::pluginoci;
 use htestkit::WorkspaceBuilder;
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// The image every fixture points at. Built here from `FROM scratch`, so
-/// nothing is ever pulled and the suite stays off the network.
-const TEST_IMAGE: &str = "heph-e2e-oci-runner:v1";
-const OTHER_IMAGE: &str = "heph-e2e-oci-runner:v2";
-/// An image with a shell and a file that exists nowhere else, so "did this run
-/// inside?" has an unambiguous answer.
-const MARKER_IMAGE: &str = "heph-e2e-oci-runner:marker";
+/// A tag only this test builds and points its runner at, removed from the
+/// daemon when the guard drops (declare it before the workspace, so the
+/// workspace's containers go first).
+///
+/// Never a tag shared between tests. nextest runs every test as its own
+/// process, concurrently, against one daemon, and a tag is a daemon-wide
+/// pointer: a sibling rebuilding the same tag moved it after this test's
+/// `oci.runner` had resolved it to a digest, and `docker run` of that digest
+/// then failed with "No such image". The process id keeps two checkouts
+/// sharing a daemon apart too; `name` keeps tests apart under `cargo test`,
+/// where they share a process.
+fn own_tag(name: &str) -> (String, DaemonCleanup) {
+    let tag = format!("heph-e2e-oci-runner:{name}-{}", std::process::id());
+    let cleanup = DaemonCleanup {
+        tag: tag.clone(),
+        images: Vec::new(),
+    };
+    (tag, cleanup)
+}
 
 /// A daemon that answers, not merely a `docker` on PATH.
 ///
@@ -77,7 +90,8 @@ macro_rules! skip_unless_docker {
 }
 
 /// Build a trivial image under `tag`, with `marker` as a label so two tags can
-/// be given genuinely different content.
+/// be given genuinely different content. `FROM scratch`, so nothing is ever
+/// pulled and the suite stays off the network.
 fn build_image(tag: &str, marker: &str) -> bool {
     let Ok(dir) = tempfile::tempdir() else {
         return false;
@@ -98,9 +112,10 @@ fn build_image(tag: &str, marker: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Build the marker image: a real base (the runner needs a shell to hold the
-/// container open) plus a file that only exists inside it.
-fn build_marker_image() -> bool {
+/// Build the marker image under `tag`: a real base (the runner needs a shell to
+/// hold the container open) plus a file that only exists inside it, so "did
+/// this run inside?" has an unambiguous answer.
+fn build_marker_image(tag: &str) -> bool {
     let Ok(dir) = tempfile::tempdir() else {
         return false;
     };
@@ -113,7 +128,7 @@ fn build_marker_image() -> bool {
         return false;
     }
     Command::new("docker")
-        .args(["build", "-t", MARKER_IMAGE, "."])
+        .args(["build", "-t", tag, "."])
         .current_dir(dir.path())
         .output()
         .map(|o| o.status.success())
@@ -439,17 +454,18 @@ async fn image_target_is_refused(load: &str) -> anyhow::Result<()> {
 #[tokio::test]
 async fn the_fingerprint_is_the_image_digest() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_image(TEST_IMAGE, "one") {
+    let (image, _cleanup) = own_tag("fingerprint");
+    if !build_image(&image, "one") {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
     }
-    let Some(digest) = image_id(TEST_IMAGE) else {
+    let Some(digest) = image_id(&image) else {
         eprintln!("skipping: docker did not report a digest for the fixture image");
         return Ok(());
     };
 
     let ws = workspace();
-    write_runner(&ws, TEST_IMAGE);
+    write_runner(&ws, &image);
     let doc = common::artifact_string(&*ws.run("//svc:runner").await?);
 
     assert!(
@@ -470,17 +486,18 @@ async fn the_fingerprint_is_the_image_digest() -> anyhow::Result<()> {
 #[tokio::test]
 async fn the_config_uses_the_digest_not_the_tag() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_image(TEST_IMAGE, "one") {
+    let (image, _cleanup) = own_tag("config");
+    if !build_image(&image, "one") {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
     }
-    let Some(digest) = image_id(TEST_IMAGE) else {
+    let Some(digest) = image_id(&image) else {
         eprintln!("skipping: docker did not report a digest");
         return Ok(());
     };
 
     let ws = workspace();
-    write_runner(&ws, TEST_IMAGE);
+    write_runner(&ws, &image);
     let doc = common::artifact_string(&*ws.run("//svc:runner").await?);
 
     let config = doc
@@ -492,7 +509,7 @@ async fn the_config_uses_the_digest_not_the_tag() -> anyhow::Result<()> {
         "the config must name the digest; got {doc}"
     );
     assert!(
-        !config.contains(TEST_IMAGE),
+        !config.contains(&image),
         "the config must not name the tag — it can move under the build; got {doc}"
     );
     Ok(())
@@ -507,11 +524,13 @@ async fn the_config_uses_the_digest_not_the_tag() -> anyhow::Result<()> {
 #[tokio::test]
 async fn two_images_produce_two_fingerprints() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_image(TEST_IMAGE, "one") || !build_image(OTHER_IMAGE, "two") {
+    let (image_a, _cleanup_a) = own_tag("two-a");
+    let (image_b, _cleanup_b) = own_tag("two-b");
+    if !build_image(&image_a, "one") || !build_image(&image_b, "two") {
         eprintln!("skipping: could not build the fixture images");
         return Ok(());
     }
-    let (Some(a), Some(b)) = (image_id(TEST_IMAGE), image_id(OTHER_IMAGE)) else {
+    let (Some(a), Some(b)) = (image_id(&image_a), image_id(&image_b)) else {
         eprintln!("skipping: docker did not report both digests");
         return Ok(());
     };
@@ -521,11 +540,11 @@ async fn two_images_produce_two_fingerprints() -> anyhow::Result<()> {
     }
 
     let ws_a = workspace();
-    write_runner(&ws_a, TEST_IMAGE);
+    write_runner(&ws_a, &image_a);
     let doc_a = common::artifact_string(&*ws_a.run("//svc:runner").await?);
 
     let ws_b = workspace();
-    write_runner(&ws_b, OTHER_IMAGE);
+    write_runner(&ws_b, &image_b);
     let doc_b = common::artifact_string(&*ws_b.run("//svc:runner").await?);
 
     assert_ne!(
@@ -544,12 +563,13 @@ async fn two_images_produce_two_fingerprints() -> anyhow::Result<()> {
 #[tokio::test]
 async fn the_container_does_not_need_the_heph_binary() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_image(TEST_IMAGE, "one") {
+    let (image, _cleanup) = own_tag("no-heph");
+    if !build_image(&image, "one") {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
     }
     let ws = workspace();
-    write_runner(&ws, TEST_IMAGE);
+    write_runner(&ws, &image);
     let doc = common::artifact_string(&*ws.run("//svc:runner").await?);
 
     let heph = std::env::current_exe()
@@ -572,7 +592,8 @@ async fn the_container_does_not_need_the_heph_binary() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_target_runs_inside_the_container() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_marker_image() {
+    let (image, _cleanup) = own_tag("marker-inside");
+    if !build_marker_image(&image) {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
     }
@@ -585,7 +606,7 @@ async fn a_target_runs_inside_the_container() -> anyhow::Result<()> {
 target(
     name = "runner",
     driver = "oci.runner",
-    image = "{MARKER_IMAGE}",
+    image = "{image}",
 )
 target(
     name = "inside",
@@ -620,7 +641,8 @@ target(
 #[tokio::test]
 async fn a_declared_tool_is_on_the_path_inside_the_container() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_marker_image() {
+    let (image, _cleanup) = own_tag("marker-tool");
+    if !build_marker_image(&image) {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
     }
@@ -633,7 +655,7 @@ async fn a_declared_tool_is_on_the_path_inside_the_container() -> anyhow::Result
 target(
     name = "runner",
     driver = "oci.runner",
-    image = "{MARKER_IMAGE}",
+    image = "{image}",
 )
 target(
     name = "tool",
