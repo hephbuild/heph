@@ -1504,7 +1504,29 @@ too, resolved before the store is looked up:
   `credentials`, and those of every target it reaches through its deps,
   transitively. Each is acquired here under the chain the producer's run, and
   each dep's, is handed it from (no parent keys), so the key names the
-  identity the runs use.
+  identity the runs use. Last, what its hashed inputs hold, as far as that is
+  known without running a target whose output need not be a function of its
+  inputs (`producer-inputs:<digest>`, absent when it has no hashed input):
+  - an input that is cacheable, or has no hashed input of its own (a source
+    file, a glob), keys on its hashouts, as `hashin` does. Editing a file the
+    producer reads (`cluster.txt` from `prod` to `staging`), a cacheable dep,
+    or a `${read://}` value (whose def hash covers only the reference text)
+    mints again;
+  - an uncached input with hashed inputs of its own is not run: it keys on
+    its driver and def hash, and its own inputs are walked the same way.
+    Editing it, or a file it reads, mints again; what its run happens to
+    print does not, so a dep that writes a nonce or a timestamp does not mint
+    again in every process.
+
+  What still keys nothing: what an uncached input's run reads that it does
+  not declare (the network, a host file), and runtime-only deps. An uncached
+  input-less leaf whose output is not a function of its definition (`date >
+  out`) keys the producer's credential apart in every process: no typed
+  signal says a run is pure, so it is over-keyed, the safe way. When a
+  producer's credential is stale for a reason none of this sees, `heph auth
+  logout` clears the store and the next acquire runs the producer again.
+  `heph auth login --force` does nothing for it: its source is a target,
+  which has no login.
 
 A parent's key carries its environment digest (below), so another job's
 environment keys the derived credential apart. Credentials whose source is
@@ -1520,7 +1542,13 @@ inputs, memoised for the request) and one acquisition per credential it
 finds, on a store hit as well as a miss, once per process per credential. A
 credential used by a dep that is cached, and so never runs, is acquired too:
 a producer's credential can fail on it where it used to be served from the
-store.
+store. Its inputs are then resolved as the producer's `hashin` would resolve
+them, through the request's memoised results: each cacheable input's def,
+`hashin` and cache lookup (hashouts only, no bytes fetched), each input-less
+uncached one run (a source file is hashed in process), and on a cold cache
+each cacheable input built. A store hit no longer skips them, and an input
+that fails to build fails the acquire. On a miss the producer's run finds them
+already resolved.
 
 An `exec` source's `env` is keyed with `${workspace}` rendered, so two checkouts
 sharing one heph home never share material. The *contents* of the files its
