@@ -510,6 +510,7 @@ mod tests {
             acquired_at: at(started),
             key: "k".to_string(),
             from_disk: false,
+            derived_from: Vec::new(),
         };
         HeldCredentials::got_at_for_tests(vec![(rc(), acquired, at(got))])
     }

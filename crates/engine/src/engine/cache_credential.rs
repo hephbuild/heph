@@ -2446,6 +2446,7 @@ mod tests {
             acquired_at: SystemTime::UNIX_EPOCH,
             key: "k".into(),
             from_disk: true,
+            derived_from: Vec::new(),
         };
         cell.claim("r1", home.path())
             .expect("claim")
@@ -2570,6 +2571,7 @@ mod tests {
                 acquired_at: SystemTime::now(),
                 key: "k".into(),
                 from_disk: false,
+                derived_from: Vec::new(),
             };
             cell.claim("r1", home.path())
                 .expect("claim")

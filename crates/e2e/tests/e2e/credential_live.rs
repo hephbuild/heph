@@ -415,6 +415,7 @@ async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Resu
         acquired_at: UNIX_EPOCH,
         key,
         from_disk: false,
+        derived_from: Vec::new(),
     };
     let ahead = run
         .ws

@@ -30,9 +30,20 @@ use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// On-disk layout version. Bumping it orphans old entries rather than
-/// misreading them.
-const STORE_FORMAT: u32 = 1;
+/// On-disk entry version. Bumping it orphans old entries rather than
+/// misreading them: [`get`](CredentialStore::get) serves only this format,
+/// and the next `put` under the key replaces the old entry.
+///
+/// 2: an entry records `derived_from`. A format-1 entry does not, so serving
+/// it would serve material derived under a credential since forgotten.
+const STORE_FORMAT: u32 = 2;
+
+/// The version folded into every [`resolution_key`]. Held apart from
+/// [`STORE_FORMAT`] so that a change to what an entry records does not move
+/// every key (`credential_keys_golden.rs` pins them): a moved key is a
+/// forced re-acquire, and a format bump already forces one by refusing the
+/// old entries.
+const KEY_FORMAT: u32 = 1;
 
 /// Material and its skew margin are the presenter seam's types: a presenter
 /// plugin reads the same `Material` the store writes.
@@ -49,6 +60,8 @@ pub struct Hit {
     /// The winning source's label, for `heph auth explain`.
     pub source: String,
     pub acquired_at: SystemTime,
+    /// The entry's `derived_from`, as it was written.
+    pub derived_from: Vec<String>,
 }
 
 /// A credential's entry as it sits on disk.
@@ -62,6 +75,22 @@ struct Entry {
     /// Unix seconds.
     acquired_at: u64,
     material: Material,
+    /// The addresses of every credential this material was derived under,
+    /// transitively, sorted: what [`CredentialStore::forget`] drops it with.
+    /// Defaulted only so `forget` still reads an older entry's `addr`; `get`
+    /// never serves one (see [`STORE_FORMAT`]).
+    #[serde(default)]
+    derived_from: Vec<String>,
+}
+
+/// What [`CredentialStore::forget`] removed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Forgotten {
+    /// Entries recorded under the credential's own address.
+    pub entries: usize,
+    /// Entries of other credentials derived under it, directly or through
+    /// another, counted by address, in address order.
+    pub derived: std::collections::BTreeMap<String, usize>,
 }
 
 /// The resolution key an entry is stored under.
@@ -74,7 +103,7 @@ struct Entry {
 pub fn resolution_key(addr: &str, source_config: &str, parents: &[String]) -> String {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = xxhash_rust::xxh3::Xxh3Default::new();
-    STORE_FORMAT.hash(&mut h);
+    KEY_FORMAT.hash(&mut h);
     addr.hash(&mut h);
     source_config.hash(&mut h);
     for p in parents {
@@ -225,6 +254,7 @@ impl CredentialStore {
             material: entry.material,
             source: entry.source,
             acquired_at,
+            derived_from: entry.derived_from,
         })
     }
 
@@ -260,12 +290,17 @@ impl CredentialStore {
     /// the earlier of the two acquisition times, and is not rewritten when that
     /// is its own (R-D5): the same token re-published must neither look newer
     /// than it is, which would move its refresh point later, nor move the
-    /// entry's stamp.
+    /// entry's stamp. A changed `derived_from` is written, under the earlier
+    /// time: forgetting follows what the material was last derived under.
+    ///
+    /// `derived_from` is the addresses of every credential the material was
+    /// derived under, transitively, sorted and without duplicates.
     pub fn put(
         &self,
         key: &str,
         addr: &str,
         source: &str,
+        derived_from: &[String],
         material: &Material,
         acquired_at: SystemTime,
     ) -> anyhow::Result<bool> {
@@ -274,15 +309,17 @@ impl CredentialStore {
         }
         self.ensure_root()?;
         let path = self.entry_path(key);
-        let acquired_at = unix_secs(acquired_at);
-        // Identical and at least as old: already what would be written.
-        if read_entry(&path).is_some_and(|old| {
-            old.acquired_at <= acquired_at
-                && old.addr == addr
-                && old.source == source
-                && same_material(&old.material, material)
+        let mut acquired_at = unix_secs(acquired_at);
+        // The same material from the same source keeps the earlier time; the
+        // entry is rewritten only when that, or what it was derived under,
+        // moves.
+        if let Some(old) = read_entry(&path).filter(|old| {
+            old.addr == addr && old.source == source && same_material(&old.material, material)
         }) {
-            return Ok(true);
+            if old.acquired_at <= acquired_at && old.derived_from == derived_from {
+                return Ok(true);
+            }
+            acquired_at = acquired_at.min(old.acquired_at);
         }
         let entry = Entry {
             format: STORE_FORMAT,
@@ -290,6 +327,7 @@ impl CredentialStore {
             source: source.to_string(),
             acquired_at,
             material: material.clone(),
+            derived_from: derived_from.to_vec(),
         };
         let body = serde_json::to_vec(&entry).context("serialize credential entry")?;
         write_private_file(&path, &body)?;
@@ -298,14 +336,21 @@ impl CredentialStore {
 
     /// Drop every cached entry for one credential, under any source or parent
     /// identity. `heph auth login --force`, so the next build acquires from the
-    /// session it just signed in to rather than serving what the old one minted.
+    /// session it just signed in to rather than serving what the old one minted,
+    /// and `heph auth logout <addr>`. Returns what it removed.
     ///
     /// By the `addr` each entry records, because the key is a digest that also
     /// covers the source and the parents, and every one of those is stale.
-    pub fn forget(&self, addr: &str) -> anyhow::Result<()> {
+    /// Material derived *under* this credential (another credential whose
+    /// source, or whose source's producer target, consumed it, directly or
+    /// through another) goes too, by the `derived_from` its entry records: it
+    /// was minted from what is being forgotten. One pass, since `derived_from`
+    /// is already transitive.
+    pub fn forget(&self, addr: &str) -> anyhow::Result<Forgotten> {
+        let mut forgotten = Forgotten::default();
         let entries = match std::fs::read_dir(&self.root) {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(forgotten),
             Err(e) => return Err(e).with_context(|| format!("list {}", self.root.display())),
         };
         for entry in entries {
@@ -327,17 +372,19 @@ impl CredentialStore {
             else {
                 continue;
             };
-            if e.addr != addr {
+            let own = e.addr == addr;
+            if !own && !e.derived_from.iter().any(|p| p == addr) {
                 continue;
             }
             match std::fs::remove_file(&path) {
-                Ok(()) => {}
+                Ok(()) if own => forgotten.entries += 1,
+                Ok(()) => *forgotten.derived.entry(e.addr).or_default() += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
             }
             drop(std::fs::remove_dir_all(self.files_dir(key)));
         }
-        Ok(())
+        Ok(forgotten)
     }
 
     /// Drop every cached entry. `heph auth logout`.
@@ -667,7 +714,7 @@ mod tests {
         let store = CredentialStore::new(dir.path());
         let now = SystemTime::now();
         let wrote = store
-            .put("k", "//auth:a", "env(T)", &material(None, now), now)
+            .put("k", "//auth:a", "env(T)", &[], &material(None, now), now)
             .expect("put");
         assert!(!wrote, "an unbounded secret must not be left at rest");
         assert!(store.get("k", now).is_none());
@@ -684,6 +731,7 @@ mod tests {
                     "k",
                     "//auth:a",
                     "exec(aws)",
+                    &[],
                     &material(Some(3600), now),
                     now
                 )
@@ -711,11 +759,15 @@ mod tests {
         let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
         let m = material(Some(3600), t0);
         let later = t0 + Duration::from_secs(600);
-        assert!(store.put("k", "//auth:a", "exec(x)", &m, t0).expect("put"));
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &[], &m, t0)
+                .expect("put")
+        );
         let stamp = store.entry_stamp("k");
         assert!(
             store
-                .put("k", "//auth:a", "exec(x)", &m, later)
+                .put("k", "//auth:a", "exec(x)", &[], &m, later)
                 .expect("put")
         );
         assert_eq!(store.get("k", t0).expect("hit").acquired_at, t0);
@@ -729,7 +781,7 @@ mod tests {
         let earlier = t0 - Duration::from_secs(60);
         assert!(
             store
-                .put("k", "//auth:a", "exec(x)", &m, earlier)
+                .put("k", "//auth:a", "exec(x)", &[], &m, earlier)
                 .expect("put")
         );
         assert_eq!(store.get("k", t0).expect("hit").acquired_at, earlier);
@@ -741,7 +793,7 @@ mod tests {
         };
         assert!(
             store
-                .put("k", "//auth:a", "exec(x)", &other, later)
+                .put("k", "//auth:a", "exec(x)", &[], &other, later)
                 .expect("put")
         );
         let hit = store.get("k", later).expect("hit");
@@ -750,6 +802,38 @@ mod tests {
             hit.material.fields.get("token").map(String::as_str),
             Some("n3w")
         );
+    }
+
+    /// The same material re-put derived under other credentials records
+    /// them, so forgetting follows it, and keeps its earlier time: what it
+    /// was derived under moving does not make the token newer.
+    #[test]
+    fn put_of_identical_material_under_new_parents_records_them_at_the_earliest_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
+        let m = material(Some(3600), t0);
+        let later = t0 + Duration::from_secs(600);
+        let gcp = ["//auth:gcp".to_string()];
+        assert!(
+            store
+                .put("k", "//auth:kc", "target(//auth:mint)", &gcp, &m, t0)
+                .expect("put")
+        );
+        let both = ["//auth:gcp".to_string(), "//auth:job".to_string()];
+        assert!(
+            store
+                .put("k", "//auth:kc", "target(//auth:mint)", &both, &m, later)
+                .expect("put")
+        );
+        let hit = store.get("k", t0).expect("hit");
+        assert_eq!(hit.derived_from, both, "the new parents are recorded");
+        assert_eq!(hit.acquired_at, t0, "under the earlier time");
+
+        // Forgetting the parent only the re-put named takes the entry.
+        let forgotten = store.forget("//auth:job").expect("forget");
+        assert_eq!(forgotten.derived.get("//auth:kc"), Some(&1));
+        assert!(store.get("k", t0).is_none());
     }
 
     /// R-D5, R-I13: an entry another process refreshed is taken while it is
@@ -762,7 +846,11 @@ mod tests {
         let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
         // A one-hour token: point at 54 minutes, usable until 59.
         let m = material(Some(3600), t0);
-        assert!(store.put("k", "//auth:a", "exec(x)", &m, t0).expect("put"));
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &[], &m, t0)
+                .expect("put")
+        );
 
         let hit = store
             .get_fresher("k", t0 + Duration::from_secs(60))
@@ -796,14 +884,28 @@ mod tests {
         assert_eq!(store.entry_stamp("a"), None);
         assert!(
             store
-                .put("a", "//auth:a", "exec(x)", &material(Some(3600), now), now)
+                .put(
+                    "a",
+                    "//auth:a",
+                    "exec(x)",
+                    &[],
+                    &material(Some(3600), now),
+                    now
+                )
                 .expect("put")
         );
         let stamp = store.entry_stamp("a");
         assert!(stamp.is_some());
         assert!(
             store
-                .put("b", "//auth:b", "exec(x)", &material(Some(3600), now), now)
+                .put(
+                    "b",
+                    "//auth:b",
+                    "exec(x)",
+                    &[],
+                    &material(Some(3600), now),
+                    now
+                )
                 .expect("put")
         );
         assert_eq!(store.entry_stamp("a"), stamp, "another entry's write");
@@ -819,15 +921,25 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = CredentialStore::new(dir.path());
         // Nothing stored yet is not an error.
-        store.forget("//auth:a").expect("forget on an empty store");
+        assert_eq!(
+            store.forget("//auth:a").expect("forget on an empty store"),
+            Forgotten::default()
+        );
         let now = SystemTime::now();
         let m = material(Some(3600), now);
         for (key, addr) in [("k1", "//auth:a"), ("k2", "//auth:a"), ("k3", "//auth:ab")] {
-            assert!(store.put(key, addr, "exec(x)", &m, now).expect("put"));
+            assert!(store.put(key, addr, "exec(x)", &[], &m, now).expect("put"));
         }
         std::fs::create_dir_all(store.files_dir("k1")).expect("files dir");
 
-        store.forget("//auth:a").expect("forget");
+        assert_eq!(
+            store.forget("//auth:a").expect("forget"),
+            Forgotten {
+                entries: 2,
+                derived: BTreeMap::new()
+            },
+            "both keys"
+        );
 
         assert!(store.get("k1", now).is_none());
         assert!(store.get("k2", now).is_none());
@@ -838,6 +950,117 @@ mod tests {
         );
     }
 
+    /// Forgetting a credential drops what was derived under it, directly or
+    /// through another, with its files; a credential derived under another,
+    /// or under a near-miss address, is kept.
+    #[test]
+    fn forget_drops_what_was_derived_under_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let m = material(Some(3600), now);
+        let gcp = "//auth:gcp".to_string();
+        let kc = "//auth:kc".to_string();
+        for (key, addr, derived_from) in [
+            ("gcp", "//auth:gcp", vec![]),
+            ("kc", "//auth:kc", vec![gcp.clone()]),
+            ("kc-2", "//auth:kc", vec![gcp.clone()]),
+            ("deep", "//auth:deep", vec![gcp.clone(), kc.clone()]),
+            ("aws", "//auth:aws", vec![]),
+            ("other", "//auth:other", vec!["//auth:aws".to_string()]),
+            ("near", "//auth:near", vec!["//auth:gcp2".to_string()]),
+        ] {
+            assert!(
+                store
+                    .put(key, addr, "exec(x)", &derived_from, &m, now)
+                    .expect("put")
+            );
+        }
+        std::fs::create_dir_all(store.files_dir("deep")).expect("files dir");
+
+        assert_eq!(
+            store.forget("//auth:gcp").expect("forget"),
+            Forgotten {
+                entries: 1,
+                derived: BTreeMap::from([("//auth:deep".to_string(), 1), (kc, 2)]),
+            }
+        );
+        for gone in ["gcp", "kc", "kc-2", "deep"] {
+            assert!(store.get(gone, now).is_none(), "{gone} is forgotten");
+        }
+        assert!(!store.files_dir("deep").exists(), "its files go with it");
+        for kept in ["aws", "other", "near"] {
+            assert!(store.get(kept, now).is_some(), "{kept} is kept");
+        }
+        assert_eq!(
+            store.get("other", now).expect("hit").derived_from,
+            ["//auth:aws"],
+            "what an entry was derived under rides back with a hit"
+        );
+
+        // Forgetting a credential in the middle keeps what it was derived
+        // under.
+        assert!(
+            store
+                .put(
+                    "kc",
+                    "//auth:kc",
+                    "exec(x)",
+                    std::slice::from_ref(&gcp),
+                    &m,
+                    now
+                )
+                .expect("put")
+        );
+        assert!(
+            store
+                .put("gcp", "//auth:gcp", "exec(x)", &[], &m, now)
+                .expect("put")
+        );
+        assert_eq!(store.forget("//auth:kc").expect("forget").entries, 1);
+        assert!(store.get("gcp", now).is_some(), "a parent is kept");
+    }
+
+    /// An entry of the previous format records no `derived_from`: it is never
+    /// served, since what it was derived under is unknown, and the next `put`
+    /// under its key replaces it. `forget` still drops one filed under the
+    /// address it forgets.
+    #[test]
+    fn an_entry_of_the_previous_format_is_never_served() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let m = material(Some(3600), now);
+        let old = serde_json::json!({
+            "format": 1,
+            "addr": "//auth:kc",
+            "source": "target(//auth:fetch)",
+            "acquired_at": unix_secs(now),
+            "material": m,
+        });
+        store.ensure_root().expect("root");
+        let write_old = || {
+            write_private_file(
+                &store.entry_path("k"),
+                &serde_json::to_vec(&old).expect("json"),
+            )
+            .expect("write");
+        };
+        write_old();
+        assert!(store.get("k", now).is_none(), "a format-1 entry is a miss");
+
+        assert!(
+            store
+                .put("k", "//auth:kc", "exec(x)", &[], &m, now)
+                .expect("put")
+        );
+        assert!(store.get("k", now).is_some(), "the put replaced it");
+
+        write_old();
+        assert_eq!(store.forget("//auth:kc").expect("forget").entries, 1);
+        assert!(!store.entry_path("k").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_store_is_private_on_disk() {
@@ -846,7 +1069,14 @@ mod tests {
         let store = CredentialStore::new(dir.path());
         let now = SystemTime::now();
         store
-            .put("k", "//auth:a", "env(T)", &material(Some(60), now), now)
+            .put(
+                "k",
+                "//auth:a",
+                "env(T)",
+                &[],
+                &material(Some(60), now),
+                now,
+            )
             .expect("put");
         let dmode = std::fs::metadata(store.root())
             .expect("stat root")

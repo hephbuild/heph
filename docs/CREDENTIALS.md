@@ -1497,6 +1497,23 @@ the cached material, as an edited `~/.aws/config` always has. That is an
 accepted exemption. To recover, run `heph auth login --force <addr>`, which
 forgets the cached material, or wait for it to expire.
 
+`heph auth login --force` also forgets material *derived* under the
+credential, in both tiers: a credential whose source named this one in its
+`credentials`, delegated to it (`sources = ["//auth:this"]`), or is a
+producer target that named it (`credentials = [...]` on the target), and
+anything derived under those, transitively. A derived credential's key is
+computed from configuration, not from the parent's material, so without this
+a kubeconfig minted with the old token would be served until it expired. Each
+store entry records `derived_from`, the addresses of every credential its
+material was derived under (transitively, so one pass over the store finds
+them), and each process-tier cell holds the same list. A producer's own
+credentials are read from the cells its run left (the consumer chain's): the
+credentials its deps used are not followed, since a dep is an ordinary
+target. An entry written before the store recorded `derived_from` (store
+format 1) is never served: what it was derived under is unknown. The first
+acquisition after the upgrade replaces it under the same key; the key itself
+did not move.
+
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so two different tokens behind one declaration would share a
 key. Two rules make that sound: unbounded material is never persisted, and
@@ -2036,7 +2053,7 @@ restores reproducibility, not access control.
 |---|---|
 | `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin}` per credential (`expires_at`, `login` and `needs_plugin` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
 | `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches, refresh, expiry}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), one per remote cache naming the credential (see "Remote caches"), and the refresh-ahead prediction from material already held (absent when nothing holds it; see "Predicting it" under "Refresh ahead"); it exits 0 when nothing applies. |
-| `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails or hands back material a run would not be handed (already expired, or inside its skew margin: the run's `CredentialLapsed`, see "Where it enters a run") — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire, and a CLI that exits 0 with its cached token, expired, by the check. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
+| `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails or hands back material a run would not be handed (already expired, or inside its skew margin: the run's `CredentialLapsed`, see "Where it enters a run") — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire, and a CLI that exits 0 with its cached token, expired, by the check. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material, and what was derived under it (see "Caching acquired material"). Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper <presenter>` | hidden. Forwards the calling tool's operation and stdin to the run, and prints the named presenter's answer, in whichever credential-helper protocol that presenter speaks; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
 
