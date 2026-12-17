@@ -3802,19 +3802,17 @@ impl Engine {
             .await;
 
         // A credential source has no live log (its output is material), and
-        // is never cached, so its host paths have no entry to ride.
+        // is never cached, so its host paths have no entry to ride. A failed
+        // run adds no frame naming the target: the only caller's
+        // `AcquireFailed` frame, `credential K via target(<target>)`, already
+        // does, right above it.
         let crate::engine::execute::Executed {
             artifacts,
             teardown,
             sandbox_guards: guards,
             execute_guard: _execute_guard,
             ..
-        } = match run {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(e).with_context(|| format!("run credential source {target}"));
-            }
-        };
+        } = run?;
 
         let material = read_producer_outputs(&artifacts, self.credential_store(), key)
             .with_context(|| format!("read credential material from {target}"));

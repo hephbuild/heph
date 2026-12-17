@@ -3599,6 +3599,148 @@ target(name = "c", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
+/// The same, one level down: the material that lapses is a credential of a
+/// producer target, which a credential source builds for its consumer. The
+/// producer queues for the only `sandbox` slot behind `//app:hold`, its
+/// material lapses there, and it is acquired again from its source (fresh
+/// each run) rather than handed the lapsed material a second time; the
+/// producer runs with `v2` and so does its consumer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn material_of_a_producer_that_lapses_while_it_is_queued_is_acquired_again()
+-> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(1)?;
+    let gates = tempfile::tempdir()?;
+    let started = gates.path().join("started");
+    let gate = gates.path().join("open");
+    let counter = gates.path().join("acquisitions");
+    let expiry = gates.path().join("expiry");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{lapsing}
+target(name = "fetch", driver = "bash", cache = False, credentials = ["//auth:t"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"%s\",\"expires_in\":600}}' \"$T\" > cred.json"])
+target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
+       present = {{"env": {{"K": "${{token}}"}}}})
+"#,
+            lapsing = lapsing_once_credential(&counter, &expiry),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "hold", driver = "bash", out = "o.txt", cache = False,
+       run = ["touch '{started}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf held > o.txt"])
+target(name = "c", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:kube"], run = ["printf '%s' \"$K\" > o.txt"])
+"#,
+            started = started.display(),
+            gate = gate.display(),
+        ),
+    );
+
+    let ws = Arc::new(ws);
+    let hold = tokio::spawn({
+        let ws = Arc::clone(&ws);
+        async move { ws.run("//app:hold").await }
+    });
+    let scenario = async {
+        while !started.exists() {
+            anyhow::ensure!(!hold.is_finished(), "the holder ended before it started");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let consumer = tokio::spawn({
+            let ws = Arc::clone(&ws);
+            async move { ws.run("//app:c").await }
+        });
+        // The producer queued behind the holder, its credential held: the
+        // consumer queues for nothing before its own material is in hand.
+        while queued(&ws) == 0 {
+            anyhow::ensure!(
+                !consumer.is_finished(),
+                "the consumer ended without its producer queueing behind the holder"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        anyhow::ensure!(
+            acquisitions(&counter) == 1,
+            "the producer queued holding its first acquisition"
+        );
+        wait_past_expiry(&expiry).await?;
+        std::fs::write(&gate, "")?;
+        hold.await??;
+        anyhow::Ok(consumer.await?)
+    };
+    let consumer = tokio::time::timeout(NESTED_DEADLINE, scenario)
+        .await
+        .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))??
+        .map_err(|e| anyhow::anyhow!("the consumer failed: {e:#}"))?;
+    assert_eq!(
+        common::artifact_string(&consumer),
+        "v2",
+        "material that lapsed in the producer's queue must not reach the producer's run"
+    );
+    assert_eq!(
+        acquisitions(&counter),
+        2,
+        "acquired once more, and only once"
+    );
+    Ok(())
+}
+
+/// A producer whose own credential's source hands back lapsed material fails
+/// its consumer's acquisition saying so, with each address once: the frame
+/// naming the producer is the consumer's acquisition's, and nothing under it
+/// names the producer again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_handed_lapsed_material_fails_its_consumer_naming_each_address_once()
+-> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(1)?;
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"token\":\"stale\",\"expires\":\"1\"}'"],
+           fields = {"token": "token"}, expires = "expires")],
+       present = {"env": {"T": "${token}"}})
+target(name = "fetch", driver = "bash", cache = False, credentials = ["//auth:t"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"%s\",\"expires_in\":600}' \"$T\" > cred.json"])
+target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
+       present = {"env": {"K": "${token}"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "c", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:kube"], run = ["printf '%s' \"$K\" > o.txt"])"#,
+    );
+
+    let res = tokio::time::timeout(NESTED_DEADLINE, ws.run("//app:c"))
+        .await
+        .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))?;
+    let err = expect_err(
+        res,
+        "a producer handed lapsed material must fail its consumer",
+    );
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(
+            "credential //auth:kube via target(//auth:fetch): credential //auth:t: source 1 \
+             (exec(sh)) handed back material that had already expired"
+        ),
+        "{msg}"
+    );
+    assert_eq!(
+        msg.matches("//auth:fetch").count(),
+        1,
+        "the producer is named once: {msg}"
+    );
+    Ok(())
+}
+
 /// Material its source hands back already lapsed fails the run after one
 /// acquisition, typed, naming the credential and the source (acquiring again
 /// hands back the same), and gives back every pool.
