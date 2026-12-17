@@ -18,6 +18,13 @@
 //!   process` against that config, mapped onto kind `aws`.
 //! - **Probe**: no command. Signed out, a session that ended, or no role
 //!   chosen skips with a reason the sign-in repairs.
+//! - **Status** (`heph auth status`): no command. This account and its role
+//!   (declared, else the account's stored choice), and the shared session as
+//!   the token file says now: the access token's `expiresAt`, and whether its
+//!   refresh token can renew it. The session's end is never reported: the
+//!   token file holds the access token's expiry and the client registration's
+//!   (`registrationExpiresAt`), and neither is when the IAM Identity Center
+//!   session ends, which the CLI is not told.
 //!
 //! The CLI owns the token file and writes it in place, so a reader can see it
 //! torn: the probe reads an unparsable one as "not signed in", and login,
@@ -25,9 +32,9 @@
 
 use anyhow::Context as _;
 use hplugin::credential::source::{
-    Acquired, ChoiceFrom, ChoiceRequest, Chosen, CommandExit, CommandRequest, CredentialSource,
-    LoginContext, LoginRequest, MaterialKindDecl, ProbeOutcome, SignIn, SignInDecl, SignInReport,
-    SourceContext, Yield,
+    Acquired, ChoiceFrom, ChoiceRequest, ChoiceSlot, Chosen, CommandExit, CommandRequest,
+    CredentialSource, LoginContext, LoginRequest, MaterialKindDecl, ProbeOutcome, SessionStatus,
+    SignIn, SignInDecl, SignInReport, SignInStatus, SourceContext, Yield,
 };
 use hplugin::credential::{ExpiryNote, Material};
 use serde::{Deserialize, Serialize};
@@ -281,6 +288,15 @@ impl SsoAccount {
         format!("account {} at {}", self.account_id, self.start_url)
     }
 
+    /// What the state is: the session every account declared with the same
+    /// start URL, SSO region and session name shares.
+    pub fn session_subject(&self) -> String {
+        format!(
+            "SSO session `{}` at {} ({})",
+            self.session, self.start_url, self.sso_region
+        )
+    }
+
     /// Where the CLI keeps the session's SSO token, under the state: its
     /// file name is the SHA-1 of the session name.
     pub fn token_rel(&self) -> String {
@@ -467,8 +483,13 @@ impl SsoToken {
     /// Whether the CLI can still get an access token from it: the token is
     /// good, or it can be refreshed.
     fn session_alive(&self, now: i64) -> bool {
-        self.expires_at > now
-            || (self.refreshable && self.registration_expires_at.is_none_or(|r| r > now))
+        self.expires_at > now || self.renewable(now)
+    }
+
+    /// Whether the CLI can renew the access token now: it holds a refresh
+    /// token, and the client registration it belongs to has not ended.
+    fn renewable(&self, now: i64) -> bool {
+        self.refreshable && self.registration_expires_at.is_none_or(|r| r > now)
     }
 }
 
@@ -755,7 +776,9 @@ impl CredentialSource for SsoAccountSource {
         };
         if !token.session_alive(now_secs()) {
             let at = rfc3339(token.expires_at).unwrap_or_else(|| token.expires_at.to_string());
-            return Ok(repairs(format!("SSO session ended at {at}")));
+            return Ok(repairs(format!(
+                "the SSO access token expired at {at} and cannot be renewed"
+            )));
         }
         if cfg.role(ctx).await?.is_none() {
             return Ok(repairs(cfg.no_role()));
@@ -852,8 +875,39 @@ impl SignIn for SsoAccountSource {
         Ok(SignInReport {
             subject: cfg.subject(),
             selections: vec![(ROLE_CHOICE.to_owned(), chosen)],
-            session_expires: rfc3339(token.expires_at),
-            refreshable: token.refreshable,
+            // `expiresAt` is the access token's; the session's end is not
+            // in the token file (see the module docs).
+            session_expires: None,
+            refreshable: token.renewable(now_secs()),
+            token_expires: rfc3339(token.expires_at),
+        })
+    }
+
+    async fn status(
+        &self,
+        ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<SignInStatus> {
+        let cfg = SsoAccount::from_config(config)?;
+        // As the probe reads it: a torn or foreign file is no token.
+        let token = ctx
+            .state_read(&cfg.token_rel())
+            .await?
+            .and_then(|b| SsoToken::parse(&b).ok());
+        let now = now_secs();
+        Ok(SignInStatus {
+            subject: cfg.subject(),
+            choices: vec![ChoiceSlot {
+                id: ROLE_CHOICE.to_owned(),
+                scope: cfg.account_id.clone(),
+                declared: cfg.role.clone(),
+            }],
+            session: SessionStatus {
+                subject: cfg.session_subject(),
+                token_expires: token.as_ref().and_then(|t| rfc3339(t.expires_at)),
+                session_expires: None,
+                refreshable: token.as_ref().is_some_and(|t| t.renewable(now)),
+            },
         })
     }
 }

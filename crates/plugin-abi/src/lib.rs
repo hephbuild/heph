@@ -61,11 +61,12 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the address and a per-listener secret; absent reads as none). Method ids
 /// and serde-default fields, no layout of their own. Also folded in (D-S1,
 /// on the conditions `ABI_VERSIONING.md` records): a source that signs in
-/// itself, source ids `SOURCE_SIGN_IN` (4) and `SOURCE_LOGIN` (5) and context
-/// ids 6–12 (state, stored choice, the terminal and a choice, the last two
-/// refused outside a login); `Acquired::NeedsLogin` gains a serde-default
-/// `reason`. No "unknown method" fallback: every plugin that loads
-/// dispatches id 4.
+/// itself, source ids `SOURCE_SIGN_IN` (4), `SOURCE_LOGIN` (5) and
+/// `SOURCE_SIGN_IN_STATUS` (6, `heph auth status`'s read of one credential's
+/// sign-in) and context ids 6–12 (state, stored choice, the terminal and a
+/// choice, the last two refused outside a login); `Acquired::NeedsLogin`
+/// gains a serde-default `reason`. No "unknown method" fallback: every
+/// plugin that loads dispatches id 4.
 ///
 /// 0.25.1 (additive, a patch): `CacheConfig.max_age_local_ms` (4, `uint64`) —
 /// how old a target's local cache entry may be and still hit (D17); absent is

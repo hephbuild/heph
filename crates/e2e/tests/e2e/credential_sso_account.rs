@@ -143,10 +143,13 @@ async fn sso_account_login_picks_the_only_role() -> anyhow::Result<()> {
         ("role", "Dev", ChoiceFrom::Only)
     );
     assert!(report.refreshable);
+    // The token file's `expiresAt` is the access token's expiry; the
+    // session's end is not in it.
     assert_eq!(
-        report.session_expires.as_deref(),
+        report.token_expires.as_deref(),
         Some("2099-01-01T00:00:00+00:00")
     );
+    assert_eq!(report.session_expires, None);
     assert!(
         terminal
             .notices
@@ -329,7 +332,10 @@ async fn sso_account_ended_session_hints_login_and_login_repairs() -> anyhow::Re
     next_invocation(&ws);
     let e = acquire(&ws, "a").await.expect_err("the session ended");
     let msg = format!("{e:#}");
-    assert!(msg.contains("SSO session ended at 2001-01-01"), "{msg}");
+    assert!(
+        msg.contains("the SSO access token expired at 2001-01-01"),
+        "{msg}"
+    );
     let hinted = hcore::hmemoizer::find::<AcquireFailed>(&e)
         .and_then(AcquireFailed::hint)
         .map(|h| h.text)

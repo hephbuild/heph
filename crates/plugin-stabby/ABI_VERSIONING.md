@@ -307,8 +307,10 @@ skipped in silence.
   Also in the same version (decision D-S1): a source that signs in itself.
   Source ids `SOURCE_SIGN_IN` (4, `call`, at parse: the config → an optional
   `SignInDecl`, an error being the declaration's, never "no sign-in") and
-  `SOURCE_LOGIN` (5, `invoke`: `[config, LoginRequest]` → `SignInReport`);
-  context ids `CONTEXT_STATE_DIR` (6, `call`), `CONTEXT_STATE_READ` (7),
+  `SOURCE_LOGIN` (5, `invoke`: `[config, LoginRequest]` → `SignInReport`,
+  which gains a serde-default `token_expires`) and `SOURCE_SIGN_IN_STATUS`
+  (6, `invoke`: the config → `SignInStatus`, read by `heph auth status`, its
+  context the probe's); context ids `CONTEXT_STATE_DIR` (6, `call`), `CONTEXT_STATE_READ` (7),
   `CONTEXT_STATE_WRITE` (8, bytes as base64), `CONTEXT_CHOICE` (9),
   `CONTEXT_RUN_INTERACTIVE` (10), `CONTEXT_CHOOSE` (11) and
   `CONTEXT_STATE_REMOVE` (12), the waiting ones served by the loop in the
