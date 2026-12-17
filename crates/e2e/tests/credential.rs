@@ -3599,10 +3599,11 @@ target(name = "c", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// Material that is lapsed every time it is acquired fails the run after
-/// three acquisitions, naming the credential, and gives back every pool.
+/// Material its source hands back already lapsed fails the run after one
+/// acquisition, typed, naming the credential and the source (acquiring again
+/// hands back the same), and gives back every pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn material_that_keeps_lapsing_fails_the_run_after_three_rounds() -> anyhow::Result<()> {
+async fn material_lapsed_when_acquired_fails_the_run_at_once() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(1)?;
     let counter = ws.dir.path().join("acquisitions");
     // `"1"` is a unix timestamp in 1970: lapsed the moment it is acquired.
@@ -3629,10 +3630,16 @@ target(name = "t", driver = "auth.credential",
         .await
         .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))?;
     let err = expect_err(res, "material that is always lapsed must fail the run");
+    // The cause's type and hint are `credential_lapse.rs`'s unit tests'.
     let msg = format!("{err:#}");
-    assert!(msg.contains("//auth:t"), "must name the credential: {msg}");
-    assert!(msg.contains("3 times in a row"), "{msg}");
-    assert_eq!(acquisitions(&counter), 3, "one acquisition per round");
+    assert!(
+        msg.contains(
+            "credential //auth:t: source 1 (exec(sh)) handed back material that had already \
+             expired"
+        ),
+        "must name the credential and its source: {msg}"
+    );
+    assert_eq!(acquisitions(&counter), 1, "acquiring again would not help");
 
     let snap = ws
         .engine

@@ -280,6 +280,10 @@ pub(crate) fn compact_as(
     if let Some(l) = downcast_chain_ref::<crate::engine::credential::CredentialLoop>(e) {
         diagnostic.hints.push(l.hint());
     }
+    // Material that lapsed before the run started: the fix that fits why.
+    if let Some(l) = hcore::hmemoizer::find::<crate::engine::credential::CredentialLapsed>(e) {
+        diagnostic.hints.push(l.hint());
+    }
     // A source with a sign-in whose command failed: the sign-in may repair it.
     if let Some(h) = downcast_chain_ref::<crate::engine::credential::AcquireFailed>(e)
         .and_then(crate::engine::credential::AcquireFailed::hint)
