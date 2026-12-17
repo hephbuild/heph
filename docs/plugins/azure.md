@@ -120,6 +120,13 @@ heph.auth.exec(
 timestamp. `expiresOn` is local time without a zone, which `expires` refuses.
 `expires_on` needs Azure CLI 2.54 or later.
 
+`az account get-access-token` prints its cached token, and renews it only once
+fewer than 5 minutes are left (MSAL's threshold); no flag asks for more. So an
+acquired token can have as little as 5 minutes left. A target whose start waits
+longer than that for cpu or a sandbox slot sees the token lapse; heph then runs
+the command again, which by then renews it. Expect an extra `az` call on a
+busy build rather than a failure.
+
 ## Recipes
 
 ### GitHub Actions OIDC to workload identity federation
