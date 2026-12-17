@@ -216,7 +216,7 @@ mod tests {
 
     /// A credential's def has no inputs, yet it uses what its sources reach:
     /// the credential a source needs, the credential it delegates to, the
-    /// producer it runs, its tools. Each is a revdeps edge to the credential,
+    /// producer it runs, its tools, its runner. Each is a revdeps edge to the credential,
     /// saying through which source and as what.
     #[tokio::test]
     async fn a_credential_uses_what_its_sources_reach() -> anyhow::Result<()> {
@@ -255,6 +255,11 @@ mod tests {
                         ("credentials", list(&["//auth:vault"])),
                     ]),
                     s("//auth:_kube"),
+                    map(vec![
+                        ("kind", s("exec")),
+                        ("run", list(&["kube-token"])),
+                        ("runner", s("//tools:devenv")),
+                    ]),
                 ],
             ),
             credential(
@@ -264,6 +269,7 @@ mod tests {
             credential("//auth:gcp", vec![s("//auth:kube")]),
             target("//auth:_kube", &[]),
             target("//tools:kubectl", &[]),
+            target("//tools:devenv", &[]),
             target("//app:a", &["//tools:kubectl"]),
         ])?;
         let users = |of: &str| {
@@ -294,6 +300,10 @@ mod tests {
                 ("//app:a".to_string(), vec![]),
                 (kube(), vec![(1, ReachKind::Tool)]),
             ]
+        );
+        assert_eq!(
+            users("//tools:devenv").await?,
+            [(kube(), vec![(3, ReachKind::Runner)])]
         );
         assert_eq!(
             users("//auth:kube").await?,

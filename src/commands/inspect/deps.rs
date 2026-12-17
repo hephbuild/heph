@@ -34,7 +34,8 @@ pub struct Args {
 
 /// `heph inspect deps --json`: one element per declared input, in the order
 /// the def declares them. A credential declares none: its elements are what
-/// its sources reach, in chain order.
+/// its sources reach, in chain order. The text output prints the refs alone
+/// (and why one is missing); the rest of a row is here and in `-i`.
 #[derive(Debug, serde::Serialize, output::Record)]
 pub struct DepRow<'a> {
     /// The input's reference: the target, with its output group and filters
@@ -86,7 +87,9 @@ impl<'a> DepRow<'a> {
     }
 }
 
-/// [`InputOrigin`] as `inspect deps --json` spells it.
+/// [`InputOrigin`] as `inspect deps --json` spells it, and how a credential's
+/// source reaches a ref ([`ReachKind`]), as both `inspect deps --json`'s
+/// `origin` and `inspect revdeps --json`'s `via[].origin` spell it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
 #[serde(rename_all = "snake_case")]
 pub enum DepOrigin {
@@ -114,7 +117,7 @@ pub enum DepOrigin {
 
 impl DepOrigin {
     /// Exhaustive, so a new [`ReachKind`] cannot reach the JSON unnamed.
-    fn of_reach(kind: ReachKind) -> Self {
+    pub(crate) fn of_reach(kind: ReachKind) -> Self {
         match kind {
             ReachKind::Needs => Self::SourceCredentials,
             ReachKind::Delegate => Self::Delegate,
@@ -213,7 +216,7 @@ async fn execute_async(
                 }
                 let mut stdout = std::io::stdout().lock();
                 for input in inputs {
-                    plain_line(&mut stdout, input, None).context("printing the deps")?;
+                    plain_line(&mut stdout, &input.r#ref, None).context("printing the deps")?;
                 }
                 Ok(())
             })
@@ -262,7 +265,7 @@ async fn marking_missing(
         } else {
             let mut stdout = std::io::stdout().lock();
             for (input, m) in def.target_def.inputs.iter().zip(&missing) {
-                plain_line(&mut stdout, input, why(m)).context("printing the deps")?;
+                plain_line(&mut stdout, &input.r#ref, why(m)).context("printing the deps")?;
             }
         }
     });
@@ -309,7 +312,7 @@ async fn credential_deps(
         } else {
             let mut stdout = std::io::stdout().lock();
             for (r, m) in reached.iter().zip(&missing) {
-                reach_line(&mut stdout, r, why(m)).context("printing the deps")?;
+                plain_line(&mut stdout, &r.r#ref, why(m)).context("printing the deps")?;
             }
         }
         match missing.into_iter().flatten().next() {
@@ -320,57 +323,26 @@ async fn credential_deps(
     .await
 }
 
-/// What a credential's row is, as its text line and the explorer say it:
-/// how source `source` reaches it.
-pub(crate) fn reach_note(kind: ReachKind, source: usize) -> String {
-    match kind {
-        ReachKind::Needs => format!("credential, needed by source {source}"),
-        ReachKind::Delegate => format!("credential, source {source} delegates to it"),
-        ReachKind::Producer => format!("producer of source {source}"),
-        ReachKind::Tool => format!("tool of source {source}"),
-        ReachKind::Runner => format!("runner of source {source}"),
-    }
-}
-
-/// One line of a credential's listing: the ref, then in parentheses, three
-/// spaces on, how its source reaches it and why it is missing.
-fn reach_line(
-    out: &mut impl std::io::Write,
-    r: &Reached,
-    missing: Option<&str>,
-) -> std::io::Result<()> {
-    let note = reach_note(r.kind, r.source);
-    match missing {
-        None => writeln!(out, "{}   ({note})", r.r#ref),
-        Some(why) => writeln!(out, "{}   ({note}, missing: {why})", r.r#ref),
-    }
-}
-
 /// Why a ref is missing, as its row says it.
 fn why(m: &Option<crate::engine::MissingTarget>) -> Option<&str> {
     m.as_ref().map(|m| m.message.as_str())
 }
 
-/// One line of the text listing: the ref, then in parentheses, three spaces
-/// on, whatever about the input its ref does not say: that it is a
-/// credential the target names (`credentials = [...]`), which the target is
-/// handed at run and whose content reaches no key, and why it is missing.
-/// The ref stays the line's first field, so a script that takes the first
-/// field still gets every ref.
+/// One line of the text listing, a target's input or what a credential's
+/// source reaches: the bare ref, so the listing pipes into another command
+/// (`| xargs heph run`), then for a ref that names no target, three spaces
+/// on and in parentheses, why. What else is known about the row (that it is
+/// a credential, its origin, its source) is for `-i` and `--json`. The ref
+/// stays the line's first field, so a script that takes the first field
+/// still gets every ref.
 fn plain_line(
     out: &mut impl std::io::Write,
-    input: &Input,
+    r: &TargetAddr,
     missing: Option<&str>,
 ) -> std::io::Result<()> {
-    let r = &input.r#ref;
-    match (
-        crate::engine::credential::is_credential_input(input),
-        missing,
-    ) {
-        (false, None) => writeln!(out, "{r}"),
-        (true, None) => writeln!(out, "{r}   (credential)"),
-        (false, Some(why)) => writeln!(out, "{r}   (missing: {why})"),
-        (true, Some(why)) => writeln!(out, "{r}   (credential, missing: {why})"),
+    match missing {
+        None => writeln!(out, "{r}"),
+        Some(why) => writeln!(out, "{r}   (missing: {why})"),
     }
 }
 
