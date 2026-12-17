@@ -597,6 +597,85 @@ async fn a_three_credential_loop_reached_through_another_blames_its_closing_cred
     .await
 }
 
+/// `auth/BUILD` holding `//auth:held`, `//auth:c` minted by the producer
+/// `//auth:mint`, which uses `mint_uses`, and `extra`; `//app:use` holds
+/// `//auth:held`, then `//auth:c`.
+fn producer_workspace(mint_uses: &str, extra: &str) -> Workspace {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "held", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{SECRET}\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"env": {{"HELD": "${{token}}"}}}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["{mint_uses}"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc\",\"expires_in\":3600}}' > cred.json"])
+target(name = "c", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"C": "${{token}}"}}}})
+{extra}
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:held", "//auth:c"], run = "true > o.txt")"#,
+    );
+    ws
+}
+
+/// A producer whose dependency closure uses the credential it produces is a
+/// loop, caught before the producer runs: never a wait on that credential's
+/// own cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_using_its_own_credential_is_a_loop() -> anyhow::Result<()> {
+    let ws = producer_workspace("//auth:c", "");
+    let m = Matcher::Addr(parse_addr("//app:use")?);
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_json(&ws.engine, &m, &["--json"], None),
+    )
+    .await
+    .expect("a producer loop ends");
+    ws.engine.failure_slots().writes_drained().await;
+    run.res.as_ref().expect_err("//app:use must fail");
+    let c = run.entry("//auth:c");
+    assert_eq!(c["outcome"], "failed", "{c}");
+    assert_eq!(c["error"], "credential loop: //auth:c → //auth:c", "{c}");
+    assert!(
+        c["hints"]
+            .to_string()
+            .contains("give //auth:c's source a bootstrap credential"),
+        "{c}"
+    );
+    assert_no_secret_for(&ws, &run, &["//app:use", "//auth:c"])
+}
+
+/// A credential the producer's closure uses that is signed out fails the
+/// produced credential naming which target uses it, and offers that
+/// credential's sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_out_closure_credential_names_its_user_and_offers_its_sign_in()
+-> anyhow::Result<()> {
+    let ws = producer_workspace(
+        "//auth:g",
+        r#"target(name = "g", driver = "auth.credential",
+       sources = [heph.auth.passthrough(paths = {"cfg": "/heph-e2e/no/such/dir"}, login = [["true"]])],
+       present = {"env": {"G": "${file:cfg}"}})"#,
+    );
+    let run = failed(&ws).await;
+    let (err, hints) = (error(&run), hints(&run));
+    assert!(err.contains("//auth:mint uses //auth:g"), "{err}");
+    assert!(err.contains("needs a sign-in"), "{err}");
+    assert!(
+        hints.iter().any(|h| h == "run `heph auth login //auth:g`"),
+        "{hints:?}"
+    );
+    assert_no_secret(&ws, &run)
+}
+
 /// A source's stderr is kept to its last lines: the end of a long one, and
 /// how much was left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
