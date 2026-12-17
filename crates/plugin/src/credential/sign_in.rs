@@ -113,10 +113,62 @@ pub struct SignInReport {
     /// Each choice made, by its id.
     #[serde(default)]
     pub selections: Vec<(String, Chosen)>,
-    /// When the session ends (RFC 3339), when the source can tell.
+    /// When the session ends (RFC 3339), when the source can tell. Never an
+    /// access token's expiry: that is [`token_expires`](Self::token_expires).
     #[serde(default)]
     pub session_expires: Option<String>,
-    /// The source's tool renews its token until the session ends.
+    /// The source's tool renews its access token on use while the session
+    /// lasts (it holds a refresh token).
+    #[serde(default)]
+    pub refreshable: bool,
+    /// When the access token the sign-in left expires (RFC 3339), when the
+    /// source can tell. With `refreshable`, a token past it is renewed on
+    /// use and the session goes on.
+    #[serde(default)]
+    pub token_expires: Option<String>,
+}
+
+/// What a signing-in source says about one credential's sign-in, read from
+/// its state without running anything: what `heph auth status` shows.
+///
+/// A state is shared by every declaration naming the same parts, so the
+/// status has two halves: this credential's own (its subject, its choices),
+/// from its config, and the [`SessionStatus`] of the state it shares.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SignInStatus {
+    /// What this credential signs in to, from its own config.
+    pub subject: String,
+    /// The choices this credential's sign-in makes. The host answers each
+    /// from the declared value, else its stored answer, else "none chosen".
+    #[serde(default)]
+    pub choices: Vec<ChoiceSlot>,
+    /// The session the state holds, shared by every credential keyed to it.
+    pub session: SessionStatus,
+}
+
+/// One choice a credential's sign-in makes: the `id` and `scope` it asks
+/// [`LoginContext::choose`] with.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChoiceSlot {
+    pub id: String,
+    pub scope: String,
+    /// The declaration's own answer, when it names one: no choice is asked.
+    #[serde(default)]
+    pub declared: Option<String>,
+}
+
+/// The session a sign-in state holds, as its files say now.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionStatus {
+    /// What the session is, e.g. a single sign-on session at a portal.
+    pub subject: String,
+    /// When its access token expires (RFC 3339), when the source can tell.
+    #[serde(default)]
+    pub token_expires: Option<String>,
+    /// When the session ends (RFC 3339), only when the source can learn it.
+    #[serde(default)]
+    pub session_expires: Option<String>,
+    /// The source's tool can renew the access token on use now.
     #[serde(default)]
     pub refreshable: bool,
 }
@@ -271,6 +323,14 @@ pub trait SignIn: Send + Sync {
         config: &serde_json::Value,
         req: LoginRequest,
     ) -> anyhow::Result<SignInReport>;
+    /// What the state says now about this credential's sign-in. Called by
+    /// `heph auth status` only, for a state that is signed in; it reads the
+    /// state through `ctx` and runs no command.
+    async fn status(
+        &self,
+        ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<SignInStatus>;
 }
 
 /// What the host hands a sign-in: the source's context, plus the terminal.

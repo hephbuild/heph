@@ -10,8 +10,8 @@
 //! ([`ProbeOutcome::Skip`], [`Acquired::NeedsLogin`]), never as text.
 
 pub use super::sign_in::{
-    ChoiceFrom, ChoiceRequest, ChoiceUnavailable, Chosen, CommandExit, HostRefusal, LoginContext,
-    LoginRequest, SignIn, SignInDecl, SignInReport,
+    ChoiceFrom, ChoiceRequest, ChoiceSlot, ChoiceUnavailable, Chosen, CommandExit, HostRefusal,
+    LoginContext, LoginRequest, SessionStatus, SignIn, SignInDecl, SignInReport, SignInStatus,
 };
 use super::{AcceptedField, Material};
 use serde::{Deserialize, Serialize};

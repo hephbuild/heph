@@ -35,8 +35,8 @@ use hplugin_stabby::abi::{
     DynSourceContext, NamedPresenter, NamedSource, PRESENTER_ADMIT, PRESENTER_CHECK,
     PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
     PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_LOGIN, SOURCE_PROBE,
-    SOURCE_SIGN_IN, SOURCE_YIELDS, StableCredentialPresenter, StableCredentialSource,
-    StableSourceContextDyn as _,
+    SOURCE_SIGN_IN, SOURCE_SIGN_IN_STATUS, SOURCE_YIELDS, StableCredentialPresenter,
+    StableCredentialSource, StableSourceContextDyn as _,
 };
 use hplugin_stabby::credential_wire::{self, ERR, OK, Reply};
 use hplugin_stabby::vtable::dynify;
@@ -368,6 +368,13 @@ impl StableCredentialSource for GuestSource {
                     .map_err(anyhow::Error::from),
                 SOURCE_ACQUIRE => serde_json::to_vec(&source.acquire(&ctx, &config).await?)
                     .map_err(anyhow::Error::from),
+                SOURCE_SIGN_IN_STATUS => {
+                    let sign_in = source.sign_in().ok_or_else(|| {
+                        anyhow::anyhow!("source `{}` does not sign in itself", source.name())
+                    })?;
+                    serde_json::to_vec(&sign_in.status(&ctx, &config).await?)
+                        .map_err(anyhow::Error::from)
+                }
                 other => anyhow::bail!("source `{}` has no method {other}", source.name()),
             }
         };
@@ -1067,7 +1074,10 @@ mod tests {
         assert!(msg.contains("has no method 43"), "{msg}");
     }
 
-    use hplugin::credential::source::{ChoiceFrom, HostRefusal, SignIn, SignInDecl, SignInReport};
+    use hplugin::credential::source::{
+        ChoiceFrom, ChoiceSlot, HostRefusal, SessionStatus, SignIn, SignInDecl, SignInReport,
+        SignInStatus,
+    };
 
     /// A source that signs in itself, using every login service the host
     /// offers.
@@ -1170,6 +1180,29 @@ mod tests {
                 selections: vec![("role".into(), chosen)],
                 session_expires: None,
                 refreshable: req.reauth,
+                token_expires: None,
+            })
+        }
+
+        async fn status(
+            &self,
+            ctx: &dyn SourceContext,
+            config: &serde_json::Value,
+        ) -> anyhow::Result<SignInStatus> {
+            let token = ctx.state_read("home/token").await?;
+            Ok(SignInStatus {
+                subject: format!("account {}", config["state"]),
+                choices: vec![ChoiceSlot {
+                    id: "role".into(),
+                    scope: "1".into(),
+                    declared: config["role"].as_str().map(str::to_owned),
+                }],
+                session: SessionStatus {
+                    subject: "the session".into(),
+                    token_expires: token.map(|t| String::from_utf8_lossy(&t).into_owned()),
+                    session_expires: None,
+                    refreshable: true,
+                },
             })
         }
     }
@@ -1297,6 +1330,23 @@ mod tests {
             matches!(acquired, Acquired::NeedsLogin { reason: Some(ref r), .. } if r == "role Some(\"Dev\")"),
             "{acquired:?}"
         );
+        // `SOURCE_SIGN_IN_STATUS` crosses, with the state read it makes.
+        via_seam
+            .files
+            .lock()
+            .unwrap()
+            .insert("home/token".into(), b"2026-12-17T10:55:38Z".to_vec());
+        let config = serde_json::json!({"state": "s1", "role": "Admin"});
+        let seam = rt.block_on(sign_in.status(&via_seam, &config)).unwrap();
+        let want = rt
+            .block_on(SigningSource.status(&via_seam, &config))
+            .unwrap();
+        assert_eq!(seam, want);
+        assert_eq!(
+            seam.session.token_expires.as_deref(),
+            Some("2026-12-17T10:55:38Z")
+        );
+        assert_eq!(seam.choices[0].declared.as_deref(), Some("Admin"));
     }
 
     #[test]

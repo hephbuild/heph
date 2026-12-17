@@ -581,6 +581,11 @@ pub const SOURCE_SIGN_IN: u32 = 4;
 /// `[config, LoginRequest]` → `SignInReport`. The only call whose context
 /// answers `CONTEXT_RUN_INTERACTIVE` and `CONTEXT_CHOOSE`.
 pub const SOURCE_LOGIN: u32 = 5;
+/// `sign_in()?.status(ctx, &config)` (`invoke`): the config →
+/// `SignInStatus`. `heph auth status` calls it for a signed-in state; its
+/// context answers the state reads and refuses the terminal calls, as
+/// `SOURCE_PROBE`'s does.
+pub const SOURCE_SIGN_IN_STATUS: u32 = 6;
 
 /// An owned, ABI-stable handle to a plugin's credential source kind.
 pub type DynCredentialSource =

@@ -16,8 +16,8 @@ use crate::abi::{
     CONTEXT_STATE_REMOVE, CONTEXT_STATE_WRITE, DynCredentialPresenter, DynCredentialSource,
     DynSourceContext, PRESENTER_ADMIT, PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE,
     PRESENTER_PRESENT, PRESENTER_REQUIRES, PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE,
-    SOURCE_LOGIN, SOURCE_PROBE, SOURCE_SIGN_IN, SOURCE_YIELDS, StableCredentialPresenterDyn,
-    StableCredentialSourceDyn, StableSourceContext,
+    SOURCE_LOGIN, SOURCE_PROBE, SOURCE_SIGN_IN, SOURCE_SIGN_IN_STATUS, SOURCE_YIELDS,
+    StableCredentialPresenterDyn, StableCredentialSourceDyn, StableSourceContext,
 };
 use crate::credential_wire::{self, ERR, OK, Reply};
 use crate::seam::panic_text;
@@ -28,8 +28,8 @@ use hcore::diagnostic::Stage;
 use hplugin::credential::sign_in::state_bytes;
 use hplugin::credential::source::{
     Acquired, ChoiceRequest, CommandRequest, CredentialSource, HostRefusal, LoginContext,
-    LoginRequest, MaterialKindDecl, ProbeOutcome, SignIn, SignInDecl, SignInReport, SourceContext,
-    Yield,
+    LoginRequest, MaterialKindDecl, ProbeOutcome, SignIn, SignInDecl, SignInReport, SignInStatus,
+    SourceContext, Yield,
 };
 use hplugin::credential::{
     AcceptedField, Admission, CheckRequest, Claim, CredentialPresenter, MergeRequest, Merged,
@@ -345,6 +345,20 @@ impl SignIn for PluginSource {
             "login",
             Lent::Login(ctx),
             request(&(config, req))?,
+        )
+        .await
+    }
+
+    async fn status(
+        &self,
+        ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<SignInStatus> {
+        self.invoke(
+            SOURCE_SIGN_IN_STATUS,
+            "sign-in status",
+            Lent::Source(ctx),
+            request(config)?,
         )
         .await
     }

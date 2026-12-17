@@ -508,7 +508,9 @@ async fn sso_account_one_role_chosen() -> anyhow::Result<()> {
         )]
     );
     assert!(report.refreshable);
-    assert!(report.session_expires.is_some());
+    // `expiresAt` is the access token's expiry, not the session's end.
+    assert!(report.token_expires.is_some());
+    assert_eq!(report.session_expires, None);
     assert_eq!(
         fake.verbs(),
         ["sso list-account-roles", "sso login"],
@@ -715,6 +717,105 @@ async fn sso_account_relogin_clears_cli_role_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `status` runs no command and reports this account and its choice slot
+/// (declared or not), and the shared session as the token file says now:
+/// the access token's `expiresAt` as the token's expiry, never as the
+/// session's end, which the file does not hold; renewable only with a
+/// refresh token and a client registration that has not ended.
+#[tokio::test]
+async fn sso_account_status_reports_the_token_not_a_session_end() -> anyhow::Result<()> {
+    async fn status(fake: &Fake, config: &serde_json::Value) -> anyhow::Result<SignInStatus> {
+        source().status(fake, config).await
+    }
+    let c = config(json!({}));
+    // An access token past its expiry, with a refresh token and a client
+    // registration that has not ended. Fixed times: the expiry is read, not
+    // computed.
+    let past_token = json!({
+        "startUrl": URL,
+        "region": "eu-west-1",
+        "accessToken": ACCESS_TOKEN,
+        "expiresAt": "2001-06-01T12:00:00Z",
+        "refreshToken": "REFRESH",
+        "clientId": "cid",
+        "clientSecret": "csecret",
+        "registrationExpiresAt": "2999-01-01T00:00:00Z",
+    });
+    let fake = Fake::new(&cfg(json!({}))).signed_in(past_token.to_string().into_bytes());
+    let s = status(&fake, &c).await?;
+    assert_eq!(s.subject, format!("account {ACCOUNT} at {URL}"));
+    assert_eq!(
+        s.choices,
+        [ChoiceSlot {
+            id: "role".into(),
+            scope: ACCOUNT.into(),
+            declared: None,
+        }]
+    );
+    assert_eq!(
+        s.session.subject,
+        format!("SSO session `heph` at {URL} (eu-west-1)")
+    );
+    assert_eq!(
+        s.session.token_expires.as_deref(),
+        Some("2001-06-01T12:00:00+00:00")
+    );
+    assert_eq!(s.session.session_expires, None);
+    assert!(s.session.refreshable);
+    assert!(fake.verbs().is_empty(), "{:?}", fake.verbs());
+
+    // A declared role is the declaration's, not a stored choice.
+    let s = status(&fake, &config(json!({"role": "Dev"}))).await?;
+    assert_eq!(s.choices[0].declared.as_deref(), Some("Dev"));
+
+    // No refresh token, or a client registration that ended: not renewable.
+    let fake = Fake::new(&cfg(json!({}))).signed_in(token_file(3600, false));
+    assert!(!status(&fake, &c).await?.session.refreshable);
+    let ended = json!({
+        "accessToken": ACCESS_TOKEN,
+        "expiresAt": "2001-01-01T00:00:00Z",
+        "refreshToken": "REFRESH",
+        "registrationExpiresAt": "2001-01-02T00:00:00Z",
+    });
+    let fake = Fake::new(&cfg(json!({}))).signed_in(ended.to_string().into_bytes());
+    let s = status(&fake, &c).await?;
+    assert!(!s.session.refreshable);
+    assert_eq!(
+        s.session.token_expires.as_deref(),
+        Some("2001-01-01T00:00:00+00:00")
+    );
+    assert_eq!(s.session.session_expires, None);
+
+    // No token file: nothing to report of the session but what it is.
+    let fake = Fake::new(&cfg(json!({})));
+    let s = status(&fake, &c).await?;
+    assert_eq!(s.session.token_expires, None);
+    assert!(!s.session.refreshable);
+
+    // A torn file (a write cut short) and a foreign one (the client
+    // registration's, which has an `expiresAt` and a refresh token but no
+    // access token) are no token: no expiry is reported from them, and
+    // nothing renewable.
+    let torn = br#"{"accessToken": "t", "expiresAt": "2099-01-01T00:00:00Z", "refreshTo"#;
+    let foreign = json!({
+        "clientId": "cid",
+        "clientSecret": "csecret",
+        "expiresAt": "2099-01-01T00:00:00Z",
+        "refreshToken": "REFRESH",
+    });
+    for (what, bytes) in [
+        ("torn", torn.to_vec()),
+        ("foreign", foreign.to_string().into_bytes()),
+    ] {
+        let fake = Fake::new(&cfg(json!({}))).signed_in(bytes);
+        let s = status(&fake, &c).await?;
+        assert_eq!(s.session.token_expires, None, "{what}");
+        assert!(!s.session.refreshable, "{what}");
+        assert_eq!(s.subject, format!("account {ACCOUNT} at {URL}"), "{what}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sso_account_probe_reasons_distinct() -> anyhow::Result<()> {
     let c = config(json!({}));
@@ -746,7 +847,12 @@ async fn sso_account_probe_reasons_distinct() -> anyhow::Result<()> {
 
     let fake = Fake::new(&cfg(json!({}))).signed_in(token_file(-60, false));
     let (why, repairs) = skip(probe(&fake, &c).await?);
-    assert!(why.starts_with("SSO session ended at ") && repairs, "{why}");
+    assert!(
+        why.starts_with("the SSO access token expired at ")
+            && why.ends_with(" and cannot be renewed")
+            && repairs,
+        "{why}"
+    );
     // An expired access token the CLI can refresh is still a session.
     let fake = Fake::new(&cfg(json!({}))).signed_in(token_file(-60, true));
     assert_eq!(
