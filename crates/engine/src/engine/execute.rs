@@ -1117,9 +1117,12 @@ impl Engine {
     ///
     /// **Material that lapsed while the run waited** (expired, or inside its
     /// skew margin) is acquired again with everything handed back first:
-    /// re-acquiring while holding it is the deadlock above. Bounded —
-    /// material whose lifetime is shorter than the wait fails the run naming
-    /// the credential instead of looping.
+    /// re-acquiring while holding it is the deadlock above. Only when
+    /// acquiring again can help, and bounded: material already lapsed when
+    /// its source handed it back, or handed back again with the expiry that
+    /// just lapsed, fails the run at once naming the source; material the
+    /// wait outlives fails it after a few rounds with what was measured
+    /// (`CredentialLapsed`, `credential_lapse.rs`).
     async fn admit_with_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1128,15 +1131,13 @@ impl Engine {
         def: &LinkedTargetDef,
         resolved: Vec<crate::engine::ResolvedCredential>,
     ) -> anyhow::Result<Admitted> {
-        /// Acquisitions before a run whose material keeps lapsing fails.
-        const MAX_CREDENTIAL_ROUNDS: usize = 3;
+        use crate::engine::credential::{LapseVerdict, LapseWatch};
         let elapsed_ms = |since: std::time::Instant| {
             u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
         };
         let mut resolved = resolved;
-        let mut round = 0;
+        let mut watch = LapseWatch::default();
         loop {
-            round += 1;
             hcore::hmemoizer::set_phase("execute:credential_acquire");
             let credentials = self
                 .acquire_credentials(rs, addr, resolved)
@@ -1175,27 +1176,24 @@ impl Engine {
             // grant, so it is never part of the allotment or `reserved`.
             let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
 
-            let Some(lapsed) = credentials.lapsed(std::time::SystemTime::now()) else {
-                return Ok(Admitted {
-                    credentials,
-                    execute_guard,
-                    reservation,
-                    sandbox_slot,
-                    queued_ms,
-                });
+            // The engine's wall clock, which the cell and the store age
+            // material by: one clock decides whether material is still good.
+            let lapsed = match watch.check(addr, &credentials, self.wall_clock.now()) {
+                LapseVerdict::Usable => {
+                    return Ok(Admitted {
+                        credentials,
+                        execute_guard,
+                        reservation,
+                        sandbox_slot,
+                        queued_ms,
+                    });
+                }
+                LapseVerdict::Failed(e) => return Err(anyhow::Error::new(*e)),
+                LapseVerdict::AcquireAgain { credential } => credential,
             };
-            if round >= MAX_CREDENTIAL_ROUNDS {
-                anyhow::bail!(
-                    "credential {lapsed} expired while {addr} waited to start, {round} times in a \
-                     row: its material lives shorter than the wait for a sandbox and cpu. Give it \
-                     a longer lifetime (`ttl`, or what its source reports), or build fewer \
-                     targets at once"
-                );
-            }
             tracing::debug!(
                 addr = %addr,
                 credential = %lapsed,
-                round,
                 "credential material lapsed while the run waited to start; acquiring it again"
             );
             drop(reservation);

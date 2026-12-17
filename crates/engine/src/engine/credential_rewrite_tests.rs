@@ -152,8 +152,8 @@ fn token(value: &str, expiring: bool) -> Material {
 }
 
 fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
-    HeldCredentials {
-        held: creds
+    HeldCredentials::for_tests(
+        creds
             .into_iter()
             .map(|(rc, material)| {
                 (
@@ -169,7 +169,7 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
                 )
             })
             .collect(),
-    }
+    )
 }
 
 /// `sandbox` as a directory no other run reuses.

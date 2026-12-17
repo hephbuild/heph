@@ -66,6 +66,11 @@ use std::time::SystemTime;
 
 pub use crate::engine::credential_store::{CredentialStore, Material};
 
+#[path = "credential_lapse.rs"]
+mod lapse;
+pub use lapse::{CredentialLapsed, LapseCause};
+pub(crate) use lapse::{LapseVerdict, LapseWatch};
+
 /// A reference resolved against its declaration.
 #[derive(Debug, Clone)]
 pub struct ResolvedCredential {
@@ -103,7 +108,18 @@ pub struct ResolvedCredential {
 /// Held in memory only. The material is the same the process cache holds;
 /// nothing here writes it anywhere.
 pub(crate) struct HeldCredentials {
-    held: Vec<(ResolvedCredential, Acquired)>,
+    held: Vec<HeldCredential>,
+}
+
+/// One credential of a [`HeldCredentials`].
+struct HeldCredential {
+    rc: ResolvedCredential,
+    acquired: Acquired,
+    /// When its acquisition returned, on the engine's wall clock: where the
+    /// wait for the run starts. Not `acquired.acquired_at`, which is when
+    /// the source started (a command takes seconds) or, for material the
+    /// store or the process cache served, when it was first acquired.
+    got_at: SystemTime,
 }
 
 impl HeldCredentials {
@@ -114,7 +130,7 @@ impl HeldCredentials {
     ) -> impl Iterator<Item = (&str, impl Iterator<Item = &str> + '_)> + '_ {
         self.held
             .iter()
-            .map(|(_, a)| (a.key.as_str(), a.material.secrets()))
+            .map(|h| (h.acquired.key.as_str(), h.acquired.material.secrets()))
     }
 
     /// Hold each credential's spawn values in the plugin log set's history
@@ -132,25 +148,38 @@ impl HeldCredentials {
         Self { held: Vec::new() }
     }
 
-    /// Credentials already acquired, for a test that presents them.
+    /// Credentials already acquired, for a test that presents them: each
+    /// got when its source started.
     #[cfg(test)]
     pub(crate) fn for_tests(held: Vec<(ResolvedCredential, Acquired)>) -> Self {
-        Self { held }
+        Self::got_at_for_tests(
+            held.into_iter()
+                .map(|(rc, acquired)| {
+                    let got_at = acquired.acquired_at;
+                    (rc, acquired, got_at)
+                })
+                .collect(),
+        )
     }
 
-    /// The first credential whose material is no longer usable at `now` —
-    /// expired, or inside its skew margin — when any is. Material can lapse
-    /// while its consumer waits for its pools.
-    pub(crate) fn lapsed(&self, now: SystemTime) -> Option<&Addr> {
-        self.held
-            .iter()
-            .find(|(_, a)| !a.material.usable_at(now, a.acquired_at))
-            .map(|(rc, _)| &rc.addr)
+    /// Credentials already acquired, each got at the time given.
+    #[cfg(test)]
+    pub(crate) fn got_at_for_tests(held: Vec<(ResolvedCredential, Acquired, SystemTime)>) -> Self {
+        Self {
+            held: held
+                .into_iter()
+                .map(|(rc, acquired, got_at)| HeldCredential {
+                    rc,
+                    acquired,
+                    got_at,
+                })
+                .collect(),
+        }
     }
 
     /// Back to the resolved references, to acquire again.
     pub(crate) fn into_resolved(self) -> Vec<ResolvedCredential> {
-        self.held.into_iter().map(|(rc, _)| rc).collect()
+        self.held.into_iter().map(|h| h.rc).collect()
     }
 }
 
@@ -3286,7 +3315,13 @@ impl Engine {
                         e
                     }
                 })?;
-            held.push((rc, acquired));
+            // On the clock the cell and the store age material by, and the
+            // one `LapseWatch` reads.
+            held.push(HeldCredential {
+                rc,
+                acquired,
+                got_at: self.wall_clock.now(),
+            });
         }
         Ok(HeldCredentials { held })
     }
@@ -3338,7 +3373,7 @@ impl Engine {
         });
         let chain = Chain::for_consumer(consumer);
         let mut presented = Vec::with_capacity(credentials.held.len());
-        for (rc, acquired) in &credentials.held {
+        for HeldCredential { rc, acquired, .. } in &credentials.held {
             let source = rc.def.sources.get(acquired.source_index).ok_or_else(|| {
                 anyhow::anyhow!("credential {} chose a source that vanished", rc.addr)
             })?;
@@ -3402,10 +3437,10 @@ impl Engine {
             rs,
             consumer,
             snapshots.iter().filter_map(|(i, vars)| {
-                let (rc, a) = credentials.held.get(*i)?;
+                let held = credentials.held.get(*i)?;
                 Some(crate::engine::credential_refresh::EnvSnapshot {
-                    addr: &rc.addr,
-                    material: &a.material,
+                    addr: &held.rc.addr,
+                    material: &held.acquired.material,
                     vars,
                 })
             }),
@@ -3436,10 +3471,10 @@ impl Engine {
             // helper already made is shared (R-D2).
             if let Some(files) = teardown.files.clone() {
                 for (_, credential) in files.rewritable() {
-                    let Some((rc, acquired)) = credentials
+                    let Some(HeldCredential { rc, acquired, .. }) = credentials
                         .held
                         .iter()
-                        .find(|(rc, _)| rc.addr.format() == credential)
+                        .find(|h| h.rc.addr.format() == credential)
                     else {
                         continue;
                     };
