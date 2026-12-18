@@ -412,7 +412,9 @@ every field, a new one included, to that.
 shows the user only the changes that need their judgment, each with its diff, its commits and
 the question to answer, and counts every other changed line. A Go program
 (`.claude/skills/review-brief/brief/`, `go test ./...` there) pins, classifies and renders;
-Sonnet scouts, one Opus decider and the `stack-review` agent judge. For now it is published as a
+Sonnet scouts, one Opus decider and the `stack-review` agent judge. A stack is reviewed as one
+change merged at once: a point a higher layer resolves is listed as resolved, not asked
+(`pin --mode per-layer` for layers that land separately). For now it is published as a
 private Claude artifact, republished to the same URL each round.
 
 The one thing to know going in: the brief is **advisory** and gates nothing (I10). It runs in a

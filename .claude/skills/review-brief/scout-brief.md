@@ -39,6 +39,10 @@ the covering tests in `tests` ([{name, path}], each a test at {{head}} that asse
 behavior; `git grep -n <name> {{head}}`), `add-test` with `ask` (what the test must assert, and
 in which crate), or `not-needed` with why. Each verdict has a `reason` (one or two sentences, at
 most 300 characters). The decider checks it.
+A stack is normally reviewed as one change merged at once. When you see that a later layer of the stack
+resolves a point (its PR description or commits say so, or you read its fix), still propose the
+candidate here, and write "resolved in #N" in `why` with the lines of #N that resolve it
+(`path:start-end`). There is no field for it: the decider checks those lines and decides.
 Write {{out}}, format heph-review-brief-scout/1 (fields: format, agent, layer,
 candidates [{claim, reason, tier, why, ranges, context, examples, diagram, used_by,
 verdict {kind, reason, ask}, tests}], reads

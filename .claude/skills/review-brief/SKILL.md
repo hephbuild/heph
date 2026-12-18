@@ -20,6 +20,23 @@ it; the rules files are `.claude/review/protected-paths`, `tripwires` and `class
 The brief is **advisory** (I10). It approves nothing, merges nothing and gates nothing.
 Approval and merge stay on GitHub.
 
+**A stack is reviewed as one change, merged at once** (`gh stack merge`). That is the default,
+`pin`'s mode `whole`. A stack whose layers land one at a time is pinned with `--mode per-layer`,
+and there each layer is judged on its own. In whole mode, what a higher layer does decides what
+is asked about a lower one:
+
+- Lines a higher layer replaces are Counted (`superseded`), not triaged.
+- A point on a lower layer that a higher layer resolves (it fixes the code, adds the missing
+  test, makes the point moot or corrects what a description says) is not a card. It is an item
+  with `resolved_by`, citing the higher layer's lines that resolve it (§5), and the page lists it
+  under "Resolved later in the stack".
+- Such an item carries a board item at any tier and answers a weakening, so a board finding or
+  a weakened test that a higher layer fixes is not asked either.
+- A `not_in_code` point that a higher layer makes moot is dropped.
+
+Render refuses `resolved_by` in a per-layer brief: there a later layer's fix does not reach the
+layer that merges first.
+
 ## 0. Preconditions
 
 Stop and say why if any of these fails.
@@ -128,9 +145,9 @@ It prints `no surface: #<PR> at <short head>` for a layer with no file. It rewri
 another finding next round; a qualified one names the finding on that code only. Carry and render
 refuse a surface whose ids are not qualified with the pinned heads, so build it only this way,
 never by hand or with `jq`. Each surface item becomes a card carrying it (`surfaced:` its
-qualified id), at no lower tier than the agent's own call (I4). A `weakened-test` item (a
-test-coverage gap or a weakened test) is the exception: the decider decides it as a verdict item
-at any tier (§5).
+qualified id), at no lower tier than the agent's own call (I4). There are two exceptions, both
+at any tier (§5): the decider decides a `weakened-test` item (a test-coverage gap or a weakened
+test) as a verdict item, and an item a higher layer resolves carries any board item.
 
 ## 4. Scouts
 
@@ -209,9 +226,10 @@ It keeps every item of last round (every tier, cards whole, AI-cleared groups, a
 `not_in_code` points that still apply) whose every range still hashes as it did, moved to where
 its lines are now, in `$SP/carried.json`. `carry.md` lists, per layer, what was carried, what was
 not and why (a range changed or gone, a test gone, a floor raised), and the live ranges no
-carried item covers, with the weakenings no carried verdict or card answers and the board items
-no carried item carries. That list is
-the decider's work. Nobody reads `carried.json`; merge does.
+carried item covers, with the weakenings no carried item answers and the board items no carried
+item carries. That list is the decider's work. Nobody reads `carried.json`; merge does. An item
+a higher layer resolves carries only while the resolving lines in that layer also hash as they
+did; otherwise the decider judges it again.
 
 A carried card keeps its board link only when this round's surface has that exact qualified id,
 which means the same finding at the same head. Otherwise carry drops the link ("Board links
@@ -275,16 +293,32 @@ Its brief states:
   - `not-needed`: no test is needed, or the spec's name is not a real test. Say why.
 
   A verdict item lists each weakening it answers in `weakenings`. Render refuses a weakening id
-  that no verdict item or Scrutinize card lists.
+  that no verdict item, Scrutinize card or item a higher layer resolves lists.
 - **A test point is a card only when the AI cannot decide it**, which is rare. That card has
   reason `weakened-test` and an `escalation` (at most 300 characters) saying why the user must
   decide, such as a test that now accepts a different result where which result is right is a
   product call. When the question is about the behavior and not the test, the card takes the
   behavior's reason. Render refuses a `weakened-test` card without `escalation`.
 - **Every board item** is carried by an item with `surfaced: <id>` (the qualified id, copied
-  from `surface.json`), at no lower tier than its `tier`. The one exception: a `weakened-test`
-  board item may be carried by a verdict item at any tier. A `surfaced` that names no item of
-  this round's surface is refused. Its board notes go in `board` with their status.
+  from `surface.json`), at no lower tier than its `tier`. Two exceptions, at any tier: a
+  verdict item may carry a `weakened-test` board item, and an item a higher layer resolves may
+  carry any board item. A `surfaced` that names no item of this round's surface is refused. Its
+  board notes go in `board` with their status.
+- **A point a higher layer resolves is not asked.** The stack merges at once, so a point on a
+  lower layer that a higher layer fixes, tests, makes moot or corrects is settled. Read the
+  higher layer's lines first: they must resolve the point, not only touch it. A point they only
+  partly resolve is judged on what is left. Write the item with `resolved_by: {layer, ranges,
+  note}`:
+  - `layer` is strictly above the item's layer;
+  - `ranges` (at least one) are the lines of that layer's diff that resolve it;
+  - `note` (at most 300 characters) says how.
+
+  The item is `glance` or `ai-cleared`, with no question, options, verdict or escalation (when
+  a higher layer adds the missing test, write `resolved_by`, not a verdict). It still covers its
+  live lines, may list the weakenings it answers, may carry a board item, and is off the card
+  budget. A scout's "resolved in #N" in `why` is a lead to check, not a finding. A `not_in_code`
+  point that a higher layer makes moot is dropped. In a per-layer brief there is no such item:
+  render refuses `resolved_by` there.
 - **Write every card for a reviewer who has not read this code.** Context outweighs a short
   diff. Every Scrutinize card answers three things: what is this for, what reaches it, and what
   would I see. Its `title` (at most 90 characters) says what changed in plain words; its
@@ -323,7 +357,16 @@ one feature and writes `$SP/audit.json`. Give it `index.md`, `triage-full.json` 
 included: it can promote them like any other), the spec's
 Invariants, Decisions and Accepted exemptions, the PR descriptions and commit messages (in
 `index.md`), and the output path. State
-I11 in the brief as for the decider. It can only promote (I4).
+I11 in the brief as for the decider. It can only promote (I4), with one exception: an item a
+higher layer resolves (below).
+
+It reads the stack whole, so it can find a card or item on a lower layer whose point a higher
+layer resolves and that the decider left asking. It moves that item with a `resolved_later`
+entry, `{id, layer, ranges, note}`, citing the higher layer's resolving lines under the same
+checks as `resolved_by`. A card becomes Glance and loses its question and options; a verdict
+item loses its verdict. This is the only way it moves anything down, and never without the
+lines. It does not both promote and resolve one item. In a per-layer brief it has no
+`resolved_later`.
 
 It reads the verdict items as it reads the AI-cleared tier: the user will not. On a verdict it
 disagrees with, it either turns a `covered` or `not-needed` verdict into `add-test` (a
@@ -387,7 +430,12 @@ change" and a note. Test points are under each layer's folded "Tests, decided by
 header counts them by kind: they are not cards, and no count of open cards includes them. Each
 shows its kind, claim, reason and covering tests or ask, and answers the same way. With no
 answer, an `add-test` verdict is a change request and the other kinds are settled, both marked
-"decided by AI"; an answer overturns it. Each layer ends with "Settled earlier": what the user settled on an earlier
+"decided by AI"; an answer overturns it. Points a higher layer resolves are under each layer's
+folded "Resolved later in the stack": not cards either, and left out of the open-card counts and
+the layer's progress. Each shows a "resolved in #N" badge, the claim, the resolving layer and its
+note, and on open the resolving lines from that layer beside this layer's code. With no answer it
+reads as settled; "Fine" or "Needs a change" with a note overturns it, as for a Glance item.
+Each layer ends with "Settled earlier": what the user settled on an earlier
 page whose code has not changed, with that answer, out of the budget and not asked again. A card
 whose code still holds a change the user asked for says "not done yet"; one whose code changed
 since an answer shows the answer. Answers stay in the user's browser, keyed by the code's
@@ -395,8 +443,9 @@ content, and no agent can read them. At the bottom:
 
 - **Copy GitHub review** copies every change request and every note as markdown; a settled card
   with no note is left out. An `add-test` verdict the user has not overturned is a change
-  request marked "decided by AI", with its ask. It goes into the PR's "Review changes" box, where
-  the user requests changes or approves.
+  request marked "decided by AI", with its ask. A point resolved later is listed only once the
+  user answered it with a change or a note, with the resolving layer and its note. It goes into
+  the PR's "Review changes" box, where the user requests changes or approves.
 - **Copy fix prompt** copies the same list behind a `/goal apply my review of the stack …` line.
   It starts a fresh session that makes the changes, layer by layer, and writes each test an AI
   verdict asks for.
@@ -404,7 +453,7 @@ content, and no agent can read them. At the bottom:
   as a ```` ```json ```` block (`heph-review-brief-decisions/1`, FORMAT.md). It is how the answers
   reach the next round. A verdict the user did not answer is left out, since it is the AI's
   decision and the next round makes it again; one the user answered, an overturn included, is
-  carried.
+  carried. The same holds for a point resolved later.
 
 At the end of every round, tell the user: when they have answered, press "Copy decisions for the
 next round" and paste the block into the session that runs the next `/review-brief <pr>`, so
@@ -439,6 +488,7 @@ scouts of every unchanged layer. A `$ST` from before `brief plan` (a `fingerprin
 | **Glance** | A change in protected code, or a notable one, the decider is confident in | Its title (or claim) and a collapsed diff | The decider. Protected paths and tripwires cannot go lower |
 | **AI-cleared** | The rest of the live code | One line per group, the diff one click away | The decider, then the stack reviewer |
 | *Verdict items* | Not a tier: test points the AI decided (`covered`, `add-test`, `not-needed`), each a Glance or AI-cleared item whose lines count at that tier | One line per test point under the layer's folded "Tests, decided by AI": the kind, claim, reason, covering tests or ask, the diff one click away. Off the card budget | The decider, then the stack reviewer, who can turn one into `add-test` or escalate it into a card |
+| *Resolved later* | Not a tier: points on a lower layer that a higher layer resolves (`resolved_by`), each a Glance or AI-cleared item whose lines count at that tier. Whole mode only | One line per point under the layer's folded "Resolved later in the stack": the claim, the resolving layer and its note, its lines and the resolving lines one click away. Off the card budget | The decider, or the stack reviewer by `resolved_later` |
 | **Counted** | Tests, moved blocks, renames, docs, lockfiles, generated code, lines a higher layer replaces | File names and line counts | The program |
 
 ## Reasons a change is Scrutinize
@@ -474,6 +524,11 @@ The page states these, and the user accepts them knowingly:
   or is not needed is decided by the decider and checked by the stack reviewer; the user sees
   each verdict folded and is asked about one only when the AI escalated it. A `covered` verdict
   names tests that exist at the head, but nothing checks that they assert what the reason says.
+- **Points resolved later are trusted to their evidence ranges.** Render checks that the cited
+  lines are in the higher layer's diff, and carry that they still hash the same; nothing checks
+  that they resolve the point, which is the decider's or the stack reviewer's reading. It also
+  assumes the stack merges at once: a lower layer merged alone ships the point unresolved, so a
+  stack whose layers land separately is briefed with `--mode per-layer`.
 - **Moves are trusted by text.** A block counts as moved when its lines are identical after
   trimming. A move that changes meaning through its new surroundings is not detected; a move into
   or within a protected path is Glance for that reason.

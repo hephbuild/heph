@@ -23,6 +23,11 @@ agents, what they are told, and where their answers go.
   - Never local `master`: in a worktree it is checked out elsewhere and cannot be updated, so it
     can be any number of commits stale (83, once — every reviewer first read a 21k-character
     diffstat of unrelated commits).
+  - **A stack (`review stack`) is consulted per layer and judged as one change merged at
+    once** (`gh stack merge`), as its review brief is. Every layer's brief adds a `Stack:` line
+    naming the top's head SHA and saying: "A finding on this layer that a higher layer resolves
+    (`git diff <this head>..<top head>`) is not raised, as a finding or a surface item." Drop the
+    line only for a stack whose layers will merge one at a time.
 
 Design-stage checks, each a finding if missing (CLAUDE.md, "Phases and hand-offs"):
 
@@ -73,6 +78,8 @@ One brief, shared by every agent at this stage, pasted into each prompt. An agen
 ```
 Stage: design | review
 Subject: <spec URL or path> | Base: <sha> Head: <sha> (<N> files, +A/-B)
+Stack: <top head sha>. A finding on this layer that a higher layer resolves is not raised.
+  (A layer of a stack only; see section 1.)
 The diff: <pack>/code.diff (<N> lines), cut once for every agent. <pack>/index.txt gives each
   file's first line in it: Read the slice you need, do not re-run `git diff`.
   <pack>/rest.diff holds tests, docs and lockfiles; <pack>/map.md, when present, says what each
