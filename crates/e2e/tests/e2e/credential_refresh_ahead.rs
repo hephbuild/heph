@@ -17,6 +17,7 @@ use crate::run_json::{JsonRun, run_json, run_json_cancel_on_file};
 use anyhow::Context as _;
 use hcore::events::{
     CredentialRefreshData, RefreshFailReason, RefreshFrom, RefreshOutcome, RefreshVia,
+    SnapshotOnlyReason,
 };
 use heph::engine::credential_refresh::Timing;
 use heph::engine::event::{BuildEvent, BuildEventKind};
@@ -820,10 +821,11 @@ fn timing() -> Timing {
     }
 }
 
-/// O-R3: `//app:use`, run through `runner` (none: locally), sees its
+/// O-R3, R-E3: `//app:use`, run through `runner` (none: locally), sees its
 /// presented file rewritten in place: the runner reaches
 /// `.heph/auth/<addr>/` as a directory at the same path, not a copy and not
-/// a bind mount of the one file.
+/// a bind mount of the one file. The rewrite is reported `refreshed`, and
+/// counted as one in `stopped`.
 async fn assert_rename_seen(ws: &Workspace, runner: Option<&str>) -> anyhow::Result<()> {
     assert_rename_seen_after(ws, runner, &[]).await
 }
@@ -834,6 +836,31 @@ async fn assert_rename_seen_after(
     runner: Option<&str>,
     guard: &[&str],
 ) -> anyhow::Result<()> {
+    let events = run_through(ws, runner, guard).await?;
+    let events = refreshes(&events);
+    assert!(
+        outcomes(&events).contains(&&RefreshOutcome::Refreshed),
+        "through {runner:?}, the rewrite is reported `refreshed`: {events:?}"
+    );
+    assert!(
+        !outcomes(&events)
+            .iter()
+            .any(|o| matches!(o, RefreshOutcome::SnapshotOnly { .. })),
+        "through {runner:?}, nothing is reported `snapshot_only`: {events:?}"
+    );
+    let (_, refreshed, failed) = assert_stopped_last(&events)?;
+    assert!(refreshed >= 1 && failed == 0, "{runner:?}: {events:?}");
+    Ok(())
+}
+
+/// Runs `//app:use` through `runner`, the consumer running `guard` (bash)
+/// and then waiting for its presented file to change, and asserts it saw
+/// `t1` then `t2`. Returns the run's events.
+async fn run_through(
+    ws: &Workspace,
+    runner: Option<&str>,
+    guard: &[&str],
+) -> anyhow::Result<Vec<BuildEvent>> {
     let dir = tempfile::tempdir()?;
     let counter = dir.path().join("runs");
     write_credential(ws, &counting_source(&counter, None), Some("20s"), FILE);
@@ -843,20 +870,27 @@ async fn assert_rename_seen_after(
     );
     let lines: Vec<&str> = guard.iter().chain(WAIT_FOR_A_NEW_TOKEN).copied().collect();
     write_consumer(ws, &lines, &extra);
-    let rs = ws.engine.new_state();
-    let out = output_in(&ws.engine, rs, USE).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(false, Some(tx));
+    let out = output_in(&ws.engine, Arc::clone(&rs), USE).await?;
+    common::drain(rs).await;
     assert_eq!(
         out, "t1 t2",
         "through {runner:?}, the target sees the file rewritten"
     );
-    Ok(())
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    Ok(events)
 }
 
-/// O-R3: the rename is seen locally, through a `wrap` runner (an argv
-/// prefix and env over a local process) and through the `oci` runner (a
-/// container that bind-mounts heph's home; skipped where no docker daemon
-/// answers, as the `oci_runner` suite is). The devenv runners are not
-/// checked here: they need an opt-in environment.
+/// O-R3, R-E3: the rename is seen, and reported `refreshed`, locally,
+/// through a `wrap` runner (an argv prefix and env over a local process)
+/// and through the `oci` runner (a container that bind-mounts heph's home;
+/// skipped where no docker daemon answers, as the `oci_runner` suite is).
+/// The devenv runners are not checked here: they need an opt-in
+/// environment.
 #[tokio::test]
 async fn a_rename_is_seen_through_each_runner() -> anyhow::Result<()> {
     assert_rename_seen(&workspace(), None).await?;
@@ -904,6 +938,54 @@ JSON""")
         &["test -f /etc/heph-e2e-marker || { echo 'not in the container' >&2; exit 9; }"],
     )
     .await?;
+    Ok(())
+}
+
+/// R-E3: through a runner that has not said it does not pin the presented
+/// files, the file is still rewritten, but the rewrite is reported
+/// `snapshot_only{runner_pinned}`, never `refreshed`, and `stopped` counts
+/// no refresh. The runner here changes nothing, so the target does see the
+/// new token: the report follows what the runner declares, not what this
+/// one happens to do.
+#[tokio::test]
+async fn a_rewrite_through_a_pinning_runner_is_snapshot_only() -> anyhow::Result<()> {
+    let ws = Workspace::with_refresh_timing_and(
+        timing(),
+        common::Extras {
+            pinning_runner: true,
+            ..Default::default()
+        },
+    );
+    ws.write_build_file(
+        "xp",
+        &format!(
+            r#"target(name = "runner", driver = "bash", out = "runner.json", run = """cat > $OUT <<'JSON'
+{{"version": 1, "fingerprint": "fp-1", "runner": "{}"}}
+JSON""")
+"#,
+            common::PINNING_RUNNER
+        ),
+    );
+    let events = run_through(&ws, Some("//xp:runner"), &[]).await?;
+    let events = refreshes(&events);
+    let pinned = events
+        .iter()
+        .find(|d| {
+            d.outcome
+                == RefreshOutcome::SnapshotOnly {
+                    reason: SnapshotOnlyReason::RunnerPinned,
+                }
+        })
+        .with_context(|| format!("a `snapshot_only{{runner_pinned}}`: {events:?}"))?;
+    assert_eq!(pinned.credential, CRED);
+    assert_eq!(pinned.consumer, USE);
+    assert_eq!(pinned.files, vec!["tok".to_string()]);
+    assert!(
+        !outcomes(&events).contains(&&RefreshOutcome::Refreshed),
+        "never `refreshed`: {events:?}"
+    );
+    let (_, refreshed, failed) = assert_stopped_last(&events)?;
+    assert_eq!((refreshed, failed), (0, 0), "{events:?}");
     Ok(())
 }
 

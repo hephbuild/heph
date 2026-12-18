@@ -849,7 +849,8 @@ old and new expiry, the attempt and the next one planned. Its `outcome.kind` is 
 | `snapshot_only` | Material that cannot be refreshed in place; `reason` says which: |
 | ↳ `reason: file_pinned` | A presented file the runner bind-mounted (see "A runner that pins the file" below): rewriting it failed with `EBUSY`. Reported once; the file is not rewritten again. |
 | ↳ `reason: env` | An environment variable holds material that expires within 15 minutes, or within the target's `timeout`. Reported once when the run starts, with a warning naming the variables. |
-| `stopped` | The run ended: the task stopped. Counts `attempts`, `refreshed` and `failed` over the run. |
+| ↳ `reason: runner_pinned` | The files were rewritten, but the target runs through an exec runner that keeps the files it started with (see "A runner that pins the file" below): the target keeps the old token until it expires. Reported in place of `refreshed`, with one warning per credential; unlike `refreshed`, a repeat collapses. |
+| `stopped` | The run ended: the task stopped. Counts `attempts`, `refreshed` and `failed` over the run; `refreshed` counts only rewrites the target sees, so not a `runner_pinned` one. |
 
 A repeat collapses: an attempt whose outcome (its reason included), `via`
 and `from` are those of the last event for that credential is not emitted
@@ -881,9 +882,14 @@ reads it once is not visible to it.
 **What it does not cover.**
 
 - **A runner that pins the file.** A runner that copies the auth directory,
-  or bind-mounts one file, pins the old inode. That target keeps a snapshot. A rename that fails
-  with `EBUSY` marks the file `snapshot_only{file_pinned}` once and stops
-  rewriting it. See `docs/EXEC_RUNNERS.md`.
+  or bind-mounts one file, pins the old inode. That target keeps a snapshot.
+  Each runner says whether it pins (`pins_presented_files`; the builtin
+  `local`, `wrap` and `session` runners and the `oci` runner do not, and a
+  runner that does not say is taken to). Through one that pins, a rewrite
+  still happens but is reported `snapshot_only{runner_pinned}` rather than
+  `refreshed`, and `stopped` does not count it. A rename that fails with
+  `EBUSY` marks the file `snapshot_only{file_pinned}` once and stops
+  rewriting it. See `docs/EXEC_RUNNERS.md` (R-E3).
 - **An SDK that reads the file once** keeps the token it read. Refresh ahead
   rewrites the file; it cannot make a tool read it again.
 - **Environment variables are snapshots.** Every variable holding material is

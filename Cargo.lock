@@ -1797,6 +1797,7 @@ dependencies = [
  "builtins",
  "core",
  "engine",
+ "execrunner",
  "flate2",
  "futures",
  "heph",

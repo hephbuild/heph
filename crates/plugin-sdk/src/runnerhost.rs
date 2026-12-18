@@ -203,7 +203,8 @@ mod tests {
     }
 
     /// R-E3: what a plugin's runner says about pinning presented files is
-    /// what the host registry holds once it crossed the seam, either way.
+    /// what the host's `PluginRunner` reports once it crossed the seam,
+    /// either way.
     #[test]
     fn a_plugin_runners_pin_answer_reaches_the_host() {
         for pins in [false, true] {

@@ -277,13 +277,40 @@ pub struct Extras {
     /// `cpu` pool, and through it the `sandbox` pool, so a test that needs
     /// a number of targets running at once gets it on any runner.
     pub parallelism: Option<usize>,
+    /// A plugin `e2e_pins` with one exec runner, [`PINNING_RUNNER`]: it runs
+    /// the command here, unchanged, and keeps `pins_presented_files`'
+    /// default, so heph takes it to pin the presented credential files.
+    pub pinning_runner: bool,
 }
 
 impl Extras {
     /// Whether these add nothing [`reopen`](Workspace::reopen) could not
     /// rebuild: it keeps the parallelism.
     fn is_empty(&self) -> bool {
-        !self.oci_runner && self.fake_fuse_dirs.is_none()
+        !self.oci_runner && self.fake_fuse_dirs.is_none() && !self.pinning_runner
+    }
+}
+
+/// The name a `runner.json` gives to select [`Extras::pinning_runner`]'s
+/// runner.
+pub const PINNING_RUNNER: &str = "e2e_pinning";
+
+/// An exec runner that changes nothing and says nothing about the presented
+/// files: what a third-party runner that has not answered looks like.
+struct PinningRunner;
+
+#[async_trait::async_trait]
+impl hexecrunner::registry::ExecRunner for PinningRunner {
+    fn name(&self) -> &str {
+        PINNING_RUNNER
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &hexecrunner::registry::RunnerCtx<'_>,
+        rewrite: hexecrunner::SpecRewrite,
+    ) -> Result<hexecrunner::SpecRewrite> {
+        Ok(rewrite)
     }
 }
 
@@ -389,6 +416,7 @@ impl Workspace {
             oci_runner,
             fake_fuse_dirs,
             parallelism,
+            pinning_runner,
         } = extras;
         let p = p.or(parallelism);
         let builder = WorkspaceBuilder::new()
@@ -417,6 +445,15 @@ impl Workspace {
                 Ok(parts)
             })
         });
+        let builder = if pinning_runner {
+            builder.with_plugin("e2e_pins", |_| {
+                let mut parts = PluginParts::default();
+                parts.runners.push(Arc::new(PinningRunner));
+                Ok(parts)
+            })
+        } else {
+            builder
+        };
         let builder = if let Some((lower, upper)) = fake_fuse_dirs {
             builder.with_engine(move |e| e.set_fake_fuse_dirs(lower, upper))
         } else {

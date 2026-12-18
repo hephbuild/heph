@@ -104,6 +104,20 @@ ways in, for two situations:
 A plugin-exported runner is a peer, not a special case — same registry, same
 by-name dispatch, same duplicate-name guard.
 
+**Say whether it pins presented credential files.** `ExecRunner` has
+`pins_presented_files()`: `false` when the target reads `.heph/auth/<addr>/` as
+a directory at the same path, so a refresh-ahead rename reaches it; `true`
+when the runner copies the files in or bind-mounts a single file (R-E3 under
+"Known gaps"). It **defaults to `true`**: a runner that does not answer is
+taken to pin, and a refresh through it is reported
+`snapshot_only{runner_pinned}`, never `refreshed`. `local`, `wrap`, `session`
+and the oci plugin's `oci` answer `false`. A cdylib runner answers through
+`StableRunner::pins_presented_files`, which the SDK's `make_dyn_runner`
+forwards from the `ExecRunner` it wraps; the host reads it once, at
+registration. The answer is a
+property of the code, not of `runner.json`, so it reaches no fingerprint,
+hashout or cache key.
+
 `wrap` config:
 
 - `prefix` — argv prepended to the command. Its head becomes the program.
@@ -657,10 +671,15 @@ environment that applies everywhere else here.
   "Refresh ahead"). A runner that reaches `.heph/auth/<addr>/` as a
   directory at the same path sees the rename. One that copies the directory
   in, or bind-mounts a single file, keeps the inode the run started with: the
-  target keeps a snapshot until the token expires. A rename that fails with
-  `EBUSY` marks the file `snapshot_only{file_pinned}` (a `credential_refresh`
-  event and a warning) and stops rewriting it. The `oci` runner bind-mounts
-  heph's home, which holds the sandbox, as a directory at the same path.
+  target keeps a snapshot until the token expires. A runner says which it
+  does with `ExecRunner::pins_presented_files` (see "Writing one"): through
+  one that answers `true`, a rewrite is reported
+  `snapshot_only{runner_pinned}` rather than `refreshed` (a
+  `credential_refresh` event, and a warning once per credential), and
+  `stopped` does not count it. A rename that fails with `EBUSY` marks the
+  file `snapshot_only{file_pinned}` (an event and a warning) and stops
+  rewriting it. The `oci` runner bind-mounts heph's home, which holds the
+  sandbox, as a directory at the same path, and answers `false`.
 - **`docker exec` line discipline.** Under `--shell`, and a `--raw` run on a
   terminal, the oci runner enters with `docker exec -it`, so the tool has a
   terminal and a live resize of heph's PTY reaches it: the docker client owns
