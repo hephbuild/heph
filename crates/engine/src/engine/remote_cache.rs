@@ -146,7 +146,7 @@ const UPLOAD_DEADLINE: Duration = Duration::from_secs(30 * 60);
 ///
 /// Because the `.blob` naming is unchanged, the first run of this binary reclaims
 /// what every pre-fix run left behind.
-const TEMP_SWEEP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const TEMP_SWEEP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Permits for the synchronous local-cache I/O that brackets every transfer
 /// (blobs cross verbatim; nothing is compressed or decompressed here).
@@ -212,7 +212,10 @@ const TEMP_BLOB_EXT: &str = "blob";
 ///
 /// Every temp here is consumed and discarded within the operation that made it —
 /// none is ever promoted to a final path — so the guard is unconditional and
-/// needs no disarm.
+/// needs no disarm, and the directory may sit on any filesystem: nothing is
+/// renamed out of it. A scratch snapshot's archive is one too
+/// (`scratch_remote`): packed here and uploaded by path, or downloaded here
+/// and unpacked from it.
 ///
 /// It has to be RAII rather than a `remove_file` on each exit, because most of
 /// the exits are not `return`s. The future can be dropped at any `await`: a
@@ -229,7 +232,7 @@ pub(crate) struct TempBlob(PathBuf);
 impl TempBlob {
     /// A fresh unique path under `dir`. The file itself is created by the caller;
     /// dropping a `TempBlob` whose file was never created is a no-op.
-    fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         Self(dir.join(format!("{}.{TEMP_BLOB_EXT}", uuid::Uuid::new_v4())))
     }
 
@@ -263,7 +266,7 @@ impl Drop for TempBlob {
 /// every heph process against this home, so an unconditional sweep would delete a
 /// concurrent run's live temps — and for a pull, a temp vanishing mid-transfer is
 /// a fatal error, not a miss. See [`TEMP_SWEEP_AGE`].
-fn sweep_abandoned_temps(dir: &Path) {
+pub(crate) fn sweep_abandoned_temps(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -2443,7 +2446,7 @@ impl Engine {
     /// large backlog is precisely the case where it is slow and the case where
     /// waiting would be most visible. Both it and the `create_dir_all` go to the
     /// blocking pool.
-    async fn remote_tmp_dir(&self) -> anyhow::Result<&Path> {
+    pub(crate) async fn remote_tmp_dir(&self) -> anyhow::Result<&Path> {
         let dir = self
             .remote_tmp_ready
             .get_or_try_init(|| {
