@@ -35,25 +35,44 @@ fn expect_err<T>(r: anyhow::Result<T>, what: &str) -> anyhow::Error {
 /// Set a host variable for the duration of one test.
 ///
 /// The chain reads the *process* environment, which is what makes an `env` source
-/// mean anything — so a test that exercises one has to touch it. Restored on drop
-/// so a failure does not leak into another test.
-struct EnvVar(&'static str);
+/// mean anything — so a test that exercises one has to touch it. Restored to
+/// its previous value on drop, so a failure does not leak into another test and
+/// a variable the runner itself sets (`CI`, `GITHUB_ACTIONS` on GitHub) is put
+/// back.
+struct EnvVar(&'static str, Option<std::ffi::OsString>);
 
 impl EnvVar {
     fn set(name: &'static str, value: &str) -> Self {
-        // SAFETY: these tests run on their own variables, and each guard restores
-        // its own on drop.
+        let was = std::env::var_os(name);
+        // SAFETY: these tests run on their own variables, or hold the lock that
+        // serialises a shared one, and each guard restores its own on drop.
         unsafe { std::env::set_var(name, value) };
-        Self(name)
+        Self(name, was)
+    }
+
+    fn unset(name: &'static str) -> Self {
+        let was = std::env::var_os(name);
+        // SAFETY: see `set`.
+        unsafe { std::env::remove_var(name) };
+        Self(name, was)
     }
 }
 
 impl Drop for EnvVar {
     fn drop(&mut self) {
-        // SAFETY: see `set`.
-        unsafe { std::env::remove_var(self.0) };
+        match &self.1 {
+            // SAFETY: see `set`.
+            Some(v) => unsafe { std::env::set_var(self.0, v) },
+            // SAFETY: see `set`.
+            None => unsafe { std::env::remove_var(self.0) },
+        }
     }
 }
+
+/// Held by every test that sets or reads `CI` or `GITHUB_ACTIONS`, which
+/// GitHub sets on its runners: on threads of one process, one test's value
+/// would be another's.
+static CI_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Held by every test that sets the `generic` OIDC provider's variables. The
 /// provider reads `HEPH_OIDC_TOKEN` before `HEPH_OIDC_TOKEN_FILE`, so two such
@@ -112,7 +131,7 @@ async fn credential_driver_and_auth_functions_come_from_the_auth_bundle() -> any
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.oidc("generic")],
+       sources = [heph.auth.oidc("auth.generic")],
        present = {"env": {"TOK": "${id_token}"}})"#,
     );
     let spec = ws.get_spec("//auth:t").await?;
@@ -223,7 +242,7 @@ async fn configuration_has_nowhere_to_hide_in_a_presentation() -> anyhow::Result
 ///
 /// The vocabulary stops a *key* like `region` (the test above). It does not stop
 /// a content-selecting *value* — `present = {"env": {"AWS_REGION": "eu-west-1"}}`
-/// is accepted, and by design: the same shape is how `heph.auth.aws_web_identity`
+/// is accepted, and by design: the same shape is how `heph.aws.web_identity`
 /// carries a role ARN, which is a handle rather than a selector, and heph cannot
 /// tell those apart from the outside.
 ///
@@ -478,6 +497,10 @@ target(name = "b", driver = "auth.credential",
 #[tokio::test]
 async fn the_first_applicable_source_wins_and_its_material_reaches_the_target() -> anyhow::Result<()>
 {
+    // The oidc source applies wherever `GITHUB_ACTIONS` is true and another
+    // test has pointed the job's token endpoint at its own server.
+    let _ci = CI_JOB.lock().await;
+    let _gha = EnvVar::unset("GITHUB_ACTIONS");
     let _guard = EnvVar::set("HEPH_E2E_CRED_TOKEN", "sekrit-token-value");
     let ws = Workspace::new();
     ws.write_build_file(
@@ -488,7 +511,7 @@ target(
     driver  = "auth.credential",
     sources = [
         # Not here: there is no OIDC endpoint in a test process.
-        heph.auth.oidc("github_actions", audience = "x",
+        heph.auth.oidc("gh.actions", audience = "x",
                        present = {"env": {"TOKEN": "${id_token}"}}),
         # Here.
         heph.auth.env(["HEPH_E2E_CRED_TOKEN"]),
@@ -511,6 +534,9 @@ target(
 /// walk, with the fix attached to the line that failed.
 #[tokio::test]
 async fn a_chain_that_applies_nowhere_prints_the_walk_and_the_fix() -> anyhow::Result<()> {
+    // Its oidc source's `when` reads `GITHUB_ACTIONS`, which another test
+    // sets.
+    let _ci = CI_JOB.lock().await;
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
@@ -519,7 +545,7 @@ target(
     name    = "t",
     driver  = "auth.credential",
     sources = [
-        heph.auth.oidc("github_actions", audience = "sts.amazonaws.com",
+        heph.auth.oidc("gh.actions", audience = "sts.amazonaws.com",
                        present = {"env": {"T": "${id_token}"}}),
         heph.auth.env(["HEPH_E2E_SURELY_UNSET"]),
     ],
@@ -561,17 +587,23 @@ target(
     assert_eq!(walk.addr, "//auth:t");
     // Every source, in order, with why it was skipped …
     let sources: Vec<_> = walk.sources.iter().map(|s| s.source.as_str()).collect();
+    // `oidc("gh.actions")` is `heph.gh.actions_id_token`'s http source (D7).
     assert_eq!(
         sources,
-        ["oidc(github_actions)", "env(HEPH_E2E_SURELY_UNSET)"],
+        [
+            "http($ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com)",
+            "env(HEPH_E2E_SURELY_UNSET)"
+        ],
         "{walk:?}"
     );
     assert!(walk.sources.iter().all(|s| !s.chosen), "{walk:?}");
     let oidc = &walk.sources[0];
+    // Outside Actions its `when` fails; inside (GitHub CI) the job's token
+    // endpoint is unset.
     assert!(
-        oidc.skipped
-            .as_deref()
-            .is_some_and(|s| s.contains("ACTIONS_ID_TOKEN_REQUEST_URL")),
+        oidc.skipped.as_deref().is_some_and(
+            |s| s.contains("GITHUB_ACTIONS") || s.contains("ACTIONS_ID_TOKEN_REQUEST_URL")
+        ),
         "{oidc:?}"
     );
     // … and the fix, on the source that failed.
@@ -1058,7 +1090,7 @@ async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Res
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.oidc("generic")],
+       sources = [heph.auth.oidc("auth.generic")],
        present = {"env": {"TOK": "${id_token}"}})"#,
     );
     ws.write_build_file(
@@ -1070,6 +1102,583 @@ async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Res
         common::artifact_string(&*ws.run("//app:a").await?),
         "jwt-value"
     );
+    Ok(())
+}
+
+/// A bare `heph.auth.oidc(audience = …)` names no provider, and there is no
+/// default: it is refused when the BUILD file evaluates, whatever this
+/// process's environment holds (an identity token set here changes
+/// nothing), naming the form to write and every provider configured here,
+/// the `gh` plugin's included. Nothing is acquired.
+#[tokio::test]
+async fn a_bare_oidc_is_refused_at_evaluation_naming_the_providers() -> anyhow::Result<()> {
+    let _oidc = GENERIC_OIDC.lock().await;
+    let _env = EnvVar::set("HEPH_OIDC_TOKEN", "jwt-from-the-environment");
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc(audience = "sts.amazonaws.com")],
+       present = {"env": {"TOK": "${id_token}"}})"#,
+    );
+    let err = expect_err(ws.get_spec("//auth:t").await, "a bare oidc");
+    let msg = format!("{err:#}");
+    for want in [
+        "heph.auth.oidc names no identity-token provider",
+        "`heph.auth.oidc(\"auth.generic\", audience = …)`",
+        "the providers are auth.generic, gh.actions.",
+    ] {
+        assert!(msg.contains(want), "{want:?} missing from: {msg}");
+    }
+    Ok(())
+}
+
+/// A one-route stand-in for the GitHub Actions token endpoint: answers every
+/// request with `{"value": token}` and sends each request's head on the
+/// returned channel. The thread outlives the test, blocked on `accept`.
+fn actions_endpoint(token: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+    actions_endpoint_minting(move || token.to_string())
+}
+
+/// As [`actions_endpoint`], answering each request with a token `mint`
+/// makes for it.
+fn actions_endpoint_minting(
+    mint: impl Fn() -> String + Send + 'static,
+) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut head = String::new();
+            let mut reader = std::io::BufReader::new(conn.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let body = format!(r#"{{"value":"{}"}}"#, mint());
+            drop(write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            drop(tx.send(head));
+        }
+    });
+    (port, rx)
+}
+
+/// D7: `heph.auth.oidc("gh.actions")` is `heph.gh.actions_id_token`'s
+/// `http` source. One GET of `$ACTIONS_ID_TOKEN_REQUEST_URL` with the
+/// audience appended and the job's bearer; the target sees the token, and
+/// nothing of it is written under `<home>/auth` (D22: env-derived material
+/// is never persisted).
+///
+/// A given `when` stands in for `GITHUB_ACTIONS`, which the other tests of
+/// this binary read, and which is set in GitHub CI anyway.
+#[tokio::test]
+async fn oidc_github_actions_maps_to_the_gh_http_source() -> anyhow::Result<()> {
+    const TOKEN: &str = "jwt-from-the-actions-endpoint";
+    let _job_env = ACTIONS_JOB.lock().await;
+    let (port, requests) = actions_endpoint(TOKEN);
+    let _job = EnvVar::set("HEPH_E2E_ACTIONS_JOB", "true");
+    let _url = EnvVar::set(
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        &format!("http://127.0.0.1:{port}/tok?api-version=2.0"),
+    );
+    let _bearer = EnvVar::set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "job-request-bearer");
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc("gh.actions", audience = "sts.amazonaws.com",
+                                 when = "env:HEPH_E2E_ACTIONS_JOB")],
+       present = {"env": {"TOK": "${id_token}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
+    );
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), TOKEN);
+
+    let head = requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .context("the endpoint was asked")?;
+    let request_line = head.lines().next().unwrap_or_default();
+    assert!(
+        request_line.starts_with("GET /tok?api-version=2.0&audience=sts.amazonaws.com "),
+        "{head}"
+    );
+    assert!(
+        head.lines()
+            .any(|l| l.eq_ignore_ascii_case("authorization: Bearer job-request-bearer")),
+        "{head}"
+    );
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = std::fs::read(&f).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&body).contains(TOKEN),
+            "a token minted from the job's environment must not be written to {}",
+            f.display()
+        );
+    }
+    Ok(())
+}
+
+/// Held by every test that points `$ACTIONS_ID_TOKEN_REQUEST_*` and
+/// `HEPH_E2E_ACTIONS_JOB` at its own endpoint: on threads of one process,
+/// two such tests would ask each other's.
+static ACTIONS_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The job environment `heph.gh.actions_id_token` reads, pointed at a
+/// loopback endpoint on `port`, restored when the guards drop. Hold
+/// [`ACTIONS_JOB`] while they live.
+fn actions_job(port: u16) -> [EnvVar; 3] {
+    [
+        EnvVar::set("HEPH_E2E_ACTIONS_JOB", "true"),
+        EnvVar::set(
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            &format!("http://127.0.0.1:{port}/tok?api-version=2.0"),
+        ),
+        EnvVar::set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "job-request-bearer"),
+    ]
+}
+
+/// A JWT whose payload is `claims`. Header and signature are arbitrary:
+/// heph parses the claims and never verifies them (R-D11).
+fn jwt(claims: &str) -> String {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!(
+        "{}.{}.unverified",
+        b.encode(r#"{"alg":"RS256"}"#),
+        b.encode(claims)
+    )
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `//auth:t`, `heph.gh.actions_id_token` gated on `HEPH_E2E_ACTIONS_JOB`,
+/// presented as `present`.
+fn actions_id_token_workspace(present: &str) -> Workspace {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.gh.actions_id_token(audience = "sts.amazonaws.com",
+                                           when = "env:HEPH_E2E_ACTIONS_JOB")],
+       present = {present})"#
+        ),
+    );
+    ws
+}
+
+/// One acquire of `//auth:t`, bounded.
+async fn acquire_actions_token(
+    ws: &Workspace,
+) -> anyhow::Result<heph::engine::credential::Acquired> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        ws.engine.acquire_credential(
+            &ws.engine.new_state(),
+            &heph::htaddr::parse_addr("//auth:t")?,
+            &heph::engine::credential::Chain::root(),
+        ),
+    )
+    .await?
+}
+
+/// R-D11: `heph.gh.actions_id_token`'s material expires at its JWT's `exp`,
+/// read through the engine from what the endpoint answered; and it is still
+/// never persisted (D22), expiry or not.
+#[tokio::test]
+async fn a_gh_id_token_expires_at_its_jwt_exp() -> anyhow::Result<()> {
+    let _job_env = ACTIONS_JOB.lock().await;
+    let exp = unix_now() + 3600;
+    let token = jwt(&format!(
+        r#"{{"sub":"repo:o/r:ref:refs/heads/main","exp":{exp}}}"#
+    ));
+    let minted = token.clone();
+    let (port, _requests) = actions_endpoint_minting(move || minted.clone());
+    let _job = actions_job(port);
+    let ws = actions_id_token_workspace(r#"{"env": {"TOK": "${id_token}"}}"#);
+
+    let got = acquire_actions_token(&ws).await?;
+    assert_eq!(got.material.fields.get("id_token"), Some(&token));
+    assert_eq!(got.material.expires_at, Some(exp), "the JWT's exp");
+    assert!(
+        walkdir(&ws.engine.home.join("auth"))
+            .iter()
+            .all(
+                |f| !String::from_utf8_lossy(&std::fs::read(f).unwrap_or_default())
+                    .contains(&token)
+            ),
+        "an expiry must not make env-derived material persistable"
+    );
+    Ok(())
+}
+
+/// R-D11: a token with no usable `exp` (here an opaque one) is still the
+/// credential, with no expiry: a snapshot. The target gets it.
+///
+/// "Says so": the material this process then holds names why the JWT gave
+/// no expiry, and the prediction `heph auth explain` makes from it is a
+/// snapshot for want of one, even through a presented file. The explain
+/// text and JSON over that note are the heph crate's
+/// `auth_explain_json_has_refresh_and_expiry` and
+/// `the_explain_refresh_lines_render_unchanged`.
+#[tokio::test]
+async fn an_id_token_without_exp_is_a_snapshot_and_says_so() -> anyhow::Result<()> {
+    const TOKEN: &str = "an-opaque-token-not-a-jwt";
+    let _job_env = ACTIONS_JOB.lock().await;
+    let (port, _requests) = actions_endpoint(TOKEN);
+    let _job = actions_job(port);
+    let ws = actions_id_token_workspace(
+        r#"{"env": {"TOK": "${id_token}"}, "files": {"token": "${id_token}"}}"#,
+    );
+
+    let got = acquire_actions_token(&ws).await?;
+    assert_eq!(
+        got.material.fields.get("id_token").map(String::as_str),
+        Some(TOKEN)
+    );
+    assert_eq!(
+        got.material.expires_at, None,
+        "an opaque token has no expiry"
+    );
+
+    let addr = heph::htaddr::parse_addr("//auth:t")?;
+    let held = ws
+        .engine
+        .held_credential(&addr)
+        .expect("the acquire left the material in this process");
+    assert_eq!(
+        held.material.expiry_note,
+        Some(hplugin::credential::ExpiryNote::NoJwtExp(
+            hplugin::credential::NoJwtExp::NotAJwt
+        )),
+        "the material names why the JWT gave no expiry"
+    );
+    let spec = Arc::clone(&ws.engine)
+        .get_spec(ws.engine.new_state(), &addr)
+        .await?;
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    let source = def.sources.get(held.source_index).expect("the source");
+    let plan = ws.engine.predict_refresh(
+        &addr,
+        def.presentation_for(source)?,
+        &held.material,
+        held.acquired_at,
+    )?;
+    assert_eq!(
+        (plan.mode, plan.reason),
+        (
+            heph::engine::credential_refresh::RefreshMode::Snapshot,
+            Some(heph::engine::credential_refresh::PlanReason::NoExpiry)
+        ),
+        "no expiry: a snapshot, though a file presents it"
+    );
+
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
+    );
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), TOKEN);
+    Ok(())
+}
+
+/// R-D11 with refresh-ahead: the web identity token file a long run reads is
+/// rewritten with a newer id_token before the first one's `exp`. The
+/// endpoint mints a JWT living 90s, numbered, per request; the target waits
+/// for the file to change, bounded, and writes both tokens out.
+#[tokio::test]
+async fn id_token_with_exp_refreshes_the_web_identity_file() -> anyhow::Result<()> {
+    let _job_env = ACTIONS_JOB.lock().await;
+    let minted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = minted.clone();
+    let (port, _requests) = actions_endpoint_minting(move || {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        jwt(&format!(r#"{{"jti":"{n}","exp":{}}}"#, unix_now() + 90))
+    });
+    let _job = actions_job(port);
+    let ws = actions_id_token_workspace(
+        r#"{"files": {"token": "${id_token}"},
+                  "helper": {"presenter": "aws", "profile": "ci", "default": True,
+                             "role": "arn:aws:iam::222:role/deployer",
+                             "session_name": "ci"}}"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], timeout = "5m",
+       run = ["f=$(sed -n 's/^web_identity_token_file = //p' \"$AWS_CONFIG_FILE\" | head -n 1)",
+              "first=$(cat \"$f\")",
+              "i=0",
+              "while [ \"$(cat \"$f\")\" = \"$first\" ] && [ $i -lt 180 ]; do sleep 1; i=$((i+1)); done",
+              "printf '%s\\n%s\\n' \"$first\" \"$(cat \"$f\")\" > o.txt"])"#,
+    );
+    let out = common::artifact_string(&*ws.run("//app:a").await?);
+    let mut lines = out.lines();
+    let (first, second) = (
+        lines.next().unwrap_or_default(),
+        lines.next().unwrap_or_default(),
+    );
+    assert_ne!(first, second, "the file was never rewritten: {out}");
+    assert!(
+        minted.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the endpoint was asked again"
+    );
+    Ok(())
+}
+
+/// A workspace with the auth bundle and `bash`, and no `gh` plugin:
+/// `common::Workspace` configures `gh`.
+fn workspace_without_gh() -> anyhow::Result<htestkit::Workspace> {
+    htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(
+            heph::pluginexec::Driver::new_bash().with_host_path(),
+        ))
+        .build()
+}
+
+/// G8: `gh.actions` is an identity-token provider the `gh` plugin
+/// declares. Without the plugin, `heph.auth.oidc("gh.actions")` fails at
+/// BUILD evaluation listing the providers there are and where the plugins
+/// are listed, rather than at acquire time in CI.
+#[tokio::test]
+async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> anyhow::Result<()> {
+    let ws = workspace_without_gh()?;
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc("gh.actions", audience = "x")],
+       present = {"env": {"TOK": "${id_token}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
+    );
+    let err = expect_err(ws.run("//app:a").await, "no gh plugin");
+    let msg = format!("{err:#}");
+    for want in [
+        "heph.auth.oidc(\"gh.actions\"): `gh.actions` would be the `gh` plugin's, and this \
+         workspace configures no plugin `gh` with identity-token providers",
+        "`plugins:` in `.hephconfig`",
+        "The providers are auth.generic;",
+        "`heph tool plugins`",
+    ] {
+        assert!(msg.contains(want), "{want:?} missing from: {msg}");
+    }
+    Ok(())
+}
+
+/// `//auth:t` and `//app:a` printing what `//auth:t` presented as `T`: the
+/// first source, gated on `when`, presents `selected`; the fallback presents
+/// `$HEPH_E2E_CI_FALLBACK`.
+fn write_when_chain(ws: &htestkit::Workspace, when: &str) {
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(
+    name    = "t",
+    driver  = "auth.credential",
+    sources = [
+        heph.auth.env(["HEPH_E2E_CI_FALLBACK"], when = "{when}",
+                      present = {{"env": {{"T": "selected"}}}}),
+        heph.auth.env(["HEPH_E2E_CI_FALLBACK"]),
+    ],
+    present = {{"env": {{"T": "${{heph_e2e_ci_fallback}}"}}}},
+)
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+}
+
+/// What `//app:a` printed in a fresh workspace (so no acquisition carries
+/// over) whose chain's first source has `when`.
+async fn presented_under(when: &str) -> anyhow::Result<String> {
+    let ws = Workspace::new();
+    write_when_chain(&ws, when);
+    Ok(common::artifact_string(&*ws.run("//app:a").await?))
+}
+
+/// G8: `ci:gh.actions` asks the detector the `gh` plugin registers,
+/// `GITHUB_ACTIONS=true` (ASCII case folded); anything else falls through
+/// to the next source. The detector is named as every plugin component is,
+/// so the bare local name is no detector, and its refusal lists `gh.actions`.
+#[tokio::test]
+async fn ci_gh_actions_asks_the_gh_plugins_detector() -> anyhow::Result<()> {
+    let _ci = CI_JOB.lock().await;
+    let _fallback = EnvVar::set("HEPH_E2E_CI_FALLBACK", "fallback");
+    // The conventional variable plays no part in `ci:<name>`.
+    let _conventional = EnvVar::set("CI", "true");
+    for (value, want) in [
+        (Some("true"), "selected"),
+        (Some("TRUE"), "selected"),
+        (Some("false"), "fallback"),
+        (Some("1"), "fallback"),
+        (None, "fallback"),
+    ] {
+        let _gha = match value {
+            Some(v) => EnvVar::set("GITHUB_ACTIONS", v),
+            None => EnvVar::unset("GITHUB_ACTIONS"),
+        };
+        assert_eq!(
+            presented_under("ci:gh.actions").await?,
+            want,
+            "GITHUB_ACTIONS={value:?}"
+        );
+    }
+    for old in ["ci:github_actions", "ci:actions"] {
+        let msg = format!(
+            "{:#}",
+            expect_err(presented_under(old).await, "a local or old detector name")
+        );
+        let name = old.trim_start_matches("ci:");
+        let want = format!("no registered CI detector `{name}` (registered: gh.actions)");
+        assert!(msg.contains(&want), "{want:?} missing from: {msg}");
+    }
+    Ok(())
+}
+
+/// G8: with no plugin registering it, `ci:gh.actions` is refused when a
+/// consumer's def resolves the credential, before anything is probed, naming
+/// the detectors there are and where the plugins are listed — not skipped
+/// quietly in CI.
+#[tokio::test]
+async fn ci_gh_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow::Result<()> {
+    let _fallback = EnvVar::set("HEPH_E2E_CI_UNREGISTERED", "x");
+    let ws = workspace_without_gh()?;
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_CI_UNREGISTERED"], when = "ci:gh.actions"),
+                  heph.auth.env(["HEPH_E2E_CI_UNREGISTERED"])],
+       present = {"env": {"T": "${heph_e2e_ci_unregistered}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", out = [], cache = False,
+       credentials = ["//auth:t"])"#,
+    );
+    // The consumer's def resolves its credentials: nothing is probed yet.
+    let addr = heph::htaddr::parse_addr("//app:a")?;
+    let err = expect_err(
+        ws.engine
+            .clone()
+            .get_def(ws.engine.new_state(), &addr)
+            .await,
+        "an unregistered CI detector",
+    );
+    let msg = format!("{err:#}");
+    for want in [
+        "no registered CI detector `gh.actions` (registered: none)",
+        "`heph tool plugins`",
+    ] {
+        assert!(msg.contains(want), "{want:?} missing from: {msg}");
+    }
+    Ok(())
+}
+
+/// G8: plain `ci` is the conventional `CI` — set, non-empty and not `false`
+/// in any case — or any registered detector.
+#[tokio::test]
+async fn plain_ci_follows_the_conventional_variable_or_a_detector() -> anyhow::Result<()> {
+    let _ci = CI_JOB.lock().await;
+    let _fallback = EnvVar::set("HEPH_E2E_CI_FALLBACK", "fallback");
+    for (ci, gha, want) in [
+        (Some("true"), None, "selected"),
+        (Some("1"), None, "selected"),
+        (Some("false"), None, "fallback"),
+        (Some("FALSE"), None, "fallback"),
+        (Some(""), None, "fallback"),
+        (None, None, "fallback"),
+        // gh's detector says CI where `CI` does not.
+        (None, Some("true"), "selected"),
+        (Some("false"), Some("true"), "selected"),
+    ] {
+        let _conventional = match ci {
+            Some(v) => EnvVar::set("CI", v),
+            None => EnvVar::unset("CI"),
+        };
+        let _gha = match gha {
+            Some(v) => EnvVar::set("GITHUB_ACTIONS", v),
+            None => EnvVar::unset("GITHUB_ACTIONS"),
+        };
+        assert_eq!(
+            presented_under("ci").await?,
+            want,
+            "CI={ci:?} GITHUB_ACTIONS={gha:?}"
+        );
+    }
+    Ok(())
+}
+
+/// I0, I7: `heph.gh.cli_token` runs `gh auth token` from its tool and yields a
+/// bearer with no expiry, so the token reaches the consumer and is never
+/// written under `<home>/auth`. The fake `gh` builds the token at run time,
+/// so the staged script itself does not hold it.
+#[tokio::test]
+async fn gh_cli_token_has_no_expiry_and_stays_off_disk() -> anyhow::Result<()> {
+    const BIN: &str = "heph-e2e-fake-gh";
+    const TOKEN: &str = "gho-token-fromfakegh";
+    let ws = Workspace::new();
+    ws.write_file(
+        "tools/gh.sh",
+        "#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] || exit 3\n\
+         a=gho-token-; b=fromfakegh; printf '%s%s\\n' \"$a\" \"$b\"\n",
+    );
+    ws.write_build_file(
+        "tools",
+        &format!(
+            r#"target(name = "gh", driver = "bash", out = "{BIN}",
+       deps = {{"s": "//@heph/fs:file@f=tools/gh.sh"}},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")"#
+        ),
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.gh.cli_token(tools = "//tools:gh", bin = "{BIN}")],
+       present = {{"env": {{"T": "${{token}}"}}}})"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), TOKEN);
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = std::fs::read(&f).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&body).contains(TOKEN),
+            "material with no expiry must not be written to {}",
+            f.display()
+        );
+    }
     Ok(())
 }
 
@@ -1096,7 +1705,7 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"aws-material\",\"s\":\"x\"}'"],
            fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process())"#,
+       present = heph.aws.process())"#,
     );
     ws.write_build_file("app", &cat_target("AWS_CONFIG_FILE"));
     let cfg = common::artifact_string(&*ws.run("//app:a").await?);
@@ -1160,7 +1769,7 @@ async fn two_aws_credentials_are_two_profiles_in_one_config() -> anyhow::Result<
 target(name = "ecr", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"ecr-material\",\"s\":\"x\"}'"],
            fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process(profile = "ecr"))
+       present = heph.aws.process(profile = "ecr"))
 target(name = "env", driver = "auth.credential",
        sources = [heph.auth.env(["HEPH_E2E_AWS_JWT"])],
        present = {"files": {"token": "${heph_e2e_aws_jwt}"},
@@ -1231,10 +1840,10 @@ async fn two_aws_credentials_claiming_one_profile_are_refused() -> anyhow::Resul
         r#"
 target(name = "a", driver = "auth.credential",
        sources = [heph.auth.exec(["false"], fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process(profile = "shared"))
+       present = heph.aws.process(profile = "shared"))
 target(name = "b", driver = "auth.credential",
        sources = [heph.auth.exec(["false"], fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process(profile = "shared"))
+       present = heph.aws.process(profile = "shared"))
 "#,
     );
     ws.write_build_file(
@@ -1330,7 +1939,7 @@ async fn an_exec_source_env_colliding_with_a_credential_it_names_is_refused() ->
 target(name = "aws", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"src-material\",\"s\":\"x\"}'"],
            fields = {"access_key_id": "a", "secret_access_key": "s"})],
-       present = heph.auth.aws_process())
+       present = heph.aws.process())
 target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "echo '{\"t\":\"x\"}'"],
            fields = {"token": "t"},
@@ -1393,9 +2002,10 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
     Ok(())
 }
 
-/// The Docker helper writes a `credHelpers` config, a `docker-credential-heph`
-/// shim, and puts the shim's directory on `PATH` — which is the only presentation
-/// that touches `PATH`, because Docker resolves a helper by executable name.
+/// The Docker helper writes a `credHelpers` config, a per-credential
+/// `docker-credential-heph-<id>` shim, and puts the shim's directory on `PATH` —
+/// which is the only presentation that touches `PATH`, because Docker resolves a
+/// helper by executable name.
 #[tokio::test]
 async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1403,21 +2013,107 @@ async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result
         "auth",
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf registry-material"])],
-       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))"#,
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
+    let shim = hplugin::credential::credential_shim("docker-credential-heph", "//auth:t");
     ws.write_build_file(
         "app",
-        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+        &format!(
+            r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:t"],
        run = ["cat \"$DOCKER_CONFIG/config.json\" > o.txt",
               # resolvable by name, and executable
-              "command -v docker-credential-heph > /dev/null",
-              "test -x \"$(command -v docker-credential-heph)\""])"#,
+              "command -v {shim} > /dev/null",
+              "test -x \"$(command -v {shim})\""])"#
+        ),
     );
     let doc: serde_json::Value =
         serde_json::from_str(&common::artifact_string(&*ws.run("//app:a").await?))
             .expect("valid json");
-    assert_eq!(doc["credHelpers"]["ghcr.io"], "heph");
+    assert_eq!(
+        doc["credHelpers"]["ghcr.io"],
+        hplugin::credential::credential_shim("heph", "//auth:t")
+    );
+    Ok(())
+}
+
+/// Two credentials presented through `oci.docker` for different registries
+/// reach a `docker`-shaped consumer as one `DOCKER_CONFIG`, whose
+/// `credHelpers` names both registries: Docker reads one config, which holds
+/// any number of them (pull from GHCR, push to ECR).
+#[tokio::test]
+async fn two_docker_credentials_for_two_registries_share_one_config() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ghcr", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ghcr-material"])],
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))
+target(name = "ecr", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ecr-material"])],
+       present = heph.oci.docker(["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                                 username = "AWS"))
+"#,
+    );
+    let shim = |addr| hplugin::credential::credential_shim("docker-credential-heph", addr);
+    let (ghcr_shim, ecr_shim) = (shim("//auth:ghcr"), shim("//auth:ecr"));
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:ghcr", "//auth:ecr"],
+       run = ["cat \"$DOCKER_CONFIG/config.json\" > o.txt",
+              # each credential's own shim, both on PATH
+              "test -x \"$(command -v {ghcr_shim})\"",
+              "test -x \"$(command -v {ecr_shim})\""])"#
+        ),
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&common::artifact_string(&*ws.run("//app:a").await?))
+            .expect("valid json");
+    let helper = |addr| hplugin::credential::credential_shim("heph", addr);
+    assert_eq!(
+        doc,
+        serde_json::json!({"credHelpers": {
+            "ghcr.io": helper("//auth:ghcr"),
+            "123456789012.dkr.ecr.eu-west-1.amazonaws.com": helper("//auth:ecr"),
+        }}),
+    );
+    Ok(())
+}
+
+/// One registry presented by two credentials is a real conflict: Docker asks
+/// one helper for it, and which identity answers is not the target's to
+/// guess. The refusal names both credentials and the registry.
+#[tokio::test]
+async fn two_docker_credentials_for_one_registry_are_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ci", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ci-material"])],
+       present = heph.oci.docker(["ghcr.io", "quay.io"], username = "u"))
+target(name = "dev", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf dev-material"])],
+       present = heph.oci.docker(["https://GHCR.io/"], username = "u"))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", cache = False,
+       credentials = ["//auth:ci", "//auth:dev"])"#,
+    );
+    let err = match ws.run("//app:a").await {
+        Ok(_) => panic!("one registry from two credentials must be refused"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("declares both //auth:ci and //auth:dev"),
+        "{err}"
+    );
+    assert!(err.contains("`ghcr.io`"), "{err}");
     Ok(())
 }
 
@@ -1479,7 +2175,7 @@ async fn a_bearer_token_answers_docker_under_the_configured_username() -> anyhow
         &format!(
             r#"target(name = "t", driver = "auth.credential",
        sources = [{BEARER_SOURCE}],
-       present = heph.auth.docker(["registry.example"], username = "oauth2accesstoken"))"#
+       present = heph.oci.docker(["registry.example"], username = "oauth2accesstoken"))"#
         ),
     );
     ws.write_build_file(
@@ -1547,7 +2243,7 @@ async fn a_bearer_token_to_docker_without_a_username_is_refused_before_the_run()
        sources = [heph.auth.exec(
            ["sh", "-c", "touch '{acquired}'; printf '{{\"token\":\"ya29-material\"}}'"],
            fields = {{"token": "token"}})],
-       present = heph.auth.docker(["registry.example"]))"#,
+       present = heph.oci.docker(["registry.example"]))"#,
             acquired = acquired.display(),
         ),
     );
@@ -1586,7 +2282,7 @@ async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
         "auth",
         r#"target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf git-material"])],
-       present = heph.auth.git(["git.corp.example"]))"#,
+       present = heph.gh.git(["git.corp.example"]))"#,
     );
     ws.write_build_file(
         "app",
@@ -1611,6 +2307,84 @@ async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Two credentials presented through `gh.git` for two hosts (github.com and a
+/// GitHub Enterprise host) reach one consumer as one indexed `GIT_CONFIG_*`
+/// set: git reads one count, so the hosts are merged, in host order, each
+/// pointing at its own credential's helper.
+#[tokio::test]
+async fn two_git_credentials_for_two_hosts_share_one_git_config() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "dotcom", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf dotcom-material"])],
+       present = heph.gh.git(["github.com"]))
+target(name = "ghe", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ghe-material"])],
+       present = heph.gh.git(["ghe.corp.example"]))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:dotcom", "//auth:ghe"],
+       run = ["printf '%s|%s|%s|%s|%s' \"$GIT_CONFIG_COUNT\" \"$GIT_CONFIG_KEY_0\" \"$GIT_CONFIG_VALUE_0\" \"$GIT_CONFIG_KEY_1\" \"$GIT_CONFIG_VALUE_1\" > o.txt"])"#,
+    );
+    let out = common::artifact_string(&*ws.run("//app:a").await?);
+    let parts: Vec<&str> = out.split('|').collect();
+    assert_eq!(parts.len(), 5, "{out}");
+    assert_eq!(parts[0], "2", "{out}");
+    assert_eq!(
+        parts[1], "credential.https://ghe.corp.example.helper",
+        "{out}"
+    );
+    assert_eq!(parts[3], "credential.https://github.com.helper", "{out}");
+    for value in [parts[2], parts[4]] {
+        assert!(value.starts_with('!'), "{out}");
+        assert!(value.contains("__auth-helper gh.git"), "{out}");
+    }
+    assert_ne!(
+        parts[2], parts[4],
+        "each host calls back for its own credential: {out}"
+    );
+    Ok(())
+}
+
+/// One host presented by two credentials is a real conflict: git asks one
+/// helper per host, and which identity answers is not the target's to guess.
+/// The refusal names both credentials and the host.
+#[tokio::test]
+async fn two_git_credentials_for_one_host_are_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ci", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ci-material"])],
+       present = heph.gh.git(["github.com", "ghe.corp.example"]))
+target(name = "dev", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf dev-material"])],
+       present = heph.gh.git(["GitHub.com"]))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", cache = False,
+       credentials = ["//auth:ci", "//auth:dev"])"#,
+    );
+    let err = match ws.run("//app:a").await {
+        Ok(_) => panic!("one host from two credentials must be refused"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("declares both //auth:ci and //auth:dev"),
+        "{err}"
+    );
+    assert!(err.contains("`github.com`"), "{err}");
+    Ok(())
+}
+
 /// The `k8s.kubernetes` presenter writes no document of its own: the author templates the
 /// kubeconfig and places the callback with `${helper:command}` / `${helper:args}`.
 #[tokio::test]
@@ -1630,6 +2404,106 @@ async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> 
     assert!(out.contains("__auth-helper"), "{out}");
     assert!(out.contains("kubernetes"), "{out}");
     assert!(out.contains("--socket"), "{out}");
+    Ok(())
+}
+
+/// Two credentials presented through `heph.k8s.exec_credential` (two
+/// clusters' users) reach one consumer as one users-only kubeconfig in the
+/// presenter's own subdirectory, holding both users, each `exec` calling back
+/// for its own credential, and one `KUBECONFIG` naming it: what a target
+/// lists the clusters' file after (`KUBECONFIG=$KUBECONFIG:clusters.yaml`).
+#[tokio::test]
+async fn two_kubernetes_credentials_share_one_kubeconfig() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "staging", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf staging-token"], kind = "bearer")],
+       present = heph.k8s.exec_credential(user = "staging-deployer"))
+target(name = "prod", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf prod-token"], kind = "bearer")],
+       present = heph.k8s.exec_credential(user = "prod-deployer"))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:staging", "//auth:prod"],
+       run = ["printf '%s\n' \"$KUBECONFIG\" > o.txt", "cat \"$KUBECONFIG\" >> o.txt"])"#,
+    );
+    let out = common::artifact_string(&*ws.run("//app:a").await?);
+    let (path, body) = out.split_once('\n').context("a path line")?;
+    assert!(
+        path.starts_with('/') && path.ends_with("/kubernetes/kubeconfig") && !path.contains(':'),
+        "one absolute path, in the presenter's subdirectory: {path}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(body).context("a JSON kubeconfig")?;
+    assert_eq!(doc["apiVersion"], "v1", "{doc}");
+    assert_eq!(doc["kind"], "Config", "{doc}");
+    assert!(doc.get("clusters").is_none() && doc.get("contexts").is_none());
+    let users = doc["users"].as_array().context("a users list")?;
+    let names: Vec<&str> = users.iter().filter_map(|u| u["name"].as_str()).collect();
+    assert_eq!(names, ["prod-deployer", "staging-deployer"], "{doc}");
+    let mut argvs = Vec::new();
+    for u in users {
+        let exec = &u["user"]["exec"];
+        assert_eq!(exec["apiVersion"], "client.authentication.k8s.io/v1beta1");
+        assert_eq!(exec["interactiveMode"], "Never");
+        assert!(
+            exec["command"].as_str().is_some_and(|c| c.starts_with('/')),
+            "an absolute path: {exec}"
+        );
+        let args: Vec<&str> = exec["args"]
+            .as_array()
+            .context("an args list")?
+            .iter()
+            .filter_map(|a| a.as_str())
+            .collect();
+        assert!(args.contains(&"__auth-helper"), "{exec}");
+        assert!(args.contains(&"k8s.kubernetes"), "{exec}");
+        assert!(args.contains(&"--socket"), "{exec}");
+        argvs.push(args);
+    }
+    assert_ne!(
+        argvs[0], argvs[1],
+        "each user calls back for its own credential: {doc}"
+    );
+    Ok(())
+}
+
+/// One kubeconfig user presented by two credentials is a real conflict:
+/// kubectl takes the first definition of a name, and which identity answers
+/// is not the target's to guess. The refusal names both credentials and the
+/// user, before anything is acquired.
+#[tokio::test]
+async fn two_kubernetes_credentials_for_one_user_are_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ci", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf ci-token"], kind = "bearer")],
+       present = heph.k8s.exec_credential(user = "deployer"))
+target(name = "dev", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf dev-token"], kind = "bearer")],
+       present = heph.k8s.exec_credential(user = "deployer"))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", run = "true", cache = False,
+       credentials = ["//auth:ci", "//auth:dev"])"#,
+    );
+    let err = match ws.run("//app:a").await {
+        Ok(_) => panic!("one user from two credentials must be refused"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("declares both //auth:ci and //auth:dev"),
+        "{err}"
+    );
+    assert!(err.contains("kubeconfig user `deployer`"), "{err}");
     Ok(())
 }
 
@@ -2938,7 +3812,7 @@ async fn ci_bootstrap_with_oidc_builds_no_tool() -> anyhow::Result<()> {
     let _token = EnvVar::set("TOKEN", "ci-cache-token");
 
     let oidc =
-        ci_cache_run(r#"heph.auth.oidc("generic", present = {"env": {"T": "${id_token}"}})"#)
+        ci_cache_run(r#"heph.auth.oidc("auth.generic", present = {"env": {"T": "${id_token}"}})"#)
             .await?;
     assert_eq!((oidc.built, oidc.ran), (0, 0), "oidc won: nothing spawned");
     assert!(

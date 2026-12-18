@@ -28,6 +28,7 @@
 pub mod functions;
 pub mod present;
 pub mod presenters;
+pub mod requests;
 pub mod source;
 pub mod sources;
 
@@ -339,7 +340,7 @@ mod tests {
             list(vec![
                 map(&[
                     ("kind", s("oidc")),
-                    ("provider", s("github_actions")),
+                    ("provider", s("generic")),
                     ("audience", s("sts.amazonaws.com")),
                     (
                         "present",
@@ -367,7 +368,7 @@ mod tests {
         )]))
         .expect("parse");
         assert_eq!(def.sources.len(), 2);
-        assert_eq!(def.sources[0].label(), "oidc(github_actions)");
+        assert_eq!(def.sources[0].label(), "oidc(generic)");
         assert_eq!(def.sources[1].label(), "exec(aws)");
         let laptop = def.presentation_for(&def.sources[1]).expect("presentation");
         assert_eq!(

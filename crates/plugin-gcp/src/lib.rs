@@ -1,10 +1,12 @@
 //! The gcp plugin's credential presenter: GCP executable-sourced
 //! external-account credentials.
 //!
-//! A credential presents it with `helper = {"presenter": "gcp", ...}` (or
-//! `heph.auth.gcp(...)`); the rest of that dict is this presenter's config,
-//! which it checks itself. A workspace that does not configure the `gcp`
-//! plugin is refused at parse, naming the component.
+//! A credential presents it with `helper = {"presenter": "gcp", ...}`; the
+//! rest of that dict is this presenter's config, which it checks itself. A
+//! workspace that does not configure the `gcp` plugin is refused at parse,
+//! naming the component. (`heph.gcp.workload_identity(...)` is the
+//! file-sourced form of the same document, a template presentation that needs
+//! no presenter.)
 
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_call, helper_fields, json_line, no_deferred, path_string,
@@ -16,6 +18,8 @@ use hplugin::credential::{
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+pub mod functions;
 
 /// This plugin's name: its presenter is the component `gcp`.
 pub const PLUGIN: &str = "gcp";

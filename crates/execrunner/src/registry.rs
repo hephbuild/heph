@@ -73,6 +73,27 @@ pub trait ExecRunner: Send + Sync {
         false
     }
 
+    /// Whether a target run through this runner keeps reading the presented
+    /// credential files it started with, whatever heph writes over them later.
+    ///
+    /// heph refreshes a presented credential file ahead of its expiry by
+    /// renaming a new file over it (`docs/CREDENTIALS.md`, "Refresh ahead"). A
+    /// runner that reaches the sandbox as a directory at the same path — the
+    /// host itself, or a container bind-mounting a parent directory — sees the
+    /// rename and answers `false`. One that copies the files somewhere else, or
+    /// bind-mounts a single file, keeps the old one, and answers `true`: the
+    /// refresh is then reported as `snapshot_only{runner_pinned}` rather than
+    /// `refreshed`, because the target never sees it.
+    ///
+    /// Defaults to `true`: a runner that has not said what it does is assumed
+    /// to pin, so an event never claims a refresh the target may not see.
+    ///
+    /// Constant per runner, and outside `runner.json`: it never reaches a
+    /// fingerprint, a hashout or any cache key.
+    fn pins_presented_files(&self) -> bool {
+        true
+    }
+
     /// Release anything held open — a session, a container.
     ///
     /// Synchronous, because the only caller is `Engine`'s `Drop`. It cannot be
@@ -201,6 +222,11 @@ impl ExecRunner for LocalRunner {
         "local"
     }
 
+    /// The target reads the presented files where heph renames them.
+    fn pins_presented_files(&self) -> bool {
+        false
+    }
+
     async fn prepare(
         &self,
         _ctx: &RunnerCtx<'_>,
@@ -217,6 +243,12 @@ struct WrapRunner;
 impl ExecRunner for WrapRunner {
     fn name(&self) -> &str {
         "wrap"
+    }
+
+    /// The prefix runs here, on the paths the driver computed: the target
+    /// reads the presented files where heph renames them.
+    fn pins_presented_files(&self) -> bool {
+        false
     }
 
     async fn prepare(
@@ -547,5 +579,44 @@ mod tests {
         let mut reg = RunnerRegistry::with_builtins();
         let err = reg.register(Arc::new(Dup)).expect_err("duplicate");
         assert!(format!("{err:#}").contains("registered twice"), "{err:#}");
+    }
+
+    /// R-E3: the builtins run targets on the host's own paths, so a rename
+    /// over a presented file reaches the target; a runner that says nothing
+    /// is taken to pin it.
+    #[test]
+    fn which_runners_pin_presented_files() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl ExecRunner for Silent {
+            fn name(&self) -> &str {
+                "silent"
+            }
+            async fn prepare(
+                &self,
+                _c: &RunnerCtx<'_>,
+                r: SpecRewrite,
+            ) -> anyhow::Result<SpecRewrite> {
+                Ok(r)
+            }
+        }
+        let mut reg = RunnerRegistry::with_builtins();
+        reg.register(Arc::new(crate::session::SessionRunner::default()))
+            .expect("register session");
+        reg.register(Arc::new(Silent)).expect("register silent");
+        let pins: Vec<(&str, bool)> = reg
+            .names()
+            .into_iter()
+            .map(|n| (n, reg.get(n).is_some_and(|r| r.pins_presented_files())))
+            .collect();
+        assert_eq!(
+            pins,
+            vec![
+                ("local", false),
+                ("session", false),
+                ("silent", true),
+                ("wrap", false)
+            ]
+        );
     }
 }

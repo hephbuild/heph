@@ -69,7 +69,7 @@ struct OciTagSpec {
     /// certificate validation off.
     insecure: bool,
     /// Credentials to tag with, as `credential` target addresses presented
-    /// with `heph.auth.docker([...])`. They need push access to the
+    /// with `heph.oci.docker([...])`. They need push access to the
     /// repository. When set, the registry is authenticated with these only —
     /// never with the host's own docker login — and a registry none of them
     /// covers is an error. When empty, the request is anonymous unless

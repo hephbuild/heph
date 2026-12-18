@@ -11,7 +11,7 @@
 //! explicit `platforms` depends on, so that platform reaches the cache key as an
 //! input hash rather than as a parse-time side effect. No hooks. It also
 //! exports its credential presenter, `oci.docker`, which the host registers
-//! exactly as a builtin's.
+//! exactly as a builtin's, and its one BUILD function, `heph.oci.docker`.
 //!
 //! Two things are read from [`CreateConfig`]: the plugin's `name` (its
 //! manifest's), under which the platform probe target names its driver, and the
@@ -23,7 +23,7 @@
 use hplugin_oci::pluginoci;
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedRunner, PluginComponents};
 use plugin_sdk::stabby::{
-    CreateConfig, create_entry, make_dyn_plugin_provider, make_dyn_runner,
+    CreateConfig, create_entry, make_dyn_plugin_provider, make_dyn_runner, make_plugin_functions,
     named_boxed_managed_driver, named_presenters,
 };
 use std::sync::Arc;
@@ -31,8 +31,8 @@ use std::sync::Arc;
 /// Stable ABI create entry. `#[stabby::export]` emits the type-report symbols the
 /// host's `get_stabbied` checks for ABI compatibility. `cfg` is the encoded
 /// create config; this plugin reads its `name` and the resolved heph `home` out
-/// of it. The oci plugin exports no functions, so the engine's function
-/// registry goes unused.
+/// of it. The plugin's function calls no other plugin's, so the engine's
+/// function registry goes unused.
 ///
 /// Nothing here aborts: the log sink is not installed yet, so an abort would
 /// kill the host with a bare `SIGABRT` and no message. A `home` that is not
@@ -80,12 +80,18 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         runner: make_dyn_runner(Arc::new(pluginoci::exec_runner::OciRunner::new())),
     });
 
+    // `heph.oci.docker`: the presentation naming the presenter below.
+    let (functions, function_handle) =
+        make_plugin_functions(&plugin, pluginoci::credential::functions(&plugin))?;
+
     Ok(PluginComponents {
         provider: stabby::option::Option::Some(make_dyn_plugin_provider(&plugin, provider)),
         drivers,
         runners,
         // `oci.docker`: a registry credential as a docker config (D7).
         presenters: named_presenters(pluginoci::credential::presenters()),
+        functions,
+        function_handle: function_handle.into(),
         ..PluginComponents::empty()
     })
 }

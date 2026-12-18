@@ -40,8 +40,9 @@ fn workspace() -> htestkit::Workspace {
                 .with_managed_driver(Box::new(pluginoci::pull::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::exists::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::tag::Driver::new()))
-                // `heph.auth.docker` presents through `oci.docker` (D7).
-                .with_presenters(pluginoci::credential::presenters()))
+                // `heph.oci.docker` presents through `oci.docker` (D7).
+                .with_presenters(pluginoci::credential::presenters())
+                .with_functions(pluginoci::credential::functions(&init.name)))
         })
         .build()
         .expect("build workspace")
@@ -64,7 +65,7 @@ async fn a_pull_whose_credentials_do_not_cover_the_registry_fails_before_the_net
         "auth",
         r#"target(name = "ghcr", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf oci-pull-material"])],
-       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))"#,
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
     ws.write_build_file(
         "img",
@@ -94,7 +95,7 @@ async fn a_push_whose_credentials_do_not_cover_the_registry_fails_before_the_net
         "auth",
         r#"target(name = "ghcr", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf oci-push-material"])],
-       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))"#,
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
     ws.write_build_file(
         "img",
@@ -126,7 +127,7 @@ async fn a_push_resolves_its_ref_before_the_network() -> anyhow::Result<()> {
         "auth",
         r#"target(name = "ghcr", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf oci-push-material"])],
-       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))"#,
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
     ws.write_build_file(
         "img",
@@ -170,7 +171,7 @@ async fn exists_and_tag_whose_credentials_do_not_cover_the_registry_fail_before_
         "auth",
         r#"target(name = "ghcr", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf oci-tag-material"])],
-       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))"#,
+       present = heph.oci.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
     ws.write_build_file(
         "img",

@@ -53,20 +53,6 @@ pub fn shim_script(call: &HelperCall) -> String {
     )
 }
 
-/// Percent-encode an audience for the OIDC endpoint's query string.
-pub fn urlencode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // auth.template
 // ---------------------------------------------------------------------------
@@ -125,8 +111,8 @@ impl CredentialPresenter for Template {
         let mut paths = req.files.clone();
         let mut out = Rendered::default();
 
-        // A file's *content* may name another presented file — `heph.auth.gcp`'s
-        // `external_account` document points at `${file:token}` — so one pass in
+        // A file's *content* may name another presented file — e.g.
+        // `heph.gcp.workload_identity`'s document points at `${file:token}` — so one pass in
         // map order is not enough. Retry until a round makes no progress, then
         // report the error from the file that is still stuck.
         //
