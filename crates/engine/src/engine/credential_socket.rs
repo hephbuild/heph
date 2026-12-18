@@ -32,7 +32,9 @@
 //! material from the same source, else what was presented, else a refresh
 //! from the source the host chose (one at a time per credential). Readers never
 //! take the cell's fetch lock, so valid material is served while another frame
-//! fetches. The owning presenter renders the answer (`respond`); request
+//! fetches. A refresh does take it, as a chain walk does: one fetch per
+//! credential in the process, so a refresh waits behind a walk in flight and
+//! answers with what it stored. The owning presenter renders the answer (`respond`); request
 //! matching is the presenter's.
 //!
 //! [`CredentialTeardown`]: crate::engine::credential::CredentialTeardown
@@ -381,15 +383,13 @@ async fn read_frame(stream: &mut tokio::net::UnixStream, max: u32) -> anyhow::Re
 
 /// The material to answer with: the cell's, when it is usable and from the
 /// source the host chose; else what this socket holds; else a refresh, one at
-/// a time. Never waits on the cell's fetch lock.
+/// a time. Reading never waits on the cell's fetch lock; only the refresh
+/// takes it, inside the host. Lock order: `entry.refresh`, then the cell's
+/// fetch lock; nothing holding a fetch lock waits on an `entry.refresh`.
 async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow::Result<Material> {
     let usable = || {
         let now = SystemTime::now();
-        if let Some(a) = entry
-            .cell
-            .usable(now)
-            .filter(|a| a.source_index == entry.source_index)
-        {
+        if let Some(a) = entry.cell.usable_from(now, entry.source_index) {
             return Some(a.material);
         }
         let held = entry.held.lock();
