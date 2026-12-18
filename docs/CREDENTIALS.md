@@ -1017,7 +1017,13 @@ target(
   cache database, schema v2) against the start of the root request, so an
   entry written earlier in the same run is fresh. An entry with no write time,
   written by an older heph or filled from a remote cache, counts as expired,
-  and so does one dated more than 5 minutes in the future.
+  and so does one dated more than 5 minutes in the future. The age follows the
+  content: the copy an `in_place` target's fixpoint makes of its entry keeps
+  the original's write time.
+- **The entry and its write time are read together**, from the database, in
+  one read per probe. A `max_age_local` target skips the in-memory cache tier
+  for its manifest, so the write time judged is always the one of the entry
+  served; every other target keeps the memory tier.
 - **The miss says why.** The target's `CacheOutcome` miss carries a reason
   naming `max_age_local`, the entry's age and the max age, and that the remote
   cache is off for the target.

@@ -2,7 +2,8 @@ use crate::engine::cache_db_space::{
     self, CompactReport, JOURNAL_SIZE_LIMIT_BYTES, MaintainKind, ReclaimPolicy, WRITER_BUSY_TIMEOUT,
 };
 use crate::engine::local_cache::{
-    EntryWriter, Existence, LocalCache, NotFoundError, PendingWrite, SizedReader, TargetStream,
+    EntryWriter, Existence, LocalCache, NotFoundError, PendingWrite, SizedReader, StampedEntry,
+    TargetStream,
 };
 use crate::engine::wall_clock::WallClock;
 use anyhow::{Context, Result};
@@ -346,8 +347,8 @@ struct WriteJob {
     key: Key,
     buf: SpooledTempFile,
     size: i64,
-    /// `artifacts.written_at`: the cache clock at commit, or `None` for a
-    /// remote fill ([`LocalCacheSQLite::entry_writer_unstamped`]).
+    /// `artifacts.written_at`: the cache clock at commit, or the stamp given
+    /// to [`LocalCacheSQLite::entry_writer_at`] (`None` for a remote fill).
     written_at_ms: Option<i64>,
     slot: Arc<PendingSlot>,
 }
@@ -857,19 +858,20 @@ impl LocalCacheSQLite {
         hashin: &str,
         name: &str,
     ) -> Result<Box<SqliteCacheWriter>> {
-        self.open_entry_writer(addr, hashin, name, Some(self.clock.clone()))
+        self.open_entry_writer(addr, hashin, name, Stamp::Now(self.clock.clone()))
     }
 
-    /// [`Self::entry_writer`] for an entry this heph did not build — a remote
-    /// fill: it leaves `written_at` NULL, which `max_age_local` reads as
-    /// expired (D27).
-    pub(crate) fn entry_writer_unstamped(
+    /// [`Self::entry_writer`] recording `written_at` rather than the clock at
+    /// commit ([`LocalCache::writer_at`]): a copy's source stamp, or NULL for
+    /// a remote fill, which `max_age_local` reads as expired (D27).
+    pub(crate) fn entry_writer_at(
         &self,
         addr: &Addr,
         hashin: &str,
         name: &str,
+        written_at: Option<i64>,
     ) -> Result<Box<SqliteCacheWriter>> {
-        self.open_entry_writer(addr, hashin, name, None)
+        self.open_entry_writer(addr, hashin, name, Stamp::At(written_at))
     }
 
     fn open_entry_writer(
@@ -877,7 +879,7 @@ impl LocalCacheSQLite {
         addr: &Addr,
         hashin: &str,
         name: &str,
-        stamp: Option<Arc<WallClock>>,
+        stamp: Stamp,
     ) -> Result<Box<SqliteCacheWriter>> {
         // No pending registration here: the key becomes pending when the finished
         // spool is *queued*, in `SqliteCacheWriter::commit`. Registering at open
@@ -895,27 +897,39 @@ impl LocalCacheSQLite {
         }))
     }
 
-    /// `written_at` of the committed entry, once any queued write of it has
-    /// landed: unix milliseconds, `None` when the entry has none or is absent.
-    fn written_at_committed(
+    /// The committed entry's bytes and `written_at`, in one statement — one
+    /// read snapshot, so both are of the same write. `None` when absent.
+    fn read_stamped_committed(
         &self,
         addr_key: &str,
         hashin: &str,
         name: &str,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Option<StampedEntry>> {
         let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare_cached(
-                "SELECT written_at FROM artifacts WHERE addr=?1 AND hashin=?2 AND name=?3",
+                "SELECT data, written_at FROM artifacts WHERE addr=?1 AND hashin=?2 AND name=?3",
             )
-            .context("preparing written_at lookup")?;
+            .context("preparing stamped sqlite cache read")?;
         match stmt.query_row(rusqlite::params![addr_key, hashin, name], |row| {
-            row.get::<_, Option<i64>>(0)
+            Ok(StampedEntry {
+                bytes: row.get(0)?,
+                written_at: row.get(1)?,
+            })
         }) {
-            Ok(at) => Ok(at),
+            Ok(entry) => Ok(Some(entry)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("looking up when {name} was written")),
+            Err(e) => Err(e).with_context(|| format!("reading {name} hashin={hashin} stamped")),
         }
+    }
+
+    /// `written_at` of the committed entry: unix milliseconds, `None` when the
+    /// entry has none or is absent.
+    #[cfg(test)]
+    fn written_at(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .read_stamped(addr, hashin, name)?
+            .and_then(|entry| entry.written_at))
     }
 
     /// The writer channel, spawning the writer thread (and opening the
@@ -1543,14 +1557,20 @@ impl LocalCache for LocalCacheSQLite {
         Ok(self.entry_writer(addr, hashin, name)?)
     }
 
-    fn mirror_writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
-        Ok(self.entry_writer_unstamped(addr, hashin, name)?)
+    fn writer_at(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        written_at: Option<i64>,
+    ) -> Result<Box<dyn EntryWriter>> {
+        Ok(self.entry_writer_at(addr, hashin, name, written_at)?)
     }
 
-    fn written_at(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<i64>> {
+    fn read_stamped(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<StampedEntry>> {
         let addr_key = Self::key(addr);
         self.pending.wait_if_pending(&addr_key, hashin, name);
-        self.written_at_committed(&addr_key, hashin, name)
+        self.read_stamped_committed(&addr_key, hashin, name)
     }
 
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
@@ -1879,8 +1899,17 @@ pub(crate) struct SqliteCacheWriter {
     key: Option<Key>,
     buf: Option<SpooledTempFile>,
     size: usize,
-    /// The clock `written_at` is read off at commit; `None` leaves it NULL.
-    stamp: Option<Arc<WallClock>>,
+    /// What `written_at` records.
+    stamp: Stamp,
+}
+
+/// What a [`SqliteCacheWriter`] records as the entry's `written_at`.
+enum Stamp {
+    /// The clock, read at commit: an entry this heph just built.
+    Now(Arc<WallClock>),
+    /// A given write time, or NULL: a copy keeps its source's, a remote fill
+    /// has none ([`LocalCache::writer_at`]).
+    At(Option<i64>),
 }
 
 impl io::Write for SqliteCacheWriter {
@@ -1917,7 +1946,10 @@ impl EntryWriter for SqliteCacheWriter {
         // Stamped at enqueue, not at the batch commit: the entry was complete
         // now, and a batch held back by another process's lock must not make
         // it read younger.
-        let written_at_ms = self.stamp.as_ref().map(|clock| clock.now_ms());
+        let written_at_ms = match &self.stamp {
+            Stamp::Now(clock) => Some(clock.now_ms()),
+            Stamp::At(at) => *at,
+        };
         // The key becomes pending here, at enqueue — see `writer` for why not at
         // open. From this point `exists`/`reader` wait for the writer thread's
         // batch commit rather than answering from stale committed state.
