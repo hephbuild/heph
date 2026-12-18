@@ -647,6 +647,25 @@ nothing holds the material yet, since `explain` acquires nothing.
 | `refresh` | yes | a prediction, from the function a run's timer uses, of how the held material is kept current through its presentation: `{mode, reason, no_jwt_exp, lead_secs, point, from}`. `mode` is `file_rewrite` (a presented file is rewritten ahead of expiry), `on_demand` (a helper fetches on each call), `snapshot`, or `not_predicted`. `reason`, when not the plain case: `no_expiry`, `no_qualifying_file` (only an environment variable carries it) or `short_lifetime` (paced by the 15 s floor); on `not_predicted`, `nothing_held` (`explain` acquires nothing; a run or `heph auth login` does) or `render_failed` (the presentation cannot be rendered without a build; the warning on stderr says why, and `expiry` is still reported). A newer heph may add a mode or a reason. `no_jwt_exp`, on `no_expiry` when the source names a JWT: `not_a_string`, `not_a_jwt`, `too_large`, `not_base64`, `not_json`, `no_exp`, `not_an_integer`, `past` or `too_far`. `lead_secs` and `point` (RFC 3339), on `file_rewrite`: how far ahead of expiry, and when, before a run's jitter of at most 30 s earlier. `from`: `process` or `store`, where the material the prediction was made from is held, `nothing` on `nothing_held`. It is named as `run`'s `credential_refresh[].from` is, with other values: that one says where refreshed material came from (`source` or `store`) |
 | `expiry` | yes | `{at, origin}`: the held material's expiry (RFC 3339) and where it came from, `source` (as reported), `ttl` (a declared `ttl`) or `jwt_exp` (the JWT's `exp` claim); absent when it has none |
 
+### `heph auth login`, `auth status`, `auth logout`: sign-in fields
+
+`heph auth login --json` prints one record per sign-in, in the order they
+ran: `{addr, source, outcome, ran, sign_in, choice_unavailable}`. **`outcome`
+is an open enum**: `ran` (the source's sign-in commands ran), `signed_in` (a
+source that signs in itself did), `applies` (another sign-in landed while
+this one waited) and `choice_unavailable` (a choice needed a terminal; the
+command exits 1) are today's values, and a newer heph may add one without
+notice. A consumer accepts a value it does not know rather than failing on
+it, treats it as opaque, and branches on the exit code for whether the
+command succeeded. `sign_in` is present on `signed_in`, `choice_unavailable`
+on `choice_unavailable`, `ran` when commands ran.
+
+The other enums of the sign-in fields are open the same way:
+`sign_in.selections[].from` on `login` and `status` (`declared`, `env`,
+`only`, `prompt`, `stored`), and `credentials[].signed_out[].outcome` on
+`logout` (`signed_out`, `not_signed_in`). See `docs/CREDENTIALS.md` for what
+each field says.
+
 ### `heph query` on a broken source file
 
 `heph query <addr> --json`, naming one address, on a target whose source
