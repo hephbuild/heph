@@ -217,6 +217,36 @@ func TestColumnZeroSurvivesTheReport(t *testing.T) {
 	}
 }
 
+// dupl names the other copy in its message ("duplicate of <path>"), a path
+// golangci-lint makes relative to its cached working directory. heph-govet
+// runs from wherever its runner starts it (the go_lint driver: the package's
+// directory), so that path must still be the workspace's: no `../`, nothing
+// absolute, the same bytes on every machine. Without primeGolangciWd the
+// message names `../<tempdir>/example.com/p/b.go`.
+func TestDuplPathInMessageIsWorkspaceRelative(t *testing.T) {
+	fn := func(name string) string {
+		return "package p\n\nfunc " + name + "(xs []int) int {\n\tn := 0\n\tfor _, x := range xs {\n\t\tif x > 2 {\n\t\t\tn += x * 3\n\t\t}\n\t}\n\treturn n\n}\n"
+	}
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files:  map[string]string{"a.go": fn("A"), "b.go": fn("B")},
+		config: linterConfig("  settings:\n    dupl:\n      threshold: 10\n", "dupl"),
+		wd:     t.TempDir(),
+	})
+	got := r.mustReport(t).all()
+	if len(got) != 2 {
+		t.Fatalf("want dupl's two findings, got %+v", got)
+	}
+	want := map[string]string{
+		"example.com/p/a.go": "1-11 lines are duplicate of `example.com/p/b.go:1-11`",
+		"example.com/p/b.go": "1-11 lines are duplicate of `example.com/p/a.go:1-11`",
+	}
+	for _, f := range got {
+		if f.Message != want[f.File] {
+			t.Errorf("%s: message %q, want %q", f.File, f.Message, want[f.File])
+		}
+	}
+}
+
 // A1: an issue on go.mod (gomoddirectives', gomodguard's) passes the kept
 // processors and the report with its file and position.
 func TestGoModPositionSurvivesTheReport(t *testing.T) {

@@ -36,6 +36,7 @@ type unit struct {
 	packages   map[string]string // import path -> export data, besides the std closure of the imports
 	nonGo      []string          // the cfg's NonGoFiles, relative to the package's directory
 	compiled   []string          // absolute; when set, the cfg's GoFiles (cgo's output) instead of files
+	wd         string            // heph-govet's working directory; "" is the workspace root
 }
 
 // unitResult is one heph-govet run.
@@ -196,7 +197,7 @@ func lintUnitIn(t *testing.T, root string, u unit) unitResult {
 	args := append([]string{"-heph-root=" + root}, u.args...)
 	cmd := exec.Command(self, append(args, cfgPath)...)
 	cmd.Env = env
-	cmd.Dir = root
+	cmd.Dir = cmpOr(u.wd, root)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	res := unitResult{cfgPath: cfgPath, root: root, vetxOut: filepath.Join(root, u.importPath, "lint.facts")}
