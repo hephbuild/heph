@@ -707,6 +707,24 @@ impl std::fmt::Display for CredentialAsInput {
 
 impl std::error::Error for CredentialAsInput {}
 
+/// A refresh of a source with tools in an engine that kept no fetch sandbox
+/// for it: a refresh never builds one (D29), since it runs under the
+/// consumer's result lock. The engine prepares one before that lock only
+/// when the acquire may run the command or the presentation is a helper
+/// (the one that refreshes): material read from the store under any other
+/// presentation builds nothing, so an engine that served only such
+/// material refuses here.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "credential {addr} expired while a target used it, and its source {source_label} cannot be \
+     re-run here: this engine kept no fetch sandbox for its tools, and a refresh never builds one"
+)]
+pub struct RefreshWithoutSandbox {
+    pub addr: Addr,
+    /// The source the host chose, e.g. `exec(aws)`.
+    pub source_label: String,
+}
+
 /// `heph run <credential>`: a credential is acquired for the targets that
 /// name it, never run on its own.
 #[derive(Debug, thiserror::Error)]
@@ -1331,14 +1349,18 @@ impl Engine {
     }
 
     /// Prepare, before a target takes its result lock, the kept fetch sandbox
-    /// of every credential it references whose winning source has tools (D19).
+    /// of every credential it references whose winning source has tools and
+    /// whose command the acquire may run (D19).
     ///
     /// Runs no credential command: it builds and stages the tools only, so
-    /// the fetch under the lock — and a refresh during the run — runs the
-    /// command in a sandbox already kept, resolving nothing. It also covers
-    /// material taken from the disk store (D29): the sandbox a mid-run lapse
-    /// needs is kept although no command ran. A credential none of whose
-    /// sources has tools costs nothing past the reference scan.
+    /// the fetch under the lock runs the command in a sandbox already kept,
+    /// resolving nothing. Material this engine holds, or the disk store has,
+    /// runs no command, so its tools are not built. Except under a helper
+    /// presentation, the one that refreshes mid-run (D29) and a refresh
+    /// never builds ([`RefreshWithoutSandbox`]): its source, and every
+    /// credential under it, is prepared whatever is held. A credential none of whose
+    /// sources has tools or credentials costs nothing past the reference
+    /// scan.
     pub(crate) async fn prepare_credential_sandboxes(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1348,66 +1370,159 @@ impl Engine {
         if !inputs.iter().any(is_credential_input) {
             return Ok(());
         }
-        let mut seen = Vec::new();
+        let chain = Chain::for_consumer(consumer);
+        let mut seen = std::collections::HashMap::new();
         for rc in self.resolve_credentials(rs, consumer, inputs).await? {
-            self.prepare_sandboxes_of(rs, &rc.addr, &rc.def, &mut seen)
+            self.prepare_sandboxes_of(rs, &rc.addr, &rc.def, &chain, false, &mut seen)
                 .await?;
         }
         Ok(())
     }
 
-    /// [`Self::prepare_credential_sandboxes`] for one credential and the
-    /// credentials its winning source names, each once.
+    /// [`Self::prepare_credential_sandboxes`] for one credential under
+    /// `chain`, and the credentials its winning source names. Returns the
+    /// key the acquire under the lock finds it under, when this pass can
+    /// work it out without running anything, for a parent to fold into its
+    /// own; `None` when it cannot (then the parent prepares, as for a miss).
+    ///
+    /// The source's sandbox is prepared when the acquire would run its
+    /// command: neither this engine's cell nor the disk store holds usable
+    /// material under the key, or the key is unknown. Or when `prepare_all`
+    /// (a helper presentation here or above): a refresh runs the command
+    /// mid-run, where nothing may be built. Stored material that lapses
+    /// between this pass and the write lock is built under the lock by the
+    /// acquire, as a producer source is: before the execute lock and
+    /// admission, on the edge credential → tool.
+    ///
+    /// Walked in the acquire's order: a source's credentials are acquired
+    /// before its own key is looked up, so each is visited whatever the
+    /// parent's store holds — unless this engine holds the parent, whose
+    /// acquire then descends no further. `seen` visits each credential once
+    /// per identity.
     #[async_recursion::async_recursion]
     async fn prepare_sandboxes_of<'a>(
         self: &'a Arc<Self>,
         rs: &'a Arc<RequestState>,
         addr: &'a Addr,
         def: &'a CredentialDef,
-        seen: &'a mut Vec<Addr>,
-    ) -> anyhow::Result<()> {
+        chain: &'a Chain,
+        prepare_all: bool,
+        seen: &'a mut std::collections::HashMap<(String, Vec<String>, bool), Option<String>>,
+    ) -> anyhow::Result<Option<String>> {
         // A loop is the acquire's to report (`CredentialLoop`), with its path.
-        if seen.contains(addr) {
-            return Ok(());
+        if chain.loop_through(addr).is_some() {
+            return Ok(None);
         }
-        seen.push(addr.clone());
+        // A credential a consumer names directly owes no parent its key.
+        let need_key = !chain.visited.is_empty();
         let nested = |s: &SourceDecl| !s.credentials.is_empty();
-        if !def.sources.iter().any(|s| has_tools(s) || nested(s)) {
-            return Ok(());
+        if !need_key && !def.sources.iter().any(|s| has_tools(s) || nested(s)) {
+            return Ok(None);
         }
-        let walk = self.walk_chain(rs, addr, def).await;
-        // No applicable source is the acquire's failure to report, with the
-        // whole walk.
-        let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
-            return Ok(());
-        };
-        let Some(source) = def.sources.get(step.index) else {
-            return Ok(());
-        };
-        if has_tools(source) {
-            self.kept_fetch_sandbox(rs, addr, source)
-                .await
-                .map_err(|e| {
-                    e.context(AcquireFailed {
-                        addr: addr.clone(),
-                        source: step.label.clone(),
-                        sign_in: false,
-                    })
-                })?;
+        let addr_s = addr.format();
+        let memo = (addr_s.clone(), chain.keys().to_vec(), prepare_all);
+        if let Some(key) = seen.get(&memo) {
+            return Ok(key.clone());
         }
-        for cred in &source.credentials {
-            let cred_addr = self.parse_credential_addr(cred, addr)?;
-            let spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
-            if spec.driver != DRIVER_NAME {
-                // The acquire refuses it, naming the driver.
-                continue;
+
+        let key = 'key: {
+            // What the acquire takes first: this engine's material.
+            let held = self
+                .credential_cache
+                .cell(&addr_s, chain.keys())
+                .usable(SystemTime::now());
+            let index = match &held {
+                Some(a) => a.source_index,
+                None => {
+                    let walk = self.walk_chain(rs, addr, def).await;
+                    // No applicable source is the acquire's failure to
+                    // report, with the whole walk.
+                    match walk.iter().find(|s| s.skipped.is_none()) {
+                        Some(step) => step.index,
+                        None => break 'key None,
+                    }
+                }
+            };
+            let Some(source) = def.sources.get(index) else {
+                break 'key None;
+            };
+            let prepare_all = prepare_all
+                || def
+                    .presentation_for(source)
+                    .is_ok_and(|p| p.helper.is_some());
+            if let Some(a) = &held
+                && !prepare_all
+            {
+                break 'key Some(a.key.clone());
             }
-            let cred_def =
-                parse_declaration(&spec).with_context(|| format!("credential {cred_addr}"))?;
-            self.prepare_sandboxes_of(rs, &cred_addr, &cred_def, seen)
-                .await?;
-        }
-        Ok(())
+
+            // The source's credentials, under the chain the acquire uses.
+            let mut inner = chain.descend(addr);
+            let mut known = true;
+            for cred in &source.credentials {
+                let cred_addr = self.parse_credential_addr(cred, addr)?;
+                let spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
+                if spec.driver != DRIVER_NAME {
+                    // The acquire refuses it, naming the driver.
+                    known = false;
+                    continue;
+                }
+                let cred_def =
+                    parse_declaration(&spec).with_context(|| format!("credential {cred_addr}"))?;
+                // After an unknown key, the chain is not the acquire's: what
+                // it finds under it says nothing, so everything prepares.
+                let got = self
+                    .prepare_sandboxes_of(
+                        rs,
+                        &cred_addr,
+                        &cred_def,
+                        &inner,
+                        prepare_all || !known,
+                        seen,
+                    )
+                    .await?;
+                match got {
+                    Some(k) if known => inner = inner.with_key(k),
+                    _ => known = false,
+                }
+            }
+
+            // An unreadable source config is the acquire's to report.
+            let source_key = source_config_key(source, &self.cfg.root).ok();
+            let key =
+                match (&held, source_key) {
+                    (Some(a), _) => Some(a.key.clone()),
+                    (None, Some(sk)) if known => Some(
+                        crate::engine::credential_store::resolution_key(&addr_s, &sk, inner.keys()),
+                    ),
+                    (None, _) => None,
+                };
+            if !has_tools(source) {
+                break 'key key;
+            }
+            // `held` is `None` here unless `prepare_all`.
+            let stored = !prepare_all
+                && key.as_deref().is_some_and(|k| {
+                    self.credential_store()
+                        .get(k, SystemTime::now())
+                        .inspect(|hit| redact_plugin_logs(&hit.material))
+                        .is_some()
+                });
+            if !stored {
+                self.kept_fetch_sandbox(rs, addr, source)
+                    .await
+                    .map_err(|e| {
+                        e.context(AcquireFailed {
+                            addr: addr.clone(),
+                            source: source.label(),
+                            sign_in: false,
+                        })
+                    })?;
+            }
+            key
+        };
+        seen.insert(memo, key.clone());
+        Ok(key)
     }
 
     /// Walk the chain and acquire from the first applicable source.
@@ -1701,21 +1816,21 @@ impl Engine {
         // resolving or building a tool here could wait on the very lock the
         // target holds. No probe either, since the probe resolves the tools.
         let skip = if has_tools(source) {
-            source
-                .when
-                .as_ref()
-                .and_then(|w| w.unmet(&host_env))
-                .or_else(|| {
-                    let key = source_config_key(source, &self.cfg.root).ok()?;
+            let unmet = source.when.as_ref().and_then(|w| w.unmet(&host_env));
+            if unmet.is_none()
+                && source_config_key(source, &self.cfg.root).is_ok_and(|key| {
                     self.credential_cache
                         .kept_sandbox(&addr.format(), &key)
                         .is_none()
-                        .then(|| {
-                            "this engine kept no fetch sandbox for its tools, and a refresh never \
-                         builds one"
-                                .to_string()
-                        })
                 })
+            {
+                return Err(RefreshWithoutSandbox {
+                    addr: addr.clone(),
+                    source_label: source.label(),
+                }
+                .into());
+            }
+            unmet
         } else {
             match self.probe_source(rs, addr, source).await {
                 Ok(skip) => skip.map(|s| s.reason),
@@ -1747,11 +1862,11 @@ impl Engine {
             // Checked above; kept sandboxes are never removed before engine
             // exit, so this is only reachable if that ever changes. A refresh
             // still never builds one (D29).
-            Walked::NeedsSandbox { .. } => anyhow::bail!(
-                "credential {addr} expired while a target used it, and its source {label} \
-                 cannot be re-run here: this engine kept no fetch sandbox for its tools, and a \
-                 refresh never builds one"
-            ),
+            Walked::NeedsSandbox { .. } => Err(RefreshWithoutSandbox {
+                addr: addr.clone(),
+                source_label: label,
+            }
+            .into()),
         }
     }
 

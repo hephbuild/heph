@@ -11,6 +11,7 @@
 
 use crate::common::{self, Workspace};
 use anyhow::Context as _;
+use heph::engine::credential::RefreshWithoutSandbox;
 use heph::engine::{OutputMatcher, ResultOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -415,12 +416,24 @@ async fn a_refresh_runs_in_the_kept_sandbox_with_no_result_lock() -> anyhow::Res
     assert_eq!(lines(&c.built), 1, "the refresh built nothing");
 
     let fresh = ws.reopen()?;
-    let e = match refresh(&fresh).await {
-        Ok(v) => panic!("refreshed with no kept sandbox: {v}"),
+    assert_refused_without_sandbox(refresh(&fresh).await)?;
+    assert_eq!(lines(&c.ran), 2);
+    Ok(())
+}
+
+/// A refresh refused for want of a kept sandbox, as the typed error.
+fn assert_refused_without_sandbox(got: anyhow::Result<String>) -> anyhow::Result<()> {
+    let e = match got {
+        Ok(v) => anyhow::bail!("refreshed with no kept sandbox: {v}"),
         Err(e) => e,
     };
-    assert!(format!("{e:#}").contains("kept no fetch sandbox"), "{e:#}");
-    assert_eq!(lines(&c.ran), 2);
+    let refused = hcore::hmemoizer::find::<RefreshWithoutSandbox>(&e)
+        .with_context(|| format!("a typed RefreshWithoutSandbox: {e:?}"))?;
+    assert_eq!(refused.addr.format(), "//auth:t");
+    assert_eq!(
+        refused.source_label,
+        format!("exec({CLI} from //tools:cli)")
+    );
     Ok(())
 }
 
@@ -452,15 +465,122 @@ async fn a_forced_rebuild_of_the_tool_during_a_run_does_not_hang_and_refresh_kee
     Ok(())
 }
 
-/// D29: material from the disk store runs no command, and the pre-lock
-/// point still keeps a sandbox, so a lapse then refreshes there.
+/// Remove every disk store entry under `home`: the material lapsed, as it has
+/// when the socket refreshes (a refresh reads the store first, and an entry
+/// still usable would be its answer).
+fn lapse_store(home: &Path) -> anyhow::Result<()> {
+    for e in std::fs::read_dir(home.join("auth"))?.flatten() {
+        if e.path().extension().is_some_and(|x| x == "json") {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite `//tools:cli` so its build fails; it still counts its builds.
+fn break_tool(ws: &Workspace, c: &Counters) {
+    ws.write_build_file(
+        "tools",
+        &format!(
+            r#"target(name = "cli", driver = "bash", out = "{CLI}",
+       run = "echo x >> {built}; exit 1")
+"#,
+            built = c.built.display()
+        ),
+    );
+}
+
+/// D29: material from the disk store runs no command and, presented as
+/// anything but a helper, builds no tool: with the tool now failing to
+/// build, the consumer of stored material still runs, and no sandbox is
+/// kept. A lapse during the run then has nowhere to refresh, and is refused.
 #[tokio::test]
-async fn stored_material_prepares_the_kept_sandbox_without_running_the_command()
--> anyhow::Result<()> {
+async fn stored_material_builds_no_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let c = write_tool(&ws, false);
     write_credential(&ws, &tool_source(), r#"ttl = "1h","#);
     run_on(&ws.engine, "//app:a").await?;
+    assert_eq!((lines(&c.built), lines(&c.ran)), (1, 1));
+    break_tool(&ws, &c);
+    let engine = ws.reopen()?;
+    let before = kept_sandboxes(&ws.engine.home).len();
+    let got = run_on(&engine, "//app:a").await?;
+    assert!(got.starts_with("tool:"), "the stored material: {got}");
+    assert_eq!(lines(&c.ran), 1, "stored material ran the command");
+    assert_eq!(lines(&c.built), 1, "stored material built the tool");
+    assert_eq!(
+        kept_sandboxes(&ws.engine.home).len(),
+        before,
+        "the second engine kept a sandbox"
+    );
+    lapse_store(&engine.home)?;
+    assert_refused_without_sandbox(refresh(&engine).await)?;
+    assert_eq!(lines(&c.ran), 1, "the refused refresh ran the command");
+    Ok(())
+}
+
+/// The store lookup before the lock keys a credential as its acquire does,
+/// with the keys of its source's own credentials folded in: stored
+/// material of a source that names a credential still builds no tool.
+#[tokio::test]
+async fn stored_material_under_a_nested_credential_builds_no_tool() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let c = write_tool(&ws, false);
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "inner", driver = "auth.credential", ttl = "1h",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"i\"}}'"],
+                                 fields = {{"token": "token"}})],
+       present = {{"env": {{"INNER": "${{token}}"}}}})
+target(name = "t", driver = "auth.credential", ttl = "1h",
+       sources = [heph.auth.exec(["{CLI}"], fields = {{"t": "t"}}, tools = ["//tools:cli"],
+                                 credentials = ["//auth:inner"])],
+       present = {{"env": {{"T": "${{t}}"}}}})
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+    run_on(&ws.engine, "//app:a").await?;
+    assert_eq!((lines(&c.built), lines(&c.ran)), (1, 1));
+    break_tool(&ws, &c);
+    let engine = ws.reopen()?;
+    let got = run_on(&engine, "//app:a").await?;
+    assert!(got.starts_with("tool:"), "the stored material: {got}");
+    assert_eq!(lines(&c.ran), 1, "stored material ran the command");
+    assert_eq!(lines(&c.built), 1, "stored material built the tool");
+    Ok(())
+}
+
+/// D29: a helper is the presentation that refreshes mid-run, so stored
+/// material presented through one still has its tools built and its
+/// sandbox kept before the lock, and a lapse then refreshes there.
+#[tokio::test]
+async fn stored_material_presented_by_a_helper_prepares_the_kept_sandbox() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let c = write_tool(&ws, false);
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential", ttl = "1h",
+       sources = [heph.auth.exec(["{CLI}"], fields = {{"token": "t"}}, tools = ["//tools:cli"])],
+       present = {{"helper": "k8s.kubernetes",
+                  "files": {{"kubeconfig": "command: ${{helper:command}}"}},
+                  "env": {{"KUBECONFIG": "${{file:kubeconfig}}"}}}})
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["cat \"$KUBECONFIG\" > o.txt"])"#,
+    );
+    run_on(&ws.engine, "//app:a").await?;
+    assert_eq!((lines(&c.built), lines(&c.ran)), (1, 1));
     let engine = ws.reopen()?;
     let before = kept_sandboxes(&ws.engine.home).len();
     run_on(&engine, "//app:a").await?;
@@ -470,14 +590,24 @@ async fn stored_material_prepares_the_kept_sandbox_without_running_the_command()
         before + 1,
         "the second engine kept a sandbox of its own"
     );
-    // The entry lapsed, as it has when the socket refreshes: a refresh
-    // reads the store first, and an entry still usable would be its answer.
-    for e in std::fs::read_dir(engine.home.join("auth"))?.flatten() {
-        if e.path().extension().is_some_and(|x| x == "json") {
-            std::fs::remove_file(e.path())?;
-        }
-    }
-    refresh(&engine).await?;
+    lapse_store(&engine.home)?;
+    let m = tokio::time::timeout(
+        BOUND,
+        engine.refresh_credential_source(
+            &engine.new_state(),
+            &heph::htaddr::parse_addr("//auth:t")?,
+            0,
+            &heph::engine::credential::Chain::root(),
+        ),
+    )
+    .await
+    .context("the refresh hung")??;
+    assert!(
+        m.fields
+            .get("token")
+            .is_some_and(|t| t.starts_with("tool:")),
+        "{m:?}"
+    );
     assert_eq!(lines(&c.ran), 2, "the refresh ran in the kept sandbox");
     Ok(())
 }

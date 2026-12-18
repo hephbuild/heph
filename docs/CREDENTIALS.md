@@ -312,6 +312,13 @@ heph.auth.exec(["aws", "configure", "export-credentials", "--format", "process"]
   each file into one `bin/` directory; on a name two tools provide, the first
   in `tools` order wins. This happens before the consumer's result lock and
   outside the credential's own locks.
+- **Held or stored material builds nothing.** Before the lock, the tools are
+  built only when the fetch may run the command: this engine holds no usable
+  material and the store has none under the credential's key. A helper
+  presentation is the exception, since a helper refreshes during the run:
+  its source's tools, and those of every credential under it, are built
+  whatever is held. Material that lapses between that check and the lock is
+  fetched under the lock, building the tools there.
 - **`run[0]` resolves only inside the tools.** A bare name must match a file
   in `bin/` byte for byte, on every platform (no case folding, no
   normalization); a relative path with a `/` is refused, an absolute one must
@@ -343,6 +350,8 @@ heph.auth.exec(["aws", "configure", "export-credentials", "--format", "process"]
   `<home>/auth/fetch/<pid>/<credential>-<n>` (owner-only), holding the stage
   entries it links: a refresh from inside a run (the helper callback) runs
   the command there and resolves no tool, so it never waits on a result lock.
+  An engine that kept none refuses the refresh (`RefreshWithoutSandbox`)
+  rather than build one.
   The engine removes it when it exits; the next engine to start removes any
   a crashed one left behind. `heph tool gc` skips the stage entries it holds.
 - **`login` builds the tools first** and runs its argv the same way: argv[0]

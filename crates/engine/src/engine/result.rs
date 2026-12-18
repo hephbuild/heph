@@ -5893,8 +5893,10 @@ impl Engine {
         drop(read);
         // Before the write lock (D19): a credential whose winning source runs
         // from tools builds and stages them here, on the edges target →
-        // credential → tool, so the fetch under the lock — and a refresh
-        // during the run — resolves and builds nothing.
+        // credential → tool, when the fetch under the lock may run its
+        // command (nothing usable held or stored) or a helper may refresh it
+        // during the run, which builds nothing. Stored material skips the
+        // build; if it lapses before the lock, the fetch builds there.
         self.prepare_credential_sandboxes(&rs, addr, &def.target.inputs)
             .await
             .stage(Boundary::Credentials, addr)?;
