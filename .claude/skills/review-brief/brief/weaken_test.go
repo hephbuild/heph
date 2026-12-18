@@ -77,6 +77,22 @@ func Test_renamed_test_is_not_reported(t *testing.T) {
 	}
 }
 
+func Test_weakened_test_copied_into_several_files_has_one_id(t *testing.T) {
+	// keeps moves out of src/lib.rs into three files at once, each copy with one assertion
+	// fewer: whichever copy is its successor names the weakening, so the pick must not
+	// follow a map's iteration order.
+	copied := "#[test]\nfn keeps() {\n    assert_eq!(super::f(), 1);\n}\n"
+	after := strings.Replace(testsBase, "    #[test]\n    fn keeps() {\n        assert_eq!(f(), 1);\n        assert!(f() > 0);\n    }\n\n", "", 1)
+	_, st := oneLayer(t, map[string]string{"src/lib.rs": testsBase},
+		map[string]string{"src/lib.rs": after, "src/c.rs": copied, "src/a.rs": copied, "src/b.rs": copied})
+	for i := range 50 {
+		ws := st.Weakenings(st.Layers[0])
+		if len(ws) != 1 || ws[0].ID != "lost-assertions:src/a.rs:keeps" {
+			t.Fatalf("run %d: weakenings %+v, want one lost-assertions on the first copy in path order", i, ws)
+		}
+	}
+}
+
 func Test_lost_assertions_reported(t *testing.T) {
 	after := strings.Replace(testsBase, "        assert!(f() > 0);\n", "", 1)
 	ws := weakeningsFor(t, map[string]string{"src/lib.rs": after})

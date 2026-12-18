@@ -59,10 +59,28 @@ func (st *Stack) Weakenings(d *LayerData) []Weakening {
 	// Tests a file gained: where a moved or renamed test went.
 	gainedByName := map[string]TestFn{}
 	gainedByBody := map[string]TestFn{}
-	for k, t := range head {
+	// Visit head in path order, and keep the first gained test per name and per body: several
+	// files can gain a test of the same name (a test copied into three plugins), and a map's
+	// iteration order would pick a different successor, so a different weakening id, each run.
+	headKeys := make([]testKey, 0, len(head))
+	for k := range head {
+		headKeys = append(headKeys, k)
+	}
+	sort.Slice(headKeys, func(i, j int) bool {
+		if headKeys[i].path != headKeys[j].path {
+			return headKeys[i].path < headKeys[j].path
+		}
+		return headKeys[i].name < headKeys[j].name
+	})
+	for _, k := range headKeys {
+		t := head[k]
 		if _, ok := base[testKey{oldPathOf[k.path], k.name}]; !ok {
-			gainedByName[k.name] = t
-			gainedByBody[t.BodyHash] = t
+			if _, seen := gainedByName[k.name]; !seen {
+				gainedByName[k.name] = t
+			}
+			if _, seen := gainedByBody[t.BodyHash]; !seen {
+				gainedByBody[t.BodyHash] = t
+			}
 		}
 	}
 	// counterpart is the test at head that a base test became.
