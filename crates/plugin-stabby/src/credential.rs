@@ -372,6 +372,19 @@ struct HostSourceContext {
     calls: tokio::sync::mpsc::UnboundedSender<CtxCall>,
 }
 
+// The guest SDK marks the handle it receives (`HostCtx` in
+// `crates/plugin-sdk/src/credential.rs`) `Send` and `Sync` with `unsafe impl`s,
+// because the type behind the ABI-stable pointer is invisible from the guest's
+// side of the seam. Those impls are sound only while this type is `Send +
+// Sync`, so it is asserted here, where the compiler can see its fields: a field
+// that is not makes this a compile error rather than a data race in a plugin.
+// `wrap`'s `dynify` into a `+ Send + Sync` pointer requires it today too; this
+// holds whatever the pointer type or the constructor becomes.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<HostSourceContext>();
+};
+
 impl HostSourceContext {
     fn wrap(
         root: PathBuf,
