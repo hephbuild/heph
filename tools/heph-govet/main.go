@@ -18,7 +18,7 @@
 //	HEPH_GOVET_GOLANGCI_CONFIG=/ws/m/.golangci.yml heph-govet \
 //	    [-heph-root=/ws] [-heph-variant=plain|test|xtest] \
 //	    [-heph-goos=linux] [-heph-goarch=amd64] [-heph-cgo-enabled=0|1] \
-//	    [-heph-goexperiment=…] [-heph-run-go=go1.24.3] \
+//	    [-heph-goexperiment=…] [-heph-run-go=go1.24.3] [-heph-module-dir=/ws/m] \
 //	    [-heph-goroot=/sb/go -heph-gomod=/ws/m/go.mod -heph-gotmp=/sb/tmp] \
 //	    [-json] <unitchecker.cfg>
 //
@@ -75,8 +75,9 @@ type hephOptions struct {
 	goexperiment string // -heph-goexperiment
 	runGo        string // -heph-run-go: go.mod's `toolchain` (e.g. go1.24.3); `run.go` over the cfg's GoVersion
 	factsOnly    bool   // -heph-facts-only=1: write facts, no report, no config (D12, facts.go)
+	moduleDir    string // -heph-module-dir: the module root, the working directory (staging.go's enterModule)
 	goroot       string // -heph-goroot: the staged Go toolchain (D15, staging.go)
-	gomod        string // -heph-gomod: the module's staged go.mod; the working directory is its directory
+	gomod        string // -heph-gomod: the module's staged go.mod; its directory is -heph-module-dir's
 	gotmp        string // -heph-gotmp: a sandbox directory for the toolchain's caches
 }
 
@@ -128,6 +129,11 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 				return opts, nil, fmt.Errorf("-heph-run-go is empty: give go.mod's toolchain (go1.24.3) or leave the flag out")
 			}
 			opts.runGo = value
+		case "heph-module-dir":
+			if value == "" {
+				return opts, nil, fmt.Errorf("-heph-module-dir is empty: give the module root or leave the flag out")
+			}
+			opts.moduleDir = value
 		case "heph-goroot":
 			opts.goroot = value
 		case "heph-gomod":
@@ -143,6 +149,10 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 	}
 	if err := opts.absPaths(); err != nil {
 		return opts, nil, err
+	}
+	if opts.moduleDir != "" && opts.gomod != "" && filepath.Dir(opts.gomod) != opts.moduleDir {
+		return opts, nil, fmt.Errorf("-heph-gomod=%s is not in -heph-module-dir=%s: both name the module root",
+			opts.gomod, opts.moduleDir)
 	}
 	return opts, rest, nil
 }
@@ -284,7 +294,7 @@ func main() {
 	if err := cfgLog.check(false); err != nil {
 		fatal(err.Error())
 	}
-	if err := enterModule(opts, os.Getenv(configEnvVar)); err != nil {
+	if err := enterModule(opts); err != nil {
 		fatal(err.Error())
 	}
 	p, err := newPlan(lc, unit, opts)

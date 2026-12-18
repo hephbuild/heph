@@ -200,6 +200,9 @@ pub(crate) struct ProviderInner {
     /// once total, not 200 times.
     import_closure_cache:
         Memoizer<ImportClosureKey, Result<Arc<ImportClosure>, Arc<anyhow::Error>>>,
+    /// Cache: what each module's golangci config makes its analyze targets
+    /// stage, one read per request and file version (see `lint_staging`).
+    lint_staging_cache: lint_staging::StagingCache,
     /// Cache: parsed `go.mod` per `module_root`. `collect_libs_inner` is invoked
     /// per `LibsKey` (≥ K×N for K target variants × N root pkgs in module), so
     /// the same `go.mod` is otherwise read+parsed hundreds of times per build.
@@ -467,7 +470,11 @@ impl Provider {
                 pkg_cache: Memoizer::with_tag_task("pkg_cache", runtime.clone()),
                 pkg_addrs_cache: Memoizer::with_tag_task("pkg_addrs_cache", runtime.clone()),
                 libs_cache: Memoizer::with_tag_task("libs_cache", runtime.clone()),
-                import_closure_cache: Memoizer::with_tag_task("import_closure_cache", runtime),
+                import_closure_cache: Memoizer::with_tag_task(
+                    "import_closure_cache",
+                    runtime.clone(),
+                ),
+                lint_staging_cache: lint_staging::StagingCache::new(runtime),
                 go_mod_cache: RwLock::new(HashMap::new()),
             }),
         })
@@ -3007,20 +3014,26 @@ impl ProviderInner {
                 // What the config makes the target stage: the toolchain and
                 // go.mod (D15), and the files it names (D18).
                 let staging = self
-                    .lint_staging(&module_root, config_addr.as_ref())
+                    .lint_staging(&req.request_id, &module_root, config_addr.as_ref())
+                    .await
                     .map_err(GetError::Other)?;
                 let named_files: Vec<Addr> = staging
                     .named_files
                     .iter()
                     .map(|f| pluginfs::file_addr(f))
                     .collect();
+                // heph-govet's working directory, for every unit: the module
+                // root, workspace-relative.
+                let module_dir = module_root
+                    .strip_prefix(&self.workspace_root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let toolchain = staging.toolchain.then(|| {
-                    let rel = module_root
-                        .join("go.mod")
-                        .strip_prefix(&self.workspace_root)
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| "go.mod".to_string());
-                    (self.go_version.as_str(), pluginfs::file_addr(&rel))
+                    let rel = Path::new(&module_dir).join("go.mod");
+                    (
+                        self.go_version.as_str(),
+                        pluginfs::file_addr(&rel.to_string_lossy()),
+                    )
                 });
 
                 let spec = crate::plugingo::driver_lint::build_lint_spec(
@@ -3028,6 +3041,7 @@ impl ProviderInner {
                         addr: addr.clone(),
                         import_path: &unit_import_path,
                         module_path,
+                        module_dir: &module_dir,
                         variant,
                         factors: &factors,
                         go_version: &lint_go_version,
@@ -4158,25 +4172,30 @@ impl ProviderInner {
     }
 
     /// What the module's golangci config makes its analyze targets stage
-    /// (D15, D18; see [`lint_staging`]). Read on every call, not memoized:
-    /// the read is small, and a config edit must reach the next spec.
-    fn lint_staging(
+    /// (D15, D18; see [`lint_staging`]): read once per request and file
+    /// version for all of the module's analyze targets, off the reactor
+    /// ([`lint_staging::StagingCache`]). A config edit reaches the next spec.
+    async fn lint_staging(
         &self,
+        request_id: &str,
         module_root: &Path,
         config_addr: Option<&Addr>,
-    ) -> anyhow::Result<lint_staging::LintStaging> {
+    ) -> anyhow::Result<Arc<lint_staging::LintStaging>> {
         let Some(config_addr) = config_addr else {
-            return Ok(lint_staging::LintStaging::default());
+            return Ok(Arc::default());
         };
         let rel = config_addr
             .args
             .get("f")
             .with_context(|| format!("config addr {} names no file", config_addr.format()))?;
-        let config = self.workspace_root.join(rel);
-        let (ws, root) = (self.workspace_root.clone(), module_root.to_path_buf());
-        hproc::process_supervisor::block_or_inline(move || {
-            lint_staging::lint_staging(&ws, &root, &config)
-        })
+        self.lint_staging_cache
+            .get(
+                request_id,
+                &self.workspace_root,
+                module_root,
+                self.workspace_root.join(rel),
+            )
+            .await
     }
 
     /// Build the cache key for `collect_*_libs`. Imports are sorted+deduped so
@@ -7020,6 +7039,57 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "the fixer declares every unit's files"
         );
         assert_eq!(src_basenames(&resp.target_spec), out);
+    }
+
+    /// A module's config is read once per request for all of its analyze
+    /// targets, concurrent lookups included; an edit mid-request is read
+    /// again, and so is the config in the next request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lint_staging_reads_the_config_once_per_request() {
+        require_go!();
+        let sandbox = copy_fixture("with_test_cycle");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let ctoken = StdCancellationToken::new();
+        let get = |pkg: &'static str, name: &'static str, request: &'static str| {
+            let mut req = make_get_req(make_addr(pkg, name), sandbox.path());
+            req.request_id = request.to_string();
+            let (p, ctoken) = (&p, &ctoken);
+            async move {
+                p.get(req, ctoken)
+                    .await
+                    .unwrap_or_else(|e| panic!("{pkg}:{name}: {e:?}"))
+            }
+        };
+        let reads = || {
+            p.inner
+                .lint_staging_cache
+                .reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        futures::future::join_all([
+            get("pkgb", "_lint-analyze", "r1"),
+            get("pkgb", "_lint-analyze-test", "r1"),
+            get("pkgb", "_lint-analyze-xtest", "r1"),
+            get("pkga", "_lint-analyze", "r1"),
+        ])
+        .await;
+        get("pkgb", "_lint-analyze", "r1").await;
+        assert_eq!(reads(), 1, "one read for the module's analyze targets");
+
+        std::fs::write(
+            sandbox.path().join(".golangci.yml"),
+            "linters:\n  default: standard\n# edited\n",
+        )
+        .unwrap();
+        get("pkgb", "_lint-analyze", "r1").await;
+        get("pkga", "_lint-analyze", "r1").await;
+        assert_eq!(reads(), 2, "an edit mid-request is read again, once");
+
+        get("pkgb", "_lint-analyze", "r2").await;
+        get("pkga", "_lint-analyze", "r2").await;
+        assert_eq!(reads(), 3, "the next request reads it again, once");
     }
 
     /// The test unit lints the package with its in-package tests, against the

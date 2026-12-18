@@ -9,7 +9,9 @@ package main
 // gomodguard and gomodguard_v2 read go.mod (and run `go env -json`), and
 // gomoddirectives runs `go list -m -json`. heph stages the workspace's Go and
 // the module's go.mod into the analyze target when its config names one of
-// them, and passes them as -heph-goroot, -heph-gomod and -heph-gotmp.
+// them, and passes them as -heph-goroot, -heph-gomod and -heph-gotmp; every
+// analyze target also gets the module root as -heph-module-dir, which
+// heph-govet makes its working directory.
 // heph-govet then pins the environment that `go` runs in, so the subprocesses
 // those linters start read nothing but the staged go.mod (D34), and refuses
 // to run one of them without the staging (D15's guard: the provider's config
@@ -36,7 +38,8 @@ import (
 )
 
 // toolchainLinters read the Go toolchain or go.mod (D15). The heph provider's
-// trigger list (plugin-go's lint_staging.rs) is the same set.
+// trigger list (plugin-go's lint_staging.rs) matches each of them, which its
+// every_heph_govet_toolchain_linter_is_a_trigger test reads from this file.
 var toolchainLinters = []string{"depguard", "gocritic", "gomoddirectives", "gomodguard", "gomodguard_v2", "revive"}
 
 // pinToolchainEnv is D15's environment for the staged toolchain: `go` is the
@@ -118,22 +121,18 @@ func serveRuleguardDSL(gopath string) error {
 // enterModule makes the module root the working directory, as golangci-lint
 // runs at the module root: gomodguard reads ./go.mod, gomoddirectives runs
 // `go list -m` there, and ruleguard globs, goheader's template-path and
-// gomodguard_v2's local replaces are relative to it. The root is the staged
-// go.mod's directory, or without D15's staging the config's: heph reads a
-// module's `.golangci.yml` at its root, and goheader is no D15 trigger, so a
-// goheader-only config still needs it (heph runs heph-govet in the package's
-// directory). With neither, no path in the config is relative to anything.
-func enterModule(opts hephOptions, configPath string) error {
+// gomodguard_v2's local replaces are relative to it. heph passes the root as
+// -heph-module-dir to every analyze target, whatever its config enables, so
+// the working directory never depends on D15's trigger list; heph runs
+// heph-govet in the package's directory. Without it (an older driver), the
+// staged go.mod's directory; with neither, heph-govet stays where it was run.
+func enterModule(opts hephOptions) error {
 	var dir, from string
 	switch {
+	case opts.moduleDir != "":
+		dir, from = opts.moduleDir, "-heph-module-dir"
 	case opts.gomod != "":
 		dir, from = filepath.Dir(opts.gomod), "-heph-gomod"
-	case configPath != "":
-		abs, err := filepath.Abs(configPath)
-		if err != nil {
-			return fmt.Errorf("make %s absolute: %w", configPath, err)
-		}
-		dir, from = filepath.Dir(abs), configEnvVar
 	default:
 		return nil
 	}
@@ -147,11 +146,15 @@ func enterModule(opts hephOptions, configPath string) error {
 	return os.Setenv("PWD", dir)
 }
 
-// absPaths makes the path flags absolute, before enterModule changes the
-// working directory under them.
+// absPaths makes the path flags absolute and clean, before enterModule
+// changes the working directory under them.
 func (o *hephOptions) absPaths() error {
-	for _, p := range []*string{&o.root, &o.goroot, &o.gomod, &o.gotmp} {
-		if *p == "" || filepath.IsAbs(*p) {
+	for _, p := range []*string{&o.root, &o.moduleDir, &o.goroot, &o.gomod, &o.gotmp} {
+		if *p == "" {
+			continue
+		}
+		if filepath.IsAbs(*p) {
+			*p = filepath.Clean(*p)
 			continue
 		}
 		abs, err := filepath.Abs(*p)

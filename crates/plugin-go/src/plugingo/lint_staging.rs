@@ -20,12 +20,17 @@
 //! 2 when a trigger linter runs without the toolchain staged, so a miss here
 //! fails loudly instead of linting wrong.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context as _;
+use hcore::hmemoizer::{Memoizer, unwrap_arc_err};
 
 /// Linters that need the toolchain and go.mod (D15 and the layer-3
-/// additions). `gomodguard` also matches `gomodguard_v2`.
+/// additions). `gomodguard` also matches `gomodguard_v2`. Every name in
+/// heph-govet's `toolchainLinters` must match one
+/// (`every_heph_govet_toolchain_linter_is_a_trigger`).
 const TOOLCHAIN_TRIGGERS: &[&str] = &[
     "gocritic",
     "depguard",
@@ -146,6 +151,102 @@ pub(crate) fn lint_staging(
     staging.named_files.sort();
     staging.named_files.dedup();
     Ok(staging)
+}
+
+/// A file's size and modification time: what tells a cached read of it from
+/// a stale one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        })
+    }
+}
+
+/// What a [`StagingCache`] entry was read from: the request, the config and
+/// its stamp, and go.mod's (gomodguard_v2's replaces are read from it).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StagingKey {
+    request_id: String,
+    config: PathBuf,
+    config_stamp: FileStamp,
+    go_mod_stamp: Option<FileStamp>,
+}
+
+/// [`lint_staging`] memoized per module: one read and parse per request,
+/// config and go.mod version, however many analyze targets the module has.
+/// The files' stamps are part of the key, so an edit mid-request is read
+/// again. Both the stat and the read run on the blocking pool.
+pub(crate) struct StagingCache {
+    memo: Memoizer<StagingKey, Result<Arc<LintStaging>, Arc<anyhow::Error>>>,
+    /// The key each config was last read under. A new key (the next request,
+    /// or an edit) evicts the entry it replaces, so the cache holds about one
+    /// entry per module instead of one per request.
+    last: parking_lot::Mutex<HashMap<PathBuf, StagingKey>>,
+    /// How many times a config was read.
+    #[cfg(test)]
+    pub(crate) reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StagingCache {
+    pub(crate) fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            memo: Memoizer::with_tag_task("lint_staging_cache", runtime),
+            last: parking_lot::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            reads: Arc::default(),
+        }
+    }
+
+    /// [`lint_staging`] for the config at `config` (absolute), read at most
+    /// once per `request_id` and file version.
+    pub(crate) async fn get(
+        &self,
+        request_id: &str,
+        workspace_root: &Path,
+        module_root: &Path,
+        config: PathBuf,
+    ) -> anyhow::Result<Arc<LintStaging>> {
+        let go_mod = module_root.join("go.mod");
+        let (config, config_stamp, go_mod_stamp) =
+            hcore::blocking::run(move || -> anyhow::Result<_> {
+                let stamp = FileStamp::of(&config)
+                    .with_context(|| format!("reading {}", config.display()))?;
+                Ok((config, stamp, FileStamp::of(&go_mod).ok()))
+            })
+            .await?;
+        let key = StagingKey {
+            request_id: request_id.to_string(),
+            config: config.clone(),
+            config_stamp,
+            go_mod_stamp,
+        };
+        let replaced = self.last.lock().insert(config.clone(), key.clone());
+        if let Some(old) = replaced.filter(|old| *old != key) {
+            self.memo.evict_if(&old, |_| true);
+        }
+        let (ws, root) = (workspace_root.to_path_buf(), module_root.to_path_buf());
+        #[cfg(test)]
+        let reads = Arc::clone(&self.reads);
+        self.memo
+            .once(key, move || async move {
+                #[cfg(test)]
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                hcore::blocking::run(move || lint_staging(&ws, &root, &config))
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .map_err(unwrap_arc_err)
+    }
 }
 
 /// A config-named path's resolution, and its refusal when it leaves the
@@ -316,6 +417,42 @@ mod tests {
             "version: \"2\"\nlinters:\n  default: allx\n",
         ] {
             assert!(!needs_toolchain(cfg), "{cfg:?} enables no trigger linter");
+        }
+    }
+
+    /// heph-govet's `toolchainLinters` (the linters it refuses to run without
+    /// the staged toolchain) each make the provider stage it, so a linter
+    /// added there and not to `TOOLCHAIN_TRIGGERS` fails here, not as an exit
+    /// 2 in a user's build.
+    #[test]
+    fn every_heph_govet_toolchain_linter_is_a_trigger() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/heph-govet/staging.go");
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let decl = "var toolchainLinters = []string{";
+        let start = src
+            .find(decl)
+            .unwrap_or_else(|| panic!("{} declares no `{decl}`", path.display()))
+            + decl.len();
+        let body = src
+            .get(start..)
+            .and_then(|rest| rest.split_once('}'))
+            .map(|(body, _)| body)
+            .expect("toolchainLinters is not closed");
+        let names: Vec<&str> = body
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| {
+                n.strip_prefix('"')
+                    .and_then(|n| n.strip_suffix('"'))
+                    .unwrap_or_else(|| panic!("not a string literal: {n:?}"))
+            })
+            .collect();
+        assert!(!names.is_empty(), "toolchainLinters is empty");
+        for name in names {
+            let cfg = format!("version: \"2\"\nlinters:\n  default: none\n  enable: [{name}]\n");
+            assert!(needs_toolchain(&cfg), "heph-govet's `{name}` is no trigger");
         }
     }
 

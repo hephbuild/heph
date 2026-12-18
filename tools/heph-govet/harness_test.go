@@ -245,6 +245,10 @@ func lintUnitIn(t *testing.T, root string, u unit) unitResult {
 		t.Fatal(err)
 	}
 	args := append([]string{"-heph-root=" + root}, u.args...)
+	// The module root, which the go.lint driver passes to every analyze target.
+	if !slices.ContainsFunc(u.args, func(a string) bool { return strings.HasPrefix(a, "-heph-module-dir=") }) {
+		args = append(args, "-heph-module-dir="+root)
+	}
 	if !u.bare && !slices.ContainsFunc(u.args, func(a string) bool { return strings.HasPrefix(a, "-heph-goroot=") }) {
 		args = append(args, stagedArgs(t, root, u.module)...)
 	}
