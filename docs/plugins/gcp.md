@@ -628,7 +628,8 @@ the kernel picks, and presents `GOOGLE_APPLICATION_CREDENTIALS`, naming a
 "http://127.0.0.1:<port>/token"}`. A library refreshes it by POSTing
 `grant_type=refresh_token&refresh_token=<secret>` to the endpoint, which
 answers the access token and its remaining life. The `<secret>` is minted for
-this run's listener; a request without it gets a 401. The endpoint answers
+this run's listener; a request without it gets a 401, judged before heph
+fetches the token, so it makes the run refresh nothing. The endpoint answers
 `POST /token` and nothing else: every other path is a 404. A client that only
 knows the GCE metadata server (`GCE_METADATA_HOST`) is not supported.
 
@@ -682,7 +683,9 @@ document, a `0600` file. A local process that cannot read that file cannot
 get the token from the endpoint. What can read it: the target, and anything
 it runs or hands the document to; and, since the file is the user's, another
 process of the same user. The helper socket checks the caller's uid; a TCP
-port cannot, so the secret is the whole check. Any local process can still
+port cannot, so the secret is the whole check. It is checked before heph
+fetches the token: a request without the secret never starts a refresh of
+the credential, and is answered at once. Any local process can still
 hold the listener's 32 connections to deny the run its token. The host
 refuses a request whose `Host` is not `127.0.0.1:<port>`, so a web page that
 rebinds its own name to 127.0.0.1 is refused too. The port is closed when

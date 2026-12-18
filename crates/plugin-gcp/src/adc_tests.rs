@@ -41,9 +41,45 @@ fn granted() -> ServeRequest {
     token_post(&format!("grant_type=refresh_token&refresh_token={SECRET}"))
 }
 
+/// The answer to `req`, checked against `admit`'s judgement of it without
+/// material (as the host asks it, before fetching any): a refusal is the
+/// very answer `serve` gives, and only a request answered from the material
+/// (the token, or why there is none) is admitted.
 fn ask(req: &ServeRequest) -> (u16, String) {
     let r = answer(req, NOW);
+    let judged = GcpAdc
+        .admit(&ServeRequest {
+            material: None,
+            material_error: None,
+            ..req.clone()
+        })
+        .expect("admit");
+    match &judged {
+        Admission::Refuse(refusal) => assert_eq!(refusal, &r, "admit and serve disagree"),
+        Admission::Admit => assert!(
+            [200, 503].contains(&r.status),
+            "admitted a request answered {}",
+            r.status
+        ),
+    }
     (r.status, String::from_utf8(r.body).expect("utf-8"))
+}
+
+/// The one request answered from the material is admitted with no material
+/// at hand; a guessed secret is refused before any is fetched.
+#[test]
+fn admit_judges_the_secret_before_any_material() {
+    let mut req = granted();
+    req.material = None;
+    assert_eq!(GcpAdc.admit(&req).expect("admit"), Admission::Admit);
+    let guess = ServeRequest {
+        material: None,
+        ..token_post("grant_type=refresh_token&refresh_token=guess")
+    };
+    let Admission::Refuse(r) = GcpAdc.admit(&guess).expect("admit") else {
+        panic!("a guessed secret was admitted");
+    };
+    assert_eq!(r.status, 401);
 }
 
 fn doc(body: &str) -> serde_json::Value {

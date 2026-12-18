@@ -4818,6 +4818,14 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
 }
 
 impl crate::engine::credential_listener::ListenerHost for EngineHelperHost {
+    fn admit(
+        &self,
+        component: &str,
+        req: &hplugin::credential::ServeRequest,
+    ) -> anyhow::Result<hplugin::credential::Admission> {
+        self.engine()?.presenter(component)?.admit(req)
+    }
+
     fn serve(
         &self,
         component: &str,

@@ -469,9 +469,12 @@ pub fn helper_union<'a>(
 /// no peer: any local process may connect while the run lasts. What the host
 /// does check, for every presenter: a request's `Host` is exactly the bound
 /// address (a web page that rebinds its own name to 127.0.0.1 is refused),
-/// and nothing is answered once the run has ended. A presenter that needs a
-/// caller to prove it was handed the presentation compares the
-/// [`ListenerHandle::secret`] it rendered with what a request carries.
+/// and nothing is answered once the run has ended. Every request then goes to
+/// the presenter's [`admit`](CredentialPresenter::admit) before any material
+/// is fetched for it, and only an admitted one to
+/// [`serve`](CredentialPresenter::serve): a presenter that needs a caller to
+/// prove it was handed the presentation compares the
+/// [`ListenerHandle::secret`] it rendered with what a request carries there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerDecl {
     /// Request headers handed to `serve`, by name, compared with ASCII case
@@ -797,7 +800,9 @@ pub struct ServeRequest {
     #[serde(default)]
     pub secret: String,
     /// The current material, refreshed from the chain when it had lapsed;
-    /// `None` when that failed, with the reason in `material_error`.
+    /// `None` when that failed, with the reason in `material_error`. Always
+    /// `None` in [`admit`](CredentialPresenter::admit), which runs before
+    /// any is fetched.
     #[serde(default)]
     pub material: Option<Material>,
     /// Why there is no material: for the response, so the calling tool can
@@ -838,6 +843,20 @@ pub struct ServeResponse {
     pub body: Vec<u8>,
 }
 
+/// A presenter's judgement of one listener request, before the host fetches
+/// any material for it ([`CredentialPresenter::admit`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Admission {
+    /// The request may have the material: the host fetches it (refreshing
+    /// it when it has lapsed) and hands the request to
+    /// [`serve`](CredentialPresenter::serve).
+    Admit,
+    /// The request is refused with this answer. The host writes it back and
+    /// fetches nothing: no refresh starts for it.
+    Refuse(ServeResponse),
+}
+
 /// A presenter: one wire format, rendered from material.
 pub trait CredentialPresenter: Send + Sync {
     /// The local name; the component is `<plugin>.<local>`.
@@ -869,8 +888,33 @@ pub trait CredentialPresenter: Send + Sync {
     fn respond(&self, _req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("presenter `{}` answers no helper request", self.name())
     }
+    /// Judge one request to the presentation's HTTP listener
+    /// ([`PresenterDecl::listener`]) before any material is fetched for it:
+    /// whether the caller may have it at all (it carries the
+    /// [`secret`](ServeRequest::secret) the presentation rendered, say). The
+    /// request is the one [`serve`](Self::serve) would be handed, the body
+    /// included when declared, but `material` and `material_error` are always
+    /// `None`. Pure: the host writes a refusal back itself.
+    ///
+    /// The host fetches the material, which may run the credential's source
+    /// to refresh it, only for a request this admits, so a local process that
+    /// cannot prove it was handed the presentation starts no refresh and
+    /// holds none of the listener's connection slots while one runs.
+    ///
+    /// The default refuses every request, with an error the host answers as
+    /// a 500: a presenter that declares a listener says what it admits. One
+    /// whose protocol carries nothing to check returns
+    /// [`Admission::Admit`] itself, and so says in its code that any local
+    /// process may make the run refresh.
+    fn admit(&self, _req: &ServeRequest) -> anyhow::Result<Admission> {
+        anyhow::bail!(
+            "presenter `{}` admits no listener request: it does not implement `admit`",
+            self.name()
+        )
+    }
     /// Answer one request to the presentation's HTTP listener
-    /// ([`PresenterDecl::listener`]). Pure: the host writes the response.
+    /// ([`PresenterDecl::listener`]) that [`admit`](Self::admit) admitted,
+    /// with the current material. Pure: the host writes the response.
     ///
     /// An answer must never carry anything that selects content (a project,
     /// a region, an account to work in): those are the consumer's hashed
@@ -2337,5 +2381,48 @@ mod tests {
             );
         }
         assert!(format!("{serve:?}").contains("/token"));
+    }
+
+    /// A presenter that does not say what its listener admits admits
+    /// nothing: the default fails, so the host fetches no material for the
+    /// request. And the judgement's wire shape, which a cdylib's JSON
+    /// carries.
+    #[test]
+    fn admit_refuses_by_default_and_keeps_its_wire_shape() {
+        let req = ServeRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            query: None,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret: "s".to_string(),
+            material: None,
+            material_error: None,
+            config: serde_json::Value::Null,
+        };
+        let e = err_text(Panics.admit(&req));
+        assert!(
+            e.contains("presenter `panics` admits no listener request"),
+            "{e}"
+        );
+
+        assert_eq!(
+            serde_json::to_string(&Admission::Admit).expect("json"),
+            r#""admit""#
+        );
+        let refuse = Admission::Refuse(ServeResponse {
+            status: 401,
+            headers: vec![("a".to_string(), "b".to_string())],
+            body: b"no".to_vec(),
+        });
+        let json = serde_json::to_string(&refuse).expect("json");
+        assert_eq!(
+            json,
+            r#"{"refuse":{"status":401,"headers":[["a","b"]],"body":[110,111]}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Admission>(&json).expect("decode"),
+            refuse
+        );
     }
 }

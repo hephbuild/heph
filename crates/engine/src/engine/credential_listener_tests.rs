@@ -22,6 +22,10 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 struct Fixture;
 
 impl ListenerHost for Fixture {
+    fn admit(&self, _: &str, _: &ServeRequest) -> anyhow::Result<Admission> {
+        Ok(Admission::Admit)
+    }
+
     fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         match req.path.as_str() {
             "/fail" => anyhow::bail!("the fixture refuses"),
@@ -346,6 +350,198 @@ async fn listener_serves_refreshed_material_refreshed_once() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one refresh for all");
 }
 
+/// Admits a request whose `x-wanted` is the listener's secret and refuses
+/// any other with a 401, as a presenter checking its secret does; a path of
+/// `/admit-fails` fails to judge. Answers an admitted one as [`Fixture`]
+/// does. Counts its calls of each method.
+#[derive(Default)]
+struct GateFixture {
+    admits: AtomicUsize,
+    serves: AtomicUsize,
+}
+
+impl ListenerHost for GateFixture {
+    fn admit(&self, _: &str, req: &ServeRequest) -> anyhow::Result<Admission> {
+        self.admits.fetch_add(1, Ordering::SeqCst);
+        if req.material.is_some() || req.material_error.is_some() {
+            anyhow::bail!("admit was handed material");
+        }
+        if req.path == "/admit-fails" {
+            anyhow::bail!("the fixture cannot judge");
+        }
+        if req.headers.get("x-wanted") == Some(&req.secret) {
+            return Ok(Admission::Admit);
+        }
+        Ok(Admission::Refuse(ServeResponse {
+            status: 401,
+            headers: vec![("x-refused".to_string(), "1".to_string())],
+            body: b"not yours".to_vec(),
+        }))
+    }
+
+    fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+        self.serves.fetch_add(1, Ordering::SeqCst);
+        Fixture.serve(component, req)
+    }
+}
+
+fn bind_gate(live: Arc<LiveCredential>) -> (CredentialListener, Arc<GateFixture>) {
+    let fixture = Arc::new(GateFixture::default());
+    let listener = CredentialListener::bind(
+        new_listener(live),
+        Arc::clone(&fixture) as Arc<dyn ListenerHost>,
+    )
+    .expect("bind");
+    (listener, fixture)
+}
+
+/// A GET of `path` to `address` carrying `x-wanted: wanted`.
+fn get_with(path: &str, address: &str, wanted: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nX-Wanted: {wanted}\r\n\r\n")
+}
+
+/// A request the presenter does not admit is answered with its refusal at
+/// once, and the run's lapsed material is not refreshed for it: the source
+/// (one that would never finish) is never started, and `serve` never
+/// called. An `admit` that fails is a 500 naming the presenter, also
+/// fetching nothing.
+#[tokio::test]
+async fn an_unadmitted_request_starts_no_refresh() {
+    let calls = Arc::default();
+    let (listener, gate) = bind_gate(live_with(lapsed(), parked(&calls)));
+    let address = listener.address();
+    for request in [
+        get("/token", &address),
+        get_with("/token", &address, "a-guess"),
+    ] {
+        let answer = tokio::time::timeout(Duration::from_secs(10), raw(&address, &request))
+            .await
+            .expect("a refused request waited on the refresh");
+        assert_eq!(status(&answer), 401, "{answer}");
+        assert!(answer.contains("x-refused: 1"), "{answer}");
+        assert!(answer.ends_with("not yours"), "{answer}");
+    }
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        raw(&address, &get("/admit-fails", &address)),
+    )
+    .await
+    .expect("a failed judgement waited on the refresh");
+    assert_eq!(status(&answer), 500, "{answer}");
+    assert!(
+        answer.contains("presenter `fixture.http`") && answer.contains("the fixture cannot judge"),
+        "{answer}"
+    );
+    assert_eq!(gate.admits.load(Ordering::SeqCst), 3);
+    assert_eq!(gate.serves.load(Ordering::SeqCst), 0, "serve was called");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the source was started");
+}
+
+/// A request carrying the secret is admitted, and served the material
+/// refreshed for it, as before the judgement existed.
+#[tokio::test]
+async fn an_admitted_request_is_served_refreshed_material() {
+    let (calls, done) = (Arc::default(), Arc::default());
+    let (listener, gate) = bind_gate(live_with(
+        lapsed(),
+        minting(Duration::from_millis(50), &calls, &done),
+    ));
+    let address = listener.address();
+    let secret = listener.handle().secret;
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        raw(&address, &get_with("/token", &address, &secret)),
+    )
+    .await
+    .expect("answered");
+    assert_eq!(status(&answer), 299, "{answer}");
+    assert!(answer.contains("\"token\":\"fresh\""), "{answer}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gate.admits.load(Ordering::SeqCst), 1);
+    assert_eq!(gate.serves.load(Ordering::SeqCst), 1);
+}
+
+/// A source whose re-run, counted in `calls`, waits for a permit of `gate`
+/// and then yields `fresh`, valid for an hour.
+fn gated(calls: &Arc<AtomicUsize>, gate: &Arc<tokio::sync::Semaphore>) -> FakeRun {
+    let (calls, gate) = (Arc::clone(calls), Arc::clone(gate));
+    Arc::new(move || {
+        let (calls, gate) = (Arc::clone(&calls), Arc::clone(&gate));
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            gate.acquire().await.expect("gate open").forget();
+            Ok(Rerun::Acquired(Acquired {
+                acquired_at: SystemTime::now(),
+                ..acquired(token("fresh", Some(now_secs() + 3600)))
+            }))
+        }
+        .boxed()
+    })
+}
+
+/// While an admitted request's refresh is running, a flood of requests the
+/// presenter refuses, twice [`MAX_CONNECTIONS`], is answered without
+/// waiting on it, so it holds no slot: a second admitted request sent amid
+/// the flood still gets one, and both admitted requests are served the one
+/// refresh once it ends.
+#[tokio::test]
+async fn a_flood_of_unadmitted_requests_does_not_starve_an_admitted_one() {
+    let calls = Arc::default();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (listener, gate_fixture) = bind_gate(live_with(lapsed(), gated(&calls, &gate)));
+    let address = listener.address();
+    let secret = listener.handle().secret;
+    let admitted = get_with("/token", &address, &secret);
+
+    let first = tokio::spawn(raw_owned(address.clone(), admitted.clone()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the admitted request started no refresh");
+
+    // Twice the slots, on either side of the second admitted request: kept
+    // under a default macOS descriptor limit of 256.
+    let flood = MAX_CONNECTIONS;
+    let refused = get("/token", &address);
+    let mut tasks: Vec<_> = (0..flood)
+        .map(|_| tokio::spawn(raw_owned(address.clone(), refused.clone())))
+        .collect();
+    let second = tokio::spawn(raw_owned(address.clone(), admitted.clone()));
+    tasks.extend((0..flood).map(|_| tokio::spawn(raw_owned(address.clone(), refused.clone()))));
+    let answers = tokio::time::timeout(Duration::from_secs(20), futures::future::join_all(tasks))
+        .await
+        .expect("a refused request waited on the refresh, or for a slot one held");
+    for answer in answers {
+        let answer = answer.expect("task");
+        assert_eq!(status(&answer), 401, "{answer}");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the flood started a refresh"
+    );
+
+    gate.add_permits(1);
+    for admitted in [first, second] {
+        let answer = tokio::time::timeout(Duration::from_secs(10), admitted)
+            .await
+            .expect("an admitted request was starved")
+            .expect("task");
+        assert_eq!(status(&answer), 299, "{answer}");
+        assert!(answer.contains("\"token\":\"fresh\""), "{answer}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gate_fixture.serves.load(Ordering::SeqCst), 2);
+}
+
+/// [`raw`], owning its arguments, to spawn.
+async fn raw_owned(address: String, request: String) -> String {
+    raw(&address, &request).await
+}
+
 /// A client that sends its request and closes while the refresh it started
 /// is still running does not cancel it: the refresh completes and the run
 /// holds what it got, so the client's retry is answered at once.
@@ -410,6 +606,10 @@ struct BodyFixture {
 }
 
 impl ListenerHost for BodyFixture {
+    fn admit(&self, _: &str, _: &ServeRequest) -> anyhow::Result<Admission> {
+        Ok(Admission::Admit)
+    }
+
     fn serve(&self, _: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ServeResponse {

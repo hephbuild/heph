@@ -29,9 +29,9 @@ use hplugin::credential::{
 use hplugin_stabby::abi::{
     CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND,
     DynCredentialPresenter, DynCredentialSource, DynSourceContext, NamedPresenter, NamedSource,
-    PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
-    PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS,
-    StableCredentialPresenter, StableCredentialSource, StableSourceContextDyn as _,
+    PRESENTER_ADMIT, PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT,
+    PRESENTER_REQUIRES, PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_PROBE,
+    SOURCE_YIELDS, StableCredentialPresenter, StableCredentialSource, StableSourceContextDyn as _,
 };
 use hplugin_stabby::credential_wire::{self, ERR, OK, Reply};
 use hplugin_stabby::vtable::dynify;
@@ -127,6 +127,9 @@ impl GuestPresenter {
             }
             PRESENTER_RESPOND => {
                 reply(decode::<RespondRequest>(req, "respond").and_then(|r| p.respond(&r)))
+            }
+            PRESENTER_ADMIT => {
+                reply(decode::<ServeRequest>(req, "admit").and_then(|r| p.admit(&r)))
             }
             PRESENTER_SERVE => {
                 reply(decode::<ServeRequest>(req, "serve").and_then(|r| p.serve(&r)))
@@ -310,8 +313,8 @@ mod tests {
     use super::*;
     use hplugin::credential::source::{Acquired, ProbeOutcome, Yield};
     use hplugin::credential::{
-        AcceptedField, Claim, ConfigSection, EnvName, HelperCall, Material, MergePart, Merged,
-        PresenterDecl, Rendered, ServeResponse,
+        AcceptedField, Admission, Claim, ConfigSection, EnvName, HelperCall, Material, MergePart,
+        Merged, PresenterDecl, Rendered, ServeResponse,
     };
     use hplugin_stabby::abi::{
         StableCredentialPresenterDyn as _, StableCredentialSourceDyn as _, StableSourceContext,
@@ -439,6 +442,21 @@ mod tests {
             // Not UTF-8: the bytes must cross as bytes.
             out.extend_from_slice(&[0xff, 0x00, 0xfe]);
             Ok(out)
+        }
+
+        /// Admits a request carrying `x-flavor`, refuses one without it with
+        /// an answer echoing what it was handed.
+        fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
+            if req.headers.contains_key("x-flavor") {
+                return Ok(Admission::Admit);
+            }
+            let mut body = format!("{} {} {}", req.method, req.path, req.secret).into_bytes();
+            body.extend_from_slice(&req.body);
+            Ok(Admission::Refuse(ServeResponse {
+                status: 401,
+                headers: vec![("x-refused".to_owned(), "1".to_owned())],
+                body,
+            }))
         }
 
         fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
@@ -592,6 +610,22 @@ mod tests {
         let answered = host.serve(&serve).unwrap();
         assert_eq!(answered.status, 418);
         assert_eq!(answered, direct.serve(&serve).unwrap());
+
+        let judged = ServeRequest {
+            material: None,
+            ..serve.clone()
+        };
+        assert_eq!(host.admit(&judged).unwrap(), Admission::Admit);
+        let stranger = ServeRequest {
+            headers: BTreeMap::new(),
+            ..judged
+        };
+        let refused = host.admit(&stranger).unwrap();
+        assert!(
+            matches!(&refused, Admission::Refuse(r) if r.status == 401),
+            "{refused:?}"
+        );
+        assert_eq!(refused, direct.admit(&stranger).unwrap());
     }
 
     #[test]
@@ -615,6 +649,26 @@ mod tests {
         assert!(msg.contains("presenter blew up"), "{msg}");
         // The handle is still usable after the panic.
         assert_eq!(host.declaration(), PresenterDecl::default());
+    }
+
+    /// A cdylib presenter that does not implement `admit` admits nothing
+    /// across the seam either: the trait's default error reaches the host.
+    #[test]
+    fn a_presenter_without_admit_refuses_across_the_seam() {
+        let host = loaded(Arc::new(PanickingPresenter));
+        let req = ServeRequest {
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            query: None,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret: "s".to_owned(),
+            material: None,
+            material_error: None,
+            config: serde_json::Value::Null,
+        };
+        let msg = format!("{:#}", host.admit(&req).unwrap_err());
+        assert!(msg.contains("admits no listener request"), "{msg}");
     }
 
     /// A reply's error, as the host reads it.

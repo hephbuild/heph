@@ -3,9 +3,10 @@
 //! Some tools take a credential from nothing but an HTTP endpoint they are
 //! pointed at. A presenter that declares a listener gets one per credential
 //! it presents: the host binds it, hands its address to the presenter's
-//! `present` (which renders the variables that point the tool at it), and
-//! forwards each request to the presenter's `serve` with the current
-//! material. The presenter owns the protocol; the host knows nothing of it.
+//! `present` (which renders the variables that point the tool at it), hands
+//! each request to the presenter's `admit` to judge, with no material, and
+//! only an admitted one to its `serve`, with the current material. The
+//! presenter owns the protocol; the host knows nothing of it.
 //!
 //! # Lifetime
 //!
@@ -22,8 +23,12 @@
 //! Anyone on this machine who can reach `127.0.0.1`, while the run lasts.
 //! Unlike the helper socket, a TCP port carries no peer uid to check, and the
 //! tools this serves send no token the host could hand them. The port is
-//! picked by the kernel per run; what a presenter requires of a request (a
-//! header, say) is its own.
+//! picked by the kernel per run; what a presenter requires of a request (the
+//! listener's secret in a header or a form, say) is its own, and it says so
+//! in `admit`, before the host fetches anything: a request it refuses is
+//! answered with its refusal at once, starts no refresh of the credential,
+//! and so holds a connection slot only as long as reading it took. An
+//! `admit` that fails is a 500, with nothing fetched either.
 //!
 //! What the host requires of every request, for every presenter: its `Host`
 //! is exactly the bound `127.0.0.1:<port>`. A web page that rebinds its own
@@ -39,17 +44,18 @@
 //! its body within [`BODY_TIMEOUT`] after them; it is closed after one answer
 //! (no keep-alive). So a client holds a slot for at most the two timeouts
 //! together (one that sends its headers and then trickles a body), plus the
-//! time its answer takes. A body is at most [`LISTENER_BODY_MAX_BYTES`]: one
+//! time its answer takes, which for a request `admit` refused includes no
+//! fetch of the material. A body is at most [`LISTENER_BODY_MAX_BYTES`]: one
 //! announced larger is refused before any of it is read, one that turns out
 //! larger as soon as it passes the cap. A local process can still deny the
 //! run its token by holding every slot.
 //!
 //! # What it answers with
 //!
-//! The material is the run's live hold on the credential, exactly as the
-//! helper socket reads it: valid material is served as held, lapsed material
-//! is refreshed from the source the host chose, one refresh at a time per
-//! credential. A failed refresh reaches the presenter as `material_error`, so
+//! For an admitted request, the material is the run's live hold on the
+//! credential, exactly as the helper socket reads it: valid material is
+//! served as held, lapsed material is refreshed from the source the host
+//! chose, one refresh at a time per credential. A failed refresh reaches the presenter as `material_error`, so
 //! its answer can say why. A client that closes its side while a refresh runs
 //! does not cancel it (`half_close`): its answer is computed, the refreshed
 //! material adopted, and only the write to the gone client fails.
@@ -61,7 +67,8 @@ use crate::engine::live_credential::LiveCredential;
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
 use hplugin::credential::{
-    LISTENER_BODY_MAX_BYTES, ListenerHandle, RENDERED_MAX_BYTES, ServeRequest, ServeResponse,
+    Admission, LISTENER_BODY_MAX_BYTES, ListenerHandle, RENDERED_MAX_BYTES, ServeRequest,
+    ServeResponse,
 };
 use http_body_util::BodyExt as _;
 use http_body_util::Full;
@@ -134,7 +141,11 @@ pub(crate) fn listener_owner<'a>(
 /// What the listener needs from the engine. A trait so it can be driven in a
 /// unit test without one.
 pub(crate) trait ListenerHost: Send + Sync + 'static {
-    /// Answer one request, through the presenter registered as `component`.
+    /// Judge one request, with no material, through the presenter registered
+    /// as `component`.
+    fn admit(&self, component: &str, req: &ServeRequest) -> anyhow::Result<Admission>;
+    /// Answer one admitted request, through the presenter registered as
+    /// `component`.
     fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse>;
 }
 
@@ -390,6 +401,16 @@ async fn answer_inner(
         body,
         ..forwarded(req, entry)
     };
+    // The presenter judges the request before any material is fetched for
+    // it: a refused one starts no refresh, and gives its slot back at once.
+    let refused = match host.admit(&entry.component, &request) {
+        Ok(Admission::Admit) => None,
+        Ok(Admission::Refuse(r)) => Some(response(r, &entry.component)),
+        Err(e) => Some(Err(e)),
+    };
+    if let Some(refused) = refused {
+        return refused.unwrap_or_else(|e| presenter_failed(entry, &e));
+    }
     let (material, material_error) = match entry.live.current().await {
         Ok(m) => (Some(m), None),
         Err(e) => (None, Some(format!("{e:#}"))),
@@ -406,13 +427,18 @@ async fn answer_inner(
             ..request
         },
     );
-    match served.and_then(|r| response(r, &entry.component)) {
-        Ok(r) => r,
-        Err(e) => failure(&format!(
-            "heph: credential {} (presenter `{}`): {e:#}",
-            entry.addr, entry.component
-        )),
-    }
+    served
+        .and_then(|r| response(r, &entry.component))
+        .unwrap_or_else(|e| presenter_failed(entry, &e))
+}
+
+/// The 500 for a presenter that failed to judge or to answer, or answered
+/// what is no HTTP response.
+fn presenter_failed(entry: &Entry, e: &anyhow::Error) -> hyper::Response<Full<Bytes>> {
+    failure(&format!(
+        "heph: credential {} (presenter `{}`): {e:#}",
+        entry.addr, entry.component
+    ))
 }
 
 /// The host a request names, when it is not the listener's own address: a
