@@ -241,23 +241,43 @@ func TestUnrunnableLinterIsAnError(t *testing.T) {
 }
 
 // A8: with no config, heph-govet reads none: a `.golangci.yml` in the cwd or
-// in $HOME is never searched for.
+// in $HOME is never searched for, nor staticcheck's own `staticcheck.conf`
+// beside the package (staticcheck's settings are golangci-lint's).
 func TestPlantedConfigIsUnread(t *testing.T) {
 	// Each planted file is a config golangci-lint refuses (v1): read, it
 	// would fail the run.
 	planted := "linters:\n  enable-all: true\n"
+	// Read, this would turn on ST1000 (the package has no package comment),
+	// which golangci-lint's default staticcheck checks leave off.
+	stConf := "checks = [\"all\"]\n"
+	src := map[string]string{"p.go": "package p\n"}
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	env := append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+home)
 	r := lintUnitIn(t, root, unit{
-		importPath: "example.com/p", module: "example.com/p",
-		files: map[string]string{"p.go": "package p\n"},
-		extra: map[string]string{".golangci.yml": planted, "home/.golangci.yml": planted, "example.com/p/.golangci.yml": planted},
-		env:   env,
+		importPath: "example.com/p", module: "example.com/p", files: src,
+		extra: map[string]string{
+			".golangci.yml": planted, "home/.golangci.yml": planted, "example.com/p/.golangci.yml": planted,
+			"staticcheck.conf": stConf, "example.com/p/staticcheck.conf": stConf,
+		},
+		env: env,
 	})
 	rep := r.mustReport(t)
 	if len(rep.packages) != 0 {
 		t.Fatalf("a clean package has no findings, got %v", rep.packages)
+	}
+
+	// The control: the same checks set through golangci-lint's settings do
+	// report, so the planted staticcheck.conf would have changed the findings.
+	ctl := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p", files: src,
+		config: linterConfig("  settings:\n    staticcheck:\n      checks: [\"all\"]\n", "staticcheck"),
+	})
+	var st1000 bool
+	for _, f := range ctl.mustReport(t).all() {
+		st1000 = st1000 || strings.HasPrefix(f.Message, "ST1000")
+	}
+	if !st1000 {
+		t.Fatalf("checks [all] must report ST1000 on a package with no comment, or the planted staticcheck.conf proves nothing:\n%s", ctl.stdout)
 	}
 }
 
