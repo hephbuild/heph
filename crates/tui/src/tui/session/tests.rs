@@ -23,6 +23,7 @@ use crate::tui::progress::BuildState;
 
 fn events() -> Vec<BuildEvent> {
     let ev = |at, kind| BuildEvent {
+        fetch: None,
         at_unix_ms: at,
         kind,
     };
@@ -92,6 +93,7 @@ fn events() -> Vec<BuildEvent> {
 /// A build event of about 1 MiB, to reach the cap with (a `Log` outlives it).
 fn big_event() -> BuildEvent {
     BuildEvent {
+        fetch: None,
         at_unix_ms: 1,
         kind: BuildEventKind::ResultEnd {
             failure: None,
@@ -633,6 +635,7 @@ fn status_json_is_capped_through_the_recorder() {
     let rec = recorder_with(dir.path(), Box::new(io::sink()), Faults::default());
     let tap = rec.tap();
     let ev = |kind| BuildEvent {
+        fetch: None,
         at_unix_ms: 1,
         kind,
     };
@@ -1129,6 +1132,7 @@ async fn inflight_is_refused_without_the_capability() {
 
 fn lock_wait(addr: &str, pid: u32) -> BuildEvent {
     BuildEvent {
+        fetch: None,
         at_unix_ms: 1,
         kind: BuildEventKind::ResultLockWaitStart {
             addr: addr.into(),

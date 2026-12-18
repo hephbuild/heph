@@ -1132,6 +1132,7 @@ fn remote_engine_with(
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             })
             .collect(),
         scratch: ScratchOptions {

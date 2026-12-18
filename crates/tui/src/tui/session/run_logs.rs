@@ -1242,6 +1242,7 @@ mod tests {
         let laps = recorder::EVENTS_CAP / (1024 * 1024) + 6;
         for _ in 0..laps {
             opened.tap.event(hcore::events::BuildEvent {
+                fetch: None,
                 at_unix_ms: 1,
                 kind: hcore::events::BuildEventKind::ResultStart { addr: big.clone() },
             });
