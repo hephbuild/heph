@@ -16,13 +16,12 @@
 //! bytes hold no GOROOT or sandbox path (heph-govet names a file
 //! `$GOROOT/src/...`).
 //!
-//! The key is the coordinates (`goos`, `goarch`, `goexperiment`, `race`), the
+//! The key is the coordinates (`goos`, `goarch`, `goexperiment`), the
 //! toolchain (selector, address, whether a probe is read; its content through
 //! the tool input's hashout) and heph-govet (a hashed input). Nothing of a
 //! consumer reaches it: no config, no import list, no build tags — `go install
 //! std` compiles std without the variant's tags too. There is no target under
-//! cgo: a cgo standard package does not type-check from its `GoFiles` (see
-//! `ProviderInner::lint_facts_addr`).
+//! race, on any OS (see `provider::reads_std_facts`).
 
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
 use crate::plugingo::driver_lint::{GOVET_TOOL_GROUP, exec_govet, single_staged_path};
@@ -137,8 +136,6 @@ struct GoLintStdFactsSpec {
     goarch: String,
     /// Variant `GOEXPERIMENT` values (sorted).
     goexperiment: Vec<String>,
-    /// Race build: `go list -race` selects std's `//go:build race` files.
-    race: bool,
     /// The Go toolchain selector (a version, `host`, or a target address).
     #[spec(required)]
     go_version: String,
@@ -158,7 +155,6 @@ struct GoLintStdFactsDef {
     goos: String,
     goarch: String,
     goexperiment: Vec<String>,
-    race: bool,
     go_version: String,
     /// The toolchain tool's address, formatted.
     toolchain: String,
@@ -173,7 +169,8 @@ struct GoLintStdFactsDef {
 
 /// Bump to invalidate every cached `go.lint_std_facts` result when the run
 /// changes in a way the inputs do not capture.
-const GO_LINT_STD_FACTS_FORMAT_VERSION: u32 = 1;
+/// 2: no `race` (no target under race).
+const GO_LINT_STD_FACTS_FORMAT_VERSION: u32 = 2;
 
 impl Hash for GoLintStdFactsDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -181,7 +178,6 @@ impl Hash for GoLintStdFactsDef {
         self.goos.hash(state);
         self.goarch.hash(state);
         self.goexperiment.hash(state);
-        self.race.hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout; never the probe reference's text (D35).
         self.go_version.hash(state);
@@ -240,7 +236,6 @@ impl ManagedDriver for GoLintStdFactsDriver {
             goos: spec.goos,
             goarch: spec.goarch,
             goexperiment: spec.goexperiment,
-            race: spec.race,
             go_version: spec.go_version,
             toolchain: toolchain_name,
             toolchain_probe: spec.toolchain_probe,
@@ -337,12 +332,12 @@ async fn run_inner(
     // `go list std` compiles nothing and reads no module, so its cache is a
     // throwaway directory in the sandbox: the shared GOCACHE would buy
     // nothing. Same pinned environment as every Go action; `CGO_ENABLED=0`
-    // (there is no target under cgo).
+    // (there is no target under race, the only cgo build).
     let gocache = pkg_dir.join(".gocache");
     let mut env = crate::plugingo::toolchain::go_tool_env(
         &def.goos,
         &def.goarch,
-        def.race,
+        false,
         &def.goexperiment,
         &goroot,
         &gocache,
@@ -360,10 +355,7 @@ async fn run_inner(
     {
         env.insert("PATH".to_string(), path);
     }
-    let mut args: Vec<OsString> = GO_LIST_ARGS.iter().map(OsString::from).collect();
-    if def.race {
-        args.insert(1, OsString::from("-race"));
-    }
+    let args: Vec<OsString> = GO_LIST_ARGS.iter().map(OsString::from).collect();
     let output = run_captured(
         &go,
         args,
@@ -447,9 +439,6 @@ pub(crate) fn build_spec(
                     .collect(),
             ),
         );
-    }
-    if factors.race {
-        config.insert("race".to_string(), Value::Bool(true));
     }
     hplugin::provider::TargetSpec {
         addr,
@@ -535,7 +524,6 @@ mod tests {
                 "goexperiment",
                 Value::List(vec![Value::String("jsonv2".into())]),
             ),
-            ("race", "race", Value::Bool(true)),
             ("toolchain", "go_version", Value::String("1.26.5".into())),
             (
                 "probe",
@@ -564,6 +552,8 @@ mod tests {
                 Value::List(vec![Value::String("fmt".into())]),
             ),
             ("build_tags", Value::List(vec![Value::String("foo".into())])),
+            // No target under race (`provider::reads_std_facts`).
+            ("race", Value::Bool(true)),
         ] {
             assert!(parse(spec(&[(k, v)])).await.is_err(), "{k} must be refused");
         }
