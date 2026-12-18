@@ -160,8 +160,12 @@ async fn run_on(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Resul
     Ok(common::artifact_string(&r))
 }
 
-/// Re-run `//auth:t`'s first source as a helper callback's host side does.
+/// Re-run `//auth:t`'s first source as a helper callback's host side does
+/// once the material lapsed. The in-process material is dropped first, as a
+/// real lapse has it: a refresh answers with the cell's material while that
+/// is still usable from the same source, and runs nothing.
 async fn refresh(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
+    engine.forget_credentials();
     let addr = heph::htaddr::parse_addr("//auth:t")?;
     let m = tokio::time::timeout(
         BOUND,
@@ -472,9 +476,10 @@ async fn a_forced_rebuild_of_the_tool_during_a_run_does_not_hang_and_refresh_kee
     Ok(())
 }
 
-/// Remove every disk store entry under `home`: the material lapsed, as it has
-/// when the socket refreshes (a refresh reads the store first, and an entry
-/// still usable would be its answer).
+/// Remove every disk store entry under `home`: the material lapsed on disk,
+/// as it has when the socket refreshes (a refresh reads the store first, and
+/// an entry still usable would be its answer). The engine's cell lapses too
+/// in a real refresh: [`refresh`] drops it, a direct caller forgets it.
 fn lapse_store(home: &Path) -> anyhow::Result<()> {
     for e in std::fs::read_dir(home.join("auth"))?.flatten() {
         if e.path().extension().is_some_and(|x| x == "json") {
@@ -598,6 +603,7 @@ async fn stored_material_presented_by_a_helper_prepares_the_kept_sandbox() -> an
         "the second engine kept a sandbox of its own"
     );
     lapse_store(&engine.home)?;
+    engine.forget_credentials();
     let m = tokio::time::timeout(
         BOUND,
         engine.refresh_credential_source(
