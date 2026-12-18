@@ -328,6 +328,17 @@ heph.auth.exec(["aws", "configure", "export-credentials", "--format", "process"]
   literal `$`, and no other token is accepted). `run[0]` stays literal. A
   rendered `run` is keyed rendered, as `env` is. A source without `tools`
   runs in the workspace root and passes `run` as written.
+- **The tools' `transitive` applies, as it would to a target** whose `tools`
+  they were: the same merge, built on the credential's edge at the first
+  fetch. Its tools are staged the same way, after the source's own (a
+  declared tool wins a `bin/` name); its runtime deps are linked from the
+  shared stage into `ws/` as into a target's workspace (hash-only deps are
+  left out); its env is set over the acquire allowlist and under the
+  source's own `env`, which wins a name, as does a presented credential's.
+  A passed variable is read from heph's environment when the sandbox is
+  prepared. `PATH` is refused, and so is a deferred reference in a value.
+  The exec driver's own conventions (`SRC_*`, `TOOL_*` and the like) are not
+  set: the command is not a target. None of it reaches a key.
 - **The sandbox is kept** for the engine's life, at
   `<home>/auth/fetch/<pid>/<credential>-<n>` (owner-only), holding the stage
   entries it links: a refresh from inside a run (the helper callback) runs

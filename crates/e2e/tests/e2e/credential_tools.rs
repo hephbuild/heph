@@ -601,3 +601,55 @@ async fn a_tools_command_runs_in_its_kept_sandbox_and_reaches_the_workspace_by_t
     );
     Ok(())
 }
+
+/// B3: a tool's `transitive` reaches the credential's command as it would a
+/// target's: its tools on PATH (behind the source's own), its runtime deps
+/// in the working directory, its env set; the source's own `env` wins a
+/// name.
+#[tokio::test]
+async fn a_tools_transitive_tools_deps_and_env_reach_the_command() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_script_tool(&ws, "helper", "echo helped\n", "");
+    ws.write_file("data/conf.txt", "from-dep\n");
+    write_script_tool(
+        &ws,
+        "xcli",
+        "read -r conf < data/conf.txt\nprintf '{\"t\":\"%s|%s|%s|%s\"}' \"$(helper)\" \"$K\" \"$conf\" \"$MINE\"\n",
+        r#"transitive = {"tools": ["//helper:helper"],
+                      "deps": ["//@heph/fs:file@f=data/conf.txt"],
+                      "env": {"K": "from-transitive", "MINE": "from-transitive"}},"#,
+    );
+    write_credential(
+        &ws,
+        r#"heph.auth.exec(["xcli"], fields = {"t": "t"}, tools = ["//xcli:xcli"],
+                       env = {"MINE": "from-source"})"#,
+        "",
+    );
+    let got = run_on(&ws.engine, "//app:a").await?;
+    assert_eq!(got, "helped|from-transitive|from-dep|from-source");
+    Ok(())
+}
+
+/// B3: a tool may not hand `PATH` down to a credential's command, whose
+/// PATH starts with the tools' `bin/`.
+#[tokio::test]
+async fn a_tools_transitive_path_is_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_script_tool(
+        &ws,
+        "pcli",
+        "printf '{\"t\":\"x\"}'\n",
+        r#"transitive = {"env": {"PATH": "/elsewhere"}},"#,
+    );
+    write_credential(
+        &ws,
+        r#"heph.auth.exec(["pcli"], fields = {"t": "t"}, tools = ["//pcli:pcli"])"#,
+        "",
+    );
+    let e = match run_on(&ws.engine, "//app:a").await {
+        Ok(v) => panic!("ran with a transitive PATH: {v}"),
+        Err(e) => e,
+    };
+    assert!(format!("{e:#}").contains("hand down `PATH`"), "{e:#}");
+    Ok(())
+}

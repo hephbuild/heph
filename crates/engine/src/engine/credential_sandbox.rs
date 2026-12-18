@@ -39,6 +39,21 @@ pub(crate) struct ToolResult {
     pub(crate) result: Arc<EResult>,
 }
 
+/// What a source's tools hand down through their `transitive`, resolved, as
+/// a target's tools would hand it to the target.
+#[derive(Default)]
+pub(crate) struct Transitive {
+    /// The tools: staged after the source's own, as a target's transitive
+    /// tools follow its own, so a declared tool wins a `bin/` name.
+    pub(crate) tools: Vec<ToolResult>,
+    /// The runtime deps, each with its address's filters: linked into `ws/`
+    /// as a target's deps are into its workspace.
+    pub(crate) deps: Vec<(ToolResult, Vec<String>)>,
+    /// The env, resolved: a literal as written, a passed variable from this
+    /// process's environment (absent when it is unset).
+    pub(crate) env: Vec<(OsString, OsString)>,
+}
+
 /// `<home>/auth/fetch`: every engine's fetch sandboxes, one directory per pid.
 pub(crate) fn fetch_root(home: &Path) -> PathBuf {
     crate::engine::credential_store::store_root(home).join("fetch")
@@ -49,13 +64,16 @@ pub(crate) fn fetch_root(home: &Path) -> PathBuf {
 /// Layout: `tools/` is the link root every tool is staged into, `lists/<i>` the
 /// per-file list of the `i`th tool, and `bin/` one symlink per basename the
 /// tools provide, the first in tools order winning a clash, as for a target's
-/// tools; `ws/` the command's working directory, where whatever it writes
-/// stays owner-only until the sandbox goes.
+/// tools; `ws/` the command's working directory, where the tools'
+/// `transitive` runtime deps are linked and whatever the command writes stays
+/// owner-only until the sandbox goes.
 #[derive(Debug)]
 pub(crate) struct KeptSandbox {
     dir: PathBuf,
     bin: PathBuf,
     ws: PathBuf,
+    /// The tools' `transitive` env, resolved when the sandbox was prepared.
+    env: Vec<(OsString, OsString)>,
     /// Canonical directories a program may resolve into: `tools/` itself (an
     /// artifact with no content hash is unpacked there, unshared) and each held
     /// stage entry.
@@ -89,6 +107,11 @@ impl KeptSandbox {
     /// `<dir>/ws`, the command's working directory.
     pub(crate) fn cwd(&self) -> &Path {
         &self.ws
+    }
+
+    /// The env the tools' `transitive` hands down, set under the source's own.
+    pub(crate) fn env(&self) -> &[(OsString, OsString)] {
+        &self.env
     }
 
     /// The program to spawn for `run[0]` (or a login's `argv[0]`). See
@@ -172,24 +195,39 @@ fn create_dir(home: &Path, credential: &str) -> anyhow::Result<PathBuf> {
 /// shared stage under `<home>/stage`. Each tool's result is dropped once it is
 /// staged; the sandbox keeps only the holds. A failed or cancelled staging
 /// removes the directory and holds nothing.
+///
+/// `transitive` is what the tools hand down: its tools are staged after
+/// `tools` the same way, its runtime deps linked into `ws/` from the same
+/// shared stage, and its env kept for the command.
 pub(crate) async fn prepare(
     home: &Path,
     credential: &str,
     tools: Vec<ToolResult>,
+    transitive: Transitive,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<KeptSandbox> {
     anyhow::ensure!(
         !tools.is_empty(),
         "credential {credential}: a fetch sandbox needs at least one tool"
     );
+    let Transitive {
+        tools: transitive_tools,
+        deps,
+        env,
+    } = transitive;
     let dir = create_dir(home, credential)?;
     // From here every early return drops `sb`, which removes the directory.
     let mut sb = KeptSandbox {
         bin: dir.join("bin"),
         ws: dir.join("ws"),
+        env,
         dir,
         roots: Vec::new(),
-        tools: tools.iter().map(|t| t.addr.clone()).collect(),
+        tools: tools
+            .iter()
+            .chain(&transitive_tools)
+            .map(|t| t.addr.clone())
+            .collect(),
         holds: Vec::new(),
     };
     let tools_dir = sb.dir.join("tools");
@@ -198,8 +236,9 @@ pub(crate) async fn prepare(
         std::fs::create_dir(d).with_context(|| format!("creating {}", d.display()))?;
     }
     let stage_root = home.join("stage");
-    let mut lists = Vec::with_capacity(tools.len());
-    for (i, tool) in tools.into_iter().enumerate() {
+    let declared = tools.len();
+    let mut lists = Vec::with_capacity(declared + transitive_tools.len());
+    for (i, tool) in tools.into_iter().chain(transitive_tools).enumerate() {
         let mut list = ListFile::new(lists_dir.join(i.to_string()));
         let staged = [
             (&tool.result.artifacts, true),
@@ -229,7 +268,9 @@ pub(crate) async fn prepare(
         // The result's riding read locks go now, not at engine exit: a
         // `--force` rebuild of the tool must not wait on this sandbox.
         drop(tool.result);
-        lists.push((tool.addr, list.path().to_path_buf()));
+        // A declared tool must provide a file (it is what `run[0]` names); a
+        // transitive one may be all support files, as for a target.
+        lists.push((tool.addr, list.path().to_path_buf(), i < declared));
     }
     link_bin(&sb.bin, &lists)
         .with_context(|| format!("credential {credential}: linking its tools into bin/"))?;
@@ -247,14 +288,41 @@ pub(crate) async fn prepare(
             sb.roots.push(root);
         }
     }
+    // After `roots` is fixed: a program resolves into a tool, never into a
+    // dep. Each dep is linked from the shared stage, unfiltered as the
+    // largest non-colliding subtrees (never copied), as a target's deps are.
+    for (dep, filters) in deps {
+        for a in &dep.result.artifacts {
+            let hold = stage_and_link(
+                a,
+                &stage_root,
+                &dep.addr,
+                &sb.ws,
+                None,
+                &filters,
+                false,
+                ctoken,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "credential {credential}: staging {}, a runtime dep its tools hand down",
+                    dep.addr
+                )
+            })?;
+            sb.holds.extend(hold);
+        }
+        drop(dep.result);
+    }
     Ok(sb)
 }
 
 /// Symlink every file the tools' lists name into `bin/` by basename, the first
-/// in tools order winning a clash.
-fn link_bin(bin: &Path, lists: &[(String, PathBuf)]) -> anyhow::Result<()> {
+/// in tools order winning a clash. A tool whose `required` is set must
+/// provide at least one file.
+fn link_bin(bin: &Path, lists: &[(String, PathBuf, bool)]) -> anyhow::Result<()> {
     let mut linked = std::collections::HashSet::<OsString>::new();
-    for (addr, list) in lists {
+    for (addr, list, required) in lists {
         // No list: the tool had no artifact that is not a support file.
         let bytes = match std::fs::read(list) {
             Ok(b) => b,
@@ -276,7 +344,7 @@ fn link_bin(bin: &Path, lists: &[(String, PathBuf)]) -> anyhow::Result<()> {
             std::os::unix::fs::symlink(file, &link)
                 .with_context(|| format!("linking {} to {}", link.display(), file.display()))?;
         }
-        anyhow::ensure!(any, "tool {addr} produced no files");
+        anyhow::ensure!(any || !required, "tool {addr} produced no files");
     }
     Ok(())
 }
@@ -538,6 +606,7 @@ mod tests {
             home,
             "//auth:aws",
             two_tools(),
+            Transitive::default(),
             &StdCancellationToken::new(),
         )
         .await
@@ -780,9 +849,15 @@ mod tests {
             tool("//a:aws", vec![content("a1", &["a/aws"])], vec![]),
             tool("//b:aws", vec![content("b1", &["b/aws"])], vec![]),
         ];
-        let sb = prepare(tmp.path(), "//auth:x", tools, &StdCancellationToken::new())
-            .await
-            .expect("prepare");
+        let sb = prepare(
+            tmp.path(),
+            "//auth:x",
+            tools,
+            Transitive::default(),
+            &StdCancellationToken::new(),
+        )
+        .await
+        .expect("prepare");
         let p = sb.resolve_run0(OsStr::new("aws")).expect("resolve");
         let body = std::fs::read_to_string(p).expect("read");
         assert!(body.contains("a/aws"), "{body}");
@@ -818,6 +893,7 @@ mod tests {
             tmp.path(),
             "//auth:aws",
             tools,
+            Transitive::default(),
             &StdCancellationToken::new(),
         )
         .await
