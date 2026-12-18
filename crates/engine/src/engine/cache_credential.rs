@@ -478,6 +478,7 @@ impl CacheCredentialCell {
             fitted: Arc::new(Material::default()),
             expires_at: Some(1),
             acquired_at: SystemTime::UNIX_EPOCH,
+            key: "k".into(),
         }));
         cell
     }
@@ -1381,7 +1382,7 @@ impl Engine {
                 // claim's drop puts the cell back, nothing is remembered, and
                 // the lookup (or upload) skips as a member of the set would.
                 Err(e) if hcore::hmemoizer::find::<CycleError>(e).is_some() => {
-                    cell.count_skip(CacheSkipReason::Closure);
+                    claim.cell.count_skip(CacheSkipReason::Closure);
                     tracing::debug!(credential = %credential, error = %e, "cache credential fetch reached its requester");
                 }
                 Err(e) => {
