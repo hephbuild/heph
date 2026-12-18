@@ -291,6 +291,10 @@ impl ManagedDriver for GoLintStdFactsDriver {
 
 /// The `go list` that feeds heph-govet: every std package, with the fields
 /// `-std-facts` reads.
+/// The go.mod `go list std` runs beside: a module of its own, so `go` never
+/// walks up to the workspace's.
+const STD_LIST_GO_MOD: &str = "module heph_std\n";
+
 const GO_LIST_ARGS: [&str; 4] = [
     "list",
     "-e",
@@ -357,6 +361,12 @@ async fn run_inner(
     {
         env.insert("PATH".to_string(), path);
     }
+    // A throwaway module keeps `go` from reading a go.mod above the sandbox
+    // (go.work is off in the pinned environment), as the std install target
+    // does: a workspace's directives are no input of this target.
+    let go_mod = pkg_dir.join("go.mod");
+    std::fs::write(&go_mod, STD_LIST_GO_MOD)
+        .with_context(|| format!("write the throwaway {go_mod:?}"))?;
     let args: Vec<OsString> = GO_LIST_ARGS.iter().map(OsString::from).collect();
     let output = run_captured(
         &go,
@@ -596,6 +606,93 @@ mod tests {
             &def.outputs[0].paths[0].content,
             Content::DirPath(d) if d == "@heph/go/std/std-facts"
         ));
+    }
+
+    /// `go list std` runs beside a throwaway go.mod of its own, so a go.mod
+    /// above the sandbox (the workspace's) is never read. The fake `go`
+    /// records the go.mod in its working directory, then fails the run.
+    #[tokio::test]
+    async fn go_list_std_runs_in_a_throwaway_module() {
+        use crate::plugingo::deps::dep_origin;
+        use hdriver_support::driver_managed::ManagedRunInput;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let pkg = ws.join(crate::plugingo::target_std::STD_PKG);
+        std::fs::create_dir_all(&pkg).expect("mkdir pkg");
+        // The workspace's own go.mod, above the sandbox package.
+        std::fs::write(ws.join("go.mod"), "module example.com/ws\n").expect("write ws go.mod");
+        let rec = dir.path().join("gomod.txt");
+        let goroot = dir.path().join("tools").join("go");
+        let go = goroot.join("bin").join("go");
+        std::fs::create_dir_all(goroot.join("pkg").join("tool")).expect("mkdir pkg/tool");
+        let govet_bin = dir.path().join("heph-govet");
+        // Shell builtins only: a hermetic toolchain runs with no PATH.
+        for (path, body) in [
+            (
+                &go,
+                format!(
+                    "[ -f go.mod ] && while IFS= read -r l; do printf '%s\\n' \"$l\"; done \
+                     < go.mod > '{}'\nexit 1",
+                    rec.display()
+                ),
+            ),
+            (&govet_bin, "exit 99".to_string()),
+        ] {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write fake");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let list = dir.path().join("govet.list");
+        std::fs::write(&list, format!("{}\n", govet_bin.display())).expect("write list");
+        let origin = dep_origin(GOVET_TOOL_GROUP, 0);
+        let mut inputs = vec![ManagedRunInput {
+            input: hplugin::driver::RunInput {
+                artifact: hplugin::driver::inputartifact::InputArtifact {
+                    r#type: hplugin::driver::inputartifact::Type::Dep,
+                    origin_id: origin.clone(),
+                    content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
+                },
+                origin_id: origin,
+                source_addr: govet(),
+                filters: vec![],
+                annotations: Default::default(),
+            },
+            list_path: Some(list),
+            unpack_root: std::path::PathBuf::new(),
+        }];
+        inputs.extend(crate::plugingo::toolchain_probe::tests::staged(
+            goroot.parent().expect("tools dir"),
+            &[go.clone()],
+            true,
+        ));
+
+        let def = parse(spec(&[])).await.expect("parse");
+        let id = "t".to_string();
+        let req = ManagedRunRequest {
+            request: hplugin::driver::RunRequest::new(&id, &def, dir.path()),
+            sandbox_dir: dir.path().to_path_buf(),
+            sandbox_ws_dir: ws,
+            sandbox_pkg_dir: pkg,
+            inputs,
+        };
+        let ct = hcore::hasync::StdCancellationToken::new();
+        let Err(err) = GoLintStdFactsDriver::new()
+            .with_host(HOST)
+            .run(req, &ct)
+            .await
+        else {
+            panic!("the fake go fails the run");
+        };
+        assert!(
+            format!("{err:#}").contains("go list std failed"),
+            "the run got as far as go list: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rec).ok().as_deref(),
+            Some(STD_LIST_GO_MOD),
+            "go list std ran with no go.mod of its own"
+        );
     }
 
     #[test]
