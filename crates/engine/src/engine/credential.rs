@@ -518,6 +518,40 @@ impl AcquireFailed {
     }
 }
 
+/// A source's probe did not answer within [`PROBE_BOUND`] (I8).
+///
+/// A failure of the walk, not a skip: a slow probe is not an answer to "is
+/// this source applicable here?", and skipping it would hand the chain to the
+/// next source, a different identity chosen because a tool was slow. So the
+/// walk stops here, and the acquisition, `heph auth explain` and a refresh
+/// fail naming the source and the bound.
+#[derive(Debug)]
+pub struct ProbeTimedOut {
+    pub credential: Addr,
+    /// The source's label, as the chain is read.
+    pub source: String,
+    /// The registered component whose probe it was.
+    pub component: String,
+    pub bound: std::time::Duration,
+}
+
+impl std::fmt::Display for ProbeTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "credential {}: the probe of source {} (`{}`) did not answer within {}; a source \
+             whose probe hangs fails the credential rather than falling through to the next \
+             source",
+            self.credential,
+            self.source,
+            self.component,
+            hcore::units::format_duration(self.bound)
+        )
+    }
+}
+
+impl std::error::Error for ProbeTimedOut {}
+
 /// A credential whose source needs a credential already being acquired
 /// further up, under the source's `credentials` or as the source itself (a
 /// delegation): a loop, which no acquisition can finish. Its failure is the
@@ -996,7 +1030,7 @@ impl Engine {
         def: &CredentialDef,
         chain: &Chain,
     ) -> anyhow::Result<Acquired> {
-        let walk = self.walk_chain(rs, addr, def).await;
+        let walk = self.walk_chain(rs, addr, def).await?;
         let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
             // A chain that applies nowhere but *could* be repaired by signing in
             // is a different failure from one that could not, and the difference
@@ -1229,11 +1263,13 @@ impl Engine {
                  declaration changed while a target was running"
             )
         })?;
-        if let Some(Skip { reason, .. }) = self
-            .probe_source(rs, addr, source)
-            .await
-            .unwrap_or_else(|e| Some(Skip::because(format!("{e:#}"))))
-        {
+        let skip = match self.probe_source(rs, addr, source).await {
+            Ok(skip) => skip,
+            // A probe that did not answer fails the refresh as itself.
+            Err(e) if e.is::<ProbeTimedOut>() => return Err(e),
+            Err(e) => Some(Skip::because(format!("{e:#}"))),
+        };
+        if let Some(Skip { reason, .. }) = skip {
             anyhow::bail!(
                 "credential {addr} expired while a target used it, and the source the host \
                  chose, {}, no longer applies: {reason}. A refresh uses that source and no other",
@@ -1329,12 +1365,16 @@ impl Engine {
     /// The whole walk is computed rather than stopping at the winner, because
     /// `heph auth explain` and the "no source applies" error print the same
     /// structure — so the diagnostic and the failure can never drift apart.
+    ///
+    /// Fails only on a probe that does not answer within [`PROBE_BOUND`]
+    /// ([`ProbeTimedOut`]): no source after it is probed, since choosing one
+    /// would switch identity because a tool was slow.
     pub async fn walk_chain(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         def: &CredentialDef,
-    ) -> Vec<WalkStep> {
+    ) -> anyhow::Result<Vec<WalkStep>> {
         let mut out = Vec::with_capacity(def.sources.len());
         let mut chosen = false;
         for (index, source) in def.sources.iter().enumerate() {
@@ -1358,6 +1398,9 @@ impl Engine {
             }
             let skip = match self.probe_source(rs, addr, source).await {
                 Ok(skip) => skip,
+                // A probe that did not answer said nothing about whether its
+                // source applies: the walk fails rather than fall through.
+                Err(e) if e.is::<ProbeTimedOut>() => return Err(e),
                 // A probe that *errors* is a skip with the error as the reason:
                 // it answers "not applicable here" just as well as a clean miss,
                 // and turning it into a build failure would make an unrelated
@@ -1375,7 +1418,7 @@ impl Engine {
                 sign_in_repairs,
             });
         }
-        out
+        Ok(out)
     }
 
     /// `Ok(None)` = applicable. `Ok(Some(skip))` = skipped, with the reason.
@@ -1406,16 +1449,18 @@ impl Engine {
             chain: None,
         };
         let probe = kind.probe(&ctx, &config);
-        Ok(match bounded_probe(component, probe, PROBE_BOUND).await? {
-            ProbeOutcome::Applies => None,
-            ProbeOutcome::Skip {
-                reason,
-                sign_in_repairs,
-            } => Some(Skip {
-                reason,
-                sign_in_repairs,
-            }),
-        })
+        Ok(
+            match bounded_probe(addr, source, component, probe, PROBE_BOUND).await? {
+                ProbeOutcome::Applies => None,
+                ProbeOutcome::Skip {
+                    reason,
+                    sign_in_repairs,
+                } => Some(Skip {
+                    reason,
+                    sign_in_repairs,
+                }),
+            },
+        )
     }
 
     /// The registered source component a declared source names, or `None`
@@ -2671,25 +2716,31 @@ fn host_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// How long a source's probe may take before it is a skip with that reason
-/// (I8, O11). Long enough for a runner's first preparation in a request,
-/// short enough that a hung probe never stalls the chain.
-pub(crate) const PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a source's probe may take before it fails the walk (I8, O11,
+/// [`ProbeTimedOut`]). Long enough for a runner's first preparation in a
+/// request, short enough that a hung probe never stalls the chain.
+pub const PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A probe, bounded: one that does not answer within `bound` is a skip
-/// naming the bound. Dropping the future stops a host-run command (its
-/// cancel token), not a blocking body (D25).
+/// A probe, bounded: one that does not answer within `bound` is a
+/// [`ProbeTimedOut`] naming the source and the bound, never a skip. Dropping
+/// the future stops a host-run command (its cancel token), not a blocking
+/// body (D25).
 pub(crate) async fn bounded_probe(
+    addr: &Addr,
+    source: &SourceDecl,
     component: &str,
     probe: impl std::future::Future<Output = anyhow::Result<ProbeOutcome>>,
     bound: std::time::Duration,
 ) -> anyhow::Result<ProbeOutcome> {
     match tokio::time::timeout(bound, probe).await {
         Ok(out) => out,
-        Err(_elapsed) => Ok(ProbeOutcome::skip(format!(
-            "the `{component}` probe did not answer within {}",
-            hcore::units::format_duration(bound)
-        ))),
+        Err(_elapsed) => Err(ProbeTimedOut {
+            credential: addr.clone(),
+            source: source.label(),
+            component: component.to_owned(),
+            bound,
+        }
+        .into()),
     }
 }
 
@@ -2924,20 +2975,85 @@ mod tests {
         when.unmet(&host_env)
     }
 
-    /// I8: a probe that never answers is a skip naming the bound, not a hang.
-    #[tokio::test(start_paused = true)]
-    async fn a_hung_probe_is_skipped_with_its_reason() {
-        let hung = std::future::pending::<anyhow::Result<ProbeOutcome>>();
-        let out = bounded_probe("acme.slow", hung, PROBE_BOUND)
-            .await
-            .expect("a timeout is a skip, not an error");
-        match out {
-            ProbeOutcome::Skip { reason, .. } => {
-                assert!(reason.contains("acme.slow"), "{reason}");
-                assert!(reason.contains("did not answer within"), "{reason}");
-            }
-            ProbeOutcome::Applies => panic!("a hung probe applied"),
+    /// A source kind whose probe never answers.
+    struct HungProbe;
+
+    #[async_trait::async_trait]
+    impl hplugin::credential::source::CredentialSource for HungProbe {
+        fn name(&self) -> &str {
+            "exec"
         }
+        fn yields(
+            &self,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<hplugin::credential::source::Yield> {
+            Ok(hplugin::credential::source::Yield::Deferred)
+        }
+        async fn probe(
+            &self,
+            _ctx: &dyn SourceContext,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<ProbeOutcome> {
+            std::future::pending().await
+        }
+        async fn acquire(
+            &self,
+            _ctx: &dyn SourceContext,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<hplugin::credential::source::Acquired> {
+            anyhow::bail!("a hung probe's source is never acquired from")
+        }
+    }
+
+    /// I8: a probe that never answers within the bound fails the walk with a
+    /// typed error naming the source and the bound. It is not a hang, and not
+    /// a skip: the `env` source after it, which applies here, is never
+    /// chosen. On tokio's paused clock, so the bound passes without a real
+    /// wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_probe_fails_the_walk_naming_its_source_and_bound() {
+        use super::keys_golden::{call, list, map, s};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine");
+        engine
+            .credential_sources
+            .insert("auth.exec".to_string(), Arc::new(HungProbe));
+        let engine = Arc::new(engine);
+        let addr = crate::engine::cache_test_support::addr("c");
+        // `PATH` is set wherever the test runs, so the `env` source applies.
+        let spec = hplugin::provider::TargetSpec {
+            addr: addr.clone(),
+            driver: DRIVER_NAME.to_string(),
+            config: [
+                (
+                    "sources".to_string(),
+                    hcore::htvalue::Value::List(vec![
+                        call("exec", vec![list(&["acme"])], &[]),
+                        call("env", vec![list(&["PATH"])], &[]),
+                    ]),
+                ),
+                (
+                    "present".to_string(),
+                    map(&[("env", map(&[("T", s("${path}"))]))]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let def = parse_declaration(&spec).expect("the declaration parses");
+
+        let err = engine
+            .walk_chain(&engine.new_state(), &addr, &def)
+            .await
+            .expect_err("a hung probe fails the walk; it is not skipped");
+        let timed_out = err.downcast_ref::<ProbeTimedOut>().expect("typed");
+        assert_eq!(timed_out.bound, PROBE_BOUND);
+        assert_eq!(timed_out.source, "exec(acme)");
+        assert_eq!(timed_out.component, "auth.exec");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("30s"), "{msg}");
+        assert!(msg.contains("exec(acme)"), "{msg}");
     }
     use hbuiltins::plugincredential::presenters::NETRC_MERGED_NAME;
     use hplugin::driver::Deferred;

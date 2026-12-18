@@ -374,7 +374,23 @@ async fn row_for(
                 .map(|m| m.plugin.clone()),
         };
     }
-    let walk = engine.walk_chain(rs, addr, def).await;
+    let walk = match engine.walk_chain(rs, addr, def).await {
+        Ok(walk) => walk,
+        // A probe that did not answer: no source is chosen past it, and no
+        // sign-in is offered for a tool that is slow rather than signed out.
+        Err(err) => {
+            return Row {
+                addr: addr.format(),
+                state: State::Unavailable,
+                source: err
+                    .downcast_ref::<crate::engine::credential::ProbeTimedOut>()
+                    .map_or_else(|| "—".to_string(), |t| t.source.clone()),
+                expires_at: None,
+                login: Vec::new(),
+                needs_plugin: None,
+            };
+        }
+    };
     let chosen = walk.iter().find(|s| s.skipped.is_none());
     match chosen {
         Some(step) => Row {
@@ -579,7 +595,7 @@ async fn explain_steps(
     // D7 before any source is probed: a presenter of an unconfigured plugin
     // names the `.hephconfig` entry to add, as `run` does.
     engine.check_presenter_plugins(addr, def)?;
-    let walk = engine.walk_chain(rs, addr, def).await;
+    let walk = engine.walk_chain(rs, addr, def).await?;
     walk.iter()
         .map(|s| {
             let source = def
@@ -732,7 +748,7 @@ async fn login_body(
     // can list a command on two stale sources.
     let mut signed_in: std::collections::HashSet<LoginKey> = std::collections::HashSet::new();
     for (addr, def) in &creds {
-        let walk = engine.walk_chain(&rs, addr, def).await;
+        let walk = engine.walk_chain(&rs, addr, def).await?;
         let chosen = walk.iter().position(|s| s.skipped.is_none());
         // Sources the probe found *stale*: the ones it skipped before reaching
         // the chosen one. Running a login for a source that already works would
