@@ -1,4 +1,6 @@
-use crate::engine::local_cache::{EntryWriter, Existence, LocalCache, SizedReader, TargetStream};
+use crate::engine::local_cache::{
+    EntryWriter, Existence, LocalCache, SizedReader, StampedEntry, TargetStream,
+};
 use anyhow::{Context, Result};
 use hcore::hartifactcontent;
 use hmodel::htaddr::Addr;
@@ -111,6 +113,24 @@ impl LocalCache for LocalCacheMem {
         // ordering (e.g. LocalCacheSQLite's PendingTracker).
         self.cache.remove(&KeyRef(addr, hashin, name));
         self.inner.writer(addr, hashin, name)
+    }
+
+    /// [`writer`](Self::writer)'s invalidation, then the inner tier's.
+    fn writer_at(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        written_at: Option<i64>,
+    ) -> Result<Box<dyn EntryWriter>> {
+        self.cache.remove(&KeyRef(addr, hashin, name));
+        self.inner.writer_at(addr, hashin, name, written_at)
+    }
+
+    /// Never answered from memory, nor does it fill it: the write time lives
+    /// with the inner tier, and this tier's copy may be of another write.
+    fn read_stamped(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<StampedEntry>> {
+        self.inner.read_stamped(addr, hashin, name)
     }
 
     /// Forwarded, so the tier below can still take the file — but only after the
