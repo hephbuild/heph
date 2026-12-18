@@ -212,7 +212,8 @@ async fn a_tool_probe_builds_nothing() -> anyhow::Result<()> {
     let walk = ws
         .engine
         .walk_chain(&ws.engine.new_state(), &addr, &def)
-        .await;
+        .await
+        .expect("walk");
     assert_eq!(
         walk[0].skipped, None,
         "the tool resolves, so the source applies"
@@ -244,7 +245,8 @@ async fn an_undeclared_tool_skips_the_source_naming_it() -> anyhow::Result<()> {
     let walk = ws
         .engine
         .walk_chain(&ws.engine.new_state(), &addr, &def)
-        .await;
+        .await
+        .expect("walk");
     let reason = walk[0]
         .skipped
         .as_deref()
@@ -346,7 +348,8 @@ async fn exec_without_tools_keys_and_runs_as_today() -> anyhow::Result<()> {
     let walk = ws
         .engine
         .walk_chain(&ws.engine.new_state(), &addr, &def)
-        .await;
+        .await
+        .expect("walk");
     assert_eq!(walk[0].label, "exec(sh)", "the label is as it was");
     assert_eq!(run_on(&ws.engine, "//app:a").await?, "host");
     assert!(kept_sandboxes(&ws.engine.home).is_empty());

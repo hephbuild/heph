@@ -1444,7 +1444,9 @@ impl Engine {
             let index = match &held {
                 Some(a) => a.source_index,
                 None => {
-                    let walk = self.walk_chain(rs, addr, def).await;
+                    // A probe that did not answer fails here as it would at
+                    // the acquire, before any tool is built for nothing.
+                    let walk = self.walk_chain(rs, addr, def).await?;
                     // No applicable source is the acquire's failure to
                     // report, with the whole walk.
                     match walk.iter().find(|s| s.skipped.is_none()) {
