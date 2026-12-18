@@ -124,7 +124,10 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 // golangciEnvKnobs are environment variables golangci-lint or its linters read
 // to change behavior (spec A13). Prefixes end in `_`: exptostd reads
 // EXPTOSTD_SKIP_GO_VERSION_CHECK, so a bare `EXPTOSTD` unset nothing.
-var golangciEnvKnobs = []string{"GOLANGCI_", "GL_", "EXPTOSTD_", "USETESTING_SKIP_GO_VERSION_CHECK", "GOFUMPT_SPLIT_LONG_LINES"}
+// gofumpt reads GO_VERSION_TEST in place of runtime.Version() for the text it
+// writes into a `//gofumpt:diagnose` comment.
+var golangciEnvKnobs = []string{"GOLANGCI_", "GL_", "EXPTOSTD_", "USETESTING_SKIP_GO_VERSION_CHECK", "GOFUMPT_SPLIT_LONG_LINES",
+	"GO_VERSION_TEST"}
 
 // resetEnv makes a runner's environment unable to reach the lint (spec A13):
 // PATH is emptied (no subprocess can find a tool), golangci-lint's knobs are

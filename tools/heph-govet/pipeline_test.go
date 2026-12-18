@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -136,13 +137,16 @@ func TestNoSubprocessNoEnv(t *testing.T) {
 	for _, name := range []string{"bin/go", "bin/git", "bin/sh", "goroot/bin/go", "goroot/bin/gofmt"} {
 		failingTool(t, filepath.Join(tools, name), marker)
 	}
-	config := allConfig + "    - revive\n    - gocritic\n"
+	// gofumpt rewrites a `//gofumpt:diagnose` comment to name the Go version,
+	// which GO_VERSION_TEST overrides; its fix carries the rewritten comment.
+	config := allConfig + "    - revive\n    - gocritic\nformatters:\n  enable: [gofumpt]\n"
+	src := messySrc + "\n//gofumpt:diagnose\nvar _ = 0\n"
 	flags := []string{"-heph-goos=" + runtime.GOOS, "-heph-goarch=" + runtime.GOARCH, "-heph-cgo-enabled=0"}
 	run := func(env []string) string {
 		t.Helper()
 		r := lintUnitIn(t, root, unit{
 			importPath: "example.com/p", module: "example.com/p",
-			files:  map[string]string{"p.go": messySrc},
+			files:  map[string]string{"p.go": src},
 			config: cfgBody(config),
 			args:   flags,
 			env:    env,
@@ -169,7 +173,10 @@ func TestNoSubprocessNoEnv(t *testing.T) {
 		"GL_TEST_RUN=1", "GL_DEBUG=" + glDebugAll,
 		"GOLANGCI_LINT_CACHE=" + filepath.Join(tools, "cache"),
 		"EXPTOSTD_SKIP_GO_VERSION_CHECK=1", "USETESTING_SKIP_GO_VERSION_CHECK=1",
-		"GOFUMPT_SPLIT_LONG_LINES=on",
+		"GOFUMPT_SPLIT_LONG_LINES=on", "GO_VERSION_TEST=go1.0.0",
+	}
+	if !strings.Contains(host, "gofumpt:diagnose version:") {
+		t.Fatalf("gofumpt's diagnose rewrite is not in the report, so GO_VERSION_TEST is untested:\n%s", host)
 	}
 	if got := run(runner); got != host {
 		t.Errorf("findings differ with a runner's environment\nhost:   %s\nrunner: %s", host, got)
