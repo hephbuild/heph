@@ -1444,13 +1444,30 @@ the source runs, and the store's key for a signing-in source covers the
 session's and its declared scopes', beside the keys of the credentials it
 was derived under. So material, derived credentials
 included, minted before a re-login or a logout, or by another run while a
-login was under way (from the state as it was), is never served after that
-login or logout ends, and a login landing mid-run cannot give two consumers
-of one run two keys. One accepted exemption: a login process killed outright
-(SIGKILL, a crash) runs nothing on its way out, so the generations it set
-before calling the source stay current until the next login, and material
-another run minted under it during the login can be served until it expires.
-`heph auth login --force` (or `heph auth logout <addr>`, or `--all`) ends it. No `generation` means signed out: the build
+login was under way (from the state as it was), is never served from heph's
+store after that login or logout ends, and a login landing mid-run cannot
+give two consumers of one run two keys. That promise covers heph's store,
+not a cache the vendor tool keeps in the state. Two accepted exemptions:
+
+- **A killed login.** A login process killed outright (SIGKILL, a crash)
+  runs nothing on its way out, so the generations it set before calling the
+  source stay current until the next login, and material another run minted
+  under them during the login can be served until it expires. `heph auth
+  login --force` (or `heph auth logout <addr>`, or `--all`) ends it.
+- **A vendor tool's own cache across a login (X9).** A build's acquire runs
+  the source's command without the state's lock; only a login holds it. A
+  source that clears the tool's cache when it signs in (the AWS CLI's role
+  cache, `home/.aws/cli/cache/`, see [aws](plugins/aws.md#what-heph-writes-and-where))
+  clears it once, after the login command. A CLI run that started under the
+  old sign-in and overlaps the login can write the old identity's role
+  credentials back into that cache after the clear, and the next acquire,
+  under the new generation, is handed them by the CLI until they expire (the
+  permission set's session duration, one hour by default). Taking the lock
+  on every acquire would hold every build on that state behind an
+  interactive login. To end it at once, run `heph auth logout <addr>` and
+  sign in again while no build is running.
+
+No `generation` means signed out: the build
 fails with `heph auth login <addr>` before any store lookup, whatever else
 the directory holds, and the next login empties it first. No other source's
 key moves. Nothing about the state, the generation or a choice reaches a
