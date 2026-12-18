@@ -1098,13 +1098,33 @@ builds them before anything waits on them. What never fetches it:
 credential's closure once: every target the fetch can reach, over every
 source whether or not it wins on this machine (each source's tools, runner,
 target and nested credentials, and their inputs, transitively). The walk
-reads definitions; it builds nothing. While it runs, a lookup skips the cache
-instead of waiting for it. Once it is done:
+reads definitions; it builds nothing. It runs in a task of its own, never in
+the frame of the target that started it, and ends with the request. While it
+runs, a lookup waits for it, holding no lock, so a target outside the set
+still gets its remote hit. A lookup skips the cache instead (counted as
+`closure_pending`) when waiting could deadlock or stall:
+
+- the target is built by a provider's executor under the walk, which may be
+  waiting on it;
+- any provider is building a target through its executor, the one way the
+  walk can come to wait on a target's run (the wait ends the moment one
+  starts);
+- the walk has not ended after 20 seconds, or the request is cancelled.
+
+That skip is the lookup's only. The target's upload, after its run, asks
+again: it waits for the walk whatever is building (it holds no lock and
+nothing waits on it), and a target outside the set then fetches the
+credential and writes to the cache.
+
+Once it is done:
 
 - A target in the set skips the cache until the cache is enabled, since the
   fetch may wait on it. A tool the credential's own source runs is therefore
   never read from the cache that credential unlocks; it is built locally. A
-  target a provider builds while the walk runs joins the set.
+  target a provider builds while the walk runs joins the set. Its own
+  dependencies do not: a fetch that reaches one of them, waiting for that
+  fetch, is refused as a cycle in the request's graph, and the lookup or
+  upload skips the cache (counted as `closure`) without turning it off.
 - Every other target waits for the request's one fetch, holding no lock, and
   then reads the enabled cache.
 - A closure that reaches the credential itself is a cycle. The cache is off

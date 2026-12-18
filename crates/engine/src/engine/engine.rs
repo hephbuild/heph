@@ -436,6 +436,10 @@ pub struct Engine {
     /// (a cheap no-op on every path) unless `caches:` is configured.
     pub(crate) remote_caches: Arc<crate::engine::RemoteCacheSet>,
 
+    /// Builds a provider asked for through its executor, in flight: while
+    /// one runs, no target waits on a cache credential's closure walk (D36).
+    pub(crate) provider_builds: crate::engine::cache_credential::ProviderBuilds,
+
     /// Every plugin's functions, keyed `(plugin, fn)`. Built
     /// incrementally while plugins register (`Arc::get_mut`, so only while the
     /// engine holds the only reference), then sealed into [`Self::function_slot`].
@@ -1148,6 +1152,7 @@ impl Engine {
             credential_store_swept: std::sync::Once::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),
             remote_caches,
+            provider_builds: Default::default(),
             functions: Arc::new(FunctionRegistry::default()),
             function_slot: FunctionSlot::new(),
             driver_schema_slot: hplugin::driver::DriverSchemaSlot::new(),
