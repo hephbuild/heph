@@ -607,18 +607,16 @@ const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
     //
     // All five moved once more when `heph.gcp.access_token` (the source
     // these present) gained `--min-expiry=15m`: 73bb1ce483ffbb57 and
-    // 383780d271338e6a before, and once more when it gained its
-    // `print-access-token` fallback, part of the declaration
-    // (a4364d6e0d4a33e2 and 2c376af1dd5b8b60 before). Every credential over
-    // that source is acquired again on its next run, which costs a gcloud
-    // call. Unreleased, so nobody re-acquires anything they had.
-    ("gcp_token_env", "9093dd28feddc81d"),
-    ("gcp_token_env_adc_on", "9093dd28feddc81d"),
-    ("gcp_token_env_adc_by_hand", "9093dd28feddc81d"),
+    // 383780d271338e6a before. Every credential over that source is
+    // acquired again on its next run, which costs a gcloud call. Unreleased,
+    // so nobody re-acquires anything they had.
+    ("gcp_token_env", "a4364d6e0d4a33e2"),
+    ("gcp_token_env_adc_on", "a4364d6e0d4a33e2"),
+    ("gcp_token_env_adc_by_hand", "a4364d6e0d4a33e2"),
     // Captured when `heph.gcp.token_env` was added (stage 4, U6), as its
     // default: the opt-out is byte for byte the presentation it was.
-    ("gcp_token_env_adc_off", "3f4ac346d667dc87"),
-    ("gcp_token_env_adc_off_by_hand", "3f4ac346d667dc87"),
+    ("gcp_token_env_adc_off", "2c376af1dd5b8b60"),
+    ("gcp_token_env_adc_off_by_hand", "2c376af1dd5b8b60"),
     // Captured when the `config_helper = False` opt-out was added, presenting
     // what was then `token_env()`'s default and is now `adc = False`.
     ("gcp_token_env_print_access_token", "abeafbaf59364f76"),
