@@ -1259,7 +1259,7 @@ impl SourceDecl {
                     .transpose()?
                     .unwrap_or_default();
                 validate_exec_tools(&tools, runner.as_deref().filter(|r| *r != "local"))?;
-                validate_exec_run(&run, &tools)?;
+                validate_exec_run(&run, &tools, "run")?;
                 let env = m
                     .get("env")
                     .map(|v| str_map(v, "env"))
@@ -1307,6 +1307,11 @@ impl SourceDecl {
                 )?;
                 let expires = Expires::path_only(expires, "exec")?;
                 let fallback = m.get("fallback").map(parse_exec_fallback).transpose()?;
+                // The fallback runs where `run` does and is rendered the same
+                // way, so it is checked the same way.
+                if let Some(f) = &fallback {
+                    validate_exec_run(&f.run, &tools, "fallback.run")?;
+                }
                 SourceKind::Exec {
                     run,
                     fields,
@@ -1567,12 +1572,14 @@ fn validate_exec_env(env: &BTreeMap<String, String>) -> anyhow::Result<()> {
 /// arguments after `run[0]` are templates as `env` values are; `run[0]` is
 /// the tools' file name and stays literal. A source without tools runs in
 /// the workspace root and its `run` is passed as written, as it always was.
-fn validate_exec_run(run: &[String], tools: &[String]) -> anyhow::Result<()> {
+/// `field` names the argv: `run`, or `fallback.run`, which runs in the same
+/// sandbox and is rendered the same way.
+fn validate_exec_run(run: &[String], tools: &[String], field: &str) -> anyhow::Result<()> {
     if tools.is_empty() {
         return Ok(());
     }
     for (i, arg) in run.iter().enumerate().skip(1) {
-        check_workspace_template(arg, &format!("`run` argument {i}"))?;
+        check_workspace_template(arg, &format!("`{field}` argument {i}"))?;
     }
     Ok(())
 }
@@ -1968,6 +1975,39 @@ mod tests {
             ("a NUL", ["cli", "a\0b"], "NUL"),
         ] {
             let err = exec_with_run(&run, &["//t:cli"]).expect_err(what);
+            assert!(format!("{err:#}").contains(want), "{what}: {err:#}");
+        }
+    }
+
+    /// A tools source's `fallback.run` runs in the same kept sandbox and is
+    /// rendered like `run`, so the declaration refuses in it what it refuses
+    /// in `run`, naming `fallback.run`; without tools it is passed as written.
+    #[test]
+    fn a_tools_sources_fallback_run_is_checked_as_run_is() {
+        let with_fallback = |fallback_run: &[&str], tools: &[&str]| {
+            let mut m = vec![
+                ("kind", s("exec")),
+                ("run", list(&["cli", "get"])),
+                ("fallback", map(&[("run", list(fallback_run))])),
+            ];
+            if !tools.is_empty() {
+                m.push(("tools", list(tools)));
+            }
+            SourceDecl::parse(&map(&m))
+        };
+        with_fallback(&["cli", "--config=${workspace}/c.ini", "$$5"], &["//t:cli"])
+            .expect("the workspace token and `$$` are what `run` takes");
+        with_fallback(&["aws", "${HOME}", "$x"], &[]).expect("no tools: passed as written");
+        for (what, run, want) in [
+            (
+                "a shell-ism",
+                ["cli", "${HOME}/x"],
+                "`fallback.run` argument 1",
+            ),
+            ("a near-miss", ["cli", "${workspaces}"], "the only token"),
+            ("a NUL", ["cli", "a\0b"], "NUL"),
+        ] {
+            let err = with_fallback(&run, &["//t:cli"]).expect_err(what);
             assert!(format!("{err:#}").contains(want), "{what}: {err:#}");
         }
     }

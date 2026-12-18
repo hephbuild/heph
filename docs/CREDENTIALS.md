@@ -252,7 +252,9 @@ cannot start, times out) or prints something its `fields` and `expires`
 cannot read (not UTF-8, empty, not JSON, a field missing, an expiry that does
 not parse). It is not a fall-through: it is the same source, run with the
 source's `tools`, `env`, `runner`, `timeout` and `kind`, and it must yield
-what `run` yields (checked when the credential is). Its own field map (none
+what `run` yields (checked when the credential is). With `tools`, its
+arguments after the first take `${workspace}` as `run`'s do, and are checked
+the same way when the BUILD file is evaluated. Its own field map (none
 reads stdout raw), expiry and `ttl` (the source's when unset) read its
 output. A cancel never runs it, and a debug log line names why it ran; when
 both fail, the error names both. It is part of the declaration, so of the
