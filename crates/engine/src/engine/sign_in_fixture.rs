@@ -6,7 +6,11 @@
 //! `{"kind": "fake.account", "config": {...}}`. Its config:
 //! - `session` (string): the state's one part; accounts naming the same
 //!   session share one sign-in.
-//! - `account` (string, `[a-z0-9]`): the choice's scope.
+//! - `account` (string, `[a-z0-9]`): the choice's scope, and the one scope
+//!   its sign-in declares.
+//! - `ask_scope` (string, optional): the scope `login` chooses in and
+//!   `acquire` reads the role in instead, as a source asking outside what it
+//!   declared would.
 //! - `roles` (list of strings): the options of the `role` choice.
 //! - `pass_env` (list of strings): passed through to its commands.
 //! - `cli` (string, optional): a program run as `<cli> login` by `login`
@@ -82,6 +86,14 @@ fn declared_role(config: &serde_json::Value) -> Option<String> {
         .get("role")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
+}
+
+/// The scope the role is asked and read in: `ask_scope`, else the account.
+fn role_scope<'a>(config: &'a serde_json::Value, account: &'a str) -> &'a str {
+    config
+        .get("ask_scope")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(account)
 }
 
 /// Plugin `fake`, serving component `fake.account`.
@@ -195,7 +207,7 @@ impl CredentialSource for FakeAccount {
         };
         let role = match declared_role(config) {
             Some(role) => Some(role),
-            None => ctx.choice("role", account).await?,
+            None => ctx.choice("role", role_scope(config, account)).await?,
         };
         let Some(role) = role else {
             return Ok(Acquired::NeedsLogin {
@@ -241,6 +253,7 @@ impl SignIn for FakeAccount {
         Ok(SignInDecl {
             state: vec![text(config, "session")?.to_owned()],
             pass_env: strings(config, "pass_env"),
+            scopes: vec![text(config, "account")?.to_owned()],
         })
     }
 
@@ -282,7 +295,7 @@ impl SignIn for FakeAccount {
             None => {
                 ctx.choose(ChoiceRequest {
                     id: "role".to_owned(),
-                    scope: account.to_owned(),
+                    scope: role_scope(config, account).to_owned(),
                     subject: format!("account {account}"),
                     options: strings(config, "roles"),
                     hint: Some("set `role` on the declaration".to_owned()),

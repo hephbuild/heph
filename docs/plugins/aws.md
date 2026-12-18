@@ -255,6 +255,13 @@ in the environment heph runs in. The `ca_bundle` and proxy settings of
   logout`: the SSO session's tokens (the refresh token included), the stored
   roles and the generated config. It survives reboots and is shared by every
   checkout. The state grows by a few KB per account and role.
+- Accounts behind one SSO session share its sign-in, and heph keys each
+  account's role credentials on that account's own login and on the
+  session's. Choosing or re-choosing a role for one account
+  (`--rechoose`) re-fetches that account's credentials only. A login that
+  signs in again (the device-code flow ran, `--force`, a session that was
+  signed out) or does not finish re-fetches every account's: it may have
+  signed in someone else.
 - A running heph (a long build, watch mode, the editor) keeps the
   credentials it already holds after a logout or a re-login, until they
   expire.

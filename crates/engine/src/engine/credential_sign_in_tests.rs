@@ -137,6 +137,39 @@ fn bad_pass_env_refused_at_kind_check() {
     }
 }
 
+/// I3: a declared scope that is not a choice scope is the declaration's
+/// error, at parse.
+#[test]
+fn bad_scope_refused_at_kind_check() {
+    let (engine, _dir) = engine_with_fake();
+    for bad in ["A", "a-b", "", "a_b"] {
+        let (spec, def) = declaration(vec![account(&[("account", s(bad))])]);
+        let err = engine
+            .check_declared_kinds(&spec.addr, &def)
+            .expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("declares a scope the host cannot key"),
+            "{bad:?}: {err:#}"
+        );
+    }
+}
+
+/// I3: the generation part of a store key. A declaration with no scopes
+/// keys on the session's alone, as before scopes; each declared scope
+/// follows in the declaration's order, `-` for one no login has moved.
+#[test]
+fn generation_key_shape() {
+    let generations = Generations {
+        session: "s".to_owned(),
+        scopes: [("b".to_owned(), "gb".to_owned())].into_iter().collect(),
+    };
+    assert_eq!(generation_key(&generations, &[]), "sign-in-generation:s");
+    assert_eq!(
+        generation_key(&generations, &["b".to_owned(), "a".to_owned()]),
+        "sign-in-generation:s;b=gb;a=-"
+    );
+}
+
 /// I-S9: a sign-in command gets the acquire allowlist, the display set
 /// (`XDG_*` homes defaulted to the real HOME's), the declaration's
 /// `pass_env` and its own `env` on top, and nothing else of the host's.

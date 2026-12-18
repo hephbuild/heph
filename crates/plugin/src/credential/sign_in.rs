@@ -38,6 +38,20 @@ pub struct SignInDecl {
     /// job's identity, which a source's own `env_digest` exists to prevent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pass_env: Vec<String>,
+    /// The choice scopes this declaration's material depends on (e.g. the
+    /// account it signs in to), each `[a-z0-9]{1,64}`: every `scope` its
+    /// sign-in asks [`LoginContext::choose`] with, or its acquire reads
+    /// with [`SourceContext::choice`]. The host refuses a choice in any
+    /// other scope.
+    ///
+    /// The host keeps a generation per scope beside the session's, and
+    /// keys this declaration's material on the session's and these. So a
+    /// login re-keys only the credentials whose scopes it signed in, unless
+    /// it may have changed whose session it is (it re-authenticated, ran an
+    /// interactive command, or did not finish), which re-keys every
+    /// credential on the state. An opaque string to the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// What `heph auth login` asks of a sign-in.

@@ -1425,18 +1425,30 @@ marks it. heph's own store holds only acquired material, short-lived by rule
 (see [What is on disk](#what-is-on-disk)): no source hands a vendor refresh
 token to the engine as material.
 
-**The generation.** A random value the host keeps beside the state. Login
-replaces it under the state's lock before its first change and again however
-it ends: signed in, failed or cancelled. A build reads it once per
-credential per run, before the material store and before the source runs,
-and the store's key for a signing-in source covers it, beside the keys of
-the credentials it was derived under. So material, derived credentials
+**The generation.** Random values the host keeps beside the state: the
+session's, and one per choice scope (an AWS account, say) a login has
+signed in. A source's sign-in declares the scopes its material depends on
+(`SignInDecl.scopes`), and the host refuses a choice, or a read of a stored
+one, in any other scope. Login replaces its declared scopes' generations
+under the state's lock before its first change and again however it ends:
+signed in, failed or cancelled. It replaces the session's too, which moves
+every credential on the state, when it may have changed whose session it
+is: it re-authenticated (`--force`, or a session the re-check found
+failing), the state was signed out, it ran an interactive command (a human
+signed in to something, maybe as someone else; the session's moves as the
+command starts, and again at the end), or it did not finish. So
+choosing a role for one account, or `--rechoose` of it, leaves the other
+accounts on the same session served from the store. A build reads the
+generations once per state per run, before the material store and before
+the source runs, and the store's key for a signing-in source covers the
+session's and its declared scopes', beside the keys of the credentials it
+was derived under. So material, derived credentials
 included, minted before a re-login or a logout, or by another run while a
 login was under way (from the state as it was), is never served after that
 login or logout ends, and a login landing mid-run cannot give two consumers
 of one run two keys. One accepted exemption: a login process killed outright
-(SIGKILL, a crash) runs nothing on its way out, so the generation it set
-before calling the source stays current until the next login, and material
+(SIGKILL, a crash) runs nothing on its way out, so the generations it set
+before calling the source stay current until the next login, and material
 another run minted under it during the login can be served until it expires.
 `heph auth login --force` (or `heph auth logout <addr>`, or `--all`) ends it. No `generation` means signed out: the build
 fails with `heph auth login <addr>` before any store lookup, whatever else

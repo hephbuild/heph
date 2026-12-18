@@ -398,6 +398,9 @@ fn sso_account_decl_keys_the_session_and_passes_transport() {
     let d = cfg(json!({"role": "Dev"})).decl();
     // The account and the role are not the state: one sign-in serves them.
     assert_eq!(d.state, [URL, "eu-west-1", "heph"]);
+    // The account is its choice scope: a login re-keys this account only.
+    let c = cfg(json!({"role": "Dev"}));
+    assert_eq!(d.scopes, std::slice::from_ref(&c.account_id));
     for name in ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "AWS_CA_BUNDLE"] {
         assert!(d.pass_env.iter().any(|n| n == name), "{name}");
     }
