@@ -46,7 +46,8 @@
 //! ephemeral tmp store, not this one.
 
 use crate::engine::local_cache::{
-    EntryWriter, Existence, LocalCache, NotFoundError, SizedReader, TargetStream, is_manifest_name,
+    EntryWriter, Existence, LocalCache, NotFoundError, SizedReader, StampedEntry, TargetStream,
+    is_manifest_name, read_unstamped,
 };
 use crate::engine::local_cache_fs::LocalCacheFS;
 use crate::engine::local_cache_sqlite::{LocalCacheSQLite, SqliteCacheWriter};
@@ -179,18 +180,30 @@ impl LocalCache for LocalCacheSpill {
     }
 
     /// A manifest, the only entry a write time is read for, goes to the
-    /// primary unstamped; any other blob is written as [`writer`](Self::writer)
-    /// would.
-    fn mirror_writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
+    /// primary with `written_at`; any other blob is written as
+    /// [`writer`](Self::writer) would.
+    fn writer_at(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        written_at: Option<i64>,
+    ) -> Result<Box<dyn EntryWriter>> {
         if Self::is_manifest(name) {
-            return Ok(self.primary.entry_writer_unstamped(addr, hashin, name)?);
+            return Ok(self
+                .primary
+                .entry_writer_at(addr, hashin, name, written_at)?);
         }
         self.writer(addr, hashin, name)
     }
 
-    /// From the primary, where every manifest lives.
-    fn written_at(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<i64>> {
-        self.primary.written_at(addr, hashin, name)
+    /// A manifest from the primary, where every manifest and its write time
+    /// live; any other blob with no write time.
+    fn read_stamped(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<StampedEntry>> {
+        if Self::is_manifest(name) {
+            return self.primary.read_stamped(addr, hashin, name);
+        }
+        read_unstamped(self, addr, hashin, name)
     }
 
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
