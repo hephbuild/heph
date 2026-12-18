@@ -2461,15 +2461,6 @@ impl Engine {
         {
             return Ok(Some(Skip::because(reason)));
         }
-        // A source still choosing among alternatives found none, or several,
-        // available here ([`parse_for_fetch`] replaced it otherwise).
-        if let Some(u) = source.undetected(&host_env, &|p: &Path| p.exists()) {
-            return Ok(Some(Skip {
-                reason: u.reason,
-                sign_in_repairs: false,
-                stops: u.ambiguous,
-            }));
-        }
         // A target has no cheap probe — you cannot ask "is this applicable
         // here?" of a target without running it — so it is selected by `when`
         // alone, which is exactly right for the case it serves: "am I in CI"
@@ -2508,15 +2499,6 @@ impl Engine {
         &'s self,
         source: &SourceDecl,
     ) -> anyhow::Result<Option<(&'static str, &'s Arc<dyn CredentialSource>)>> {
-        if source.is_detect() {
-            // `component` is `None` for it as for a target, and treating it
-            // as one would select it unprobed.
-            anyhow::bail!(
-                "the source {} still chooses among alternatives; it is never probed or \
-                 acquired itself",
-                source.label()
-            );
-        }
         let Some(component) = source.component() else {
             return Ok(None);
         };
@@ -2537,8 +2519,6 @@ impl Engine {
     /// presenter that asks for it ([`check_uniform`]).
     pub fn check_declared_kinds(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
         self.check_presenter_plugins(addr, def)?;
-        // A source choosing among alternatives is held to each one's checks:
-        // any of them may be the source on some host.
         for (index, entry) in def.sources.iter().enumerate() {
             if let Some(when) = &entry.when {
                 hbuiltins::plugincredential::source::check_when(
@@ -2547,28 +2527,19 @@ impl Engine {
                 )
                 .with_context(|| format!("credential {addr}: source {}", index + 1))?;
             }
-            for source in entry.alternatives() {
-                if let Some(when) = &source.when {
-                    hbuiltins::plugincredential::source::check_when(
-                        when,
-                        self.presenters.reservations().ci_detectors(),
-                    )
-                    .with_context(|| format!("credential {addr}: source {}", index + 1))?;
-                }
-                let Some((component, kind)) = self.source_component(source)? else {
-                    continue;
-                };
-                let yields = kind
-                    .yields(&source.config()?, self.presenters.kinds())
-                    .with_context(|| format!("credential {addr}: source `{component}`"))?;
-                self.check_source_kind(addr, def, index, source, &yields)?;
-            }
+            let Some((component, kind)) = self.source_component(entry)? else {
+                continue;
+            };
+            let yields = kind
+                .yields(&entry.config()?, self.presenters.kinds())
+                .with_context(|| format!("credential {addr}: source `{component}`"))?;
+            self.check_source_kind(addr, def, index, entry, &yields)?;
         }
 
         let credential = addr.format();
         let claims_of = |p: &Presentation| PresentationClaims::of(&self.presenters, &credential, p);
         let own = def.present.as_ref().map(claims_of).transpose()?;
-        let all = || def.sources.iter().flat_map(SourceDecl::alternatives);
+        let all = || def.sources.iter();
         let overrides = all()
             .map(|s| s.present.as_ref().map(claims_of).transpose())
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -2590,12 +2561,10 @@ impl Engine {
     /// [`PresenterPluginMissing`] naming the entry to add. A configured plugin
     /// that lacks the component is the kind check's [`UnknownPresenter`].
     pub fn check_presenter_plugins(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
-        let presentations = def.present.iter().chain(
-            def.sources
-                .iter()
-                .flat_map(SourceDecl::alternatives)
-                .filter_map(|s| s.present.as_ref()),
-        );
+        let presentations = def
+            .present
+            .iter()
+            .chain(def.sources.iter().filter_map(|s| s.present.as_ref()));
         for present in presentations {
             for call in present.calls()? {
                 if self.presenter(call.component).is_ok() {
@@ -2636,9 +2605,6 @@ impl Engine {
         source: &SourceDecl,
     ) -> anyhow::Result<SourceKinds> {
         self.check_presenter_plugins(addr, def)?;
-        // A source that found no single alternative here is shown as its
-        // first: every alternative passed the same checks.
-        let source = source.alternatives().next().unwrap_or(source);
         let kinds = self.presenters.kinds();
         let yields = match self.source_component(source)? {
             Some((_, kind)) => kind.yields(&source.config()?, kinds)?,
@@ -4916,15 +4882,12 @@ fn host_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// A credential's declaration as a fetch reads it: parsed, then each source
-/// that picks among alternatives resolved against this host
-/// ([`CredentialDef::detect_providers`], through [`host_env`]). Every
-/// fetch-time reader (the walk, the acquire, `heph auth`) goes through here,
-/// so they all see one chain. What the host offers chooses a source and
-/// reaches no key: the def hash covers the declaration, and the resolution
-/// key of a picked source is the one naming it would have.
+/// A credential's declaration as a fetch reads it. Every fetch-time reader
+/// (the walk, the acquire, `heph auth`) goes through here, so they all see
+/// one chain; a source names its identity-token provider, so nothing about
+/// the host picks one.
 pub fn parse_for_fetch(spec: &hplugin::provider::TargetSpec) -> anyhow::Result<CredentialDef> {
-    Ok(parse_declaration(spec)?.detect_providers(&host_env, &|p: &Path| p.exists()))
+    parse_declaration(spec)
 }
 
 /// How long a source's probe may take before it fails the walk (I8, O11,
@@ -5878,7 +5841,6 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: None,
-            detected: None,
         };
         let with_env = exec(BTreeMap::from([(
             "AWS_CONFIG_FILE".to_string(),
@@ -5900,7 +5862,6 @@ mod tests {
                 credentials: vec![],
                 present: None,
                 hint: None,
-                detected: None,
             },
         ] {
             let want = serde_json::to_string(&plain).expect("serialize");
@@ -5937,7 +5898,6 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: None,
-            detected: None,
         };
         let root = Path::new("/ws");
         let key = |tools: &[&str]| source_config_key(&exec(tools), root).expect("key");

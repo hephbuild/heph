@@ -108,7 +108,6 @@ fn env_def() -> CredentialDef {
             credentials: vec![],
             present: None,
             hint: None,
-            detected: None,
         }],
         present: None,
         ttl: None,

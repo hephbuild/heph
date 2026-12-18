@@ -32,9 +32,9 @@ use hplugin::credential::kit::{
     strings,
 };
 use hplugin::credential::{
-    Availability, CheckRequest, CiDetector, Claim, ConfigSection, CredentialPresenter, EnvName,
-    HelperField, HelperFieldType, IdTokenProvider, MergeRequest, Merged, PluginCredentialDecl,
-    PresentRequest, PresenterDecl, Rendered, RespondRequest, UnmatchedRequest, helper_dict_ty,
+    CheckRequest, CiDetector, Claim, ConfigSection, CredentialPresenter, EnvName, HelperField,
+    HelperFieldType, IdTokenProvider, MergeRequest, Merged, PluginCredentialDecl, PresentRequest,
+    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest, helper_dict_ty,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
 use percent_encoding::utf8_percent_encode;
@@ -49,19 +49,18 @@ pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
 
 /// What the gh plugin declares as a whole (G8): GitHub Actions sets
 /// `GITHUB_ACTIONS=true` in every job, so `when = "ci:github_actions"`
-/// detects it, and `heph.auth.oidc("github_actions")` is `actions_id_token`.
-/// A bare `heph.auth.oidc(...)` picks it where the job can mint a token:
-/// GitHub sets both request variables only for a job granted
-/// `id-token: write`.
+/// detects it, and `heph.auth.oidc("gh.actions")` (the plugin's provider
+/// [`ACTIONS_PROVIDER`], named as every component is) is `actions_id_token`.
 pub fn credential_decl() -> PluginCredentialDecl {
     PluginCredentialDecl {
         ci_detectors: vec![CiDetector::new(ACTIONS_NAME, ACTIONS_ENV).value("true")],
-        id_token_providers: vec![
-            IdTokenProvider::new(ACTIONS_NAME, ACTIONS_ID_TOKEN_FN)
-                .available_when(Availability::env(&[ID_TOKEN_URL_ENV, ID_TOKEN_BEARER_ENV])),
-        ],
+        id_token_providers: vec![IdTokenProvider::new(ACTIONS_PROVIDER, ACTIONS_ID_TOKEN_FN)],
     }
 }
+
+/// The local name of the gh plugin's identity-token provider:
+/// `heph.auth.oidc("gh.actions")`.
+pub const ACTIONS_PROVIDER: &str = "actions";
 
 /// The component name a decode error names.
 const COMPONENT: &str = "gh.git";
@@ -639,22 +638,16 @@ mod function_tests {
         );
         assert_eq!(
             decl.id_token_providers,
-            [
-                IdTokenProvider::new("github_actions", "actions_id_token").available_when(
-                    Availability::env(&[
-                        "ACTIONS_ID_TOKEN_REQUEST_URL",
-                        "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
-                    ])
-                )
-            ]
+            [IdTokenProvider::new("actions", "actions_id_token")]
         );
         let mut reg = hplugin::function::FunctionRegistry::default();
         reg.insert_with("gh", functions("gh"), &decl.id_token_providers)
             .expect("the provider's function is exported");
         assert_eq!(
-            reg.id_token_provider("github_actions"),
+            reg.id_token_provider("gh.actions"),
             Some(("gh", "actions_id_token"))
         );
+        assert_eq!(reg.id_token_provider("github_actions"), None);
     }
 
     #[test]

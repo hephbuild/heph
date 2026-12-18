@@ -185,19 +185,14 @@ pub struct PluginInfo {
 
 /// The name every provider/driver is reachable under: `<plugin>` when the
 /// component reports no local name (or its plugin's own), `<plugin>.<local>`
-/// otherwise.
-pub fn component_name(plugin: &str, local: &str) -> String {
-    if local.is_empty() || local == plugin {
-        plugin.to_string()
-    } else {
-        format!("{plugin}.{local}")
-    }
-}
+/// otherwise. One rule for every component, identity-token providers
+/// included, so it lives beside the function registry.
+pub use hplugin::function::component_name;
 
 /// The rule a plugin name follows: it is the `heph.<name>` namespace source
 /// files call its functions under, so it must be an identifier segment in
 /// the languages providers evaluate (the buildfile plugin's, for example).
-pub const PLUGIN_NAME_RULE: &str = "[a-z_][a-z0-9_]*";
+pub const PLUGIN_NAME_RULE: &str = hplugin::function::NAME_RULE;
 
 /// `PluginInit.name` for the test-only bare registrations, whose plugin is
 /// named after the component they construct — so not known until it exists.
@@ -207,11 +202,7 @@ const BARE_PLUGIN_NAME: &str = "";
 /// (`core`, `types`), which a plugin's namespace would collide with.
 const RESERVED_PLUGIN_NAMES: &[&str] = hplugin::function::STATIC_NAMESPACES;
 
-fn is_valid_name_segment(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
+use hplugin::function::is_valid_name_segment;
 
 /// The full name of a component `kind` ("provider"/"driver") reporting the
 /// local name `local`, inside plugin `plugin`. A local name follows the same

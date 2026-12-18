@@ -464,10 +464,11 @@ pub struct PluginCredentialDecl {
     /// `when = "ci:<name>"`: each name once across every registered plugin.
     #[serde(default)]
     pub ci_detectors: Vec<CiDetector>,
-    /// The identity-token providers the plugin's functions mint for, by the
-    /// name a source-constructing function takes (the auth plugin's
-    /// `oidc("<name>")`, for example): each name once across every
-    /// registered plugin, and each function one the plugin registers.
+    /// The identity-token providers the plugin's functions mint for, each
+    /// referenced as `<plugin>.<name>` (or `<plugin>`, for an empty name) by
+    /// a source-constructing function (the auth plugin's
+    /// `oidc("<plugin>.<name>")`, for example): each reference once, and each
+    /// function one the plugin registers.
     #[serde(default)]
     pub id_token_providers: Vec<IdTokenProvider>,
 }
@@ -520,18 +521,23 @@ impl CiDetector {
     }
 }
 
-/// An identity-token provider: `name` is minted by `function`, a function
-/// of the declaring plugin, called with the source constructor's arguments.
+/// An identity-token provider: minted by `function`, a function of the
+/// declaring plugin, called with the source constructor's arguments. A
+/// source names it the way every plugin component is named: `<plugin>` when
+/// `name` is empty, `<plugin>.<name>` otherwise
+/// ([`component_name`](crate::function::component_name)), so
+/// `heph.auth.oidc("<plugin>.<name>", …)`. There is no default provider: a
+/// source always names one.
+///
+/// Decoding ignores fields it does not know, so a declaration an older
+/// plugin wrote (with the `available` rules a bare `oidc()` once read) still
+/// loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdTokenProvider {
+    /// The local name.
     pub name: String,
     /// The local name of the plugin function, `heph.<plugin>.<function>`.
     pub function: String,
-    /// When a source constructor that names no provider may pick this one:
-    /// any rule that holds on the host makes it available. Empty, it is
-    /// used only when named.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub available: Vec<Availability>,
 }
 
 impl IdTokenProvider {
@@ -539,127 +545,8 @@ impl IdTokenProvider {
         Self {
             name: name.to_string(),
             function: function.to_string(),
-            available: Vec::new(),
         }
     }
-
-    /// Add one rule under which the provider is available.
-    #[must_use]
-    pub fn available_when(mut self, rule: Availability) -> Self {
-        self.available.push(rule);
-        self
-    }
-}
-
-/// One rule under which an identity-token provider is available on a host:
-/// every variable in `env` is set non-empty and every check in `files`
-/// passes. A rule checks nothing else, and reads only what it names.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Availability {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<FileCheck>,
-}
-
-/// A file an [`Availability`] rule needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileCheck {
-    /// This absolute path exists.
-    Path(String),
-    /// This variable is set and names a path that exists.
-    Env(String),
-}
-
-impl Availability {
-    /// A rule that holds when every one of `names` is set.
-    pub fn env(names: &[&str]) -> Self {
-        Self {
-            env: names.iter().map(|n| (*n).to_string()).collect(),
-            files: Vec::new(),
-        }
-    }
-
-    /// Whether the rule holds, reading variables through `env` (empty is
-    /// unset, as the caller's reader decides) and paths through `exists`.
-    pub fn holds(
-        &self,
-        env: &dyn Fn(&str) -> Option<String>,
-        exists: &dyn Fn(&std::path::Path) -> bool,
-    ) -> bool {
-        self.env
-            .iter()
-            .all(|n| env(n).is_some_and(|v| !v.is_empty()))
-            && self.files.iter().all(|f| match f {
-                FileCheck::Path(p) => exists(std::path::Path::new(p)),
-                FileCheck::Env(n) => env(n)
-                    .filter(|v| !v.is_empty())
-                    .is_some_and(|p| exists(std::path::Path::new(&p))),
-            })
-    }
-
-    /// What the rule needs, for a human: "`A` and `B` set".
-    pub fn describe(&self) -> String {
-        let mut parts = Vec::with_capacity(2 + self.files.len());
-        if !self.env.is_empty() {
-            let names: Vec<String> = self.env.iter().map(|n| format!("`{n}`")).collect();
-            parts.push(format!("{} set", names.join(" and ")));
-        }
-        for f in &self.files {
-            parts.push(match f {
-                FileCheck::Path(p) => format!("`{p}` exists"),
-                FileCheck::Env(n) => format!("`{n}` names a file that exists"),
-            });
-        }
-        parts.join(" and ")
-    }
-
-    /// Refuse a rule that could never be read as written: one that needs
-    /// nothing (it would always hold), a variable name no environment can
-    /// hold, or a relative path (relative to nothing the host fixes).
-    pub fn check(&self) -> anyhow::Result<()> {
-        if self.env.is_empty() && self.files.is_empty() {
-            anyhow::bail!("an availability rule needs at least one variable or file");
-        }
-        let var = |n: &str| -> anyhow::Result<()> {
-            if n.is_empty() || n.contains('=') || n.contains('\0') {
-                anyhow::bail!("an availability rule names the invalid variable {n:?}");
-            }
-            Ok(())
-        };
-        for n in &self.env {
-            var(n)?;
-        }
-        for f in &self.files {
-            match f {
-                FileCheck::Env(n) => var(n)?,
-                FileCheck::Path(p) if !std::path::Path::new(p).is_absolute() => {
-                    anyhow::bail!("an availability rule's path {p:?} is not absolute")
-                }
-                FileCheck::Path(_) => {}
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Whether any of `rules` holds ([`Availability::holds`]).
-pub fn any_available(
-    rules: &[Availability],
-    env: &dyn Fn(&str) -> Option<String>,
-    exists: &dyn Fn(&std::path::Path) -> bool,
-) -> bool {
-    rules.iter().any(|r| r.holds(env, exists))
-}
-
-/// What any of `rules` needs, for a human: "`A` set, or `B` set".
-pub fn describe_availability(rules: &[Availability]) -> String {
-    rules
-        .iter()
-        .map(Availability::describe)
-        .collect::<Vec<_>>()
-        .join(", or ")
 }
 
 /// A key a presentation claims of its presenter on a consumer: two
@@ -2151,69 +2038,21 @@ mod tests {
         assert!(serde_json::from_str::<Material>(entry).is_err());
     }
 
-    /// A rule holds when every variable is set non-empty and every file
-    /// check passes; a provider is available when any rule holds.
+    /// The declaration encodes as `{name, function}`, and one an older
+    /// plugin wrote with the `available` rules a bare `oidc()` once read
+    /// still decodes: the rules are ignored, not refused.
     #[test]
-    fn availability_is_all_of_a_rule_and_any_of_the_rules() {
-        let vars: BTreeMap<&str, &str> = [
-            ("A", "1"),
-            ("B", "2"),
-            ("EMPTY", ""),
-            ("FILE", "/present"),
-            ("GONE", "/absent"),
-        ]
-        .into();
-        let env = |n: &str| vars.get(n).map(|v| (*v).to_string());
-        let exists = |p: &std::path::Path| p == std::path::Path::new("/present");
-        let holds = |r: &Availability| r.holds(&env, &exists);
-
-        assert!(holds(&Availability::env(&["A", "B"])));
-        assert!(!holds(&Availability::env(&["A", "C"])), "all of a rule");
-        assert!(!holds(&Availability::env(&["EMPTY"])), "empty is unset");
-        let file = |f: FileCheck| Availability {
-            env: vec![],
-            files: vec![f],
-        };
-        assert!(holds(&file(FileCheck::Path("/present".into()))));
-        assert!(!holds(&file(FileCheck::Path("/absent".into()))));
-        assert!(holds(&file(FileCheck::Env("FILE".into()))));
-        assert!(
-            !holds(&file(FileCheck::Env("GONE".into()))),
-            "names a missing file"
-        );
-        assert!(!holds(&file(FileCheck::Env("C".into()))), "unset");
-        assert!(!holds(&file(FileCheck::Env("EMPTY".into()))), "empty");
-
-        let rules = [Availability::env(&["C"]), Availability::env(&["A"])];
-        assert!(any_available(&rules, &env, &exists), "any of the rules");
-        assert!(!any_available(&rules[..1], &env, &exists));
-        assert!(!any_available(&[], &env, &exists), "no rule: by name only");
-
-        let both = Availability {
-            env: vec!["A".into(), "B".into()],
-            files: vec![FileCheck::Path("/p".into()), FileCheck::Env("F".into())],
-        };
-        assert_eq!(
-            describe_availability(&[both, Availability::env(&["C"])]),
-            "`A` and `B` set and `/p` exists and `F` names a file that exists, or `C` set"
-        );
-    }
-
-    /// A declaration written before availability existed decodes with none,
-    /// and one with none encodes as it did.
-    #[test]
-    fn an_id_token_provider_without_availability_keeps_its_old_json() {
-        let old = r#"{"name":"x_ci","function":"mint"}"#;
-        let p: IdTokenProvider = serde_json::from_str(old).expect("decode");
+    fn an_id_token_provider_decodes_with_or_without_availability_rules() {
+        let json = r#"{"name":"x_ci","function":"mint"}"#;
+        let p: IdTokenProvider = serde_json::from_str(json).expect("decode");
         assert_eq!(p, IdTokenProvider::new("x_ci", "mint"));
-        assert_eq!(serde_json::to_string(&p).expect("encode"), old);
-        let with = p.available_when(Availability {
-            env: vec!["A".into()],
-            files: vec![FileCheck::Env("F".into())],
-        });
-        assert_eq!(
-            serde_json::to_string(&with).expect("encode"),
-            r#"{"name":"x_ci","function":"mint","available":[{"env":["A"],"files":[{"env":"F"}]}]}"#
-        );
+        assert_eq!(serde_json::to_string(&p).expect("encode"), json);
+        let older = r#"{"name":"x_ci","function":"mint","available":[{"env":["A"],"files":[{"env":"F"}]}]}"#;
+        let p: IdTokenProvider = serde_json::from_str(older).expect("decode");
+        assert_eq!(p, IdTokenProvider::new("x_ci", "mint"));
+        let decl: PluginCredentialDecl =
+            serde_json::from_str(&format!(r#"{{"id_token_providers":[{older}]}}"#))
+                .expect("decode the plugin declaration");
+        assert_eq!(decl.id_token_providers, [p]);
     }
 }

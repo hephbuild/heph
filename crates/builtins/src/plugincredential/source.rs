@@ -15,8 +15,8 @@
 
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
+use hplugin::credential::CiDetector;
 use hplugin::credential::source::{FieldMap, FieldRef, MaterialKindDecl};
-use hplugin::credential::{Availability, CiDetector, FileCheck};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -509,11 +509,6 @@ pub enum SourceKind {
     },
     /// A CI provider's OIDC endpoint. Yields `${id_token}`.
     Oidc { provider: String, audience: String },
-    /// A bare `heph.auth.oidc(...)`: the one candidate available on the
-    /// host is the source ([`SourceDecl::detect`], at fetch). None, or
-    /// several, and it is a skip ([`SourceDecl::undetected`]); it is never
-    /// probed or acquired itself.
-    Detect { candidates: Vec<Candidate> },
     /// One `GET` whose response is the credential, read as [`SourceKind::Exec`]
     /// reads stdout: a cloud metadata server, a local token endpoint.
     ///
@@ -750,12 +745,13 @@ impl InlineKind {
 pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The `provider` spellings an `oidc` source accepts; the parser checks against
-/// this list. Every other provider is a plugin's function (G8).
-pub(crate) const OIDC_PROVIDERS: &[&str] = &["generic"];
+/// this list. Each is the auth plugin's identity-token provider of that local
+/// name, `heph.auth.oidc("auth.<name>")`. Every other provider is a plugin's
+/// function (G8).
+pub(crate) const OIDC_PROVIDERS: &[&str] = &[GENERIC_OIDC_PROVIDER];
 
-/// The `provider` of the source a bare `heph.auth.oidc(...)` returns: it
-/// carries `candidates` and picks one at fetch ([`SourceKind::Detect`]).
-pub(crate) const OIDC_DETECT: &str = "detect";
+/// The builtin `oidc` provider: a token named by variable or file.
+pub(crate) const GENERIC_OIDC_PROVIDER: &str = "generic";
 
 impl SourceKind {
     pub fn kind_name(&self) -> &'static str {
@@ -764,7 +760,7 @@ impl SourceKind {
             Self::File { .. } => "file",
             Self::Exec { .. } => "exec",
             Self::Passthrough { .. } => "passthrough",
-            Self::Oidc { .. } | Self::Detect { .. } => "oidc",
+            Self::Oidc { .. } => "oidc",
             Self::Http { .. } => "http",
             Self::Socket { .. } => "socket",
             Self::Target { .. } => "target",
@@ -789,134 +785,9 @@ pub struct SourceDecl {
     pub present: Option<Presentation>,
     /// Shown when this source's probe fails. Every kind ships a default.
     pub hint: Option<String>,
-    /// The identity-token provider this source was picked as, when it is a
-    /// [`SourceKind::Detect`]'s one available candidate
-    /// ([`SourceDecl::detect`]). Shown in the label; never serialized, so
-    /// the resolution key is the named source's.
-    #[serde(skip)]
-    pub detected: Option<String>,
-}
-
-/// One identity-token provider a [`SourceKind::Detect`] may pick: the source
-/// naming it would have been, and when the host makes it available.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Candidate {
-    pub provider: String,
-    pub available: Vec<Availability>,
-    pub source: SourceDecl,
-}
-
-/// Why a [`SourceKind::Detect`] picked no candidate on this host.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Undetected {
-    pub reason: String,
-    /// Several were available: the walk stops here rather than fall through
-    /// to a lower source, since the author's chain meant this one.
-    pub ambiguous: bool,
 }
 
 impl SourceDecl {
-    /// The sources this entry may stand for: itself, or each candidate of a
-    /// [`SourceKind::Detect`]. What the static checks hold every one of.
-    pub fn alternatives(&self) -> impl Iterator<Item = &SourceDecl> {
-        let (one, many) = match &self.kind {
-            SourceKind::Detect { candidates } => (None, candidates.as_slice()),
-            _ => (Some(self), &[][..]),
-        };
-        one.into_iter().chain(many.iter().map(|c| &c.source))
-    }
-
-    /// Whether this is a [`SourceKind::Detect`] no host has resolved.
-    pub fn is_detect(&self) -> bool {
-        matches!(self.kind, SourceKind::Detect { .. })
-    }
-
-    /// The candidates available on the host `env` and `exists` read.
-    fn available<'a>(
-        candidates: &'a [Candidate],
-        env: &dyn Fn(&str) -> Option<String>,
-        exists: &dyn Fn(&std::path::Path) -> bool,
-    ) -> impl Iterator<Item = &'a Candidate> {
-        candidates
-            .iter()
-            .filter(move |c| hplugin::credential::any_available(&c.available, env, exists))
-    }
-
-    /// A [`SourceKind::Detect`] with exactly one available candidate is that
-    /// candidate's source, tagged [`detected`](Self::detected); anything
-    /// else is returned unchanged.
-    pub fn detect(
-        self,
-        env: &dyn Fn(&str) -> Option<String>,
-        exists: &dyn Fn(&std::path::Path) -> bool,
-    ) -> Self {
-        let picked = match &self.kind {
-            SourceKind::Detect { candidates } => {
-                let mut available = Self::available(candidates, env, exists);
-                match (available.next(), available.next()) {
-                    (Some(one), None) => Some(Self {
-                        detected: Some(one.provider.clone()),
-                        ..one.source.clone()
-                    }),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        picked.unwrap_or(self)
-    }
-
-    /// Why a [`SourceKind::Detect`] picks no candidate here: none is
-    /// available (each listed with what it needs), or several are. `None`
-    /// for any other source, and for a detect with exactly one.
-    pub fn undetected(
-        &self,
-        env: &dyn Fn(&str) -> Option<String>,
-        exists: &dyn Fn(&std::path::Path) -> bool,
-    ) -> Option<Undetected> {
-        let SourceKind::Detect { candidates } = &self.kind else {
-            return None;
-        };
-        let available: Vec<&str> = Self::available(candidates, env, exists)
-            .map(|c| c.provider.as_str())
-            .collect();
-        match available.as_slice() {
-            [_] => None,
-            [] => Some(Undetected {
-                reason: format!(
-                    "no identity-token provider is available here: {}",
-                    candidates
-                        .iter()
-                        .map(|c| format!(
-                            "`{}` needs {}",
-                            c.provider,
-                            hplugin::credential::describe_availability(&c.available)
-                        ))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ),
-                ambiguous: false,
-            }),
-            [first, others @ ..] => Some(Undetected {
-                reason: format!(
-                    "several identity-token providers are available here ({}), so heph will \
-                     not pick one: name one, as in `heph.auth.oidc(\"{first}\", …)`, or {} in \
-                     its place",
-                    available
-                        .iter()
-                        .map(|p| format!("`{p}`"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    others
-                        .iter()
-                        .map(|p| format!("`\"{p}\"`"))
-                        .collect::<Vec<_>>()
-                        .join(" or "),
-                ),
-                ambiguous: true,
-            }),
-        }
-    }
     /// The source component that probes and acquires this source
     /// (`<plugin>.<local>`), or `None` for a target, which core handles.
     pub fn component(&self) -> Option<&'static str> {
@@ -928,9 +799,7 @@ impl SourceDecl {
             SourceKind::Oidc { .. } => Some("auth.oidc"),
             SourceKind::Http { .. } => Some("auth.http"),
             SourceKind::Socket { .. } => Some("auth.socket"),
-            // No component probes it: the host resolves it to a candidate,
-            // or reports why it could not.
-            SourceKind::Target { .. } | SourceKind::Detect { .. } => None,
+            SourceKind::Target { .. } => None,
         }
     }
 
@@ -1037,14 +906,6 @@ impl SourceDecl {
 
     /// A one-line label for `heph auth status` / `heph auth explain`.
     pub fn label(&self) -> String {
-        let label = self.kind_label();
-        match &self.detected {
-            Some(provider) => format!("{label} (detected {provider})"),
-            None => label,
-        }
-    }
-
-    fn kind_label(&self) -> String {
         match &self.kind {
             SourceKind::Env { names, .. } => format!("env({})", names.join(",")),
             SourceKind::File { path, .. } => format!("file({path})"),
@@ -1065,14 +926,6 @@ impl SourceDecl {
                 format!("passthrough({})", names.join(","))
             }
             SourceKind::Oidc { provider, .. } => format!("oidc({provider})"),
-            SourceKind::Detect { candidates } => format!(
-                "oidc(detect: {})",
-                candidates
-                    .iter()
-                    .map(|c| c.provider.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
             // No query: a label is printed by status, explain and every
             // failure, and a query is where a URL carries a key.
             SourceKind::Http { url, .. } => {
@@ -1141,9 +994,6 @@ impl SourceDecl {
             SourceKind::Oidc { provider, .. } => {
                 format!("no {provider} OIDC endpoint is present in this environment")
             }
-            SourceKind::Detect { .. } => "name the provider, as in `heph.auth.oidc(\"<name>\", \
-                                          …)`, or set what exactly one of them needs"
-                .to_string(),
             SourceKind::Http { .. } | SourceKind::Socket { .. } => {
                 let vars = super::requests::template_vars(self);
                 if vars.is_empty() {
@@ -1183,7 +1033,6 @@ impl SourceDecl {
                 credentials: vec![],
                 present: None,
                 hint: None,
-                detected: None,
             }),
             Value::Map(m) => Self::parse_inline(m),
             other => anyhow::bail!(
@@ -1418,35 +1267,6 @@ impl SourceDecl {
                     .map(|v| string(v, "provider"))
                     .transpose()?
                     .unwrap_or_default();
-                if provider == OIDC_DETECT {
-                    reject(
-                        m,
-                        &[
-                            "kind",
-                            "when",
-                            "credentials",
-                            "present",
-                            "hint",
-                            "provider",
-                            "candidates",
-                        ],
-                        "oidc",
-                    )?;
-                    let candidates = parse_candidates(m.get("candidates").ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "a detecting `oidc` source needs `candidates`; `heph.auth.oidc(...)` \
-                             writes them"
-                        )
-                    })?)?;
-                    return Ok(Self {
-                        kind: SourceKind::Detect { candidates },
-                        when,
-                        credentials,
-                        present,
-                        hint,
-                        detected: None,
-                    });
-                }
                 // A provider a plugin registers is that plugin's function,
                 // which `heph.auth.oidc` calls; a hand-written dict cannot, so
                 // it is pointed at the function (G8).
@@ -1589,98 +1409,8 @@ impl SourceDecl {
             credentials,
             present,
             hint,
-            detected: None,
         })
     }
-}
-
-/// A detecting `oidc` source's `candidates`: each one a provider, the rules
-/// under which it is available, and the inline source naming it would have
-/// been. Not a target, not another detecting source, each provider once.
-fn parse_candidates(v: &Value) -> anyhow::Result<Vec<Candidate>> {
-    let Value::List(items) = v else {
-        anyhow::bail!("a detecting `oidc` source's `candidates` must be a list, got {v:?}");
-    };
-    if items.is_empty() {
-        anyhow::bail!("a detecting `oidc` source needs at least one candidate");
-    }
-    let mut out: Vec<Candidate> = Vec::with_capacity(items.len());
-    for item in items {
-        let Value::Map(m) = item else {
-            anyhow::bail!("an `oidc` candidate must be a dict, got {item:?}");
-        };
-        reject(m, &["provider", "available", "source"], "oidc candidate")?;
-        let provider = string(
-            m.get("provider")
-                .ok_or_else(|| anyhow::anyhow!("an `oidc` candidate needs a `provider`"))?,
-            "provider",
-        )?;
-        if out.iter().any(|c| c.provider == provider) {
-            anyhow::bail!("the `oidc` candidate `{provider}` is listed twice");
-        }
-        let available = match m.get("available") {
-            Some(Value::List(rules)) if !rules.is_empty() => rules
-                .iter()
-                .map(parse_availability)
-                .collect::<anyhow::Result<Vec<_>>>()
-                .map_err(|e| anyhow::anyhow!("the `oidc` candidate `{provider}`: {e:#}"))?,
-            _ => anyhow::bail!(
-                "the `oidc` candidate `{provider}` needs `available`, a non-empty list of rules"
-            ),
-        };
-        let source = match m.get("source") {
-            Some(s @ Value::Map(_)) => SourceDecl::parse(s)
-                .map_err(|e| anyhow::anyhow!("the `oidc` candidate `{provider}`: {e:#}"))?,
-            _ => anyhow::bail!("the `oidc` candidate `{provider}` needs an inline `source`"),
-        };
-        if source.is_detect() {
-            anyhow::bail!("the `oidc` candidate `{provider}` may not itself detect a provider");
-        }
-        out.push(Candidate {
-            provider,
-            available,
-            source,
-        });
-    }
-    Ok(out)
-}
-
-/// One availability rule, as [`Availability`]'s JSON: `env`, a list of
-/// names, and `files`, a list of `{"path": …}` or `{"env": …}`.
-fn parse_availability(v: &Value) -> anyhow::Result<Availability> {
-    let Value::Map(m) = v else {
-        anyhow::bail!("an availability rule must be a dict, got {v:?}");
-    };
-    reject(m, &["env", "files"], "availability rule")?;
-    let env = m
-        .get("env")
-        .map(|v| strings(v, "env"))
-        .transpose()?
-        .unwrap_or_default();
-    let files = match m.get("files") {
-        None => Vec::new(),
-        Some(Value::List(fs)) => fs
-            .iter()
-            .map(|f| match f {
-                Value::Map(fm) if fm.len() == 1 => match (fm.get("path"), fm.get("env")) {
-                    (Some(p), None) => Ok(FileCheck::Path(string(p, "path")?)),
-                    (None, Some(e)) => Ok(FileCheck::Env(string(e, "env")?)),
-                    _ => anyhow::bail!("a file check is `{{\"path\": …}}` or `{{\"env\": …}}`"),
-                },
-                other => {
-                    anyhow::bail!(
-                        "a file check is `{{\"path\": …}}` or `{{\"env\": …}}`, got {other:?}"
-                    )
-                }
-            })
-            .collect::<anyhow::Result<_>>()?,
-        Some(other) => {
-            anyhow::bail!("an availability rule's `files` must be a list, got {other:?}")
-        }
-    };
-    let rule = Availability { env, files };
-    rule.check()?;
-    Ok(rule)
 }
 
 /// The one template token an `exec` source's `env` values understand.
@@ -2661,77 +2391,13 @@ mod tests {
         }
     }
 
-    /// A detecting `oidc` dict (what a bare `heph.auth.oidc(...)` writes)
-    /// parses with its candidates, and is refused with a nested detecting
-    /// candidate, a target candidate, a provider listed twice, no rule, an
-    /// empty rule, or no candidate at all.
+    /// The detecting dict a bare `heph.auth.oidc(...)` once wrote is gone:
+    /// `provider = "detect"` is refused like any provider but `generic`.
     #[test]
-    fn a_detecting_oidc_source_refuses_malformed_candidates() {
-        let rule = |var: &str| map(&[("env", Value::List(vec![s(var)]))]);
-        let generic = map(&[("kind", s("oidc")), ("provider", s("generic"))]);
-        let cand = |p: &str, rules: Vec<Value>, source: Value| {
-            map(&[
-                ("provider", s(p)),
-                ("available", Value::List(rules)),
-                ("source", source),
-            ])
-        };
-        let detect = |cs: Vec<Value>| {
-            map(&[
-                ("kind", s("oidc")),
-                ("provider", s("detect")),
-                ("candidates", Value::List(cs)),
-            ])
-        };
-        let file_rule = map(&[("files", Value::List(vec![map(&[("env", s("TOKEN_FILE"))])]))]);
-        let ok = SourceDecl::parse(&detect(vec![
-            cand("generic", vec![rule("A"), file_rule], generic.clone()),
-            cand("other", vec![rule("B")], generic.clone()),
-        ]))
-        .expect("parses");
-        let SourceKind::Detect { candidates } = &ok.kind else {
-            panic!("{ok:?}");
-        };
-        assert_eq!(
-            candidates[0].available[1].files,
-            [FileCheck::Env("TOKEN_FILE".to_string())]
-        );
-        assert_eq!(ok.alternatives().count(), 2);
-
-        let nested = detect(vec![cand("generic", vec![rule("A")], generic.clone())]);
-        for (source, want) in [
-            (
-                detect(vec![cand("inner", vec![rule("A")], nested)]),
-                "may not itself detect a provider",
-            ),
-            (
-                detect(vec![cand("t", vec![rule("A")], s("//p:t"))]),
-                "needs an inline `source`",
-            ),
-            (
-                detect(vec![
-                    cand("generic", vec![rule("A")], generic.clone()),
-                    cand("generic", vec![rule("B")], generic.clone()),
-                ]),
-                "`generic` is listed twice",
-            ),
-            (
-                detect(vec![cand("generic", vec![], generic.clone())]),
-                "needs `available`, a non-empty list",
-            ),
-            (
-                detect(vec![cand("generic", vec![map(&[])], generic.clone())]),
-                "needs at least one variable or file",
-            ),
-            (detect(vec![]), "needs at least one candidate"),
-            (
-                map(&[("kind", s("oidc")), ("provider", s("detect"))]),
-                "needs `candidates`",
-            ),
-        ] {
-            let msg = format!("{:#}", SourceDecl::parse(&source).expect_err(want));
-            assert!(msg.contains(want), "{want:?} missing from: {msg}");
-        }
+    fn a_detecting_oidc_dict_is_refused() {
+        let detect = map(&[("kind", s("oidc")), ("provider", s("detect"))]);
+        let msg = format!("{:#}", SourceDecl::parse(&detect).expect_err("refused"));
+        assert!(msg.contains("not \"detect\""), "{msg}");
     }
 
     /// An `http` URL that starts with a host variable is the whole endpoint
@@ -2917,7 +2583,6 @@ mod tests {
                 credentials: vec![],
                 present: None,
                 hint: None,
-                detected: None,
             };
             assert!(
                 !d.default_hint(false).is_empty(),
@@ -2949,7 +2614,6 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: None,
-            detected: None,
         };
         let host = exec("vault", None).default_hint(false);
         assert_eq!(
@@ -2990,7 +2654,6 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: None,
-            detected: None,
         };
         assert!(!d.default_hint(false).contains("heph auth login"));
         assert!(

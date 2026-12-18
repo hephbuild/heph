@@ -36,8 +36,9 @@ use hplugin::htspec::FromSpecValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::source::{InlineKind, LITERAL_KEY, OIDC_DETECT, OIDC_PROVIDERS};
-use super::sources::{GENERIC_OIDC_TOKEN, GENERIC_OIDC_TOKEN_FILE};
+use super::presenters::AUTH_PLUGIN;
+use super::source::{GENERIC_OIDC_PROVIDER, InlineKind, LITERAL_KEY, OIDC_PROVIDERS};
+use hplugin::function::component_name;
 
 // ---------------------------------------------------------------------------
 // Signature helpers
@@ -64,78 +65,29 @@ fn field_map_ty() -> ParamType {
 }
 
 /// `heph.auth.oidc`: the function the builtin [`OIDC_PROVIDERS`] are
-/// declared under, so no other plugin can declare one of their names.
+/// declared under.
 pub(crate) const OIDC_FN: &str = "oidc";
 
 /// What the auth plugin declares as a whole: its builtin identity-token
-/// providers, each minted by [`OIDC_FN`], declared like any plugin's so the
-/// registry refuses another plugin naming one (`heph.auth.oidc` answers them
-/// itself and would never reach it). `generic` is available where its probe
-/// applies: either of its variables set.
+/// providers, each minted by [`OIDC_FN`], declared like any plugin's, so
+/// `generic` is referenced as every component is, `auth.generic`
+/// (`heph.auth.oidc` answers it itself and never calls back into the
+/// registry for it).
 pub fn credential_decl() -> hplugin::credential::PluginCredentialDecl {
-    use hplugin::credential::{Availability, IdTokenProvider};
     hplugin::credential::PluginCredentialDecl {
         id_token_providers: OIDC_PROVIDERS
             .iter()
-            .map(|p| match *p {
-                "generic" => IdTokenProvider::new(p, OIDC_FN)
-                    .available_when(Availability::env(&[GENERIC_OIDC_TOKEN]))
-                    .available_when(Availability::env(&[GENERIC_OIDC_TOKEN_FILE])),
-                _ => IdTokenProvider::new(p, OIDC_FN),
-            })
+            .map(|p| hplugin::credential::IdTokenProvider::new(p, OIDC_FN))
             .collect(),
         ..hplugin::credential::PluginCredentialDecl::default()
     }
 }
 
-/// `oidc`'s `provider`: one of [`OIDC_PROVIDERS`], the list the parser
-/// checks, or [`OIDC_DETECT`] with `candidates`.
+/// `oidc`'s `provider` in a source dict: one of [`OIDC_PROVIDERS`], the
+/// list the parser checks. (A plugin's provider is that plugin's function,
+/// which returns its own source.)
 fn oidc_provider_ty() -> ParamType {
-    ParamType::one_of(OIDC_PROVIDERS.iter().copied().chain([OIDC_DETECT]))
-}
-
-/// A detecting `oidc` source's `candidates` (`SourceKind::Detect`): each
-/// the source naming the provider would have been, and the rules under which
-/// it is available (`hplugin::credential::Availability`'s JSON).
-fn oidc_candidates_ty() -> ParamType {
-    let file_check = ParamType::union(vec![
-        ParamType::strukt(vec![("path", ParamType::String)]),
-        ParamType::strukt(vec![("env", ParamType::String)]),
-    ]);
-    ParamType::list(ParamType::strukt(vec![
-        ("provider", ParamType::String),
-        (
-            "available",
-            ParamType::list(ParamType::strukt(vec![
-                ("env", strs()),
-                ("files", ParamType::list(file_check)),
-            ])),
-        ),
-        ("source", source_fields_ty(false)),
-    ]))
-}
-
-/// An availability rule as the value a detecting source carries.
-fn availability_value(rule: &hplugin::credential::Availability) -> Value {
-    use hplugin::credential::FileCheck;
-    let files = rule
-        .files
-        .iter()
-        .map(|f| {
-            let (k, v) = match f {
-                FileCheck::Path(p) => ("path", p),
-                FileCheck::Env(n) => ("env", n),
-            };
-            Value::Map(HashMap::from([(k.to_string(), s(v.clone()))]))
-        })
-        .collect();
-    Value::Map(HashMap::from([
-        (
-            "env".to_string(),
-            Value::List(rule.env.iter().cloned().map(s).collect()),
-        ),
-        ("files".to_string(), Value::List(files)),
-    ]))
+    ParamType::one_of(OIDC_PROVIDERS.iter().copied())
 }
 
 /// `present.helper`: a presenter component, or a dict naming one under
@@ -182,13 +134,7 @@ pub(crate) fn http_expires_ty() -> ParamType {
 /// The shape a source constructor returns: one struct covering every inline
 /// kind's fields, which is what the driver's own schema says too.
 pub(crate) fn source_ty() -> ParamType {
-    source_fields_ty(true)
-}
-
-/// [`source_ty`]; `candidates` only at the top, since a candidate is never
-/// itself a detecting source.
-fn source_fields_ty(with_candidates: bool) -> ParamType {
-    let mut fields = vec![
+    ParamType::strukt(vec![
         (
             "kind",
             ParamType::one_of(InlineKind::ALL.iter().map(|k| k.name())),
@@ -218,11 +164,7 @@ fn source_fields_ty(with_candidates: bool) -> ParamType {
         ("headers", str_map()),
         ("probe", ParamType::one_of(["connect"])),
         ("request", socket_request_ty()),
-    ];
-    if with_candidates {
-        fields.push(("candidates", oidc_candidates_ty()));
-    }
-    ParamType::strukt(fields)
+    ])
 }
 
 /// A `socket` source's `request`: a path, or the full request.
@@ -409,12 +351,15 @@ fn present_def(
 // The functions
 // ---------------------------------------------------------------------------
 
-/// `heph.auth.oidc`. `generic` is the builtin `oidc` source. Any other
-/// provider is the function a plugin declares for it
+/// `heph.auth.oidc("<provider>", …)`. The provider is a reference, named the
+/// way every plugin component is: `<plugin>.<local>` (or `<plugin>`). The
+/// auth plugin's own, `auth.generic`, is the builtin `oidc` source. Any
+/// other is the function the plugin declares for it
 /// ([`IdTokenProvider`](hplugin::credential::IdTokenProvider)), called
 /// through the engine's function registry with the same arguments (G8): the
-/// `auth` plugin names no provider's endpoint itself (I16), and a provider no
-/// configured plugin declares is refused, listing those that are.
+/// `auth` plugin names no provider's endpoint itself (I16). There is no
+/// default: a call naming no provider, or one no configured plugin declares,
+/// is refused at BUILD evaluation, listing the providers there are.
 struct Oidc {
     functions: Arc<FunctionSlot>,
 }
@@ -422,70 +367,54 @@ struct Oidc {
 #[async_trait]
 impl PluginFn for Oidc {
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
-        match args.positional.first() {
-            Some(Value::String(p)) => self.named(ctx, p, &args).await,
-            _ => self.detecting(ctx, &args).await,
-        }
+        let Some(Value::String(reference)) = args.positional.first() else {
+            let registry = self.functions.get()?;
+            let example = component_name(AUTH_PLUGIN, GENERIC_OIDC_PROVIDER);
+            anyhow::bail!(
+                "heph.auth.oidc names no identity-token provider: name one, as in \
+                 `heph.auth.oidc(\"{example}\", audience = …)`; the providers are {}. A \
+                 plugin's provider is `<plugin>.<name>`; `heph tool plugins` lists the \
+                 configured plugins",
+                providers(&registry)
+            );
+        };
+        self.named(ctx, reference, &args).await
     }
 }
 
-impl Oidc {
-    /// A bare `heph.auth.oidc(...)`: a detecting source whose candidates are
-    /// every provider that says when it is available — the builtins, then
-    /// the plugins' by name — each the source naming it returns. Reads no
-    /// environment: the host picks at fetch (`SourceDecl::detect`).
-    async fn detecting(&self, ctx: &FnCallContext<'_>, args: &FnArgs) -> anyhow::Result<FnOutcome> {
-        let providers: Vec<(String, Vec<hplugin::credential::Availability>)> = {
-            let registry = self.functions.get()?;
-            credential_decl()
-                .id_token_providers
-                .into_iter()
-                .map(|p| (p.name, p.available))
-                .chain(
-                    registry
-                        .id_token_provider_decls()
-                        .filter(|(_, d)| !OIDC_PROVIDERS.contains(&d.name.as_str()))
-                        .map(|(_, d)| (d.name.clone(), d.available.clone())),
-                )
-                .filter(|(_, available)| !available.is_empty())
-                .collect()
-        };
-        let mut outcome = FnOutcome::from(Value::Null());
-        let mut candidates = Vec::with_capacity(providers.len());
-        for (provider, available) in providers {
-            let inner = self.named(ctx, &provider, args).await?;
-            let source = outcome.absorb(inner);
-            candidates.push(Value::Map(HashMap::from([
-                ("provider".to_string(), s(provider)),
-                (
-                    "available".to_string(),
-                    Value::List(available.iter().map(availability_value).collect()),
-                ),
-                ("source".to_string(), source),
-            ])));
-        }
-        let mut out = HashMap::from([
-            ("kind".to_string(), s("oidc")),
-            ("provider".to_string(), s(OIDC_DETECT)),
-            ("candidates".to_string(), Value::List(candidates)),
-        ]);
-        apply_common(&mut out, args);
-        outcome.set_value(Value::Map(out));
-        Ok(outcome)
-    }
+/// The registered identity-token providers, for an error: the auth
+/// plugin's builtins first, then every plugin's, by reference.
+fn providers(registry: &hplugin::function::FunctionRegistry) -> String {
+    let builtins: Vec<String> = OIDC_PROVIDERS
+        .iter()
+        .map(|p| component_name(AUTH_PLUGIN, p))
+        .collect();
+    builtins
+        .iter()
+        .map(String::as_str)
+        .chain(
+            registry
+                .id_token_providers()
+                .filter(|r| !builtins.iter().any(|b| b == r)),
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
-    /// `heph.auth.oidc("<provider>", ...)`.
+impl Oidc {
     async fn named(
         &self,
         ctx: &FnCallContext<'_>,
-        provider: &str,
+        reference: &str,
         args: &FnArgs,
     ) -> anyhow::Result<FnOutcome> {
-        let provider = provider.to_string();
-        if OIDC_PROVIDERS.contains(&provider.as_str()) {
+        if let Some(builtin) = OIDC_PROVIDERS
+            .iter()
+            .find(|p| component_name(AUTH_PLUGIN, p) == reference)
+        {
             let mut out = HashMap::from([
                 ("kind".to_string(), s("oidc")),
-                ("provider".to_string(), s(provider)),
+                ("provider".to_string(), s(*builtin)),
             ]);
             if let Some(a) = opt_str(args, "audience") {
                 out.insert("audience".to_string(), s(a));
@@ -494,27 +423,25 @@ impl Oidc {
             return Ok(Value::Map(out).into());
         }
         let registry = self.functions.get()?;
-        let Some((plugin, func)) = registry.id_token_provider(&provider) else {
-            // The auth plugin declares its builtins too, so a registry that
-            // holds it lists them already: builtins first, once.
-            let known: Vec<&str> = OIDC_PROVIDERS
-                .iter()
-                .copied()
-                .chain(
-                    registry
-                        .id_token_providers()
-                        .filter(|p| !OIDC_PROVIDERS.contains(p)),
+        let Some((plugin, func)) = registry.id_token_provider(reference) else {
+            let owner = reference.split_once('.').map_or(reference, |(p, _)| p);
+            let why = if registry.has_plugin(owner) {
+                format!("plugin `{owner}` declares no identity-token provider `{reference}`")
+            } else {
+                format!(
+                    "`{reference}` would be the `{owner}` plugin's, and this workspace configures \
+                     no plugin `{owner}` with identity-token providers: add its entry (`path:` or \
+                     `url:` of its manifest) to `plugins:` in `.hephconfig`"
                 )
-                .collect();
+            };
             anyhow::bail!(
-                "heph.auth.oidc({provider:?}): no configured plugin provides the identity-token \
-                 provider {provider:?}; the providers are {}. A plugin declares its own; `heph \
-                 tool plugins` lists the configured plugins",
-                known.join(", ")
+                "heph.auth.oidc({reference:?}): {why}. The providers are {}; `heph tool plugins` \
+                 lists the configured plugins",
+                providers(&registry)
             );
         };
         let target = registry.resolve(plugin, func)?;
-        let what = format!("heph.auth.oidc({provider:?}) calling heph.{plugin}.{func}");
+        let what = format!("heph.auth.oidc({reference:?}) calling heph.{plugin}.{func}");
         let named = ["audience", "when", "credentials", "present", "hint"]
             .into_iter()
             .filter_map(|k| {
@@ -550,8 +477,9 @@ fn oidc_def(functions: Arc<FunctionSlot>) -> PluginFnDef {
         name: OIDC_FN.to_string(),
         signature: FnSignature {
             // Which providers exist is known only once every plugin has
-            // registered, so the schema says string and the body checks.
-            // Without one, the host picks the one available at fetch.
+            // registered, so the schema says string and the body checks. It
+            // is optional here only so that a call naming none reaches the
+            // body, which refuses it listing the providers there are.
             positional: vec![Param::optional(
                 "provider",
                 ParamType::String,
@@ -564,10 +492,9 @@ fn oidc_def(functions: Arc<FunctionSlot>) -> PluginFnDef {
         doc: "A source minting a workload-identity token. Probes that the provider is \
               present — on a laptop that probe fails cleanly, which is what lets this sit \
               above a CLI source in a chain that serves both. Yields `${id_token}`. \
-              Without `provider`, heph uses the one provider available where the credential \
-              is fetched (each declares when it is), and refuses when none or several are. \
-              `provider` is `generic` (a token named by variable or file) or a provider a \
-              configured plugin declares, whose function this calls with the same \
+              `provider` is required, and named as every plugin component is: \
+              `auth.generic` (a token named by variable or file), or `<plugin>.<name>`, a \
+              provider a configured plugin declares, whose function this calls with the same \
               arguments; `heph tool plugins` lists the configured plugins."
             .to_string(),
         func: Arc::new(Oidc { functions }),
@@ -977,9 +904,11 @@ mod tests {
     /// provider's name and the function minting it.
     const IDP_PLUGIN: &str = "idp";
     const IDP_PROVIDER: &str = "fixture_ci";
+    /// How a source names it: `<plugin>.<local>`.
+    const IDP_REF: &str = "idp.fixture_ci";
     const IDP_FN: &str = "mint";
-    /// What makes the fixture provider available.
-    const IDP_ENV: &str = "FIXTURE_ID_TOKEN";
+    /// How a source names the builtin `generic` provider.
+    const GENERIC_REF: &str = "auth.generic";
 
     /// Stands in for a plugin's minting function: an http source whose URL
     /// carries the named arguments it was given, sorted, so a test sees what
@@ -1016,41 +945,18 @@ mod tests {
         credential_decl().id_token_providers
     }
 
-    /// A plugin declaring a builtin provider's name is refused at
-    /// registration: `heph.auth.oidc` answers that name itself and would
-    /// never call the plugin's function.
+    /// The auth plugin's builtin providers are named as every component is,
+    /// `auth.<name>`: another plugin's same local name is its own reference
+    /// and can never stand for one.
     #[test]
-    fn a_plugin_declaring_a_builtin_oidc_provider_is_refused() {
-        let mut reg = hplugin::function::FunctionRegistry::default();
-        reg.insert_with("auth", definitions(FunctionSlot::new()), &auth_providers())
-            .expect("auth");
-        for builtin in OIDC_PROVIDERS {
-            let err = reg
-                .insert_with(
-                    IDP_PLUGIN,
-                    vec![PluginFnDef {
-                        name: IDP_FN.to_string(),
-                        signature: FnSignature {
-                            positional: vec![],
-                            named: vec![],
-                            variadic: None,
-                            returns: source_ty(),
-                        },
-                        doc: String::new(),
-                        func: Arc::new(StubIdToken),
-                    }],
-                    &[hplugin::credential::IdTokenProvider::new(builtin, IDP_FN)],
-                )
-                .expect_err("a builtin provider name is the auth plugin's");
-            let msg = format!("{err:#}");
-            assert!(
-                msg.contains(&format!(
-                    "identity-token provider `{builtin}`, which plugin \"auth\" already provides"
-                )),
-                "{msg}"
-            );
-        }
-        assert_eq!(reg.id_token_provider("generic"), Some(("auth", OIDC_FN)));
+    fn the_builtin_oidc_providers_are_referenced_from_the_auth_plugin() {
+        let (reg, _slot) = registry(true);
+        assert_eq!(reg.id_token_provider(GENERIC_REF), Some(("auth", OIDC_FN)));
+        assert_eq!(reg.id_token_provider("generic"), None);
+        assert_eq!(
+            reg.id_token_providers().collect::<Vec<_>>(),
+            [GENERIC_REF, IDP_REF]
+        );
     }
 
     fn registry(with_idp: bool) -> (Arc<hplugin::function::FunctionRegistry>, Arc<FunctionSlot>) {
@@ -1072,10 +978,10 @@ mod tests {
                     doc: String::new(),
                     func: Arc::new(StubIdToken),
                 }],
-                &[
-                    hplugin::credential::IdTokenProvider::new(IDP_PROVIDER, IDP_FN)
-                        .available_when(hplugin::credential::Availability::env(&[IDP_ENV])),
-                ],
+                &[hplugin::credential::IdTokenProvider::new(
+                    IDP_PROVIDER,
+                    IDP_FN,
+                )],
             )
             .expect("idp");
         }
@@ -1188,7 +1094,7 @@ mod tests {
             ),
             (
                 "oidc",
-                vec![s(IDP_PROVIDER)],
+                vec![s(IDP_REF)],
                 vec![("audience", s("sts.amazonaws.com"))],
             ),
             (
@@ -1286,7 +1192,7 @@ mod tests {
         );
         assert_eq!(
             field_ty(&source, "provider"),
-            ParamType::one_of(["generic", "detect"])
+            ParamType::one_of(["generic"])
         );
         // The helper names a presenter component: an open set, which the
         // registry checks, so the schema offers no literals for it.
@@ -1294,8 +1200,8 @@ mod tests {
         assert!(helper.literals().is_empty(), "{}", helper.render());
 
         // `oidc`'s provider is an open set (what plugins declare), so the
-        // schema says string and the body checks it. It is optional: without
-        // it, the host picks the one available at fetch.
+        // schema says string and the body checks it. Optional in the schema
+        // only so the body can refuse a call naming none with the list.
         let defs = definitions(FunctionSlot::new());
         let oidc = defs.iter().find(|d| d.name == "oidc").expect("oidc");
         let provider = &oidc.signature.positional[0];
@@ -1305,7 +1211,7 @@ mod tests {
             Some(Value::Null()),
             "provider is optional"
         );
-        for ok in [IDP_PROVIDER, "generic"] {
+        for ok in [IDP_REF, GENERIC_REF] {
             call("oidc", vec![s(ok)], &[]).unwrap_or_else(|e| panic!("{ok:?}: {e:#}"));
         }
     }
@@ -1318,7 +1224,7 @@ mod tests {
         let want = s("$U&audience=sts.amazonaws.com&hint=h&when=ci");
         let got = call(
             "oidc",
-            vec![s(IDP_PROVIDER)],
+            vec![s(IDP_REF)],
             &[
                 ("audience", s("sts.amazonaws.com")),
                 ("when", s("ci")),
@@ -1332,7 +1238,7 @@ mod tests {
         };
         assert_eq!(m.get("kind"), Some(&s("http")));
         assert_eq!(m.get("url"), Some(&want));
-        let generic = call("oidc", vec![s("generic")], &[("audience", s("a"))]).expect("generic");
+        let generic = call("oidc", vec![s(GENERIC_REF)], &[("audience", s("a"))]).expect("generic");
         assert_eq!(
             generic,
             Value::Map(HashMap::from([
@@ -1343,109 +1249,63 @@ mod tests {
         );
     }
 
-    /// G8: a provider no registered plugin declares fails at the call with
-    /// the generic text, listing the providers there are; the auth plugin
-    /// maps no name to a plugin. `generic` needs no plugin.
+    /// G8: a provider no configured plugin declares fails at BUILD
+    /// evaluation, listing the providers there are by reference. A reference
+    /// whose plugin is not configured points at `plugins:`; one whose plugin
+    /// is configured says that plugin declares no such provider. A bare local
+    /// name (the old spelling) is a reference to a plugin of that name.
+    /// `auth.generic` needs no plugin.
     #[test]
     fn oidc_without_a_declaring_plugin_lists_the_providers() {
-        let err = call_in(false, "oidc", vec![s(IDP_PROVIDER)], &[]).expect_err("refused");
-        let msg = format!("{err:#}");
+        let refused = |with_idp: bool, reference: &str| {
+            let err = call_in(with_idp, "oidc", vec![s(reference)], &[]).expect_err("refused");
+            format!("{err:#}")
+        };
+        let msg = refused(false, IDP_REF);
         for want in [
-            "no configured plugin provides the identity-token provider \"fixture_ci\"",
-            "the providers are generic.",
+            "heph.auth.oidc(\"idp.fixture_ci\"): `idp.fixture_ci` would be the `idp` plugin's",
+            "to `plugins:` in `.hephconfig`",
+            "The providers are auth.generic;",
             "heph tool plugins",
         ] {
             assert!(msg.contains(want), "{want:?} missing from: {msg}");
         }
-        let err = call_in(true, "oidc", vec![s("nope")], &[]).expect_err("refused");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("the providers are generic, fixture_ci."),
-            "{msg}"
-        );
-        call_in(false, "oidc", vec![s("generic")], &[]).expect("generic needs no plugin");
-    }
-
-    /// A bare `oidc(...)` lists every provider that declares when it is
-    /// available — builtins first, then plugins' — each as exactly the source
-    /// naming it returns, and reads nothing of the host: the host picks at
-    /// fetch. With one available it is that provider's source, labelled as
-    /// detected and keyed as the named one; with none or several, it says why.
-    #[test]
-    fn a_bare_oidc_detects_its_provider_at_fetch() {
-        use super::super::source::{SourceDecl, SourceKind};
-        let named = [("audience", s("sts.amazonaws.com")), ("when", s("ci"))];
-        let bare = call("oidc", vec![], &named).expect("bare");
-        let detect = SourceDecl::parse(&bare).expect("parses");
-        let SourceKind::Detect { candidates } = &detect.kind else {
-            panic!("not a detecting source: {detect:?}");
-        };
-        let providers: Vec<&str> = candidates.iter().map(|c| c.provider.as_str()).collect();
-        assert_eq!(providers, ["generic", IDP_PROVIDER]);
-        for c in candidates {
-            let alone = call("oidc", vec![s(&c.provider)], &named).expect("named");
-            assert_eq!(
-                c.source,
-                SourceDecl::parse(&alone).expect("parses"),
-                "{}",
-                c.provider
+        let msg = refused(true, "idp.nope");
+        for want in [
+            "plugin `idp` declares no identity-token provider `idp.nope`",
+            "The providers are auth.generic, idp.fixture_ci;",
+        ] {
+            assert!(msg.contains(want), "{want:?} missing from: {msg}");
+        }
+        for old in [IDP_PROVIDER, "generic", "", "auth"] {
+            let msg = refused(true, old);
+            assert!(
+                msg.contains("The providers are auth.generic, idp.fixture_ci;"),
+                "{old:?}: {msg}"
             );
         }
-        assert_eq!(detect.label(), "oidc(detect: generic, fixture_ci)");
-        let no_files = |_: &std::path::Path| false;
+        call_in(false, "oidc", vec![s(GENERIC_REF)], &[]).expect("auth.generic needs no plugin");
+    }
 
-        // One available: that provider's source, with the named key.
-        let env = |n: &str| (n == IDP_ENV).then(|| "1".to_string());
-        assert_eq!(detect.undetected(&env, &no_files), None);
-        let picked = detect.clone().detect(&env, &no_files);
-        assert_eq!(picked.detected.as_deref(), Some(IDP_PROVIDER));
-        assert!(
-            picked.label().ends_with(" (detected fixture_ci)"),
-            "{}",
-            picked.label()
+    /// A bare `oidc(...)` names no provider and is refused at BUILD
+    /// evaluation, pointing at the named form and listing the providers.
+    #[test]
+    fn a_bare_oidc_is_refused_listing_the_providers() {
+        let named = [("audience", s("sts.amazonaws.com"))];
+        let msg = format!("{:#}", call("oidc", vec![], &named).expect_err("refused"));
+        for want in [
+            "heph.auth.oidc names no identity-token provider",
+            "`heph.auth.oidc(\"auth.generic\", audience = …)`",
+            "the providers are auth.generic, idp.fixture_ci.",
+            "`<plugin>.<name>`",
+        ] {
+            assert!(msg.contains(want), "{want:?} missing from: {msg}");
+        }
+        let msg = format!(
+            "{:#}",
+            call_in(false, "oidc", vec![], &[]).expect_err("refused")
         );
-        assert_eq!(
-            serde_json::to_string(&picked).expect("key"),
-            serde_json::to_string(&candidates[1].source).expect("key"),
-            "the resolution key is the named source's"
-        );
-
-        // None: each provider with what it needs.
-        let unset = |_: &str| None;
-        let none = detect.undetected(&unset, &no_files).expect("none");
-        assert!(!none.ambiguous);
-        assert_eq!(
-            none.reason,
-            "no identity-token provider is available here: `generic` needs `HEPH_OIDC_TOKEN` \
-             set, or `HEPH_OIDC_TOKEN_FILE` set; `fixture_ci` needs `FIXTURE_ID_TOKEN` set"
-        );
-        assert_eq!(
-            detect.clone().detect(&unset, &no_files),
-            detect,
-            "kept as it is"
-        );
-
-        // Several: refused, naming them.
-        let all = |_: &str| Some("1".to_string());
-        let several = detect.undetected(&all, &no_files).expect("several");
-        assert!(several.ambiguous);
-        assert!(
-            several.reason.contains(
-                "several identity-token providers are available here (`generic`, `fixture_ci`)"
-            ) && several.reason.contains(
-                "name one, as in `heph.auth.oidc(\"generic\", …)`, or `\"fixture_ci\"` in its place"
-            ),
-            "{}",
-            several.reason
-        );
-        assert_eq!(detect.clone().detect(&all, &no_files), detect);
-
-        // Only the configured plugins' providers are candidates.
-        let only_builtin = call_in(false, "oidc", vec![], &[]).expect("bare");
-        let d = SourceDecl::parse(&only_builtin).expect("parses");
-        assert_eq!(d.label(), "oidc(detect: generic)");
-        // A bad provider name is still refused.
-        call("oidc", vec![s("nope")], &[]).expect_err("an unknown provider is refused");
+        assert!(msg.contains("the providers are auth.generic."), "{msg}");
     }
 
     /// Hand-written source dicts in each shape the parser takes match the

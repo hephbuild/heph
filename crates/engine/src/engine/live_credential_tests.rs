@@ -54,7 +54,6 @@ fn def_of(kind: SourceKind, present: Option<Presentation>) -> CredentialDef {
             credentials: vec![],
             present: None,
             hint: None,
-            detected: None,
         }],
         present,
         ttl: None,
