@@ -612,9 +612,33 @@ exactly as it answers for an image that is not there.
 
 `oci.tag` needs push access. It pushes the manifest's own bytes back under each
 tag, so every tag resolves to the digest `ref` did, and a multi-platform list
-is retagged whole. A tag that already exists is moved, silently. The tags are
-not moved atomically: each is its own request, so a failure partway leaves the
-earlier ones moved. The error names them, and a re-run is idempotent.
+is retagged whole. A tag that already exists is moved, silently; one that
+already points at the image is checked with a `HEAD` and not written, so a
+re-run costs the registry reads, not writes. The tags are not moved atomically:
+each is its own request, so a failure partway leaves the earlier ones moved.
+The error names them, and a re-run moves the rest.
+
+`oci.push` and `oci.tag` retry a request the registry turns away for now
+(HTTP 429 or an envelope coded `TOOMANYREQUESTS`; 502, 503 or 504) up to six
+times, with jittered waits growing from 0.5s to 8s; a 500 is not retried. A
+retried blob upload starts over. A registry that meters writes tightly (ECR
+allows about 10 manifest writes a second per account and region, and every
+push and tag writes at least one) can still turn a large batch of them away.
+Cap how many run at once with a custom pool, on the push targets and the tag
+targets alike:
+
+```yaml
+# .hephconfig
+resources:
+  registry_write: 4
+```
+
+```python
+target(name = "push", driver = "oci.push", image = ":image", ref = "registry.io/me/app:${image_hashout}",
+       resources = {"registry_write": 1})
+target(name = "release", driver = "oci.tag", ref = "${read://app:push}", tags = ["latest"],
+       resources = {"registry_write": 1})
+```
 
 The driver reads `credHelpers` from the mount's `DOCKER_CONFIG` and calls the
 `docker-credential-heph` shim the same way the docker CLI would. The pinned

@@ -18,6 +18,7 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
+use hcore::hasync::retry::Retry;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use hplugin::driver::{
@@ -195,12 +196,21 @@ fn render_ref(
 /// the push has succeeded.
 /// Stateless: the registry client is built per push from the target's own
 /// config, and there is no host binary left to point anywhere.
-#[derive(Default)]
-pub struct Driver;
+pub struct Driver {
+    retry: Retry,
+}
+
+impl Default for Driver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Driver {
     pub fn new() -> Self {
-        Driver
+        Driver {
+            retry: super::retry::REGISTRY,
+        }
     }
 }
 
@@ -317,12 +327,13 @@ impl ManagedDriver for Driver {
             &req.sandbox_dir,
             ctoken,
         )?;
-        let digest = registry::push_layout(&layout, &dest, def.insecure, &creds)
-            .await
-            .map_err(|e| {
-                let context = creds.failure_context(format!("push {dest}"), &e);
-                e.context(context)
-            })?;
+        let digest =
+            registry::push_layout(&layout, &dest, def.insecure, &creds, &self.retry, ctoken)
+                .await
+                .map_err(|e| {
+                    let context = creds.failure_context(format!("push {dest}"), &e);
+                    e.context(context)
+                })?;
         tracing::debug!(target_addr = %req.request.target.addr.format(), reference = %dest, %digest, "pushed");
 
         write_ref(&req, &registry::full_ref(&dest)?).await?;

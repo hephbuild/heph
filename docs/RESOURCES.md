@@ -481,8 +481,10 @@ that would have been told 1. Use the allotment to size parallelism, never to
 choose content; a target that cannot help it says so with `cache = False`.
 
 A **custom pool serialises access to an external thing** (a docker daemon, a
-GPU, a licence server): `docker: 1` in the config means one target at a time
-talks to it. The thing itself stays an **undeclared input**: the pool says
+GPU, a licence server, a registry's rate limit): `docker: 1` in the config
+means one target at a time talks to it, and `registry_write: 4` on `oci.push`
+and `oci.tag` targets keeps a release under the rate at which ECR accepts
+manifest writes. The thing itself stays an **undeclared input**: the pool says
 nothing about what it is or what state it is in, and a target whose output
 depends on it is no more hermetic for holding the pool.
 

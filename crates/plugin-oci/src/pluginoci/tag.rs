@@ -10,9 +10,17 @@
 //! repository `ref` names: the blobs are already there, and copying an image to
 //! another repository is a push, not a tag.
 //!
-//! A tag that already exists is moved, silently. The tags are not moved
-//! atomically: each is its own `PUT`, so a failure partway leaves the earlier
-//! ones moved. The error names them, and a re-run is idempotent.
+//! A tag that already exists is moved, silently; one that already points at
+//! the image is not written at all, so a re-run costs the registry reads, not
+//! writes. The tags are not moved atomically: each is its own `PUT`, so a
+//! failure partway leaves the earlier ones moved. The error names them, and a
+//! re-run moves the rest.
+//!
+//! A request the registry turns away for now (HTTP 429, 502, 503, 504) is
+//! retried with a growing, jittered wait (`retry.rs`). To keep many tag
+//! targets from tripping a registry's rate limit in the first place, give them
+//! a custom `resources` pool (e.g. `registry_write`) and cap it in
+//! `.hephconfig`.
 //!
 //! Its one output, `<name>.ref`, is the reference pinned to what the tags now
 //! point at, `registry/repository@digest` — the digest, unlike `oci.push`'s
@@ -35,6 +43,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use super::auth::RegistryCredentials;
 use super::{ref_output, registry, write_ref};
+use hcore::hasync::retry::Retry;
 
 /// Config for an `oci_tag` target.
 #[derive(Spec)]
@@ -176,12 +185,28 @@ fn resolved_tags(
 }
 
 /// Stateless: the registry client is built per run from the target's config.
-#[derive(Default)]
-pub struct Driver;
+pub struct Driver {
+    retry: Retry,
+}
+
+impl Default for Driver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Driver {
     pub fn new() -> Self {
-        Driver
+        Driver {
+            retry: super::retry::REGISTRY,
+        }
+    }
+
+    /// A driver that retries as `retry` says: tests wait milliseconds, not
+    /// the seconds a real registry is given.
+    #[cfg(test)]
+    fn with_retry(retry: Retry) -> Self {
+        Driver { retry }
     }
 }
 
@@ -272,7 +297,7 @@ impl ManagedDriver for Driver {
             &req.sandbox_dir,
             ctoken,
         )?;
-        let pinned = registry::tag(&reference, &tags, def.insecure, &creds)
+        let pinned = registry::tag(&reference, &tags, def.insecure, &creds, &self.retry, ctoken)
             .await
             .map_err(|e| {
                 let what = format!("tag {reference} as {}", tags.join(", "));
@@ -595,8 +620,23 @@ mod tests {
                 )
             })
             .collect();
-        let res = Driver::new().run(req, &StdCancellationToken::new()).await;
+        let res = Driver::with_retry(FAST_RETRY)
+            .run(req, &StdCancellationToken::new())
+            .await;
         (sbx, res)
+    }
+
+    /// Three attempts, a millisecond or two apart.
+    const FAST_RETRY: Retry = Retry {
+        attempts: 3,
+        first: std::time::Duration::from_millis(1),
+        max: std::time::Duration::from_millis(2),
+    };
+
+    /// The `METHOD path` of every manifest request `reg` received for `tag`.
+    fn manifest_requests(reg: &MockRegistry, method: &str, tag: &str) -> usize {
+        let line = format!("{method} /v2/acme/app/manifests/{tag}");
+        reg.requests().iter().filter(|r| **r == line).count()
     }
 
     /// A tag read from a target's output is resolved at run and moved like a
@@ -847,14 +887,148 @@ mod tests {
         )
         .await;
         let err = format!("{:#}", res.err().expect("the immutable tag is refused"));
+        assert!(err.contains("move tag latest to sha256:"), "{err}");
         assert!(
-            err.contains(&format!("point {}/acme/app:latest at", reg.host())),
+            err.contains("(already moved: 1.2; a re-run moves the rest)"),
             "{err}"
         );
-        assert!(err.contains("already moved: 1.2 "), "{err}");
-        assert!(err.contains("a re-run is idempotent"), "{err}");
         assert!(reg.get("acme/app", "1.2").is_some());
         assert!(reg.get("acme/app", "2").is_none(), "stops at the failure");
+        // A refusal is final: it is not retried.
+        assert_eq!(manifest_requests(&reg, "PUT", "latest"), 1);
+    }
+
+    /// The first tag failing says so without a list of tags that moved, since
+    /// none did.
+    #[tokio::test]
+    async fn a_first_tag_failing_names_no_moved_tags() {
+        let reg = MockRegistry::start(None);
+        reg.put("acme/app", "build-1", &oci_manifest());
+        reg.make_immutable("acme/app", "1");
+        let (_sbx, res) = run(&format!("{}/acme/app:build-1", reg.host()), &["1"], vec![]).await;
+        let err = format!("{:#}", res.err().expect("refused"));
+        assert!(err.contains("move tag 1 to sha256:"), "{err}");
+        assert!(!err.contains("already moved"), "{err}");
+    }
+
+    /// A tag that already points at the image is not written: `oci_tag` runs
+    /// every time, and the write is what a registry meters hardest (ECR's
+    /// `PutImage`). A tag pointing elsewhere still is.
+    #[tokio::test]
+    async fn a_tag_already_at_the_image_is_not_written() {
+        let reg = MockRegistry::start(None);
+        let digest = reg.put("acme/app", "build-1", &oci_manifest());
+        reg.put("acme/app", "1.2", &oci_manifest());
+        reg.put("acme/app", "old", br#"{"schemaVersion":2,"manifests":[]}"#);
+        let (sbx, res) = run(
+            &format!("{}/acme/app:build-1", reg.host()),
+            &["1.2", "old", "new"],
+            vec![],
+        )
+        .await;
+        res.expect("tag");
+        assert_eq!(
+            manifest_requests(&reg, "PUT", "1.2"),
+            0,
+            "{:?}",
+            reg.requests()
+        );
+        assert_eq!(manifest_requests(&reg, "PUT", "old"), 1);
+        assert_eq!(manifest_requests(&reg, "PUT", "new"), 1);
+        for tag in ["1.2", "old", "new"] {
+            let (_, bytes) = reg.get("acme/app", tag).expect(tag);
+            assert_eq!(
+                crate::pluginoci::registry::testreg::digest_of(&bytes),
+                digest
+            );
+        }
+        // The output is the same pinned ref whether or not anything was written.
+        let out = std::fs::read_to_string(sbx.pkg.join("tag.ref")).expect("ref");
+        assert_eq!(out, format!("{}/acme/app@{digest}", reg.host()));
+    }
+
+    /// A write the registry rate-limits, or answers from an unavailable
+    /// gateway, is sent again and lands.
+    #[tokio::test]
+    async fn a_write_turned_away_for_now_is_retried() {
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            let reg = MockRegistry::start(None);
+            let digest = reg.put("acme/app", "build-1", &oci_manifest());
+            reg.turn_away_puts(&[status, status]);
+            let (_sbx, res) =
+                run(&format!("{}/acme/app:build-1", reg.host()), &["1"], vec![]).await;
+            res.unwrap_or_else(|e| panic!("{status}: {e:#}"));
+            assert_eq!(manifest_requests(&reg, "PUT", "1"), 3, "{status}");
+            let (_, bytes) = reg.get("acme/app", "1").expect("1");
+            assert_eq!(
+                crate::pluginoci::registry::testreg::digest_of(&bytes),
+                digest
+            );
+        }
+    }
+
+    /// A registry that rate-limits every attempt: the error leads with the
+    /// rate limit and its remedy, before the registry's raw answer, and the
+    /// write is tried exactly as often as the policy allows.
+    #[tokio::test]
+    async fn a_write_rate_limited_on_every_attempt_says_so_first() {
+        let reg = MockRegistry::start(None);
+        reg.put("acme/app", "build-1", &oci_manifest());
+        reg.turn_away_puts(&["429 Too Many Requests"; 10]);
+        let (_sbx, res) = run(&format!("{}/acme/app:build-1", reg.host()), &["1"], vec![]).await;
+        let err = format!("{:#}", res.err().expect("rate-limited"));
+        assert_eq!(
+            manifest_requests(&reg, "PUT", "1"),
+            FAST_RETRY.attempts as usize
+        );
+        let limited = err
+            .find("the registry rate-limited every attempt (HTTP 429)")
+            .unwrap_or_else(|| panic!("{err}"));
+        assert!(err.contains("`resources` pool (3 attempts over "), "{err}");
+        let raw = err.find("Rate exceeded").unwrap_or_else(|| panic!("{err}"));
+        assert!(
+            limited < raw,
+            "the cause comes before the raw answer: {err}"
+        );
+        assert!(err.contains("`resources` pool"), "{err}");
+        assert!(err.contains("move tag 1 to sha256:"), "{err}");
+        assert!(!err.contains("already moved"), "{err}");
+    }
+
+    /// A 500 is the registry failing on this request, not asking for a
+    /// retry: one attempt, then the error.
+    #[tokio::test]
+    async fn a_500_is_not_retried() {
+        let reg = MockRegistry::start(None);
+        reg.put("acme/app", "build-1", &oci_manifest());
+        reg.turn_away_puts(&["500 Internal Server Error"]);
+        let (_sbx, res) = run(&format!("{}/acme/app:build-1", reg.host()), &["1"], vec![]).await;
+        let err = format!("{:#}", res.err().expect("500 fails"));
+        assert_eq!(manifest_requests(&reg, "PUT", "1"), 1, "{err}");
+        assert!(!err.contains("attempts"), "{err}");
+    }
+
+    /// A custom pool, e.g. one that caps registry writes across tag targets,
+    /// reaches the def as declared, and the IO default for `cpu` still
+    /// applies beside it.
+    #[tokio::test]
+    async fn a_custom_resource_pool_reaches_the_def() {
+        let resp = parse(&[
+            ("ref", s("reg.io/app:1")),
+            ("tags", list(&["latest"])),
+            (
+                "resources",
+                Value::Map([("registry_write".to_owned(), Value::Int(1))].into()),
+            ),
+        ])
+        .await
+        .expect("parse");
+        let resources = &resp.target_def.resources;
+        assert_eq!(resources.declared("registry_write"), Some("1"));
+        assert_eq!(
+            resources.declared("cpu"),
+            Some(hplugin::driver::Resources::IO_CPU)
+        );
     }
 
     /// The target is never cached, which is what keeps the identity off its
