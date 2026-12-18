@@ -167,6 +167,64 @@ fn state_root_is_excluded_from_time_machine() {
     assert_eq!(read().as_deref(), Some(&tmutil[..]));
 }
 
+/// A write tags the root with a standard `CACHEDIR.TAG` (both OSes), keeps
+/// a tag already there, replaces one without the signature, never fails on
+/// one it cannot write, and a logout neither counts nor removes it.
+#[tokio::test]
+async fn state_root_carries_a_cachedir_tag() {
+    let (home, state) = fresh();
+    let tag = state.root().join("CACHEDIR.TAG");
+    // A read writes nothing.
+    assert!(state.read("meta").unwrap().is_none());
+    assert!(!tag.exists());
+
+    state.write("meta", b"{}").unwrap();
+    let body = std::fs::read(&tag).unwrap();
+    assert!(body.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55\n"));
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("#\thttps://bford.info/cachedir/\n")
+    );
+    assert_eq!(
+        std::fs::metadata(&tag).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Kept when it starts with the signature, whatever follows.
+    std::fs::write(&tag, b"Signature: 8a477f597d28d172789f06886806bc55\nmine\n").unwrap();
+    state.write("meta", b"{}").unwrap();
+    assert_eq!(
+        std::fs::read(&tag).unwrap(),
+        b"Signature: 8a477f597d28d172789f06886806bc55\nmine\n"
+    );
+    // Replaced when it does not.
+    std::fs::write(&tag, b"not a tag").unwrap();
+    state.write("meta", b"{}").unwrap();
+    assert!(std::fs::read(&tag).unwrap().starts_with(b"Signature: "));
+
+    // One it cannot write (a directory in its place) fails nothing.
+    std::fs::remove_file(&tag).unwrap();
+    std::fs::create_dir(&tag).unwrap();
+    state.write("meta", b"{}").unwrap();
+    assert!(tag.is_dir());
+    std::fs::remove_dir(&tag).unwrap();
+    state.write("meta", b"{}").unwrap();
+
+    // A temporary a crashed tag write left is swept by logout; the tag
+    // stays, and is no state.
+    let stray = state.root().join(".heph-tmp-0123456789abcdef");
+    std::fs::write(&stray, b"x").unwrap();
+    let ct = StdCancellationToken::new();
+    let out = logout_states(state.root(), &locks_for(home.path()), |_| {}, &ct)
+        .await
+        .unwrap();
+    assert_eq!(out.removed, 1);
+    assert!(tag.is_file());
+    assert!(!stray.exists());
+    assert!(!state.dir().exists());
+}
+
 #[test]
 fn state_io_capped() {
     let (_home, state) = fresh();
@@ -1044,7 +1102,11 @@ async fn logout_read_only_subtree() {
         .await
         .unwrap();
     assert_eq!(out.removed, 2);
-    assert_eq!(std::fs::read_dir(state.root()).unwrap().count(), 0);
+    let left: Vec<_> = std::fs::read_dir(state.root())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["CACHEDIR.TAG"], "only the root's tag stays");
     assert_eq!(state.generation().unwrap(), None);
 }
 
