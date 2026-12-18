@@ -1162,3 +1162,215 @@ async fn logout_waits_for_lock() {
     drop(guard);
     state.lock(&other, || panic!("free"), &ct).await.unwrap();
 }
+
+// ---- format migrations ----
+
+/// Format 1 → 2: `generation` renamed to `value`; any other file unchanged.
+fn rename_generation(
+    name: &str,
+    mut file: serde_json::Value,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    if name == "generation"
+        && let Some(obj) = file.as_object_mut()
+        && let Some(g) = obj.remove("generation")
+    {
+        obj.insert("value".into(), g);
+    }
+    Ok(Some(file))
+}
+
+/// Format 2 → 3: `choices.json` dropped, `meta.json` refused, others
+/// gain `seen`.
+fn drop_choices(
+    name: &str,
+    mut file: serde_json::Value,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    match name {
+        "choices.json" => Ok(None),
+        "meta.json" => anyhow::bail!("meta.json cannot be upgraded"),
+        _ => {
+            file.as_object_mut()
+                .expect("an object")
+                .insert("seen".into(), true.into());
+            Ok(Some(file))
+        }
+    }
+}
+
+fn not_an_object(_: &str, _: serde_json::Value) -> anyhow::Result<Option<serde_json::Value>> {
+    Ok(Some(serde_json::Value::Null))
+}
+
+static TEST_STEPS: [Migration; 2] = [
+    Migration {
+        from: 1,
+        step: rename_generation,
+    },
+    Migration {
+        from: 2,
+        step: drop_choices,
+    },
+];
+
+const TEST_CHAIN: Chain = Chain {
+    current: 3,
+    steps: &TEST_STEPS,
+};
+
+#[test]
+fn host_chain_is_contiguous() {
+    let steps = HOST_CHAIN.steps;
+    for pair in steps.windows(2) {
+        assert_eq!(pair[1].from, pair[0].from + 1, "a gap in MIGRATIONS");
+    }
+    if let Some(last) = steps.last() {
+        assert_eq!(last.from + 1, STATE_FORMAT, "MIGRATIONS stops short");
+    }
+    assert_eq!(HOST_CHAIN.current, STATE_FORMAT);
+}
+
+#[test]
+fn migration_chain_upgrades_in_order() {
+    use serde_json::json;
+    // From the oldest format, every step runs, in order, and the format is
+    // stamped by the runner.
+    let got = TEST_CHAIN
+        .upgrade("generation", json!({"format": 1, "generation": "g"}))
+        .unwrap();
+    assert_eq!(
+        got,
+        Upgraded::Migrated(Some(json!({"format": 3, "value": "g", "seen": true})))
+    );
+    // From the middle, only the later steps.
+    let got = TEST_CHAIN
+        .upgrade("generation", json!({"format": 2, "generation": "g"}))
+        .unwrap();
+    assert_eq!(
+        got,
+        Upgraded::Migrated(Some(json!({"format": 3, "generation": "g", "seen": true})))
+    );
+    // Current: untouched, nothing to write.
+    let current = json!({"format": 3, "x": 1});
+    assert_eq!(
+        TEST_CHAIN.upgrade("generation", current.clone()).unwrap(),
+        Upgraded::Current(current)
+    );
+    // A step that removes the file.
+    assert_eq!(
+        TEST_CHAIN
+            .upgrade("choices.json", json!({"format": 1, "choices": {}}))
+            .unwrap(),
+        Upgraded::Migrated(None)
+    );
+    // Refused: newer (never downgraded), older than any step, no format, a
+    // failing step, a step that returns a non-object.
+    for (file, want) in [
+        (json!({"format": 4}), "format 4"),
+        (json!({"format": 0}), "older than any"),
+        (json!({"generation": "g"}), "no format"),
+        (json!([1]), "not a JSON object"),
+        (json!({"format": "1"}), "parsing its format"),
+    ] {
+        let err = TEST_CHAIN.upgrade("generation", file).unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+    }
+    let err = TEST_CHAIN
+        .upgrade("meta.json", json!({"format": 2}))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("from format 2"), "{err:#}");
+    static BAD: [Migration; 1] = [Migration {
+        from: 1,
+        step: not_an_object,
+    }];
+    let bad = Chain {
+        current: 2,
+        steps: &BAD,
+    };
+    let err = bad.upgrade("generation", json!({"format": 1})).unwrap_err();
+    assert!(format!("{err:#}").contains("not an object"), "{err:#}");
+    // A chain with no steps refuses every older format.
+    let none = Chain {
+        current: 1,
+        steps: &[],
+    };
+    let err = none
+        .upgrade("generation", json!({"format": 0}))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("older than any"), "{err:#}");
+}
+
+#[test]
+fn migrate_host_files_writes_upgrades_and_leaves_the_rest() {
+    let (_home, state) = fresh();
+    state.write("tmp/keep", b"source's").unwrap();
+    let dir = state.dir().to_path_buf();
+    std::fs::write(dir.join("generation"), br#"{"format":1,"generation":"g"}"#).unwrap();
+    std::fs::write(dir.join("choices.json"), br#"{"format":1,"choices":{}}"#).unwrap();
+    // A step fails on it: left as it was.
+    let meta = br#"{"format":2,"component":"c"}"#;
+    std::fs::write(dir.join("meta.json"), meta).unwrap();
+
+    state.migrate_host_files(&TEST_CHAIN).unwrap();
+
+    let generation: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("generation")).unwrap()).unwrap();
+    assert_eq!(
+        generation,
+        serde_json::json!({"format": 3, "value": "g", "seen": true})
+    );
+    assert_eq!(
+        std::fs::metadata(dir.join("generation"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(
+        !dir.join("choices.json").exists(),
+        "a removing step kept it"
+    );
+    assert_eq!(std::fs::read(dir.join("meta.json")).unwrap(), meta);
+    assert_eq!(std::fs::read(dir.join("tmp/keep")).unwrap(), b"source's");
+    let stray: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(TEMP_PREFIX))
+        .collect();
+    assert!(stray.is_empty(), "temp files left: {stray:?}");
+
+    // A second run finds everything current or refused: nothing changes.
+    let before = std::fs::read(dir.join("generation")).unwrap();
+    state.migrate_host_files(&TEST_CHAIN).unwrap();
+    assert_eq!(std::fs::read(dir.join("generation")).unwrap(), before);
+
+    // No state at all is nothing to do.
+    let (_home, empty) = fresh();
+    empty.migrate_host_files(&TEST_CHAIN).unwrap();
+    assert!(!empty.dir().exists());
+}
+
+#[tokio::test]
+async fn lock_upgrades_nothing_current_or_newer() {
+    let (home, state) = fresh();
+    state.bump_generation().unwrap();
+    let dir = state.dir().to_path_buf();
+    let current = std::fs::read(dir.join("generation")).unwrap();
+    let newer = br#"{"format":99,"choices":{}}"#;
+    std::fs::write(dir.join("choices.json"), newer).unwrap();
+    let ct = StdCancellationToken::new();
+    let guard = state
+        .lock(&locks_for(home.path()), || {}, &ct)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dir.join("generation")).unwrap(), current);
+    assert_eq!(
+        std::fs::read(dir.join("choices.json")).unwrap(),
+        newer,
+        "a newer heph's file was rewritten"
+    );
+    // Its reader still refuses it.
+    let err = state.stored_choice("role", "1").unwrap_err();
+    assert!(format!("{err:#}").contains("format 99"), "{err:#}");
+    drop(guard);
+}
