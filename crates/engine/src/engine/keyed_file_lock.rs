@@ -76,6 +76,15 @@ impl KeyedFileLock {
         })
     }
 
+    /// Take the exclusive guard for `key` if no one holds it, in this process
+    /// or another; `None` without waiting otherwise.
+    pub(crate) fn try_write(&self, key: String) -> anyhow::Result<Option<KeyedFileGuard>> {
+        Ok(match self {
+            Self::Fs { lock, .. } => lock.try_write(key)?.map(|g| Box::new(g) as KeyedFileGuard),
+            Self::Mem(l) => l.try_write(key)?.map(|g| Box::new(g) as KeyedFileGuard),
+        })
+    }
+
     /// [`write`](Self::write), then stamp this process's pid into the key's lock
     /// file so [`holder_pid`](Self::holder_pid) in a blocked process can name it.
     pub(crate) async fn write_stamped(

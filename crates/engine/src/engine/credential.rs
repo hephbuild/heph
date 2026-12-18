@@ -1142,6 +1142,7 @@ impl Engine {
         );
 
         let store = self.credential_store();
+        self.sweep_credential_store_once();
         let now = SystemTime::now();
         // The entry's own acquisition time rides back with it. Substituting `now`
         // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
@@ -2372,6 +2373,32 @@ impl Engine {
         CredentialStore::new(&self.home)
     }
 
+    /// Start the store's sweep ([`CredentialStore::sweep`]) the first time
+    /// this engine reaches the disk tier, and return at once.
+    ///
+    /// An entry nothing will ask for again (a key whose declaration changed,
+    /// or one a since-fixed chain wrote) would otherwise stay on disk until
+    /// `heph auth logout`. The sweep runs in a blocking task the build never
+    /// awaits, so it costs the run nothing, and it cannot deadlock: it takes
+    /// each key's acquisition lock with `try_write` and skips a key whose lock
+    /// is held, so it never waits on anything, while an acquisition that finds
+    /// a key's lock held by the sweep waits only for one entry's read and
+    /// removal. It holds the lock and the store's path, not the engine.
+    fn sweep_credential_store_once(&self) {
+        self.credential_store_swept.call_once(|| {
+            let store = self.credential_store();
+            let lock = Arc::clone(&self.credential_lock);
+            drop(tokio::task::spawn_blocking(move || {
+                let swept = store.sweep(SystemTime::now(), |key| lock.try_write(key));
+                tracing::debug!(
+                    entries = swept.entries,
+                    orphan_files = swept.orphan_files,
+                    "swept the credential store"
+                );
+            }));
+        });
+    }
+
     /// The cross-process acquisition lock for one resolution key.
     ///
     /// Two concurrent `heph` invocations must not both drive an interactive
@@ -2412,6 +2439,13 @@ impl CredentialLock {
         // just start a second one.
         let ct = hcore::hasync::StdCancellationToken::new();
         self.0.write(key.to_string(), &ct).await
+    }
+
+    /// Take the exclusive guard for `key` if it is free; `None`, without
+    /// waiting, while an acquisition anywhere holds it. The store's sweep
+    /// takes this, so it never waits on a build.
+    pub fn try_write(&self, key: &str) -> anyhow::Result<Option<Box<dyn std::any::Any + Send>>> {
+        self.0.try_write(key.to_string())
     }
 }
 
