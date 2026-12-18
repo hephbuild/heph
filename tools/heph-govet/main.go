@@ -180,6 +180,12 @@ func main() {
 		fatal(err.Error())
 	}
 	resetEnv(opts)
+	if opts.root != "" {
+		// Before anything in golangci-lint reads the working directory.
+		if err := primeGolangciWd(opts.root); err != nil {
+			fatal(err.Error())
+		}
+	}
 
 	// Only the report reaches stdout (spec I7): stdout now points at stderr,
 	// and only the report is written to the saved descriptor.

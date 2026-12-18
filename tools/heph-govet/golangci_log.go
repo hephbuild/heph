@@ -32,6 +32,7 @@ import (
 	"sync/atomic"
 	_ "unsafe" // go:linkname
 
+	"github.com/golangci/golangci-lint/v2/pkg/fsutils"
 	"github.com/golangci/golangci-lint/v2/pkg/logutils"
 	"github.com/sirupsen/logrus"
 )
@@ -148,6 +149,30 @@ func buildGolangci(modulePath string, build func() error) error {
 	return build()
 }
 
+// primeGolangciWd makes root golangci-lint's cached working directory
+// (fsutils.Getwd, read once per process), without moving heph-govet's own.
+// dupl names the other copy of a duplicate relative to it, so the report bytes
+// would otherwise depend on where the runner started heph-govet (the go_lint
+// driver starts it in the package's directory). Primed with -heph-root, that
+// path is workspace-relative like every other report path.
+func primeGolangciWd(root string) error {
+	wd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("read the working directory: %w", err)
+	}
+	if err := os.Chdir(root); err != nil {
+		return fmt.Errorf("enter -heph-root: %w", err)
+	}
+	_, primeErr := fsutils.Getwd()
+	if err := os.Chdir(wd); err != nil {
+		return fmt.Errorf("return to %s: %w", wd, err)
+	}
+	if primeErr != nil {
+		return fmt.Errorf("golangci-lint's working directory: %w", primeErr)
+	}
+	return nil
+}
+
 // inModuleDir makes a private directory holding `go.mod` for modulePath the
 // working directory, and returns what puts the old one back and removes it.
 func inModuleDir(modulePath string) (func(), error) {
@@ -164,6 +189,12 @@ func inModuleDir(modulePath string) (func(), error) {
 		cleanup()
 		return nil, fmt.Errorf("write the module's go.mod: %w", err)
 	}
+	// golangci-lint's working directory must be cached before this chdir:
+	// fsutils.Getwd reads it once, and dupl names the other copy relative to
+	// it ("duplicate of `pkg/b.go:1-11`"). Cached here, it would be this temp
+	// directory, and the report would carry a machine-specific `../` path.
+	// primeGolangciWd caches -heph-root at startup; without -heph-root, the
+	// config loader caches the cwd it starts in.
 	if err := os.Chdir(dir); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("enter the module's directory: %w", err)
