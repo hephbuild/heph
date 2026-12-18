@@ -24,8 +24,9 @@ walkdir = "2"
 tracing = "0.1"
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 # `macros`/`time`: `RunLog::drive` bounds the drain after a child exits, as
-# `proc_exec::output` does (hproc enables both already).
-tokio = { version = "1.54.1", features = ["rt", "io-util", "fs", "process", "macros", "time"] }
+# `proc_exec::output` does (hproc enables both already). `sync`: a stage
+# lock's in-process waiters wake on the materializer's `Notify`.
+tokio = { version = "1.54.1", features = ["rt", "io-util", "fs", "process", "macros", "time", "sync"] }
 # A fresh, uniquely named file per collected output tar (see
 # `driver_managed::pack_to_artifact_tar`).
 tempfile = "3"
