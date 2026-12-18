@@ -171,8 +171,9 @@ fn generation_key_shape() {
 }
 
 /// I-S9: a sign-in command gets the acquire allowlist, the display set
-/// (`XDG_*` homes defaulted to the real HOME's), the declaration's
-/// `pass_env` and its own `env` on top, and nothing else of the host's.
+/// (`XDG_*` homes defaulted to the real HOME's), the tools' `transitive`
+/// env over both, the declaration's `pass_env` and its own `env` on top,
+/// each name once, and nothing else of the host's.
 #[test]
 fn login_env_is_allowlist_plus_display() {
     let host = |name: &str| -> Option<OsString> {
@@ -191,12 +192,23 @@ fn login_env_is_allowlist_plus_display() {
         (OsString::from("PATH"), OsString::from("/usr/bin")),
         (OsString::from("HOME"), OsString::from("/home/u")),
     ];
+    let transitive: Vec<(OsString, OsString)> = [
+        ("TOOL_K", "from-tool"),
+        ("BROWSER", "tool-browser"),
+        ("HTTPS_PROXY", "http://tool-proxy"),
+        ("HOME", "/tool-home"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+    .collect();
     let env = login_env(
         base,
+        &transitive,
         &["HTTPS_PROXY".to_owned(), "NO_PROXY".to_owned()],
         &[("HOME".to_owned(), "/state/home".to_owned())],
         host,
     );
+    let names = env.len();
     let got: std::collections::BTreeMap<String, String> = env
         .into_iter()
         .map(|(k, v)| {
@@ -210,15 +222,17 @@ fn login_env_is_allowlist_plus_display() {
         ("PATH", "/usr/bin"),
         ("HOME", "/state/home"),
         ("DISPLAY", ":0"),
-        ("BROWSER", "firefox"),
+        ("BROWSER", "tool-browser"),
         ("XDG_CONFIG_HOME", "/home/u/.config"),
         ("XDG_DATA_HOME", "/home/u/.local/share"),
         ("HTTPS_PROXY", "http://proxy:3128"),
+        ("TOOL_K", "from-tool"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect();
     assert_eq!(got, want);
+    assert_eq!(names, got.len(), "each name once");
 }
 
 /// O6 at acquire: `pass_env` goes under the command's own `env`; unset is

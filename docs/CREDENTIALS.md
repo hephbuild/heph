@@ -1464,7 +1464,10 @@ key moves. Nothing about the state, the generation or a choice reaches a
 target's cache key, def hash, environment or argv: a target whose output
 depends on the identity says `cache = False`, as for every credential.
 
-**Commands.** A source's commands run with the acquire allowlist, then the
+**Commands.** A source's commands, its sign-in command included, run with
+the acquire allowlist, then its tools' `transitive` env (the kept sandbox's,
+set as for an `exec` source's tools, so a login and an acquire run the CLI
+alike), then the
 variables its `SignInDecl.pass_env` names, as set on the host (transport
 settings such as a proxy or a CA bundle, never identity, and in no key:
 material acquired with them is stored and served whatever they are the next
@@ -1472,8 +1475,8 @@ time, so a variable that selects an identity must never be named there),
 then the source's own `env`. A login adds the display variables (`DISPLAY`,
 `WAYLAND_DISPLAY`, `BROWSER`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
 `XDG_DATA_DIRS`, `XDG_CURRENT_DESKTOP`, and `XDG_CONFIG_HOME`/`XDG_DATA_HOME`
-defaulted to the real home's), so a browser still opens when the source points
-`HOME` at its state; its cwd is the state directory. Nothing else of the
+defaulted to the real home's) under the tools' env, so a browser still opens
+when the source points `HOME` at its state; its cwd is the state directory. Nothing else of the
 user's environment reaches it: a stray variable that selects an account in the
 vendor's CLI would sign in to the wrong one.
 

@@ -1247,6 +1247,62 @@ async fn login_env_matches_acquire_env() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// I-S9 with tools: the tools' `transitive` env reaches the sign-in command
+/// as it reaches acquire's, under the source's own `env` (the fixture's
+/// `HOME`, which a tool's `HOME` does not move).
+#[tokio::test]
+async fn login_gets_the_tools_transitive_env_like_acquire() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = Workspace::with_extras(Extras {
+        sign_in: Some(Arc::clone(&control)),
+        ..Default::default()
+    });
+    ws.write_file(
+        "envcli/envcli.sh",
+        "#!/bin/sh\nmkdir -p \"$HOME\"\nenv > \"$HOME/$1-env\"\nexit 0\n",
+    );
+    ws.write_build_file(
+        "envcli",
+        r#"target(name = "envcli", driver = "bash", out = "envcli",
+       transitive = {"env": {"TOOL_K": "from-transitive", "HOME": "/from-transitive"}},
+       deps = {"s": "//@heph/fs:file@f=envcli/envcli.sh"},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")
+"#,
+    );
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "a", driver = "auth.credential", sources = [
+    {"kind": "fake.account", "tools": ["//envcli:envcli"],
+     "config": {"session": "s1", "account": "111", "roles": ["dev"], "cli": "envcli"}},
+], present = {"env": {"TOKEN": "${token}"}})
+"#,
+    );
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    acquire(&ws, "a").await?;
+    let dir = state_dir(&ws, "a").await;
+    for verb in ["login", "acquire"] {
+        let env = std::fs::read_to_string(dir.join("home").join(format!("{verb}-env")))
+            .unwrap_or_else(|e| panic!("the {verb} command ran: {e}"));
+        let var = |name: &str| {
+            env.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            var("TOOL_K").as_deref(),
+            Some("from-transitive"),
+            "{verb}: the tools' transitive env"
+        );
+        let home = var("HOME").unwrap_or_else(|| panic!("{verb}: no HOME"));
+        assert_eq!(
+            std::fs::canonicalize(&home)?,
+            std::fs::canonicalize(dir.join("home"))?,
+            "{verb}: the source's own HOME wins"
+        );
+    }
+    Ok(())
+}
+
 /// X3: the scratch a login wrote is gone however it ends.
 #[tokio::test]
 async fn login_tmp_swept_cancelled_mid_role_list() -> anyhow::Result<()> {
