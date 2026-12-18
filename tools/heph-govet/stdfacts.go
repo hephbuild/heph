@@ -17,7 +17,8 @@ package main
 // and its imports' files in the output directory: no compiled archive.
 //
 // unitchecker.Run exits the process. Its per-package worker, the unexported
-// `run`, does not, so this file links to it (unitcheckerRun). The pin is
+// `run`, does not, so this file links to it (unitcheckerRun), which every
+// per-package run calls too (analyzeUnit, reproducible.go). The pin is
 // TestStdFactsLinknamePin.
 //
 //	heph-govet -std-facts [-heph-goos=<os> -heph-goarch=<arch>
