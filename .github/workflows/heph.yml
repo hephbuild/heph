@@ -293,9 +293,10 @@ jobs:
         background: true
 
       # T1 and D12's facts control lint whole import closures, standard library
-      # included, by re-running the test binary as heph-govet once per package.
-      # Race-instrumented, T1 alone outran go test's 10-minute timeout, so both
-      # skip under -race (`skipUnderRace`) and run here, without it. cgo stays
+      # included, and TestStdFactsWholeStd writes facts for all of std.
+      # Race-instrumented, T1 alone outran go test's 10-minute timeout, so all
+      # three skip under -race (`skipUnderRace`) and run here, without it
+      # (`tests/root/ci_gate.rs` fails on one missing from `-run`). cgo stays
       # on: T1 has a cgo case. The timeout leaves room for this step's compile
       # inside the job's 15 minutes, so a hang ends in go test's goroutine dump
       # rather than a cancelled job.
@@ -304,7 +305,7 @@ jobs:
         env:
           CGO_ENABLED: "1"
           GOFLAGS: "-buildvcs=false"
-        run: go test -run '^(TestParityWithGolangciLint|TestFactsFromUnlintedDependencies)$' -timeout 10m .
+        run: go test -run '^(TestParityWithGolangciLint|TestFactsFromUnlintedDependencies|TestStdFactsWholeStd)$' -timeout 10m .
         background: true
 
       # `tools/stack-status` runs from `stack-status.yml`, after this workflow,
