@@ -218,10 +218,13 @@ pub(crate) fn add_pass_env(
 
 /// A sign-in command's environment (I-S9): the acquire allowlist, the
 /// display set (the `XDG_*` homes defaulted to the real `HOME`'s), the
-/// declaration's `pass_env`, then the command's own `env` over all of it.
-/// Nothing else of the host's: an ambient `AWS_PROFILE` never reaches it.
+/// tools' `transitive` env (the kept sandbox's, as acquire's `layer_env`
+/// sets it), the declaration's `pass_env`, then the command's own `env`
+/// over all of it. Nothing else of the host's: an ambient `AWS_PROFILE`
+/// never reaches it.
 pub(crate) fn login_env(
     base: Vec<(OsString, OsString)>,
+    transitive: &[(OsString, OsString)],
     pass_env: &[String],
     own: &[(String, String)],
     host: impl Fn(&str) -> Option<OsString>,
@@ -241,6 +244,8 @@ pub(crate) fn login_env(
             env.push((OsString::from(*name), value));
         }
     }
+    env.retain(|(k, _)| !transitive.iter().any(|(n, _)| k == n));
+    env.extend(transitive.iter().cloned());
     for name in pass_env {
         if let Some(value) = host(name) {
             env.retain(|(k, _)| k.as_os_str() != OsStr::new(name));
@@ -1204,6 +1209,7 @@ impl LoginContext for EngineLoginCtx<'_> {
             .transpose()?;
         let mut env = login_env(
             acquire_base_env(),
+            self.sandbox.map_or(&[][..], KeptSandbox::env),
             &sign_in.decl.pass_env,
             &own_env,
             host_var,
