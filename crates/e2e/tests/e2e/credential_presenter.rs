@@ -538,3 +538,156 @@ async fn a_listeners_secret_is_scrubbed_from_the_consumers_failure() -> anyhow::
     }
     Ok(())
 }
+
+// -- a listener under a runner ------------------------------------------------
+
+/// The remedy [`Listening`] declares, which the warning ends with.
+const HINT: &str = "present it without the listener";
+
+/// A presenter that declares a listener, with a remedy, and renders nothing.
+struct Listening;
+
+impl CredentialPresenter for Listening {
+    fn name(&self) -> &str {
+        "listening"
+    }
+
+    fn declaration(&self) -> PresenterDecl {
+        PresenterDecl {
+            listener: Some(hplugin::credential::ListenerDecl {
+                unreachable_hint: HINT.to_string(),
+                ..hplugin::credential::ListenerDecl::default()
+            }),
+            ..PresenterDecl::default()
+        }
+    }
+
+    fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
+        Ok(Rendered::default())
+    }
+}
+
+/// An exec runner that runs the target here and says whether it isolates
+/// the network: the only thing the warning asks of a runner.
+struct Here {
+    name: &'static str,
+    isolates: bool,
+}
+
+#[async_trait::async_trait]
+impl hexecrunner::registry::ExecRunner for Here {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &hexecrunner::registry::RunnerCtx<'_>,
+        rewrite: hexecrunner::SpecRewrite,
+    ) -> anyhow::Result<hexecrunner::SpecRewrite> {
+        Ok(rewrite)
+    }
+
+    fn isolates_network(&self) -> bool {
+        self.isolates
+    }
+}
+
+/// [`Here`] as the host holds a cdylib's runner: exported through the SDK
+/// and wrapped by the host, so its answer crosses the seam a plugin's does.
+fn exported(name: &'static str, isolates: bool) -> Arc<dyn hexecrunner::registry::ExecRunner> {
+    Arc::new(hplugin_stabby::runner::PluginRunner::new(
+        name.to_string(),
+        hplugin_sdk::stabby::make_dyn_runner(Arc::new(Here { name, isolates })),
+    ))
+}
+
+/// A workspace with a credential presented through [`Listening`], two runner
+/// targets naming a runner that isolates the network (`//xr:isolated`) and
+/// one that does not (`//xr:shared`), and a consumer per runner and one
+/// with none (`//app:none`).
+fn listener_workspace() -> anyhow::Result<htestkit::Workspace> {
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(
+            heph::pluginexec::Driver::new_bash().with_host_path(),
+        ))
+        .with_plugin(PLUGIN, |_| {
+            let mut parts =
+                heph::engine::PluginParts::default().with_presenters(vec![Arc::new(Listening)]);
+            parts.runners.push(exported("isolated", true));
+            parts.runners.push(exported("shared", false));
+            Ok(parts)
+        })
+        .build()?;
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"listened\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"helper": {{"presenter": "{PLUGIN}.listening"}}}})"#
+        ),
+    );
+    let runner = |name: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "bash", out = "runner.json", run = """cat > $OUT <<'JSON'
+{{"version": 1, "fingerprint": "fp-{name}", "runner": "{name}", "config": {{}}}}
+JSON""")
+"#
+        )
+    };
+    ws.write_build_file("xr", &(runner("isolated") + &runner("shared")));
+    let consumer = |name: &str, runner: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], {runner} run = ["true > o.txt"])
+"#
+        )
+    };
+    ws.write_build_file(
+        "app",
+        &[
+            consumer("isolated", r#"runner = "//xr:isolated","#),
+            consumer("shared", r#"runner = "//xr:shared","#),
+            consumer("none", ""),
+        ]
+        .concat(),
+    );
+    Ok(ws)
+}
+
+/// G2: a run through a runner that says it isolates the network is warned
+/// that it cannot reach the credential's listener, naming the credential,
+/// the runner and the presenter's remedy. A run through a runner that shares
+/// the host's network (devenv's `session`, `wrap`, `local`) is not, nor is a
+/// run with no runner.
+#[tokio::test]
+async fn a_listener_is_warned_about_only_under_a_runner_that_isolates_the_network()
+-> anyhow::Result<()> {
+    let ws = listener_workspace()?;
+    let (res, warnings) =
+        crate::codegen_index_write::capture_warnings(ws.run("//app:isolated")).await;
+    res?;
+    let line = warnings
+        .lines()
+        .find(|l| l.contains("on this host's loopback"))
+        .unwrap_or_else(|| panic!("the isolated run is warned about:\n{warnings}"));
+    for needle in [
+        "credential //auth:t",
+        "the runner //xr:isolated, which isolates the network",
+        HINT,
+    ] {
+        assert!(line.contains(needle), "{needle:?} in {line}");
+    }
+
+    for quiet in ["//app:shared", "//app:none"] {
+        let (res, warnings) = crate::codegen_index_write::capture_warnings(ws.run(quiet)).await;
+        res?;
+        assert!(
+            !warnings.contains("on this host's loopback"),
+            "{quiet} is not warned about:\n{warnings}"
+        );
+    }
+    Ok(())
+}

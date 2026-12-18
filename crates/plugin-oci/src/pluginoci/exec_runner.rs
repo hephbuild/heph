@@ -354,6 +354,14 @@ impl ExecRunner for OciRunner {
         false
     }
 
+    /// The container has its own `127.0.0.1`, unless its `run_args` give it
+    /// the host's network (`--network=host` on Linux). The answer is per
+    /// runner, not per config, so a container that does share the host's
+    /// network is warned about needlessly; one that does not is the default.
+    fn isolates_network(&self) -> bool {
+        true
+    }
+
     async fn prepare(
         &self,
         ctx: &RunnerCtx<'_>,
@@ -409,6 +417,13 @@ mod tests {
 
     fn ctx_config(json: serde_json::Value) -> OciConfig {
         serde_json::from_value(json).expect("parse")
+    }
+
+    /// A container has a network of its own, so a credential listener on
+    /// the host's loopback is warned about for a run through it.
+    #[test]
+    fn the_container_runner_isolates_the_network() {
+        assert!(OciRunner::new().isolates_network());
     }
 
     /// The end of the whole chain: what the target inside the container is

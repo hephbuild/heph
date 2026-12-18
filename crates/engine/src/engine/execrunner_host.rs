@@ -150,12 +150,7 @@ impl EngineRunnerHost {
         let (engine, rs) = self.request(request_id)?;
 
         // Always resolved, never memoized here — see `parsed`.
-        let res = engine
-            // `All`, not `None`: the config *is* the output, so a matcher that
-            // returns no artifacts leaves nothing to read.
-            .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
-            .await
-            .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+        let res = runner_result(engine, rs, addr, &formatted).await?;
 
         let hashout = res
             .artifacts_meta
@@ -184,6 +179,22 @@ impl EngineRunnerHost {
         }
         Ok(cfg)
     }
+}
+
+/// The runner target at `addr`, resolved: `formatted` is its address for
+/// the error.
+async fn runner_result(
+    engine: Arc<Engine>,
+    rs: Arc<RequestState>,
+    addr: &Addr,
+    formatted: &str,
+) -> anyhow::Result<Arc<EResult>> {
+    engine
+        // `All`, not `None`: the config *is* the output, so a matcher that
+        // returns no artifacts leaves nothing to read.
+        .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
+        .await
+        .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))
 }
 
 impl Engine {
@@ -241,18 +252,36 @@ impl Engine {
         addr: &Addr,
     ) -> anyhow::Result<String> {
         let formatted = addr.format();
-        let res = Arc::clone(self)
-            .result_addr(
-                Arc::clone(rs),
-                addr,
-                OutputMatcher::All,
-                &ResultOptions::default(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+        let res = runner_result(Arc::clone(self), Arc::clone(rs), addr, &formatted).await?;
         let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
         drop(res);
         Ok(RunnerConfig::parse(&bytes, &formatted)?.runner)
+    }
+
+    /// Whether the exec runner the runner target at `addr` names isolates
+    /// the network ([`ExecRunner::isolates_network`]).
+    ///
+    /// For a warning only, so nothing here is cached and nothing reaches a
+    /// hash: the runner target is one of the consumer's hashed inputs, built
+    /// before it ran, so this is a read of a resolved result through the
+    /// consumer's own request, the same read the run's runner host makes.
+    /// The result's read guard is dropped before this returns (see
+    /// [`EngineRunnerHost::resolve`]).
+    ///
+    /// [`ExecRunner::isolates_network`]: hexecrunner::registry::ExecRunner::isolates_network
+    pub(crate) async fn runner_isolates_network(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<bool> {
+        let name = self.runner_name(rs, addr).await?;
+        let runner = self.exec_runners.get(&name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "runner {}: no exec runner named '{name}' is registered",
+                addr.format()
+            )
+        })?;
+        Ok(runner.isolates_network())
     }
 }
 

@@ -1194,10 +1194,15 @@ protocol is the presenter's. The host knows only that it is HTTP/1.1.
   that, since no refresh runs for it.
 - **Runners.** A target whose runner isolates the network (a container) has
   its own `127.0.0.1` and cannot reach the listener, as it cannot reach the
-  helper socket. heph cannot tell which runners do, so it warns when a
-  listener is presented to any run with a runner, naming the credential and
-  the address, followed by the presenter's remedy when it declares one
-  (`ListenerDecl.unreachable_hint`; `gcp.adc`'s names `adc = False`).
+  helper socket. A runner says whether it isolates the network
+  (`ExecRunner::isolates_network`, [docs/EXEC_RUNNERS.md](EXEC_RUNNERS.md#the-builtin-runners):
+  the container runner `oci` does; `local`, `wrap`, `session`, devenv's and a
+  runner that does not say do not), and heph warns when a listener is
+  presented to a run through one that does, naming the credential, the
+  address and the runner, followed by the presenter's remedy when it declares
+  one (`ListenerDecl.unreachable_hint`; `gcp.adc`'s names `adc = False`). When
+  the runner cannot be asked (its target fails to resolve), the warning is
+  given and says the runner *may* isolate the network.
 
 | Presenter | What it serves |
 |---|---|

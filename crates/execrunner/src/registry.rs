@@ -94,6 +94,27 @@ pub trait ExecRunner: Send + Sync {
         true
     }
 
+    /// Whether a target run through this runner has a network of its own, so
+    /// that `127.0.0.1` inside it is not this host's loopback.
+    ///
+    /// Decides one thing: whether the engine warns when a credential is served
+    /// to such a run on a host-loopback listener, which the run then cannot
+    /// reach. Not part of `runner.json` or its fingerprint, and never hashed:
+    /// it changes a warning, never what a target runs or what it builds.
+    ///
+    /// The default is no: the builtins (`local`, `wrap`, `session`) run the
+    /// target as a host process, and so does every runner built on them (the
+    /// devenv plugin's). A runner that puts the target in a container answers
+    /// yes. A wrong no costs the warning only, and the tool still fails with
+    /// its own error; a wrong yes would warn on every run through a runner
+    /// that reaches the listener fine.
+    ///
+    /// Constant per runner: a cdylib runner's answer is read once, at
+    /// registration.
+    fn isolates_network(&self) -> bool {
+        false
+    }
+
     /// Release anything held open — a session, a container.
     ///
     /// Synchronous, because the only caller is `Engine`'s `Drop`. It cannot be
@@ -558,6 +579,22 @@ mod tests {
     fn the_builtins_are_all_registered() {
         let reg = RunnerRegistry::with_builtins();
         assert_eq!(reg.names(), vec!["local", "wrap"]);
+    }
+
+    /// Every builtin runs the target as a host process, sharing this host's
+    /// loopback, so none of them has a credential listener warned about:
+    /// `session` included, which is what the devenv plugin's runner names.
+    #[test]
+    fn no_builtin_runner_isolates_the_network() {
+        let reg = RunnerRegistry::with_builtins();
+        let session: Arc<dyn ExecRunner> = Arc::new(crate::session::SessionRunner::new());
+        for runner in reg.by_name.values().chain([&session]) {
+            assert!(
+                !runner.isolates_network(),
+                "{} shares the host's network",
+                runner.name()
+            );
+        }
     }
 
     #[test]

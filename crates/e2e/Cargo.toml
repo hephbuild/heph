@@ -39,6 +39,9 @@ hplugin = { package = "plugin", path = "../plugin" }
 # about the presented credential files.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
 async-trait = "0.1"
+# `ExecRunner`: a runner a test exports across the plugin seam, in
+# `credential_presenter`.
+hexecrunner = { package = "execrunner", path = "../execrunner" }
 hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }
 # `heph.go.build_addr` in-process, for the def-hash pin in `plugin_functions`.
 hplugin-go = { package = "plugin-go", path = "../plugin-go" }

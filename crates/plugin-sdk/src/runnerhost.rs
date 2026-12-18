@@ -146,6 +146,10 @@ impl hplugin_stabby::abi::StableRunner for GuestRunner {
         self.runner.pins_presented_files()
     }
 
+    extern "C" fn isolates_network(&self) -> bool {
+        self.runner.isolates_network()
+    }
+
     extern "C" fn shutdown(&self) {
         self.runner.shutdown();
     }

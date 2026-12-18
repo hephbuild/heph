@@ -433,6 +433,11 @@ pub trait StableRunner {
     /// constant per runner, like `supplies_environment`.
     extern "C" fn pins_presented_files(&self) -> bool;
 
+    /// Whether a target run through this runner has a network of its own —
+    /// `hexecrunner::registry::ExecRunner::isolates_network`. Sync and
+    /// constant per runner, read once at registration.
+    extern "C" fn isolates_network(&self) -> bool;
+
     /// Release anything held open. Called from the engine's teardown, because a
     /// runner reachable from a process-global never has its destructor run.
     extern "C" fn shutdown(&self);
