@@ -236,18 +236,23 @@ impl CredentialStore {
     /// macOS it is marked so Time Machine, which ignores the tag, skips it
     /// ([`exclude_from_backup`]). Both on every call: a root an older heph
     /// made is marked the first time this one writes to it.
+    ///
+    /// Both go through one descriptor of the root, opened without following
+    /// a link: a root that is a link is used, but not marked.
     pub fn ensure_root(&self) -> anyhow::Result<()> {
         ensure_private_dir(&self.root)?;
-        write_cachedir_tag(&self.root);
-        #[cfg(target_os = "macos")]
         match rustix::fs::open(
             &self.root,
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
                 | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         ) {
-            Ok(fd) => exclude_from_backup(&fd, &self.root),
+            Ok(fd) => {
+                write_cachedir_tag(&fd, &self.root);
+                exclude_from_backup(&fd, &self.root);
+            }
             Err(e) => tracing::warn!(
                 dir = %self.root.display(),
                 error = %e,
@@ -438,6 +443,8 @@ impl CredentialStore {
     /// - an entry in this format that [`get`](Self::get) would refuse at `now`
     ///   (expired, inside its skew margin, or with no expiry), with its files;
     /// - a key's files whose entry is gone, which `get` can never reach;
+    /// - a temporary file a crash left in the root ([`TEMP_PREFIX`]), once it
+    ///   is older than any write in flight could make it;
     /// - the staged files of processes that are gone
     ///   ([`sweep_dead_staged`](Self::sweep_dead_staged)).
     ///
@@ -496,6 +503,7 @@ impl CredentialStore {
             }
             drop(guard);
         }
+        swept.temps = sweep_stale_temps(&self.root, now);
         self.sweep_dead_staged();
         swept
     }
@@ -534,6 +542,8 @@ pub struct Swept {
     pub entries: usize,
     /// Keys' files whose entry was already gone.
     pub orphan_files: usize,
+    /// Temporary files a crash left in the root ([`TEMP_PREFIX`]).
+    pub temps: usize,
 }
 
 /// The resolution keys `dir` holds names for, through `key_of`; any name that
@@ -646,33 +656,124 @@ const CACHEDIR_TAG_BODY: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n
 # For information about cache directory tags, see:\n\
 #\thttps://bford.info/cachedir/\n";
 
-/// Put a `CACHEDIR.TAG` in `dir` unless one is there already, so borg,
-/// restic, GNU tar's `--exclude-caches` and the other tools that honour the
-/// specification leave it out of backups, on every OS.
+/// What a temporary file in a credential root is named: this, then 32 random
+/// hex digits. The tag's write uses it; the store's sweep
+/// ([`CredentialStore::sweep`]) removes one a crash left.
+pub(crate) const TEMP_PREFIX: &str = ".heph-tmp-";
+
+/// How old a [`TEMP_PREFIX`] file must be before the sweep removes it: a
+/// write in flight in another `heph` holds one for microseconds, so only one
+/// a crash left is this old.
+const STALE_TEMP: Duration = Duration::from_secs(60);
+
+/// Put a `CACHEDIR.TAG` in the directory open at `root` (shown as `path`)
+/// unless one is there already, so borg, restic, GNU tar's
+/// `--exclude-caches` and the other tools that honour the specification leave
+/// it out of backups, on every OS.
 ///
-/// An existing file that starts with the signature is left alone, whatever
+/// All through `root`'s descriptor, never through a path: the caller opened
+/// it without following a link, and nothing here follows one either. An
+/// existing file that starts with the signature is left alone, whatever
 /// follows it: it already does its job, and rewriting it would move the
-/// store's stamp ([`store_stamp`]) on every write. Anything else is replaced,
-/// atomically, so a reader never sees a partial tag. Best-effort: the tag only
-/// keeps a copy off a backup, so failing to write it never fails the run.
-fn write_cachedir_tag(dir: &Path) {
-    use std::io::Read as _;
-    let path = dir.join(CACHEDIR_TAG);
-    let mut held = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
-    if std::fs::File::open(&path)
-        .and_then(|mut f| f.read_exact(&mut held))
-        .is_ok()
-        && held == CACHEDIR_TAG_SIGNATURE
-    {
-        return;
-    }
-    if let Err(e) = replace_private_file(&path, CACHEDIR_TAG_BODY) {
+/// store's stamp ([`store_stamp`]) on every write. It is opened without
+/// following a link and without blocking, so a FIFO in its place cannot hang
+/// the caller. Anything else (a link included: the rename replaces the link,
+/// not what it points at) is replaced atomically by a `0600` temporary named
+/// [`TEMP_PREFIX`]`<random>`, so a reader never sees a partial tag.
+/// Best-effort: the tag only keeps a copy off a backup, so failing to write
+/// it never fails the caller; a temporary it could not rename is removed, and
+/// one a crash left is swept.
+pub(crate) fn write_cachedir_tag(root: &impl std::os::fd::AsFd, path: &Path) {
+    if let Err(e) = write_cachedir_tag_at(root.as_fd()) {
         tracing::debug!(
-            path = %path.display(),
+            dir = %path.display(),
             error = %e,
-            "could not write the credential store's cache directory tag"
+            "could not write a credential root's cache directory tag"
         );
     }
+}
+
+fn write_cachedir_tag_at(root: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::io::{Read as _, Write as _};
+    let read = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::openat(root, CACHEDIR_TAG, read, Mode::empty()) {
+        Ok(fd) => {
+            let mut head = Vec::with_capacity(CACHEDIR_TAG_SIGNATURE.len());
+            // A FIFO opened without blocking reads as empty, or as
+            // `EAGAIN`: either way not a tag, so it is replaced.
+            let read = std::fs::File::from(fd)
+                .take(CACHEDIR_TAG_SIGNATURE.len() as u64)
+                .read_to_end(&mut head);
+            if read.is_ok() && head == CACHEDIR_TAG_SIGNATURE {
+                return Ok(());
+            }
+        }
+        // Missing, or a link in its place (`ELOOP` under `O_NOFOLLOW`; some
+        // kernels say `EMLINK`): replaced below without being followed.
+        Err(Errno::NOENT | Errno::LOOP | Errno::MLINK) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let tmp = format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    let fd = rustix::fs::openat(
+        root,
+        tmp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let written = std::fs::File::from(fd)
+        .write_all(CACHEDIR_TAG_BODY)
+        .and_then(|()| {
+            rustix::fs::renameat(root, tmp.as_str(), root, CACHEDIR_TAG).map_err(Into::into)
+        });
+    if written.is_err()
+        && let Err(e) = rustix::fs::unlinkat(root, tmp.as_str(), AtFlags::empty())
+    {
+        tracing::debug!(error = %e, "removing the cache directory tag's temporary file");
+    }
+    written
+}
+
+/// Remove the [`TEMP_PREFIX`] files in the directory at `root` older than
+/// [`STALE_TEMP`] at `now`: what a crash between a tag write's create and its
+/// rename leaves. Never follows a link (`unlinkat` removes the name), and a
+/// directory of that name is left alone. Best-effort; returns how many it
+/// removed.
+fn sweep_stale_temps(root: &Path, now: SystemTime) -> usize {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(fd) = rustix::fs::open(root, flags, Mode::empty()) else {
+        return 0;
+    };
+    let names: Vec<std::ffi::CString> = match rustix::fs::Dir::read_from(&fd) {
+        Ok(mut dir) => std::iter::from_fn(|| dir.read())
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_bytes().starts_with(TEMP_PREFIX.as_bytes()))
+            .map(|e| e.file_name().to_owned())
+            .collect(),
+        Err(err) => {
+            tracing::debug!(error = %err, "credential store sweep: list the root");
+            return 0;
+        }
+    };
+    let cutoff = unix_secs(now.checked_sub(STALE_TEMP).unwrap_or(UNIX_EPOCH));
+    let mut removed = 0;
+    for name in names {
+        let Ok(stat) = rustix::fs::statat(&fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+            || u64::try_from(stat.st_mtime).unwrap_or(0) > cutoff
+        {
+            continue;
+        }
+        match rustix::fs::unlinkat(&fd, name.as_c_str(), AtFlags::empty()) {
+            Ok(()) => removed += 1,
+            Err(err) => tracing::debug!(error = %err, "credential store sweep: temporary"),
+        }
+    }
+    removed
 }
 
 /// Create (or tighten) a directory to `0700`.
@@ -1247,6 +1348,120 @@ mod tests {
         );
     }
 
+    /// The tag is written through the root's descriptor and follows no link:
+    /// a link in the tag's place is replaced by a real tag, and the file it
+    /// points at is untouched, whether or not that file starts with the
+    /// signature.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_cachedir_tag_is_replaced_not_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        store.ensure_root().expect("root");
+        let tag = store.root().join(CACHEDIR_TAG);
+        for outside_body in [&b"not a tag\n"[..], CACHEDIR_TAG_BODY] {
+            let outside = dir.path().join("outside");
+            std::fs::write(&outside, outside_body).expect("write outside");
+            std::fs::remove_file(&tag).expect("remove tag");
+            std::os::unix::fs::symlink(&outside, &tag).expect("link the tag");
+
+            store.ensure_root().expect("root");
+
+            let meta = std::fs::symlink_metadata(&tag).expect("lstat tag");
+            assert!(meta.file_type().is_file(), "the link was replaced");
+            assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
+            assert_eq!(
+                std::fs::read(&outside).expect("read outside"),
+                outside_body,
+                "the link's target is not written"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(store.root()).expect("ls").count(),
+            1,
+            "no temporary file is left behind"
+        );
+    }
+
+    /// A store root that is itself a link is used, but nothing is written
+    /// through the link: the directory it points at gets no tag.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_root_that_is_a_link_is_not_tagged_through_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("mkdir elsewhere");
+        let root = store_root(dir.path());
+        std::fs::create_dir_all(root.parent().expect("root has a parent")).expect("mkdir");
+        std::os::unix::fs::symlink(&elsewhere, &root).expect("link the root");
+
+        CredentialStore::new(dir.path())
+            .ensure_root()
+            .expect("a linked root is still usable");
+        assert!(
+            !elsewhere.join(CACHEDIR_TAG).exists(),
+            "no tag is written through the link"
+        );
+    }
+
+    /// A FIFO in the tag's place cannot hang the open that checks it: it is
+    /// opened without blocking, read as not a tag, and replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_the_cachedir_tag_does_not_hang() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        store.ensure_root().expect("root");
+        let tag = store.root().join(CACHEDIR_TAG);
+        std::fs::remove_file(&tag).expect("remove tag");
+        let c = std::ffi::CString::new(tag.as_os_str().as_bytes()).expect("cstring");
+        // SAFETY: `c` is a valid NUL-terminated path for the call's duration.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            tx.send(CredentialStore::new(&root).ensure_root().is_ok())
+                .expect("the test is waiting");
+        });
+        let ok = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("ensure_root hung on a FIFO in the tag's place");
+        assert!(ok);
+        assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
+    }
+
+    /// The sweep removes a tag write's temporary a crash left, once it is
+    /// older than a write in flight could make it; a fresh one, a directory
+    /// of that name and the tag itself stay.
+    #[test]
+    fn the_sweep_removes_a_stale_tag_temporary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        store.ensure_root().expect("root");
+        let stray = store
+            .root()
+            .join(format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef"));
+        std::fs::write(&stray, b"Signature").expect("write stray");
+        let named_dir = store.root().join(format!("{TEMP_PREFIX}dir"));
+        std::fs::create_dir(&named_dir).expect("mkdir");
+
+        let now = SystemTime::now();
+        assert_eq!(store.sweep(now, free).temps, 0, "a fresh one may be live");
+        assert!(stray.exists());
+
+        let later = now + STALE_TEMP + Duration::from_secs(5);
+        assert_eq!(store.sweep(later, free).temps, 1);
+        assert!(!stray.exists(), "the stale temporary is swept");
+        assert!(named_dir.is_dir(), "a directory of that name is left alone");
+        assert_eq!(
+            std::fs::read(store.root().join(CACHEDIR_TAG)).expect("read tag"),
+            CACHEDIR_TAG_BODY,
+            "the tag stays"
+        );
+    }
+
     /// The store's own walks leave the tag alone: `forget` is not confused by
     /// it and does not remove it, and a `logout` (which removes the root)
     /// gets it back on the next write.
@@ -1411,7 +1626,8 @@ mod tests {
             swept,
             Swept {
                 entries: 2,
-                orphan_files: 1
+                orphan_files: 1,
+                temps: 0,
             }
         );
         assert!(!store.entry_path(&key(1)).exists(), "a lapsed entry");

@@ -1700,7 +1700,8 @@ parents), so it sweeps what no process could be *served* instead. The first
 time an engine reaches the disk tier, it starts a sweep off the build that
 removes every entry `get` would refuse at that moment (lapsed, inside its skew
 margin, or with no expiry) with its files; every `files/<key>` whose entry is
-gone; and the staged files of dead processes. It keeps a usable entry, an entry
+gone; a `.heph-tmp-*` file in the root older than a minute (a tag write's
+temporary a crash left); and the staged files of dead processes. It keeps a usable entry, an entry
 that does not parse (a write may be in flight), an entry in another store
 format, and any name that is not a resolution key. Each key is removed only
 under its acquisition lock, taken without waiting — a key whose lock is held
@@ -1734,6 +1735,11 @@ its expiry, so the store root is marked twice:
   contents. heph writes it, atomically, when it creates or opens the root
   and finds none, so a root an older heph made is tagged the next time it is
   used; a tag already there that starts with the signature is left as it is.
+  It is written through the root's descriptor, opened without following a
+  link, through a `0600` temporary (`.heph-tmp-<random>`) renamed into
+  place: a link in the tag's place is replaced, never written through, and a
+  root that is itself a link is used but not marked (neither the tag nor the
+  Time Machine attribute below).
   A failure to write it is logged at debug, never a failure. The store's own
   walks pass over it, and `heph auth logout`, which removes the whole root,
   gets it back with the next write.
