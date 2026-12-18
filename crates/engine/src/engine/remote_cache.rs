@@ -2218,6 +2218,13 @@ impl Engine {
             // deadline, so this task can never be what keeps the process alive.
             let ctoken = rs.ctoken().clone_arc();
             let push = async {
+                // A target whose lookup skipped a credentialed cache while its
+                // closure walk ran fetches the credential now, once the walk
+                // is done and finds it outside the set (D36). Before the slot
+                // and the read: waiting here holds nothing.
+                engine
+                    .bootstrap_cache_credentials_for_upload(&rs, &addr)
+                    .await;
                 let _permit = match UPLOAD_SLOTS.acquire().await {
                     Ok(permit) => permit,
                     Err(e) => {

@@ -216,7 +216,11 @@ impl ProviderExecutor for EngineProviderExecutor {
                 .engine
                 .upgrade()
                 .ok_or_else(|| anyhow::anyhow!("engine dropped"))?;
-            engine
+            // The one way from a spec or a def to a target's run: counted for
+            // as long as it is in flight, so no target waits on a cache
+            // credential's closure walk meanwhile (D36).
+            let _build = engine.provider_builds.enter();
+            Arc::clone(&engine)
                 .result_addr(
                     self.rs().clone(),
                     addr,

@@ -20,6 +20,7 @@ use crate::engine::Engine;
 use crate::engine::credential::{Acquired, Chain, Material, Rerun};
 use crate::engine::credential_store::store_stamp;
 use crate::engine::driver::targetdef::InputOrigin;
+use crate::engine::error::CycleError;
 use crate::engine::remote_cache_credential::{ClientMaterial, client_material};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
@@ -729,10 +730,15 @@ impl Drop for FetchClaim {
 pub(crate) struct CacheClosures(parking_lot::Mutex<HashMap<Addr, ClosureSlot>>);
 
 enum ClosureSlot {
-    /// The walk runs. Nobody waits on it; `joined` collects the targets a
+    /// The walk runs, in a task of its own. `joined` collects the targets a
     /// provider's executor built under it, which join the set when it ends.
+    /// `ended` is dropped with the slot, when the walk records its outcome or
+    /// is abandoned: that wakes every [`Verdict::Pending`] waiter.
+    /// `released`: see [`Closure::released`].
     Walking {
         joined: Vec<Addr>,
+        released: HashSet<Addr>,
+        ended: tokio::sync::watch::Sender<()>,
     },
     Known(Arc<Closure>),
 }
@@ -742,42 +748,74 @@ struct Closure {
     /// Every target the credential's fetch can reach, and those built under
     /// the walk.
     members: parking_lot::Mutex<HashSet<Addr>>,
+    /// The targets whose lookup skipped while the walk ran because waiting
+    /// on it could deadlock (`closure_pending`), until their upload asks
+    /// again ([`Engine::bootstrap_cache_credentials_for_upload`]).
+    released: parking_lot::Mutex<HashSet<Addr>>,
     /// The walk found a cycle or could not finish: the cache is off for the
     /// request.
     failed: bool,
 }
 
 /// What a target's pre-lock point does about one cache credential.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Verdict {
     /// Make (or wait for, within the request) the first fetch.
     Fetch,
-    /// Walk the closure first: this frame is the request's first.
-    Walk,
+    /// The walk runs: wait for `ended` (see [`Engine::wait_for_walk`]), then
+    /// ask again. `start`: this lookup claimed the walk, the request's first,
+    /// and spawns it.
+    Pending {
+        start: bool,
+        ended: tokio::sync::watch::Receiver<()>,
+    },
     Skip(CacheSkipReason),
 }
 
 impl CacheClosures {
     /// `marked`: the target is resolved under this credential's walk, i.e.
-    /// built by a provider's executor during it.
-    fn verdict(&self, target: &Addr, credential: &Addr, marked: bool) -> Verdict {
+    /// built by a provider's executor during it. `may_wait`: false once the
+    /// lookup has waited, so it never starts a walk or waits a second time;
+    /// a walk still unknown then skips it.
+    fn verdict(&self, target: &Addr, credential: &Addr, marked: bool, may_wait: bool) -> Verdict {
         let mut map = self.0.lock();
         match map.get_mut(credential) {
             // A frame left over from a walk that was cancelled: the next
             // unmarked lookup walks again.
-            None if marked => Verdict::Skip(CacheSkipReason::ClosurePending),
+            None if marked || !may_wait => Verdict::Skip(CacheSkipReason::ClosurePending),
             None => {
+                // The only place a walk is claimed, under the map's lock: one
+                // walk per request and credential at a time.
+                let (ended, rx) = tokio::sync::watch::channel(());
                 map.insert(
                     credential.clone(),
-                    ClosureSlot::Walking { joined: Vec::new() },
+                    ClosureSlot::Walking {
+                        joined: Vec::new(),
+                        released: HashSet::new(),
+                        ended,
+                    },
                 );
-                Verdict::Walk
+                Verdict::Pending {
+                    start: true,
+                    ended: rx,
+                }
             }
-            Some(ClosureSlot::Walking { joined }) => {
+            Some(ClosureSlot::Walking { joined, ended, .. }) => {
+                // Built under the walk: the walk may be waiting on this very
+                // frame, so it never waits (D36).
                 if marked {
                     joined.push(target.clone());
+                    return Verdict::Skip(CacheSkipReason::ClosurePending);
                 }
-                Verdict::Skip(CacheSkipReason::ClosurePending)
+                if !may_wait {
+                    return Verdict::Skip(CacheSkipReason::ClosurePending);
+                }
+                // Subscribed under the lock that removes the slot: a walk that
+                // ends after this wakes the receiver.
+                Verdict::Pending {
+                    start: false,
+                    ended: ended.subscribe(),
+                }
             }
             Some(ClosureSlot::Known(closure)) => {
                 if closure.failed {
@@ -796,23 +834,57 @@ impl CacheClosures {
         }
     }
 
-    /// Record the walk's outcome, with the targets that joined while it ran.
+    /// Record the walk's outcome, with the targets that joined while it ran,
+    /// and wake its waiters.
     fn finish(&self, credential: &Addr, mut members: HashSet<Addr>, failed: bool) {
         let mut map = self.0.lock();
-        if let Some(ClosureSlot::Walking { joined }) = map.remove(credential) {
-            members.extend(joined);
-        }
+        let released = match map.remove(credential) {
+            Some(ClosureSlot::Walking {
+                joined, released, ..
+            }) => {
+                members.extend(joined);
+                released
+            }
+            _ => HashSet::new(),
+        };
         map.insert(
             credential.clone(),
             ClosureSlot::Known(Arc::new(Closure {
                 members: parking_lot::Mutex::new(members),
+                released: parking_lot::Mutex::new(released),
                 failed,
             })),
         );
     }
 
+    /// `target`'s lookup skipped while the walk ran, released from its wait
+    /// (`closure_pending`): its upload asks again. Nothing to record once the
+    /// walk was abandoned, which only a cancelled request does.
+    fn release(&self, credential: &Addr, target: &Addr) {
+        match self.0.lock().get_mut(credential) {
+            Some(ClosureSlot::Walking { released, .. }) => {
+                released.insert(target.clone());
+            }
+            // The walk ended between the release and here.
+            Some(ClosureSlot::Known(closure)) => {
+                closure.released.lock().insert(target.clone());
+            }
+            None => {}
+        }
+    }
+
+    /// Whether `target` was released ([`Self::release`]), forgetting it: its
+    /// upload asks once.
+    fn take_released(&self, credential: &Addr, target: &Addr) -> bool {
+        match self.0.lock().get_mut(credential) {
+            Some(ClosureSlot::Walking { released, .. }) => released.remove(target),
+            Some(ClosureSlot::Known(closure)) => closure.released.lock().remove(target),
+            None => false,
+        }
+    }
+
     /// Forget a walk that did not finish (cancelled): the set is unknown and
-    /// the next lookup walks again (D30).
+    /// the next lookup walks again (D30). Its waiters wake and skip.
     fn abandon(&self, credential: &Addr) {
         let mut map = self.0.lock();
         if matches!(map.get(credential), Some(ClosureSlot::Walking { .. })) {
@@ -834,18 +906,99 @@ impl CacheClosures {
     }
 }
 
-/// Puts a walk back to unknown unless it finished.
-struct WalkGuard<'a> {
-    closures: &'a CacheClosures,
-    credential: &'a Addr,
+/// Puts a walk back to unknown unless it finished, waking its waiters. Made
+/// before the walk's task is spawned and moved into it, so a task dropped
+/// before its first poll (a runtime shutting down), cancelled or panicking
+/// still lets its waiters go.
+struct WalkGuard {
+    data: Weak<crate::engine::request_state::RequestStateData>,
+    credential: Addr,
     done: bool,
 }
 
-impl Drop for WalkGuard<'_> {
+impl Drop for WalkGuard {
     fn drop(&mut self) {
-        if !self.done {
-            self.closures.abandon(self.credential);
+        if !self.done
+            && let Some(data) = self.data.upgrade()
+        {
+            data.cache_closures.abandon(&self.credential);
         }
+    }
+}
+
+/// Builds a provider asked for through its executor (`abi.rs`'s
+/// `ProviderExecutor::result`), in flight across the engine: the one way a
+/// closure walk, which reads specs and defs, can come to wait on a target's
+/// run, and so on a frame waiting on the walk (D36). See
+/// [`Engine::wait_for_walk`].
+#[derive(Debug)]
+pub(crate) struct ProviderBuilds {
+    in_flight: std::sync::atomic::AtomicUsize,
+    /// Bumped as each build starts: a waiter subscribed before reading
+    /// `in_flight` sees every build that starts after it read zero.
+    started: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for ProviderBuilds {
+    fn default() -> Self {
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            started: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+impl ProviderBuilds {
+    /// Count a build in flight until the guard drops.
+    pub(crate) fn enter(&self) -> ProviderBuild<'_> {
+        // In flight first, then announced: a waiter that subscribed before
+        // the announcement and read zero sees the announcement.
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.started.send_modify(|n| *n = n.wrapping_add(1));
+        ProviderBuild(self)
+    }
+}
+
+/// One provider build in flight; see [`ProviderBuilds::enter`].
+pub(crate) struct ProviderBuild<'a>(&'a ProviderBuilds);
+
+impl Drop for ProviderBuild<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How long a target waits on a closure walk before it skips the cache
+/// (`closure_pending`): the walk reads definitions only, so it is normally
+/// done well within this. A bound on a slow walk, not the deadlock argument,
+/// which needs none (see [`Engine::wait_for_walk`]).
+const WALK_WAIT: Duration = Duration::from_secs(20);
+
+/// Where a target asks for its credentialed caches' first fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Point {
+    /// Its pre-lock point (D18), in its own frame: waits on a closure walk
+    /// only under [`Engine::wait_for_walk`]'s rule, and counts its skips.
+    PreLock,
+    /// Its detached upload task, after the run: waits on the walk outright
+    /// (see [`Engine::bootstrap_cache_credentials_for_upload`]).
+    Upload,
+}
+
+/// Wait for a closure walk to end, from a task that is no frame (a target's
+/// upload): `true` once it ended, `false` on cancellation or after
+/// [`WALK_WAIT`].
+async fn wait_for_walk_detached(
+    rs: &RequestState,
+    mut ended: tokio::sync::watch::Receiver<()>,
+) -> bool {
+    use hcore::hasync::Cancellable as _;
+    tokio::select! {
+        biased;
+        () = rs.ctoken().cancelled() => false,
+        // Nothing is ever sent: `Err` is the slot dropped, the walk ended.
+        _ = ended.changed() => true,
+        () = tokio::time::sleep(WALK_WAIT) => false,
     }
 }
 
@@ -884,12 +1037,18 @@ impl Engine {
     /// `remote` is whether the target looks in the remote cache at all; one
     /// that does not (remote off, `max_age_local`) never fetches.
     ///
-    /// The request's first such frame walks the credential's closure (D36).
-    /// A target in the closure set skips the cache, since the fetch may wait
-    /// on it; one outside it waits for the request's one fetch, holding no
-    /// lock. Nobody waits on the walk: while it runs, a lookup skips the
-    /// cache. Another request's fetch is never waited on either (D34): a
-    /// request fetches on its own edges.
+    /// The request's first such frame starts the credential's closure walk
+    /// (D36), in a task of its own: the walk never runs in a target's frame,
+    /// which it might come to wait on. A target in the closure set skips the
+    /// cache, since the fetch may wait on it; one outside it waits for the
+    /// request's one fetch, holding no lock. Another request's fetch is never
+    /// waited on (D34): a request fetches on its own edges.
+    ///
+    /// While the walk runs, a target waits for it only when that cannot
+    /// deadlock, and otherwise skips the cache (`closure_pending`): see
+    /// [`Self::wait_for_walk`]. A target built under the walk never waits.
+    /// A skip there is for the lookup only: the target's upload asks again
+    /// ([`Self::bootstrap_cache_credentials_for_upload`]).
     ///
     /// Never fails the target (I12): a failed fetch disables the cache with a
     /// warning naming the sign-in command, and is remembered: no later lookup
@@ -901,46 +1060,107 @@ impl Engine {
         target: &Addr,
         remote: bool,
     ) {
-        if !remote {
-            return;
+        if remote {
+            self.bootstrap_at(rs, target, Point::PreLock).await;
         }
+    }
+
+    /// Before a target's upload, in its detached upload task: for a target
+    /// whose pre-lock lookup was released from a closure walk's wait and
+    /// skipped (`closure_pending`), the first fetch of that credential's
+    /// caches, so it still uploads once the walk is done (D36). Any other
+    /// target's upload uses the cache as its lookup left it.
+    ///
+    /// The task waits for a running walk whatever any provider is building:
+    /// it is no frame, so nothing the walk can reach waits on it. It is called
+    /// before the task takes an upload slot or a read on the revision, so it
+    /// holds no lock and no slot; the walk waits on no upload task, and the
+    /// request's drain of background work comes only after its builds. The
+    /// fetch it may make waits only on targets in the credential's closure;
+    /// a member skips, as at its pre-lock point. This target's run is over,
+    /// so even a fetch that reaches it (through the dependencies of a target
+    /// a provider's executor built, which the walk does not see) finds its
+    /// result done; the request's dependency graph refuses that edge as a
+    /// cycle, and the fetch skips rather than fails ([`Self::first_fetch`]).
+    /// Bounded, like the wait there, by [`WALK_WAIT`] and the request's
+    /// cancellation; the upload as a whole by its own deadline.
+    ///
+    /// Counts no skip of its own: the lookup counted its own, and an upload
+    /// that still finds the cache off counts one per operation it skips.
+    pub(crate) async fn bootstrap_cache_credentials_for_upload(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        target: &Addr,
+    ) {
+        self.bootstrap_at(rs, target, Point::Upload).await;
+    }
+
+    async fn bootstrap_at(self: &Arc<Self>, rs: &Arc<RequestState>, target: &Addr, point: Point) {
+        let count = point == Point::PreLock;
         let mut done: Vec<&Addr> = Vec::new();
         for cell in self.remote_caches.credential_cells() {
             let credential = &cell.credential;
             if done.contains(&credential) {
                 continue;
             }
+            let closures = &rs.data.cache_closures;
+            // An upload asks only when its lookup was released from the walk:
+            // any other skip (a lapse under the lock, a turned-off cache) is
+            // the upload's too, as before.
+            if point == Point::Upload && !closures.take_released(credential, target) {
+                continue;
+            }
             if !cell.needs_fetch(rs.request_id(), &self.home) {
                 // Turned off: this target's lookup skips the cache, counted
                 // for the end-of-run summary (D28).
-                if cell.is_disabled() {
+                if count && cell.is_disabled() {
                     cell.count_skip(CacheSkipReason::Disabled);
                 }
                 continue;
             }
             done.push(credential);
-            let closures = &rs.data.cache_closures;
             let marked = rs.under_closure_walk(credential);
-            let mut verdict = closures.verdict(target, credential, marked);
-            if matches!(verdict, Verdict::Walk) {
-                if !self.walk_and_record(rs, credential).await {
-                    // Cancelled: the set is unknown again (D30).
-                    continue;
+            let mut verdict = closures.verdict(target, credential, marked, true);
+            if let Verdict::Pending { start, ended } = verdict {
+                if start {
+                    self.spawn_closure_walk(rs, credential);
                 }
-                verdict = closures.verdict(target, credential, marked);
+                let ended = match point {
+                    Point::PreLock => self.wait_for_walk(rs, ended).await,
+                    Point::Upload => wait_for_walk_detached(rs, ended).await,
+                };
+                verdict = if ended {
+                    // Asked once more, never to wait again: a walk still
+                    // unknown (abandoned) skips.
+                    closures.verdict(target, credential, marked, false)
+                } else {
+                    if point == Point::PreLock {
+                        closures.release(credential, target);
+                    }
+                    Verdict::Skip(CacheSkipReason::ClosurePending)
+                };
             }
             match verdict {
-                Verdict::Skip(reason) => self.count_skips(credential, reason),
-                // Only after a walk that recorded nothing, which returned
-                // above.
-                Verdict::Walk => closures.abandon(credential),
+                Verdict::Skip(reason) => {
+                    if count {
+                        self.count_skips(credential, reason);
+                    }
+                }
+                // `may_wait: false` never answers this.
+                Verdict::Pending { .. } => {
+                    if count {
+                        self.count_skips(credential, CacheSkipReason::ClosurePending);
+                    }
+                }
                 Verdict::Fetch => {
                     // The edge target → credential, the one a waiter on the
                     // request's fetch would otherwise not have: a target the
                     // walk missed that the fetch reaches is a cycle here, and
                     // skips rather than waits on itself.
                     if rs.track_dep(credential).is_err() {
-                        self.count_skips(credential, CacheSkipReason::Closure);
+                        if count {
+                            self.count_skips(credential, CacheSkipReason::Closure);
+                        }
                         continue;
                     }
                     // One fetch per request, until a lapse hands the cache
@@ -971,7 +1191,7 @@ impl Engine {
                     // A fetch that turned the cache off: this target's lookup
                     // skips it too, as every later one does above.
                     for cell in self.remote_caches.credential_cells() {
-                        if cell.credential == *credential && cell.is_disabled() {
+                        if count && cell.credential == *credential && cell.is_disabled() {
                             cell.count_skip(CacheSkipReason::Disabled);
                         }
                     }
@@ -1030,6 +1250,16 @@ impl Engine {
                 Err(e)
                     if hplugin::error::is_cancelled(e)
                         || hcore::hasync::Cancellable::is_cancelled(rs.ctoken()) => {}
+                // The fetch reached a target that waits on it: a requester is
+                // in the credential's closure after all, reached through the
+                // dependencies of a target a provider's executor built, which
+                // the walk does not see. Not the credential's failure: the
+                // claim's drop puts the cell back, nothing is remembered, and
+                // the lookup (or upload) skips as a member of the set would.
+                Err(e) if hcore::hmemoizer::find::<CycleError>(e).is_some() => {
+                    cell.count_skip(CacheSkipReason::Closure);
+                    tracing::debug!(credential = %credential, error = %e, "cache credential fetch reached its requester");
+                }
                 Err(e) => {
                     let (line, _) =
                         crate::engine::remote_cache::one_line(&hcore::hmemoizer::chain_message(e));
@@ -1071,17 +1301,101 @@ impl Engine {
         }
     }
 
-    /// Walk `credential`'s closure on this request and record the outcome. A
-    /// cycle or a failure turns the cache off for the request, reported once;
-    /// a cancelled walk records nothing and returns `false`.
-    async fn walk_and_record(self: &Arc<Self>, rs: &Arc<RequestState>, credential: &Addr) -> bool {
-        let closures = &rs.data.cache_closures;
-        let mut guard = WalkGuard {
-            closures,
-            credential,
+    /// Start `credential`'s closure walk on this request, in a task no frame
+    /// awaits (D36): a frame that ran it inline could be what the walk waits
+    /// on, through a provider's executor. Called only by the lookup that
+    /// claimed the walk ([`Verdict::Pending`] `start`), so one task per
+    /// request and credential at a time.
+    ///
+    /// The task ends with the request: it is cancelled with the request's
+    /// token, and holds the engine and the request only one step at a time
+    /// (weakly between steps), so a request whose every frame is gone stops it
+    /// at its next step.
+    fn spawn_closure_walk(self: &Arc<Self>, rs: &Arc<RequestState>, credential: &Addr) {
+        let wrs = rs.for_closure_walk(credential);
+        let guard = WalkGuard {
+            data: wrs.data().clone(),
+            credential: credential.clone(),
             done: false,
         };
-        let walked = self.walk_closure(rs, credential).await;
+        let engine = Arc::downgrade(self);
+        let ctoken = rs.ctoken().clone();
+        let credential = credential.clone();
+        // Detached on purpose: waiters wait on the slot's `ended`, never on
+        // this handle.
+        drop(self.runtime.spawn(async move {
+            use hcore::hasync::Cancellable as _;
+            // The whole guard into the task, not just the field it sets.
+            let mut guard = guard;
+            let walked = tokio::select! {
+                biased;
+                // The guard drops: abandoned, waiters wake (D30).
+                () = ctoken.cancelled() => return,
+                walked = Self::walk_closure(&engine, &wrs, &credential) => walked,
+            };
+            let (Some(engine), Some(rs)) = (engine.upgrade(), wrs.upgrade()) else {
+                return;
+            };
+            guard.done = engine.record_walk(&rs, &credential, walked);
+        }));
+    }
+
+    /// Wait for a closure walk to end (`ended`), when that cannot deadlock:
+    /// `true` once it ended, `false` to skip the cache instead
+    /// (`closure_pending`).
+    ///
+    /// Why this cannot deadlock. The waiting frame is a target at its
+    /// pre-lock point (D18): it holds no write lock, no resource slot and no
+    /// upload permit, only its own in-flight result and riding reads on its
+    /// dependencies, and those are reached only by another target's run. The
+    /// walk reads specs and defs (`get_spec`, `get_def`, declarations); it
+    /// takes no lock and no slot. The one way from there to any target's run
+    /// is a provider asking for a build through its executor
+    /// ([`ProviderBuilds`]): a provider's `get` (or `list`) building a target
+    /// first, the go provider's `_golist` for one. So a chain of waits from
+    /// the walk to this frame, the cycle the spec feared (walk → provider
+    /// `get` → executor build → … → this frame → walk), passes through a
+    /// provider build in flight. This frame waits only while none is: it
+    /// reads zero before it waits, and leaves the moment one starts, whatever
+    /// request or walk it serves. A target built under the walk itself never
+    /// gets here (it is marked, and skips). So the walk never waits on a
+    /// waiting frame. The wait also ends when the request is cancelled, and
+    /// after [`WALK_WAIT`] in any case, so a coupling no one modelled (a
+    /// plugin's provider and driver sharing a lock) costs a delay, never a
+    /// hang.
+    async fn wait_for_walk(
+        &self,
+        rs: &RequestState,
+        mut ended: tokio::sync::watch::Receiver<()>,
+    ) -> bool {
+        use hcore::hasync::Cancellable as _;
+        // Subscribed before reading the count: a build that starts after the
+        // read is announced after the subscription, and wakes the select.
+        let mut started = self.provider_builds.started.subscribe();
+        if self.provider_builds.in_flight.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = rs.ctoken().cancelled() => false,
+            // Nothing is ever sent: `Err` is the slot dropped, the walk ended
+            // (recorded or abandoned).
+            _ = ended.changed() => true,
+            _ = started.changed() => false,
+            () = tokio::time::sleep(WALK_WAIT) => false,
+        }
+    }
+
+    /// Record a walk's outcome on this request. A cycle or a failure turns
+    /// the cache off for the request, reported once; a cancelled walk records
+    /// nothing and returns `false`.
+    fn record_walk(
+        &self,
+        rs: &Arc<RequestState>,
+        credential: &Addr,
+        walked: anyhow::Result<Result<HashSet<Addr>, ClosureCycle>>,
+    ) -> bool {
+        let closures = &rs.data.cache_closures;
         let caches: Vec<&str> = self
             .remote_caches
             .credential_cells()
@@ -1129,7 +1443,6 @@ impl Engine {
                 );
             }
         }
-        guard.done = true;
         true
     }
 
@@ -1141,13 +1454,14 @@ impl Engine {
     ///
     /// Reads specs and defs only, under a state with no parent (no edge from
     /// the target that started it) marked with the walk, so a target a
-    /// provider's executor builds meanwhile joins the set.
+    /// provider's executor builds meanwhile joins the set. Holds the engine
+    /// and the request for one step at a time; either gone ends the walk as
+    /// cancelled.
     async fn walk_closure(
-        self: &Arc<Self>,
-        rs: &Arc<RequestState>,
+        engine: &Weak<Self>,
+        wrs: &crate::engine::request_state::WeakRequestState,
         credential: &Addr,
     ) -> anyhow::Result<Result<HashSet<Addr>, ClosureCycle>> {
-        let wrs = rs.for_closure_walk(credential);
         // Each member's predecessor on the first path found, and whether it
         // was reached by a read, for the report.
         let mut via: HashMap<Addr, (Addr, bool)> = HashMap::new();
@@ -1172,7 +1486,10 @@ impl Engine {
             path
         };
         while let Some(node) = queue.pop_front() {
-            let edges = self.closure_edges(&wrs, &node).await.with_context(|| {
+            let (Some(engine), Some(rs)) = (engine.upgrade(), wrs.upgrade()) else {
+                return Err(anyhow::Error::new(hplugin::error::CancelledError));
+            };
+            let edges = engine.closure_edges(&rs, &node).await.with_context(|| {
                 let path = render_closure_path(&path_to(&via, &node));
                 format!("credential {credential} reaches {node} ({path})")
             })?;
@@ -1299,10 +1616,16 @@ mod tests {
         hmodel::htaddr::parse_addr(s).expect("addr")
     }
 
-    /// D36: nobody waits on the walk; a target built under it joins the set;
-    /// a target outside the set fetches, one inside skips.
-    #[test]
-    fn the_closure_set_answers_each_lookup() {
+    fn skipped(v: &Verdict, reason: CacheSkipReason) -> bool {
+        matches!(v, Verdict::Skip(r) if *r == reason)
+    }
+
+    /// D36: the first lookup claims the walk; a later one during it waits,
+    /// unless it was built under the walk (it skips, and joins the set) or
+    /// has waited already; a target outside the set fetches, one inside
+    /// skips.
+    #[tokio::test]
+    async fn the_closure_set_answers_each_lookup() {
         let closures = CacheClosures::default();
         let (cred, tool, built, app) = (
             addr("//auth:cache"),
@@ -1310,61 +1633,125 @@ mod tests {
             addr("//tools:built"),
             addr("//app:a"),
         );
-        assert_eq!(closures.verdict(&app, &cred, false), Verdict::Walk);
-        assert_eq!(
-            closures.verdict(&app, &cred, false),
-            Verdict::Skip(CacheSkipReason::ClosurePending),
-            "a lookup during the walk skips rather than waits"
+        assert!(matches!(
+            closures.verdict(&app, &cred, false, true),
+            Verdict::Pending { start: true, .. }
+        ));
+        let Verdict::Pending {
+            start: false,
+            ended: mut waiter,
+        } = closures.verdict(&app, &cred, false, true)
+        else {
+            panic!("a lookup during the walk waits and does not start another");
+        };
+        assert!(
+            skipped(
+                &closures.verdict(&app, &cred, false, false),
+                CacheSkipReason::ClosurePending
+            ),
+            "a lookup that waited once never waits again"
         );
-        assert_eq!(
-            closures.verdict(&built, &cred, true),
-            Verdict::Skip(CacheSkipReason::ClosurePending)
+        assert!(
+            skipped(
+                &closures.verdict(&built, &cred, true, true),
+                CacheSkipReason::ClosurePending
+            ),
+            "a target built under the walk never waits on it"
         );
         assert_eq!(closures.members(&cred), None, "unknown while walking");
         closures.finish(&cred, HashSet::from([tool.clone()]), false);
+        assert!(
+            waiter.changed().await.is_err(),
+            "the walk's end wakes its waiters"
+        );
         assert_eq!(
             closures.members(&cred),
             Some(vec![built.clone(), tool.clone()])
         );
-        assert_eq!(
-            closures.verdict(&tool, &cred, false),
-            Verdict::Skip(CacheSkipReason::Closure)
-        );
-        assert_eq!(
-            closures.verdict(&built, &cred, false),
-            Verdict::Skip(CacheSkipReason::Closure)
-        );
-        assert_eq!(closures.verdict(&app, &cred, false), Verdict::Fetch);
+        assert!(skipped(
+            &closures.verdict(&tool, &cred, false, true),
+            CacheSkipReason::Closure
+        ));
+        assert!(skipped(
+            &closures.verdict(&built, &cred, false, true),
+            CacheSkipReason::Closure
+        ));
+        assert!(matches!(
+            closures.verdict(&app, &cred, false, true),
+            Verdict::Fetch
+        ));
 
         let other = addr("//auth:other");
-        assert_eq!(closures.verdict(&app, &other, false), Verdict::Walk);
+        assert!(matches!(
+            closures.verdict(&app, &other, false, true),
+            Verdict::Pending { start: true, .. }
+        ));
         closures.finish(&other, HashSet::new(), true);
-        assert_eq!(
-            closures.verdict(&app, &other, false),
-            Verdict::Skip(CacheSkipReason::ClosureFailed),
+        assert!(
+            skipped(
+                &closures.verdict(&app, &other, false, true),
+                CacheSkipReason::ClosureFailed
+            ),
             "a cycle turns the cache off for the request"
         );
     }
 
-    /// D30, D36: a cancelled walk records no set and no outcome, and the next
-    /// lookup walks again.
-    #[test]
-    fn a_cancelled_closure_walk_leaves_the_set_unknown_and_the_next_lookup_walks_again() {
+    /// D30, D36: a cancelled walk records no set and no outcome, wakes its
+    /// waiters, and the next lookup walks again.
+    #[tokio::test]
+    async fn a_cancelled_closure_walk_leaves_the_set_unknown_and_the_next_lookup_walks_again() {
         let closures = CacheClosures::default();
         let (cred, app) = (addr("//auth:cache"), addr("//app:a"));
-        assert_eq!(closures.verdict(&app, &cred, false), Verdict::Walk);
-        drop(WalkGuard {
-            closures: &closures,
-            credential: &cred,
-            done: false,
-        });
+        assert!(matches!(
+            closures.verdict(&app, &cred, false, true),
+            Verdict::Pending { start: true, .. }
+        ));
+        let Verdict::Pending {
+            ended: mut waiter, ..
+        } = closures.verdict(&app, &cred, false, true)
+        else {
+            panic!("a lookup during the walk waits");
+        };
+        closures.abandon(&cred);
+        assert!(waiter.changed().await.is_err(), "the waiter wakes");
         assert_eq!(closures.members(&cred), None);
-        assert_eq!(closures.verdict(&app, &cred, false), Verdict::Walk);
-        assert_eq!(
-            closures.verdict(&app, &addr("//auth:cache2"), true),
-            Verdict::Skip(CacheSkipReason::ClosurePending),
+        assert!(matches!(
+            closures.verdict(&app, &cred, false, true),
+            Verdict::Pending { start: true, .. }
+        ));
+        assert!(
+            skipped(
+                &closures.verdict(&app, &addr("//auth:cache2"), true, true),
+                CacheSkipReason::ClosurePending
+            ),
             "a frame left over from an abandoned walk does not start one"
         );
+    }
+
+    /// D36: a lookup released from the walk's wait is remembered across the
+    /// walk's end, for its upload to ask once; nothing else is.
+    #[test]
+    fn a_released_lookup_is_asked_again_once_by_its_upload() {
+        let closures = CacheClosures::default();
+        let (cred, a, b, c) = (
+            addr("//auth:cache"),
+            addr("//app:a"),
+            addr("//app:b"),
+            addr("//app:c"),
+        );
+        closures.release(&cred, &a);
+        assert!(!closures.take_released(&cred, &a), "no walk: nothing kept");
+        assert!(matches!(
+            closures.verdict(&a, &cred, false, true),
+            Verdict::Pending { start: true, .. }
+        ));
+        closures.release(&cred, &a);
+        closures.finish(&cred, HashSet::new(), false);
+        closures.release(&cred, &b);
+        assert!(closures.take_released(&cred, &a), "kept across the end");
+        assert!(!closures.take_released(&cred, &a), "asked once");
+        assert!(closures.take_released(&cred, &b), "released as it ended");
+        assert!(!closures.take_released(&cred, &c));
     }
 
     #[test]
