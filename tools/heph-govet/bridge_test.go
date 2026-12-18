@@ -287,7 +287,8 @@ func TestKeptProcessorsAreGolangcis(t *testing.T) {
 
 // A6: the golangci-lint sources heph-govet mirrors (preRun, configure,
 // valueToString, buildIssues, extractDiagnostics, the processor order, the
-// flag defaults, the loader's base path) are pinned by hash. A bump that
+// flag defaults, the loader's base path), and the ones it links into with
+// go:linkname (the global loggers, parseGoVersion), are pinned by hash. A bump that
 // changes one fails here until the mirror is reviewed and the hash updated.
 func TestMirroredSourceIsPinned(t *testing.T) {
 	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/golangci/golangci-lint/v2").Output()
@@ -305,6 +306,13 @@ func TestMirroredSourceIsPinned(t *testing.T) {
 		"pkg/config/loader.go":         "11a48a13577a19c79974a97e6140a4106c23ba358a403accc93fbac9b2aa52af", // base path, go version
 		"pkg/config/base_loader.go":    "b0374e7c565431d9131fb4988c8967458524d322a0a01db3b4a2af2f9446b205", // config dir
 		"pkg/goformat/runner.go":       "811e8d2c7747c01b7c0569fe8eea7b88f69452fda8ed27e8129f8f1a6ba35d0e", // formatSkip
+		// The go:linkname targets: the linker checks a linked symbol's name,
+		// not what it does. A change to one of these files is a change to code
+		// heph-govet calls or hooks without golangci-lint's consent.
+		"pkg/golinters/internal/commons.go":    "46ec88bf810ecbbc8be7e09c49a88f12765d3bab0b2ac1ce29cb4d90d40f822b", // LinterLogger (golangci_log.go)
+		"pkg/goformatters/internal/commons.go": "cdfe984d2b2631663b009037971df2cb74bb9122c98a91430846120747108d41", // FormatterLogger (golangci_log.go)
+		"pkg/config/config.go":                 "cea486118e931282286d05e7684d42b7dbc4a0fe308a71917ad1ad75b3a2dbef", // parseGoVersion (golangci_config.go)
+		"pkg/logutils/stderr_log.go":           "939d606b70714270b740b37445f0641d0cd117278fe4f8eb0fb8901c61b26be3", // StderrLog.logger, which the hooks reach
 	} {
 		data, err := os.ReadFile(filepath.Join(dir, file))
 		if err != nil {
