@@ -5045,7 +5045,9 @@ fn set_tools_path(
 /// its cached material outlives the field's introduction. What the command
 /// reads from those files is not keyed, as `~/.aws/config` never was. A
 /// tools source's `run` is keyed rendered too, for the same reason, when
-/// rendering changes it.
+/// rendering changes it, and so is its `fallback.run`, which runs in the
+/// same sandbox and is rendered the same way: a fallback reading
+/// `${workspace}/…` reads another file in another checkout.
 fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String> {
     let mut key = serde_json::to_string(source).context("serialize the source declaration")?;
     let env = source_env(source, root)?;
@@ -5056,6 +5058,13 @@ fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String>
     if let Some(run) = source.rendered_run(root)? {
         key.push('\n');
         key.push_str(&serde_json::to_string(&run).context("serialize the source's `run`")?);
+    }
+    if let Some(run) = source.rendered_fallback_run(root)? {
+        // Labelled, so a rendered fallback never reads as a rendered `run`.
+        key.push_str("\nfallback.run=");
+        key.push_str(
+            &serde_json::to_string(&run).context("serialize the source's `fallback.run`")?,
+        );
     }
     Ok(key)
 }
@@ -6133,6 +6142,55 @@ mod tests {
         assert_ne!(plain, with, "adding tools is another key");
         assert_ne!(with, key(&["//tools:aws2"]), "another tool, another key");
         assert_eq!(with, key(&["//tools:aws"]), "the same tools, the same key");
+    }
+
+    /// A tools source's `fallback.run` is keyed rendered as its `run` is: a
+    /// fallback reading `${workspace}/…` in two checkouts sharing one heph
+    /// home keys two stores; one without the token keys as it did before.
+    #[test]
+    fn a_fallback_run_that_reads_the_workspace_keys_the_store_as_run_does() {
+        let exec = |fallback_run: &[&str]| SourceDecl {
+            kind: SourceKind::Exec {
+                run: vec!["cli".to_string(), "get".to_string()],
+                fields: BTreeMap::new(),
+                expires: None,
+                login: vec![],
+                runner: None,
+                tools: vec!["//tools:cli".to_string()],
+                env: BTreeMap::new(),
+                timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
+                fallback: Some(hbuiltins::plugincredential::source::ExecFallback {
+                    run: fallback_run.iter().map(|a| (*a).to_string()).collect(),
+                    fields: BTreeMap::new(),
+                    expires: None,
+                    ttl: None,
+                }),
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        };
+        let reads = exec(&["cli", "--config=${workspace}/c.ini"]);
+        let a = source_config_key(&reads, Path::new("/ws/a")).expect("key");
+        let b = source_config_key(&reads, Path::new("/ws/b")).expect("key");
+        assert_ne!(a, b, "two checkouts, two keys");
+        assert!(
+            a.ends_with("\nfallback.run=[\"cli\",\"--config=/ws/a/c.ini\"]"),
+            "{a}"
+        );
+
+        let plain = exec(&["cli", "token"]);
+        let want = serde_json::to_string(&plain).expect("serialize");
+        for root in ["/ws/a", "/ws/b"] {
+            assert_eq!(
+                source_config_key(&plain, Path::new(root)).expect("key"),
+                want,
+                "no token: the bare declaration, as before"
+            );
+        }
     }
 
     #[test]

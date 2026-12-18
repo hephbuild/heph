@@ -258,7 +258,8 @@ the same way when the BUILD file is evaluated. Its own field map (none
 reads stdout raw), expiry and `ttl` (the source's when unset) read its
 output. A cancel never runs it, and a debug log line names why it ran; when
 both fail, the error names both. It is part of the declaration, so of the
-resolution key. It exists for a vendor CLI whose best command is one the
+resolution key, and a rendered `fallback.run` is keyed rendered, as `run`
+is. It exists for a vendor CLI whose best command is one the
 vendor does not promise to keep: `heph.gcp.access_token` falls back from
 gcloud's hidden `config-helper` to `print-access-token` (docs/plugins/gcp.md).
 

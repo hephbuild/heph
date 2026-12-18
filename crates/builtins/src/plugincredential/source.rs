@@ -991,6 +991,27 @@ impl SourceDecl {
         }
     }
 
+    /// Its `fallback.run` with `${workspace}` rendered, when that changes it:
+    /// the fallback runs in the same kept sandbox as `run` and is rendered
+    /// the same way, so it is `None` exactly when [`Self::rendered_run`] would
+    /// be for it.
+    pub fn rendered_fallback_run(
+        &self,
+        root: &std::path::Path,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        match &self.kind {
+            SourceKind::Exec {
+                tools,
+                fallback: Some(fallback),
+                ..
+            } if !tools.is_empty() => {
+                let rendered = render_exec_run(&fallback.run, tools, root)?;
+                Ok((rendered != fallback.run).then_some(rendered))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// A one-line label for `heph auth status` / `heph auth explain`.
     pub fn label(&self) -> String {
         match &self.kind {
