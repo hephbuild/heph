@@ -95,6 +95,13 @@ func (st *Stack) CheckScout(p *Plan, s *Scout) Refusals {
 				ref.add("%s: reason %q is not in the closed list (%s)", cw, c.Reason, strings.Join(reasonSlugs(), ", "))
 			}
 		}
+		if v := c.Verdict; v != nil {
+			switch v.Kind {
+			case VerdictCovered, VerdictAddTest, VerdictNotNeeded:
+			default:
+				ref.add("%s: verdict kind %q (want %s, %s or %s)", cw, v.Kind, VerdictCovered, VerdictAddTest, VerdictNotNeeded)
+			}
+		}
 		if len(c.Ranges) == 0 {
 			ref.add("%s: no ranges: a candidate is about code", cw)
 		}

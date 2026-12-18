@@ -310,7 +310,7 @@ func (ix *Index) WriteText(w io.Writer) {
 		}
 		writeAuthorText(w, l.Description, l.Commits)
 		if len(l.Weakenings) > 0 {
-			fmt.Fprintf(w, "Weakenings (each needs a Scrutinize card citing its id):\n")
+			fmt.Fprintf(w, "Weakenings (decide each one: a verdict item citing its id, or a Scrutinize card with escalation only when the AI cannot decide):\n")
 			for _, wk := range l.Weakenings {
 				loc := ""
 				if wk.Range != nil {

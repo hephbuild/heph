@@ -9,9 +9,13 @@ import (
 // none of them carries a diff, a SHA or a line count (I2).
 
 const (
-	triageFormat = "heph-review-brief-triage/4"
-	// triageFormat3 is last round's triage as `brief carry` may still find
-	// it in $ST: /4 only added reopen, so a /3 file reads the same.
+	triageFormat = "heph-review-brief-triage/5"
+	// triageFormat4 and triageFormat3 are last round's triage as `brief
+	// carry` may still find it in $ST. /4 only added reopen, and /5 added
+	// verdict and escalation, so an older file reads the same; carry then
+	// refuses to carry a weakened-test card that has no escalation, which
+	// hands it back to the decider as a verdict to write.
+	triageFormat4 = "heph-review-brief-triage/4"
 	triageFormat3 = "heph-review-brief-triage/3"
 	auditFormat   = "heph-review-brief-audit/2"
 	surfaceFormat = "heph-review-brief-surface/1"
@@ -82,6 +86,53 @@ type Item struct {
 	ProposedBy string      `json:"proposed_by"`
 	TieredBy   string      `json:"tiered_by,omitempty"`
 	RaisedBy   string      `json:"raised_by,omitempty"`
+	// Verdict makes the item a test point the AI decided: no question, no
+	// card; the page lists it under "Tests, decided by AI".
+	Verdict *Verdict `json:"verdict,omitempty"`
+	// Escalation says why the AI cannot decide a test point itself. A
+	// Scrutinize card whose reason is weakened-test needs one.
+	Escalation string `json:"escalation,omitempty"`
+}
+
+// The kinds of verdict on a test point.
+const (
+	VerdictCovered   = "covered"    // a test at the head covers it; Item.Tests names it
+	VerdictAddTest   = "add-test"   // a test must be added or fixed; Ask says what it asserts
+	VerdictNotNeeded = "not-needed" // no test is needed (or the spec name is not a real test)
+)
+
+// verdictRank orders the kinds for promote-only (I4): the stack reviewer
+// may turn covered or not-needed into add-test, never the reverse.
+func verdictRank(kind string) int {
+	switch kind {
+	case VerdictCovered, VerdictNotNeeded:
+		return 1
+	case VerdictAddTest:
+		return 2
+	}
+	return 0
+}
+
+// Verdict is the AI's decision on a test point: a weakening, a coverage gap
+// a board agent or a scout raised, or any other "X is untested".
+type Verdict struct {
+	Kind   string `json:"kind"`
+	Reason string `json:"reason"`        // why, at most verdictCap characters
+	Ask    string `json:"ask,omitempty"` // add-test only: what the test asserts, and where
+}
+
+// verdictCap caps a verdict's reason and ask, and an escalation.
+const verdictCap = 300
+
+// answersWeakening says whether an item listing a weakening answers it: a
+// verdict item, or a Scrutinize card (escalated, or about the behavior).
+func (it *Item) answersWeakening() bool { return it.Verdict != nil || it.Tier == TierScrutinize }
+
+// carriesBoardItem says whether an item that names a surface item carries it
+// at a tier the board allows: never below the agent's call (I4), except that
+// a verdict item may carry a weakened-test item whatever its tier.
+func (it *Item) carriesBoardItem(s *SurfaceItem) bool {
+	return it.Tier >= s.Tier || (it.Verdict != nil && s.Reason == "weakened-test")
 }
 
 // Option is one answer to a card's question and what follows from it.
@@ -141,16 +192,21 @@ type LayerRef struct {
 
 // Promotion raises an item's tier. A promotion can never lower one (I4).
 // One that raises an item to Scrutinize supplies what the card needs and the
-// item lacks: reason, title, context, question and options.
+// item lacks: reason, title, context, question and options. Raising a
+// verdict item to Scrutinize makes it a card (an escalation, which needs
+// Escalation when its reason is weakened-test); Verdict turns a covered or
+// not-needed verdict into add-test, at the same tier.
 type Promotion struct {
-	Item     string   `json:"item"`
-	Tier     Tier     `json:"tier"`
-	Note     string   `json:"note"`
-	Reason   string   `json:"reason,omitempty"`
-	Title    string   `json:"title,omitempty"`
-	Context  string   `json:"context,omitempty"`
-	Question string   `json:"question,omitempty"`
-	Options  []Option `json:"options,omitempty"`
+	Item       string   `json:"item"`
+	Tier       Tier     `json:"tier"`
+	Note       string   `json:"note"`
+	Reason     string   `json:"reason,omitempty"`
+	Title      string   `json:"title,omitempty"`
+	Context    string   `json:"context,omitempty"`
+	Question   string   `json:"question,omitempty"`
+	Options    []Option `json:"options,omitempty"`
+	Escalation string   `json:"escalation,omitempty"`
+	Verdict    *Verdict `json:"verdict,omitempty"`
 }
 
 // Confirmation is the stack reviewer approving a layer's AI-cleared tier.
@@ -202,6 +258,10 @@ type ScoutCandidate struct {
 	Diagram  string     `json:"diagram,omitempty"`
 	Ranges   []RangeRef `json:"ranges"`
 	UsedBy   []RangeRef `json:"used_by,omitempty"`
+	// Verdict and Tests are a test point's proposal: the scout's call on
+	// it, and the tests it found covering it, for the decider to check.
+	Verdict *Verdict  `json:"verdict,omitempty"`
+	Tests   []TestRef `json:"tests,omitempty"`
 }
 
 // Scout is one scout's answer for (part of) one layer.
@@ -323,10 +383,11 @@ func (st *Stack) checkItem(it *Item, ref *Refusals) {
 		if it.Reason == "" {
 			ref.add("%s: a Scrutinize card needs a reason", where)
 		}
-		if strings.TrimSpace(it.Question) == "" {
+		if strings.TrimSpace(it.Question) == "" && it.Verdict == nil {
 			ref.add("%s: a Scrutinize card needs a question", where)
 		}
 	}
+	checkVerdict(it, where, ref)
 	st.checkCard(d, it, where, ref)
 	if len(it.Ranges) == 0 {
 		ref.add("%s: no code range: every card is rooted in code (I12); a point with no code goes in not_in_code", where)
@@ -352,6 +413,54 @@ func (st *Stack) checkItem(it *Item, ref *Refusals) {
 	}
 }
 
+// checkVerdict applies the test-point rules: a verdict item is decided, not
+// asked, and a weakened-test card exists only when the AI cannot decide.
+func checkVerdict(it *Item, where string, ref *Refusals) {
+	capped := func(field, s string) {
+		if n := runes(s); n > verdictCap {
+			ref.add("%s: %s is %d characters, over the cap of %d", where, field, n, verdictCap)
+		}
+	}
+	capped("escalation", it.Escalation)
+	if v := it.Verdict; v != nil {
+		switch v.Kind {
+		case VerdictCovered, VerdictAddTest, VerdictNotNeeded:
+		default:
+			ref.add("%s: verdict kind %q (want %s, %s or %s)", where, v.Kind, VerdictCovered, VerdictAddTest, VerdictNotNeeded)
+		}
+		if it.Tier == TierScrutinize {
+			ref.add("%s: a verdict item is decided, not asked: its tier is glance or ai-cleared. If the AI cannot decide, write a Scrutinize card with escalation instead", where)
+		}
+		if strings.TrimSpace(it.Question) != "" || len(it.Options) > 0 {
+			ref.add("%s: a verdict item asks no question: drop question and options", where)
+		}
+		if it.Escalation != "" {
+			ref.add("%s: a verdict item has no escalation: it is decided", where)
+		}
+		if strings.TrimSpace(v.Reason) == "" {
+			ref.add("%s: the verdict needs a reason: why the test point is %s", where, v.Kind)
+		}
+		capped("the verdict's reason", v.Reason)
+		capped("the verdict's ask", v.Ask)
+		switch {
+		case v.Kind == VerdictAddTest && strings.TrimSpace(v.Ask) == "":
+			ref.add("%s: an add-test verdict needs ask: what the new or fixed test must assert, and in which layer or crate", where)
+		case v.Kind != VerdictAddTest && v.Ask != "":
+			ref.add("%s: only an add-test verdict has ask", where)
+		}
+		if v.Kind == VerdictCovered && len(it.Tests) == 0 {
+			ref.add("%s: a covered verdict names the covering tests in tests", where)
+		}
+		return
+	}
+	switch {
+	case it.Tier == TierScrutinize && it.Reason == "weakened-test" && strings.TrimSpace(it.Escalation) == "":
+		ref.add("%s: a weakened-test card needs escalation: why the AI cannot decide the test point itself. Otherwise write a verdict item (covered, add-test or not-needed); when the question is about behavior, use the behavior's reason", where)
+	case it.Escalation != "" && it.Tier != TierScrutinize:
+		ref.add("%s: escalation is only on a Scrutinize card", where)
+	}
+}
+
 // Merge applies the stack reviewer's answer to the triage: new items are
 // added, promotions raise a tier, and nothing lowers one (I4).
 func Merge(t *Triage, a *Audit, ref *Refusals) {
@@ -372,9 +481,32 @@ func Merge(t *Triage, a *Audit, ref *Refusals) {
 			ref.add("stack review would lower item %q from %s to %s: it can only promote (I4)", p.Item, it.Tier, p.Tier)
 			continue
 		}
+		if p.Verdict != nil {
+			switch {
+			case it.Verdict == nil:
+				ref.add("stack review changes the verdict of item %q, which has none", p.Item)
+				continue
+			case p.Tier == TierScrutinize:
+				ref.add("stack review both escalates item %q to a card and changes its verdict: do one", p.Item)
+				continue
+			case verdictRank(p.Verdict.Kind) <= verdictRank(it.Verdict.Kind):
+				ref.add("stack review would change item %q's verdict from %s to %s: it can only turn covered or not-needed into add-test (I4)", p.Item, it.Verdict.Kind, p.Verdict.Kind)
+				continue
+			}
+			v := *p.Verdict
+			it.Verdict = &v
+			it.RaisedBy = "stack-review: " + p.Note
+		}
 		if p.Tier > it.Tier {
 			it.Tier = p.Tier
 			it.RaisedBy = "stack-review: " + p.Note
+			if p.Tier == TierScrutinize && it.Verdict != nil {
+				// Escalated: the test point becomes a card asking the user.
+				it.Verdict = nil
+			}
+			if it.Escalation == "" {
+				it.Escalation = p.Escalation
+			}
 			if it.Reason == "" {
 				it.Reason = p.Reason
 			}
@@ -465,27 +597,27 @@ func (st *Stack) Validate(t *Triage, surface *Surface, scouts []Scout, weak map[
 			switch {
 			case carried == nil:
 				ref.add("board item %q (%s: %q) has no card", s.ID, s.Agent, s.Claim)
-			case carried.Tier < s.Tier:
+			case !carried.carriesBoardItem(&s):
 				ref.add("item %q carries board item %q at %s, below the board's call of %s", carried.ID, s.ID, carried.Tier, s.Tier)
 			}
 		}
 	}
-	// Weakenings: every one the program found has a Scrutinize card.
+	// Weakenings: every one the program found is answered by a verdict item
+	// or a Scrutinize card that lists it.
 	for pr, ws := range weak {
 		for _, w := range ws {
 			ok := false
-			for _, it := range t.Items {
-				if it.Layer != pr {
+			for i := range t.Items {
+				it := &t.Items[i]
+				if it.Layer != pr || !it.answersWeakening() {
 					continue
 				}
 				for _, id := range it.Weakenings {
-					if id == w.ID && it.Tier == TierScrutinize {
-						ok = true
-					}
+					ok = ok || id == w.ID
 				}
 			}
 			if !ok {
-				ref.add("layer #%d: weakening %s (%s) has no Scrutinize card", pr, w.ID, w.Detail)
+				ref.add("layer #%d: weakening %s (%s) has no answer: list it in weakenings of a verdict item, or of a Scrutinize card when the AI cannot decide", pr, w.ID, w.Detail)
 			}
 		}
 	}

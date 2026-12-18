@@ -6,8 +6,9 @@ import (
 	"strings"
 )
 
-// Weakening is a way a layer made its tests weaker (I5). Each must be the
-// subject of a Scrutinize card, or render refuses.
+// Weakening is a way a layer made its tests weaker (I5). Each must be
+// answered by an item that lists it: a verdict item (the AI decided it) or a
+// Scrutinize card (it could not), or render refuses.
 type Weakening struct {
 	ID     string    `json:"id"`
 	Kind   string    `json:"kind"` // deleted-test, new-ignore, lost-assertions, missing-spec-test

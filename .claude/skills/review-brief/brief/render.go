@@ -13,7 +13,12 @@ import (
 
 // The page data format. A fix-round agent reads these files, not the page;
 // FORMAT.md beside the skill documents them.
-const pageFormat = "heph-review-brief/2"
+const pageFormat = "heph-review-brief/3"
+
+// pageFormat2 is last round's page data as `brief carry` may still find it
+// in $ST: /3 moved verdict items out of cards into verdicts, and a /2 layer
+// has none, so it reads the same.
+const pageFormat2 = "heph-review-brief/2"
 
 // Sums are a layer's changed lines per tier. The tiers sum to Total, which
 // equals `git diff --numstat` for the layer's range (I1).
@@ -103,6 +108,10 @@ type PageCard struct {
 	// EarlierRound is the user's answer on an earlier round's page about
 	// this code, from the decisions file.
 	EarlierRound *PageEarlier `json:"earlier_round,omitempty"`
+	// Verdict is set on a test point the AI decided (the layer's verdicts);
+	// Escalation on a card about a test the AI could not decide.
+	Verdict    *Verdict `json:"verdict,omitempty"`
+	Escalation string   `json:"escalation,omitempty"`
 }
 
 type PageCounted struct {
@@ -125,7 +134,8 @@ type PageLayer struct {
 	Overflow     bool          `json:"overflow"`
 	Confirmation string        `json:"confirmation,omitempty"`
 	Cards        []PageCard    `json:"cards"`
-	Settled      []PageCard    `json:"settled"` // settled in an earlier round, code unchanged
+	Verdicts     []PageCard    `json:"verdicts"` // test points the AI decided: not cards
+	Settled      []PageCard    `json:"settled"`  // settled in an earlier round, code unchanged
 	Untriaged    []PageRange   `json:"untriaged"`
 	Counted      []PageCounted `json:"counted"`
 	Weakenings   []Weakening   `json:"weakenings"`
@@ -537,7 +547,7 @@ func contextHash(lines []string, start, end int) string {
 
 func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLine, weak []Weakening, symbols map[int]map[string]map[string]bool, dc *decisionContext) (*PageLayer, *PageDiffs, error) {
 	pl := &PageLayer{Format: pageFormat, PR: d.PR, Live: d.LiveLines(), Weakenings: weak, Fingerprint: d.Fingerprint(),
-		Cards: []PageCard{}, Settled: []PageCard{}, Untriaged: []PageRange{}, Counted: []PageCounted{}}
+		Cards: []PageCard{}, Verdicts: []PageCard{}, Settled: []PageCard{}, Untriaged: []PageRange{}, Counted: []PageCounted{}}
 	if pl.Weakenings == nil {
 		pl.Weakenings = []Weakening{}
 	}
@@ -664,7 +674,7 @@ func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLi
 		c := PageCard{ID: it.ID, Tier: it.Tier, Reason: it.Reason, ReasonTitle: title, Title: it.Title, Context: it.Context,
 			Claim: it.Claim, Question: it.Question, Options: it.Options, Diagram: it.Diagram, Examples: it.Examples,
 			Display: display, Changed: changed, StartFrom: it.StartFrom,
-			Board: it.Board, Weakenings: it.Weakenings,
+			Board: it.Board, Weakenings: it.Weakenings, Verdict: it.Verdict, Escalation: it.Escalation,
 			Provenance: Provenance{ProposedBy: it.ProposedBy, TieredBy: it.TieredBy, RaisedBy: it.RaisedBy}}
 		for _, u := range it.UsedBy {
 			src := st.git.Lines(d.Head, u.Path)
@@ -726,6 +736,12 @@ func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLi
 			continue
 		}
 		live = append(live, it)
+		if it.Verdict != nil {
+			// A test point the AI decided: listed apart, never a card, and
+			// off the card budget. Its lines count at its tier as any item's.
+			pl.Verdicts = append(pl.Verdicts, c)
+			continue
+		}
 		if c.Tier == TierScrutinize {
 			pl.Used.Cards++
 			pl.Used.Lines += changed
@@ -800,6 +816,9 @@ func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLi
 	}
 	for i := range pl.Cards {
 		fill(pl.Cards[i].Ranges)
+	}
+	for i := range pl.Verdicts {
+		fill(pl.Verdicts[i].Ranges)
 	}
 	for i := range pl.Settled {
 		fill(pl.Settled[i].Ranges)

@@ -475,10 +475,107 @@ func Test_weakening_without_card_fails(t *testing.T) {
 	wantRefusal(t, err, "weakening lost-assertions:src/lib.rs:keeps")
 
 	ws := st.Weakenings(st.Layers[0])
+	// A weakened-test card is the rare case: without escalation it is refused.
 	it := item("weak", TierScrutinize, *ws[0].Range)
 	it.Reason, it.Weakenings = "weakened-test", []string{ws[0].ID}
 	tr.Items = append(tr.Items, it)
+	_, err = render(t, st, RenderInput{Triage: tr, Scouts: scouts})
+	wantRefusal(t, err, `item "weak": a weakened-test card needs escalation`)
+	tr.Items[len(tr.Items)-1].Escalation = "The test now accepts a different result: which behavior is right is the user's call."
 	mustRender(t, st, RenderInput{Triage: tr, Scouts: scouts})
+}
+
+// weakTriage is a one-layer stack where keeps lost an assertion, covered
+// except for that weakening, and a verdict item on the weakened test.
+func weakTriage(t *testing.T, v Verdict, tests ...TestRef) (*Stack, *Triage, []Scout) {
+	_, st := oneLayer(t, map[string]string{"src/lib.rs": testsBase}, map[string]string{"src/lib.rs": strings.Replace(testsBase, "        assert!(f() > 0);\n", "", 1)})
+	tr, scouts := coverAll(st)
+	ws := st.Weakenings(st.Layers[0])
+	it := item("weak", TierAICleared, *ws[0].Range)
+	it.Weakenings, it.Verdict, it.Tests = []string{ws[0].ID}, &v, tests
+	tr.Items = append(tr.Items, it)
+	return st, tr, scouts
+}
+
+func Test_weakening_answered_by_a_verdict_renders(t *testing.T) {
+	st, tr, scouts := weakTriage(t, Verdict{Kind: VerdictCovered, Reason: "goes_away still asserts f() == 1."}, TestRef{Name: "goes_away"})
+	out := mustRender(t, st, RenderInput{Triage: tr, Scouts: scouts})
+	pl := readLayer(t, out, 1)
+	if len(pl.Verdicts) != 1 || pl.Verdicts[0].ID != "weak" || pl.Verdicts[0].Verdict.Kind != VerdictCovered {
+		t.Fatalf("verdicts %+v, want the covered verdict", pl.Verdicts)
+	}
+	for _, c := range pl.Cards {
+		if c.ID == "weak" {
+			t.Fatalf("a verdict item is drawn as a card: %+v", c)
+		}
+	}
+	if pl.Used.Cards != 0 {
+		t.Fatalf("a verdict uses the card budget: %+v", pl.Used)
+	}
+}
+
+func Test_add_test_verdict_is_in_the_page_data(t *testing.T) {
+	ask := "Assert f() > 0 again in keeps, in src/lib.rs."
+	st, tr, scouts := weakTriage(t, Verdict{Kind: VerdictAddTest, Reason: "Nothing else checks that f() is positive.", Ask: ask})
+	out := mustRender(t, st, RenderInput{Triage: tr, Scouts: scouts})
+	pl := readLayer(t, out, 1)
+	if len(pl.Verdicts) != 1 || pl.Verdicts[0].Verdict.Kind != VerdictAddTest || pl.Verdicts[0].Verdict.Ask != ask || len(pl.Verdicts[0].Ranges) == 0 {
+		t.Fatalf("verdicts %+v, want the add-test verdict with its ask and ranges", pl.Verdicts)
+	}
+}
+
+func Test_covered_verdict_names_a_test_at_head(t *testing.T) {
+	st, tr, scouts := weakTriage(t, Verdict{Kind: VerdictCovered, Reason: "Covered elsewhere."}, TestRef{Name: "no_such_test_anywhere"})
+	_, err := render(t, st, RenderInput{Triage: tr, Scouts: scouts})
+	wantRefusal(t, err, `item "weak": test "no_such_test_anywhere" does not exist`)
+	st, tr, scouts = weakTriage(t, Verdict{Kind: VerdictCovered, Reason: "Covered elsewhere."})
+	_, err = render(t, st, RenderInput{Triage: tr, Scouts: scouts})
+	wantRefusal(t, err, `item "weak": a covered verdict names the covering tests in tests`)
+}
+
+func Test_add_test_verdict_needs_ask(t *testing.T) {
+	st, tr, scouts := weakTriage(t, Verdict{Kind: VerdictAddTest, Reason: "Nothing else checks it."})
+	_, err := render(t, st, RenderInput{Triage: tr, Scouts: scouts})
+	wantRefusal(t, err, `item "weak": an add-test verdict needs ask`)
+}
+
+func Test_verdict_is_never_a_scrutinize_card(t *testing.T) {
+	st, tr, scouts := weakTriage(t, Verdict{Kind: VerdictNotNeeded, Reason: "The assertion was redundant."})
+	tr.Items[len(tr.Items)-1].Tier = TierScrutinize
+	_, err := render(t, st, RenderInput{Triage: tr, Scouts: scouts})
+	wantRefusal(t, err, `item "weak": a verdict item is decided, not asked`)
+}
+
+// A weakened-test board item may be carried by a verdict item below the
+// board's tier; any other board item keeps its floor (I4).
+func Test_board_test_item_carried_by_a_verdict(t *testing.T) {
+	st, tr, scouts := weakTriage(t, Verdict{Kind: VerdictNotNeeded, Reason: "The assertion was redundant."})
+	ws := st.Weakenings(st.Layers[0])
+	id := surfacePrefix(1, st.Layers[0].Head) + "fq-1"
+	surface := &Surface{Format: surfaceFormat, Items: []SurfaceItem{{ID: id, Agent: "feature-quality", Layer: 1, Tier: TierScrutinize,
+		Reason: "weakened-test", Claim: "keeps lost an assertion", Ranges: []RangeRef{*ws[0].Range}}}}
+	tr.Items[len(tr.Items)-1].Surfaced = id
+	mustRender(t, st, RenderInput{Triage: tr, Scouts: scouts, Surface: surface})
+	surface.Items[0].Reason = "low-confidence"
+	_, err := render(t, st, RenderInput{Triage: tr, Scouts: scouts, Surface: surface})
+	wantRefusal(t, err, `item "weak" carries board item "`+id+`" at ai-cleared, below the board's call of scrutinize`)
+}
+
+// The stack reviewer may turn not-needed into add-test, never the reverse.
+func Test_audit_verdict_is_promote_only(t *testing.T) {
+	st, tr, scouts := weakTriage(t, Verdict{Kind: VerdictAddTest, Reason: "Nothing else checks it.", Ask: "Assert f() > 0 in keeps."})
+	r := *st.Weakenings(st.Layers[0])[0].Range
+	audit := &Audit{Format: auditFormat, Assessment: Assessment{Text: "fine", Refs: []LayerRef{{Layer: 1, RangeRef: r}}},
+		Promotions: []Promotion{{Item: "weak", Tier: TierAICleared, Note: "it is fine", Verdict: &Verdict{Kind: VerdictNotNeeded, Reason: "Redundant."}}}}
+	_, err := render(t, st, RenderInput{Triage: tr, Scouts: scouts, Audit: audit})
+	wantRefusal(t, err, `would change item "weak"'s verdict from add-test to not-needed`)
+
+	st, tr, scouts = weakTriage(t, Verdict{Kind: VerdictNotNeeded, Reason: "Redundant."})
+	audit.Promotions[0].Verdict = &Verdict{Kind: VerdictAddTest, Reason: "f() > 0 is checked nowhere else.", Ask: "Assert it in keeps."}
+	out := mustRender(t, st, RenderInput{Triage: tr, Scouts: scouts, Audit: audit})
+	if v := readLayer(t, out, 1).Verdicts; len(v) != 1 || v[0].Verdict.Kind != VerdictAddTest || !strings.Contains(v[0].Provenance.RaisedBy, "stack-review") {
+		t.Fatalf("verdicts %+v, want add-test raised by the stack review", v)
+	}
 }
 
 func Test_missing_spec_test_needs_a_card(t *testing.T) {

@@ -89,8 +89,8 @@ func LoadCarryInput(dir string) (*CarryInput, error) {
 	if err := readJSON(filepath.Join(dir, "triage.json"), in.Last); err != nil {
 		return nil, fmt.Errorf("carry: last round's triage: %w", err)
 	}
-	if f := in.Last.Format; f != triageFormat && f != triageFormat3 {
-		return nil, fmt.Errorf("carry: last round's triage has format %q, want %q or %q", f, triageFormat, triageFormat3)
+	if f := in.Last.Format; f != triageFormat && f != triageFormat4 && f != triageFormat3 {
+		return nil, fmt.Errorf("carry: last round's triage has format %q, want %q, %q or %q", f, triageFormat, triageFormat4, triageFormat3)
 	}
 	if len(in.Last.Reopen) > 0 {
 		return nil, fmt.Errorf("carry: last round's triage still has reopen: $ST keeps the merged triage, not the decider's")
@@ -136,8 +136,8 @@ func LoadCarryInput(dir string) (*CarryInput, error) {
 		if err := readJSON(p, &pl); err != nil {
 			return nil, fmt.Errorf("carry: %w", err)
 		}
-		if pl.Format != pageFormat {
-			return nil, fmt.Errorf("carry: %s: format %q, want %q", p, pl.Format, pageFormat)
+		if pl.Format != pageFormat && pl.Format != pageFormat2 {
+			return nil, fmt.Errorf("carry: %s: format %q, want %q or %q", p, pl.Format, pageFormat, pageFormat2)
 		}
 		in.Pages[pr] = &pl
 	}
@@ -348,6 +348,11 @@ func (st *Stack) Carry(in *CarryInput) *Carried {
 					card = &pl.Cards[i]
 				}
 			}
+			for i := range pl.Verdicts {
+				if pl.Verdicts[i].ID == it.ID {
+					card = &pl.Verdicts[i]
+				}
+			}
 			for i := range pl.Settled {
 				if pl.Settled[i].ID == it.ID {
 					card = &pl.Settled[i]
@@ -516,7 +521,7 @@ func (st *Stack) Carry(in *CarryInput) *Carried {
 			answered := false
 			for _, it := range mine {
 				for _, id := range it.Weakenings {
-					answered = answered || (id == w.ID && it.Tier == TierScrutinize)
+					answered = answered || (id == w.ID && it.answersWeakening())
 				}
 			}
 			if !answered {
@@ -530,7 +535,7 @@ func (st *Stack) Carry(in *CarryInput) *Carried {
 				}
 				carried := false
 				for _, it := range mine {
-					carried = carried || (it.Surfaced == s.ID && it.Tier >= s.Tier)
+					carried = carried || (it.Surfaced == s.ID && it.carriesBoardItem(&s))
 				}
 				if !carried {
 					cl.OpenBoardItems = append(cl.OpenBoardItems, s.ID)
@@ -684,7 +689,7 @@ func (c *Carried) WriteText(w io.Writer) {
 			fmt.Fprintf(w, "None.\n")
 		}
 		if len(l.OpenWeakenings) > 0 {
-			fmt.Fprintf(w, "\nWeakenings no carried Scrutinize card answers: %s\n", strings.Join(l.OpenWeakenings, ", "))
+			fmt.Fprintf(w, "\nWeakenings no carried verdict or Scrutinize card answers (decide each with a verdict item; a card only when the AI cannot decide): %s\n", strings.Join(l.OpenWeakenings, ", "))
 		}
 		if len(l.OpenBoardItems) > 0 {
 			fmt.Fprintf(w, "\nBoard items no carried card carries (answer each with a card whose `surfaced` is its id, or reopen a carried card and write it with one): %s\n", strings.Join(l.OpenBoardItems, ", "))
