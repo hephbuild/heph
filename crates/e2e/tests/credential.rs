@@ -367,7 +367,7 @@ async fn changing_the_declaration_does_not_rebuild_consumers() -> anyhow::Result
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["B"]), heph.auth.env(["C"])],
+       sources = [heph.auth.env(["B"]), heph.auth.env(["B", "C"])],
        ttl     = "10m",
        present = {"env": {"TOTALLY_DIFFERENT": "${b}"}})"#,
     );
@@ -580,11 +580,11 @@ target(
 /// feature exists to prevent.
 #[tokio::test]
 async fn an_acquire_failure_does_not_fall_through_to_the_next_source() -> anyhow::Result<()> {
-    let _fallback = EnvVar::set("HEPH_E2E_FALLBACK_TOKEN", "the-wrong-identity");
     let ws = Workspace::new();
     // A `file` source whose path exists — so it is applicable — but whose
     // contents are not the JSON its `fields` map promises. The probe passes, the
-    // acquire fails, and the chain must stop.
+    // acquire fails, and the chain must stop. The fallback yields `token` too:
+    // a source whose fields never meet the presentation is refused at parse.
     ws.write_file("secrets/creds.json", "this is not json");
     let root = ws.dir.path().display().to_string();
     ws.write_build_file(
@@ -596,7 +596,8 @@ target(
     driver  = "auth.credential",
     sources = [
         heph.auth.file("{root}/secrets/creds.json", fields = {{"token": "access_token"}}),
-        heph.auth.env(["HEPH_E2E_FALLBACK_TOKEN"]),
+        heph.auth.exec(["sh", "-c", "printf '{{\"t\":\"the-wrong-identity\"}}'"],
+            fields = {{"token": "t"}}),
     ],
     present = {{"env": {{"T": "${{token}}"}}}},
 )
@@ -1083,12 +1084,12 @@ fn cat_target(var: &str) -> String {
 /// and points `AWS_CONFIG_FILE` at it.
 #[tokio::test]
 async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_AWS_TOKEN", "aws-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_AWS_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"aws-material\",\"s\":\"x\"}'"],
+           fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process())"#,
     );
     ws.write_build_file("app", &cat_target("AWS_CONFIG_FILE"));
@@ -1096,7 +1097,46 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
     assert!(cfg.contains("[default]"), "{cfg}");
     assert!(cfg.contains("credential_process = "), "{cfg}");
     assert!(cfg.contains("__auth-helper aws"), "{cfg}");
-    assert!(cfg.contains("--pin "), "the callback must be pinned: {cfg}");
+    assert!(
+        cfg.contains("--socket ") && cfg.contains("--token "),
+        "the callback must name the run's socket: {cfg}"
+    );
+    Ok(())
+}
+
+/// A target's one AWS credential is its default too, though it names a
+/// profile: a tool that names none (`aws ecr get-login-password`, a
+/// kubeconfig's `aws eks get-token`) reaches it with no `default = True`.
+#[tokio::test]
+async fn one_aws_credential_is_the_default_profile() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "ecr", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"ecr-material\",\"s\":\"x\"}'"],
+           fields = {"access_key_id": "a", "secret_access_key": "s"})],
+       present = {"helper": {"presenter": "aws", "profile": "ecr"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:ecr"],
+       run = ["cat \"$AWS_CONFIG_FILE\" > o.txt",
+              "test \"$AWS_PROFILE\" = default"])"#,
+    );
+    let cfg = common::artifact_string(&*ws.run("//app:a").await?);
+    let sections: Vec<&str> = cfg.lines().filter(|l| l.starts_with('[')).collect();
+    assert_eq!(sections, ["[default]", "[profile ecr]"], "{cfg}");
+    let helpers: Vec<&str> = cfg
+        .lines()
+        .filter(|l| l.starts_with("credential_process = "))
+        .collect();
+    assert_eq!(helpers.len(), 2, "{cfg}");
+    assert_eq!(
+        helpers.first(),
+        helpers.last(),
+        "one section under two names: {cfg}"
+    );
     Ok(())
 }
 
@@ -1106,19 +1146,19 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
 /// two accounts works under OIDC too, not only on a laptop.
 #[tokio::test]
 async fn two_aws_credentials_are_two_profiles_in_one_config() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_AWS_ECR", "ecr-material");
     let _guard2 = EnvVar::set("HEPH_E2E_AWS_JWT", "jwt-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"
 target(name = "ecr", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_AWS_ECR"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"ecr-material\",\"s\":\"x\"}'"],
+           fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process(profile = "ecr"))
 target(name = "env", driver = "auth.credential",
        sources = [heph.auth.env(["HEPH_E2E_AWS_JWT"])],
        present = {"files": {"token": "${heph_e2e_aws_jwt}"},
-                  "helper": {"dialect": "aws", "profile": "env", "default": True,
+                  "helper": {"presenter": "aws", "profile": "env", "default": True,
                              "role": "arn:aws:iam::222:role/deployer",
                              "session_name": "ci"}})
 "#,
@@ -1158,7 +1198,7 @@ target(name = "env", driver = "auth.credential",
     };
     let ecr = section("[profile ecr]");
     assert!(ecr.contains("credential_process = "), "{cfg}");
-    assert!(ecr.contains("__auth-helper aws --pin "), "{cfg}");
+    assert!(ecr.contains("__auth-helper aws --socket "), "{cfg}");
     // `default = True`: the same section under both names.
     let default = section("[default]");
     let env = section("[profile env]");
@@ -1184,10 +1224,10 @@ async fn two_aws_credentials_claiming_one_profile_are_refused() -> anyhow::Resul
         "auth",
         r#"
 target(name = "a", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_NEVER_SET_A"])],
+       sources = [heph.auth.exec(["false"], fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process(profile = "shared"))
 target(name = "b", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_NEVER_SET_B"])],
+       sources = [heph.auth.exec(["false"], fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process(profile = "shared"))
 "#,
     );
@@ -1202,6 +1242,37 @@ target(name = "b", driver = "auth.credential",
     assert!(
         msg.contains("//auth:a") && msg.contains("//auth:b"),
         "{msg}"
+    );
+    Ok(())
+}
+
+/// The `azure_workload` preset is Azure's federated credential: the token as
+/// a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, with the client and
+/// tenant ids the author passed, verbatim, beside it.
+#[tokio::test]
+async fn azure_workload_presents_token_file_and_ids() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"jwt-material\"}'"],
+           fields = {"id_token": "t"})],
+       present = heph.auth.azure_workload(client_id = "client-123", tenant_id = "tenant-456"))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"],
+       run = ["f=\"$AZURE_FEDERATED_TOKEN_FILE\"",
+              "printf '%s\n%s\n%s\n%s\n' \"$AZURE_CLIENT_ID\" \"$AZURE_TENANT_ID\" \"$(cat \"$f\")\" \"$(ls -l \"$f\" | cut -c1-10)\" > o.txt"])"#,
+    );
+    let out = common::artifact_string(&*ws.run("//app:a").await?);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["client-123", "tenant-456", "jwt-material", "-rw-------"],
+        "{out}"
     );
     Ok(())
 }
@@ -1246,13 +1317,13 @@ target(name = "t", driver = "auth.credential",
 #[tokio::test]
 async fn an_exec_source_env_colliding_with_a_credential_it_names_is_refused() -> anyhow::Result<()>
 {
-    let _guard = EnvVar::set("HEPH_E2E_AWS_SRC_ENV", "src-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"
 target(name = "aws", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_AWS_SRC_ENV"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"src-material\",\"s\":\"x\"}'"],
+           fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process())
 target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "echo '{\"t\":\"x\"}'"],
@@ -1281,13 +1352,12 @@ target(name = "t", driver = "auth.credential",
 /// without which no Google SDK will run an executable credential source at all.
 #[tokio::test]
 async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_GCP_TOKEN", "gcp-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_GCP_TOKEN"])],
-       present = {"helper": {"dialect": "gcp",
+       sources = [heph.auth.exec(["sh", "-c", "printf gcp-material"])],
+       present = {"helper": {"presenter": "gcp",
                              "audience": "//iam.googleapis.com/projects/1/x",
                              "impersonate": "d@p.iam.gserviceaccount.com"}})"#,
     );
@@ -1322,13 +1392,12 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
 /// that touches `PATH`, because Docker resolves a helper by executable name.
 #[tokio::test]
 async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_REG_TOKEN", "registry-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_REG_TOKEN"])],
-       present = heph.auth.docker(["ghcr.io"]))"#,
+       sources = [heph.auth.exec(["sh", "-c", "printf registry-material"])],
+       present = heph.auth.docker(["ghcr.io"], username = "x-access-token"))"#,
     );
     ws.write_build_file(
         "app",
@@ -1346,16 +1415,171 @@ async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result
     Ok(())
 }
 
+/// A token-only source (`bearer`) for a registry.
+const BEARER_SOURCE: &str = r#"heph.auth.exec(
+           ["sh", "-c", "printf '{\"token\":\"ya29-material\"}'"],
+           fields = {"token": "token"})"#;
+
+/// The socket and token a helper shim (`exec '<exe>' '__auth-helper' … '--socket'
+/// '<path>' '--token' '<token>' "$@"`) names.
+fn shim_args(script: &str) -> anyhow::Result<(std::path::PathBuf, String)> {
+    let words: Vec<&str> = script
+        .split_whitespace()
+        .map(|w| w.trim_matches('\''))
+        .collect();
+    let after = |flag: &str| {
+        words
+            .iter()
+            .position(|w| *w == flag)
+            .and_then(|i| words.get(i + 1))
+            .map(|w| (*w).to_string())
+            .with_context(|| format!("no {flag} in the shim {script:?}"))
+    };
+    Ok((
+        std::path::PathBuf::from(after("--socket")?),
+        after("--token")?,
+    ))
+}
+
+/// The contents of `path` once it exists, within a minute.
+async fn wait_for(path: &std::path::Path) -> anyhow::Result<String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            return Ok(s);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A bearer token presented with `username` answers the docker helper as
+/// basic auth under that name: what Docker (and the registry) gets for
+/// `registry.example`. In-process the shim cannot run (it calls back into
+/// the current exe, this test binary), so the consumer publishes its shim and
+/// waits, and the test asks the run's socket as `heph __auth-helper
+/// oci.docker` would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bearer_token_answers_docker_under_the_configured_username() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let shim = ws.dir.path().join("shim.txt");
+    let go = ws.dir.path().join("go");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [{BEARER_SOURCE}],
+       present = heph.auth.docker(["registry.example"], username = "oauth2accesstoken"))"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "a", driver = "bash", out = [], cache = False,
+       credentials = ["//auth:t"],
+       run = ["""IFS=:
+for d in $PATH; do
+  for f in "$d"/docker-credential-heph*; do
+    if [ -x "$f" ]; then cat "$f" > '{shim}.tmp' && mv '{shim}.tmp' '{shim}'; break 2; fi
+  done
+done
+i=0; while [ ! -e '{go}' ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done"""])"#,
+            shim = shim.display(),
+            go = go.display(),
+        ),
+    );
+    let asked = async {
+        let script = wait_for(&shim).await;
+        let answer = async {
+            let (socket, token) = shim_args(&script?)?;
+            tokio::task::spawn_blocking(move || {
+                heph::engine::credential_socket::ask(
+                    &socket,
+                    &token,
+                    "oci.docker",
+                    Some("get"),
+                    &b"registry.example\n"[..],
+                )
+            })
+            .await?
+        }
+        .await;
+        std::fs::write(&go, b"").context("release the consumer")?;
+        answer
+    };
+    let (run, answer) = tokio::join!(ws.run("//app:a"), asked);
+    run?;
+    let doc: serde_json::Value = serde_json::from_slice(&answer?).context("the helper's answer")?;
+    assert_eq!(
+        doc,
+        serde_json::json!({
+            "ServerURL": "registry.example",
+            "Username": "oauth2accesstoken",
+            "Secret": "ya29-material",
+        })
+    );
+    Ok(())
+}
+
+/// The same bearer token without `username` is refused before anything
+/// runs: the declaration accepts only basic material then, and the refusal
+/// says what to set.
+#[tokio::test]
+async fn a_bearer_token_to_docker_without_a_username_is_refused_before_the_run()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("ran");
+    let acquired = ws.dir.path().join("acquired");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "touch '{acquired}'; printf '{{\"token\":\"ya29-material\"}}'"],
+           fields = {{"token": "token"}})],
+       present = heph.auth.docker(["registry.example"]))"#,
+            acquired = acquired.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "a", driver = "bash", out = [], cache = False,
+       credentials = ["//auth:t"], run = ["touch '{ran}'"])"#,
+            ran = ran.display(),
+        ),
+    );
+    let err = format!("{:#}", expect_err(ws.run("//app:a").await, "refused"));
+    for want in [
+        "`oci.docker` needs `username`",
+        "it accepts basic",
+        "username = \"…\"",
+        "oauth2accesstoken",
+    ] {
+        assert!(err.contains(want), "want {want:?}: {err}");
+    }
+    assert!(!err.contains("ya29-material"), "{err}");
+    assert!(
+        !acquired.exists(),
+        "the source ran: refused at acquire, not at parse"
+    );
+    assert!(!ran.exists(), "the consumer ran before the refusal");
+    Ok(())
+}
+
 /// The git helper is injected entirely through `GIT_CONFIG_*`, so no gitconfig is
 /// written and the developer's own is never touched.
 #[tokio::test]
 async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_GIT_TOKEN", "git-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_GIT_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf git-material"])],
        present = heph.auth.git(["git.corp.example"]))"#,
     );
     ws.write_build_file(
@@ -1377,21 +1601,20 @@ async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
         value.starts_with('!'),
         "a git helper argv is `!<cmd>`: {out}"
     );
-    assert!(value.contains("__auth-helper git"), "{out}");
+    assert!(value.contains("__auth-helper gh.git"), "{out}");
     Ok(())
 }
 
-/// The kubernetes dialect writes no document of its own: the author templates the
+/// The `k8s.kubernetes` presenter writes no document of its own: the author templates the
 /// kubeconfig and places the callback with `${helper:command}` / `${helper:args}`.
 #[tokio::test]
 async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_K8S_TOKEN", "k8s-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_K8S_TOKEN"])],
-       present = {"helper": "kubernetes",
+       sources = [heph.auth.exec(["sh", "-c", "printf k8s-material"])],
+       present = {"helper": "k8s.kubernetes",
                   "files":  {"kubeconfig": "command: ${helper:command}\nargs: ${helper:args}\n"},
                   "env":    {"KUBECONFIG": "${file:kubeconfig}"}})"#,
     );
@@ -1400,7 +1623,7 @@ async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> 
     assert!(out.starts_with("command: /"), "an absolute path: {out}");
     assert!(out.contains("__auth-helper"), "{out}");
     assert!(out.contains("kubernetes"), "{out}");
-    assert!(out.contains("--pin"), "{out}");
+    assert!(out.contains("--socket"), "{out}");
     Ok(())
 }
 
@@ -1564,6 +1787,286 @@ target(name = "cf", driver = "auth.credential",
         common::artifact_string(&*ws.run("//app:a").await?),
         "scoped-for-vault-login"
     );
+    Ok(())
+}
+
+/// An `exec` source counting its runs in `counter`, yielding `{"token": token}`
+/// and presented as `var`. The `ttl` gives it an expiry, without which the
+/// store files nothing.
+fn counting_credential(name: &str, counter: &std::path::Path, token: &str, var: &str) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> {c}; printf '{{\"token\":\"{token}\"}}'"],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"{var}": "${{token}}"}}}})
+"#,
+        c = counter.display()
+    )
+}
+
+/// The keys of the store entries filed for `addr`, sorted.
+fn store_keys_of(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<String>> {
+    let store = ws.engine.home.join("auth");
+    let mut keys = Vec::new();
+    for entry in std::fs::read_dir(&store)
+        .with_context(|| format!("list the credential store {}", store.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("parse store entry {}", path.display()))?;
+        if v.pointer("/addr").and_then(serde_json::Value::as_str) != Some(addr) {
+            continue;
+        }
+        keys.extend(
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string),
+        );
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+/// The resolution key `addr`'s first source is filed under when the
+/// credentials acquired before it have the keys `parents`: the engine's
+/// source config key (the serialized declaration, then its `env` when it has
+/// one) through the store's `resolution_key`.
+async fn first_source_key(
+    ws: &Workspace,
+    addr: &str,
+    parents: &[String],
+) -> anyhow::Result<String> {
+    let spec = ws.get_spec(addr).await?;
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    let source = def.sources.first().context("a declaration with a source")?;
+    let mut config = serde_json::to_string(source)?;
+    let env = source.own_env(ws.dir.path())?;
+    if !env.is_empty() {
+        config.push('\n');
+        config.push_str(&serde_json::to_string(&env)?);
+    }
+    Ok(heph::engine::credential_store::resolution_key(
+        addr, &config, parents,
+    ))
+}
+
+/// A credential a source names is fetched once, under the chain it was first
+/// fetched with. Presenting it to the source's command reuses that fetch:
+/// re-acquiring it under the chain that already holds its own key ran its
+/// command a second time and filed a second entry nothing reads.
+#[tokio::test]
+async fn a_source_credential_is_fetched_once_under_its_first_fetch_key() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("b-runs");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{b}
+target(name = "a", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "printf '{{\"token\":\"a-with-%s\"}}' \"$B\""],
+           fields = {{"token": "token"}},
+           credentials = ["//auth:b"])],
+       present = {{"env": {{"A": "${{token}}"}}}})
+"#,
+            b = counting_credential("b", &counter, "b1", "B"),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:a"], run = ["printf '%s' \"$A\" > o.txt"])"#,
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:x").await?),
+        "a-with-b1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter)?.lines().count(),
+        1,
+        "b's command runs once"
+    );
+    assert_eq!(
+        store_keys_of(&ws, "//auth:b")?,
+        vec![first_source_key(&ws, "//auth:b", &[]).await?],
+        "b has one entry, under the root chain it was first fetched with"
+    );
+    Ok(())
+}
+
+/// With two credentials on a source, the second is fetched under the first's
+/// key — the chain its first fetch used — and each is fetched once: the
+/// presentation finds each one under the chain that was current when it was
+/// acquired, not the chain holding every key.
+#[tokio::test]
+async fn each_source_credential_is_fetched_once_under_the_keys_before_it() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let (c0, c1) = (ws.dir.path().join("b0-runs"), ws.dir.path().join("b-runs"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{b0}{b}
+target(name = "a", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "printf '{{\"token\":\"a-with-%s-%s\"}}' \"$B0\" \"$B\""],
+           fields = {{"token": "token"}},
+           credentials = ["//auth:b0", "//auth:b"])],
+       present = {{"env": {{"A": "${{token}}"}}}})
+"#,
+            b0 = counting_credential("b0", &c0, "zero", "B0"),
+            b = counting_credential("b", &c1, "one", "B"),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:a"], run = ["printf '%s' \"$A\" > o.txt"])"#,
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:x").await?),
+        "a-with-zero-one"
+    );
+    for (counter, name) in [(&c0, "b0"), (&c1, "b")] {
+        assert_eq!(
+            std::fs::read_to_string(counter)?.lines().count(),
+            1,
+            "{name}'s command runs once"
+        );
+    }
+    let k0 = first_source_key(&ws, "//auth:b0", &[]).await?;
+    assert_eq!(store_keys_of(&ws, "//auth:b0")?, vec![k0.clone()]);
+    assert_eq!(
+        store_keys_of(&ws, "//auth:b")?,
+        vec![first_source_key(&ws, "//auth:b", &[k0]).await?],
+        "b is keyed under b0's key, the chain its first fetch had"
+    );
+    Ok(())
+}
+
+/// Every store entry, as `(addr, key)`, sorted.
+fn store_entries(ws: &Workspace) -> anyhow::Result<Vec<(String, String)>> {
+    let store = ws.engine.home.join("auth");
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&store)
+        .with_context(|| format!("list the credential store {}", store.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("parse store entry {}", path.display()))?;
+        let addr = v
+            .pointer("/addr")
+            .and_then(serde_json::Value::as_str)
+            .with_context(|| format!("store entry {} names no addr", path.display()))?;
+        let key = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("a store entry named by its key")?;
+        entries.push((addr.to_string(), key.to_string()));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+/// Every store entry is written under a key some later run reads: a second
+/// fetch of a source's credential along another chain (the chain that already
+/// holds that credential's own key, as presenting it to the source's command
+/// once did) would file an entry no later run asks for, holding live material
+/// until it lapsed. Across every way a credential is reached — named by a
+/// consumer, by a source's `credentials` (two of them, the second keyed under
+/// the first), and through a delegation — one run files one entry per
+/// credential, and each entry is read again: removed and the run repeated
+/// from the disk tier, exactly that credential's source runs again and files
+/// it under the same key, and nothing else is written.
+#[tokio::test]
+async fn every_store_entry_is_one_a_later_run_reads() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let dir = ws.dir.path();
+    let counters = [
+        ("//auth:b0", dir.join("b0-runs")),
+        ("//auth:b", dir.join("b-runs")),
+        ("//auth:a", dir.join("a-runs")),
+    ];
+    let [(_, c0), (_, c1), (_, ca)] = &counters;
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{b0}{b}
+target(name = "a", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "echo x >> {ca}; printf '{{\"token\":\"a-with-%s-%s\"}}' \"$B0\" \"$B\""],
+           fields = {{"token": "token"}},
+           credentials = ["//auth:b0", "//auth:b"])],
+       ttl = "10m",
+       present = {{"env": {{"A": "${{token}}"}}}})
+target(name = "d", driver = "auth.credential", sources = ["//auth:a"],
+       present = {{"env": {{"D": "${{token}}"}}}})
+"#,
+            b0 = counting_credential("b0", c0, "zero", "B0"),
+            b = counting_credential("b", c1, "one", "B"),
+            ca = ca.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:a", "//auth:d"],
+       run = ["printf '%s/%s' \"$A\" \"$D\" > o.txt"])"#,
+    );
+    let runs = || -> anyhow::Result<Vec<usize>> {
+        counters
+            .iter()
+            .map(|(_, c)| Ok(std::fs::read_to_string(c)?.lines().count()))
+            .collect()
+    };
+
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:x").await?),
+        "a-with-zero-one/a-with-zero-one"
+    );
+    let entries = store_entries(&ws)?;
+    let mut addrs: Vec<&str> = entries.iter().map(|(a, _)| a.as_str()).collect();
+    addrs.sort_unstable();
+    assert_eq!(
+        addrs,
+        ["//auth:a", "//auth:b", "//auth:b0", "//auth:d"],
+        "one entry per credential, and no second one for a source's credential: {entries:?}"
+    );
+    assert_eq!(runs()?, [1, 1, 1], "each source runs once");
+
+    for (i, (addr, key)) in entries.iter().enumerate() {
+        std::fs::remove_file(ws.engine.home.join("auth").join(format!("{key}.json")))
+            .with_context(|| format!("remove {addr}'s entry"))?;
+        // What the next `heph` sees: nothing in the process tier.
+        ws.engine.forget_credentials();
+        let before = runs()?;
+        ws.run("//app:x").await?;
+        assert_eq!(
+            store_entries(&ws)?,
+            entries,
+            "removing {addr}'s entry {key}: a later run asks for that key and files it again, \
+             and writes nothing else"
+        );
+        let ran: Vec<usize> = runs()?
+            .iter()
+            .zip(&before)
+            .map(|(after, before)| after - before)
+            .collect();
+        // A delegation (`d`) runs no source of its own: its entry is filed
+        // from `a`'s, which is still on disk.
+        let expected: Vec<usize> = counters
+            .iter()
+            .map(|(c, _)| usize::from(c == addr))
+            .collect();
+        assert_eq!(ran, expected, "round {i}: only {addr}'s source runs again");
+    }
     Ok(())
 }
 

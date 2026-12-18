@@ -214,6 +214,11 @@ message ParamType {
     // decode, which is why it was a minor bump.
     string literal = 6;
   }
+  // Set: the type the host defines under this name once every plugin has
+  // registered (`ParamType::Named`), standing for `kind` until then. Since
+  // ABI 0.25.0; a peer that predates it skips the field and reads `kind`, the
+  // fallback, which is what an unresolved named type means anyway.
+  string named = 7;
 }
 
 // ---- Schemas (provider state + driver config) ----

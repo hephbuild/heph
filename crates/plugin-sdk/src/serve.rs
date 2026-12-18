@@ -165,6 +165,24 @@ where
     }
 }
 
+/// A credential source's `probe` / `acquire` body on this cdylib's runtime,
+/// its panic the call's error ([`spawn_seam`]). The body's answer is already
+/// JSON.
+pub(crate) async fn spawn_credential_call<F>(body: F, name: String) -> SVec<u8>
+where
+    F: Future<Output = anyhow::Result<Vec<u8>>> + Send + 'static,
+{
+    let label = Arc::new(SeamLabel::new(None, "credential source", &name));
+    spawn_seam(
+        &label,
+        "call",
+        String::new(),
+        async move { crate::credential::source_reply(body.await) },
+        |m| crate::credential::source_reply(Err(anyhow::anyhow!(m))),
+    )
+    .await
+}
+
 /// A component's local name for seam diagnostics: what its `config()`
 /// reports (empty for a component with no local name), `<unnamed>` when
 /// `config()` failed or panicked.
@@ -5111,6 +5129,8 @@ mod tests {
             function_handle: handle.into(),
             hooks: SVec::new(),
             runners: SVec::new(),
+            presenters: SVec::new(),
+            sources: SVec::new(),
             meta: SVec::new(),
         };
         let provider: Option<hplugin_stabby::abi::DynProvider> = comps.provider.into();

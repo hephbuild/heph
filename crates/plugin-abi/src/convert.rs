@@ -202,6 +202,14 @@ pub fn param_type_to_pb(t: &ParamType) -> pb::ParamType {
     use pb::param_type::{Kind, Scalar, Struct, Union, r#struct};
     let scalar = |s: Scalar| Kind::Scalar(EnumValue::from(s));
     let kind = match t {
+        // Its fallback's kind plus its name, so a peer that knows no names
+        // still reads the fallback.
+        ParamType::Named { name, fallback } => {
+            return pb::ParamType {
+                named: Some(name.clone()),
+                ..param_type_to_pb(fallback)
+            };
+        }
         ParamType::String => scalar(Scalar::String),
         ParamType::Literal(l) => Kind::Literal(l.clone()),
         ParamType::Bool => scalar(Scalar::Bool),
@@ -239,7 +247,7 @@ pub fn param_type_to_pb(t: &ParamType) -> pb::ParamType {
 pub fn param_type_from_pb(t: pb::ParamType) -> anyhow::Result<ParamType> {
     use pb::param_type::{Kind, Scalar};
     let kind = required(t.kind, "ParamType.kind")?;
-    Ok(match kind {
+    let ty = match kind {
         Kind::Literal(l) => ParamType::Literal(l),
         Kind::Scalar(s) => match known_enum(s, "ParamType.scalar")? {
             Scalar::String => ParamType::String,
@@ -270,6 +278,13 @@ pub fn param_type_from_pb(t: pb::ParamType) -> anyhow::Result<ParamType> {
                 })
                 .collect::<anyhow::Result<_>>()?,
         ),
+    };
+    Ok(match t.named {
+        Some(name) => ParamType::Named {
+            name,
+            fallback: Box::new(ty),
+        },
+        None => ty,
     })
 }
 
@@ -3541,6 +3556,24 @@ mod tests {
             param_type_to_pb(&ParamType::literal("")).kind,
             Some(pb::param_type::Kind::Literal(String::new()))
         );
+    }
+
+    /// A named type crosses as its name beside its fallback's kind, nested
+    /// anywhere; a reader that skips the name reads the fallback.
+    #[test]
+    fn param_type_named_roundtrips_and_reads_as_its_fallback_without_the_name() {
+        let fallback = ParamType::union(vec![ParamType::String, ParamType::map(ParamType::Int)]);
+        let named = ParamType::named("the.type", fallback.clone());
+        let ty = ParamType::strukt(vec![("field", named.clone())]);
+        for ty in [named.clone(), ty] {
+            let wire = param_type_to_pb(&ty).encode_to_vec();
+            let back =
+                param_type_from_pb(crate::decode(&wire).expect("wire decode")).expect("decode");
+            assert_eq!(back, ty, "{}", ty.render());
+        }
+        let mut old_peer = param_type_to_pb(&named);
+        old_peer.named = None;
+        assert_eq!(param_type_from_pb(old_peer).expect("decode"), fallback);
     }
 
     #[test]

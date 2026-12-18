@@ -50,6 +50,8 @@ mod capabilities;
 #[cfg(feature = "stabby")]
 mod create;
 #[cfg(feature = "stabby")]
+mod credential;
+#[cfg(feature = "stabby")]
 mod guest;
 #[cfg(feature = "stabby")]
 mod logsink;
@@ -73,6 +75,9 @@ pub mod stabby {
     /// The shared stable-ABI contract (types crossing the cdylib boundary).
     pub use hplugin_stabby::abi;
 
+    pub use crate::credential::{
+        make_dyn_presenter, make_dyn_source, named_presenters, named_sources,
+    };
     pub use crate::guest::GuestExecutor;
     pub use crate::logsink::{install_log_filter, install_log_sink};
     pub use crate::runnerhost::{install_runner_host, make_dyn_runner};
