@@ -602,6 +602,110 @@ heph.gh.release_asset(
     }
 }
 
+/// G8 across the seam: the gh cdylib's credential declaration, decoded when it
+/// loads, registers the identity-token provider `gh.actions` and the CI
+/// detector `github_actions` in the host. In-process tests hand the host the
+/// declaration directly, so only here does it cross the ABI.
+///
+/// `heph auth explain --json` walks a chain naming both, without acquiring:
+/// `heph.auth.oidc("gh.actions")` evaluates to gh's Actions token request
+/// (skipped, since no token endpoint is set), and the `ci:github_actions`
+/// source below it applies in a job and is skipped outside one, by the
+/// detector's own rule. A provider gh does not declare is refused at
+/// evaluation, naming `gh.actions` among the providers there are.
+#[test]
+fn shipped_gh_cdylib_registers_its_identity_token_provider_and_ci_detector() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    ws.write(
+        "auth/BUILD",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [
+           heph.auth.oidc("gh.actions", audience = "x",
+                          present = {"env": {"T": "${id_token}"}}),
+           heph.auth.env(["HEPH_BIN_E2E_GH_CI"], when = "ci:github_actions"),
+       ],
+       present = {"env": {"T": "${heph_bin_e2e_gh_ci}"}})
+"#,
+    )
+    .expect("write BUILD");
+    ws.write(
+        "nope/BUILD",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc("gh.nope", audience = "x")],
+       present = {"env": {"T": "${id_token}"}})
+"#,
+    )
+    .expect("write BUILD");
+    configure_gh(&ws, &dist, "");
+
+    // The walk under `GITHUB_ACTIONS=<actions>`, with no Actions token
+    // endpoint whatever the runner running this test sets.
+    let explain = |actions: &str| -> Vec<serde_json::Value> {
+        let mut cmd = ws.cmd(&dist, &["auth", "explain", "--json", "//auth:t"]);
+        for (key, _) in std::env::vars_os() {
+            let job = key.to_str().is_some_and(|k| {
+                k.starts_with("GITHUB_") || k.starts_with("RUNNER_") || k.starts_with("ACTIONS_")
+            });
+            if job {
+                cmd.env_remove(&key);
+            }
+        }
+        cmd.env("GITHUB_ACTIONS", actions)
+            .env("HEPH_BIN_E2E_GH_CI", "from-the-env");
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn heph");
+        let out = wait_output(child, RUN_DEADLINE).expect("heph ran");
+        assert!(out.status.success(), "{}", describe(&out));
+        let view: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("explain --json: {e}: {}", describe(&out)));
+        view.get("sources")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| panic!("no sources: {}", describe(&out)))
+    };
+    let field = |s: &serde_json::Value, k: &str| s.get(k).cloned().unwrap_or_default();
+
+    let job = explain("true");
+    assert_eq!(job.len(), 2, "{job:?}");
+    assert_eq!(
+        field(&job[0], "source"),
+        "http($ACTIONS_ID_TOKEN_REQUEST_URL&audience=x)",
+        "gh.actions is gh's token request: {job:?}"
+    );
+    assert_eq!(field(&job[0], "chosen"), false, "{job:?}");
+    assert_eq!(field(&job[1], "chosen"), true, "in a job: {job:?}");
+
+    let off = explain("false");
+    assert_eq!(field(&off[1], "chosen"), false, "{off:?}");
+    assert!(
+        field(&off[1], "skipped")
+            .as_str()
+            .is_some_and(|r| r.contains("not running in github_actions")),
+        "the detector's rule: {off:?}"
+    );
+
+    let out = ws
+        .run(&dist, &["inspect", "spec", "//nope:t"])
+        .expect("heph ran");
+    assert!(!out.status.success(), "{}", describe(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for want in [
+        "plugin `gh` declares no identity-token provider `gh.nope`",
+        "The providers are auth.generic, gh.actions;",
+    ] {
+        assert!(
+            stderr.contains(want),
+            "{want:?} missing: {}",
+            describe(&out)
+        );
+    }
+}
+
 /// With `credentials`, `release_asset` declares the API lookup, the
 /// `gh.asset_url` driver that reads it, and the asset fetch, all across the
 /// seam. Resolved by `inspect spec`, so neither the token nor the network is
