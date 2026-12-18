@@ -11,7 +11,7 @@ use crate::common::{Extras, Workspace};
 use heph::engine::credential::{
     AcquireFailed, Acquired, AuthRequiredError, Chain, SourceLogin, parse_for_fetch,
 };
-use heph::engine::credential_state::Hold;
+use heph::engine::credential_state::{Hold, write_pause};
 use heph::engine::sign_in_fixture::{Control, ScriptedTerminal};
 use heph::htaddr::{Addr, parse_addr};
 use hplugin::credential::source::{ChoiceFrom, HostRefusal, LoginRequest};
@@ -1284,6 +1284,45 @@ async fn logout_waits_for_login_lock() -> anyhow::Result<()> {
         "logout said it waited"
     );
     assert!(!state_dir(&ws, "a").await.exists());
+    Ok(())
+}
+
+/// I-S4: a login cancelled while one of its state writes is in flight (a
+/// blocking job the cancel does not stop) keeps the state's lock until that
+/// write has ended. A logout waits for it, and removes the state only
+/// after: nothing the cancelled login writes outlives the logout.
+#[tokio::test]
+async fn cancelled_login_keeps_the_lock_until_its_write_ends() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
+    let dir = state_dir(&ws, "a").await;
+    // The next write to the state: the forced login's generation bump.
+    let pause = write_pause::arm(&dir);
+    let terminal = ScriptedTerminal::none();
+    let mut running = Box::pin(login(&ws, "a", FORCE, &terminal));
+    tokio::select! {
+        outcome = &mut running => panic!("the login ended before its first write: {outcome:?}"),
+        () = pause.entered.notified() => {}
+    }
+    drop(running);
+
+    let rs = ws.engine.new_state();
+    let mut logout = Box::pin(ws.engine.logout_sign_in_states(&rs, |_| {}));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut logout).await;
+    pause.release();
+    assert!(
+        early.is_err(),
+        "the logout went ahead while the cancelled login's write was in flight: {early:?}"
+    );
+    let out = tokio::time::timeout(Duration::from_secs(30), logout)
+        .await
+        .expect("the logout ends once the write has")?;
+    assert_eq!(out.removed, 1);
+    assert!(
+        !dir.exists(),
+        "the cancelled login's write outlived the logout"
+    );
     Ok(())
 }
 

@@ -591,7 +591,7 @@ impl Engine {
         // and is taken again after. A generation that moved meanwhile (another
         // sign-in finished) makes the answer stale: checked again, bounded.
         let mut req = req;
-        let _locked = if req.reauth || req.rechoose {
+        let locked = if req.reauth || req.rechoose {
             state.lock(locks, waiting, rs.ctoken()).await?
         } else {
             let mut rounds = 0usize;
@@ -629,9 +629,23 @@ impl Engine {
                 }
             }
         };
+        // From here every clone of the state carries the lock, and every
+        // blocking job that writes it moves a clone in (the steps below, the
+        // source's `state_write`, a stored choice): the lock is released
+        // when the last of them ends, not when this future is dropped. A
+        // cancelled login thus keeps it until its last write has ended, and
+        // no logout's rename or other login's wipe lands in between. Nothing
+        // that holds it waits on a flight or a permit: the re-check above
+        // ran with it dropped, and the commands below are answered from what
+        // was taken before it.
+        let sign_in = SourceSignIn {
+            state: sign_in.state.holding(locked),
+            ..sign_in
+        };
+        let state = &sign_in.state;
 
-        // Declared before the step that bumps the generation, so it drops
-        // after `sweep` and before `_locked`: under the lock.
+        // Declared before the step that bumps the generation. Its state
+        // clone carries the lock, so its drop runs under it.
         let mut rekey = RekeyOnExit {
             engine: self,
             rs,

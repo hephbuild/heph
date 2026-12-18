@@ -1540,7 +1540,10 @@ On a target that is not a credential, logout is refused naming the
 credentials it reaches, and suggests logging out only those the others are
 derived under. Each state is
 removed the same way: logout takes the state's lock, renames the directory
-away atomically, and deletes it. A login in progress finishes first. A
+away atomically, and deletes it. A login in progress finishes first, and so
+does the last state write of a login that was cancelled: a login or logout
+keeps the lock until every write it started has ended, even once it is
+cancelled. A
 symlinked `~/.heph/auth-state` is refused, by login and logout alike, with an
 error naming the link and its target: heph keeps the state only in a real
 directory, so that logout removes everything login wrote. The states are per
