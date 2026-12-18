@@ -6,6 +6,14 @@
 //! dep (it becomes the new current level and its deps fill the list);
 //! Right/Esc walks back up. `/` filters the active list.
 //!
+//! A credential a target names is a row marked `credential`. Drilling into it
+//! lists what its sources reach, read from its declaration: the credentials a
+//! source needs, the credential it delegates to or the producer target it
+//! runs, its tools and its runner, each marked with its source and the role
+//! the row plays for it (`source 2's producer`). Nothing is
+//! built or acquired. A row already on the trail is marked `↺`, so a loop
+//! through credentials reads as one.
+//!
 //! The state machine ([`Explorer`]) is engine-free and unit-tested; the engine
 //! only supplies [`NodeInfo`] when a level is first visited.
 
@@ -29,14 +37,70 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::commands::bootstrap::ShutdownTrigger;
 use crate::engine::Engine;
+use crate::engine::credential_reach::{self, ReachKind};
 use crate::htaddr::Addr;
 use crate::tui::LogSink;
 
 /// Summary of a target, captured the first time a level is visited.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct NodeInfo {
-    /// Deduplicated dependency addresses (target inputs), in declared order.
-    pub deps: Vec<Addr>,
+    /// Whether the target is a credential: its rows are then what its
+    /// sources reach, not inputs (a credential declares none).
+    pub credential: bool,
+    /// Its rows, in declared order, each `(addr, edge)` once.
+    pub deps: Vec<Dep>,
+}
+
+/// One row of a level: a target and why it is under the level's target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Dep {
+    pub addr: Addr,
+    pub edge: Edge,
+}
+
+/// Why a row sits under its level's target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edge {
+    /// An input of the target that is not a credential.
+    Input,
+    /// A credential the target names (`credentials = [...]`).
+    Credential,
+    /// Under a credential: how the source at this position in its
+    /// `sources`, counted from 1, reaches the row.
+    Reach(ReachKind, usize),
+}
+
+impl Edge {
+    /// Whether the row is a credential.
+    pub(crate) fn is_credential(self) -> bool {
+        matches!(
+            self,
+            Self::Credential | Self::Reach(ReachKind::Needs | ReachKind::Delegate, _)
+        )
+    }
+
+    /// What the row is, as its list says it; `None` for an ordinary input.
+    fn note(self) -> Option<String> {
+        Some(match self {
+            Self::Input => return None,
+            Self::Credential => "credential".to_string(),
+            Self::Reach(kind, n) => reach_note(kind, n),
+        })
+    }
+}
+
+/// A credential's row, as the role the row plays for the source at position
+/// `source`: `source N's <role>`, the role named as `--json`'s `origin` names
+/// it (`source_credentials` is a credential, `delegate` a delegate, …).
+fn reach_note(kind: ReachKind, source: usize) -> String {
+    let role = match kind {
+        ReachKind::Needs => "credential",
+        ReachKind::Delegate => "delegate",
+        ReachKind::Producer => "producer",
+        ReachKind::Tool => "tool",
+        ReachKind::Runner => "runner",
+    };
+    format!("source {source}'s {role}")
 }
 
 /// One column in the drill chain: a target plus its dependency list cursor.
@@ -104,7 +168,7 @@ impl Explorer {
                 let q = s.query.to_lowercase();
                 deps.iter()
                     .enumerate()
-                    .filter(|(_, a)| a.format().to_lowercase().contains(&q))
+                    .filter(|(_, d)| d.addr.format().to_lowercase().contains(&q))
                     .map(|(i, _)| i)
                     .collect()
             }
@@ -151,7 +215,7 @@ impl Explorer {
         self.visible()
             .get(self.cursor())
             .and_then(|&i| deps.get(i))
-            .cloned()
+            .map(|d| d.addr.clone())
     }
 
     /// Drill into `dep` (already fetched into `info`): push a new current level.
@@ -222,31 +286,74 @@ impl Explorer {
     }
 }
 
-/// Collect a target's *direct* deps for one level. Dedups deps by address
-/// (multiple inputs may reference the same target via different outputs).
+/// Collect a target's *direct* deps for one level. Dedups rows by address and
+/// edge (multiple inputs may reference the same target via different
+/// outputs).
 ///
 /// Uses `get_direct_def` (no transitive resolution) so each drill fetches only
 /// the next level — entering a dep is what pulls its children, never the whole
-/// transitive closure up front.
+/// transitive closure up front. A credential has no inputs: its level is what
+/// its sources reach ([`credential_node`]). Nothing is built or acquired.
 async fn fetch_node(engine: &Arc<Engine>, addr: &Addr) -> anyhow::Result<NodeInfo> {
     let rs = engine.new_state();
-    let def = engine
-        .clone()
+    let spec = Arc::clone(engine)
+        .get_spec(rs.clone(), addr)
+        .await
+        .with_context(|| format!("resolving {}", addr.format()))?;
+    if credential_reach::is_credential_spec(&spec.spec) {
+        return credential_node(engine, &rs, addr, &spec.spec)
+            .await
+            .with_context(|| format!("reading the sources of credential {}", addr.format()));
+    }
+    let def = Arc::clone(engine)
         .get_direct_def(rs, addr)
         .await
         .with_context(|| format!("resolving deps of {}", addr.format()))?;
     let td = &def.target_def;
 
     let mut deps = Vec::with_capacity(td.inputs.len());
-    let mut seen = std::collections::HashSet::new();
     for input in &td.inputs {
-        let a = &input.r#ref.r#ref;
-        if seen.insert(a.clone()) {
-            deps.push(a.clone());
-        }
+        let edge = if crate::engine::credential::is_credential_input(input) {
+            Edge::Credential
+        } else {
+            Edge::Input
+        };
+        push_dep(&mut deps, input.r#ref.r#ref.clone(), edge);
     }
 
-    Ok(NodeInfo { deps })
+    Ok(NodeInfo {
+        credential: false,
+        deps,
+    })
+}
+
+/// A credential's level: what its sources reach, read from its declaration
+/// alone by the walk `inspect deps` and `inspect revdeps` share
+/// ([`credential_reach::reached`]). The host is not consulted, so every
+/// source shows whether or not it applies here.
+async fn credential_node(
+    engine: &Arc<Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
+    addr: &Addr,
+    spec: &hplugin::provider::TargetSpec,
+) -> anyhow::Result<NodeInfo> {
+    let reached = credential_reach::reached(engine, rs, addr, spec).await?;
+    let mut deps = Vec::with_capacity(reached.len());
+    for r in reached {
+        push_dep(&mut deps, r.r#ref.r#ref, Edge::Reach(r.kind, r.source));
+    }
+    Ok(NodeInfo {
+        credential: true,
+        deps,
+    })
+}
+
+/// Appends `(addr, edge)` unless the level already has it. Levels are a
+/// handful of rows, so a scan beats a set.
+fn push_dep(deps: &mut Vec<Dep>, addr: Addr, edge: Edge) {
+    if !deps.iter().any(|d| d.addr == addr && d.edge == edge) {
+        deps.push(Dep { addr, edge });
+    }
 }
 
 /// Restores the terminal on drop, even if the render loop errors or panics.
@@ -528,8 +635,14 @@ fn render_trail(f: &mut ratatui::Frame, area: Rect, explorer: &Explorer) {
         .map(|(i, level)| {
             // Indent each level to render the chain as a descending staircase.
             let indent = "  ".repeat(i);
-            let avail = inner_w.saturating_sub(indent.len());
-            let text = format!("{indent}{}", truncate_left(&level.addr.format(), avail));
+            let mark = if level.info.credential {
+                "   (credential)"
+            } else {
+                ""
+            };
+            let avail = inner_w.saturating_sub(indent.len() + mark.len());
+            let addr = truncate_left(&level.addr.format(), avail);
+            let text = format!("{indent}{addr}{mark}");
             let style = if i == last {
                 Style::default()
                     .fg(Color::White)
@@ -568,9 +681,15 @@ fn render_dep_list(f: &mut ratatui::Frame, area: Rect, explorer: &mut Explorer) 
     };
 
     let total = explorer.current().info.deps.len();
+    // A credential has no deps: its rows are what its sources reach.
+    let what = if explorer.current().info.credential {
+        "credential sources reach"
+    } else {
+        "deps"
+    };
     let title = match &explorer.search {
-        Some(_) => format!(" deps ({}/{}) ", visible.len(), total),
-        None => format!(" deps ({total}) "),
+        Some(_) => format!(" {what} ({}/{}) ", visible.len(), total),
+        None => format!(" {what} ({total}) "),
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -580,6 +699,8 @@ fn render_dep_list(f: &mut ratatui::Frame, area: Rect, explorer: &mut Explorer) 
     if visible.is_empty() {
         let msg = if explorer.searching() {
             "(no matches)"
+        } else if explorer.current().info.credential {
+            "(its sources reach no target)"
         } else {
             "(no deps)"
         };
@@ -598,10 +719,7 @@ fn render_dep_list(f: &mut ratatui::Frame, area: Rect, explorer: &mut Explorer) 
     let items: Vec<ListItem> = visible
         .iter()
         .filter_map(|&i| cur.info.deps.get(i))
-        .map(|a| {
-            let marker = if explorer.on_path(a) { " ↺" } else { "" };
-            ListItem::new(format!("{}{}", a.format(), marker))
-        })
+        .map(|d| ListItem::new(dep_line(d, explorer.on_path(&d.addr))))
         .collect();
 
     // Solid white bar with black text — high contrast against the dim theme so
@@ -616,6 +734,27 @@ fn render_dep_list(f: &mut ratatui::Frame, area: Rect, explorer: &mut Explorer) 
     state.select(Some(cursor));
     *state.offset_mut() = voff;
     f.render_stateful_widget(list, area, &mut state);
+}
+
+/// One row of the active list: the address, `↺` when it is already on the
+/// trail, then what the row is when it is not an ordinary input — a
+/// credential in magenta, a credential source's other targets dim.
+fn dep_line(d: &Dep, on_path: bool) -> Line<'static> {
+    let mut spans = vec![Span::raw(d.addr.format())];
+    if on_path {
+        spans.push(Span::raw(" ↺"));
+    }
+    if let Some(note) = d.edge.note() {
+        let style = if d.edge.is_credential() {
+            Style::default().fg(Color::Magenta)
+        } else {
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::DIM)
+        };
+        spans.push(Span::styled(format!("   {note}"), style));
+    }
+    Line::from(spans)
 }
 
 /// Scroll `off` so the row at `cursor` stays within `inner_h` visible rows.
@@ -657,8 +796,216 @@ mod tests {
 
     fn info(deps: &[&str]) -> NodeInfo {
         NodeInfo {
-            deps: deps.iter().map(|d| addr(d)).collect(),
+            credential: false,
+            deps: deps
+                .iter()
+                .map(|d| Dep {
+                    addr: addr(d),
+                    edge: Edge::Input,
+                })
+                .collect(),
         }
+    }
+
+    /// A row as the list draws it, styles dropped.
+    fn row_text(d: &Dep, on_path: bool) -> String {
+        dep_line(d, on_path)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn a_credential_row_is_marked_and_an_input_is_not() {
+        let input = Dep {
+            addr: addr("a"),
+            edge: Edge::Input,
+        };
+        let cred = Dep {
+            addr: addr("tok"),
+            edge: Edge::Credential,
+        };
+        assert_eq!(row_text(&input, false), "//pkg:a");
+        assert_eq!(row_text(&cred, false), "//pkg:tok   credential");
+        assert_eq!(row_text(&cred, true), "//pkg:tok ↺   credential");
+        let tool = Dep {
+            addr: addr("cli"),
+            edge: Edge::Reach(ReachKind::Tool, 2),
+        };
+        assert_eq!(row_text(&tool, false), "//pkg:cli   source 2's tool");
+        // Every reach reads the same way: whose, then what.
+        for (kind, note) in [
+            (ReachKind::Needs, "source 1's credential"),
+            (ReachKind::Delegate, "source 1's delegate"),
+            (ReachKind::Producer, "source 1's producer"),
+            (ReachKind::Tool, "source 1's tool"),
+            (ReachKind::Runner, "source 1's runner"),
+        ] {
+            assert_eq!(Edge::Reach(kind, 1).note().as_deref(), Some(note));
+        }
+        assert!(!Edge::Reach(ReachKind::Producer, 1).is_credential());
+        assert!(Edge::Reach(ReachKind::Delegate, 1).is_credential());
+        assert!(Edge::Reach(ReachKind::Needs, 1).is_credential());
+    }
+
+    fn s(v: &str) -> hcore::htvalue::Value {
+        hcore::htvalue::Value::String(v.to_string())
+    }
+
+    fn list(items: &[&str]) -> hcore::htvalue::Value {
+        hcore::htvalue::Value::List(items.iter().map(|i| s(i)).collect())
+    }
+
+    fn map(entries: Vec<(&str, hcore::htvalue::Value)>) -> hcore::htvalue::Value {
+        hcore::htvalue::Value::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
+    }
+
+    /// The user's shape, with a loop: `//app:use` (bash) uses `//auth:kube`,
+    /// whose source 1 is an `exec` with a tool that needs `//auth:vault`, and
+    /// whose source 2 is the producer `//auth:_kube` (bash), which uses
+    /// `//auth:gcp`, which delegates to `//auth:kube`; its source 3 runs
+    /// under the runner `//tools:devenv`.
+    fn engine(root: &std::path::Path) -> anyhow::Result<Arc<Engine>> {
+        use hbuiltins::pluginstatictarget::{Provider, Target};
+        let mut engine = Engine::new(crate::engine::Config {
+            parallelism: None,
+            ..crate::engine::Config::for_tests(root)
+        })?;
+        crate::commands::bootstrap::register_builtin_factories(&mut engine, root)?;
+        engine.apply_builtin("bash", &Default::default())?;
+        let present = map(vec![("env", map(vec![("TOKEN", s("${value}"))]))]);
+        let credential = |a: &str, sources: Vec<hcore::htvalue::Value>| Target {
+            addr: a.to_string(),
+            driver: hbuiltins::plugincredential::DRIVER_NAME.to_string(),
+            raw_config: [
+                ("sources".to_string(), hcore::htvalue::Value::List(sources)),
+                ("present".to_string(), present.clone()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let bash = |a: &str, creds: &[&str]| Target {
+            addr: a.to_string(),
+            driver: "bash".to_string(),
+            raw_config: [
+                ("run".to_string(), list(&["true"])),
+                ("credentials".to_string(), list(creds)),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider = Provider::new(vec![
+            credential(
+                "//auth:kube",
+                vec![
+                    map(vec![
+                        ("kind", s("exec")),
+                        ("run", list(&["kubectl-token"])),
+                        ("tools", list(&["//tools:kubectl"])),
+                        ("credentials", list(&["//auth:vault"])),
+                    ]),
+                    s("//auth:_kube"),
+                    map(vec![
+                        ("kind", s("exec")),
+                        ("run", list(&["kube-token"])),
+                        ("runner", s("//tools:devenv")),
+                    ]),
+                ],
+            ),
+            credential(
+                "//auth:vault",
+                vec![map(vec![("kind", s("env")), ("names", list(&["VALUE"]))])],
+            ),
+            credential("//auth:gcp", vec![s("//auth:kube")]),
+            bash("//auth:_kube", &["//auth:gcp"]),
+            bash("//tools:kubectl", &[]),
+            bash("//tools:devenv", &[]),
+            bash("//app:use", &["//auth:kube"]),
+        ])?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        Ok(Arc::new(engine))
+    }
+
+    fn rows(node: &NodeInfo) -> Vec<(String, Edge)> {
+        node.deps
+            .iter()
+            .map(|d| (d.addr.format(), d.edge))
+            .collect()
+    }
+
+    /// A consumer lists its credential, marked; the credential expands into
+    /// what each of its sources reaches; the producer into the credential it
+    /// uses, which delegates back, so the drill comes back round to a row on
+    /// the trail, marked `↺`, and goes no further on its own.
+    #[tokio::test]
+    async fn a_credential_expands_into_what_its_sources_reach() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = engine(root.path())?;
+        let a = |s: &str| crate::htaddr::parse_addr(s).expect("addr");
+
+        let consumer = fetch_node(&engine, &a("//app:use")).await?;
+        assert!(!consumer.credential);
+        assert_eq!(
+            rows(&consumer),
+            [("//auth:kube".to_string(), Edge::Credential)]
+        );
+
+        let kube = fetch_node(&engine, &a("//auth:kube")).await?;
+        assert!(kube.credential);
+        assert_eq!(
+            rows(&kube),
+            [
+                ("//auth:vault".to_string(), Edge::Reach(ReachKind::Needs, 1)),
+                (
+                    "//tools:kubectl".to_string(),
+                    Edge::Reach(ReachKind::Tool, 1)
+                ),
+                (
+                    "//auth:_kube".to_string(),
+                    Edge::Reach(ReachKind::Producer, 2)
+                ),
+                (
+                    "//tools:devenv".to_string(),
+                    Edge::Reach(ReachKind::Runner, 3)
+                ),
+            ]
+        );
+        let runner = &kube.deps[3];
+        assert_eq!(
+            row_text(runner, false),
+            "//tools:devenv   source 3's runner"
+        );
+
+        let producer = fetch_node(&engine, &a("//auth:_kube")).await?;
+        assert_eq!(
+            rows(&producer),
+            [("//auth:gcp".to_string(), Edge::Credential)]
+        );
+        let gcp = fetch_node(&engine, &a("//auth:gcp")).await?;
+        assert_eq!(
+            rows(&gcp),
+            [(
+                "//auth:kube".to_string(),
+                Edge::Reach(ReachKind::Delegate, 1)
+            )]
+        );
+
+        let mut e = Explorer::new(a("//app:use"), consumer);
+        e.drill(a("//auth:kube"), kube);
+        e.down();
+        e.down();
+        assert_eq!(e.selected(), Some(a("//auth:_kube")));
+        e.drill(a("//auth:_kube"), producer);
+        e.drill(a("//auth:gcp"), gcp);
+        assert_eq!(e.selected(), Some(a("//auth:kube")));
+        assert!(e.on_path(&a("//auth:kube")), "the loop is marked");
+        Ok(())
     }
 
     #[test]

@@ -677,22 +677,42 @@ each exited 0 for a missing target.
 ### `heph inspect deps`
 
 One element per input the target's def declares, in the order it declares
-them.
+them. A credential declares none: for a credential, one element per target
+its sources reach, in chain order (see `docs/CREDENTIALS.md`).
 
 | Field | Meaning |
 |---|---|
 | `ref` | the input's reference: the target, with its output group and filters when it names any (`//pkg:name\|out`) |
 | `missing` | why the ref resolves to no target (`no target `x` in package //p`); null when it resolves. Its wording is not contract: branch on null |
-| `origin` | where the target declared the input: the option it is listed in (`deps`, `runtime_deps`, `hash_deps`, `tools`, `scratch`, `credentials`, `runner`) or the reference it came from (`read` for `${read://…}`, `src` for `${src://…}`, `runtime_read` for `${runtime_read://…}`); null when the driver did not say. New values come without notice |
-| `hashed` | whether the input's content reaches the target's cache key: false for a `${runtime_read://…}` reference, whose value is read only when the target runs, and for a credential |
+| `origin` | where the target declared the input: the option it is listed in (`deps`, `runtime_deps`, `hash_deps`, `tools`, `scratch`, `credentials`, `runner`) or the reference it came from (`read` for `${read://…}`, `src` for `${src://…}`, `runtime_read` for `${runtime_read://…}`); null when the driver did not say. Under a credential, how its source reaches the ref: `source_credentials` (the source's own `credentials`), `delegate` (the credential it delegates to), `producer` (the target it runs), `source_tools`, `source_runner`. New values come without notice |
+| `hashed` | whether the input's content reaches the target's cache key: false for a `${runtime_read://…}` reference, whose value is read only when the target runs, for a credential, and under a credential |
+| `source` | under a credential, the position of the source that reaches the ref in its `sources`, from 1; absent on a target's own input |
 
-The text output (one ref per line) is unchanged; `origin` and `hashed` are in
-the JSON only.
+The text output is one ref per line, the bare ref, so it pipes into another
+command: a credential the target names, and a credential's rows, are a ref
+like any other. The one mark is `(missing: …)`, in parentheses three spaces
+after a ref that does not resolve; a script that takes each line's first
+field still reads every ref. `origin`, `hashed` and `source` are in the JSON
+only (and the interactive explorer, `-i`, marks a credential and says how a
+credential's source reaches each row, `source 2's producer`).
 
 A target with a declared dep that does not exist still lists its deps: the
 list holds every ref of the target's own def, with `missing` set on each that
 does not resolve, and is closed. The command then exits 1 with the first
 missing ref's error. Every `missing` is null on a run that exits 0.
+
+### `heph inspect revdeps`
+
+One element per dependent, in the order they are found.
+
+| Field | Meaning |
+|---|---|
+| `addr` | a target that declares the given target as a direct input, or a credential one of whose sources reaches it |
+| `via` | for a credential, each way its sources reach the target, `{source, origin}`, with the same values as `source` and `origin` in `inspect deps` of the credential; absent for a target that declares it as an input |
+
+The text output is one bare address per line, a credential's too, so it
+pipes into another command; how a credential's sources reach the target is
+`via`, in the JSON only.
 
 ### Commands without JSON
 
