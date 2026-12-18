@@ -5,10 +5,13 @@ package main
 
 import (
 	"fmt"
+	"go/token"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/golangci/golangci-lint/v2/pkg/result"
 	"github.com/golangci/golangci-lint/v2/pkg/result/processors"
 )
 
@@ -144,5 +147,68 @@ func TestNolintFieldsArePinned(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ignoredRange's fields changed (D21): nolintDirective needs review\ngot  %q\nwant %q", got, want)
+	}
+}
+
+// A17: drops by processors outside the enum are not records. golangci-lint's
+// cgo processor drops an issue in cgo's `_cgo_gotypes.go`, and invalid_issue
+// one in a file that is not Go; both leave heph:meta.suppressed empty. The
+// issues are synthetic: no linter reports in either unprompted.
+func TestCgoAndInvalidIssueDropsAreNotRecords(t *testing.T) {
+	unit := inProcessUnit(t)
+	root := filepath.Dir(unit.GoFiles[0])
+	lc, err := loadYAML(t, "version: \"2\"\nlinters:\n  default: none\n  enable: [govet]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOCACHE", "") // as resetEnv leaves it
+	p, err := newPlan(lc, unit, hephOptions{variant: "plain", root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func(file string) *result.Issue {
+		return &result.Issue{FromLinter: "govet", Text: "m", Pos: token.Position{Filename: file, Line: 3, Column: 1}}
+	}
+	got, err := p.process([]*result.Issue{
+		issue(filepath.Join(root, "_cgo_gotypes.go")), // cgo
+		issue(filepath.Join(root, "page.qtpl")),       // invalid_issue
+		issue(unit.GoFiles[0]),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].FilePath() != unit.GoFiles[0] {
+		t.Fatalf("want only the workspace file's issue, got %+v", got)
+	}
+	if s := p.suppressed.final(); len(s) != 0 {
+		for reason, k := range s {
+			t.Errorf("%s: %s, want no record", reason, show(k))
+		}
+	}
+}
+
+// A17: nolintlint's ExpectNoLint candidates are not records. A used
+// `//nolint:errcheck` suppresses errcheck's finding, one nolint record; the
+// candidate nolintlint raised for the same directive ("unused for
+// errcheck"), which nolint_filter also drops, is not a second one.
+func TestExpectNoLintCandidateIsNotARecord(t *testing.T) {
+	files := map[string]string{
+		"a.go": "package p\n\nfunc f() error { return nil }\n\nfunc A() {\n\tf() //nolint:errcheck // ignored on purpose\n}\n",
+	}
+	rep := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p", files: files,
+		config: linterConfig("", "errcheck", "nolintlint")}).mustReport(t)
+	if got := rep.all(); len(got) != 0 {
+		t.Errorf("findings %+v: want none (the directive is used)", got)
+	}
+	got := rep.meta.Suppressed
+	n := got[reasonNolint]
+	ok := len(got) == 1 && n != nil && n.Count == 1 && n.Omitted == 0 && len(n.Sample) == 1 &&
+		n.Sample[0].Linter == "errcheck" && n.Sample[0].Posn == "example.com/p/a.go:6:3" &&
+		n.Sample[0].By == "//nolint:errcheck"
+	if !ok {
+		t.Errorf("want one nolint record, errcheck's at a.go:6:3; got %d reason(s)", len(got))
+		for reason, k := range got {
+			t.Logf("%s: %s", reason, show(k))
+		}
 	}
 }
