@@ -1281,9 +1281,11 @@ fn every_release_asset_has_an_uploader() {
 }
 
 /// Linking golangci-lint makes heph-govet GPL-3.0-only: its license, the
-/// notices of the modules it links and the commit it was built from are staged
-/// in `dist/` before the artifact upload, under names the `dist/heph-govet_*`
-/// globs that upload and publish the binaries also match.
+/// notices of the modules it links, a deterministic tarball of the source it
+/// was built from and the note pointing at it are staged in `dist/` before the
+/// artifact upload, under names the `dist/heph-govet_*` globs that upload and
+/// publish the binaries also match. The tarball is the always-reachable source:
+/// a pull request's merge commit may not stay on GitHub.
 #[test]
 fn heph_govet_ships_its_license_and_notices() {
     let wf = parsed();
@@ -1303,9 +1305,32 @@ fn heph_govet_ships_its_license_and_notices() {
         "cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE",
         "cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES",
         "> dist/heph-govet_SOURCE",
+        "> dist/heph-govet_source.tar.gz",
     ] {
         assert!(run.contains(staged), "the staging step lacks `{staged}`");
     }
+    // The same tree gives the same bytes: git's archive of the tree with a
+    // fixed mtime (git writes root ownership and tree order itself), and a
+    // gzip with no name or timestamp.
+    let archive = run
+        .lines()
+        .find(|l| l.contains("git archive"))
+        .expect("the source tarball is a `git archive`");
+    assert!(
+        archive.contains("--mtime=") && archive.contains("HEAD:tools/heph-govet"),
+        "the source archive is of tools/heph-govet's tree with a fixed mtime: {archive}"
+    );
+    assert!(
+        run.contains("gzip -9n"),
+        "the source tarball's gzip must not stamp a name or a time"
+    );
+    let source = run
+        .split_once("> dist/heph-govet_source.tar.gz")
+        .map_or("", |(_, rest)| rest);
+    assert!(
+        source.contains("heph-govet_source.tar.gz") && source.contains("> dist/heph-govet_SOURCE"),
+        "heph-govet_SOURCE must point at the source tarball"
+    );
     let path = steps[upload]
         .get("with")
         .map(|w| field(w, "path"))

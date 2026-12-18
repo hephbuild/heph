@@ -19,7 +19,9 @@ Because it links golangci-lint, which is GPL-3.0, heph-govet is licensed
 GPL-3.0-only (`tools/heph-govet/LICENSE` and `README.md`); the rest of heph is
 not, and runs it as a separate program. Each release publishes
 `heph-govet_LICENSE`, `heph-govet_THIRD_PARTY_NOTICES` (every module it links,
-with its license text) and `heph-govet_SOURCE` (the commit it was built from)
+with its license text), `heph-govet_source.tar.gz` (the source of
+`tools/heph-govet` the binaries were built from, reproducible from the tree)
+and `heph-govet_SOURCE` (which points at the tarball and names the commit)
 beside the `heph-govet_<os>_<arch>` binaries.
 
 ## Release notes

@@ -362,12 +362,17 @@ jobs:
 
       # heph-govet links golangci-lint and is GPL-3.0-only
       # (tools/heph-govet/README.md): its license, the notices of every module
-      # it links, and the source commit it was built from travel with the
-      # binaries as `heph-govet_LICENSE`, `heph-govet_THIRD_PARTY_NOTICES` and
+      # it links, the source it was built from and a note naming it travel
+      # with the binaries as `heph-govet_LICENSE`,
+      # `heph-govet_THIRD_PARTY_NOTICES`, `heph-govet_source.tar.gz` and
       # `heph-govet_SOURCE`. The `dist/heph-govet_*` globs below and in
       # `manifests` publish them.
-      # A pull request builds its merge commit (`GITHUB_SHA`), so the source
-      # file names the PR's head commit as well.
+      # The tarball is the source that is always reachable: a pull request
+      # builds its merge commit (`GITHUB_SHA`), which GitHub may drop, so the
+      # commit link is a convenience, not the source offer. It is the checked
+      # out tree of tools/heph-govet (a standalone module) with a fixed mtime,
+      # root owner, git's tree order and no gzip timestamp, so the same tree
+      # gives the same bytes.
       - name: Stage license and notices
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -375,12 +380,18 @@ jobs:
           set -euo pipefail
           cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE
           cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES
+          git archive --format=tar --prefix=heph-govet/ --mtime='1970-01-01 00:00:00 +0000' HEAD:tools/heph-govet \
+            | gzip -9n > dist/heph-govet_source.tar.gz
           {
             echo "heph-govet is licensed under GPL-3.0-only (heph-govet_LICENSE)."
-            echo "These binaries were built from tools/heph-govet at"
-            echo "https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/tools/heph-govet"
+            echo "The complete source these binaries were built from is"
+            echo "heph-govet_source.tar.gz, published beside them (tools/heph-govet"
+            echo "at $GITHUB_SHA)."
+            echo "Build: cd heph-govet && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' ."
+            echo "Browse it at https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/tools/heph-govet"
             if [ -n "$PR_HEAD" ]; then
-              echo "(the merge of pull request head $PR_HEAD, $GITHUB_REF)"
+              echo "(the merge of pull request head $PR_HEAD, $GITHUB_REF;"
+              echo "that commit may not stay reachable, the tarball does)"
             fi
           } > dist/heph-govet_SOURCE
 
