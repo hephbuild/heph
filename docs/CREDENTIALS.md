@@ -1950,22 +1950,23 @@ go with it, and no artifact, event or def carries material.
 **Kept out of backups.** Material and sign-in files must not reach a backup
 disk that outlives their expiry, so both roots are marked:
 
-- **`CACHEDIR.TAG`, on Linux and macOS (the store root).** The root holds a
+- **`CACHEDIR.TAG`, on Linux and macOS (both roots).** Each root holds a
   [Cache Directory Tag](https://bford.info/cachedir/): a file named
   `CACHEDIR.TAG` starting with `Signature: 8a477f597d28d172789f06886806bc55`.
   borg (`--exclude-caches`), restic (`--exclude-caches`), GNU tar
   (`--exclude-caches`) and the other tools that honour it skip the root's
-  contents. heph writes it, atomically, when it creates or opens the root
-  and finds none, so a root an older heph made is tagged the next time it is
-  used; a tag already there that starts with the signature is left as it is.
-  It is written through the root's descriptor, opened without following a
-  link, through a `0600` temporary (`.heph-tmp-<random>`) renamed into
-  place: a link in the tag's place is replaced, never written through, and a
-  root that is itself a link is used but not marked (neither the tag nor the
-  Time Machine attribute below).
+  contents. heph writes it, `0600` and atomically, when it finds none: the
+  store root when it creates or opens it, `~/.heph/auth-state` when it
+  writes a state (a read writes nothing), so a root an older heph made is
+  tagged the next time it is used or signed in to. A tag already there that
+  starts with the signature is left as it is. It is written through the
+  root's descriptor, opened without following a link, through a temporary
+  (`.heph-tmp-<random>`) renamed into place: a link in the tag's place is
+  replaced, never written through, and a root that is itself a link is used
+  but not marked (neither the tag nor the Time Machine attribute below).
   A failure to write it is logged at debug, never a failure. The store's own
-  walks pass over it, and a logout that removes the whole root gets it back
-  with the next write.
+  walks and a sign-in logout pass over it, and a logout that removes the
+  whole store root gets it back with the next write.
 - **Time Machine, on macOS (both roots).** Time Machine ignores the tag, so
   each root also carries the extended attribute `tmutil addexclusion` sets
   (`com.apple.metadata:com_apple_backup_excludeItem`), and Time Machine
