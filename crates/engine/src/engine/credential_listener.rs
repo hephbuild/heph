@@ -275,6 +275,16 @@ impl CredentialListener {
         &self.entry.addr
     }
 
+    /// The presenter component that answers it.
+    pub(crate) fn component(&self) -> &str {
+        &self.entry.component
+    }
+
+    /// The address it is bound to: `127.0.0.1:<port>`.
+    pub(crate) fn local(&self) -> SocketAddr {
+        self.local
+    }
+
     /// The presenter's remedy for a consumer that cannot reach it; empty
     /// when it declared none.
     pub(crate) fn unreachable_hint(&self) -> &str {

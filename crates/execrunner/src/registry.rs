@@ -18,6 +18,7 @@
 //! a peer of the builtins rather than a special case.
 
 use crate::SpecRewrite;
+use crate::client::{ClientEndpoint, ClientRoute};
 use crate::config::{RunnerConfig, WrapConfig};
 use hcore::hasync::Cancellable;
 use serde::Deserialize as _;
@@ -94,25 +95,31 @@ pub trait ExecRunner: Send + Sync {
         true
     }
 
-    /// Whether a target run through this runner has a network of its own, so
-    /// that `127.0.0.1` inside it is not this host's loopback.
+    /// How a process inside a target run through this runner, as `ctx`
+    /// configures it, reaches `endpoint` on this host (see [`crate::client`]).
     ///
-    /// Decides one thing: whether the engine warns when a credential is served
-    /// to such a run on a host-loopback listener, which the run then cannot
-    /// reach. Not part of `runner.json` or its fingerprint, and never hashed:
-    /// it changes a warning, never what a target runs or what it builds.
+    /// Asked at run time, before the target's command starts, and only for a
+    /// run whose credentials are presented through such an endpoint: a run
+    /// that needs none asks nothing. The engine refuses the run on
+    /// [`ClientRoute::Unreachable`], naming the credential, the runner and
+    /// the reason. A runner answers from what it knows of where the target
+    /// actually runs — the container runner asks its daemon — so the answer
+    /// may cost a query; it is never cached by the engine and never reaches
+    /// `runner.json`, a fingerprint or any key.
     ///
-    /// The default is no: the builtins (`local`, `wrap`, `session`) run the
-    /// target as a host process, and so does every runner built on them (the
-    /// devenv plugin's). A runner that puts the target in a container answers
-    /// yes. A wrong no costs the warning only, and the tool still fails with
-    /// its own error; a wrong yes would warn on every run through a runner
-    /// that reaches the listener fine.
-    ///
-    /// Constant per runner: a cdylib runner's answer is read once, at
-    /// registration.
-    fn isolates_network(&self) -> bool {
-        false
+    /// The default fails closed: a runner that has not said how a target
+    /// reaches this host is taken to be unable to. The builtins (`local`,
+    /// `wrap`, `session`) run the target as a process on this host and answer
+    /// [`ClientRoute::Direct`].
+    async fn route_to_client(
+        &self,
+        _ctx: &RunnerCtx<'_>,
+        _endpoint: &ClientEndpoint,
+    ) -> ClientRoute {
+        ClientRoute::unreachable(format!(
+            "the exec runner `{}` does not say how a process it runs reaches this host",
+            self.name()
+        ))
     }
 
     /// Release anything held open — a session, a container.
@@ -203,6 +210,33 @@ impl RunnerRegistry {
         Ok(())
     }
 
+    /// Ask the runner `cfg` names how a target it runs reaches `endpoint`
+    /// ([`ExecRunner::route_to_client`]). A config this registry refuses
+    /// (no runner by that name) is [`ClientRoute::Unreachable`]: the answer
+    /// fails closed, and the run would fail on the same refusal anyway.
+    pub async fn route_to_client(
+        &self,
+        addr: &str,
+        cfg: &RunnerConfig,
+        endpoint: &ClientEndpoint,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> ClientRoute {
+        if let Err(e) = self.validate(addr, cfg) {
+            return ClientRoute::unreachable(format!("{e:#}"));
+        }
+        let Some(runner) = self.get(&cfg.runner) else {
+            return ClientRoute::unreachable(format!("runner {addr}: '{}' vanished", cfg.runner));
+        };
+        let ctx = RunnerCtx {
+            addr,
+            fingerprint: &cfg.fingerprint,
+            config: &cfg.config,
+            ctoken,
+            tty: false,
+        };
+        runner.route_to_client(&ctx, endpoint).await
+    }
+
     /// Dispatch a rewrite to the named runner.
     pub async fn prepare(
         &self,
@@ -248,6 +282,15 @@ impl ExecRunner for LocalRunner {
         false
     }
 
+    /// The target is a process on this host.
+    async fn route_to_client(
+        &self,
+        _ctx: &RunnerCtx<'_>,
+        _endpoint: &ClientEndpoint,
+    ) -> ClientRoute {
+        ClientRoute::Direct
+    }
+
     async fn prepare(
         &self,
         _ctx: &RunnerCtx<'_>,
@@ -270,6 +313,18 @@ impl ExecRunner for WrapRunner {
     /// reads the presented files where heph renames them.
     fn pins_presented_files(&self) -> bool {
         false
+    }
+
+    /// The prefix is a process on this host, and so is the target it runs.
+    /// A prefix that moves the target somewhere else (`docker run …`) is
+    /// opaque here: such a runner belongs in a runner of its own, which can
+    /// answer for where it runs.
+    async fn route_to_client(
+        &self,
+        _ctx: &RunnerCtx<'_>,
+        _endpoint: &ClientEndpoint,
+    ) -> ClientRoute {
+        ClientRoute::Direct
     }
 
     async fn prepare(
@@ -581,19 +636,61 @@ mod tests {
         assert_eq!(reg.names(), vec!["local", "wrap"]);
     }
 
-    /// Every builtin runs the target as a host process, sharing this host's
-    /// loopback, so none of them has a credential listener warned about:
-    /// `session` included, which is what the devenv plugin's runner names.
-    #[test]
-    fn no_builtin_runner_isolates_the_network() {
+    /// Every builtin runs the target as a process on this host, so it
+    /// reaches both kinds of endpoint as they are: `session` included, which
+    /// is what the devenv plugin's runner names. A runner that says nothing
+    /// is taken to reach neither, naming itself in the reason.
+    #[tokio::test]
+    async fn builtins_reach_this_host_and_a_silent_runner_does_not() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl ExecRunner for Silent {
+            fn name(&self) -> &str {
+                "silent"
+            }
+            async fn prepare(
+                &self,
+                _c: &RunnerCtx<'_>,
+                r: SpecRewrite,
+            ) -> anyhow::Result<SpecRewrite> {
+                Ok(r)
+            }
+        }
+        let endpoints = [
+            ClientEndpoint::Loopback(std::net::SocketAddr::from(([127, 0, 0, 1], 8080))),
+            ClientEndpoint::HelperSocket {
+                path: PathBuf::from("/run/heph/cred.sock"),
+                command: PathBuf::from("/usr/bin/heph"),
+            },
+        ];
+        let ctoken = StdCancellationToken::new();
+        let config = serde_json::json!({});
+        let ctx = RunnerCtx {
+            addr: "//r:r",
+            fingerprint: "fp",
+            config: &config,
+            ctoken: &ctoken,
+            tty: false,
+        };
         let reg = RunnerRegistry::with_builtins();
         let session: Arc<dyn ExecRunner> = Arc::new(crate::session::SessionRunner::new());
         for runner in reg.by_name.values().chain([&session]) {
-            assert!(
-                !runner.isolates_network(),
-                "{} shares the host's network",
-                runner.name()
-            );
+            for endpoint in &endpoints {
+                assert_eq!(
+                    runner.route_to_client(&ctx, endpoint).await,
+                    ClientRoute::Direct,
+                    "{} reaches {endpoint}",
+                    runner.name()
+                );
+            }
+        }
+        for endpoint in &endpoints {
+            match Silent.route_to_client(&ctx, endpoint).await {
+                ClientRoute::Unreachable { reason } => {
+                    assert!(reason.contains("`silent`"), "{reason}");
+                }
+                other => panic!("a silent runner fails closed: {other:?}"),
+            }
         }
     }
 

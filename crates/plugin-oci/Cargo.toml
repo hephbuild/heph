@@ -50,6 +50,9 @@ hex = "0.4"
 shlex = "2"
 # The Docker daemon API, for `oci_load`'s `/images/load`.
 bollard = "0.21"
+# `uname -n`, compared with the daemon's `Name` to tell whether it runs on
+# this host (`exec_runner::route_for`).
+rustix = { version = "1.1", features = ["system"] }
 
 [dev-dependencies]
 # The presenter fixtures (`hplugin::credential::kit::testing`).

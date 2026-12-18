@@ -13,12 +13,12 @@
 //! Nothing here reaches a hash (I1): the record is built from the error after
 //! the run, and [`Scrub`] lives on the request, never on a def.
 
-use crate::engine::credential::NoApplicableSourceError;
+use crate::engine::credential::{ClientUnreachable, NoApplicableSourceError};
 use crate::engine::failure_slot::{FailureSlot, RunStreamed};
 use hcore::diagnostic::{FILE_CAP, HINT_CAP, Hint, HintKind, bound_text, one_line};
 use hcore::failure::{
-    CAUSE_CAP, CAUSES_CAP, CredentialSourceData, CredentialWalkData, ExitData, FailedIn,
-    FailureRecord, LogRef, RECORD_CAP, WALK_SOURCES_CAP,
+    CAUSE_CAP, CAUSES_CAP, ClientUnreachableData, CredentialSourceData, CredentialWalkData,
+    ExitData, FailedIn, FailureRecord, LogRef, RECORD_CAP, WALK_SOURCES_CAP,
 };
 use hcore::hmemoizer::{MultiError, downcast_chain_ref};
 use hdriver_support::redact::{Needles, redact_str};
@@ -332,6 +332,10 @@ pub(crate) fn compact_as(
         );
         rec.credential_walk = Some(walk_data(none));
     }
+    // The presenter's remedy ends the message already: it is not a hint row
+    // too, which a box would print twice.
+    rec.client_unreachable =
+        downcast_chain_ref::<ClientUnreachable>(e).map(client_unreachable_data);
 
     (rec.exit, rec.timed_out) = (exit, timed_out);
     let frozen = downcast_chain_ref::<FrozenCheckError>(e);
@@ -443,6 +447,31 @@ fn walk_data(none: &NoApplicableSourceError) -> CredentialWalkData {
         addr: none.addr.format(),
         sources,
         more: count(none.walk.len().saturating_sub(WALK_SOURCES_CAP)),
+    }
+}
+
+/// The record's [`ClientUnreachableData`]: the refusal's facts, the
+/// endpoint and the runner's reason each within [`CAUSE_CAP`].
+fn client_unreachable_data(refused: &ClientUnreachable) -> ClientUnreachableData {
+    use hexecrunner::client::ClientEndpoint;
+    let (kind, endpoint) = match &refused.endpoint {
+        ClientEndpoint::Loopback(at) => (ClientUnreachableData::LOOPBACK, at.to_string()),
+        ClientEndpoint::HelperSocket { path, .. } => (
+            ClientUnreachableData::HELPER_SOCKET,
+            path.display().to_string(),
+        ),
+        // A kind this heph does not name: the record says the endpoint as
+        // the message does.
+        other => ("other", other.to_string()),
+    };
+    let mut cut = false;
+    ClientUnreachableData {
+        credential: refused.credential.format(),
+        component: refused.component.clone(),
+        kind: kind.to_owned(),
+        endpoint: bound_text(&endpoint, CAUSE_CAP, &mut cut),
+        runner: refused.runner.format(),
+        reason: bound_text(&refused.reason, CAUSE_CAP, &mut cut),
     }
 }
 
@@ -668,7 +697,22 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         exit,
         log,
         credential_walk,
+        client_unreachable,
     } = &mut rec;
+    // Addresses and a component's name, then the endpoint and the runner's
+    // reason: a runner's words, scrubbed all the same.
+    if let Some(ClientUnreachableData {
+        credential: _,
+        component: _,
+        kind: _,
+        runner: _,
+        endpoint,
+        reason,
+    }) = client_unreachable
+    {
+        *endpoint = clean(endpoint);
+        *reason = clean(reason);
+    }
     // A source's label, why it was skipped and its fix are facts the probe
     // states (a variable's name, a path, a program), never a value; a probe
     // that errored says its error, so each is scrubbed all the same.
@@ -2376,6 +2420,56 @@ mod tests {
             !rec.diagnostic.message.contains("skipped") && rec.causes.is_empty(),
             "the walk is not text: {rec:?}"
         );
+    }
+
+    /// A run refused for want of a route to the client is typed in the
+    /// record — credential, component, endpoint and its kind, runner, the
+    /// runner's reason — and the runner's words are scrubbed like any other
+    /// text.
+    #[test]
+    fn a_refusal_for_want_of_a_route_is_typed_and_scrubbed() {
+        let e = hplugin::diagnostic::with_stage(
+            anyhow::Error::new(ClientUnreachable {
+                target: addr("//p:t"),
+                credential: addr("//auth:tok"),
+                component: "p.listening".to_owned(),
+                endpoint: hexecrunner::client::ClientEndpoint::HelperSocket {
+                    path: "/h/helper.sock".into(),
+                    command: "/bin/heph".into(),
+                },
+                runner: addr("//r:oci"),
+                reason: "it said hunter2-hunter2".to_owned(),
+                hint: "present it another way".to_owned(),
+            }),
+            hplugin::diagnostic::Boundary::Credentials,
+            &addr("//p:t"),
+        );
+        let rec = compact(
+            &e,
+            &target("//p:t"),
+            &addr("//p:t"),
+            &Scrub::new(["hunter2-hunter2".to_owned()]),
+        );
+        assert_eq!(rec.boundary.as_deref(), Some("credentials"));
+        assert_eq!(
+            rec.client_unreachable,
+            Some(ClientUnreachableData {
+                credential: "//auth:tok".to_owned(),
+                component: "p.listening".to_owned(),
+                kind: ClientUnreachableData::HELPER_SOCKET.to_owned(),
+                endpoint: "/h/helper.sock".to_owned(),
+                runner: "//r:oci".to_owned(),
+                reason: "it said [redacted]".to_owned(),
+            })
+        );
+        let all = serde_json::to_string(&rec).expect("json");
+        assert!(!all.contains("hunter2"), "{all}");
+        assert!(
+            rec.diagnostic.message.ends_with("present it another way"),
+            "{}",
+            rec.diagnostic.message
+        );
+        assert_eq!(of(&anyhow::anyhow!("boom")).client_unreachable, None);
     }
 
     /// The walk keeps [`WALK_SOURCES_CAP`] sources and counts the rest, and

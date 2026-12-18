@@ -152,6 +152,12 @@ pub struct FailureRecord {
     /// [`CredentialSource`](crate::diagnostic::HintKind::CredentialSource).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_walk: Option<CredentialWalkData>,
+    /// The run was refused before its command started: a credential is
+    /// presented through an endpoint on this host the run's process has to
+    /// reach, and its runner said it has no route there. The message names
+    /// them too, and ends with the presenter's remedy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_unreachable: Option<ClientUnreachableData>,
     /// What the run's refresh-ahead timer did before the run failed (R-D12):
     /// its `credential_refresh` events, oldest first, the last
     /// [`REFRESH_EVENTS_CAP`]. Empty for a run that armed no timer. Never
@@ -188,6 +194,50 @@ fn refresh_text_len(e: &CredentialRefreshData) -> usize {
 /// The most sources a [`CredentialWalkData`] keeps, in chain order; the rest
 /// are counted in [`CredentialWalkData::more`].
 pub const WALK_SOURCES_CAP: usize = 16;
+
+/// A run with no route to an endpoint on this host
+/// ([`FailureRecord::client_unreachable`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientUnreachableData {
+    /// The credential presented through the endpoint.
+    pub credential: String,
+    /// The presenter component serving it (`<plugin>.<local>`).
+    pub component: String,
+    /// What kind of endpoint: [`ClientUnreachableData::LOOPBACK`] or
+    /// [`ClientUnreachableData::HELPER_SOCKET`]. Text, so a kind a newer heph
+    /// adds still decodes.
+    pub kind: String,
+    /// The endpoint, as the message names it.
+    pub endpoint: String,
+    /// The runner target the run goes through.
+    pub runner: String,
+    /// The runner's reason.
+    pub reason: String,
+}
+
+impl ClientUnreachableData {
+    /// A listener on this host's loopback.
+    pub const LOOPBACK: &'static str = "loopback";
+    /// heph's helper socket, called back through `heph`.
+    pub const HELPER_SOCKET: &'static str = "helper_socket";
+
+    fn text_len(&self) -> usize {
+        let Self {
+            credential,
+            component,
+            kind,
+            endpoint,
+            runner,
+            reason,
+        } = self;
+        credential.len()
+            + component.len()
+            + kind.len()
+            + endpoint.len()
+            + runner.len()
+            + reason.len()
+    }
+}
 
 /// A credential whose sources were all skipped ([`FailureRecord::credential_walk`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +338,7 @@ impl FailureRecord {
             missing_dep: None,
             family_unbound: None,
             credential_walk: None,
+            client_unreachable: None,
             credential_refresh: Vec::new(),
         }
     }
@@ -375,6 +426,10 @@ impl FailureRecord {
                 .credential_walk
                 .as_ref()
                 .map_or(0, CredentialWalkData::text_len)
+            + self
+                .client_unreachable
+                .as_ref()
+                .map_or(0, ClientUnreachableData::text_len)
             + self
                 .credential_refresh
                 .iter()

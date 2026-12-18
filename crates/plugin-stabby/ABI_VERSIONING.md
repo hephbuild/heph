@@ -293,10 +293,17 @@ skipped in silence.
   the same `ServeRequest` with the current material or why there is none,
   answered by a `ServeResponse` (status, headers, body). Method ids and
   serde-default fields, not a layout of their own.
-  `StableRunner` gains `isolates_network` (sync, after
-  `supplies_environment`; read once at registration): whether a target run
-  through the runner has a network of its own, so the host warns about a
-  listener presented to it. A layout change of the runner's vtable.
+  `StableRunner` gains `route_to_client` (async, after
+  `pins_presented_files`; asked per run, at run time): how a process inside
+  a target run through the runner reaches an endpoint heph serves on this
+  host (a listener on its loopback, the helper socket). The request is an
+  encoded `hexecrunner::wire::RouteRequest` (the runner's addr, fingerprint,
+  config, and the endpoint: a tag byte, then its fields), the reply an
+  encoded `ClientRoute` (`direct`, or `unreachable` with the runner's
+  reason). An endpoint or reply tag a side does not know, a truncated
+  frame, or a guest that does not answer reads as unreachable, and the host
+  refuses the run before its command starts. A layout change of the
+  runner's vtable.
   Every request and reply struct
   (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
   as its default, so a field added in a patch decodes at both ends.

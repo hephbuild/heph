@@ -488,9 +488,10 @@ pub struct ListenerDecl {
     pub body: bool,
     /// What to do when a consumer cannot reach the listener, in the
     /// presenter's own words (e.g. the option that presents without one).
-    /// The host appends it to the warning it gives when a consumer runs
-    /// through a runner that isolates the network from the host's
-    /// loopback. Empty: the warning has no remedy to name.
+    /// The host appends it to the refusal of a run whose runner says its
+    /// process has no route to the listener
+    /// (`ExecRunner::route_to_client`). Empty: the refusal has no remedy to
+    /// name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unreachable_hint: String,
 }
