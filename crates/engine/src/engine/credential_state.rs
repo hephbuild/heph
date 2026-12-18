@@ -71,8 +71,9 @@ const STATE_DIR_NAME: &str = "auth-state";
 /// Where a logout moves a state before deleting it.
 const GONE_PREFIX: &str = ".gone-";
 
-/// A write's temporary name, in the file's own directory.
-const TEMP_PREFIX: &str = ".heph-tmp-";
+// A write's temporary name, in the file's own directory: the same prefix the
+// root's tag write uses, so a logout sweeps both.
+use crate::engine::credential_store::TEMP_PREFIX;
 
 /// A state directory's name: hex of the first 16 bytes of its digest.
 const DIGEST_HEX_LEN: usize = 32;
@@ -457,70 +458,6 @@ fn random_hex16() -> String {
     format!("{:016x}", hi ^ lo)
 }
 
-/// The root's cache directory tag (<https://bford.info/cachedir/>): backup
-/// tools that honour it (`tar --exclude-caches`, restic, borg) skip the root.
-const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
-
-/// What every cache directory tag starts with.
-const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
-
-/// The tag's whole body.
-const CACHEDIR_TAG_BODY: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
-    # This file is a cache directory tag created by heph.\n\
-    # For information about cache directory tags, see:\n\
-    #\thttps://bford.info/cachedir/\n";
-
-/// Write the root's [`CACHEDIR_TAG`] unless one already starts with the
-/// signature: a temporary name in the root, `0600`, renamed over it.
-/// Best-effort: a failure is logged at debug and never fails the caller. A
-/// logout never takes the tag for a state ([`is_digest`]) and sweeps a
-/// temporary a crash left.
-fn tag_root(root_fd: &OwnedFd, root: &Path) {
-    if let Err(e) = write_tag(root_fd) {
-        tracing::debug!(
-            dir = %root.display(),
-            error = %e,
-            "could not write the sign-in state's CACHEDIR.TAG"
-        );
-    }
-}
-
-fn write_tag(root_fd: &OwnedFd) -> io::Result<()> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    match rustix::fs::openat(root_fd, CACHEDIR_TAG, flags, Mode::empty()) {
-        Ok(fd) => {
-            let mut head = Vec::with_capacity(CACHEDIR_SIGNATURE.len());
-            std::fs::File::from(fd)
-                .take(CACHEDIR_SIGNATURE.len() as u64)
-                .read_to_end(&mut head)?;
-            if head == CACHEDIR_SIGNATURE {
-                return Ok(());
-            }
-        }
-        Err(Errno::NOENT) => {}
-        Err(e) => return Err(io_err(e)),
-    }
-    let tmp = format!("{TEMP_PREFIX}{}", random_hex16());
-    let fd = rustix::fs::openat(
-        root_fd,
-        tmp.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(io_err)?;
-    let written = std::fs::File::from(fd)
-        .write_all(CACHEDIR_TAG_BODY)
-        .and_then(|()| {
-            rustix::fs::renameat(root_fd, tmp.as_str(), root_fd, CACHEDIR_TAG).map_err(io_err)
-        });
-    if written.is_err()
-        && let Err(e) = rustix::fs::unlinkat(root_fd, tmp.as_str(), AtFlags::empty())
-    {
-        tracing::debug!(error = %e, "removing the CACHEDIR.TAG temp file");
-    }
-    written
-}
-
 /// The names in `dir`, without `.` and `..`.
 fn list_names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
     let mut entries = rustix::fs::Dir::read_from(dir).map_err(io_err)?;
@@ -717,10 +654,11 @@ impl SignInState {
         // vendor tools' sign-in files under it hold refresh tokens. Marked
         // whenever it is opened unmarked, so a root an older heph made is too.
         // A write also tags it (`CACHEDIR.TAG`, both OSes) for the backup
-        // tools that honour that; a read never writes.
+        // tools that honour that, through the store root's own helper; a read
+        // never writes.
         crate::engine::credential_store::exclude_from_backup(&root_fd, root);
         if create {
-            tag_root(&root_fd, root);
+            crate::engine::credential_store::write_cachedir_tag(&root_fd, root);
             match rustix::fs::mkdirat(&root_fd, self.digest.as_str(), Mode::RWXU) {
                 Ok(()) | Err(Errno::EXIST) => {}
                 Err(e) => {
@@ -1568,7 +1506,7 @@ fn logout_scan(root: &Path) -> anyhow::Result<Vec<String>> {
     let mut digests = Vec::new();
     for name in list_names(&fd).with_context(what)? {
         let Ok(text) = name.to_str() else { continue };
-        // A state moved aside, or the tag's temporary a crash left; the
+        // A state moved aside, or a write's temporary a crash left; the
         // tag itself, and anything else not a digest, is left alone.
         if text.starts_with(GONE_PREFIX) || text.starts_with(TEMP_PREFIX) {
             remove_entry_at(fd.as_fd(), &name)
