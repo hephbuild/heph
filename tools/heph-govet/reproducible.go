@@ -72,9 +72,6 @@ func analyzeUnit(cfgPath string, cfg *unitchecker.Config, analyzers ...*analysis
 	if out == "" {
 		return unitcheckerExit(cfg, analyzers)
 	}
-	if err := os.Remove(out); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		fatal(fmt.Sprintf("remove stale facts file %s: %v", out, err))
-	}
 	dir := filepath.Join(filepath.Dir(cfgPath), synthDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		fatal(fmt.Sprintf("create %s: %v", dir, err))
@@ -96,6 +93,11 @@ func analyzeUnit(cfgPath string, cfg *unitchecker.Config, analyzers ...*analysis
 		if err := os.WriteFile(out, data, 0o666); err != nil {
 			fatal(fmt.Sprintf("write facts file: %v", err))
 		}
+	} else if err := os.Remove(out); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// Only after the run: out can be where an import's facts are staged
+		// (an external test package's VetxOutput is the facts path of the
+		// package it tests), which unitchecker reads during the run.
+		fatal(fmt.Sprintf("remove facts file %s: %v", out, err))
 	}
 	if err := os.Remove(raw); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		fatal(fmt.Sprintf("remove %s: %v", raw, err))
