@@ -1436,3 +1436,51 @@ async fn lock_upgrades_nothing_current_or_newer() {
     assert!(format!("{err:#}").contains("format 99"), "{err:#}");
     drop(guard);
 }
+
+/// I3 × I4: the migration runner works on the file's JSON, so a step that
+/// knows nothing of the scopes' generations carries them forward, and the
+/// lock-time upgrade of a current state leaves them as they were.
+#[tokio::test]
+async fn migrations_keep_scope_generations() {
+    let (home, state) = fresh();
+    state.write("tmp/keep", b"source's").unwrap();
+    let dir = state.dir().to_path_buf();
+    std::fs::write(
+        dir.join("generation"),
+        br#"{"format":2,"generation":"g","scopes":{"111":"s1","222":"s2"}}"#,
+    )
+    .unwrap();
+    state.migrate_host_files(&TEST_CHAIN).unwrap();
+    let generation: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("generation")).unwrap()).unwrap();
+    assert_eq!(
+        generation,
+        serde_json::json!({
+            "format": 3,
+            "generation": "g",
+            "scopes": {"111": "s1", "222": "s2"},
+            "seen": true,
+        })
+    );
+
+    drop(home);
+
+    let (home, state) = fresh();
+    state
+        .bump(true, &["111".to_owned(), "222".to_owned()])
+        .unwrap();
+    let before = state.generations().unwrap().expect("signed in");
+    assert_eq!(before.scopes.len(), 2);
+    let bytes = std::fs::read(state.dir().join("generation")).unwrap();
+    let ct = StdCancellationToken::new();
+    let guard = state
+        .lock(&locks_for(home.path()), || {}, &ct)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(state.dir().join("generation")).unwrap(),
+        bytes
+    );
+    assert_eq!(state.generations().unwrap(), Some(before));
+    drop(guard);
+}
