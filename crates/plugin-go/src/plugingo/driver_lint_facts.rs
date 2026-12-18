@@ -20,8 +20,8 @@
 
 use crate::plugingo::deps::{DepGroups, dep_inputs};
 use crate::plugingo::driver_lint::{
-    GOVET_TOOL_GROUP, LINT_FACTS, UnitImports, UnitcheckerConfig, exec_govet, hash_sorted,
-    single_staged_path, unit_dep_shape, unit_imports,
+    GOVET_TOOL_GROUP, ImportFactsError, ImportFactsProblem, LINT_FACTS, UnitImports,
+    UnitcheckerConfig, exec_govet, hash_sorted, single_staged_path, unit_dep_shape, unit_imports,
 };
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
 use crate::plugingo::tool_log::{ToolLog, echo_failure};
@@ -392,6 +392,7 @@ async fn run_inner(
     )
     .context("write unitchecker cfg")?;
 
+    let facts_target = req.request.target.addr.format();
     let mut log = ToolLog::new(&mut req.request);
     let stdout = exec_govet(
         std::path::Path::new(&govet_bin),
@@ -402,7 +403,14 @@ async fn run_inner(
         super::runner::runner_ref(req.request.request_id, def.runner.as_ref()),
         ctoken,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        e.context(ImportFactsError {
+            import_path: Some(def.import_path.clone()),
+            facts_target: Some(facts_target),
+            problem: ImportFactsProblem::RunFailed,
+        })
+    })?;
     anyhow::ensure!(
         stdout.is_empty(),
         "go.lint_facts: heph-govet wrote {} bytes on stdout in facts-only mode (a report?): \
@@ -669,5 +677,85 @@ mod tests {
             panic!("out map");
         };
         assert_eq!(out.keys().collect::<Vec<_>>(), vec!["facts"]);
+    }
+
+    use hdriver_support::driver_managed::ManagedRunInput;
+
+    /// The input of origin `origin`, its list file naming `file`.
+    fn staged(dir: &std::path::Path, origin: &str, file: &std::path::Path) -> ManagedRunInput {
+        let list = dir.join(format!("{}.list", origin.replace('|', "_")));
+        std::fs::write(&list, format!("{}\n", file.display())).expect("write list");
+        ManagedRunInput {
+            input: hplugin::driver::RunInput {
+                artifact: hplugin::driver::inputartifact::InputArtifact {
+                    r#type: hplugin::driver::inputartifact::Type::Dep,
+                    origin_id: origin.to_string(),
+                    // Never read: the lookup goes through the list file.
+                    content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
+                },
+                origin_id: origin.to_string(),
+                source_addr: hmodel::htaddr::parse_addr("//dep:x").expect("addr"),
+                filters: vec![],
+                annotations: Default::default(),
+            },
+            list_path: Some(list),
+            unpack_root: std::path::PathBuf::new(),
+        }
+    }
+
+    /// A dependency's failed facts run names the import it was computing
+    /// facts for and its own address, the one to pass to `heph inspect
+    /// failure`; it used to say only "heph-govet failed".
+    #[tokio::test]
+    async fn a_failed_facts_run_names_the_import_and_its_target() {
+        use crate::plugingo::deps::dep_origin;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let pkg = ws.join("m/p");
+        std::fs::create_dir_all(&pkg).expect("mkdir pkg");
+        let govet = dir.path().join("heph-govet");
+        std::fs::write(
+            &govet,
+            "#!/bin/sh\necho 'analyzer printf: boom' >&2\nexit 1\n",
+        )
+        .expect("write fake govet");
+        std::fs::set_permissions(&govet, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (archive, source) = (dir.path().join("fmt.a"), pkg.join("a.go"));
+        std::fs::write(&archive, "").expect("write archive");
+        std::fs::write(&source, "package p\n").expect("write source");
+        let inputs = vec![
+            staged(dir.path(), &dep_origin(GOVET_TOOL_GROUP, 0), &govet),
+            staged(dir.path(), &dep_origin("lib_fmt", 0), &archive),
+            staged(dir.path(), &dep_origin("", 0), &source),
+        ];
+
+        let def = parse(spec(&[])).await.expect("parse");
+        let id = "t".to_string();
+        let req = ManagedRunRequest {
+            request: hplugin::driver::RunRequest::new(&id, &def, dir.path()),
+            sandbox_dir: dir.path().to_path_buf(),
+            sandbox_ws_dir: ws.clone(),
+            sandbox_pkg_dir: pkg,
+            inputs,
+        };
+        let ct = hcore::hasync::StdCancellationToken::new();
+        let Err(err) = GoLintFactsDriver::new().run(req, &ct).await else {
+            panic!("heph-govet exits 1, the run succeeded");
+        };
+        assert_eq!(
+            err.to_string(),
+            "computing the analysis facts of import example.com/m/p, which linting a package \
+             that imports it reads (see heph inspect failure //m/p:_lint-facts)"
+        );
+        let typed = err
+            .downcast_ref::<ImportFactsError>()
+            .expect("the failure is an ImportFactsError");
+        assert_eq!(typed.import_path.as_deref(), Some("example.com/m/p"));
+        assert_eq!(typed.facts_target.as_deref(), Some("//m/p:_lint-facts"));
+        assert!(
+            format!("{err:#}").contains("heph-govet failed"),
+            "the cause stays in the chain: {err:#}"
+        );
     }
 }

@@ -24,7 +24,9 @@
 //! race, on any OS (see `provider::reads_std_facts`).
 
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
-use crate::plugingo::driver_lint::{GOVET_TOOL_GROUP, exec_govet, single_staged_path};
+use crate::plugingo::driver_lint::{
+    GOVET_TOOL_GROUP, ImportFactsError, ImportFactsProblem, exec_govet, single_staged_path,
+};
 use crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET;
 use crate::plugingo::parse_util::{def_hash, pkg_path};
 use crate::plugingo::tool_log::{ProcessGroup, ToolLog, echo_failure, run_captured};
@@ -367,6 +369,7 @@ async fn run_inner(
     )
     .await
     .context("wait for go list std")?;
+    let facts_target = req.request.target.addr.format();
     let mut log = ToolLog::new(&mut req.request);
     if !output.status.success() {
         return Err(log.failed(&output).await.context("go list std failed"));
@@ -389,7 +392,14 @@ async fn run_inner(
         super::runner::runner_ref(req.request.request_id, def.runner.as_ref()),
         ctoken,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        e.context(ImportFactsError {
+            import_path: None,
+            facts_target: Some(facts_target),
+            problem: ImportFactsProblem::RunFailed,
+        })
+    })?;
     anyhow::ensure!(
         stdout.is_empty(),
         "go.lint_std_facts: heph-govet wrote {} bytes on stdout in -std-facts mode: the \
