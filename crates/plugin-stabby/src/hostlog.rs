@@ -217,17 +217,58 @@ struct LiveRedactions {
     /// The scrubber over `order`; `None` when it is empty. Rebuilt on each
     /// change, which is an acquire, never a log line.
     needles: Option<Arc<Needles>>,
-    /// Which of `order` are which refreshed credential's
-    /// ([`rotate_log_redaction`]); empty until a refresh.
+    /// Which credential's materials hold each of `order`: every value comes
+    /// in attributed to the credential it is material of, and leaves only
+    /// once no kept material of any credential has it.
     history: MaterialHistory,
 }
 
 impl LiveRedactions {
-    /// Add `values` at or over the floor ([`REDACT_MIN_LEN`]); a shorter one
-    /// cannot be scrubbed without corrupting ordinary output. Returns whether
-    /// the set changed.
-    fn add<'a>(&mut self, values: impl IntoIterator<Item = &'a str>, max: usize) -> bool {
+    /// Add `values`, a material of the credential resolved under `key`
+    /// (acquired, read from a store or handed out), as that credential's
+    /// current one when it is not one of its kept materials already: a
+    /// value leaves the set only once no credential holding it keeps it.
+    /// Returns whether the set changed.
+    fn add(&mut self, key: &str, values: &[&str], max: usize) -> bool {
+        let rotated = self.history.rotate(key, [], values.iter().copied());
+        self.apply(&rotated.removed, values.iter().copied(), max)
+    }
+
+    /// Add `new`, the material that replaced `held` for the credential
+    /// resolved under `key`, and drop the values of that credential's
+    /// material [`KEPT_MATERIALS`] refreshes old that nothing else holds.
+    /// Returns whether the set changed.
+    fn rotate<'a>(
+        &mut self,
+        key: &str,
+        held: impl IntoIterator<Item = &'a str>,
+        new: &[&'a str],
+        max: usize,
+    ) -> bool {
+        let rotated = self.history.rotate(key, held, new.iter().copied());
+        self.apply(&rotated.removed, new.iter().copied(), max)
+    }
+
+    /// Drop `removed`, then add each of `values` at or over the floor
+    /// ([`REDACT_MIN_LEN`]; a shorter one cannot be scrubbed without
+    /// corrupting ordinary output) not in the set: one [`MAX_LOG_REDACTIONS`]
+    /// dropped is added back. Rebuilds the scrubber when the set changed,
+    /// and says whether it did.
+    fn apply<'a>(
+        &mut self,
+        removed: &[Arc<str>],
+        values: impl IntoIterator<Item = &'a str>,
+        max: usize,
+    ) -> bool {
         let mut changed = false;
+        if !removed.is_empty() {
+            let before = self.order.len();
+            self.order.retain(|v| !removed.contains(v));
+            for v in removed {
+                self.known.remove(v);
+            }
+            changed = self.order.len() != before;
+        }
         for v in values {
             if v.len() < REDACT_MIN_LEN || self.known.contains(v) {
                 continue;
@@ -248,36 +289,6 @@ impl LiveRedactions {
         changed
     }
 
-    /// Add `new`, the material that replaced `held` for the credential
-    /// resolved under `key`, and drop the values of that credential's
-    /// material [`KEPT_MATERIALS`] refreshes old. Returns whether the set
-    /// changed.
-    fn rotate<'a>(
-        &mut self,
-        key: &str,
-        held: impl IntoIterator<Item = &'a str>,
-        new: impl IntoIterator<Item = &'a str>,
-        max: usize,
-    ) -> bool {
-        let rotated = self.history.rotate(key, held, new);
-        let mut changed = false;
-        if !rotated.removed.is_empty() {
-            let before = self.order.len();
-            self.order.retain(|v| !rotated.removed.contains(v));
-            for v in &rotated.removed {
-                self.known.remove(v);
-            }
-            changed = self.order.len() != before;
-        }
-        if self.add(rotated.added.iter().map(|v| &**v), max) {
-            return true;
-        }
-        if changed {
-            self.needles = Needles::new(&self.order);
-        }
-        changed
-    }
-
     /// Whether every value in `values` is already held, or under the floor.
     fn holds<'a>(&self, values: impl IntoIterator<Item = &'a str>) -> bool {
         values
@@ -291,38 +302,43 @@ fn live_redactions() -> &'static RwLock<LiveRedactions> {
     SET.get_or_init(Default::default)
 }
 
-/// Scrub `values` out of every plugin log line forwarded from now on.
+/// Scrub `values`, a material of the credential resolved under `key`, out
+/// of every plugin log line forwarded from now on.
 ///
 /// The engine calls this with each credential material's secrets as it
-/// acquires one or reads it from its store, before any plugin is handed it.
+/// acquires one or reads it from its store, before any plugin is handed it,
+/// and on every hand-out. The material is recorded as `key`'s current one
+/// unless it is one of `key`'s kept materials already, so a value stays
+/// scrubbed while any credential holding it keeps it: a refresh of another
+/// credential handed the same value does not take it out
+/// ([`rotate_log_redaction`]).
 ///
 /// Best-effort, as the run log's tee is: each event is scrubbed whole, so a
 /// secret a plugin splits across two events, or transforms (base64, a
 /// URL-encoding, the `Debug` escaping the SDK renders a field with), passes
 /// through; so does a line forwarded before the value was added, such as a
 /// source plugin logging the material it is about to return.
-pub fn add_log_redaction<'a>(values: impl IntoIterator<Item = &'a str>) {
+pub fn add_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a str>) {
     let values: Vec<&str> = values.into_iter().collect();
     let set = live_redactions();
     // The common case is a store or cell hit on material added before: a read
     // lock, and no rebuild.
-    if set
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .holds(values.iter().copied())
     {
-        return;
+        let set = set.read().unwrap_or_else(PoisonError::into_inner);
+        if set.holds(values.iter().copied()) && set.history.keeps(key, values.iter().copied()) {
+            return;
+        }
     }
     set.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add(values, MAX_LOG_REDACTIONS);
+        .add(key, &values, MAX_LOG_REDACTIONS);
 }
 
 /// Scrub `new`, the material that replaced `held` for the credential
 /// resolved under `key` (a refresh), out of every plugin log line forwarded
 /// from now on, and stop scrubbing the values of that credential's material
-/// [`KEPT_MATERIALS`] refreshes old, which [`add_log_redaction`] may have
-/// added when it was acquired. Within [`MAX_LOG_REDACTIONS`] still.
+/// [`KEPT_MATERIALS`] refreshes old that no other credential's kept material
+/// has. Within [`MAX_LOG_REDACTIONS`] still.
 ///
 /// [`KEPT_MATERIALS`]: hdriver_support::redact::KEPT_MATERIALS
 pub fn rotate_log_redaction<'a>(
@@ -330,17 +346,20 @@ pub fn rotate_log_redaction<'a>(
     held: impl IntoIterator<Item = &'a str>,
     new: impl IntoIterator<Item = &'a str>,
 ) {
+    let new: Vec<&str> = new.into_iter().collect();
     live_redactions()
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .rotate(key, held, new, MAX_LOG_REDACTIONS);
+        .rotate(key, held, &new, MAX_LOG_REDACTIONS);
 }
 
 /// Record `values` as the material the credential resolved under `key` was
-/// handed to a run, when no refresh has recorded one for it yet: a later
+/// handed to a run, when nothing has recorded one for it yet: a later
 /// [`rotate_log_redaction`] of another credential handed the same value
 /// then leaves it in the set while this one still holds it. Nothing is
-/// added to the set ([`add_log_redaction`] did that at acquisition).
+/// added to the set. [`add_log_redaction`] records the material under the
+/// same key at hand-out, so this only covers a material handed to a run
+/// some other way.
 pub fn seed_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a str>) {
     let set = live_redactions();
     // Every run of a credential after its first: a read lock.
@@ -762,7 +781,7 @@ mod tests {
     fn a_secret_in_a_message_is_scrubbed_from_when_it_is_added() {
         let seen = capture("plugtest_redact_msg=info", || {
             log(3, "plugtest_redact_msg", "before tok-msg-0123456789");
-            super::add_log_redaction(["tok-msg-0123456789"]);
+            super::add_log_redaction("plugtest-msg", ["tok-msg-0123456789"]);
             log(3, "plugtest_redact_msg", "after tok-msg-0123456789 end");
         });
         assert_eq!(
@@ -779,7 +798,7 @@ mod tests {
     /// `plugin` field and the callsite's target: both are scrubbed.
     #[test]
     fn a_secret_in_a_field_is_scrubbed() {
-        super::add_log_redaction(["tok-field-0123456789"]);
+        super::add_log_redaction("plugtest-field", ["tok-field-0123456789"]);
         let seen = capture("info", || {
             log(
                 3,
@@ -811,7 +830,7 @@ mod tests {
     /// as the run log's tee is for a value the tool split).
     #[test]
     fn a_secret_on_the_second_line_of_an_event_is_scrubbed() {
-        super::add_log_redaction(["tok-line2-0123456789"]);
+        super::add_log_redaction("plugtest-line2", ["tok-line2-0123456789"]);
         let seen = capture("plugtest_redact_lines=info", || {
             log(
                 3,
@@ -831,7 +850,7 @@ mod tests {
     fn a_secret_under_the_floor_is_not_scrubbed() {
         let short = "tok7sh";
         assert!(short.len() < hplugin::driver::REDACT_MIN_LEN);
-        super::add_log_redaction([short]);
+        super::add_log_redaction("plugtest-short", [short]);
         let seen = capture("plugtest_redact_short=info", || {
             log(3, "plugtest_redact_short", "value tok7sh stays");
         });
@@ -846,10 +865,10 @@ mod tests {
     #[test]
     fn the_set_is_bounded_and_drops_its_oldest_value() {
         let mut set = super::LiveRedactions::default();
-        assert!(set.add(["value-one-0123", "value-two-0123"], 2));
-        assert!(!set.add(["value-one-0123", "short"], 2));
+        assert!(set.add("a", &["value-one-0123", "value-two-0123"], 2));
+        assert!(!set.add("a", &["value-one-0123", "short"], 2));
         assert!(set.holds(["value-one-0123", "short"]));
-        assert!(set.add(["value-three-0123"], 2));
+        assert!(set.add("b", &["value-three-0123"], 2));
         assert!(!set.holds(["value-one-0123"]));
         assert!(set.holds(["value-two-0123", "value-three-0123"]));
         let needles = set.needles.as_ref().expect("needles");
@@ -863,16 +882,17 @@ mod tests {
     }
 
     /// R-I11: a refreshed credential keeps its current material and the 4
-    /// before it; the one acquired first (added unattributed, as every
-    /// acquire is) leaves at the fifth refresh, and the scrubber with it.
+    /// before it; the one acquired first leaves at the fifth refresh, and
+    /// the scrubber with it. Another credential's value stays.
     #[test]
     fn a_rotation_keeps_the_current_material_and_the_four_before_it() {
         use hdriver_support::redact::KEPT_MATERIALS;
         let mut set = super::LiveRedactions::default();
         let tok = |i: usize| format!("rotating-token-{i:04}");
-        assert!(set.add([tok(0).as_str(), "unrelated-value-0123"], 1024));
+        assert!(set.add("cred", &[tok(0).as_str()], 1024));
+        assert!(set.add("other", &["unrelated-value-0123"], 1024));
         for i in 1..=1000 {
-            assert!(set.rotate("cred", [tok(i - 1).as_str()], [tok(i).as_str()], 1024));
+            assert!(set.rotate("cred", [tok(i - 1).as_str()], &[tok(i).as_str()], 1024));
             assert!(set.order.len() <= KEPT_MATERIALS + 1, "{i}");
         }
         assert_eq!(set.order.len(), KEPT_MATERIALS + 1);
@@ -883,7 +903,9 @@ mod tests {
         assert!(!set.holds([tok(1000 - KEPT_MATERIALS).as_str()]));
         assert!(!set.holds([tok(0).as_str()]));
         // A rotation to a kept material changes nothing.
-        assert!(!set.rotate("cred", [], [tok(998).as_str()], 1024));
+        assert!(!set.rotate("cred", [], &[tok(998).as_str()], 1024));
+        // Nor does adding one, as a hand-out of it does.
+        assert!(!set.add("cred", &[tok(997).as_str()], 1024));
         let needles = set.needles.as_ref().expect("needles");
         assert_eq!(
             hdriver_support::redact::redact_str(needles, &format!("{} {}", tok(995), tok(996))),
@@ -899,16 +921,42 @@ mod tests {
         let mut set = super::LiveRedactions::default();
         let t0 = "shared-spawn-token-0000";
         let tok = |i: usize| format!("file-token-{i:04}-xx");
-        assert!(set.add([t0], 1024));
+        assert!(set.add("file", &[t0], 1024));
         set.history.seed("file", [t0]);
         set.history.seed("env", [t0]);
         let mut held = t0.to_string();
         for i in 1..=6 {
             let new = tok(i);
-            assert!(set.rotate("file", [held.as_str()], [new.as_str()], 1024));
+            assert!(set.rotate("file", [held.as_str()], &[new.as_str()], 1024));
             held = new;
         }
         assert!(set.holds([t0]), "the env credential still holds it");
         assert!(!set.holds([tok(1).as_str()]));
+    }
+
+    /// E7: two credentials acquire (or read from a store) the same value,
+    /// and no run seeds either. A refresh of one past it leaves it scrubbed
+    /// while the other holds it; once the other refreshes past it too, it
+    /// leaves the set.
+    #[test]
+    fn a_value_is_scrubbed_until_every_credential_adding_it_lets_it_go() {
+        let mut set = super::LiveRedactions::default();
+        let t0 = "shared-store-token-0000";
+        let rotate_six = |set: &mut super::LiveRedactions, key: &str| {
+            let mut held = t0.to_string();
+            for i in 1..=6 {
+                let new = format!("{key}-token-{i:04}-xx");
+                set.rotate(key, [held.as_str()], &[new.as_str()], 1024);
+                held = new;
+            }
+        };
+        assert!(set.add("a", &[t0], 1024));
+        assert!(!set.add("b", &[t0], 1024), "already scrubbed");
+        rotate_six(&mut set, "a");
+        assert!(set.holds([t0]), "b still holds it");
+        rotate_six(&mut set, "b");
+        assert!(!set.holds([t0]), "nothing holds it");
+        let needles = set.needles.as_ref().expect("needles");
+        assert_eq!(hdriver_support::redact::redact_str(needles, t0), t0);
     }
 }

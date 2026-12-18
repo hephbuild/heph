@@ -293,7 +293,7 @@ impl Chain {
 /// Also adds it to the plugins' live redaction set, which a value already in
 /// it costs a read lock.
 fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
-    redact_plugin_logs(&acquired.material);
+    redact_plugin_logs(&acquired.key, &acquired.material);
     if let Some(consumer) = &chain.consumer {
         rs.add_scrub(consumer, acquired.material.secrets().map(str::to_owned));
     }
@@ -305,8 +305,15 @@ fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
 /// from the store, freshly acquired (a chain walk's winner and a helper's
 /// refresh both), and on every hand-out (`scrub_for_consumer`). The floor
 /// (`REDACT_MIN_LEN`) applies there as it does to the run log.
-fn redact_plugin_logs(material: &Material) {
-    hplugin_stabby::host::add_log_redaction(material.secrets());
+///
+/// `key` is the credential's resolution key: the material counts as that
+/// credential's, so its values stay scrubbed until every credential that
+/// holds them has refreshed past them (R-E7), not just the first to. A
+/// fresh acquisition records it under the key it was acquired under, before
+/// any environment digest (D22) moves it; the hand-out records it under the
+/// final key too, and its values leave once both have let them go.
+fn redact_plugin_logs(key: &str, material: &Material) {
+    hplugin_stabby::host::add_log_redaction(key, material.secrets());
 }
 
 /// A run's own redaction sets, which [`redact_adopted`] adds a refreshed
@@ -1987,7 +1994,7 @@ impl Engine {
         // read with seventy seconds left would be handed out with a 35-second
         // margin instead of the sixty it was written to have.
         if let Some(hit) = stand_in.get(&store, &key, now) {
-            redact_plugin_logs(&hit.material);
+            redact_plugin_logs(&key, &hit.material);
             return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
                 source: hit.source,
@@ -2033,7 +2040,7 @@ impl Engine {
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
         if let Some(hit) = stand_in.get(&store, &key, self.wall_clock.now()) {
-            redact_plugin_logs(&hit.material);
+            redact_plugin_logs(&key, &hit.material);
             return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
                 source: hit.source,
@@ -2069,7 +2076,7 @@ impl Engine {
                 })
             })?;
         // Before anything else can log it: a presenter will be handed it.
-        redact_plugin_logs(&material);
+        redact_plugin_logs(&key, &material);
         // D22: material derived from host environment values the declaration
         // names is never persisted, and the key it is handed out under moves
         // with those values, so a credential acquired through it keys apart

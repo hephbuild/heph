@@ -1810,7 +1810,11 @@ forwards (its message, which carries the plugin's fields as rendered, and its
 target) against a live redaction set before it is emitted. The engine adds a
 material's values to that set as the material enters the process: a store
 hit, an acquire (a chain walk's winner and a helper refresh alike) and every
-hand-out to a consumer. The set is process-wide, because another engine in the
+hand-out to a consumer, each time as the material of the credential it was
+resolved for. A value leaves the set only once every credential that holds it
+has refreshed past it (the per-credential bound above), so one credential's
+refresh never unscrubs a value another one still holds. The set is
+process-wide, because another engine in the
 same process may hold the same material, and bounded at 1,024 values, dropping
 the oldest: a long-lived process that keeps refreshing tokens drops the one
 replaced longest ago. It is as best-effort as the rest of this section, and
