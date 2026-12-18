@@ -219,6 +219,7 @@ func loadGolangciConfig(path, goVersion string, log logutils.Log, newLoader newL
 		// every relative path `../..`-shaped, and exclusion paths stop
 		// matching. The mode is always `cfg` here, so the base path is the
 		// config's directory, spelled as heph spells it.
+		// TestSymlinkedRootKeepsExclusionsAndWorkspacePaths fails without it.
 		dir, err := filepath.Abs(filepath.Dir(path))
 		if err != nil {
 			return nil, fmt.Errorf("golangci-lint config directory: %w", err)
