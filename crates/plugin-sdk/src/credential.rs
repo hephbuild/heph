@@ -140,7 +140,10 @@ struct GuestSource {
 struct HostCtx(DynSourceContext);
 
 // SAFETY: the handle is an owned `Box<dyn StableSourceContext + Send + Sync>`
-// on the host side; `dynptr!` does not carry the auto traits itself.
+// on the host side; `dynptr!` does not carry the auto traits itself. The
+// host's type behind it (`HostSourceContext` in
+// `crates/plugin-stabby/src/credential.rs`) is statically asserted `Send +
+// Sync` beside its definition, which this side of the seam cannot see.
 unsafe impl Send for HostCtx {}
 // SAFETY: as above.
 unsafe impl Sync for HostCtx {}
