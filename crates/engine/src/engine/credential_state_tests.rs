@@ -211,8 +211,8 @@ async fn state_root_carries_a_cachedir_tag() {
     std::fs::remove_dir(&tag).unwrap();
     state.write("meta", b"{}").unwrap();
 
-    // A temporary a crashed tag write left is swept by logout; the tag
-    // stays, and is no state.
+    // A temporary a crashed write left is swept by logout; the tag stays,
+    // and is no state.
     let stray = state.root().join(".heph-tmp-0123456789abcdef");
     std::fs::write(&stray, b"x").unwrap();
     let ct = StdCancellationToken::new();

@@ -846,10 +846,12 @@ async fn row_for(
                     .downcast_ref::<crate::engine::credential::ProbeTimedOut>()
                     .map_or_else(|| "—".to_string(), |t| t.source.clone()),
                 expires_at: None,
+                material: None,
                 login: Vec::new(),
                 needs_plugin: None,
                 reason: None,
                 sign_in: None,
+                sign_in_error: None,
             };
         }
     };

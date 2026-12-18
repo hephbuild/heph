@@ -1260,7 +1260,6 @@ impl SourceDecl {
                 credentials,
                 present,
                 hint,
-                detected: None,
             });
         }
 

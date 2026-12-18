@@ -34,9 +34,9 @@ use hplugin_stabby::abi::{
     CONTEXT_STATE_REMOVE, CONTEXT_STATE_WRITE, DynCredentialPresenter, DynCredentialSource,
     DynSourceContext, NamedPresenter, NamedSource, PRESENTER_ADMIT, PRESENTER_CHECK,
     PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
-    PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_LOGIN, SOURCE_PROBE,
-    SOURCE_SIGN_IN, SOURCE_SIGN_IN_STATUS, SOURCE_YIELDS, StableCredentialPresenter,
-    StableCredentialSource, StableSourceContextDyn as _,
+    PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_LOGIN, SOURCE_PROBE, SOURCE_SIGN_IN,
+    SOURCE_SIGN_IN_STATUS, SOURCE_YIELDS, StableCredentialPresenter, StableCredentialSource,
+    StableSourceContextDyn as _,
 };
 use hplugin_stabby::credential_wire::{self, ERR, OK, Reply};
 use hplugin_stabby::vtable::dynify;

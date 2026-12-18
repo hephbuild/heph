@@ -263,9 +263,6 @@ impl Engine {
     /// in itself. An error is the declaration's, raised at parse by
     /// [`check_declared_kinds`](Self::check_declared_kinds).
     pub fn sign_in_decl(&self, src: &SourceDecl) -> anyhow::Result<Option<SignInDecl>> {
-        if src.is_detect() {
-            return Ok(None);
-        }
         let Some(component) = src.component() else {
             return Ok(None);
         };
@@ -506,7 +503,6 @@ impl Engine {
             .then(|| Skip {
                 reason: "not signed in".to_owned(),
                 sign_in_repairs: true,
-                stops: false,
             }))
     }
 
