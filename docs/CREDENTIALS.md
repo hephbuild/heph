@@ -563,7 +563,10 @@ something else. Otherwise a refresh is that source's acquire: under the same
 key, the credentials the source needs folded in, so it reads and writes the
 store entry the first acquire did, and with the declaration's `ttl` for
 material that reports no expiry. Reading the cell never waits on another frame's fetch, so valid
-material is served while a fetch runs. The presenter the helper names renders
+material is served while a fetch runs. A refresh is a fetch, though: it takes
+the cell's fetch lock as a chain walk does, so one fetch of a credential runs
+in the process at a time, and a refresh that arrives while a walk is in flight
+waits for it and answers with what it stored. The presenter the helper names renders
 the answer and matches the request (the git host, the Docker registry)
 against the declaration; a socket refuses a helper naming any other
 presenter than the one the credential is presented through.
