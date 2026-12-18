@@ -614,6 +614,15 @@ impl ExecRunner for SessionRunner {
         false
     }
 
+    /// The agent is a process on this host, and runs the target as one.
+    async fn route_to_client(
+        &self,
+        _ctx: &RunnerCtx<'_>,
+        _endpoint: &crate::client::ClientEndpoint,
+    ) -> crate::client::ClientRoute {
+        crate::client::ClientRoute::Direct
+    }
+
     /// Kill every agent this runner started.
     ///
     /// The sessions are also behind `slots`, but teardown runs from `Drop` and

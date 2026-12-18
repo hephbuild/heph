@@ -21,6 +21,7 @@
 //! triples, and `OsStrExt` is how an `OsString` becomes bytes without a lossy
 //! round-trip through `String`.
 
+use crate::client::{ClientEndpoint, ClientRoute};
 use crate::{PrepareOutcome, SpecRewrite};
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -104,6 +105,102 @@ impl RunnerRequest {
             rewrite: read_rewrite(&mut r)?,
             tty: r.bool()?,
         })
+    }
+}
+
+/// One `route_to_client` on a plugin-exported runner: the runner's context,
+/// as [`RunnerRequest`] carries it, and the endpoint. The answer crosses as an
+/// encoded [`ClientRoute`] ([`encode_route`]/[`decode_route`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRequest {
+    pub addr: String,
+    pub fingerprint: String,
+    pub config_json: String,
+    pub endpoint: ClientEndpoint,
+}
+
+/// The endpoint kinds as they cross: a tag byte, then its fields. A tag the
+/// reader does not know is an error, which each side turns into
+/// [`ClientRoute::Unreachable`]: an endpoint or an answer one side cannot
+/// read never reads as reachable.
+const ENDPOINT_LOOPBACK: u8 = 1;
+const ENDPOINT_HELPER_SOCKET: u8 = 2;
+const ROUTE_UNREACHABLE: u8 = 0;
+const ROUTE_DIRECT: u8 = 1;
+
+impl RouteRequest {
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        put(&mut out, self.addr.as_bytes());
+        put(&mut out, self.fingerprint.as_bytes());
+        put(&mut out, self.config_json.as_bytes());
+        match &self.endpoint {
+            ClientEndpoint::Loopback(addr) => {
+                out.push(ENDPOINT_LOOPBACK);
+                put(&mut out, addr.to_string().as_bytes());
+            }
+            ClientEndpoint::HelperSocket { path, command } => {
+                out.push(ENDPOINT_HELPER_SOCKET);
+                put(&mut out, path.as_os_str().as_bytes());
+                put(&mut out, command.as_os_str().as_bytes());
+            }
+        }
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> anyhow::Result<Self> {
+        let mut r = Reader::new(buf);
+        let addr = r.string()?;
+        let fingerprint = r.string()?;
+        let config_json = r.string()?;
+        let endpoint = match r.take(1)?.first().copied() {
+            Some(ENDPOINT_LOOPBACK) => {
+                let s = r.string()?;
+                ClientEndpoint::Loopback(
+                    s.parse()
+                        .map_err(|e| anyhow::anyhow!("endpoint address {s:?}: {e}"))?,
+                )
+            }
+            Some(ENDPOINT_HELPER_SOCKET) => ClientEndpoint::HelperSocket {
+                path: r.path()?,
+                command: r.path()?,
+            },
+            other => anyhow::bail!("unknown client endpoint kind {other:?}"),
+        };
+        Ok(Self {
+            addr,
+            fingerprint,
+            config_json,
+            endpoint,
+        })
+    }
+}
+
+/// A [`ClientRoute`] as it crosses.
+#[must_use]
+pub fn encode_route(route: &ClientRoute) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    match route {
+        ClientRoute::Direct => out.push(ROUTE_DIRECT),
+        ClientRoute::Unreachable { reason } => {
+            out.push(ROUTE_UNREACHABLE);
+            put(&mut out, reason.as_bytes());
+        }
+    }
+    out
+}
+
+/// [`encode_route`]'s bytes back. An unknown tag is an error: the caller
+/// reads it as unreachable.
+pub fn decode_route(buf: &[u8]) -> anyhow::Result<ClientRoute> {
+    let mut r = Reader::new(buf);
+    match r.take(1)?.first().copied() {
+        Some(ROUTE_DIRECT) => Ok(ClientRoute::Direct),
+        Some(ROUTE_UNREACHABLE) => Ok(ClientRoute::Unreachable {
+            reason: r.string()?,
+        }),
+        other => anyhow::bail!("unknown client route kind {other:?}"),
     }
 }
 
@@ -436,6 +533,59 @@ mod tests {
             let err = RunnerReply::Err(error);
             assert_eq!(RunnerReply::decode(&err.encode()).expect("decode"), err);
         }
+    }
+
+    /// Both endpoint kinds and both answers cross intact; a non-UTF-8 socket
+    /// path included.
+    #[test]
+    fn a_route_question_and_answer_round_trip() {
+        use std::os::unix::ffi::OsStringExt as _;
+        for endpoint in [
+            ClientEndpoint::Loopback("127.0.0.1:41234".parse().expect("addr")),
+            ClientEndpoint::HelperSocket {
+                path: PathBuf::from(OsString::from_vec(b"/run/h\xffeph/c.sock".to_vec())),
+                command: PathBuf::from("/opt/heph/bin/heph"),
+            },
+        ] {
+            let req = RouteRequest {
+                addr: "//svc:runner".to_string(),
+                fingerprint: "oci:sha256:abc".to_string(),
+                config_json: r#"{"image":"x"}"#.to_string(),
+                endpoint,
+            };
+            assert_eq!(RouteRequest::decode(&req.encode()).expect("decode"), req);
+        }
+        for route in [
+            ClientRoute::Direct,
+            ClientRoute::unreachable(""),
+            ClientRoute::unreachable("the container has its own network"),
+        ] {
+            assert_eq!(decode_route(&encode_route(&route)).expect("decode"), route);
+        }
+    }
+
+    /// An endpoint kind or an answer the reader does not know is an error
+    /// (each side reads it as unreachable), and so is a truncated one: never
+    /// a default that reads as reachable.
+    #[test]
+    fn an_unknown_or_truncated_route_frame_is_refused() {
+        assert!(decode_route(&[7]).is_err(), "unknown answer");
+        assert!(decode_route(&[]).is_err(), "empty answer");
+        let unreachable = encode_route(&ClientRoute::unreachable("why"));
+        assert!(
+            decode_route(&unreachable[..unreachable.len() - 1]).is_err(),
+            "truncated reason"
+        );
+        let mut req = RouteRequest {
+            addr: "//r:r".to_string(),
+            fingerprint: String::new(),
+            config_json: String::new(),
+            endpoint: ClientEndpoint::Loopback("127.0.0.1:1".parse().expect("addr")),
+        }
+        .encode();
+        let tag = req.len() - (4 + "127.0.0.1:1".len()) - 1;
+        req[tag] = 9;
+        assert!(RouteRequest::decode(&req).is_err(), "unknown endpoint");
     }
 
     /// A truncated frame is an error, not a panic or a silently short value:

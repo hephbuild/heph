@@ -118,27 +118,34 @@ registration. The answer is a
 property of the code, not of `runner.json`, so it reaches no fingerprint,
 hashout or cache key.
 
-A runner implementation also answers whether it **isolates the network**
-(`ExecRunner::isolates_network`): whether `127.0.0.1` inside the target is
-this host's loopback or one of its own. It decides one warning: a credential
-served on a host-loopback listener (`docs/CREDENTIALS.md`, "Runners") to a run
-through a runner that says yes. It is a property of the implementation, not of
-the runner target: it is not in `runner.json`, so it is in no fingerprint and
-no hash, and a cdylib runner's answer is read once, at registration.
+A runner implementation also answers **how a process inside it reaches the
+client** (`ExecRunner::route_to_client`): given an endpoint heph serves on
+this host for a run's credentials — a listener on this host's loopback
+(`ClientEndpoint::Loopback`), or the helper socket a rendering handed the
+target (`ClientEndpoint::HelperSocket`: the socket's path and heph's binary,
+which the target runs to call back) — it answers `ClientRoute::Direct` (the
+process reaches it as it is) or `ClientRoute::Unreachable { reason }`. The
+engine asks before the command starts, once per endpoint, only for a run
+with such an endpoint and a runner, and refuses the run on the first
+unreachable answer (`docs/CREDENTIALS.md`, "Runners"). The question is asked
+at run time with the runner's `RunnerCtx` (its config included), so an
+answer may depend on the runner's environment; it reaches no fingerprint,
+hashout or cache key, and a refused run caches nothing. heph proxies
+nothing today: a later answer may name a route heph sets up, and an answer
+this heph does not know is taken as unreachable.
 
-| runner | isolates the network |
+| runner | answers |
 |---|---|
-| `local`, `wrap`, `session` (and so devenv's runner) | no |
-| `oci` (the container runner) | yes |
-| a runner that does not say | no |
+| `local`, `wrap`, `session` (and so devenv's runner) | direct |
+| `oci` (the container runner) | the helper socket: unreachable (neither the socket nor heph's binary is in the container). A loopback listener: direct only when `run_args` give the container the host's network (`--network=host`, `--net host`, …) *and* the daemon runs on this host — `docker info`'s `Name` is this host's name and its `SecurityOptions` have no `name=rootless`; otherwise unreachable, saying which. The daemon is asked once per docker binary for the plugin's life, and only for a host-network container; a failed query is unreachable and not remembered |
+| a runner that does not answer (the trait's default, a cdylib built before 0.26.0) | unreachable |
 
-The default is no because a runner that says nothing is most likely a host
-process like the builtins, and a wrong no costs only the warning: the tool
-still fails with its own error. A wrong yes would warn on every run through a
-runner that reaches the listener fine. The answer is per implementation, so
-an `oci` runner whose `run_args` give the container the host's network
-(`--network=host`, Linux) is warned about needlessly, and a `wrap` or
-`session` whose argv enters a container is not warned about.
+The default is unreachable because a run refused for want of a route says
+why, where a run let through to an endpoint it cannot reach fails later
+with only the tool's own words ("nothing listening", "no such file"). `wrap`
+and `session` answer direct because their argv is opaque to heph: one that
+enters a container is a known gap, and its tool still fails with its own
+error.
 
 `wrap` config:
 

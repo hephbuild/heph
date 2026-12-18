@@ -1204,17 +1204,26 @@ protocol is the presenter's. The host knows only that it is HTTP/1.1.
   a request's headers may take (and, to a presenter reading bodies, 10 more
   for the body); a request the presenter refuses holds one no longer than
   that, since no refresh runs for it.
-- **Runners.** A target whose runner isolates the network (a container) has
-  its own `127.0.0.1` and cannot reach the listener, as it cannot reach the
-  helper socket. A runner says whether it isolates the network
-  (`ExecRunner::isolates_network`, [docs/EXEC_RUNNERS.md](EXEC_RUNNERS.md#the-builtin-runners):
-  the container runner `oci` does; `local`, `wrap`, `session`, devenv's and a
-  runner that does not say do not), and heph warns when a listener is
-  presented to a run through one that does, naming the credential, the
-  address and the runner, followed by the presenter's remedy when it declares
-  one (`ListenerDecl.unreachable_hint`; `gcp.adc`'s names `adc = False`). When
-  the runner cannot be asked (its target fails to resolve), the warning is
-  given and says the runner *may* isolate the network.
+- **Runners.** A run's process has to reach each endpoint its credentials
+  are presented through on this host: a listener on its loopback, and the
+  helper socket when the rendering hands the target the helper (a shim, or
+  the helper's token in an env value, a file or a section entry; a helper
+  registered but never handed over needs no route). Before the command
+  starts, heph asks the target's runner, for each such endpoint, whether a
+  process inside it can reach it (`ExecRunner::route_to_client`,
+  [docs/EXEC_RUNNERS.md](EXEC_RUNNERS.md#the-builtin-runners)). A target
+  with no runner runs here and reaches them. When the runner says it has no
+  route, the run is **refused** before anything runs, and nothing is cached:
+  the error names the target, the credential, the presenter, the endpoint,
+  the runner and its reason, followed by the presenter's remedy when it
+  declares one (`ListenerDecl.unreachable_hint`; `gcp.adc`'s names
+  `adc = False`), and the failure record carries the same facts typed
+  (`client_unreachable`). Only the first endpoint without a route is named.
+  heph sets up no route itself (no proxy) today: a runner either reaches
+  the endpoint directly or the run is refused. A runner that does not
+  answer, a runner whose target fails to resolve, and an answer heph cannot
+  read are all taken as no route. The answer is the runner's at run time
+  and reaches no hash.
 
 | Presenter | What it serves |
 |---|---|

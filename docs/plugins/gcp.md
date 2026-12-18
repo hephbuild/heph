@@ -307,11 +307,12 @@ alone, the token file and the variable:
 
 Pass it when the consumer cannot use the token endpoint:
 
-- **It runs in a container.** A runner that isolates the network has its own
-  `127.0.0.1` and cannot reach the endpoint on the host's. Linux
-  `--network=host` shares the host's loopback; nothing else does. heph warns
-  when a listener is presented to a target whose runner isolates the network
-  (the `oci` container runner; not devenv's), and names `adc = False`.
+- **It runs in a container.** A container with a network of its own has its
+  own `127.0.0.1` and cannot reach the endpoint on the host's. Host
+  networking on a daemon that runs on this host (`--network=host` on Linux)
+  shares the host's loopback; nothing else does. heph refuses a run whose
+  runner says it cannot reach the listener (the `oci` container runner,
+  unless both hold; not devenv's), and names `adc = False`.
 - **Its client library predates `external_account_authorized_user`**
   (2023): Go's `golang.org/x/oauth2` before v0.13.0 refuses the document.
   The [table](#laptop-application-default-credentials) has the versions.
@@ -691,15 +692,19 @@ refuses a request whose `Host` is not `127.0.0.1:<port>`, so a web page that
 rebinds its own name to 127.0.0.1 is refused too. The port is closed when
 the run ends, is cancelled or times out.
 
-**Containers.** A target whose runner isolates its network cannot reach the
-host's `127.0.0.1`, so the listener does not work there, as a helper
-presentation does not. On Linux, a container sharing the host's network
-(`run_args = ["--network=host"]` on an `oci.runner`) reaches it; on macOS it
-does not, since Docker Desktop's host network is its VM's. heph warns when a
-listener is presented to a run whose runner isolates the network (`oci.runner`,
-with or without `--network=host`; not devenv's), and the warning names the
-remedy: present a container's credential with `token_env(adc = False)`,
-which serves nothing (see [`heph.gcp.token_env`](#hephgcptoken_env)).
+**Containers.** A target in a container with a network of its own cannot
+reach the host's `127.0.0.1`, so the listener does not work there, as a
+helper presentation does not. Before the command starts, heph asks the
+target's runner whether its process reaches the listener, and **refuses the
+run** when it says no, naming the credential, the address, the runner and
+its reason, then the remedy: present a container's credential with
+`token_env(adc = False)`, which serves nothing (see
+[`heph.gcp.token_env`](#hephgcptoken_env)). An `oci.runner` reaches it only
+when its `run_args` give the container the host's network
+(`run_args = ["--network=host"]`) and its Docker daemon runs on this host,
+rootful: a Linux host's own daemon, not Docker Desktop's (its host network
+is its VM's), nor a rootless one. devenv's runner, and a target with no
+runner, reach it. See [docs/EXEC_RUNNERS.md](../EXEC_RUNNERS.md#the-builtin-runners).
 
 ## Remote cache
 
@@ -919,13 +924,13 @@ command sees and how to read the warning when it still fails are in
      the credential was presented with `adc = False`, or not through
      `token_env` at all; `heph auth explain //auth:gcp`. A client that only
      knows the GCE metadata server, not ADC's file, is not supported.
-  2. Does the target run under a runner? heph warns, naming the credential,
-     the address and `adc = False`, when a listener is presented to a run
-     whose runner isolates the network (a container's). A container cannot
-     reach the host's `127.0.0.1`: present its credential with
+  2. Does the target run under a runner? A run whose runner says its
+     process cannot reach the listener (a container with a network of its
+     own) is refused before it starts, naming the credential, the address,
+     the runner's reason and `adc = False`: present its credential with
      `token_env(adc = False)`. A runner that enters a container through
-     `wrap` or `session` says it does not isolate the network, so heph does
-     not warn there.
+     `wrap` or `session` is opaque to heph, which lets the run through; the
+     client then finds nothing at the address.
   3. `HEPH_LOG=info,engine::engine::credential_listener=debug` on heph logs
      each request the listener answered
      (credential, method, path, status): none means the client never reached

@@ -433,10 +433,14 @@ pub trait StableRunner {
     /// constant per runner, like `supplies_environment`.
     extern "C" fn pins_presented_files(&self) -> bool;
 
-    /// Whether a target run through this runner has a network of its own —
-    /// `hexecrunner::registry::ExecRunner::isolates_network`. Sync and
-    /// constant per runner, read once at registration.
-    extern "C" fn isolates_network(&self) -> bool;
+    /// How a process inside a target run through this runner reaches an
+    /// endpoint heph serves on this host (since 0.26.0):
+    /// `hexecrunner::registry::ExecRunner::route_to_client`. `req` is an
+    /// encoded `hexecrunner::wire::RouteRequest`; the reply an encoded
+    /// `hexecrunner::client::ClientRoute` (`hexecrunner::wire::encode_route`).
+    /// Asked per run, at run time, so it may query the runner's environment;
+    /// a reply the host cannot read is taken as unreachable.
+    extern "C" fn route_to_client<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>>;
 
     /// Release anything held open. Called from the engine's teardown, because a
     /// runner reachable from a process-global never has its destructor run.

@@ -733,6 +733,52 @@ impl std::fmt::Display for AuthRequiredError {
 
 impl std::error::Error for AuthRequiredError {}
 
+/// A run refused before its command starts: a credential is presented
+/// through an endpoint on this host (a listener, the helper socket) that the
+/// run's process has to reach, and the run's runner says it cannot
+/// (`ExecRunner::route_to_client`). Nothing ran and nothing is cached.
+#[derive(Debug, Clone)]
+pub struct ClientUnreachable {
+    /// The target refused.
+    pub target: Addr,
+    /// The credential presented through the endpoint.
+    pub credential: Addr,
+    /// The presenter component that serves it.
+    pub component: String,
+    pub endpoint: hexecrunner::client::ClientEndpoint,
+    /// The runner target the run goes through.
+    pub runner: Addr,
+    /// The runner's reason.
+    pub reason: String,
+    /// The presenter's remedy, when it declared one.
+    pub hint: String,
+}
+
+impl std::fmt::Display for ClientUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            target,
+            credential,
+            component,
+            endpoint,
+            runner,
+            reason,
+            hint,
+        } = self;
+        write!(
+            f,
+            "{target} cannot run: credential {credential} is presented through `{component}` \
+             at {endpoint}, and the runner {runner} gives the command no route to it: {reason}"
+        )?;
+        if !hint.is_empty() {
+            write!(f, ". {hint}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ClientUnreachable {}
+
 /// How a credential command ended, when it did not succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandExit {
@@ -4322,6 +4368,10 @@ impl Engine {
                 run,
             )
         };
+        // With the socket's token for this credential and the component
+        // that answers it, so a rendering that hands the target the helper
+        // can be told apart from one that does not (`hands_helper`).
+        let mut helper_token: Option<(String, &str)> = None;
         let helper = match (&present.helper, responder) {
             (Some(_), Some(call)) => {
                 // A flight's refreshes are recorded on the flight (A4).
@@ -4338,7 +4388,7 @@ impl Engine {
                     live,
                     nested,
                 });
-                Some(HelperCall {
+                let call_helper = HelperCall {
                     command: helper_command()?,
                     args: vec![
                         AUTH_HELPER_SUBCOMMAND.to_string(),
@@ -4346,12 +4396,15 @@ impl Engine {
                         "--socket".to_string(),
                         socket.path().to_string_lossy().into_owned(),
                         "--token".to_string(),
-                        token,
+                        token.clone(),
                     ],
-                })
+                };
+                helper_token = Some((token, call.component));
+                Some(call_helper)
             }
             _ => None,
         };
+        let mut hands_the_helper = false;
         // A presenter that serves a listener gets one for this credential,
         // opened before it renders, since its rendering names the address.
         // Like the socket, it answers from the run's live hold, for the
@@ -4428,6 +4481,10 @@ impl Engine {
             let presenter = self.presenter(component)?;
             let res = self.presenters.reservations();
             let rendered = presenter.render(res, &req)?;
+            hands_the_helper = hands_the_helper
+                || helper_token
+                    .as_ref()
+                    .is_some_and(|(token, _)| hands_helper(&rendered, token));
             if let Some(dummies) = &dummies {
                 let mut q = presenter.qualify(res, &req, &rendered, dummies, env_snapshot);
                 snapshot_env.append(&mut q.env);
@@ -4493,6 +4550,13 @@ impl Engine {
             if !out.sections.is_empty() {
                 sections.push((component.to_string(), out.sections));
             }
+        }
+        if hands_the_helper && let (Some((_, component)), Some(call)) = (&helper_token, &helper) {
+            slot.teardown.helper_uses.push(HelperUse {
+                credential: addr.clone(),
+                component: (*component).to_string(),
+                command: call.command.clone(),
+            });
         }
 
         let mount = CredentialMount {
@@ -4748,6 +4812,53 @@ impl CredentialLock {
 /// the runner happened to have. So the helper resolves nothing: it asks the
 /// host, which answers from the material it presented and refreshes only from
 /// the *index of the winning source*.
+/// A credential whose rendering hands the target the helper: the run's
+/// process calls back into the helper socket, by running `command`.
+#[derive(Debug)]
+struct HelperUse {
+    credential: Addr,
+    /// The presenter that answers it on the socket.
+    component: String,
+    command: PathBuf,
+}
+
+/// One endpoint on this host a run's process has to reach, and what it
+/// serves ([`CredentialTeardown::client_endpoints`]).
+#[derive(Debug)]
+pub(crate) struct ClientNeed<'a> {
+    pub(crate) credential: &'a Addr,
+    pub(crate) component: &'a str,
+    pub(crate) endpoint: hexecrunner::client::ClientEndpoint,
+    /// The presenter's remedy for a consumer that cannot reach it; empty
+    /// when it declared none.
+    pub(crate) hint: &'a str,
+}
+
+/// Whether `rendered` hands the target the helper registered on the socket
+/// under `token`: a shim (which calls the helper), or the token in an
+/// environment value, a file's bytes or a merged section's entry. Every
+/// rendering that names the helper's argv (`${helper:args}`) carries the
+/// token; one that registers a helper and never names it (an AWS web
+/// identity, which calls nothing back) does not, and its run needs no route
+/// to the socket.
+fn hands_helper(rendered: &hplugin::credential::Rendered, token: &str) -> bool {
+    if token.is_empty() {
+        return !rendered.shims.is_empty();
+    }
+    let needle = token.as_bytes();
+    !rendered.shims.is_empty()
+        || rendered.env.values().any(|v| v.contains(token))
+        || rendered
+            .files
+            .values()
+            .any(|b| b.windows(needle.len()).any(|w| w == needle))
+        || rendered
+            .sections
+            .iter()
+            .flat_map(|s| &s.entries)
+            .any(|(_, v)| v.contains(token))
+}
+
 pub(crate) struct HelperSlot<'a> {
     /// Who the presentation is for, which a refresh through the socket
     /// answers to.
@@ -4871,6 +4982,12 @@ pub struct CredentialTeardown {
     /// One per credential presented through a presenter's listener: empty,
     /// and so unallocated, for a run that has none. Closed with the socket.
     listeners: Vec<crate::engine::credential_listener::CredentialListener>,
+    /// One per credential whose rendering hands the target the helper
+    /// (`hands_helper`): what the run's runner is asked to reach. A helper
+    /// registered on the socket but named nowhere the target reads (an AWS
+    /// web identity) is not here. Empty, and so unallocated, for a run with
+    /// none.
+    helper_uses: Vec<HelperUse>,
     files: Option<Arc<RunFiles>>,
     /// The run's live holds, one per credential (R-D2), built on first use:
     /// empty, and so unallocated, for a run that needs none (R-I14).
@@ -4962,6 +5079,7 @@ impl CredentialTeardown {
             dirs: Vec::new(),
             socket: None,
             listeners: Vec::new(),
+            helper_uses: Vec::new(),
             files: None,
             live: Vec::new(),
             refresher: None,
@@ -4974,6 +5092,7 @@ impl CredentialTeardown {
             dirs: vec![dir],
             socket: None,
             listeners: Vec::new(),
+            helper_uses: Vec::new(),
             files: None,
             live: Vec::new(),
             refresher: None,
@@ -5187,11 +5306,35 @@ impl CredentialTeardown {
         Ok(handle)
     }
 
-    /// Each listener the run holds.
-    pub(crate) fn listeners(
-        &self,
-    ) -> impl Iterator<Item = &crate::engine::credential_listener::CredentialListener> {
-        self.listeners.iter()
+    /// Every endpoint on this host a process in the run has to reach: each
+    /// listener, and the helper socket once per credential whose rendering
+    /// hands the target the helper. With the credential and the presenter
+    /// component each serves, and the presenter's remedy (empty for the
+    /// helper, which declares none).
+    pub(crate) fn client_endpoints(&self) -> Vec<ClientNeed<'_>> {
+        let mut out = Vec::with_capacity(self.listeners.len() + self.helper_uses.len());
+        for l in &self.listeners {
+            out.push(ClientNeed {
+                credential: l.credential(),
+                component: l.component(),
+                endpoint: hexecrunner::client::ClientEndpoint::Loopback(l.local()),
+                hint: l.unreachable_hint(),
+            });
+        }
+        if let Some(socket) = &self.socket {
+            for u in &self.helper_uses {
+                out.push(ClientNeed {
+                    credential: &u.credential,
+                    component: &u.component,
+                    endpoint: hexecrunner::client::ClientEndpoint::HelperSocket {
+                        path: socket.path().to_path_buf(),
+                        command: u.command.clone(),
+                    },
+                    hint: "",
+                });
+            }
+        }
+        out
     }
 
     /// Claim a fresh, uniquely-named private directory under `root`, owned by
@@ -8350,6 +8493,94 @@ mod tests {
         assert!(host_env("HEPH_TEST_EMPTY_CRED").is_none());
         // SAFETY: as above.
         unsafe { std::env::remove_var("HEPH_TEST_EMPTY_CRED") };
+    }
+
+    /// A rendering hands the target the helper when it writes a shim, or
+    /// carries the socket token anywhere the target reads it; one that
+    /// registered a helper and names it nowhere (an AWS web identity) does
+    /// not, nor does a near miss of the token.
+    #[test]
+    fn a_rendering_hands_the_helper_only_when_it_carries_the_token() {
+        use hplugin::credential::{ConfigSection, Rendered};
+        const TOKEN: &str = "tok-0123456789abcdef";
+        let args = format!("auth-helper p --socket /s --token {TOKEN}");
+        let cases: Vec<(&str, Rendered, bool)> = vec![
+            ("nothing", Rendered::default(), false),
+            (
+                "a web identity: a file, no token",
+                Rendered {
+                    files: [("token".to_string(), b"eyJ.material".to_vec())].into(),
+                    env: [(
+                        "AWS_ROLE_ARN".to_string(),
+                        "arn:aws:iam::1:role/r".to_string(),
+                    )]
+                    .into(),
+                    ..Rendered::default()
+                },
+                false,
+            ),
+            (
+                "a shim",
+                Rendered {
+                    shims: vec!["docker-credential-heph".to_string()],
+                    ..Rendered::default()
+                },
+                true,
+            ),
+            (
+                "an env value",
+                Rendered {
+                    env: [("HELPER".to_string(), args.clone())].into(),
+                    ..Rendered::default()
+                },
+                true,
+            ),
+            (
+                "a kubeconfig's exec args",
+                Rendered {
+                    files: [(
+                        "kubeconfig".to_string(),
+                        format!("users:\n- user:\n    exec:\n      args: [{args}]\n").into_bytes(),
+                    )]
+                    .into(),
+                    ..Rendered::default()
+                },
+                true,
+            ),
+            (
+                "a section entry",
+                Rendered {
+                    sections: vec![ConfigSection {
+                        claims: vec![],
+                        entries: vec![("credential_process".to_string(), args.clone())],
+                    }],
+                    ..Rendered::default()
+                },
+                true,
+            ),
+            (
+                "a near miss of the token",
+                Rendered {
+                    env: [("HELPER".to_string(), "tok-0123456789abcde".to_string())].into(),
+                    ..Rendered::default()
+                },
+                false,
+            ),
+            (
+                "the token as a section's key only",
+                Rendered {
+                    sections: vec![ConfigSection {
+                        claims: vec![TOKEN.to_string()],
+                        entries: vec![(TOKEN.to_string(), "x".to_string())],
+                    }],
+                    ..Rendered::default()
+                },
+                false,
+            ),
+        ];
+        for (what, rendered, want) in cases {
+            assert_eq!(hands_helper(&rendered, TOKEN), want, "{what}");
+        }
     }
 }
 

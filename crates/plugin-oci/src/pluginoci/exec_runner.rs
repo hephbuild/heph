@@ -48,6 +48,7 @@ use anyhow::Context as _;
 use futures::future::Either;
 use hcore::hasync::Cancellable;
 use hexecrunner::SpecRewrite;
+use hexecrunner::client::{ClientEndpoint, ClientRoute};
 use hexecrunner::registry::{ExecRunner, RunnerCtx};
 use hplugin::error::CancelledError;
 use serde::Deserialize;
@@ -155,6 +156,127 @@ pub struct OciRunner {
     /// waiter that is cancelled just stops waiting, and nothing blocks a
     /// worker thread while the start pulls its image.
     starting: tokio::sync::Mutex<()>,
+    /// What each `docker` binary's daemon said of itself, for
+    /// [`ExecRunner::route_to_client`]: asked once per binary per process,
+    /// and only once it answered (a failure is asked again next time).
+    daemons: Mutex<HashMap<String, Daemon>>,
+}
+
+/// What a daemon says of itself in `docker info`, for whether a container
+/// on the host network shares this host's loopback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Daemon {
+    /// The daemon's host name (`Name`): this host's when the daemon runs
+    /// here, the VM's (`docker-desktop`, `orbstack`, `colima`) when not.
+    name: String,
+    /// A rootless daemon's host network is its own network namespace.
+    rootless: bool,
+}
+
+/// Read `docker info --format '{{json .}}'`: `Name`, required, and whether
+/// `SecurityOptions` holds `name=rootless`.
+fn parse_daemon_info(out: &[u8]) -> Result<Daemon, String> {
+    let info: serde_json::Value =
+        serde_json::from_slice(out).map_err(|e| format!("`docker info` is not JSON: {e}"))?;
+    let name = info
+        .get("Name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "`docker info` names no daemon host (`Name`)".to_string())?
+        .to_string();
+    let rootless = info
+        .get("SecurityOptions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|opts| {
+            opts.iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|o| o.split(',').any(|kv| kv == "name=rootless"))
+        });
+    Ok(Daemon { name, rootless })
+}
+
+/// This host's name, as a daemon running here reports it (`uname -n`).
+fn this_host_name() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whether `run_args` give the container the host's network: a `--network`
+/// or `--net` whose value is `host`, `=`-joined or as the next argument. The
+/// last one given decides, as docker reads a repeated flag. Other flags'
+/// values are not modelled, so an argument that only looks like one (the
+/// value of a `-e`) is read as one.
+fn run_args_share_host_network(run_args: &[String]) -> bool {
+    let mut host = false;
+    let mut args = run_args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "--network" | "--net" => args.next().map(String::as_str),
+            other => other
+                .strip_prefix("--network=")
+                .or_else(|| other.strip_prefix("--net=")),
+        };
+        if let Some(value) = value {
+            host = value == "host";
+        }
+    }
+    host
+}
+
+/// How a target in a container started with `run_args` reaches `endpoint`
+/// on this host, named `this_host`; `daemon` asks the daemon about itself,
+/// and is called only when the answer turns on it (a loopback listener, a
+/// host-network container).
+///
+/// - The helper socket: never. Neither the socket nor heph's binary is
+///   mounted into the container.
+/// - A loopback listener: only when the container has the host's network
+///   and the daemon runs on this host, rootful. A daemon in a VM gives a
+///   host-network container the VM's loopback; a rootless one, its own
+///   namespace's. A daemon that cannot be asked is taken not to.
+fn route_for(
+    endpoint: &ClientEndpoint,
+    run_args: &[String],
+    this_host: &str,
+    daemon: impl FnOnce() -> Result<Daemon, String>,
+) -> ClientRoute {
+    match endpoint {
+        ClientEndpoint::Loopback(_) => {}
+        ClientEndpoint::HelperSocket { .. } => {
+            return ClientRoute::unreachable(
+                "the container mounts neither the credential helper socket nor heph's binary, \
+                 so the command cannot call the helper",
+            );
+        }
+        _ => {
+            return ClientRoute::unreachable(
+                "the oci runner does not know how a container reaches this endpoint",
+            );
+        }
+    }
+    if !run_args_share_host_network(run_args) {
+        return ClientRoute::unreachable(
+            "the container has a network of its own, whose 127.0.0.1 is not this host's (its \
+             `run_args` do not give it `--network=host`)",
+        );
+    }
+    match daemon() {
+        Err(e) => ClientRoute::unreachable(format!(
+            "the container has the host network, but its daemon could not say where it runs: {e}"
+        )),
+        Ok(d) if d.name != this_host => ClientRoute::unreachable(format!(
+            "the container has the host network, but its daemon runs on `{}`, not on this host \
+             (`{this_host}`): a daemon in a VM gives it the VM's loopback",
+            d.name
+        )),
+        Ok(d) if d.rootless => ClientRoute::unreachable(
+            "the container has the host network, but its daemon is rootless: its host network \
+             is the daemon's own namespace, not this host's",
+        ),
+        Ok(_) => ClientRoute::Direct,
+    }
 }
 
 impl Default for OciRunner {
@@ -169,6 +291,7 @@ impl OciRunner {
         Self {
             live: Mutex::new(HashMap::new()),
             starting: tokio::sync::Mutex::new(()),
+            daemons: Mutex::new(HashMap::new()),
         }
     }
 
@@ -178,6 +301,31 @@ impl OciRunner {
             .lock()
             .map_err(|_poisoned| anyhow::anyhow!("oci runner container table poisoned"))?;
         Ok(live.get(key).map(|c| (c.id.clone(), c.path.clone())))
+    }
+
+    /// What the daemon `docker` reaches says of itself (`docker info`),
+    /// cached per binary once it answered.
+    fn daemon(&self, docker: &str) -> Result<Daemon, String> {
+        if let Ok(known) = self.daemons.lock()
+            && let Some(d) = known.get(docker)
+        {
+            return Ok(d.clone());
+        }
+        let out = std::process::Command::new(docker)
+            .args(["info", "--format", "{{json .}}"])
+            .output()
+            .map_err(|e| format!("run `{docker} info`: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`{docker} info` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let d = parse_daemon_info(&out.stdout)?;
+        if let Ok(mut known) = self.daemons.lock() {
+            known.insert(docker.to_string(), d.clone());
+        }
+        Ok(d)
     }
 
     /// The container for this environment, starting one if needed.
@@ -463,12 +611,26 @@ impl ExecRunner for OciRunner {
         false
     }
 
-    /// The container has its own `127.0.0.1`, unless its `run_args` give it
-    /// the host's network (`--network=host` on Linux). The answer is per
-    /// runner, not per config, so a container that does share the host's
-    /// network is warned about needlessly; one that does not is the default.
-    fn isolates_network(&self) -> bool {
-        true
+    /// A loopback listener only when the container shares this host's
+    /// network: its `run_args` give it the host's (`--network=host`) and its
+    /// daemon runs on this host, not in a VM (Docker Desktop, OrbStack,
+    /// Colima), whose host network is the VM's. Never the helper socket:
+    /// neither it nor heph's binary is mounted into the container. The
+    /// daemon is asked only for a host-network config, once per `docker`
+    /// binary (see [`route_for`]).
+    async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
+        let cfg = match OciConfig::deserialize(ctx.config) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return ClientRoute::unreachable(format!(
+                    "its oci runner config could not be read: {e}"
+                ));
+            }
+        };
+        let this_host = this_host_name();
+        route_for(endpoint, &cfg.run_args, &this_host, || {
+            self.daemon(&cfg.docker)
+        })
     }
 
     async fn prepare(
@@ -522,11 +684,140 @@ mod tests {
         serde_json::from_value(json).expect("parse")
     }
 
-    /// A container has a network of its own, so a credential listener on
-    /// the host's loopback is warned about for a run through it.
+    /// The reading of `run_args` behind a host-network container, against
+    /// the near misses.
     #[test]
-    fn the_container_runner_isolates_the_network() {
-        assert!(OciRunner::new().isolates_network());
+    fn run_args_share_the_host_network_only_when_they_say_host() {
+        let cases: &[(&[&str], bool)] = &[
+            (&[], false),
+            (&["--network=host"], true),
+            (&["--network", "host"], true),
+            (&["--net=host"], true),
+            (&["--net", "host"], true),
+            (&["--user", "1000", "--network=host", "-v", "/a:/a"], true),
+            // Not `host`: a network of the container's own.
+            (&["--network=bridge"], false),
+            (&["--network=none"], false),
+            (&["--network=container:db"], false),
+            (&["--network=hostnet"], false),
+            (&["--network=HOST"], false),
+            (&["--network="], false),
+            (&["--networks=host"], false),
+            (&["--network-alias=host"], false),
+            (&["-v", "host"], false),
+            // A dangling flag says nothing.
+            (&["--network"], false),
+            // The last one decides.
+            (&["--network=host", "--network=bridge"], false),
+            (&["--network=bridge", "--net", "host"], true),
+        ];
+        for (args, want) in cases {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            assert_eq!(run_args_share_host_network(&args), *want, "{args:?}");
+        }
+    }
+
+    /// `docker info`'s answer, read: the daemon's name, and rootless only
+    /// from a `name=rootless` security option; anything else refused.
+    #[test]
+    fn the_daemon_info_is_read_strictly() {
+        let ok = |json: &str| parse_daemon_info(json.as_bytes());
+        assert_eq!(
+            ok(r#"{"Name":"box","SecurityOptions":["name=seccomp,profile=builtin"]}"#),
+            Ok(Daemon {
+                name: "box".into(),
+                rootless: false
+            })
+        );
+        assert_eq!(
+            ok(
+                r#"{"Name":"box","SecurityOptions":["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]}"#
+            ),
+            Ok(Daemon {
+                name: "box".into(),
+                rootless: true
+            })
+        );
+        assert_eq!(
+            ok(r#"{"Name":"box"}"#).map(|d| d.rootless),
+            Ok(false),
+            "no options: rootful"
+        );
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"Name":""}"#,
+            r#"{"Name":7}"#,
+            r#"{"Name":"box","SecurityOptions":["name=rootlessness"]}"#,
+        ] {
+            let got = ok(bad);
+            if bad.contains("rootlessness") {
+                assert_eq!(got.map(|d| d.rootless), Ok(false), "a near miss: {bad}");
+            } else {
+                assert!(got.is_err(), "{bad:?} is refused: {got:?}");
+            }
+        }
+    }
+
+    /// The decision, over `run_args` and what the daemon says: a loopback
+    /// listener is reached directly only by a host-network container on a
+    /// rootful daemon on this host; the helper socket never is; and the
+    /// daemon is asked only when the answer turns on it.
+    #[test]
+    fn a_container_reaches_this_host_only_on_its_own_hosts_network() {
+        let listener = ClientEndpoint::Loopback(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+        let socket = ClientEndpoint::HelperSocket {
+            path: PathBuf::from("/run/heph/c.sock"),
+            command: PathBuf::from("/usr/bin/heph"),
+        };
+        let host = vec!["--network=host".to_string()];
+        let bridge: Vec<String> = vec![];
+        let here = || {
+            Ok(Daemon {
+                name: "box".into(),
+                rootless: false,
+            })
+        };
+        let unreachable = |route: ClientRoute, says: &str| match route {
+            ClientRoute::Unreachable { reason } => {
+                assert!(reason.contains(says), "{says:?} in {reason}");
+            }
+            other => panic!("unreachable, saying {says:?}: {other:?}"),
+        };
+        let never = || -> Result<Daemon, String> { panic!("the daemon is not asked") };
+
+        assert_eq!(
+            route_for(&listener, &host, "box", here),
+            ClientRoute::Direct
+        );
+        unreachable(
+            route_for(&listener, &bridge, "box", never),
+            "a network of its own",
+        );
+        unreachable(route_for(&socket, &host, "box", never), "helper socket");
+        unreachable(
+            route_for(&listener, &host, "box", || {
+                Ok(Daemon {
+                    name: "docker-desktop".into(),
+                    rootless: false,
+                })
+            }),
+            "runs on `docker-desktop`",
+        );
+        unreachable(
+            route_for(&listener, &host, "box", || {
+                Ok(Daemon {
+                    name: "box".into(),
+                    rootless: true,
+                })
+            }),
+            "rootless",
+        );
+        unreachable(
+            route_for(&listener, &host, "box", || Err("no daemon".into())),
+            "no daemon",
+        );
     }
 
     /// The end of the whole chain: what the target inside the container is
