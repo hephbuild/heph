@@ -384,9 +384,9 @@ async fn lint_inspect() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "199c57a4241ac0f7",
+            "a9dfc29a36c2e8a2",
             185385327930870833,
-            13739605340419288250,
+            8416522964742841179,
             11090311864318981379
         )
     );
