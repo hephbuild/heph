@@ -3945,6 +3945,26 @@ impl CredentialTeardown {
         }
     }
 
+    /// [`Self::none`], for `tests/teardown_alloc.rs`: the one test that
+    /// counts allocations needs its own binary and global allocator.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn none_for_tests() -> Self {
+        Self::none()
+    }
+
+    /// [`Self::arm`], for `tests/teardown_alloc.rs`.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn arm_for_tests(
+        &mut self,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        timing: crate::engine::credential_refresh::Timing,
+    ) {
+        self.arm(rs, consumer, timing);
+    }
+
     /// Whether a refresh-ahead task was armed for the run.
     pub fn is_armed(&self) -> bool {
         self.refresher.is_some()

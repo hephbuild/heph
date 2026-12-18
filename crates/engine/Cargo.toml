@@ -120,6 +120,9 @@ xattr = "1"
 tempfile = "3.27"
 
 [dev-dependencies]
+# `test-support` for the integration tests under `tests/`, so `cargo test -p
+# engine` builds them with it whatever else is selected.
+engine = { path = ".", features = ["test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
 tempfile = "3"
 # The paused clock (`start_paused`, `time::advance`), for tests only.
