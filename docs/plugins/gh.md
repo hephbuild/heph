@@ -3,8 +3,8 @@
 The `gh` plugin carries what heph knows about GitHub. For credentials: the
 `gh.git` presenter (git's credential helper), the sources `heph.gh.cli_token`,
 `heph.gh.job_token` and `heph.gh.actions_id_token`, the presentations
-`heph.gh.present` and `heph.gh.git`, the `github_actions` CI detector (for
-`when = "ci:github_actions"`) and the `gh.actions` identity-token provider
+`heph.gh.present` and `heph.gh.git`, the `gh.actions` CI detector (for
+`when = "ci:gh.actions"`) and the `gh.actions` identity-token provider
 (for `heph.auth.oidc("gh.actions")`). It also ships release-asset fetching
 ([docs/GH_RELEASES.md](../GH_RELEASES.md)) and Actions reporting
 ([docs/GHA_REPORTING.md](../GHA_REPORTING.md)). The credential model is in
@@ -14,7 +14,7 @@ The `gh` plugin carries what heph knows about GitHub. For credentials: the
 
 The plugin ships as its own cdylib, `heph-gh-plugin`. A workspace that calls
 `heph.gh.*`, writes `heph.auth.oidc("gh.actions")` or `when =
-"ci:github_actions"`, or presents through a `helper` naming `"gh.git"`, adds its
+"ci:gh.actions"`, or presents through a `helper` naming `"gh.git"`, adds its
 manifest to `plugins:` in `.hephconfig`:
 
 ```yaml
@@ -33,7 +33,7 @@ its manifest instead of `url:`.
 documentation.
 
 Without it, a BUILD file calling `heph.gh.*` is refused at evaluation, a
-`ci:github_actions` or `oidc("gh.actions")` naming no registered detector
+`ci:gh.actions` or `oidc("gh.actions")` naming no registered detector
 or provider is refused (see [The chain](../CREDENTIALS.md#the-chain) and
 [Vendor functions](../CREDENTIALS.md#vendor-functions)), and a consumer of a
 credential presenting through `gh.git` is refused before anything is acquired
@@ -150,10 +150,12 @@ id-token: write }`; the other cloud plugins take its token as a subject token
 ([`heph.aws.web_identity`](aws.md#hephawsprocess-and-hephawsweb_identity),
 [`heph.gcp.workload_identity`](gcp.md#hephgcpworkload_identity)).
 
-### The `github_actions` CI detector
+### The `gh.actions` CI detector
 
-The plugin registers the CI detector `github_actions`: `GITHUB_ACTIONS=true`.
-`when = "ci:github_actions"` asks only it, and plain `when = "ci"` holds when it
+The plugin registers the CI detector `gh.actions`: `GITHUB_ACTIONS=true`. Like
+every plugin component it is named `<plugin>.<local>`; the bare `actions` (or
+the old `github_actions`) names no detector and is refused at evaluation.
+`when = "ci:gh.actions"` asks only it, and plain `when = "ci"` holds when it
 matches (see `when` under [The chain](../CREDENTIALS.md#the-chain)).
 
 ### The `gh.actions` identity-token provider
@@ -191,12 +193,12 @@ presenters were named, this was the `"git"` dialect; a helper now names
 
 ### One credential: `gh auth token` on a laptop, `GITHUB_TOKEN` on Actions
 
-<!-- tested (the pieces, not this chain): crates/plugin-gh/src/credential.rs::function_tests::{job_token_is_a_bearer_over_github_token_inside_actions, cli_token_runs_gh_auth_token_from_the_tool, present_is_gh_token_plus_the_git_helper}; crates/e2e/tests/credential.rs::{gh_cli_token_has_no_expiry_and_stays_off_disk, ci_github_actions_asks_the_gh_plugins_detector} -->
+<!-- tested (the pieces, not this chain): crates/plugin-gh/src/credential.rs::function_tests::{job_token_is_a_bearer_over_github_token_inside_actions, cli_token_runs_gh_auth_token_from_the_tool, present_is_gh_token_plus_the_git_helper}; crates/e2e/tests/credential.rs::{gh_cli_token_has_no_expiry_and_stays_off_disk, ci_gh_actions_asks_the_gh_plugins_detector} -->
 ```python
 # //auth/BUILD
 GITHUB = [
     # GitHub Actions: the job's token. The workflow exports it (below).
-    heph.gh.job_token(when = "ci:github_actions"),
+    heph.gh.job_token(when = "ci:gh.actions"),
     # Laptop: whatever `gh auth login` stored.
     heph.gh.cli_token(tools = "//tools:gh"),
 ]
@@ -221,7 +223,7 @@ target(
 ```
 
 Both sources yield `bearer`, which `heph.gh.present` takes. `job_token`
-applies under `env:GITHUB_ACTIONS` by default; `when = "ci:github_actions"`
+applies under `env:GITHUB_ACTIONS` by default; `when = "ci:gh.actions"`
 asks the plugin's detector instead (`GITHUB_ACTIONS=true`), and either works.
 
 Signing in on a laptop:
@@ -251,7 +253,7 @@ The job token reaches only the repository the workflow runs in. For another
 private repository, store a token that can read it (a fine-grained personal
 access token, or a GitHub App's) as a secret, export it under another name,
 and put a source for it first: `heph.auth.env(["ORG_TOKEN"], kind = "bearer",
-when = "ci:github_actions")`.
+when = "ci:gh.actions")`.
 
 ### Private repositories over HTTPS: `git clone` and `go mod download`
 
@@ -456,8 +458,8 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   (`cli_token`) and `http($ACTIONS_ID_TOKEN_REQUEST_URL&audience=…)`
   (`actions_id_token`, and `oidc("gh.actions")`, which is it).
 - Why a source was skipped, as `explain` prints it:
-  - `` not running in github_actions: `GITHUB_ACTIONS` is not "true" ``: a
-    `when = "ci:github_actions"` source off Actions. `GITHUB_ACTIONS unset`
+  - `` not running in gh.actions: `GITHUB_ACTIONS` is not "true" ``: a
+    `when = "ci:gh.actions"` source off Actions. `GITHUB_ACTIONS unset`
     is the same for the default `when = "env:GITHUB_ACTIONS"`.
   - `GITHUB_TOKEN unset`, on Actions: the workflow does not export it. Add
     `GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}` to the job's or step's `env:`.
@@ -473,11 +475,11 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   `.hephconfig`. See `heph inspect functions`
   ```
 
-  A `when = "ci:github_actions"` or `heph.auth.oidc("gh.actions")`
+  A `when = "ci:gh.actions"` or `heph.auth.oidc("gh.actions")`
   without it is refused too, on a laptop as in CI:
 
   ```
-  `when = "ci:github_actions"`: no registered CI detector `github_actions` (registered: none);
+  `when = "ci:gh.actions"`: no registered CI detector `gh.actions` (registered: none);
   a plugin registers one, and `heph tool plugins` lists the configured plugins
   ```
   ```
@@ -486,7 +488,7 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic; `heph tool
   plugins` lists the configured plugins
   ```
-  <!-- tested: crates/e2e/tests/credential.rs::{ci_github_actions_without_the_gh_plugin_is_refused_at_parse, a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it} -->
+  <!-- tested: crates/e2e/tests/credential.rs::{ci_gh_actions_without_the_gh_plugin_is_refused_at_parse, a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it} -->
 
 - `credential //auth:github needs a sign-in (exec(gh from //tools:gh))`:
   `gh` holds no login for the host. Run `heph auth login //auth:github`.

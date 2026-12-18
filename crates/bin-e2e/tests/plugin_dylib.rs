@@ -604,12 +604,13 @@ heph.gh.release_asset(
 
 /// G8 across the seam: the gh cdylib's credential declaration, decoded when it
 /// loads, registers the identity-token provider `gh.actions` and the CI
-/// detector `github_actions` in the host. In-process tests hand the host the
-/// declaration directly, so only here does it cross the ABI.
+/// detector `gh.actions` (the plugin declares the local name, the host names
+/// it) in the host. In-process tests hand the host the declaration directly,
+/// so only here does it cross the ABI.
 ///
 /// `heph auth explain --json` walks a chain naming both, without acquiring:
 /// `heph.auth.oidc("gh.actions")` evaluates to gh's Actions token request
-/// (skipped, since no token endpoint is set), and the `ci:github_actions`
+/// (skipped, since no token endpoint is set), and the `ci:gh.actions`
 /// source below it applies in a job and is skipped outside one, by the
 /// detector's own rule. A provider gh does not declare is refused at
 /// evaluation, naming `gh.actions` among the providers there are.
@@ -623,7 +624,7 @@ fn shipped_gh_cdylib_registers_its_identity_token_provider_and_ci_detector() {
        sources = [
            heph.auth.oidc("gh.actions", audience = "x",
                           present = {"env": {"T": "${id_token}"}}),
-           heph.auth.env(["HEPH_BIN_E2E_GH_CI"], when = "ci:github_actions"),
+           heph.auth.env(["HEPH_BIN_E2E_GH_CI"], when = "ci:gh.actions"),
        ],
        present = {"env": {"T": "${heph_bin_e2e_gh_ci}"}})
 "#,
@@ -685,7 +686,7 @@ fn shipped_gh_cdylib_registers_its_identity_token_provider_and_ci_detector() {
     assert!(
         field(&off[1], "skipped")
             .as_str()
-            .is_some_and(|r| r.contains("not running in github_actions")),
+            .is_some_and(|r| r.contains("not running in gh.actions")),
         "the detector's rule: {off:?}"
     );
 

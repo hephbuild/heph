@@ -116,7 +116,7 @@ use them in a real setup:
 | `gcp` | `heph-gcp-plugin` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
 | `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
-| `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `github_actions` CI detector and the `gh.actions` identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
+| `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
 
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
 `plugins:`").
@@ -323,7 +323,7 @@ heph.auth.exec(["aws", "configure", "export-credentials", "--format", "process"]
   `PATH`. (`runner = "local"` is this host, not a runner, and is allowed.)
 
 `when` is a **fixed vocabulary** evaluated by heph, deliberately not an expression
-language: `ci`, `ci:<name>`, `interactive`, `env:NAME`, `os:linux`,
+language: `ci`, `ci:<plugin>.<name>`, `interactive`, `env:NAME`, `os:linux`,
 `os:darwin`. The moment it becomes a language, BUILD files start containing
 credential-selection programs that nobody can audit.
 
@@ -331,16 +331,17 @@ Which CI system a job runs in is not the core's to know:
 
 - **`ci`** holds when the conventional `CI` variable is set, non-empty and not
   `false` (in any case), or when any registered CI detector matches.
-- **`ci:<name>`** asks only the CI detector named `<name>`. A plugin registers
-  its detectors (`CiDetector`: a name, a variable, and optionally the value it
-  must hold, compared case-insensitively). The `gh` plugin registers
-  `github_actions`: `GITHUB_ACTIONS=true`.
+- **`ci:<plugin>.<name>`** asks only that CI detector. A plugin registers
+  its detectors (`CiDetector`: a local name, a variable, and optionally the
+  value it must hold, compared case-insensitively), and each is named as
+  every plugin component is: `<plugin>.<name>`, or `<plugin>` for an empty
+  local name. The `gh` plugin registers `gh.actions`: `GITHUB_ACTIONS=true`.
 - **A `ci:<name>` no plugin registers is refused** when a target naming the
   credential is parsed, before anything is probed, so a typo or a missing
   plugin entry shows on a laptop rather than as a silent fall-through in CI:
 
   ```
-  `when = "ci:github_actions"`: no registered CI detector `github_actions` (registered: none);
+  `when = "ci:gh.actions"`: no registered CI detector `gh.actions` (registered: none);
   a plugin registers one, and `heph tool plugins` lists the configured plugins
   ```
 
@@ -1228,7 +1229,7 @@ entry. Everything else does, and the entry is the plugin's cdylib manifest
 | `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("auth.generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, `azure_workload`, an `env`/`files` presentation | nothing (builtin `auth`) |
 | `heph.<plugin>.<fn>(...)` | `<plugin>` |
 | a `helper` naming `"<plugin>"` or `"<plugin>.<local>"` | `<plugin>` |
-| `when = "ci:<name>"` | the plugin that registers the CI detector `<name>` |
+| `when = "ci:<plugin>.<name>"` | `<plugin>` |
 | `heph.auth.oidc("<plugin>.<name>")` | `<plugin>` |
 
 The table under "Plugins" says which plugin provides what, and each plugin's

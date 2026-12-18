@@ -288,7 +288,7 @@ ghcr = target(
     driver  = "auth.credential",
     sources = [
         # GitHub Actions: the job's token. The workflow exports it (below).
-        heph.gh.job_token(when = "ci:github_actions"),
+        heph.gh.job_token(when = "ci:gh.actions"),
         # Laptop: the developer's gh login.
         heph.gh.cli_token(tools = "//tools:gh"),
     ],

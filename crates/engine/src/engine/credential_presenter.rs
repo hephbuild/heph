@@ -624,9 +624,10 @@ mod tests {
     }
 
     /// G8: a plugin with no presenter declares CI detectors and
-    /// identity-token providers; a detector two plugins declare is refused
-    /// whichever registers first, naming both plugins, and the refused one
-    /// leaves the registry as it was.
+    /// identity-token providers. Each detector is `<plugin>.<local>`, so two
+    /// plugins' same local name register side by side in either order; a
+    /// plugin declaring one name twice is refused and leaves the registry as
+    /// it was.
     #[test]
     fn a_plugin_declares_ci_detectors_without_a_presenter() {
         let a = PluginCredentialDecl {
@@ -640,24 +641,35 @@ mod tests {
         for (first, second) in [(("a", &a), ("b", &b)), (("b", &b), ("a", &a))] {
             let mut reg = PresenterRegistry::default();
             register_plugin(&mut reg, first.0, first.1).expect("the first registers");
+            register_plugin(&mut reg, second.0, second.1).expect("the second registers");
             assert_eq!(
                 reg.reservations()
                     .ci_detectors()
                     .iter()
-                    .map(|d| d.env.as_str())
+                    .map(|d| (d.name.as_str(), d.env.as_str()))
                     .collect::<Vec<_>>(),
-                [first.1.ci_detectors[0].env.as_str()],
+                [("a.ci_x", "X_CI"), ("b.ci_x", "OTHER_CI")],
+                "{} first",
+                first.0
             );
-            let before = reg.reservations().clone();
-            let err =
-                register_plugin(&mut reg, second.0, second.1).expect_err("the second is refused");
-            let msg = format!("{err:#}");
-            for want in ["plugin `a`", "plugin `b`", "`ci_x`"] {
-                assert!(msg.contains(want), "{} first: {want} in {msg}", first.0);
-            }
-            assert_eq!(reg.reservations(), &before, "{} first: unchanged", first.0);
             assert!(reg.components().is_empty());
         }
+        let twice = PluginCredentialDecl {
+            ci_detectors: vec![
+                CiDetector::new("ci_x", "X_CI"),
+                CiDetector::new("ci_x", "OTHER_CI"),
+            ],
+            ..PluginCredentialDecl::default()
+        };
+        let mut reg = PresenterRegistry::default();
+        register_plugin(&mut reg, "a", &a).expect("a registers");
+        let before = reg.reservations().clone();
+        let err = register_plugin(&mut reg, "c", &twice).expect_err("twice is refused");
+        assert!(
+            format!("{err:#}").contains("`c.ci_x`, which plugin `c` already declares"),
+            "{err:#}"
+        );
+        assert_eq!(reg.reservations(), &before, "unchanged");
 
         // The providers ride along for the function registry, presenters or
         // not; detectors join the reservations beside a presenter's.

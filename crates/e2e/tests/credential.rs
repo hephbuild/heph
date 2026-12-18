@@ -1523,11 +1523,12 @@ async fn presented_under(when: &str) -> anyhow::Result<String> {
     Ok(common::artifact_string(&*ws.run("//app:a").await?))
 }
 
-/// G8: `ci:github_actions` asks the detector the `gh` plugin registers,
+/// G8: `ci:gh.actions` asks the detector the `gh` plugin registers,
 /// `GITHUB_ACTIONS=true` (ASCII case folded); anything else falls through
-/// to the next source.
+/// to the next source. The detector is named as every plugin component is,
+/// so the bare local name is no detector, and its refusal lists `gh.actions`.
 #[tokio::test]
-async fn ci_github_actions_asks_the_gh_plugins_detector() -> anyhow::Result<()> {
+async fn ci_gh_actions_asks_the_gh_plugins_detector() -> anyhow::Result<()> {
     let _ci = CI_JOB.lock().await;
     let _fallback = EnvVar::set("HEPH_E2E_CI_FALLBACK", "fallback");
     // The conventional variable plays no part in `ci:<name>`.
@@ -1544,26 +1545,35 @@ async fn ci_github_actions_asks_the_gh_plugins_detector() -> anyhow::Result<()> 
             None => EnvVar::unset("GITHUB_ACTIONS"),
         };
         assert_eq!(
-            presented_under("ci:github_actions").await?,
+            presented_under("ci:gh.actions").await?,
             want,
             "GITHUB_ACTIONS={value:?}"
         );
     }
+    for old in ["ci:github_actions", "ci:actions"] {
+        let msg = format!(
+            "{:#}",
+            expect_err(presented_under(old).await, "a local or old detector name")
+        );
+        let name = old.trim_start_matches("ci:");
+        let want = format!("no registered CI detector `{name}` (registered: gh.actions)");
+        assert!(msg.contains(&want), "{want:?} missing from: {msg}");
+    }
     Ok(())
 }
 
-/// G8: with no plugin registering it, `ci:github_actions` is refused when a
+/// G8: with no plugin registering it, `ci:gh.actions` is refused when a
 /// consumer's def resolves the credential, before anything is probed, naming
 /// the detectors there are and where the plugins are listed — not skipped
 /// quietly in CI.
 #[tokio::test]
-async fn ci_github_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow::Result<()> {
+async fn ci_gh_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow::Result<()> {
     let _fallback = EnvVar::set("HEPH_E2E_CI_UNREGISTERED", "x");
     let ws = workspace_without_gh()?;
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_CI_UNREGISTERED"], when = "ci:github_actions"),
+       sources = [heph.auth.env(["HEPH_E2E_CI_UNREGISTERED"], when = "ci:gh.actions"),
                   heph.auth.env(["HEPH_E2E_CI_UNREGISTERED"])],
        present = {"env": {"T": "${heph_e2e_ci_unregistered}"}})"#,
     );
@@ -1583,7 +1593,7 @@ async fn ci_github_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow
     );
     let msg = format!("{err:#}");
     for want in [
-        "no registered CI detector `github_actions` (registered: none)",
+        "no registered CI detector `gh.actions` (registered: none)",
         "`heph tool plugins`",
     ] {
         assert!(msg.contains(want), "{want:?} missing from: {msg}");

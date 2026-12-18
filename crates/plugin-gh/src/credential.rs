@@ -12,7 +12,7 @@
 //! tool (`cli_token`), the job's environment (`job_token`), or one HTTP
 //! request to the Actions OIDC endpoint (`actions_id_token`, I11, I16).
 //! The plugin registers GitHub Actions as a CI detector and as an
-//! identity-token provider (G8), so `when = "ci:github_actions"` and
+//! identity-token provider (G8), so `when = "ci:gh.actions"` and
 //! `heph.auth.oidc("gh.actions", …)` (which calls `actions_id_token`)
 //! work with this plugin configured, and nowhere else.
 //!
@@ -48,8 +48,8 @@ pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
 }
 
 /// What the gh plugin declares as a whole (G8): GitHub Actions sets
-/// `GITHUB_ACTIONS=true` in every job, so `when = "ci:github_actions"`
-/// detects it, and `heph.auth.oidc("gh.actions")` (the plugin's provider
+/// `GITHUB_ACTIONS=true` in every job, so `when = "ci:gh.actions"` (the
+/// detector [`ACTIONS_NAME`], named as every component is) detects it, and `heph.auth.oidc("gh.actions")` (the plugin's provider
 /// [`ACTIONS_PROVIDER`], named as every component is) is `actions_id_token`.
 pub fn credential_decl() -> PluginCredentialDecl {
     PluginCredentialDecl {
@@ -340,10 +340,10 @@ impl CredentialPresenter for Git {
 /// default `when` names.
 pub const ACTIONS_ENV: &str = "GITHUB_ACTIONS";
 
-/// The name GitHub Actions is registered under as a CI detector
-/// (`when = "ci:github_actions"`), G8. Its identity-token provider is
-/// [`ACTIONS_PROVIDER`].
-pub const ACTIONS_NAME: &str = "github_actions";
+/// GitHub Actions' local name as a CI detector, G8: named as every plugin
+/// component is, so `when = "ci:gh.actions"`. Its identity-token provider,
+/// [`ACTIONS_PROVIDER`], has the same local name.
+pub const ACTIONS_NAME: &str = "actions";
 
 /// The function minting the Actions identity token.
 pub const ACTIONS_ID_TOKEN_FN: &str = "actions_id_token";
@@ -625,18 +625,21 @@ mod function_tests {
         )
     }
 
-    /// G8: the plugin's declaration registers `github_actions` as a CI
-    /// detector (`GITHUB_ACTIONS=true`) and `gh.actions` as an identity-token
-    /// provider, and
-    /// the provider's function is one this plugin exports, so the host's
-    /// registry takes it.
+    /// G8: the plugin's declaration registers `gh.actions` as a CI detector
+    /// (`GITHUB_ACTIONS=true`) and as an identity-token provider, both named
+    /// as every component is, and the provider's function is one this plugin
+    /// exports, so the host's registries take them.
     #[test]
-    fn github_actions_is_registered_as_a_ci_detector_and_an_id_token_provider() {
+    fn gh_actions_is_registered_as_a_ci_detector_and_an_id_token_provider() {
         let decl = credential_decl();
         assert_eq!(
             decl.ci_detectors,
-            [CiDetector::new("github_actions", "GITHUB_ACTIONS").value("true")]
+            [CiDetector::new("actions", "GITHUB_ACTIONS").value("true")]
         );
+        let mut res = hplugin::credential::Reservations::default();
+        res.add_plugin("gh", &decl).expect("the detector registers");
+        let names: Vec<&str> = res.ci_detectors().iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["gh.actions"]);
         assert_eq!(
             decl.id_token_providers,
             [IdTokenProvider::new("actions", "actions_id_token")]

@@ -460,8 +460,9 @@ pub fn helper_union<'a>(
 /// whichever registered first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCredentialDecl {
-    /// The CI systems the plugin recognizes, each the `<name>` of a source's
-    /// `when = "ci:<name>"`: each name once across every registered plugin.
+    /// The CI systems the plugin recognizes, each named by a source's `when =
+    /// "ci:<plugin>.<name>"` (or `ci:<plugin>`, for an empty name), the way
+    /// every plugin component is named: each name once.
     #[serde(default)]
     pub ci_detectors: Vec<CiDetector>,
     /// The identity-token providers the plugin's functions mint for, each
@@ -484,7 +485,10 @@ impl PluginCredentialDecl {
 /// sets on every job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiDetector {
-    /// The name `when = "ci:<name>"` uses.
+    /// As a plugin declares it, the local name: `when =
+    /// "ci:<plugin>.<name>"` (`ci:<plugin>` when empty). As the host's
+    /// registry ([`Reservations::ci_detectors`]) lists it, that whole
+    /// `<plugin>.<name>`.
     pub name: String,
     /// The variable the system sets.
     pub env: String,
@@ -829,7 +833,7 @@ pub struct Reservations {
     kinds: Vec<source::MaterialKindDecl>,
     /// Kind name → the component that declared it.
     kind_owners: BTreeMap<String, String>,
-    /// Every CI detector, sorted by name.
+    /// Every CI detector, named `<plugin>.<local>`, sorted by name.
     ci_detectors: Vec<CiDetector>,
     /// CI detector name → the plugin that declared it.
     ci_detector_owners: BTreeMap<String, String>,
@@ -930,30 +934,38 @@ impl Reservations {
         Ok(())
     }
 
-    /// Add what `plugin` declares as a whole. A CI detector another plugin
-    /// declares, or this one twice, is refused. Callers add to a copy and
-    /// keep it only on success: an error leaves this half-added.
+    /// Add what `plugin` declares as a whole. Each CI detector is registered
+    /// under [`component_name`](crate::function::component_name)`(plugin,
+    /// local)`, the way every plugin component is named, so `when =
+    /// "ci:<plugin>.<local>"`. A local name breaking
+    /// [`NAME_RULE`](crate::function::NAME_RULE), a detector with no
+    /// variable, and one name registered twice are refused. Callers add to a
+    /// copy and keep it only on success: an error leaves this half-added.
     pub fn add_plugin(&mut self, plugin: &str, decl: &PluginCredentialDecl) -> anyhow::Result<()> {
+        use crate::function::{NAME_RULE, component_name, is_valid_name_segment};
         for d in &decl.ci_detectors {
-            if d.name.is_empty() || d.name.contains(':') || d.env.is_empty() {
+            if !d.name.is_empty() && !is_valid_name_segment(&d.name) {
                 anyhow::bail!(
-                    "plugin `{plugin}` declares the CI detector {:?} on {:?}: a detector needs a \
-                     name without `:` and a variable",
-                    d.name,
-                    d.env
-                );
-            }
-            if let Some(owner) = self.ci_detector_owners.get(&d.name) {
-                anyhow::bail!(
-                    "plugin `{plugin}` declares the CI detector `{}`, which plugin `{owner}` \
-                     already declares",
+                    "plugin `{plugin}` declares a CI detector with local name {:?}; a local name \
+                     must match `{NAME_RULE}` (or be empty, to be reachable as `ci:{plugin}`)",
                     d.name
                 );
             }
+            let name = component_name(plugin, &d.name);
+            if d.env.is_empty() {
+                anyhow::bail!("plugin `{plugin}` declares the CI detector `{name}` on no variable");
+            }
+            if let Some(owner) = self.ci_detector_owners.get(&name) {
+                anyhow::bail!(
+                    "plugin `{plugin}` declares the CI detector `{name}`, which plugin `{owner}` \
+                     already declares"
+                );
+            }
             self.ci_detector_owners
-                .insert(d.name.clone(), plugin.to_string());
-            let at = self.ci_detectors.partition_point(|c| c.name < d.name);
-            self.ci_detectors.insert(at, d.clone());
+                .insert(name.clone(), plugin.to_string());
+            let at = self.ci_detectors.partition_point(|c| c.name < name);
+            self.ci_detectors
+                .insert(at, CiDetector { name, ..d.clone() });
         }
         Ok(())
     }
@@ -963,7 +975,8 @@ impl Reservations {
         &self.kinds
     }
 
-    /// Every registered CI detector, sorted by name.
+    /// Every registered CI detector, sorted by name, each [`CiDetector::name`]
+    /// the `<plugin>.<local>` that `when = "ci:<name>"` spells.
     pub fn ci_detectors(&self) -> &[CiDetector] {
         &self.ci_detectors
     }
@@ -1754,46 +1767,61 @@ mod tests {
         Ok(r)
     }
 
-    /// G8: a CI detector has one owning plugin, a name `when = "ci:<name>"`
-    /// can spell, and a variable; the registered ones are listed by name. A
-    /// plugin declares them with no presenter.
+    /// G8: a CI detector is named as every plugin component is,
+    /// `<plugin>.<local>` (`<plugin>` for no local name), so two plugins'
+    /// same local name are two detectors; one plugin naming one twice, a
+    /// local name off the naming rule and a detector on no variable are
+    /// refused. The registered ones are listed by that name. A plugin
+    /// declares them with no presenter.
     #[test]
-    fn a_ci_detector_has_one_owner_and_a_usable_name() {
-        let a = detecting(vec![CiDetector::new("zeta_ci", "ZETA").value("true")]);
-        let e = err_text(plugins(&[
-            ("a", &a),
-            ("b", &detecting(vec![CiDetector::new("zeta_ci", "OTHER")])),
-        ]));
-        assert!(
-            e.contains(
-                "plugin `b` declares the CI detector `zeta_ci`, which plugin `a` already declares"
-            ),
-            "{e}"
-        );
-        let twice = detecting(vec![
-            CiDetector::new("zeta_ci", "ZETA"),
-            CiDetector::new("zeta_ci", "ZETA"),
-        ]);
-        let e = err_text(plugins(&[("a", &twice)]));
-        assert!(e.contains("which plugin `a` already declares"), "{e}");
-        for bad in [
-            CiDetector::new("", "X"),
-            CiDetector::new("a:b", "X"),
-            CiDetector::new("a_ci", ""),
-        ] {
-            let e = err_text(plugins(&[("x", &detecting(vec![bad.clone()]))]));
-            assert!(
-                e.contains("needs a name without `:` and a variable"),
-                "{bad:?}: {e}"
-            );
-        }
+    fn a_ci_detector_is_named_plugin_dot_local() {
+        let a = detecting(vec![CiDetector::new("zeta", "ZETA").value("true")]);
         let r = plugins(&[
             ("a", &a),
-            ("b", &detecting(vec![CiDetector::new("alpha_ci", "ALPHA")])),
+            ("b", &detecting(vec![CiDetector::new("zeta", "OTHER")])),
+            ("c", &detecting(vec![CiDetector::new("", "C_CI")])),
+            ("d", &detecting(vec![CiDetector::new("d", "D_CI")])),
         ])
-        .expect("disjoint");
-        let names: Vec<&str> = r.ci_detectors().iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["alpha_ci", "zeta_ci"]);
+        .expect("one name each");
+        let names: Vec<(&str, &str)> = r
+            .ci_detectors()
+            .iter()
+            .map(|d| (d.name.as_str(), d.env.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("a.zeta", "ZETA"),
+                ("b.zeta", "OTHER"),
+                ("c", "C_CI"),
+                ("d", "D_CI")
+            ]
+        );
+        assert_eq!(r.ci_detectors()[0].value.as_deref(), Some("true"));
+
+        for twice in [
+            vec![
+                CiDetector::new("zeta", "ZETA"),
+                CiDetector::new("zeta", "Z"),
+            ],
+            // No local name and the plugin's own are one name.
+            vec![CiDetector::new("", "ZETA"), CiDetector::new("a", "Z")],
+        ] {
+            let e = err_text(plugins(&[("a", &detecting(twice))]));
+            assert!(e.contains("which plugin `a` already declares"), "{e}");
+        }
+        for (bad, want) in [
+            (CiDetector::new("a:b", "X"), "local name \"a:b\""),
+            (CiDetector::new("a.b", "X"), "local name \"a.b\""),
+            (CiDetector::new("GitHub", "X"), "local name \"GitHub\""),
+            (
+                CiDetector::new("a_ci", ""),
+                "the CI detector `x.a_ci` on no variable",
+            ),
+        ] {
+            let e = err_text(plugins(&[("x", &detecting(vec![bad.clone()]))]));
+            assert!(e.contains(want), "{bad:?}: {e}");
+        }
     }
 
     /// G8: a detector with a value matches it with ASCII case folded; one
