@@ -883,8 +883,18 @@ only once the material has earned the right to outlive the process. An unbounded
 producer credential works for the whole run; what it does not do is leave a
 `0600` secret behind that only `heph auth logout` would collect.
 
-An entry nothing asks for again — its declaration changed, so its key did —
-would otherwise stay until `heph auth logout`. The store cannot tell which
+**Every entry is written under a key some later run reads.** A key is derived
+from the declarations alone, along the chain the credential was reached by,
+and a credential a source names is presented to that source's command under
+the chain it was first fetched with, so it is fetched once and filed once.
+The same declarations therefore ask, on the next run, for every key this one
+wrote. (An earlier `heph` re-fetched it when presenting it, under a chain that
+already held its own key: its source ran twice, and the second entry was never
+read again.)
+
+An entry nothing asks for again — its declaration changed, so its key did, or
+an earlier `heph` filed it as such a second fetch — would otherwise stay until
+`heph auth logout`. The store cannot tell which
 keys a workspace can still produce (a key is a digest, and an entry records no
 parents), so it sweeps what no process could be *served* instead. The first
 time an engine reaches the disk tier, it starts a sweep off the build that

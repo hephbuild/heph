@@ -1948,6 +1948,128 @@ target(name = "a", driver = "auth.credential",
     Ok(())
 }
 
+/// Every store entry, as `(addr, key)`, sorted.
+fn store_entries(ws: &Workspace) -> anyhow::Result<Vec<(String, String)>> {
+    let store = ws.engine.home.join("auth");
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&store)
+        .with_context(|| format!("list the credential store {}", store.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("parse store entry {}", path.display()))?;
+        let addr = v
+            .pointer("/addr")
+            .and_then(serde_json::Value::as_str)
+            .with_context(|| format!("store entry {} names no addr", path.display()))?;
+        let key = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("a store entry named by its key")?;
+        entries.push((addr.to_string(), key.to_string()));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+/// Every store entry is written under a key some later run reads: a second
+/// fetch of a source's credential along another chain (the chain that already
+/// holds that credential's own key, as presenting it to the source's command
+/// once did) would file an entry no later run asks for, holding live material
+/// until it lapsed. Across every way a credential is reached — named by a
+/// consumer, by a source's `credentials` (two of them, the second keyed under
+/// the first), and through a delegation — one run files one entry per
+/// credential, and each entry is read again: removed and the run repeated
+/// from the disk tier, exactly that credential's source runs again and files
+/// it under the same key, and nothing else is written.
+#[tokio::test]
+async fn every_store_entry_is_one_a_later_run_reads() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let dir = ws.dir.path();
+    let counters = [
+        ("//auth:b0", dir.join("b0-runs")),
+        ("//auth:b", dir.join("b-runs")),
+        ("//auth:a", dir.join("a-runs")),
+    ];
+    let [(_, c0), (_, c1), (_, ca)] = &counters;
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{b0}{b}
+target(name = "a", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "echo x >> {ca}; printf '{{\"token\":\"a-with-%s-%s\"}}' \"$B0\" \"$B\""],
+           fields = {{"token": "token"}},
+           credentials = ["//auth:b0", "//auth:b"])],
+       ttl = "10m",
+       present = {{"env": {{"A": "${{token}}"}}}})
+target(name = "d", driver = "auth.credential", sources = ["//auth:a"],
+       present = {{"env": {{"D": "${{token}}"}}}})
+"#,
+            b0 = counting_credential("b0", c0, "zero", "B0"),
+            b = counting_credential("b", c1, "one", "B"),
+            ca = ca.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:a", "//auth:d"],
+       run = ["printf '%s/%s' \"$A\" \"$D\" > o.txt"])"#,
+    );
+    let runs = || -> anyhow::Result<Vec<usize>> {
+        counters
+            .iter()
+            .map(|(_, c)| Ok(std::fs::read_to_string(c)?.lines().count()))
+            .collect()
+    };
+
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:x").await?),
+        "a-with-zero-one/a-with-zero-one"
+    );
+    let entries = store_entries(&ws)?;
+    let mut addrs: Vec<&str> = entries.iter().map(|(a, _)| a.as_str()).collect();
+    addrs.sort_unstable();
+    assert_eq!(
+        addrs,
+        ["//auth:a", "//auth:b", "//auth:b0", "//auth:d"],
+        "one entry per credential, and no second one for a source's credential: {entries:?}"
+    );
+    assert_eq!(runs()?, [1, 1, 1], "each source runs once");
+
+    for (i, (addr, key)) in entries.iter().enumerate() {
+        std::fs::remove_file(ws.engine.home.join("auth").join(format!("{key}.json")))
+            .with_context(|| format!("remove {addr}'s entry"))?;
+        // What the next `heph` sees: nothing in the process tier.
+        ws.engine.forget_credentials();
+        let before = runs()?;
+        ws.run("//app:x").await?;
+        assert_eq!(
+            store_entries(&ws)?,
+            entries,
+            "removing {addr}'s entry {key}: a later run asks for that key and files it again, \
+             and writes nothing else"
+        );
+        let ran: Vec<usize> = runs()?
+            .iter()
+            .zip(&before)
+            .map(|(after, before)| after - before)
+            .collect();
+        // A delegation (`d`) runs no source of its own: its entry is filed
+        // from `a`'s, which is still on disk.
+        let expected: Vec<usize> = counters
+            .iter()
+            .map(|(c, _)| usize::from(c == addr))
+            .collect();
+        assert_eq!(ran, expected, "round {i}: only {addr}'s source runs again");
+    }
+    Ok(())
+}
+
 /// One acquisition serves every **concurrent** consumer. This is a
 /// single-flighting property, not a memoization one — running the consumers one
 /// after another would prove only that the second read a cache the first filled,
