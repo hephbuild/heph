@@ -45,6 +45,8 @@ pub(crate) struct Executed {
     /// its outputs, their host paths) carries it on its slot, so its box
     /// leaves out the tail the user already saw.
     pub streamed: bool,
+    /// The identity of each credential the run held.
+    pub credentials: Vec<crate::engine::credential::HeldIdentity>,
 }
 
 impl Engine {
@@ -137,6 +139,9 @@ impl Engine {
         } = self
             .admit_with_credentials(&rs, addr, &driver, def, resolved_credentials)
             .await?;
+        // What a producer's credential is derived from: the identities this
+        // run holds, not what a cell holds once it ends.
+        let held_identities = credentials.identities();
 
         // This target resolves again: its last failure no longer describes it.
         // Under the execute lock, before the sandbox exists, so a failure of
@@ -538,6 +543,7 @@ impl Engine {
                 execute_guard,
                 live_log,
                 streamed,
+                credentials: held_identities,
             },
         )
     }
@@ -1117,9 +1123,12 @@ impl Engine {
     ///
     /// **Material that lapsed while the run waited** (expired, or inside its
     /// skew margin) is acquired again with everything handed back first:
-    /// re-acquiring while holding it is the deadlock above. Bounded —
-    /// material whose lifetime is shorter than the wait fails the run naming
-    /// the credential instead of looping.
+    /// re-acquiring while holding it is the deadlock above. Only when
+    /// acquiring again can help, and bounded: material already lapsed when
+    /// its source handed it back, or handed back again with the expiry that
+    /// just lapsed, fails the run at once naming the source; material the
+    /// wait outlives fails it after a few rounds with what was measured
+    /// (`CredentialLapsed`, `credential_lapse.rs`).
     async fn admit_with_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1128,81 +1137,62 @@ impl Engine {
         def: &LinkedTargetDef,
         resolved: Vec<crate::engine::ResolvedCredential>,
     ) -> anyhow::Result<Admitted> {
-        /// Acquisitions before a run whose material keeps lapsing fails.
-        const MAX_CREDENTIAL_ROUNDS: usize = 3;
         let elapsed_ms = |since: std::time::Instant| {
             u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
         };
-        let mut resolved = resolved;
-        let mut round = 0;
-        loop {
-            round += 1;
-            hcore::hmemoizer::set_phase("execute:credential_acquire");
-            let credentials = self
-                .acquire_credentials(rs, addr, resolved)
-                .await
-                .stage(Boundary::Credentials, addr)?;
+        let admitted = self
+            .acquire_usable(rs, addr, resolved, move || async move {
+                // One run of this target at a time, in any process: its
+                // sandbox is per addr. After deps and credentials (holding it
+                // across a build could deadlock with a forced rebuild of that
+                // build). Returned to the caller, which holds it until the
+                // outputs are cached. See `ResultLock::lock_execute`.
+                hcore::hmemoizer::set_phase("execute:execute_lock");
+                let execute_guard = self
+                    .acquire_with_notice(
+                        rs,
+                        addr,
+                        None,
+                        self.result_lock().lock_execute(addr, rs.ctoken()),
+                    )
+                    .await?;
 
-            // One run of this target at a time, in any process: its sandbox
-            // is per addr. After deps and credentials (holding it across a
-            // build could deadlock with a forced rebuild of that build).
-            // Returned to the caller, which holds it until the outputs are
-            // cached. See `ResultLock::lock_execute`.
-            hcore::hmemoizer::set_phase("execute:execute_lock");
-            let execute_guard = self
-                .acquire_with_notice(
-                    rs,
-                    addr,
-                    None,
-                    self.result_lock().lock_execute(addr, rs.ctoken()),
-                )
-                .await?;
-
-            // Admission AFTER dep resolution so nothing is reserved while
-            // waiting for deps — prevents the classic diamond deadlock where
-            // mid-nodes hold capacity while waiting for a leaf that also needs
-            // some.
-            hcore::hmemoizer::set_phase("execute:semaphore_acquire");
-            let admit_started = std::time::Instant::now();
-            let mut reservation = self
-                .admit(rs, addr, &def.target.demand, driver.managed)
-                .await?;
-            // On `ExecuteStart`, so a wait under the notice threshold (which
-            // announces nothing) is still answerable from the stream.
-            let queued_ms = elapsed_ms(admit_started);
-            // The sandbox slot outlives the run: it rides in the sandbox's
-            // teardown into its removal. Split off before anything reads the
-            // grant, so it is never part of the allotment or `reserved`.
-            let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
-
-            let Some(lapsed) = credentials.lapsed(std::time::SystemTime::now()) else {
-                return Ok(Admitted {
-                    credentials,
-                    execute_guard,
+                // Admission AFTER dep resolution so nothing is reserved while
+                // waiting for deps — prevents the classic diamond deadlock
+                // where mid-nodes hold capacity while waiting for a leaf that
+                // also needs some.
+                hcore::hmemoizer::set_phase("execute:semaphore_acquire");
+                let admit_started = std::time::Instant::now();
+                let mut reservation = self
+                    .admit(rs, addr, &def.target.demand, driver.managed)
+                    .await?;
+                // On `ExecuteStart`, so a wait under the notice threshold
+                // (which announces nothing) is still answerable from the
+                // stream.
+                let queued_ms = elapsed_ms(admit_started);
+                // The sandbox slot outlives the run: it rides in the
+                // sandbox's teardown into its removal. Split off before
+                // anything reads the grant, so it is never part of the
+                // allotment or `reserved`.
+                let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
+                anyhow::Ok(Slots {
                     reservation,
                     sandbox_slot,
+                    execute_guard,
                     queued_ms,
-                });
-            };
-            if round >= MAX_CREDENTIAL_ROUNDS {
-                anyhow::bail!(
-                    "credential {lapsed} expired while {addr} waited to start, {round} times in a \
-                     row: its material lives shorter than the wait for a sandbox and cpu. Give it \
-                     a longer lifetime (`ttl`, or what its source reports), or build fewer \
-                     targets at once"
-                );
-            }
-            tracing::debug!(
-                addr = %addr,
-                credential = %lapsed,
-                round,
-                "credential material lapsed while the run waited to start; acquiring it again"
-            );
-            drop(reservation);
-            drop(sandbox_slot);
-            drop(execute_guard);
-            resolved = credentials.into_resolved();
-        }
+                })
+            })
+            .await?;
+        // No stage over a lapse: a producer's run is named by the frame its
+        // consumer's acquisition adds over this failure.
+        let (credentials, slots) = admitted.map_err(|e| anyhow::Error::new(*e))?;
+        Ok(Admitted {
+            credentials,
+            execute_guard: slots.execute_guard,
+            reservation: slots.reservation,
+            sandbox_slot: slots.sandbox_slot,
+            queued_ms: slots.queued_ms,
+        })
     }
 
     /// Own the teardown of the sandbox `dir` just claimed as `generation`,
@@ -1418,6 +1408,16 @@ struct Admitted {
     /// makes no sandbox.
     sandbox_slot: Option<crate::engine::resource_pool::Reservation>,
     /// How long admission took, the wait for a sandbox slot included.
+    queued_ms: u64,
+}
+
+/// What [`Engine::admit_with_credentials`] takes after the material: given
+/// back in this field order when the material lapsed while it waited (the
+/// grant, the sandbox slot, then the execute lock).
+struct Slots {
+    reservation: crate::engine::resource_pool::Reservation,
+    sandbox_slot: Option<crate::engine::resource_pool::Reservation>,
+    execute_guard: crate::engine::result_lock::ExecuteGuard,
     queued_ms: u64,
 }
 

@@ -1698,12 +1698,7 @@ impl Engine {
         let def = crate::engine::credential::parse_for_fetch(&spec).ok()?;
         def.sources.get(acquired.source_index)?;
         // A cache credential is acquired under the root chain (above).
-        Some(Refresher::new(
-            self,
-            def,
-            acquired.source_index,
-            &Chain::root(),
-        ))
+        Some(Refresher::new(self, def, acquired, &Chain::root()))
     }
 }
 
@@ -2243,6 +2238,7 @@ mod tests {
                 }],
                 present: None,
                 ttl: None,
+                persist: true,
             }
         }
 
@@ -2258,6 +2254,9 @@ mod tests {
                 acquired_at: SystemTime::now(),
                 key: key.into(),
                 from_disk: false,
+                derived_from: Vec::new().into(),
+                env_derived: false,
+                memory_only: false,
             }
         }
 
@@ -2410,6 +2409,7 @@ mod tests {
                     "another-key",
                     "//auth:other",
                     "env(Y)",
+                    &[],
                     &entry,
                     SystemTime::now(),
                 )
@@ -2419,7 +2419,7 @@ mod tests {
                 "another credential's write does not re-arm it"
             );
             store
-                .put(key, "//auth:c", "env(X)", &entry, SystemTime::now())
+                .put(key, "//auth:c", "env(X)", &[], &entry, SystemTime::now())
                 .expect("put");
             assert!(
                 cache.claim("r2", home.path()).is_some(),
@@ -2437,6 +2437,8 @@ mod tests {
         let cell = http_cell(&addr);
         let home = hcore::fsutil::tempdir().expect("home");
         let lapsed = Acquired {
+            env_derived: false,
+            memory_only: false,
             material: Material {
                 expires_at: Some(1),
                 ..material(&[("token", "T")])
@@ -2446,6 +2448,7 @@ mod tests {
             acquired_at: SystemTime::UNIX_EPOCH,
             key: "k".into(),
             from_disk: true,
+            derived_from: Vec::new().into(),
         };
         cell.claim("r1", home.path())
             .expect("claim")
@@ -2564,12 +2567,15 @@ mod tests {
             .unwrap_or_else(|e| panic!("build {uri}: {e:#}"));
             let cell = set.credential_cells().next().expect("a credential cell");
             let acquired = Acquired {
+                env_derived: false,
+                memory_only: false,
                 material: (*material).clone(),
                 source: "exec(sh)".into(),
                 source_index: 0,
                 acquired_at: SystemTime::now(),
                 key: "k".into(),
                 from_disk: false,
+                derived_from: Vec::new().into(),
             };
             cell.claim("r1", home.path())
                 .expect("claim")

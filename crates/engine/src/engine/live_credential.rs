@@ -110,6 +110,9 @@ pub(crate) struct Refresher {
     /// writes the store entry and cell the first fetch did. Empty for a
     /// credential a target or a cache named.
     pub(crate) chain: Chain,
+    /// The first fetch's material was memory-only
+    /// ([`Acquired::memory_only`]): a refresh reads no fresher store entry.
+    pub(crate) memory_only: bool,
     /// Replaces the engine's re-run, after the path and the permit.
     #[cfg(test)]
     pub(crate) fake: Option<FakeRun>,
@@ -130,19 +133,20 @@ enum RefreshPath {
 }
 
 impl Refresher {
-    /// `chain` is the chain the first fetch acquired under; only its keys
-    /// are kept.
+    /// `held` is what the first fetch acquired, under `chain`; only the
+    /// chain's keys are kept.
     pub(crate) fn new(
         engine: &Arc<Engine>,
         def: CredentialDef,
-        source_index: usize,
+        held: &Acquired,
         chain: &Chain,
     ) -> Self {
         Self {
             engine: Arc::downgrade(engine),
             def,
-            source_index,
+            source_index: held.source_index,
             chain: chain.keys_only(),
+            memory_only: held.memory_only,
             #[cfg(test)]
             fake: None,
             #[cfg(test)]
@@ -155,6 +159,7 @@ impl Refresher {
     pub(crate) fn fake(def: CredentialDef, source_index: usize, fake: FakeRun) -> Self {
         Self {
             engine: Weak::new(),
+            memory_only: !def.persist,
             def,
             source_index,
             chain: Chain::root(),
@@ -829,7 +834,7 @@ impl LiveCredential {
         let cell = engine.credential_cache.cell(&addr.format(), chain.keys());
         let source_index = acquired.source_index;
         let refresher = cell.live.refresher(
-            || Refresher::new(engine, def.clone(), source_index, chain),
+            || Refresher::new(engine, def.clone(), &acquired, chain),
             source_index,
         );
         Self::with_parts(
@@ -1285,19 +1290,25 @@ async fn fetch(
         return Fetched::Acquired(a);
     }
     drop(fetch);
-    // A file read: on the blocking pool, not a runtime worker.
-    let fresher = {
+    // A file read: on the blocking pool, not a runtime worker. Memory-only
+    // material is never served from the store, whatever an older entry holds.
+    let fresher = if refresher.memory_only {
+        None
+    } else {
         let (store, key, now) = (Arc::clone(store), key.to_string(), clock.wall());
         hcore::blocking::run(move || store.get_fresher(&key, now)).await
     };
     if let Some(hit) = fresher.filter(|h| expires_later(h.material.expires_at, baseline)) {
         let a = Acquired {
+            env_derived: false,
+            memory_only: false,
             material: hit.material,
             source: hit.source,
             source_index: refresher.source_index,
             acquired_at: hit.acquired_at,
             key: key.to_string(),
             from_disk: true,
+            derived_from: hit.derived_from.into(),
         };
         cell.publish(a.clone());
         return Fetched::Acquired(a);

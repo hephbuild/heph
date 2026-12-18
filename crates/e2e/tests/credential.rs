@@ -3133,6 +3133,868 @@ target(name = "t", driver = "auth.credential",
     Ok(())
 }
 
+/// Every file under the credential store whose bytes contain `needle`.
+fn store_files_holding(ws: &Workspace, needle: &str) -> Vec<std::path::PathBuf> {
+    walkdir(&ws.engine.home.join("auth"))
+        .into_iter()
+        .filter(|f| {
+            std::fs::read(f)
+                .is_ok_and(|body| body.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        })
+        .collect()
+}
+
+/// `persist = False` keeps material in the acquiring process only: nothing
+/// of it reaches the disk tier, the process reuses it, and the next process
+/// acquires it again. A default credential beside it is still written, so
+/// the store exists and the absence means something.
+#[tokio::test]
+async fn a_persist_false_credential_stays_off_disk_and_each_process_acquires_it()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let (mem_runs, disk_runs) = (ws.dir.path().join("mem"), ws.dir.path().join("disk"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{disk}
+target(name = "mem", driver = "auth.credential", persist = False,
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> {m}; printf '{{\"token\":\"memsecret\",\"expires_in\":3600}}'"],
+           fields = {{"token": "token"}}, expires = "expires_in")],
+       present = {{"env": {{"MEM": "${{token}}"}}}})
+"#,
+            disk = counting_credential("disk", &disk_runs, "disksecret", "DISK"),
+            m = mem_runs.display(),
+        ),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            field_of(&acquire_on(&ws.engine, "//auth:mem").await?, "token"),
+            "memsecret"
+        );
+        acquire_on(&ws.engine, "//auth:disk").await?;
+    }
+    assert_eq!(
+        [acquisitions(&mem_runs), acquisitions(&disk_runs)],
+        [1, 1],
+        "the process tier serves both"
+    );
+    assert_eq!(
+        store_keys_of(&ws, "//auth:disk")?.len(),
+        1,
+        "the default persists"
+    );
+    assert!(store_keys_of(&ws, "//auth:mem")?.is_empty());
+    assert!(store_files_holding(&ws, "memsecret").is_empty());
+
+    let next = ws.reopen()?;
+    let got = acquire_on(&next, "//auth:mem").await?;
+    assert!(!got.from_disk && got.memory_only);
+    acquire_on(&next, "//auth:disk").await?;
+    assert_eq!(
+        [acquisitions(&mem_runs), acquisitions(&disk_runs)],
+        [2, 1],
+        "the next process acquires the memory-only credential again, and reads the other \
+         from disk"
+    );
+    assert!(store_files_holding(&ws, "memsecret").is_empty());
+    Ok(())
+}
+
+/// What is derived from a `persist = False` credential is not written
+/// either: a delegation to it, a producer whose closure uses it, and a
+/// source naming it in `credentials`, each persisted by default. The next
+/// process acquires each again, from the root's next token.
+#[tokio::test]
+async fn what_is_derived_from_a_persist_false_credential_stays_off_disk() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let (root_runs, disk_runs) = (ws.dir.path().join("root"), ws.dir.path().join("disk"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{disk}
+target(name = "root", driver = "auth.credential", persist = False,
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{r}'; printf '{{\"token\":\"rootsecret%s\"}}' \"$(($(wc -l < '{r}')))\""],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"ROOT": "${{token}}"}}}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:root"],
+       present = {{"env": {{"ALIAS": "${{token}}"}}}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:root"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$ROOT\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+target(name = "child", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"child-%s\"}}' \"$ROOT\""],
+           fields = {{"token": "token"}}, credentials = ["//auth:root"])],
+       ttl = "10m",
+       present = {{"env": {{"CHILD": "${{token}}"}}}})
+"#,
+            disk = counting_credential("disk", &disk_runs, "disksecret", "DISK"),
+            r = root_runs.display(),
+        ),
+    );
+    let derived = ["//auth:root", "//auth:alias", "//auth:kc", "//auth:child"];
+    let tokens = async |engine: &Arc<heph::engine::Engine>| -> anyhow::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for addr in derived {
+            let got = acquire_on(engine, addr).await?;
+            assert!(got.memory_only && !got.from_disk, "{addr}");
+            out.push(field_of(&got, "token"));
+        }
+        Ok(out)
+    };
+    assert_eq!(
+        tokens(&ws.engine).await?,
+        [
+            "rootsecret1",
+            "rootsecret1",
+            "kc-rootsecret1",
+            "child-rootsecret1"
+        ]
+    );
+    acquire_on(&ws.engine, "//auth:disk").await?;
+    assert_eq!(
+        store_keys_of(&ws, "//auth:disk")?.len(),
+        1,
+        "the default persists"
+    );
+    for addr in derived {
+        assert!(store_keys_of(&ws, addr)?.is_empty(), "{addr} is on disk");
+    }
+    assert!(store_files_holding(&ws, "rootsecret1").is_empty());
+
+    let next = ws.reopen()?;
+    assert_eq!(
+        tokens(&next).await?,
+        [
+            "rootsecret2",
+            "rootsecret2",
+            "kc-rootsecret2",
+            "child-rootsecret2"
+        ],
+        "each is acquired again from the root's next token"
+    );
+    assert!(store_files_holding(&ws, "rootsecret").is_empty());
+    Ok(())
+}
+
+/// An entry written before the credential declared `persist = False` is not
+/// served after: the option is not in the key, so the store is not read.
+#[tokio::test]
+async fn persist_false_ignores_an_entry_written_before_it() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let runs = ws.dir.path().join("runs");
+    let build = |persist: &str| {
+        format!(
+            r#"target(name = "t", driver = "auth.credential", persist = {persist},
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> {c}; printf '{{\"token\":\"v\",\"expires_in\":3600}}'"],
+           fields = {{"token": "token"}}, expires = "expires_in")],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            c = runs.display()
+        )
+    };
+    ws.write_build_file("auth", &build("True"));
+    acquire_on(&ws.engine, "//auth:t").await?;
+    assert_eq!(store_keys_of(&ws, "//auth:t")?.len(), 1);
+
+    ws.write_build_file("auth", &build("False"));
+    let next = ws.reopen()?;
+    assert!(!acquire_on(&next, "//auth:t").await?.from_disk);
+    assert_eq!(acquisitions(&runs), 2, "the old entry is not served");
+    Ok(())
+}
+
+/// Forgetting a credential (`heph auth logout <addr>`, `login --force`)
+/// drops what was derived under it too, in both tiers: a kubeconfig a
+/// producer target minted with `gcp`'s token, and a credential whose source
+/// consumed that kubeconfig, and a delegation to a delegation to `gcp`, are
+/// acquired again on their next use, from the new `gcp` token. A credential
+/// derived from nothing forgotten is kept.
+#[tokio::test]
+async fn forgetting_a_credential_drops_what_was_derived_under_it() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let runs = |name: &str| ws.dir.path().join(format!("{name}-runs"));
+    let (gcp_runs, deep_runs, other_runs) = (runs("gcp"), runs("deep"), runs("other"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{other}
+target(name = "gcp", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{g}'; printf '{{\"token\":\"g%s\"}}' \"$(($(wc -l < '{g}')))\""],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"GCP": "${{token}}"}}}})
+target(name = "kubeconfig-fetch", driver = "bash", cache = False, credentials = ["//auth:gcp"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$GCP\" > cred.json"])
+target(name = "kubeconfig", driver = "auth.credential", sources = ["//auth:kubeconfig-fetch"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+target(name = "deep", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{d}'; printf '{{\"token\":\"deep-%s\"}}' \"$KC\""],
+           fields = {{"token": "token"}}, credentials = ["//auth:kubeconfig"])],
+       ttl = "10m",
+       present = {{"env": {{"DEEP": "${{token}}"}}}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:gcp"],
+       present = {{"env": {{"ALIAS": "${{token}}"}}}})
+target(name = "alias2", driver = "auth.credential", sources = ["//auth:alias"],
+       present = {{"env": {{"ALIAS2": "${{token}}"}}}})
+"#,
+            other = counting_credential("other", &other_runs, "o", "OTHER"),
+            g = gcp_runs.display(),
+            d = deep_runs.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:deep", "//auth:other", "//auth:alias2"],
+       run = ["printf '%s %s %s' \"$DEEP\" \"$OTHER\" \"$ALIAS2\" > o.txt"])"#,
+    );
+    let gcp = heph::htaddr::parse_addr("//auth:gcp")?;
+    let counts = || [&gcp_runs, &deep_runs, &other_runs].map(|p| acquisitions(p.as_path()));
+
+    assert_eq!(
+        common::run_drain(&ws.engine, "//app:x").await,
+        "deep-kc-g1 o g1"
+    );
+    assert_eq!(counts(), [1, 1, 1]);
+
+    // The disk tier: a fresh process, whose process tier is empty, forgets
+    // gcp. Every entry derived under it goes with it; `other`'s stays.
+    let next = ws.reopen()?;
+    next.forget_credential(&gcp)?;
+    assert_eq!(
+        common::run_drain(&next, "//app:x").await,
+        "deep-kc-g2 o g2",
+        "the kubeconfig, what consumed it, and a delegation to a delegation to gcp are \
+         acquired again from the new gcp token"
+    );
+    assert_eq!(counts(), [2, 2, 1], "gcp, deep re-acquired; other served");
+
+    // The process tier: this engine still holds g1's derivations in memory.
+    ws.engine.forget_credential(&gcp)?;
+    assert_eq!(
+        common::run_drain(&ws.engine, "//app:x").await,
+        "deep-kc-g3 o g3",
+        "the cells derived under gcp are dropped with it"
+    );
+    assert_eq!(counts(), [3, 3, 1]);
+    Ok(())
+}
+
+/// `addr`'s material, acquired by name in a request of its own on `engine`.
+async fn acquire_on(
+    engine: &Arc<heph::engine::Engine>,
+    addr: &str,
+) -> anyhow::Result<heph::engine::credential::Acquired> {
+    let addr = heph::htaddr::parse_addr(addr)?;
+    engine
+        .acquire_credential(
+            &engine.new_state(),
+            &addr,
+            &heph::engine::credential::Chain::root(),
+        )
+        .await
+}
+
+/// `acquired`'s field `name`, or empty.
+fn field_of(acquired: &heph::engine::credential::Acquired, name: &str) -> String {
+    acquired
+        .material
+        .fields
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// D22 through a delegation: material a credential delegates to, read from
+/// the job's environment, keys the delegating credential under the
+/// delegate's digest-folded key and is never written to disk. The next job
+/// on a reused machine is handed its own identity, not the last job's.
+#[tokio::test]
+async fn a_delegation_to_environment_material_follows_the_next_jobs_identity() -> anyhow::Result<()>
+{
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "job", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_O1_DELEGATE"])], ttl = "10m",
+       present = {"env": {"JOB": "${heph_e2e_o1_delegate}"}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:job"],
+       present = {"env": {"ALIAS": "${heph_e2e_o1_delegate}"}})
+"#,
+    );
+    {
+        let _job = EnvVar::set("HEPH_E2E_O1_DELEGATE", "o1-delegate-job-1");
+        let got = acquire_on(&ws.engine, "//auth:alias").await?;
+        assert_eq!(field_of(&got, "heph_e2e_o1_delegate"), "o1-delegate-job-1");
+    }
+    let _job = EnvVar::set("HEPH_E2E_O1_DELEGATE", "o1-delegate-job-2");
+    let next = ws.reopen()?;
+    let got = acquire_on(&next, "//auth:alias").await?;
+    assert_eq!(
+        field_of(&got, "heph_e2e_o1_delegate"),
+        "o1-delegate-job-2",
+        "the second job is handed its own identity"
+    );
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(
+            !body.contains("o1-delegate-job-1"),
+            "the first job's material is at rest in {}",
+            f.display()
+        );
+    }
+    Ok(())
+}
+
+/// D22 through a producer: a producer target minting from material read from
+/// the job's environment is keyed under that material's digest-folded key,
+/// so the next job's producer runs again with the next job's identity.
+#[tokio::test]
+async fn a_producer_of_environment_material_follows_the_next_jobs_identity() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "job", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_O1_PRODUCER"])], ttl = "10m",
+       present = {"env": {"JOB": "${heph_e2e_o1_producer}"}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:job"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$JOB\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    {
+        let _job = EnvVar::set("HEPH_E2E_O1_PRODUCER", "job-1");
+        assert_eq!(
+            field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+            "kc-job-1"
+        );
+    }
+    let _job = EnvVar::set("HEPH_E2E_O1_PRODUCER", "job-2");
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-job-2",
+        "the producer runs again under the second job's identity"
+    );
+    Ok(())
+}
+
+/// Editing a producer target (pointing it at another cluster) keys its
+/// credential apart: the next `heph` runs the edited producer rather than
+/// serving what the old one minted until it expires.
+#[tokio::test]
+async fn editing_a_producer_target_mints_its_credential_again() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let build = |version: &str| {
+        format!(
+            r#"
+target(name = "mint", driver = "bash", cache = False, out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-{version}\",\"expires_in\":3600}}' > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#
+        )
+    };
+    ws.write_build_file("auth", &build("v1"));
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-v1"
+    );
+    ws.write_build_file("auth", &build("v2"));
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-v2",
+        "the edited producer's material, not the old one's"
+    );
+    Ok(())
+}
+
+/// What a producer reads reaches its credential's key as well as what it
+/// says: editing the source file it reads (pointing it at another cluster)
+/// leaves its def hash as it was, and the next `heph` mints again rather
+/// than serving the other cluster's credential until it expires.
+#[tokio::test]
+async fn editing_a_producers_source_file_mints_its_credential_again() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_file("auth/cluster.txt", "prod");
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "mint", driver = "bash", cache = False, deps = [file("cluster.txt")],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$(cat $SRC)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-prod"
+    );
+    // Served from the store while nothing changed …
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-prod"
+    );
+    // … and minted again once the file it reads did.
+    ws.write_file("auth/cluster.txt", "staging");
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-staging",
+        "the edited source file's credential, not the old cluster's"
+    );
+    Ok(())
+}
+
+/// A `${read://}` value in a producer reaches its def hash only as the
+/// reference text; the value itself reaches the credential's key through the
+/// producer's inputs, so changing it mints again in the next `heph`.
+#[tokio::test]
+async fn a_read_value_change_mints_a_producers_credential_again() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let infra = |cluster: &str| {
+        format!(
+            r#"target(name = "cluster", driver = "bash", out = "c.txt",
+       run = ["printf {cluster} > c.txt"])"#
+        )
+    };
+    ws.write_build_file("infra", &infra("prod"));
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "mint", driver = "bash", cache = False, out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' '${read://infra:cluster}' > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-prod"
+    );
+    ws.write_build_file("infra", &infra("staging"));
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-staging",
+        "the new value's credential, not the old one's"
+    );
+    Ok(())
+}
+
+/// The credentials a producer's dependency closure uses: those of a dep's
+/// dep, of a tool, each once however many targets use it, sorted by address
+/// whatever order the producer declares its deps in.
+#[tokio::test]
+async fn a_producers_closure_reaches_deps_of_deps_and_tools_once_each() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let cred = |name: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_CLOSURE_{upper}"])],
+       present = {{"env": {{"{upper}": "${{heph_e2e_closure_{name}}}"}}}})
+"#,
+            upper = name.to_ascii_uppercase(),
+        )
+    };
+    let mut build: String = ["z", "y", "x", "w"].iter().map(|n| cred(n)).collect();
+    build.push_str(
+        r#"
+target(name = "leaf", driver = "bash", cache = False, credentials = [":x"],
+       out = "leaf.txt", run = ["true > leaf.txt"])
+target(name = "mid", driver = "bash", cache = False, deps = [":leaf"],
+       out = "mid.txt", run = ["true > mid.txt"])
+target(name = "tool", driver = "bash", cache = False, credentials = [":y"],
+       out = "tool.sh", run = ["true > tool.sh"])
+target(name = "also_z", driver = "bash", cache = False, credentials = [":z"],
+       out = "z.txt", run = ["true > z.txt"])
+target(name = "deep", driver = "bash", cache = False, credentials = [":z"],
+       deps = [":mid", ":also_z"], tools = [":tool"],
+       out = "o.txt", run = ["true > o.txt"])
+target(name = "ab", driver = "bash", cache = False, deps = [":also_z", ":mid"],
+       out = "o.txt", run = ["true > o.txt"])
+target(name = "ba", driver = "bash", cache = False, deps = [":mid", ":also_z"],
+       out = "o.txt", run = ["true > o.txt"])
+"#,
+    );
+    ws.write_build_file("auth", &build);
+    let closure = |producer: &'static str| {
+        let engine = Arc::clone(&ws.engine);
+        async move {
+            let found = engine
+                .producer_closure_credentials(
+                    &engine.new_state(),
+                    &heph::htaddr::parse_addr(producer)?,
+                )
+                .await?;
+            anyhow::Ok(found.iter().map(|a| a.format()).collect::<Vec<_>>())
+        }
+    };
+    assert_eq!(
+        closure("//auth:deep").await?,
+        ["//auth:x", "//auth:y", "//auth:z"],
+        "a dep's dep's (x), a tool's (y), and z once though two targets use it; \
+         w, which nothing uses, not at all"
+    );
+    assert_eq!(closure("//auth:ab").await?, ["//auth:x", "//auth:z"]);
+    assert_eq!(
+        closure("//auth:ba").await?,
+        closure("//auth:ab").await?,
+        "independent of the order the deps are declared in"
+    );
+    Ok(())
+}
+
+/// An uncached dep with inputs of its own is not run to key its producer's
+/// credential: its output need not be a function of its inputs, and keying
+/// on it would mint again in every process. Its definition and inputs are
+/// keyed instead, so a second process is served from the store, and editing
+/// what the dep reads mints again.
+#[tokio::test]
+async fn an_uncached_dep_keys_its_producer_on_its_inputs_not_its_output() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let nonce_runs = ws.dir.path().join("nonce-runs");
+    ws.write_file("auth/seed.txt", "s1");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "nonce", driver = "bash", cache = False, deps = [file("seed.txt")],
+       out = "n.txt",
+       run = ["echo x >> '{n}'; printf '%s-%s' \"$(cat $SRC)\" \"$(($(wc -l < '{n}')))\" > n.txt"])
+target(name = "mint", driver = "bash", cache = False, deps = {{"nonce": [":nonce"]}},
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$(cat $SRC_NONCE)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            n = nonce_runs.display(),
+        ),
+    );
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-s1-1"
+    );
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-s1-1",
+        "served from the store: the uncached dep was not run to key it"
+    );
+    ws.write_file("auth/seed.txt", "s2");
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-s2-2",
+        "what the uncached dep reads keys the producer's credential"
+    );
+    Ok(())
+}
+
+/// A producer that names no credential itself, but depends on an uncached
+/// target that uses one and writes a token the producer embeds, is derived
+/// from that credential: forgetting it mints the producer's credential again.
+#[tokio::test]
+async fn a_producer_is_derived_from_the_credentials_its_deps_use() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let gcp_runs = ws.dir.path().join("gcp-runs");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "gcp", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{g}'; printf '{{\"token\":\"g%s\"}}' \"$(($(wc -l < '{g}')))\""],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"GCP": "${{token}}"}}}})
+target(name = "tok", driver = "bash", cache = False, credentials = ["//auth:gcp"],
+       out = "tok.txt", run = ["printf '%s' \"$GCP\" > tok.txt"])
+target(name = "mint", driver = "bash", cache = False, deps = {{"tok": ["//auth:tok"]}},
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$(cat $SRC_TOK)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            g = gcp_runs.display(),
+        ),
+    );
+    let first = acquire_on(&ws.engine, "//auth:kc").await?;
+    assert_eq!(field_of(&first, "token"), "kc-g1");
+    assert!(
+        first.derived_from.iter().any(|a| a == "//auth:gcp"),
+        "derived from what its dep used: {:?}",
+        first.derived_from
+    );
+
+    let next = ws.reopen()?;
+    next.forget_credential(&heph::htaddr::parse_addr("//auth:gcp")?)?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-g2",
+        "forgetting what the dep used mints the producer's credential again"
+    );
+    Ok(())
+}
+
+/// What a producer's credential is derived from is what its run held, not
+/// what a cell holds once the run ends: `j` is forgotten while the producer's
+/// dep runs, so the producer's run acquires it again, under its other source
+/// (another key, derived from `g2` rather than `g`), and forgotten again
+/// while the producer runs, so no cell holds it when the run ends. The
+/// credential is derived from `g2` all the same, so forgetting `g2` mints it
+/// again; and it is not written to disk under the key the first `j`
+/// computed, which a later run holding that `j` would be served it under.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_is_derived_from_what_its_run_held() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let gates = tempfile::tempdir()?;
+    let gate = |name: &str| gates.path().join(name);
+    let (dep_started, dep_go) = (gate("dep-started"), gate("dep-go"));
+    let (mint_started, mint_go) = (gate("mint-started"), gate("mint-go"));
+    let mint_runs = gate("mint-runs");
+    let token = |name: &str, var: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{name}\"}}'"],
+           fields = {{"token": "token"}})],
+       ttl = "10m", present = {{"env": {{"{var}": "${{token}}"}}}})
+"#
+        )
+    };
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{g}{g2}
+target(name = "j", driver = "auth.credential",
+       sources = [
+           heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"j-%s\"}}' \"$G\""],
+               fields = {{"token": "token"}}, credentials = ["//auth:g"],
+               when = "env:HEPH_E2E_F4_FIRST_SOURCE"),
+           heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"j-%s\"}}' \"$G2\""],
+               fields = {{"token": "token"}}, credentials = ["//auth:g2"]),
+       ],
+       ttl = "10m", present = {{"env": {{"J": "${{token}}"}}}})
+target(name = "dep", driver = "bash", cache = False, out = "d.txt",
+       run = ["touch '{dep_started}'; while [ ! -e '{dep_go}' ]; do sleep 0.02; done; printf d > d.txt"])
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:j"],
+       deps = {{"d": ["//auth:dep"]}}, out = {{"credential": "cred.json"}},
+       run = ["echo x >> '{mint_runs}'; touch '{mint_started}'; while [ ! -e '{mint_go}' ]; do sleep 0.02; done; printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$J\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            g = token("g", "G"),
+            g2 = token("g2", "G2"),
+            dep_started = dep_started.display(),
+            dep_go = dep_go.display(),
+            mint_runs = mint_runs.display(),
+            mint_started = mint_started.display(),
+            mint_go = mint_go.display(),
+        ),
+    );
+    let j = heph::htaddr::parse_addr("//auth:j")?;
+    let first_source = EnvVar::set("HEPH_E2E_F4_FIRST_SOURCE", "1");
+    let acquiring = tokio::spawn({
+        let engine = Arc::clone(&ws.engine);
+        async move { acquire_on(&engine, "//auth:kc").await }
+    });
+    let scenario = async {
+        // `kc`'s key is computed from `j` = j-g; its producer's dep runs.
+        wait_for(&dep_started).await?;
+        ws.engine.forget_credential(&j)?;
+        drop(first_source);
+        std::fs::write(&dep_go, "")?;
+        // The producer's run acquired `j` again: j-g2, under another key.
+        wait_for(&mint_started).await?;
+        ws.engine.forget_credential(&j)?;
+        std::fs::write(&mint_go, "")?;
+        anyhow::Ok(acquiring.await??)
+    };
+    let got = tokio::time::timeout(std::time::Duration::from_secs(120), scenario)
+        .await
+        .context("the producer's acquisition hung")??;
+    assert_eq!(field_of(&got, "token"), "kc-j-g2");
+    assert!(
+        got.derived_from.iter().any(|a| a == "//auth:g2"),
+        "derived from what the run held: {:?}",
+        got.derived_from
+    );
+    assert_eq!(
+        store_keys_of(&ws, "//auth:kc")?,
+        Vec::<String>::new(),
+        "minted under another `j` than its key names: not written to disk"
+    );
+
+    ws.engine
+        .forget_credential(&heph::htaddr::parse_addr("//auth:g2")?)?;
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-j-g2"
+    );
+    assert_eq!(
+        acquisitions(&mint_runs),
+        2,
+        "forgetting what the run's `j` was derived from mints `kc` again"
+    );
+    Ok(())
+}
+
+/// A dep of the producer, not the producer, holds the other identity: `kc`'s
+/// key is computed from `j` = j-g, then `j` is forgotten before the dep
+/// acquires it, so the dep runs with j-g2, under another key, and the
+/// producer embeds what it wrote. The producer's own run held nothing, but
+/// `j`'s cell no longer holds the key `kc` was keyed on: not written to
+/// disk, where a later run holding j-g would be served it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dep_holding_another_identity_keeps_the_producers_credential_off_disk()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let gates = tempfile::tempdir()?;
+    let (pre_started, pre_go) = (
+        gates.path().join("pre-started"),
+        gates.path().join("pre-go"),
+    );
+    let token = |name: &str, var: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{name}\"}}'"],
+           fields = {{"token": "token"}})],
+       ttl = "10m", present = {{"env": {{"{var}": "${{token}}"}}}})
+"#
+        )
+    };
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{g}{g2}
+target(name = "j", driver = "auth.credential",
+       sources = [
+           heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"j-%s\"}}' \"$G\""],
+               fields = {{"token": "token"}}, credentials = ["//auth:g"],
+               when = "env:HEPH_E2E_DEP_FIRST_SOURCE"),
+           heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"j-%s\"}}' \"$G2\""],
+               fields = {{"token": "token"}}, credentials = ["//auth:g2"]),
+       ],
+       ttl = "10m", present = {{"env": {{"J": "${{token}}"}}}})
+target(name = "pre", driver = "bash", cache = False, out = "p.txt",
+       run = ["touch '{pre_started}'; while [ ! -e '{pre_go}' ]; do sleep 0.02; done; printf p > p.txt"])
+target(name = "dep", driver = "bash", cache = False, credentials = ["//auth:j"],
+       deps = {{"p": ["//auth:pre"]}}, out = "tok.txt",
+       run = ["printf '%s' \"$J\" > tok.txt"])
+target(name = "mint", driver = "bash", cache = False, deps = {{"tok": ["//auth:dep"]}},
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$(cat $SRC_TOK)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            g = token("g", "G"),
+            g2 = token("g2", "G2"),
+            pre_started = pre_started.display(),
+            pre_go = pre_go.display(),
+        ),
+    );
+    let j = heph::htaddr::parse_addr("//auth:j")?;
+    let first_source = EnvVar::set("HEPH_E2E_DEP_FIRST_SOURCE", "1");
+    let acquiring = tokio::spawn({
+        let engine = Arc::clone(&ws.engine);
+        async move { acquire_on(&engine, "//auth:kc").await }
+    });
+    let scenario = async {
+        // `kc`'s key is computed from `j` = j-g; the dep waits on `pre`.
+        wait_for(&pre_started).await?;
+        ws.engine.forget_credential(&j)?;
+        drop(first_source);
+        std::fs::write(&pre_go, "")?;
+        anyhow::Ok(acquiring.await??)
+    };
+    let got = tokio::time::timeout(std::time::Duration::from_secs(120), scenario)
+        .await
+        .context("the producer's acquisition hung")??;
+    assert_eq!(
+        field_of(&got, "token"),
+        "kc-j-g2",
+        "the dep ran with the other `j`"
+    );
+    assert_eq!(
+        store_keys_of(&ws, "//auth:kc")?,
+        Vec::<String>::new(),
+        "minted from another `j` than its key names: not written to disk"
+    );
+    Ok(())
+}
+
+/// The keys a target source files its credential under: a delegation's
+/// parents are its delegate's key, a producer's are its driver and def hash
+/// and then each credential its dependency closure uses, by address.
+#[tokio::test]
+async fn target_source_keys_fold_what_they_were_derived_from() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "g", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"token\":\"g\"}'"],
+                                 fields = {"token": "token"})],
+       ttl = "10m",
+       present = {"env": {"G": "${token}"}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:g"],
+       present = {"env": {"ALIAS": "${token}"}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:g"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$G\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    let g = acquire_on(&ws.engine, "//auth:g").await?;
+    let alias = acquire_on(&ws.engine, "//auth:alias").await?;
+    assert_eq!(
+        alias.key,
+        first_source_key(&ws, "//auth:alias", &[format!("delegate:{}", g.key)]).await?
+    );
+
+    let kc = acquire_on(&ws.engine, "//auth:kc").await?;
+    let mint = Arc::clone(&ws.engine)
+        .get_def(
+            ws.engine.new_state(),
+            &heph::htaddr::parse_addr("//auth:mint")?,
+        )
+        .await?;
+    assert_eq!(
+        kc.key,
+        first_source_key(
+            &ws,
+            "//auth:kc",
+            &[
+                format!(
+                    "producer:{}:{}",
+                    mint.driver,
+                    hex::encode(&mint.target_def.hash)
+                ),
+                format!("producer-credential://auth:g:{}", g.key),
+            ]
+        )
+        .await?
+    );
+    Ok(())
+}
+
 /// A producer's non-`credential` output groups are material too, so the
 /// no-expiry-at-rest rule covers them.
 #[tokio::test]
@@ -3609,10 +4471,235 @@ target(name = "c", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// Material that is lapsed every time it is acquired fails the run after
-/// three acquisitions, naming the credential, and gives back every pool.
+/// The same, one level down: the material that lapses is a credential of a
+/// producer target, which a credential source builds for its consumer. The
+/// producer queues for the only `sandbox` slot behind `//app:hold`, its
+/// material lapses there, and it is acquired again from its source (fresh
+/// each run) rather than handed the lapsed material a second time; the
+/// producer runs with `v2` and so does its consumer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn material_that_keeps_lapsing_fails_the_run_after_three_rounds() -> anyhow::Result<()> {
+async fn material_of_a_producer_that_lapses_while_it_is_queued_is_acquired_again()
+-> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(1)?;
+    let gates = tempfile::tempdir()?;
+    let started = gates.path().join("started");
+    let gate = gates.path().join("open");
+    let counter = gates.path().join("acquisitions");
+    let expiry = gates.path().join("expiry");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{lapsing}
+target(name = "fetch", driver = "bash", cache = False, credentials = ["//auth:t"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"%s\",\"expires_in\":600}}' \"$T\" > cred.json"])
+target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
+       present = {{"env": {{"K": "${{token}}"}}}})
+"#,
+            lapsing = lapsing_once_credential(&counter, &expiry),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "hold", driver = "bash", out = "o.txt", cache = False,
+       run = ["touch '{started}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf held > o.txt"])
+target(name = "c", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:kube"], run = ["printf '%s' \"$K\" > o.txt"])
+"#,
+            started = started.display(),
+            gate = gate.display(),
+        ),
+    );
+
+    let ws = Arc::new(ws);
+    let hold = tokio::spawn({
+        let ws = Arc::clone(&ws);
+        async move { ws.run("//app:hold").await }
+    });
+    let scenario = async {
+        while !started.exists() {
+            anyhow::ensure!(!hold.is_finished(), "the holder ended before it started");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let consumer = tokio::spawn({
+            let ws = Arc::clone(&ws);
+            async move { ws.run("//app:c").await }
+        });
+        // The producer queued behind the holder, its credential held: the
+        // consumer queues for nothing before its own material is in hand.
+        while queued(&ws) == 0 {
+            anyhow::ensure!(
+                !consumer.is_finished(),
+                "the consumer ended without its producer queueing behind the holder"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        anyhow::ensure!(
+            acquisitions(&counter) == 1,
+            "the producer queued holding its first acquisition"
+        );
+        wait_past_expiry(&expiry).await?;
+        std::fs::write(&gate, "")?;
+        hold.await??;
+        anyhow::Ok(consumer.await?)
+    };
+    let consumer = tokio::time::timeout(NESTED_DEADLINE, scenario)
+        .await
+        .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))??
+        .map_err(|e| anyhow::anyhow!("the consumer failed: {e:#}"))?;
+    assert_eq!(
+        common::artifact_string(&consumer),
+        "v2",
+        "material that lapsed in the producer's queue must not reach the producer's run"
+    );
+    assert_eq!(
+        acquisitions(&counter),
+        2,
+        "acquired once more, and only once"
+    );
+    Ok(())
+}
+
+/// A producer whose own credential's source hands back lapsed material fails
+/// its consumer's acquisition saying so, with each address once: the frame
+/// naming the producer is the consumer's acquisition's, and nothing under it
+/// names the producer again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_handed_lapsed_material_fails_its_consumer_naming_each_address_once()
+-> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(1)?;
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"token\":\"stale\",\"expires\":\"1\"}'"],
+           fields = {"token": "token"}, expires = "expires")],
+       present = {"env": {"T": "${token}"}})
+target(name = "fetch", driver = "bash", cache = False, credentials = ["//auth:t"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"%s\",\"expires_in\":600}' \"$T\" > cred.json"])
+target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
+       present = {"env": {"K": "${token}"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "c", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:kube"], run = ["printf '%s' \"$K\" > o.txt"])"#,
+    );
+
+    let res = tokio::time::timeout(NESTED_DEADLINE, ws.run("//app:c"))
+        .await
+        .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))?;
+    let err = expect_err(
+        res,
+        "a producer handed lapsed material must fail its consumer",
+    );
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(
+            "credential //auth:kube via target(//auth:fetch): credential //auth:t: source 1 \
+             (exec(sh)) handed back material that had already expired"
+        ),
+        "{msg}"
+    );
+    assert_eq!(
+        msg.matches("//auth:fetch").count(),
+        1,
+        "the producer is named once: {msg}"
+    );
+    Ok(())
+}
+
+/// The reported shape: a producer (a kubeconfig target) whose own credential's
+/// source (a gcloud login) hands back expired material. When that source
+/// declares a sign-in, the failure offers `heph auth login` for the lapsed
+/// credential, the command that renews its session; when it declares none,
+/// it offers no command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lapse_whose_source_signs_in_offers_heph_auth_login() -> anyhow::Result<()> {
+    let command = "run `heph auth login //auth:t`";
+    for (login, offered) in [(r#", login = ["true"]"#, true), ("", false)] {
+        let ws = sandbox_pool_ws(1)?;
+        ws.write_build_file(
+            "auth",
+            &format!(
+                r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"stale\",\"expires\":\"1\"}}'"],
+           fields = {{"token": "token"}}, expires = "expires"{login})],
+       present = {{"env": {{"T": "${{token}}"}}}})
+target(name = "fetch", driver = "bash", cache = False, credentials = ["//auth:t"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"%s\",\"expires_in\":600}}' \"$T\" > cred.json"])
+target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
+       present = {{"env": {{"K": "${{token}}"}}}})
+"#
+            ),
+        );
+        ws.write_build_file(
+            "app",
+            r#"target(name = "c", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:kube"], run = ["printf '%s' \"$K\" > o.txt"])"#,
+        );
+
+        // The recorded failure, as a renderer reads it: `run` flattens it to
+        // its message.
+        let rs = ws.engine.new_state();
+        let addr = heph::htaddr::parse_addr("//app:c")?;
+        let run = tokio::time::timeout(
+            NESTED_DEADLINE,
+            ws.engine.clone().result_addr(
+                rs.clone(),
+                &addr,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            ),
+        )
+        .await
+        .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))?;
+        assert!(
+            run.is_err(),
+            "a producer handed lapsed material must fail its consumer"
+        );
+        let failures = rs.take_failures();
+        let hints: Vec<&str> = failures
+            .iter()
+            .flat_map(|f| f.record.diagnostic.hints.iter())
+            .map(|h| h.text.as_str())
+            .collect();
+        assert_eq!(
+            hints.contains(&command),
+            offered,
+            "login {login:?}: {hints:?}"
+        );
+        // Offered, the command comes first and the advice after it says
+        // why; not offered, the lapse's whole advice.
+        let advice = hints.iter().position(|h| {
+            h.contains(if offered {
+                "that renews the source's session"
+            } else {
+                "renew the source's own session"
+            })
+        });
+        assert!(advice.is_some(), "the lapse's own advice: {hints:?}");
+        if offered {
+            assert!(
+                hints.iter().position(|h| *h == command) < advice,
+                "the command first: {hints:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Material its source hands back already lapsed fails the run after one
+/// acquisition, typed, naming the credential and the source (acquiring again
+/// hands back the same), and gives back every pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn material_lapsed_when_acquired_fails_the_run_at_once() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(1)?;
     let counter = ws.dir.path().join("acquisitions");
     // `"1"` is a unix timestamp in 1970: lapsed the moment it is acquired.
@@ -3639,10 +4726,16 @@ target(name = "t", driver = "auth.credential",
         .await
         .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))?;
     let err = expect_err(res, "material that is always lapsed must fail the run");
+    // The cause's type and hint are `credential_lapse.rs`'s unit tests'.
     let msg = format!("{err:#}");
-    assert!(msg.contains("//auth:t"), "must name the credential: {msg}");
-    assert!(msg.contains("3 times in a row"), "{msg}");
-    assert_eq!(acquisitions(&counter), 3, "one acquisition per round");
+    assert!(
+        msg.contains(
+            "credential //auth:t: source 1 (exec(sh)) handed back material that had already \
+             expired"
+        ),
+        "must name the credential and its source: {msg}"
+    );
+    assert_eq!(acquisitions(&counter), 1, "acquiring again would not help");
 
     let snap = ws
         .engine

@@ -202,6 +202,67 @@ fn auth_source_resolution_keys_are_unchanged() {
     check(cases, GOLDEN_SOURCES);
 }
 
+/// A target source's parents, spelled as `resolve_target_source` spells
+/// them: a delegation's delegate key, and a producer's definition, the
+/// credentials its closure uses and what its hashed inputs hold. Each parent
+/// is a fixed value here; what resolves them is tested end to end
+/// (`crates/e2e/tests/credential.rs`, `target_source_keys_fold_…`).
+#[test]
+fn target_source_resolution_keys() {
+    let source = SourceDecl::parse(&s("//auth:minted")).expect("parse a target source");
+    let config = source_config_key(&source, Path::new("/ws")).expect("source config key");
+    let key = |parents: &[String]| {
+        crate::engine::credential_store::resolution_key("//auth:cred", &config, parents)
+    };
+    let inputs: BTreeMap<String, ProducerInputKey> = [
+        (
+            "//auth:_file_cluster.txt".to_string(),
+            ProducerInputKey::Hashouts(vec!["0011223344556677".to_string()]),
+        ),
+        (
+            "//auth:nonce".to_string(),
+            ProducerInputKey::Def {
+                driver: "bash".to_string(),
+                hash: vec![0xca, 0xfe],
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let producer = [
+        producer_part("bash", &[0xde, 0xad, 0xbe, 0xef]),
+        producer_credential_part("//auth:g", "fedcba9876543210"),
+    ];
+    let with_inputs: Vec<String> = producer
+        .iter()
+        .cloned()
+        .chain(producer_inputs_part(&inputs))
+        .collect();
+    assert_eq!(
+        producer_inputs_part(&BTreeMap::new()),
+        None,
+        "a producer with no hashed input keys without the part"
+    );
+    let got = [
+        ("delegation", key(&[delegate_part("0123456789abcdef")])),
+        ("producer", key(&producer)),
+        ("producer_inputs", key(&with_inputs)),
+    ];
+    // Captured when a producer's inputs were folded (`producer-inputs:`).
+    let golden = [
+        ("delegation", "041be9c1888f80ef"),
+        ("producer", "c4691ade60002205"),
+        ("producer_inputs", "a254d1942a962d81"),
+    ];
+    assert_eq!(
+        got.iter()
+            .map(|(n, k)| (*n, k.as_str()))
+            .collect::<Vec<_>>(),
+        golden,
+        "a target source's resolution key moved; a moved key forces every user to re-acquire"
+    );
+}
+
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
 /// bytes, and so does every kind of literal presentation. The vendor
 /// plugins' presets are pinned beside them, in

@@ -70,6 +70,14 @@ pub struct CredentialDef {
     /// `<home>/auth/` is a durable secret at rest that nothing will ever clean up.
     #[serde(serialize_with = "ser_ttl")]
     pub ttl: Option<Duration>,
+    /// Whether material may be written to the disk tier (`<home>/auth/`).
+    /// `false` keeps it in the acquiring process's memory only, so each `heph`
+    /// acquires it again, and so is everything derived from it.
+    ///
+    /// Not serialized, so it reaches no hash, the def hash included: it says
+    /// where material is kept, never which identity or what it is.
+    #[serde(skip)]
+    pub persist: bool,
 }
 
 fn ser_ttl<S: serde::Serializer>(v: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
@@ -139,6 +147,13 @@ struct CredentialSpec {
     /// expiry is never written to the disk cache.
     #[spec(parse = parse_ttl, ty = ParamType::String)]
     ttl: Option<Duration>,
+    /// Whether acquired material may be written to the disk tier
+    /// (`<home>/auth/`, 0600) for later `heph` processes. `False` keeps it in
+    /// the acquiring process's memory only: each `heph` acquires it again, and
+    /// what is derived from it (a delegation to it, a producer or source that
+    /// uses it) is not written either. Default `True`.
+    #[spec(default = true)]
+    persist: bool,
 }
 
 /// An ordered, heterogeneous list: each entry is a bare address or a
@@ -178,8 +193,9 @@ pub fn parse_declaration(spec: &hplugin::provider::TargetSpec) -> anyhow::Result
         sources,
         present,
         ttl,
+        persist,
     } = CredentialSpec::from(&spec.config)
-        .context("a `credential` target takes `sources`, `present` and `ttl`")?;
+        .context("a `credential` target takes `sources`, `present`, `ttl` and `persist`")?;
 
     if sources.is_empty() {
         anyhow::bail!(
@@ -192,6 +208,7 @@ pub fn parse_declaration(spec: &hplugin::provider::TargetSpec) -> anyhow::Result
         sources,
         present,
         ttl,
+        persist,
     };
     // A source that overrides nothing and a credential that presents nothing
     // between them leave a consumer with no identity. Caught here so the failure
@@ -440,6 +457,58 @@ mod tests {
                 .hash
         };
         assert_ne!(parse("55m").await, parse("6h").await);
+    }
+
+    /// `persist` defaults to true, parses `False`, refuses a non-bool, and
+    /// reaches no hash: where material is kept is not what it is.
+    #[tokio::test]
+    async fn persist_defaults_on_and_reaches_no_hash() {
+        use hplugin::driver::Driver as _;
+        let base = || {
+            vec![
+                (
+                    "sources",
+                    list(vec![map(&[("kind", s("env")), ("names", s("TOKEN"))])]),
+                ),
+                ("present", map(&[("env", map(&[("T", s("${token}"))]))])),
+            ]
+        };
+        let with = |persist: Option<Value>| {
+            let mut config = base();
+            config.extend(persist.map(|v| ("persist", v)));
+            spec(&config)
+        };
+        assert!(parse_declaration(&with(None)).expect("parse").persist);
+        assert!(
+            parse_declaration(&with(Some(Value::Bool(true))))
+                .expect("parse")
+                .persist
+        );
+        assert!(
+            !parse_declaration(&with(Some(Value::Bool(false))))
+                .expect("parse")
+                .persist
+        );
+        parse_declaration(&with(Some(s("no")))).expect_err("a string is not a bool");
+
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let hash = async |persist: Option<Value>| {
+            Driver
+                .parse(
+                    ParseRequest {
+                        request_id: "r".to_string(),
+                        target_spec: Arc::new(with(persist)),
+                    },
+                    &ctoken,
+                )
+                .await
+                .expect("parse")
+                .target_def
+                .hash
+        };
+        let default = hash(None).await;
+        assert_eq!(default, hash(Some(Value::Bool(false))).await);
+        assert_eq!(default, hash(Some(Value::Bool(true))).await);
     }
 
     #[tokio::test]

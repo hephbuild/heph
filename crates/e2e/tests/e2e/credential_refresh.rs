@@ -27,6 +27,8 @@ const CRED: &str = "//auth:c";
 /// source's re-run still keys what it brings as the first acquire did).
 pub(crate) fn never_acquired() -> Acquired {
     Acquired {
+        env_derived: false,
+        memory_only: false,
         material: hplugin::credential::Material {
             expires_at: Some(1),
             ..Default::default()
@@ -36,6 +38,7 @@ pub(crate) fn never_acquired() -> Acquired {
         acquired_at: UNIX_EPOCH,
         key: "never-acquired".to_string(),
         from_disk: false,
+        derived_from: Vec::new().into(),
     }
 }
 

@@ -405,6 +405,8 @@ async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Resu
     let (key, _, exp) = run.after_timer_refresh().await?;
     // What the run holds: the timer's material, under its key.
     let held = Acquired {
+        env_derived: false,
+        memory_only: false,
         material: hplugin::credential::Material {
             fields: [("token".to_string(), "t2".to_string())].into(),
             expires_at: Some(exp),
@@ -415,6 +417,7 @@ async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Resu
         acquired_at: UNIX_EPOCH,
         key,
         from_disk: false,
+        derived_from: Vec::new().into(),
     };
     let ahead = run
         .ws

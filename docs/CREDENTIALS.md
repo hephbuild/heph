@@ -198,6 +198,15 @@ Several credentials of one vendor on one target, such as two AWS accounts each
 on its own profile, follow that vendor's presenter's rules: see
 [Two AWS accounts on one target](plugins/aws.md#two-aws-accounts-on-one-target).
 
+A credential target (`driver = "auth.credential"`) takes these options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `sources` | required | The ordered chain (see [The chain](#the-chain)). At least one entry. |
+| `present` | none | The presentation of every source that does not set its own (see [Presentation](#presentation)). |
+| `ttl` | none | A lifetime for material whose source reports none; set it under the true lifetime. Material with no expiry is never written to disk (see [Caching acquired material](#caching-acquired-material)). |
+| `persist` | `True` | `False` keeps the material, and what is derived from it, in the acquiring process's memory only: never written to `<home>/auth/`, acquired again by each `heph`. Reaches no hash (see [What is on disk](#what-is-on-disk)). |
+
 ## The chain
 
 > A probe answers **"is this source applicable here?"**, not **"will it
@@ -529,6 +538,12 @@ the credential's `ttl` (see [Caching acquired material](#caching-acquired-materi
 which then fills in only for sources that set none, so a chain can bound each
 source by its own token's life. Like the credential's, set it under the real
 lifetime. It reaches the resolution key, in whole seconds, only when set.
+
+The `ttl` is counted from heph's acquire, not from when the token was minted. A
+command that prints a cached token can hand back one that is already part-way
+through its life, so for such a command set `ttl` under the shortest remaining
+life the command guarantees, not the token's full life. Better still, read the
+expiry the command reports.
 
 **Which expiry wins.** A reported expiry wins over a declared `ttl`: the
 source's `expires` (or, on `http`, a JWT's `exp`) first, then the source's
@@ -1413,7 +1428,8 @@ result(addr)
       → credential resolve  (which declaration, is the set coherent?)
       → credential acquire  ← material in memory; a producer source builds here
       → execute lock → admission (cpu and a sandbox slot, at once)
-      → (material lapsed while waiting? hand both back, acquire again)
+      → (material lapsed? hand both back, acquire again — or fail at once if the
+         source handed it back unusable, or handed back the same expiry again)
       → sandbox claim
       → credential present  ← files written 0600, beside the workspace dir
       → driver run
@@ -1438,7 +1454,33 @@ a producer comes before the consumer's queue wait rather than after it, and
 material can lapse during that wait. Lapsed material (expired, or inside its skew
 margin) is never presented: the run hands back its lock, cpu and sandbox slot and
 acquires again, and fails naming the credential after three rounds rather than
-looping when the material lives shorter than the wait.
+looping when the material lives shorter than the wait. That failure states how
+long the material had left when it was acquired and how long the run waited.
+
+Acquiring again only helps when the source mints fresh material. Two cases fail
+at once instead, naming the source (its index and `hint`):
+
+- the source handed back material that was already expired, or inside its skew
+  margin, before the run waited at all;
+- after a lapse, the source handed back material with the same expiry as the
+  material that lapsed. It is serving a cache, and running it again will not
+  change that.
+
+Both mean the source's own session needs renewing, or the command needs telling
+to renew material near its expiry. When the source has a sign-in (`login`
+commands), the failure offers
+`heph auth login <credential>`, the lapsed credential's address, as its first
+`help:` line, and the line after it only says why that is the renewal. It is
+carried typed (`CredentialLapsed.sign_in`), never read
+from the message. A lapse whose wait outlived the material offers no command:
+no sign-in shortens a wait. An invoked entrypoint (`entrypoint = True`)
+runs the same check, with no wait between acquiring and presenting.
+
+`heph auth login` judges a chosen source with the same check: material its
+acquisition hands back already lapsed counts as the source not working here,
+and its sign-in runs (see "The CLI"). Nothing lapsed outlives the sign-in:
+the disk tier deletes an entry no longer usable when it is read, and the
+process cache hands out only usable material.
 
 ## Caching acquired material
 
@@ -1454,8 +1496,69 @@ looping when the material lives shorter than the wait.
   inventing a mechanism, only owning one — with one difference worth stating:
   `<home>` is the *workspace's* home (`.heph` unless `homeDir` says
   otherwise), not a user-level directory, so credentials are per checkout and
-  `rm -rf .heph` is a logout.
+  `rm -rf .heph` is a logout. `persist = False` on a credential keeps it, and
+  what is derived from it, out of this tier (see [What is on disk](#what-is-on-disk)).
 - **No daemon.** Same reasoning as the local build cache.
+
+A credential whose source is a **target** keys on what it was derived from
+too, resolved before the store is looked up:
+
+- A **delegation** (`sources = ["//auth:other"]`) folds in the delegate's key
+  (`delegate:<key>`). The delegate is acquired first, every time, and its
+  material is the delegating credential's on a store miss.
+- A **producer** folds in its driver and def hash
+  (`producer:<driver>:<hash>`), so editing it (pointing it at another
+  cluster) mints its credential again rather than serving the old one until
+  it expires. Then, by address, the key of each credential its dependency
+  closure uses (`producer-credential:<addr>:<key>`): the producer's own
+  `credentials`, and those of every target it reaches through its deps,
+  transitively. Each is acquired here under the chain the producer's run, and
+  each dep's, is handed it from (no parent keys), so the key names the
+  identity the runs use. Last, what its hashed inputs hold, as far as that is
+  known without running a target whose output need not be a function of its
+  inputs (`producer-inputs:<digest>`, absent when it has no hashed input):
+  - an input that is cacheable, or has no hashed input of its own (a source
+    file, a glob), keys on its hashouts, as `hashin` does. Editing a file the
+    producer reads (`cluster.txt` from `prod` to `staging`), a cacheable dep,
+    or a `${read://}` value (whose def hash covers only the reference text)
+    mints again;
+  - an uncached input with hashed inputs of its own is not run: it keys on
+    its driver and def hash, and its own inputs are walked the same way.
+    Editing it, or a file it declares, mints again; what its run happens to
+    print does not, so a dep that writes a nonce or a timestamp does not mint
+    again in every process.
+
+  What still keys nothing: what an uncached input's run reads that it does
+  not declare (the network, a host file), and runtime-only deps. An uncached
+  input-less leaf whose output is not a function of its definition (`date >
+  out`) keys the producer's credential apart in every process: no typed
+  signal says a run is pure, so it is over-keyed, the safe way. When a
+  producer's credential is stale for a reason none of this sees, `heph auth
+  logout` clears the store and the next acquire runs the producer again.
+  `heph auth login --force` does nothing for it: its source is a target,
+  which has no login.
+
+A parent's key carries its environment digest (below), so another job's
+environment keys the derived credential apart. Credentials whose source is
+not a target key as they always have, except one whose source's
+`credentials` names a delegation or a producer credential: its parent's key
+moved, so its own does too. After upgrading, each of these is fetched once
+more, which can mean an interactive sign-in. The closure includes the
+credentials of deps that are cached and never run, so signing in again to
+any of them mints the producer's credential again as well.
+
+What that costs: one walk over the producer's dependency closure (each node's
+inputs, memoised for the request) and one acquisition per credential it
+finds, on a store hit as well as a miss, once per process per credential. A
+credential used by a dep that is cached, and so never runs, is acquired too:
+a producer's credential can fail on it where it used to be served from the
+store. Its inputs are then resolved as the producer's `hashin` would resolve
+them, through the request's memoised results: each cacheable input's def,
+`hashin` and cache lookup (hashouts only, no bytes fetched), each input-less
+uncached one run (a source file is hashed in process), and on a cold cache
+each cacheable input built. A store hit no longer skips them, and an input
+that fails to build fails the acquire. On a miss the producer's run finds them
+already resolved.
 
 An `exec` source's `env` is keyed with `${workspace}` rendered, so two checkouts
 sharing one heph home never share material. The *contents* of the files its
@@ -1463,6 +1566,43 @@ command reads are not keyed: a committed `tools/aws/config` that changes keeps
 the cached material, as an edited `~/.aws/config` always has. That is an
 accepted exemption. To recover, run `heph auth login --force <addr>`, which
 forgets the cached material, or wait for it to expire.
+
+`heph auth login --force` also forgets material *derived* under the
+credential, in both tiers: a credential whose source named this one in its
+`credentials`, delegated to it (`sources = ["//auth:this"]`), or is
+produced by a target whose dependency closure used it (`credentials = [...]`
+on the producer, or on any target it reaches through its deps,
+transitively), and anything derived under those, transitively. A derived
+credential's key folds its parents' keys, which are computed from
+configuration, not from the parents' material, so without this a kubeconfig
+minted with the old token would be served until it expired. Each store entry
+records `derived_from`, the addresses of every credential its material was
+derived under (transitively, so one pass over the store finds them), and each
+process-tier cell holds the same list. A producer's credentials, its own and
+its deps', are acquired before its key is computed (see above), so the list
+names each of them, a dep's included. The producer's own are read again from
+its run once it ends: what the run held, not what the process cache holds by
+then. One forgotten and acquired again while the producer waited (under
+another source) is named with what it was derived under, and what the
+producer minted from it is not written to disk, since its key names the
+identity acquired before the run. A dep's run holds its credentials out of
+the producer's sight, so heph checks the process cache instead: if any
+credential the key was computed from no longer holds the key it had when the
+run ends (forgotten, or acquired again under another source while the deps
+ran), the material is not written to disk either. It is still handed to this
+run. An entry written before the store
+recorded `derived_from` (store format 1) is never served: what it was derived
+under is unknown. The first acquisition after the upgrade replaces it.
+
+A forced login does not stop a build already running in another terminal,
+and that build can write material derived under the old token after the
+login ends: a producer or a source naming `credentials` that was minting from
+it when the login landed stores what it mints. Its key is the parent's
+configuration, which the login does not change, so it is served until it
+expires: run the forced login once that build ends, or run it again. The
+store cannot tell the old token from one acquired again under the same
+configuration, and keying derived material on its parent's material instead
+would mint it again on every refresh of the parent.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so two different tokens behind one declaration would share a
@@ -1480,8 +1620,11 @@ expansion in a path do not count: an `exec` or `file` source is persisted as
 before. Such material is still kept for the process, and the key it is handed
 out under folds in a digest of the values read (for a request, of the
 expanded request), so a credential acquired *through* it keys apart when the
-values change. An `http` or `socket` source that reads no variable keys on its
-declaration, which then is the request, and is persisted like any other.
+values change. A credential that delegates to such material is not written to
+disk either, and keys apart with it; a producer whose dependency closure used
+some is written, under a key that folds the digest. An `http` or `socket`
+source that reads no variable keys on its declaration, which then is the
+request, and is persisted like any other.
 
 That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,
 `<home>/auth.key`: 32 random bytes at mode `0600`, created on the first acquire
@@ -1532,7 +1675,8 @@ parents), so it sweeps what no process could be *served* instead. The first
 time an engine reaches the disk tier, it starts a sweep off the build that
 removes every entry `get` would refuse at that moment (lapsed, inside its skew
 margin, or with no expiry) with its files; every `files/<key>` whose entry is
-gone; and the staged files of dead processes. It keeps a usable entry, an entry
+gone; a `.heph-tmp-*` file in the root older than a minute (a tag write's
+temporary a crash left); and the staged files of dead processes. It keeps a usable entry, an entry
 that does not parse (a write may be in flight), an entry in another store
 format, and any name that is not a resolution key. Each key is removed only
 under its acquisition lock, taken without waiting — a key whose lock is held
@@ -1540,6 +1684,80 @@ is skipped — and only after its entry is read again under that lock, so an
 acquisition's fresh write is never taken for the stale entry it replaced. An
 orphan therefore lasts until the first `heph` process to acquire a credential
 after it lapses, not until logout.
+
+### What is on disk
+
+heph's material store, `<home>/auth/` (the workspace's home), holds
+credential state in plaintext, protected by its modes: one `<key>.json`
+entry per resolution key (the address, the source that won, the material's
+fields and expiry, the credentials it was derived under), and a producer's
+files under `files/<key>/`, staged under `files/live/<pid>/` until promoted.
+Directories are `0700`, entries and files `0600`.
+
+A store root found with looser modes (an older heph, a `mkdir -p` in a setup
+script) is tightened to `0700` when heph writes to it. Nothing else heph
+writes holds material: a presentation's files live in the run's sandbox and
+go with it, and no artifact, event or def carries material.
+
+**Kept out of backups.** Material must not reach a backup disk that outlives
+its expiry, so the store root is marked twice:
+
+- **`CACHEDIR.TAG`, on Linux and macOS.** The root holds a
+  [Cache Directory Tag](https://bford.info/cachedir/): a file named
+  `CACHEDIR.TAG` starting with `Signature: 8a477f597d28d172789f06886806bc55`.
+  borg (`--exclude-caches`), restic (`--exclude-caches`), GNU tar
+  (`--exclude-caches`) and the other tools that honour it skip the root's
+  contents. heph writes it, atomically, when it creates or opens the root
+  and finds none, so a root an older heph made is tagged the next time it is
+  used; a tag already there that starts with the signature is left as it is.
+  It is written through the root's descriptor, opened without following a
+  link, through a `0600` temporary (`.heph-tmp-<random>`) renamed into
+  place: a link in the tag's place is replaced, never written through, and a
+  root that is itself a link is used but not marked (neither the tag nor the
+  Time Machine attribute below).
+  A failure to write it is logged at debug, never a failure. The store's own
+  walks pass over it, and `heph auth logout`, which removes the whole root,
+  gets it back with the next write.
+- **Time Machine, on macOS.** Time Machine ignores the tag, so the root also
+  carries the extended attribute `tmutil addexclusion` sets
+  (`com.apple.metadata:com_apple_backup_excludeItem`), and Time Machine
+  leaves it, and everything under it, out. Set under the same rule as the
+  tag. A filesystem without extended attributes, or a refusal, is a warning,
+  never a failure; `tmutil isexcluded <dir>` says whether it took.
+
+A backup tool that honours neither still copies the root: exclude
+`<home>/auth` in its own configuration.
+
+**`persist = False` keeps a credential off disk.** On a credential,
+`persist = False` (default `True`) keeps its material in the acquiring
+process's memory only: it is never written to `<home>/auth/` and never read
+from it, so each `heph` process acquires it again (which can mean running its
+source's command, or a producer, once per process). What is derived from it
+stays off disk too: a credential delegating to it, a producer credential
+whose dependency closure uses it, and a credential whose source's
+`credentials` names it.
+
+```python
+target(
+    name    = "prod",
+    driver  = "auth.credential",
+    sources = [heph.auth.exec(["vault", "kv", "get", "-field=token", "secret/prod"],
+                              kind = "bearer", ttl = "10m")],
+    persist = False,   # each heph asks vault again; nothing under <home>/auth
+)
+```
+
+- An entry written before `persist = False` was declared is not served, but
+  it stays on disk until it lapses and the store's sweep removes it, or
+  `heph auth logout` does.
+- A memory-only producer's files are never promoted: they stay staged under
+  `<home>/auth/files/live/<pid>/` for the run, and the next `heph` sweeps
+  them once the process is gone.
+- The flag reaches no hash, not even the credential's def hash: it says where
+  material is kept, never which identity or what it is. Setting or clearing
+  it rebuilds nothing.
+- `heph auth status` and `heph auth explain` report nothing held on disk for
+  such a credential.
 
 ## Live state: `cache.max_age_local`
 
@@ -2003,7 +2221,7 @@ restores reproducibility, not access control.
 |---|---|
 | `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin}` per credential (`expires_at`, `login` and `needs_plugin` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
 | `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches, refresh, expiry}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), one per remote cache naming the credential (see "Remote caches"), and the refresh-ahead prediction from material already held (absent when nothing holds it; see "Predicting it" under "Refresh ahead"); it exits 0 when nothing applies. |
-| `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
+| `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails or hands back material a run would not be handed (already expired, or inside its skew margin: the run's `CredentialLapsed`, see "Where it enters a run") — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire, and a CLI that exits 0 with its cached token, expired, by the check. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material, and what was derived under it (see "Caching acquired material"). Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper <presenter>` | hidden. Forwards the calling tool's operation and stdin to the run, and prints the named presenter's answer, in whichever credential-helper protocol that presenter speaks; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
 
@@ -2051,12 +2269,15 @@ that tail reaches everything the failure does — the message, `run --json`,
 command that prints a secret it was not handed by heph (its own vendor token,
 say) has it recorded. Its stdout is the credential and is never recorded.
 
-One residual is accepted (E11): when a credential's source is a **target** (a
-producer), the credentials that target itself declares (`credentials = [...]`
-on the producer) are scrubbed from the producer's own records and log, not from
-the consumer's. A consumer whose failure or log quotes the producer's
-credentials shows them unscrubbed. The producer's material, what the credential
-presents, is scrubbed as usual; only the producer's own identity is not.
+When a credential's source is a **target** (a producer), the credentials its
+dependency closure uses (`credentials = [...]` on the producer or on a target
+it reaches through its deps) are acquired under the consumer's chain before
+the producer's key is computed, so they are scrubbed from the consumer's
+recorded failure as well as from the producer's own records and log. One
+residual is accepted (E11): the consumer's *log* is not scrubbed of them. A
+consumer whose log quotes the producer's credentials shows them unscrubbed.
+The producer's material, what the credential presents, is scrubbed as usual;
+only the producer's own identity is not.
 
 **A plugin's log lines are scrubbed too.** A cdylib plugin's `tracing` reaches
 the host through its log sink, and a presenter, a source or a driver in one
