@@ -1096,6 +1096,20 @@ impl LiveCredential {
                 waited: LAPSE_LOCK_WAIT,
             }
             .into(),
+            // Typed, as the refusal a run's helper reports.
+            Outcome::CannotRefresh(CannotRefresh::NoSandbox) => {
+                crate::engine::credential::RefreshWithoutSandbox {
+                    addr: addr.clone(),
+                    source_label: self
+                        .refresher
+                        .def
+                        .sources
+                        .get(self.refresher.source_index)
+                        .map(SourceDecl::label)
+                        .unwrap_or_default(),
+                }
+                .into()
+            }
             Outcome::CannotRefresh(why) => {
                 anyhow::anyhow!("credential {addr} expired while a target used it, and {why}")
             }
@@ -1227,12 +1241,27 @@ async fn fetch(
     addr: &Addr,
     baseline: Option<u64>,
 ) -> Fetched {
-    if let Some(a) = cell
-        .current()
-        .filter(|a| a.key == key && expires_later(a.material.expires_at, baseline))
-    {
+    let published = || {
+        cell.current()
+            .filter(|a| a.key == key && expires_later(a.material.expires_at, baseline))
+    };
+    if let Some(a) = published() {
         return Fetched::Acquired(a);
     }
+    // A chain walk holds the cell's fetch lock while it runs a source; a
+    // refresh that arrives then waits for it and takes what it published
+    // rather than run the source beside it. Bounded like the wait for the
+    // cross-process lock under a target's lock (D33): past it the refresh
+    // is busy, which is never remembered. Released before the source runs:
+    // holders under another key share the cell, not its refresh, and must
+    // not queue behind this one.
+    let Some(fetch) = cell.lock_fetch_within(LAPSE_LOCK_WAIT).await else {
+        return Fetched::Busy;
+    };
+    if let Some(a) = published() {
+        return Fetched::Acquired(a);
+    }
+    drop(fetch);
     // A file read: on the blocking pool, not a runtime worker.
     let fresher = {
         let (store, key, now) = (Arc::clone(store), key.to_string(), clock.wall());

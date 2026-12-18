@@ -32,8 +32,8 @@ pub use hcore::events::CacheDisablePhase;
 use hcore::hasync::StdCancellationToken;
 use hmodel::htaddr::Addr;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 /// Where a credentialed cache stands for this engine.

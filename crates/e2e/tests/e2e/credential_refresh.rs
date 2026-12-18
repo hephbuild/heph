@@ -220,6 +220,10 @@ target(name = "c", driver = "auth.credential",
 /// reaches the store. A bounded one would be deduplicated anyway by the
 /// cross-process lock's store re-check, and the test could not tell the
 /// cell's lock from it.
+///
+/// The refresh holds lapsed material under the key the walk acquires under,
+/// as a run's helper does: a first walk tells the key, and the cell is then
+/// emptied so the second walk runs the source again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_waits_for_a_walk_in_flight() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -238,6 +242,12 @@ target(name = "c", driver = "auth.credential",
     );
     let addr = parse_addr(CRED)?;
     tokio::time::timeout(Duration::from_secs(60), async {
+        let first = ws
+            .engine
+            .acquire_credential(&ws.engine.new_state(), &addr, &Chain::root())
+            .await?;
+        assert_eq!(first.material.fields["token"], "t1");
+        ws.engine.forget_credentials();
         let walk = tokio::spawn({
             let engine = ws.engine.clone();
             let addr = addr.clone();
@@ -248,26 +258,30 @@ target(name = "c", driver = "auth.credential",
             }
         });
         // The walk holds the cell's fetch lock once its source has started.
-        while !counter.exists() {
+        while lines(&counter) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let refreshed = refresh(&ws).await?;
+        let held = Acquired {
+            key: first.key.clone(),
+            ..never_acquired()
+        };
+        let refreshed = refresh_held(&ws.engine, CRED, held).await?;
         let walked = walk.await??;
         assert_eq!(
             (
                 walked.material.fields["token"].as_str(),
                 refreshed.fields["token"].as_str()
             ),
-            ("t1", "t1"),
+            ("t2", "t2"),
             "the refresh waits for the walk in flight and answers with its material"
         );
         anyhow::Ok(())
     })
     .await??;
     assert_eq!(
-        std::fs::read_to_string(&counter)?.lines().count(),
-        1,
-        "the source ran once"
+        lines(&counter),
+        2,
+        "the source ran once per walk, never for the refresh"
     );
     Ok(())
 }

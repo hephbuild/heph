@@ -1103,10 +1103,20 @@ impl CredentialCell {
             .map(hcore::hmemoizer::unwrap_arc_err)
     }
 
-    /// Publish `acquired` as [`set`](Self::set) does: only a later expiry
-    /// replaces the current material.
+    /// Publish a refresh's `acquired` as [`set`](Self::set) does (only a
+    /// later expiry replaces the current material), and only over material
+    /// from the same source: a refresh speaks for the source the first fetch
+    /// chose, and a consumer's walk chooses for itself.
     pub(crate) fn publish(&self, acquired: Acquired) -> bool {
-        self.set(acquired)
+        let mut current = self.current.write();
+        let replaces = current.as_ref().is_none_or(|c| {
+            c.source_index == acquired.source_index
+                && expires_later(acquired.material.expires_at, c.material.expires_at)
+        });
+        if replaces {
+            *current = Some(acquired);
+        }
+        replaces
     }
 
     /// The current material, when it is usable at `now`. Never waits on a
@@ -1135,23 +1145,13 @@ impl CredentialCell {
         later
     }
 
-    /// The current material when it is usable at `now` and came from the
-    /// source at `index`: what a refresh of that source may answer with.
-    pub(crate) fn usable_from(&self, now: SystemTime, index: usize) -> Option<Acquired> {
-        self.usable(now).filter(|a| a.source_index == index)
-    }
-
-    /// Store a refresh's material, unless the cell holds another source's: a
-    /// refresh speaks for the source the host chose, and a consumer's walk
-    /// chooses for itself.
-    fn set_refreshed(&self, acquired: Acquired) {
-        let mut current = self.current.write();
-        if current
-            .as_ref()
-            .is_none_or(|c| c.source_index == acquired.source_index)
-        {
-            *current = Some(acquired);
-        }
+    /// The fetch lock a chain walk holds, for a refresh: waited on for at
+    /// most `bound`, `None` past it.
+    pub(crate) async fn lock_fetch_within(
+        &self,
+        bound: std::time::Duration,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout(bound, self.fetch.lock()).await.ok()
     }
 
     /// Hold the fetch lock, as a frame walking the chain does.
@@ -1749,7 +1749,7 @@ impl Engine {
             let held = self
                 .credential_cache
                 .cell(&addr_s, chain.keys())
-                .usable(SystemTime::now());
+                .usable(self.wall_clock.now());
             let index = match &held {
                 Some(a) => a.source_index,
                 None => {
@@ -1825,8 +1825,8 @@ impl Engine {
             let stored = !prepare_all
                 && key.as_deref().is_some_and(|k| {
                     self.credential_store()
-                        .get(k, SystemTime::now())
-                        .inspect(|hit| redact_plugin_logs(&hit.material))
+                        .get(k, self.wall_clock.now())
+                        .inspect(|hit| redact_plugin_logs(k, &hit.material))
                         .is_some()
                 });
             if !stored {
@@ -3627,8 +3627,9 @@ impl Engine {
         self.credential_store_swept.call_once(|| {
             let store = self.credential_store();
             let lock = Arc::clone(&self.credential_lock);
+            let now = self.wall_clock.now();
             drop(tokio::task::spawn_blocking(move || {
-                let swept = store.sweep(SystemTime::now(), |key| lock.try_write(key));
+                let swept = store.sweep(now, |key| lock.try_write(key));
                 tracing::debug!(
                     entries = swept.entries,
                     orphan_files = swept.orphan_files,
@@ -5454,6 +5455,7 @@ mod tests {
         fn yields(
             &self,
             _config: &serde_json::Value,
+            _kinds: &[hplugin::credential::source::MaterialKindDecl],
         ) -> anyhow::Result<hplugin::credential::source::Yield> {
             Ok(hplugin::credential::source::Yield::Deferred)
         }
