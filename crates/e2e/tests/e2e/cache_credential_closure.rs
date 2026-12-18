@@ -879,8 +879,9 @@ struct Gen {
     /// `get` of `//gen:a` builds `//gen:b` through the executor first, during
     /// the walk.
     build: bool,
-    /// Every `get` sleeps this long first: a slow walk that builds nothing.
-    slow_get: Option<Duration>,
+    /// `get` of `//gen:a` waits for a permit here: a walk held until the
+    /// test releases it, which builds nothing.
+    held: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// The fixture, but `//tools:dep` depends on `//gen:a`, which a
@@ -926,7 +927,7 @@ fn setup_gen_in(spec: &Gen, counters: &Counters, cache: &Cache) -> anyhow::Resul
             } else {
                 Vec::new()
             },
-            slow_get: spec.slow_get,
+            held_get: spec.held.clone().map(|h| (addr("//gen:a"), h)),
             ..Faults::default()
         },
     )?;
@@ -1041,10 +1042,11 @@ async fn lookups_skip_while_the_closure_walk_runs() -> anyhow::Result<()> {
 }
 
 /// D2: a target outside the closure waits for the walk instead of skipping,
-/// and gets its remote hit. The walk is slow (every `get` of the provider
-/// behind `//gen:a` sleeps) but builds nothing, so every app's lookup waits
-/// for it. One workspace warms the cache; a second, with a cold local cache
-/// (the next machine), pulls every app instead of running it.
+/// for as long as the walk takes (no clock), and gets its remote hit. The
+/// walk is held on `//gen:a`'s `get` until every app's lookup is waiting on
+/// it, then for a while longer, and builds nothing. One workspace warms the
+/// cache; a second, with a cold local cache (the next machine), pulls every
+/// app instead of running it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_outside_the_closure_waits_for_the_walk_and_gets_its_remote_hit()
 -> anyhow::Result<()> {
@@ -1054,20 +1056,40 @@ async fn a_target_outside_the_closure_waits_for_the_walk_and_gets_its_remote_hit
         dep_built: dir.path().join("dep-built"),
     };
     let cache = Cache::start(counters.ran.clone());
-    let spec = Gen {
-        slow_get: Some(Duration::from_millis(300)),
-        ..Gen::default()
-    };
-    let warm = setup_gen_in(&spec, &counters, &cache)?;
+    let warm = setup_gen_in(&Gen::default(), &counters, &cache)?;
     run(&warm.engine, "//app:all", "//auth:cache", false).await?;
     let warmed = app_outputs(&warm.engine).await?;
     assert!(puts(&cache.seen()) >= 4, "{:?}", cache.seen());
 
-    let cold = setup_gen_in(&spec, &counters, &cache)?;
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let cold = setup_gen_in(
+        &Gen {
+            held: Some(Arc::clone(&held)),
+            ..Gen::default()
+        },
+        &counters,
+        &cache,
+    )?;
     let before = cache.seen().len();
-    let closure = run(&cold.engine, "//app:all", "//auth:cache", false)
-        .await?
-        .context("the walk ran")?;
+    let rs = cold.engine.new_state();
+    let running = tokio::spawn({
+        let (engine, rs) = (Arc::clone(&cold.engine), rs.clone());
+        async move { run_in(&engine, rs, "//app:all", "//auth:cache", false).await }
+    });
+    let credential = addr("//auth:cache");
+    tokio::time::timeout(BOUND, async {
+        while rs.cache_closure_waiters(&credential) < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the four apps never all waited on the walk")?;
+    // Held a while longer: the lookups keep waiting, none gives up.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rs.cache_closure_waiters(&credential), 4);
+    assert!(!running.is_finished());
+    held.add_permits(1);
+    let closure = running.await??.context("the walk ran")?;
     assert!(!closure.contains(&addr("//app:a1")), "{closure:?}");
     assert_eq!(
         app_outputs(&cold.engine).await?,
@@ -1089,8 +1111,9 @@ async fn a_target_outside_the_closure_waits_for_the_walk_and_gets_its_remote_hit
     Ok(())
 }
 
-/// How long the cycle below may take: well under the walk wait's 20s
-/// backstop, so a run that only finishes because the backstop fired fails.
+/// How long the cycle below may take. The walk's wait has no clock, so only
+/// the provider build releasing `//app:a1` ends it: a run that does not
+/// finish within this hangs.
 const CYCLE_BOUND: Duration = Duration::from_secs(10);
 
 /// D2, the cycle the spec feared: `//app:a1` starts the walk and would wait

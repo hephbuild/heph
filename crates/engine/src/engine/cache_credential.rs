@@ -27,6 +27,7 @@ use anyhow::Context as _;
 use hbuiltins::plugincredential::{CredentialDef, DRIVER_NAME, parse_declaration};
 use hcore::events::BuildEventKind;
 pub use hcore::events::CacheDisablePhase;
+use hcore::hasync::StdCancellationToken;
 use hmodel::htaddr::Addr;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -892,6 +893,14 @@ impl CacheClosures {
         }
     }
 
+    /// The lookups holding the running walk's `ended`, i.e. waiting on it.
+    fn waiters(&self, credential: &Addr) -> usize {
+        match self.0.lock().get(credential) {
+            Some(ClosureSlot::Walking { ended, .. }) => ended.receiver_count(),
+            _ => 0,
+        }
+    }
+
     /// The closure set of `credential` on this request, sorted, once its walk
     /// finished; `None` while unknown. For tests.
     pub(crate) fn members(&self, credential: &Addr) -> Option<Vec<Addr>> {
@@ -968,12 +977,6 @@ impl Drop for ProviderBuild<'_> {
     }
 }
 
-/// How long a target waits on a closure walk before it skips the cache
-/// (`closure_pending`): the walk reads definitions only, so it is normally
-/// done well within this. A bound on a slow walk, not the deadlock argument,
-/// which needs none (see [`Engine::wait_for_walk`]).
-const WALK_WAIT: Duration = Duration::from_secs(20);
-
 /// Where a target asks for its credentialed caches' first fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Point {
@@ -986,19 +989,47 @@ enum Point {
 }
 
 /// Wait for a closure walk to end, from a task that is no frame (a target's
-/// upload): `true` once it ended, `false` on cancellation or after
-/// [`WALK_WAIT`].
+/// upload): `true` once it ended, `false` on cancellation. No clock: the
+/// task holds nothing the walk can need (see
+/// [`Engine::bootstrap_cache_credentials_for_upload`]).
 async fn wait_for_walk_detached(
-    rs: &RequestState,
+    ctoken: &StdCancellationToken,
     mut ended: tokio::sync::watch::Receiver<()>,
 ) -> bool {
     use hcore::hasync::Cancellable as _;
     tokio::select! {
         biased;
-        () = rs.ctoken().cancelled() => false,
-        // Nothing is ever sent: `Err` is the slot dropped, the walk ended.
+        () = ctoken.cancelled() => false,
+        // Nothing is ever sent: `Err` is the slot dropped, the walk ended
+        // (recorded, failed or abandoned).
         _ = ended.changed() => true,
-        () = tokio::time::sleep(WALK_WAIT) => false,
+    }
+}
+
+/// Wait for a closure walk to end (`ended`) from a target's frame, while
+/// that cannot deadlock: `true` once it ended, `false` to skip the cache
+/// instead (`closure_pending`) because a provider build is in flight or
+/// starts, or the request is cancelled. See [`Engine::wait_for_walk`] for
+/// why. No clock: a walk that takes long is waited for as long as it takes.
+async fn wait_for_walk_unless_building(
+    builds: &ProviderBuilds,
+    ctoken: &StdCancellationToken,
+    mut ended: tokio::sync::watch::Receiver<()>,
+) -> bool {
+    use hcore::hasync::Cancellable as _;
+    // Subscribed before reading the count: a build that starts after the
+    // read is announced after the subscription, and wakes the select.
+    let mut started = builds.started.subscribe();
+    if builds.in_flight.load(Ordering::SeqCst) > 0 {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = ctoken.cancelled() => false,
+        // Nothing is ever sent: `Err` is the slot dropped, the walk ended
+        // (recorded, failed or abandoned).
+        _ = ended.changed() => true,
+        _ = started.changed() => false,
     }
 }
 
@@ -1082,8 +1113,9 @@ impl Engine {
     /// a provider's executor built, which the walk does not see) finds its
     /// result done; the request's dependency graph refuses that edge as a
     /// cycle, and the fetch skips rather than fails ([`Self::first_fetch`]).
-    /// Bounded, like the wait there, by [`WALK_WAIT`] and the request's
-    /// cancellation; the upload as a whole by its own deadline.
+    /// The wait has no clock of its own: it ends with the walk or the
+    /// request's cancellation, and the upload as a whole with its own
+    /// deadline.
     ///
     /// Counts no skip of its own: the lookup counted its own, and an upload
     /// that still finds the cache off counts one per operation it skips.
@@ -1125,9 +1157,10 @@ impl Engine {
                 if start {
                     self.spawn_closure_walk(rs, credential);
                 }
+                tracing::debug!(target_addr = %target, credential = %credential, ?point, "waiting for the cache credential's closure walk");
                 let ended = match point {
                     Point::PreLock => self.wait_for_walk(rs, ended).await,
-                    Point::Upload => wait_for_walk_detached(rs, ended).await,
+                    Point::Upload => wait_for_walk_detached(rs.ctoken(), ended).await,
                 };
                 verdict = if ended {
                     // Asked once more, never to wait again: a walk still
@@ -1344,46 +1377,53 @@ impl Engine {
     /// `true` once it ended, `false` to skip the cache instead
     /// (`closure_pending`).
     ///
-    /// Why this cannot deadlock. The waiting frame is a target at its
-    /// pre-lock point (D18): it holds no write lock, no resource slot and no
-    /// upload permit, only its own in-flight result and riding reads on its
-    /// dependencies, and those are reached only by another target's run. The
-    /// walk reads specs and defs (`get_spec`, `get_def`, declarations); it
-    /// takes no lock and no slot. The one way from there to any target's run
-    /// is a provider asking for a build through its executor
-    /// ([`ProviderBuilds`]): a provider's `get` (or `list`) building a target
-    /// first, the go provider's `_golist` for one. So a chain of waits from
-    /// the walk to this frame, the cycle the spec feared (walk → provider
-    /// `get` → executor build → … → this frame → walk), passes through a
-    /// provider build in flight. This frame waits only while none is: it
-    /// reads zero before it waits, and leaves the moment one starts, whatever
-    /// request or walk it serves. A target built under the walk itself never
-    /// gets here (it is marked, and skips). So the walk never waits on a
-    /// waiting frame. The wait also ends when the request is cancelled, and
-    /// after [`WALK_WAIT`] in any case, so a coupling no one modelled (a
-    /// plugin's provider and driver sharing a lock) costs a delay, never a
-    /// hang.
+    /// There is no clock: the frame waits for as long as the walk takes. A
+    /// slow walk (a large package to evaluate, a provider's `get` doing
+    /// network work) costs that time, and every waiter then reads the remote
+    /// cache instead of rebuilding what it could have downloaded.
+    ///
+    /// Why this cannot deadlock. A deadlock needs a chain of waits from the
+    /// walk back to this frame.
+    ///
+    /// What the waiting frame holds. It is a target at its pre-lock point
+    /// (D18): no write lock, no resource slot, no upload permit. It holds its
+    /// own in-flight result and riding reads on its dependencies. Only
+    /// another target's result waits on the first; only a writer of one of
+    /// those dependencies waits on the second, and a writer is a target's
+    /// run. So whatever waits on this frame is a target being built.
+    ///
+    /// What the walk can wait on. It runs in a task of its own and calls
+    /// only `get_spec` and `get_def` (a provider's `get`, a driver's `parse`,
+    /// and the spec reads of scratch and credential references). It takes no
+    /// lock and no slot. A driver's `parse` is handed no executor
+    /// (`ParseRequest`), nor is its `run`. Every memoized step runs in a task
+    /// of its own, so no frame's await order can hold one back. The one way
+    /// from a spec or a def to any target's run is a provider asking for a
+    /// build through its executor (`ProviderExecutor::result`, counted in
+    /// [`ProviderBuilds`]): a provider's `get` or `list` building a target
+    /// first, the go provider's `_golist` for one.
+    ///
+    /// So every chain from the walk to this frame (walk → provider `get` →
+    /// executor build → … → this frame → walk, the cycle the spec feared)
+    /// passes through a provider build in flight on this engine. This frame
+    /// waits only while none is: it reads zero before it waits, and leaves
+    /// the moment one starts, whatever request or walk it serves. A target
+    /// built under the walk itself never gets here (it is marked, and skips).
+    /// So the walk never waits on a waiting frame.
+    ///
+    /// What does not count as a build, and need not. A plugin whose provider
+    /// `get` waits on a lock its own driver holds through a run makes the
+    /// walk as slow as that run. That run waits on no frame (a driver is
+    /// handed no executor), so it ends, and the walk with it. The wait also
+    /// ends when the request is cancelled, and wakes when the walk ends in
+    /// any way: recorded, failed (a cycle, an unresolvable tool), cancelled,
+    /// or its task dropped or panicking ([`WalkGuard`]).
     async fn wait_for_walk(
         &self,
         rs: &RequestState,
-        mut ended: tokio::sync::watch::Receiver<()>,
+        ended: tokio::sync::watch::Receiver<()>,
     ) -> bool {
-        use hcore::hasync::Cancellable as _;
-        // Subscribed before reading the count: a build that starts after the
-        // read is announced after the subscription, and wakes the select.
-        let mut started = self.provider_builds.started.subscribe();
-        if self.provider_builds.in_flight.load(Ordering::SeqCst) > 0 {
-            return false;
-        }
-        tokio::select! {
-            biased;
-            () = rs.ctoken().cancelled() => false,
-            // Nothing is ever sent: `Err` is the slot dropped, the walk ended
-            // (recorded or abandoned).
-            _ = ended.changed() => true,
-            _ = started.changed() => false,
-            () = tokio::time::sleep(WALK_WAIT) => false,
-        }
+        wait_for_walk_unless_building(&self.provider_builds, rs.ctoken(), ended).await
     }
 
     /// Record a walk's outcome on this request. A cycle or a failure turns
@@ -1579,6 +1619,12 @@ impl RequestState {
     pub fn cache_closure(&self, credential: &Addr) -> Option<Vec<Addr>> {
         self.data.cache_closures.members(credential)
     }
+
+    /// How many lookups wait on `credential`'s closure walk on this request
+    /// right now; 0 once it ended. For tests and diagnostics.
+    pub fn cache_closure_waiters(&self, credential: &Addr) -> usize {
+        self.data.cache_closures.waiters(credential)
+    }
 }
 
 /// The error a client sees when it is asked for material it does not have.
@@ -1726,6 +1772,160 @@ mod tests {
             ),
             "a frame left over from an abandoned walk does not start one"
         );
+    }
+
+    /// A lookup waiting on the walk, from its frame (`frame: true`) or its
+    /// upload task, spawned so the test can move the clock under it.
+    fn waiting(
+        builds: &Arc<ProviderBuilds>,
+        ctoken: &StdCancellationToken,
+        ended: tokio::sync::watch::Receiver<()>,
+        frame: bool,
+    ) -> tokio::task::JoinHandle<bool> {
+        let (builds, ctoken) = (Arc::clone(builds), ctoken.clone());
+        tokio::spawn(async move {
+            if frame {
+                wait_for_walk_unless_building(&builds, &ctoken, ended).await
+            } else {
+                wait_for_walk_detached(&ctoken, ended).await
+            }
+        })
+    }
+
+    /// The second lookup on a walk the first one claimed: its `ended`.
+    fn second_lookup(
+        closures: &CacheClosures,
+        cred: &Addr,
+        app: &Addr,
+    ) -> tokio::sync::watch::Receiver<()> {
+        assert!(matches!(
+            closures.verdict(app, cred, false, true),
+            Verdict::Pending { start: true, .. }
+        ));
+        let Verdict::Pending {
+            start: false,
+            ended,
+        } = closures.verdict(app, cred, false, true)
+        else {
+            panic!("a lookup during the walk waits");
+        };
+        ended
+    }
+
+    /// Lets every task the test spawned run as far as it can, without moving
+    /// the clock.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The user's rule for the walk's wait: no clock. A lookup outside the
+    /// set, from its frame or its upload, waits for a walk that takes an
+    /// hour (well past the 20s this wait used to give up after), then asks
+    /// again and fetches.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_waits_for_the_walk_however_long_it_takes() {
+        let closures = CacheClosures::default();
+        let builds = Arc::new(ProviderBuilds::default());
+        let ctoken = StdCancellationToken::new();
+        let (cred, tool, app) = (addr("//auth:cache"), addr("//tools:cli"), addr("//app:a"));
+        let ended = second_lookup(&closures, &cred, &app);
+        let frame = waiting(&builds, &ctoken, ended.clone(), true);
+        let upload = waiting(&builds, &ctoken, ended, false);
+        settle().await;
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        settle().await;
+        assert!(!frame.is_finished(), "the frame still waits after an hour");
+        assert!(
+            !upload.is_finished(),
+            "the upload still waits after an hour"
+        );
+        closures.finish(&cred, HashSet::from([tool]), false);
+        assert!(frame.await.expect("join"), "the walk's end ends the wait");
+        assert!(upload.await.expect("join"), "the walk's end ends the wait");
+        assert!(
+            matches!(closures.verdict(&app, &cred, false, false), Verdict::Fetch),
+            "asked again, a target outside the set fetches"
+        );
+    }
+
+    /// A walk that fails (a cycle, a tool that cannot be resolved) or never
+    /// finishes (cancelled, its task dropped) wakes every waiter, and asked
+    /// again none of them waits a second time.
+    #[tokio::test(start_paused = true)]
+    async fn a_walk_that_fails_or_is_abandoned_releases_its_waiters() {
+        let builds = Arc::new(ProviderBuilds::default());
+        let ctoken = StdCancellationToken::new();
+        let (cred, app) = (addr("//auth:cache"), addr("//app:a"));
+
+        let closures = CacheClosures::default();
+        let ended = second_lookup(&closures, &cred, &app);
+        let frame = waiting(&builds, &ctoken, ended.clone(), true);
+        let upload = waiting(&builds, &ctoken, ended, false);
+        settle().await;
+        closures.finish(&cred, HashSet::new(), true);
+        assert!(frame.await.expect("join"));
+        assert!(upload.await.expect("join"));
+        assert!(skipped(
+            &closures.verdict(&app, &cred, false, false),
+            CacheSkipReason::ClosureFailed
+        ));
+
+        let closures = CacheClosures::default();
+        let ended = second_lookup(&closures, &cred, &app);
+        let frame = waiting(&builds, &ctoken, ended.clone(), true);
+        let upload = waiting(&builds, &ctoken, ended, false);
+        settle().await;
+        closures.abandon(&cred);
+        assert!(frame.await.expect("join"));
+        assert!(upload.await.expect("join"));
+        assert!(skipped(
+            &closures.verdict(&app, &cred, false, false),
+            CacheSkipReason::ClosurePending
+        ));
+    }
+
+    /// The wait's two other ends: the request's cancellation (frame and
+    /// upload), and, for a frame only, a provider build in flight when it
+    /// would start or starting while it waits (the deadlock guard).
+    #[tokio::test(start_paused = true)]
+    async fn the_walks_wait_ends_on_cancellation_or_a_provider_build() {
+        let (cred, app) = (addr("//auth:cache"), addr("//app:a"));
+        let closures = CacheClosures::default();
+        let ended = second_lookup(&closures, &cred, &app);
+        let builds = Arc::new(ProviderBuilds::default());
+
+        let ctoken = StdCancellationToken::new();
+        let frame = waiting(&builds, &ctoken, ended.clone(), true);
+        let upload = waiting(&builds, &ctoken, ended.clone(), false);
+        settle().await;
+        ctoken.cancel();
+        assert!(!frame.await.expect("join"), "cancelled: skip");
+        assert!(!upload.await.expect("join"), "cancelled: skip");
+
+        let ctoken = StdCancellationToken::new();
+        {
+            let _build = builds.enter();
+            let frame = waiting(&builds, &ctoken, ended.clone(), true);
+            assert!(!frame.await.expect("join"), "a build in flight: no wait");
+        }
+        let frame = waiting(&builds, &ctoken, ended.clone(), true);
+        let upload = waiting(&builds, &ctoken, ended, false);
+        settle().await;
+        let build = builds.enter();
+        assert!(
+            !frame.await.expect("join"),
+            "a build started: the frame leaves"
+        );
+        drop(build);
+        settle().await;
+        assert!(
+            !upload.is_finished(),
+            "an upload task is no frame: it waits through the build"
+        );
+        closures.finish(&cred, HashSet::new(), false);
+        assert!(upload.await.expect("join"));
     }
 
     /// D36: a lookup released from the walk's wait is remembered across the

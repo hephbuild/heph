@@ -1076,20 +1076,31 @@ target and nested credentials, and their inputs, transitively). The walk
 reads definitions; it builds nothing. It runs in a task of its own, never in
 the frame of the target that started it, and ends with the request. While it
 runs, a lookup waits for it, holding no lock, so a target outside the set
-still gets its remote hit. A lookup skips the cache instead (counted as
-`closure_pending`) when waiting could deadlock or stall:
+still gets its remote hit. The wait has no time limit: a slow walk (a large
+package to evaluate, a provider doing network work in its `get`) delays the
+lookups for as long as it takes, and they then read the cache rather than
+rebuild what they could have downloaded. The wait ends when the walk ends,
+however it ends (finished, failed, cancelled). A lookup skips the cache
+instead (counted as `closure_pending`) only when waiting could deadlock:
 
 - the target is built by a provider's executor under the walk, which may be
   waiting on it;
 - any provider is building a target through its executor, the one way the
   walk can come to wait on a target's run (the wait ends the moment one
   starts);
-- the walk has not ended after 20 seconds, or the request is cancelled.
+- the request is cancelled.
+
+Why nothing else can deadlock: a waiting lookup holds no write lock, no
+resource slot and no upload permit, only its own unfinished result and reads
+on its dependencies, which only another target's run waits on. The walk
+reads definitions (a provider's `get`, a driver's `parse`), and the one way
+from there to a target's run is a provider building through its executor.
 
 That skip is the lookup's only. The target's upload, after its run, asks
-again: it waits for the walk whatever is building (it holds no lock and
-nothing waits on it), and a target outside the set then fetches the
-credential and writes to the cache.
+again: it waits for the walk whatever is building, again with no time limit
+(it holds no lock and nothing waits on it; the upload as a whole keeps its
+own deadline), and a target outside the set then fetches the credential and
+writes to the cache.
 
 Once it is done:
 
