@@ -1632,6 +1632,24 @@ mod tests {
         }
     }
 
+    /// A plugin built before sources could sign in themselves (method
+    /// `SOURCE_SIGN_IN`, 0.26.0) is refused at load, naming both versions:
+    /// never loaded to fail mid-login on a method it does not know (D-S2).
+    #[test]
+    fn a_plugin_before_source_sign_in_is_refused_at_load() {
+        let text = refusal(Some("0.25.3"));
+        assert!(
+            text.contains("plugin 0.25.3") && text.contains(plugin_abi::ABI_SEMVER),
+            "{text}"
+        );
+        assert!(
+            !accepted_plugin_abi()
+                .expect("MIN_PLUGIN_ABI")
+                .matches(&semver::Version::new(0, 25, 99)),
+            "the sign-in methods raised MIN_PLUGIN_ABI past 0.25"
+        );
+    }
+
     /// **P14 / U40: a plugin from before create errors is refused.** A 0.21
     /// create reports a failure by logging and returning an empty bundle, or
     /// aborts on a panic, and leaves `PluginComponents.meta` empty, which this

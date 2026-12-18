@@ -1498,11 +1498,12 @@ mod tests {
             addr: crate::htaddr::parse_addr("//auth:t").expect("addr"),
             source: "exec(cli)".to_owned(),
             login: vec![],
+            reason: Some("not signed in".to_owned()),
         });
         assert_eq!(
             render_anyhow_to_string(&e, false).as_deref(),
             Some(
-                "error: credential //auth:t needs a sign-in (exec(cli))\n\
+                "error: credential //auth:t needs a sign-in (exec(cli)): not signed in\n\
                  help: run `heph auth login //auth:t`\n"
             )
         );

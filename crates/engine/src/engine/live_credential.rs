@@ -881,13 +881,19 @@ impl LiveCredential {
         &self.clock
     }
 
-    /// The source a refresh re-runs declares a `login`: a failure of its
-    /// command is what a lapsed sign-in looks like, and `heph auth login`
-    /// may repair it.
+    /// The source a refresh re-runs has a sign-in (a `login`, or one it
+    /// drives itself): a failure of its command is what a lapsed sign-in
+    /// looks like, and `heph auth login` may repair it.
     pub fn source_signs_in(&self) -> bool {
-        self.refresher
-            .source()
-            .is_some_and(|s| !s.login().is_empty())
+        let Some(source) = self.refresher.source() else {
+            return false;
+        };
+        !source.login().is_empty()
+            || self
+                .refresher
+                .engine
+                .upgrade()
+                .is_some_and(|engine| engine.has_sign_in(source))
     }
 
     /// The stamp of the store entry a refresh reads and writes: what re-arms

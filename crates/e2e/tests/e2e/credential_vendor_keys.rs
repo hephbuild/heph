@@ -600,6 +600,72 @@ fn gcp_token_env_keys_as_the_hand_written_presentations() {
     );
 }
 
+/// `heph.aws.sso_account(...)`'s source keys as the component dict an
+/// author could write by hand, its config keys in any order (the config is
+/// keyed with its maps sorted), and the key is pinned. The sign-in
+/// generation joins it per user at acquire, beside the parents; it is not
+/// part of this key.
+#[test]
+fn sso_account_resolution_key() {
+    let aws = || hplugin_aws::functions::functions("aws");
+    let declared = vendor_call(
+        aws(),
+        "sso_account",
+        &[
+            ("account_id", s("123456789012")),
+            ("start_url", s("https://acme.awsapps.com/start/#/")),
+            ("sso_region", s("eu-west-1")),
+            ("tools", s("//tools:aws")),
+            ("role", s("Developer")),
+        ],
+    );
+    // Written out, config keys in reverse order.
+    let by_hand = map(&[
+        ("kind", s("aws.sso_account")),
+        (
+            "config",
+            map(&[
+                ("start_url", s("https://acme.awsapps.com/start")),
+                ("sso_region", s("eu-west-1")),
+                ("session", s("heph")),
+                ("role", s("Developer")),
+                ("bin", s("aws")),
+                ("account_id", s("123456789012")),
+            ]),
+        ),
+        ("tools", list(&["//tools:aws"])),
+        (
+            "present",
+            map(&[("helper", map(&[("presenter", s("aws"))]))]),
+        ),
+    ]);
+    let no_role = vendor_call(
+        aws(),
+        "sso_account",
+        &[
+            ("account_id", s("123456789012")),
+            ("start_url", s("https://acme.awsapps.com/start")),
+            ("sso_region", s("eu-west-1")),
+            ("tools", s("//tools:aws")),
+        ],
+    );
+    check(
+        vec![
+            ("aws_sso_account", declared),
+            ("aws_sso_account_by_hand", by_hand),
+            ("aws_sso_account_no_role", no_role),
+        ],
+        GOLDEN_SSO_ACCOUNT,
+    );
+}
+
+// Captured when `heph.aws.sso_account` was added (cred/8).
+const GOLDEN_SSO_ACCOUNT: &[(&str, &str)] = &[
+    ("aws_sso_account", "188a6954e83b8b5b"),
+    ("aws_sso_account_by_hand", "188a6954e83b8b5b"),
+    ("aws_sso_account_no_role", "63e5e98bc84aaaa1"),
+];
+
 const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
     // Moved once, when `adc = True` became the default (it was
     // 383780d271338e6a, now `adc = False`'s): a credential that presented

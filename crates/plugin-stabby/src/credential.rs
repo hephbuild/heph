@@ -11,10 +11,12 @@
 //! itself.
 
 use crate::abi::{
-    CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND,
-    DynCredentialPresenter, DynCredentialSource, DynSourceContext, PRESENTER_ADMIT,
-    PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
-    PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS,
+    CONTEXT_CHOICE, CONTEXT_CHOOSE, CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT,
+    CONTEXT_RUN_COMMAND, CONTEXT_RUN_INTERACTIVE, CONTEXT_STATE_DIR, CONTEXT_STATE_READ,
+    CONTEXT_STATE_REMOVE, CONTEXT_STATE_WRITE, DynCredentialPresenter, DynCredentialSource,
+    DynSourceContext, PRESENTER_ADMIT, PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE,
+    PRESENTER_PRESENT, PRESENTER_REQUIRES, PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE,
+    SOURCE_LOGIN, SOURCE_PROBE, SOURCE_SIGN_IN, SOURCE_SIGN_IN_STATUS, SOURCE_YIELDS,
     StableCredentialPresenterDyn, StableCredentialSourceDyn, StableSourceContext,
 };
 use crate::credential_wire::{self, ERR, OK, Reply};
@@ -23,9 +25,11 @@ use crate::vtable::dynify;
 use anyhow::Context as _;
 use futures::StreamExt as _;
 use hcore::diagnostic::Stage;
+use hplugin::credential::sign_in::state_bytes;
 use hplugin::credential::source::{
-    Acquired, CommandRequest, CredentialSource, MaterialKindDecl, ProbeOutcome, SourceContext,
-    Yield,
+    Acquired, ChoiceRequest, CommandRequest, CredentialSource, HostRefusal, LoginContext,
+    LoginRequest, MaterialKindDecl, ProbeOutcome, SignIn, SignInDecl, SignInReport, SignInStatus,
+    SourceContext, Yield,
 };
 use hplugin::credential::{
     AcceptedField, Admission, CheckRequest, Claim, CredentialPresenter, MergeRequest, Merged,
@@ -199,25 +203,28 @@ impl PluginSource {
     }
 
     /// `method` with the host's context: the plugin's future runs while this
-    /// one answers its context calls from `ctx`, which it borrows for no
-    /// longer than this call.
+    /// one answers its context calls from `lent`, which it borrows for no
+    /// longer than this call. A [`HostRefusal`] from a context call ends the
+    /// call with that error (I-S10): the plugin's future is dropped, and its
+    /// later context calls answer "used after its call ended".
     async fn invoke<T: DeserializeOwned>(
         &self,
         method: u32,
         what: &str,
-        ctx: &dyn SourceContext,
-        config: &serde_json::Value,
+        lent: Lent<'_>,
+        body: SVec<u8>,
     ) -> anyhow::Result<T> {
         let component = self.component();
+        let ctx = lent.source();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CtxCall>();
         let env = Arc::new(EnvSlot::default());
         let handle = HostSourceContext::wrap(
             ctx.root().to_path_buf(),
             ctx.kinds().to_vec(),
+            ctx.state_dir().and_then(|p| p.to_str()).map(str::to_owned),
             Arc::clone(&env),
             tx,
         );
-        let body = request(config)?;
         // `ctx` is lent to the slot only inside these two calls (the entry
         // point and each poll), never across an await: see `EnvSlot`.
         let fut = env.lend(ctx, || self.handle.invoke(method, body, handle));
@@ -227,13 +234,41 @@ impl PluginSource {
         let mut serving = futures::stream::FuturesUnordered::new();
         let reply = loop {
             tokio::select! {
-                reply = &mut guest => break reply,
-                Some(call) = rx.recv() => serving.push(serve(ctx, call)),
-                Some(()) = serving.next(), if !serving.is_empty() => {}
+                reply = &mut guest => break Ok(reply),
+                Some(call) = rx.recv() => serving.push(serve(lent, call)),
+                Some(refused) = serving.next(), if !serving.is_empty() => {
+                    if let Some(refusal) = refused {
+                        break Err(refusal);
+                    }
+                }
             }
         };
+        let reply =
+            reply.with_context(|| format!("credential source `{component}` during {what}"))?;
         answer(&reply, Stage::Run, &self.plugin, &component)
             .with_context(|| format!("credential source `{component}` during {what}"))
+    }
+
+    /// A synchronous call into the plugin, at parse.
+    fn call_sync<T: DeserializeOwned>(
+        &self,
+        method: u32,
+        what: &str,
+        body: SVec<u8>,
+    ) -> anyhow::Result<T> {
+        let component = self.component();
+        // Host-side only, as in `guarded`: a panic in the plugin aborts in
+        // the plugin, and the SDK's catch turns it into an error reply.
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.handle.call(method, body)
+        }))
+        .map_err(|p| {
+            anyhow::anyhow!(
+                "credential source `{component}` panicked during {what}: {}",
+                panic_text(p.as_ref())
+            )
+        })?;
+        answer(&reply, Stage::Parse, &self.plugin, &component)
     }
 }
 
@@ -248,20 +283,7 @@ impl CredentialSource for PluginSource {
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],
     ) -> anyhow::Result<Yield> {
-        let component = self.component();
-        let body = request(&(config, kinds))?;
-        // Host-side only, as in `guarded`: a panic in the plugin aborts in
-        // the plugin, and the SDK's catch turns it into an error reply.
-        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.handle.call(SOURCE_YIELDS, body)
-        }))
-        .map_err(|p| {
-            anyhow::anyhow!(
-                "credential source `{component}` panicked during yields: {}",
-                panic_text(p.as_ref())
-            )
-        })?;
-        answer(&reply, Stage::Parse, &self.plugin, &component)
+        self.call_sync(SOURCE_YIELDS, "yields", request(&(config, kinds))?)
     }
 
     async fn probe(
@@ -269,7 +291,8 @@ impl CredentialSource for PluginSource {
         ctx: &dyn SourceContext,
         config: &serde_json::Value,
     ) -> anyhow::Result<ProbeOutcome> {
-        self.invoke(SOURCE_PROBE, "probe", ctx, config).await
+        self.invoke(SOURCE_PROBE, "probe", Lent::Source(ctx), request(config)?)
+            .await
     }
 
     async fn acquire(
@@ -277,9 +300,99 @@ impl CredentialSource for PluginSource {
         ctx: &dyn SourceContext,
         config: &serde_json::Value,
     ) -> anyhow::Result<Acquired> {
-        self.invoke(SOURCE_ACQUIRE, "acquire", ctx, config).await
+        self.invoke(
+            SOURCE_ACQUIRE,
+            "acquire",
+            Lent::Source(ctx),
+            request(config)?,
+        )
+        .await
+    }
+
+    /// Always `Some`: whether the plugin's source signs in is its answer to
+    /// [`sign_in_decl`](CredentialSource::sign_in_decl), which the host asks
+    /// first.
+    fn sign_in(&self) -> Option<&dyn SignIn> {
+        Some(self)
+    }
+
+    /// The plugin's answer to `SOURCE_SIGN_IN`. An error is an error, never
+    /// read as "no sign-in" (D-S2).
+    fn sign_in_decl(&self, config: &serde_json::Value) -> anyhow::Result<Option<SignInDecl>> {
+        self.call_sync(SOURCE_SIGN_IN, "sign_in", request(config)?)
     }
 }
+
+#[async_trait::async_trait]
+impl SignIn for PluginSource {
+    fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
+        self.sign_in_decl(config)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "credential source `{}` does not sign in itself",
+                self.component()
+            )
+        })
+    }
+
+    async fn login(
+        &self,
+        ctx: &dyn LoginContext,
+        config: &serde_json::Value,
+        req: LoginRequest,
+    ) -> anyhow::Result<SignInReport> {
+        self.invoke(
+            SOURCE_LOGIN,
+            "login",
+            Lent::Login(ctx),
+            request(&(config, req))?,
+        )
+        .await
+    }
+
+    async fn status(
+        &self,
+        ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<SignInStatus> {
+        self.invoke(
+            SOURCE_SIGN_IN_STATUS,
+            "sign-in status",
+            Lent::Source(ctx),
+            request(config)?,
+        )
+        .await
+    }
+}
+
+/// The context one source call was handed: a build's, or `heph auth
+/// login`'s, the only one that answers the terminal calls (I-S1).
+#[derive(Clone, Copy)]
+enum Lent<'c> {
+    Source(&'c dyn SourceContext),
+    Login(&'c dyn LoginContext),
+}
+
+impl<'c> Lent<'c> {
+    fn source(self) -> &'c dyn SourceContext {
+        match self {
+            Self::Source(ctx) => ctx,
+            Self::Login(ctx) => ctx,
+        }
+    }
+
+    fn login(self, what: &str) -> anyhow::Result<&'c dyn LoginContext> {
+        match self {
+            Self::Login(ctx) => Ok(ctx),
+            Self::Source(_) => Err(HostRefusal::OutsideLogin {
+                what: what.to_owned(),
+            }
+            .into()),
+        }
+    }
+}
+
+/// Where a context call's answer goes.
+type AnswerTo = tokio::sync::oneshot::Sender<SVec<u8>>;
 
 /// A context call the plugin made that waits, answered by the source call
 /// that handed the context out.
@@ -287,38 +400,101 @@ enum CtxCall {
     /// An `env` lookup made outside the host's poll (`EnvSlot`).
     Env {
         name: String,
-        reply: tokio::sync::oneshot::Sender<SVec<u8>>,
+        reply: AnswerTo,
     },
     Resolves {
         program: String,
         runner: Option<String>,
-        reply: tokio::sync::oneshot::Sender<SVec<u8>>,
+        reply: AnswerTo,
     },
     RunCommand {
         req: CommandRequest,
-        reply: tokio::sync::oneshot::Sender<SVec<u8>>,
+        reply: AnswerTo,
+    },
+    StateRead {
+        rel: String,
+        reply: AnswerTo,
+    },
+    StateWrite {
+        rel: String,
+        bytes: Vec<u8>,
+        reply: AnswerTo,
+    },
+    StateRemove {
+        rel: String,
+        reply: AnswerTo,
+    },
+    Choice {
+        id: String,
+        scope: String,
+        reply: AnswerTo,
+    },
+    RunInteractive {
+        req: CommandRequest,
+        reply: AnswerTo,
+    },
+    Choose {
+        req: ChoiceRequest,
+        reply: AnswerTo,
     },
 }
 
-/// `call` answered from `ctx`. A failure is the host's, sent back as a
-/// callback's is. A plugin that stopped waiting gets nothing: its call is
-/// over, so the answer has nowhere to go.
-async fn serve(ctx: &dyn SourceContext, call: CtxCall) {
-    let (answer, reply) = match call {
-        CtxCall::Env { name, reply } => (host_reply(Ok(ctx.env(&name))), reply),
+/// `out` as a context answer's JSON.
+fn json<T: Serialize>(out: anyhow::Result<T>) -> anyhow::Result<Vec<u8>> {
+    out.and_then(|v| serde_json::to_vec(&v).context("encoding a context answer"))
+}
+
+/// `call` answered from `lent`. A failure is the host's, sent back as a
+/// callback's is, except a [`HostRefusal`], which is returned: it ends the
+/// source call (I-S10). A plugin that stopped waiting gets nothing: its
+/// call is over, so the answer has nowhere to go.
+async fn serve(lent: Lent<'_>, call: CtxCall) -> Option<anyhow::Error> {
+    let ctx = lent.source();
+    let (out, reply) = match call {
+        CtxCall::Env { name, reply } => (json(Ok(ctx.env(&name))), reply),
         CtxCall::Resolves {
             program,
             runner,
             reply,
-        } => (
-            host_reply(ctx.resolves(&program, runner.as_deref()).await),
+        } => (json(ctx.resolves(&program, runner.as_deref()).await), reply),
+        CtxCall::RunCommand { req, reply } => (json(ctx.run_command(req).await), reply),
+        CtxCall::StateRead { rel, reply } => (
+            json(
+                ctx.state_read(&rel)
+                    .await
+                    .map(|b| b.map(|b| state_bytes::encode(&b))),
+            ),
             reply,
         ),
-        CtxCall::RunCommand { req, reply } => (host_reply(ctx.run_command(req).await), reply),
+        CtxCall::StateWrite { rel, bytes, reply } => {
+            (json(ctx.state_write(&rel, &bytes).await), reply)
+        }
+        CtxCall::StateRemove { rel, reply } => (json(ctx.state_remove(&rel).await), reply),
+        CtxCall::Choice { id, scope, reply } => (json(ctx.choice(&id, &scope).await), reply),
+        CtxCall::RunInteractive { req, reply } => {
+            let out = match lent.login("run_interactive") {
+                Ok(login) => login.run_interactive(req).await,
+                Err(e) => Err(e),
+            };
+            (json(out), reply)
+        }
+        CtxCall::Choose { req, reply } => {
+            let out = match lent.login("choose") {
+                Ok(login) => login.choose(req).await,
+                Err(e) => Err(e),
+            };
+            (json(out), reply)
+        }
+    };
+    let answer = match out {
+        Ok(json) => credential_wire::reply(OK, &json),
+        Err(e) if e.chain().any(|c| c.is::<HostRefusal>()) => return Some(e),
+        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::callback_error_bytes(&e)),
     };
     if reply.send(answer).is_err() {
         tracing::debug!("a credential source stopped waiting for its context call");
     }
+    None
 }
 
 /// The host's answer to a context call.
@@ -390,6 +566,7 @@ impl EnvSlot {
 struct HostSourceContext {
     root: PathBuf,
     kinds: Vec<MaterialKindDecl>,
+    state_dir: Option<String>,
     env: Arc<EnvSlot>,
     calls: tokio::sync::mpsc::UnboundedSender<CtxCall>,
 }
@@ -411,12 +588,14 @@ impl HostSourceContext {
     fn wrap(
         root: PathBuf,
         kinds: Vec<MaterialKindDecl>,
+        state_dir: Option<String>,
         env: Arc<EnvSlot>,
         calls: tokio::sync::mpsc::UnboundedSender<CtxCall>,
     ) -> DynSourceContext {
         dynify(stabby::boxed::Box::new(Self {
             root,
             kinds,
+            state_dir,
             env,
             calls,
         }))
@@ -454,6 +633,7 @@ impl StableSourceContext for HostSourceContext {
         match method {
             CONTEXT_ROOT => host_reply(Ok(self.root.to_string_lossy().into_owned())),
             CONTEXT_KINDS => host_reply(Ok(&self.kinds)),
+            CONTEXT_STATE_DIR => host_reply(Ok(&self.state_dir)),
             CONTEXT_ENV => match decode_req::<String>(&req) {
                 Err(e) => host_reply::<()>(Err(e)),
                 Ok(name) => match self.env.env(&name) {
@@ -488,6 +668,19 @@ impl StableSourceContext for HostSourceContext {
             }
             CONTEXT_RUN_COMMAND => decode_req::<CommandRequest>(&req)
                 .map(|req| self.ask(|reply| CtxCall::RunCommand { req, reply })),
+            CONTEXT_STATE_READ => decode_req::<String>(&req)
+                .map(|rel| self.ask(|reply| CtxCall::StateRead { rel, reply })),
+            CONTEXT_STATE_WRITE => decode_req::<(String, String)>(&req)
+                .and_then(|(rel, b64)| Ok((rel, state_bytes::decode(&b64)?)))
+                .map(|(rel, bytes)| self.ask(|reply| CtxCall::StateWrite { rel, bytes, reply })),
+            CONTEXT_STATE_REMOVE => decode_req::<String>(&req)
+                .map(|rel| self.ask(|reply| CtxCall::StateRemove { rel, reply })),
+            CONTEXT_CHOICE => decode_req::<(String, String)>(&req)
+                .map(|(id, scope)| self.ask(|reply| CtxCall::Choice { id, scope, reply })),
+            CONTEXT_RUN_INTERACTIVE => decode_req::<CommandRequest>(&req)
+                .map(|req| self.ask(|reply| CtxCall::RunInteractive { req, reply })),
+            CONTEXT_CHOOSE => decode_req::<ChoiceRequest>(&req)
+                .map(|req| self.ask(|reply| CtxCall::Choose { req, reply })),
             other => Err(anyhow::anyhow!("unknown credential context call {other}")),
         };
         let fut = async move {
@@ -567,6 +760,8 @@ mod tests {
         OtherThread,
         /// Not at all: it keeps the handle past the call.
         Keep,
+        /// It asks the host to `choose`, which only a login may.
+        Choose,
     }
 
     struct TestSource {
@@ -610,6 +805,21 @@ mod tests {
                     // Never ready: the host decides when the call ends.
                     dynify(stabby::boxed::Box::new(futures::future::pending()))
                 }
+                Mode::Choose => dynify(stabby::boxed::Box::new(async move {
+                    let req = ChoiceRequest {
+                        id: "role".into(),
+                        scope: "1".into(),
+                        subject: "s".into(),
+                        options: vec!["a".into(), "b".into()],
+                        hint: None,
+                    };
+                    // The host's answer, whatever it is, as the probe's.
+                    let _answer = ctx
+                        .0
+                        .invoke(CONTEXT_CHOOSE, request(&req).unwrap_or_default())
+                        .await;
+                    probe_reply(Ok(Some("chose anyway".to_owned())))
+                })),
             }
         }
     }
@@ -644,6 +854,25 @@ mod tests {
             format!("{err:#}").contains("after its call ended"),
             "{err:#}"
         );
+    }
+
+    /// I-S1, I-S10: a build's context answers `choose` with a typed refusal,
+    /// which ends the call; the guest's later answer never arrives.
+    #[tokio::test]
+    async fn choose_unavailable_outside_login_ends_the_call_typed() {
+        let (src, _) = source(Mode::Choose);
+        let err = src
+            .probe(&fake_ctx(), &serde_json::Value::Null)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<HostRefusal>(),
+                Some(HostRefusal::OutsideLogin { what }) if what == "choose"
+            ),
+            "{err:#}"
+        );
+        assert!(!format!("{err:#}").contains("chose anyway"), "{err:#}");
     }
 
     #[tokio::test]

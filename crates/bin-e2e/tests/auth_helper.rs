@@ -659,13 +659,22 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
     );
 }
 
-/// `logout` on a store that was never written is a no-op, not an error.
+/// `logout --all` on a store that was never written is a no-op, not an
+/// error. A bare `logout` forgets nothing and is a usage error (exit 2),
+/// naming `--all`.
 #[test]
 fn auth_logout_is_idempotent() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
     for _ in 0..2 {
-        let out = ws.run(&dist, &["auth", "logout"]).expect("run");
+        let out = ws.run(&dist, &["auth", "logout", "--all"]).expect("run");
         assert!(out.status.success(), "{}", describe(&out));
     }
+    let out = ws.run(&dist, &["auth", "logout"]).expect("run");
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--all"),
+        "{}",
+        describe(&out)
+    );
 }

@@ -304,6 +304,27 @@ skipped in silence.
   frame, or a guest that does not answer reads as unreachable, and the host
   refuses the run before its command starts. A layout change of the
   runner's vtable.
+  Also in the same version (decision D-S1): a source that signs in itself.
+  Source ids `SOURCE_SIGN_IN` (4, `call`, at parse: the config → an optional
+  `SignInDecl`, an error being the declaration's, never "no sign-in") and
+  `SOURCE_LOGIN` (5, `invoke`: `[config, LoginRequest]` → `SignInReport`,
+  which gains a serde-default `token_expires`) and `SOURCE_SIGN_IN_STATUS`
+  (6, `invoke`: the config → `SignInStatus`, read by `heph auth status`, its
+  context the probe's); context ids `CONTEXT_STATE_DIR` (6, `call`), `CONTEXT_STATE_READ` (7),
+  `CONTEXT_STATE_WRITE` (8, bytes as base64), `CONTEXT_CHOICE` (9),
+  `CONTEXT_RUN_INTERACTIVE` (10), `CONTEXT_CHOOSE` (11) and
+  `CONTEXT_STATE_REMOVE` (12), the waiting ones served by the loop in the
+  host's source `invoke`, as `CONTEXT_RUN_COMMAND` is. Ids 10 and 11 answer a
+  typed refusal outside `SOURCE_LOGIN`, and any host refusal ends the source
+  call with that error. `Acquired::NeedsLogin` gains a serde-default
+  `reason`. There is no "unknown method" fallback: `MIN_PLUGIN_ABI` is
+  0.26.0, so every plugin that loads dispatches id 4. The fold holds only on
+  three conditions: (i) the layers that add these ids reach master in the same
+  atomic stack merge as the rest of 0.26.0, since a layer landing alone would
+  make two indistinguishable "0.26.0" builds (if that breaks, this becomes
+  0.26.1 with a typed `signs_in` capability on the source declaration, read at
+  load, absent = false); (ii) this entry lists ids 4–12; (iii) `abi-check`
+  passes only because its base is master's 0.24.0, which is not an exemption.
   Every request and reply struct
   (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
   as its default, so a field added in a patch decodes at both ends.
