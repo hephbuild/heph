@@ -6,6 +6,7 @@ package main
 // report must still name only workspace paths (spec A16).
 
 import (
+	"fmt"
 	"go/token"
 	"os"
 	"os/exec"
@@ -145,5 +146,37 @@ func TestBuildCacheFindingIsDropped(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].FilePath() != unit.GoFiles[0] {
 		t.Fatalf("want only the workspace file's issue, got %+v", got)
+	}
+}
+
+// A workspace reached through a symlinked directory (macOS's /var is one, and
+// a runner may stage the root behind one on any OS): golangci-lint's loader
+// resolves symlinks in the config's directory, while heph names files the
+// way it reached them. loadGolangciConfig resets the base path to heph's
+// spelling; without the reset every path relative to it is `../`-shaped, so
+// the exclusion below stops matching and skip.go's finding is reported.
+func TestSymlinkedRootKeepsExclusionsAndWorkspacePaths(t *testing.T) {
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "ws")
+	if err := os.Symlink(real, root); err != nil {
+		t.Fatal(err)
+	}
+	bad := "package p\n\nimport \"fmt\"\n\nfunc %s() {\n\tfmt.Printf(\"%%d\\n\", \"a\")\n}\n"
+	r := lintUnitIn(t, root, unit{importPath: "example.com/p", module: "example.com/p",
+		files:  map[string]string{"p.go": fmt.Sprintf(bad, "F"), "skip.go": fmt.Sprintf(bad, "G")},
+		config: linterConfig("  exclusions:\n    paths:\n      - ^example\\.com/p/skip\\.go$\n", "govet"),
+	})
+	rep := r.mustReport(t)
+	got, want := posns(rep), []string{"govet example.com/p/p.go:6:14"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("the exclusion must drop skip.go's finding: got %q, want %q", got, want)
+	}
+	for _, f := range rep.all() {
+		if filepath.IsAbs(f.File) || strings.HasPrefix(f.File, "..") || !strings.HasPrefix(f.File, "example.com/p/") {
+			t.Errorf("report path %q is not under -heph-root", f.File)
+		}
 	}
 }
