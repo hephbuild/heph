@@ -215,7 +215,10 @@ workspace or to `~/.aws`.
 - `home/`: the CLI's `HOME`. Its SSO token (`home/.aws/sso/cache/`) and its
   role-credential cache (`home/.aws/cli/cache/`) land here. A real sign-in
   clears the role cache, which the CLI keys by account and role, not by
-  person.
+  person. A build that was acquiring while the login ran can write the old
+  identity's role credentials back after that clear, and they are served
+  until they expire (accepted exemption X9 in
+  [Credentials](../CREDENTIALS.md#sources-that-sign-in-themselves)).
 - `choices.json`: the stored role per account. `meta.json`, `generation`:
   heph's own bookkeeping.
 
@@ -265,6 +268,9 @@ in the environment heph runs in. The `ca_bundle` and proxy settings of
 - A running heph (a long build, watch mode, the editor) keeps the
   credentials it already holds after a logout or a re-login, until they
   expire.
+- A build acquiring while `heph auth login` signs in as someone else can
+  leave the old identity's role credentials in the CLI's role cache, served
+  until they expire (X9). Sign in while no build is running.
 
 #### Troubleshooting `sso_account`
 

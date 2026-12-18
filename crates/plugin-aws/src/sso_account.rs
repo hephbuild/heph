@@ -662,6 +662,9 @@ impl SsoAccountSource {
         }
         // The CLI's role cache is keyed by role, account and session, not
         // by person: whoever signed in before must not be served from it.
+        // An acquire overlapping this login runs without the state's lock
+        // and can write the old identity back after this clear; that window
+        // is accepted (X9 in docs/CREDENTIALS.md).
         ctx.state_remove(ROLE_CACHE).await?;
         let token = ctx.state_read(&token_rel).await?.ok_or_else(|| {
             anyhow::anyhow!(
