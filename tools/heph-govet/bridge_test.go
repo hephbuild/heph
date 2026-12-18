@@ -292,13 +292,10 @@ func TestKeptProcessorsAreGolangcis(t *testing.T) {
 // flag defaults, the loader's base path), and the ones it links into with
 // go:linkname (the global loggers, parseGoVersion), are pinned by hash. A bump that
 // changes one fails here until the mirror is reviewed and the hash updated.
+// So is the x/tools source format.go's go:linkname of the import fixer reaches
+// into (E6): a bump that touches it fails until a human re-reviews the hook.
 func TestMirroredSourceIsPinned(t *testing.T) {
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/golangci/golangci-lint/v2").Output()
-	if err != nil {
-		t.Fatalf("locate golangci-lint's source: %v", err)
-	}
-	dir := strings.TrimSpace(string(out))
-	for file, want := range map[string]string{
+	pinSources(t, "github.com/golangci/golangci-lint/v2", "heph-govet's mirror of it", map[string]string{
 		"pkg/goanalysis/linter.go":     "cf173fa96cf8ca6a74720c829842805b2cc80c6f302f53551b423cb727a53efa", // preRun, configure, valueToString, fields
 		"pkg/goanalysis/runners.go":    "e23663082eafe361a08a004fe4cf7c8a1a44113c2b17ef3976a70710dcf8d8b1", // runAnalyzers, buildIssues
 		"pkg/goanalysis/runner.go":     "29043d70c1d384eff1108bd8341b82738869ecfd5189a0c6f685c6fc17e31f1c", // extractDiagnostics, dedupe
@@ -323,36 +320,36 @@ func TestMirroredSourceIsPinned(t *testing.T) {
 		"pkg/result/processors/nolint_filter.go":   "2911b4e8ff2790444c455c1e29fe2be9b8620200ebcb21b2244a18acbec0a7e9",
 		"pkg/result/processors/exclusion_rules.go": "a46e40499edbd2d1171c8f90cf063e6574574ffed7759aa2f46f216706b7f97b",
 		"pkg/result/processors/exclusion_paths.go": "02ca3a5d7f0e4a9564fbc3cde3c5eed7842f4ba760ba4f5c1f25637a38680c52",
-	} {
-		data, err := os.ReadFile(filepath.Join(dir, file))
-		if err != nil {
-			t.Fatal(err)
-		}
-		sum := sha256.Sum256(data)
-		if got := hex.EncodeToString(sum[:]); got != want {
-			t.Errorf("golangci-lint's %s changed (sha256 %s): review heph-govet's mirror of it, then update the pin", file, got)
-		}
-	}
-
+	})
+	pinSources(t, "golang.org/x/tools", "format.go's go:linkname of fixImports and its signature", map[string]string{
+		"internal/imports/fix.go":     "d4e1a29a7d0deeafa2ed324997c40a35ea1b940d5b5fc3bc3eb5890a97fb6316", // fixImports, fixImportsDefault
+		"internal/imports/imports.go": "d25e69b068f349790af65ca7438e90d2cefc71206da5416d65363ebb71e3764a", // Process calls fixImports
+	})
 	// D59: gosec_imports.go's go:linkname of gosec's version pattern, and
-	// the name lookup it makes deterministic. A bump that touches either
-	// fails here until a human re-reviews the hook.
-	out, err = exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/securego/gosec/v2").Output()
-	if err != nil {
-		t.Fatalf("locate gosec's source: %v", err)
-	}
-	dir = strings.TrimSpace(string(out))
-	for file, want := range map[string]string{
+	// the name lookup it makes deterministic.
+	pinSources(t, "github.com/securego/gosec/v2", "gosec_imports.go's go:linkname of versioningPackagePattern (D59)", map[string]string{
 		"import_tracker.go": "6fb8a058c73a507c44c86bec82a170688095c5d8bf669781432f14223e028b4e", // versioningPackagePattern, importName
 		"helpers.go":        "e9dabdaf662a99b0a1529237948dfcf85f957a47bbca30a3757ee3f37f6d1192", // GetImportPath
-	} {
+	})
+}
+
+// pinSources fails for each file of module, at the version go.mod selects,
+// whose sha256 is not the pinned one; review names what to re-check.
+func pinSources(t *testing.T, module, review string, pins map[string]string) {
+	t.Helper()
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", module).Output()
+	if err != nil {
+		t.Fatalf("locate %s's source: %v", module, err)
+	}
+	dir := strings.TrimSpace(string(out))
+	for file, want := range pins {
 		data, err := os.ReadFile(filepath.Join(dir, file))
 		if err != nil {
 			t.Fatal(err)
 		}
 		sum := sha256.Sum256(data)
 		if got := hex.EncodeToString(sum[:]); got != want {
-			t.Errorf("gosec's %s changed (sha256 %s): re-review gosec_imports.go's hook (D59), then update the pin", file, got)
+			t.Errorf("%s's %s changed (sha256 %s): review %s, then update the pin", module, file, got, review)
 		}
 	}
 }
