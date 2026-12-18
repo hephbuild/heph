@@ -1418,8 +1418,11 @@ upgrades an older file in memory, and a login, which holds the state's lock,
 writes the upgrade back (each file atomically) before it goes on, so an
 upgrade of heph never costs a re-login. A format newer than heph knows is
 refused, never read as empty, overwritten or downgraded; `heph auth logout`
-starts over. Only a change to what the digest covers moves the layout
-version, which orphans every state.
+starts over. A field an older file can lack and read as empty (the
+scopes' generations in `generation`) is not a format change and needs no
+migration, and a migration rewrites a file's JSON, so a step keeps every
+field it does not name. Only a change to what the digest covers moves the
+layout version, which orphans every state.
 
 What the vendor tool writes there is its own sign-in, in its own format: the
 AWS CLI's SSO token cache (`home/.aws/sso/cache/`, see
