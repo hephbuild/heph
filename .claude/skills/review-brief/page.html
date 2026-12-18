@@ -143,6 +143,10 @@ details.uses .stack { gap: 0.6rem; }
 details.item.verdict > summary .chip { margin-right: 0.4rem; }
 details.verdicts > summary { cursor: pointer; }
 details.verdicts[open] > summary { margin-bottom: 0.6rem; }
+.chip.resolved-in { color: var(--t-deep); border-color: currentColor; }
+details.item.resolved > summary .chip.resolved-in { margin-right: 0.4rem; }
+details.resolved > summary { cursor: pointer; }
+details.resolved[open] > summary { margin-bottom: 0.6rem; }
 .meta { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 0.9rem; font-size: 0.86rem; }
 .meta > dt { color: var(--muted); }
 .meta > dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
@@ -284,7 +288,7 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
 
   function draw(stack, layers, manifest) {
     liveHashes = new Set();
-    for (const l of stack.layers) for (const c of [...layers[l.pr].cards, ...(layers[l.pr].verdicts || []), ...layers[l.pr].settled]) for (const r of c.ranges) liveHashes.add(r.hash);
+    for (const l of stack.layers) for (const c of [...layers[l.pr].cards, ...(layers[l.pr].verdicts || []), ...(layers[l.pr].resolved || []), ...layers[l.pr].settled]) for (const r of c.ranges) liveHashes.add(r.hash);
     const kids = [];
     kids.push(drawHeader(stack, layers));
     if (stack.assessment) kids.push(drawAssessment(stack));
@@ -643,11 +647,11 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
     }
   }
 
-  // ai marks a state the AI's verdict on a test point decided, with no answer
-  // from the user in this browser.
+  // ai names who decided a state the user has not answered in this browser:
+  // the AI's verdict on a test point, or a later layer that resolves it.
   function setStateChip(chip, state, ai) {
     chip.className = "chip state state-" + state;
-    chip.textContent = (state === "settled" ? "settled" : state === "change" ? "change requested" : "open") + (ai ? " · decided by AI" : "");
+    chip.textContent = (state === "settled" ? "settled" : state === "change" ? "change requested" : "open") + (ai ? " · " + ai : "");
   }
 
   // answerControls draws the answers and the note of a card or an item, and
@@ -674,7 +678,7 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
     const refresh = () => {
       const st = cardState(stack, c);
       host.dataset.state = shownState(stack, c);
-      for (const ch of chips) setStateChip(ch, shownState(stack, c), decidedByAI(stack, c));
+      for (const ch of chips) setStateChip(ch, shownState(stack, c), decidedByAI(stack, c) && decidedBy(c));
       for (const b of buttons) b.setAttribute("aria-pressed", String(st.state !== "open" && b.dataset.choice === st.choice));
       hint.hidden = !(st.state === "change" && !(c.options || []).some((o) => o.choice === st.choice) && !st.note.trim());
     };
@@ -702,19 +706,23 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
   // add-test verdict asks for a change, covered and not-needed settle the code.
   const VERDICT_KINDS = { "covered": "covered", "add-test": "add test", "not-needed": "not needed" };
   const verdictState = (c) => c.verdict.kind === "add-test" ? "change" : "settled";
-  // decidedByAI says the item's state is its verdict's: the user has not
-  // answered it in this browser.
-  const decidedByAI = (stack, c) => !!c.verdict && !notDone(c) && cardState(stack, c).state === "open";
+  // A point a later layer of the stack resolves is settled: the stack
+  // merges at once, so the code that reaches trunk has the fix.
+  const aiState = (c) => c.verdict ? verdictState(c) : "settled";
+  const decidedBy = (c) => c.resolved_by ? "resolved in #" + c.resolved_by.layer : "decided by AI";
+  // decidedByAI says the item's state is the AI's (its verdict, or the later
+  // layer that resolves it): the user has not answered it in this browser.
+  const decidedByAI = (stack, c) => (!!c.verdict || !!c.resolved_by) && !notDone(c) && cardState(stack, c).state === "open";
 
   // shownState is a card's state as the page counts and shows it: a change
   // asked for in an earlier round is a decision already made, even with no
   // answer in this browser and the change not yet in the code; so is an AI
-  // verdict the user has not overturned.
+  // verdict the user has not overturned, and a point a later layer resolves.
   function shownState(stack, c) {
     const s = cardState(stack, c).state;
     if (s !== "open") return s;
     if (notDone(c)) return "change";
-    return c.verdict ? verdictState(c) : s;
+    return c.verdict || c.resolved_by ? aiState(c) : s;
   }
 
   function drawCard(stack, l, manifest, c) {
@@ -877,6 +885,57 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
       el("div", { class: "items" }, verdicts.map((c) => drawVerdict(stack, l, manifest, c))));
   }
 
+  // drawResolved draws a point a later layer of the stack resolves: the
+  // claim, the layer that resolves it, how, and (on open) the resolving
+  // lines from that layer's diffs file beside this layer's own. It is
+  // answered like an item; with no answer here it stays settled.
+  function drawResolved(stack, l, manifest, c) {
+    const rb = c.resolved_by;
+    const later = stack.layers.find((x) => x.pr === rb.layer);
+    const chip = el("span", { class: "chip state" });
+    const d = el("details", { class: "item resolved", id: "card-" + l.pr + "-" + c.id, "data-layer": String(rb.layer) },
+      el("summary", {}, el("span", { class: "chip resolved-in", text: "resolved in #" + rb.layer }),
+        el("span", { text: c.title || c.claim }), el("span", { class: "muted num", text: " · " + fmt(c.changed) + " lines " }), chip));
+    const ctl = answerControls(stack, c, ITEM_ANSWERS, d, [chip], null);
+    const lazy = el("div", { class: "stack" });
+    d.append(el("div", { class: "stack" },
+      c.title ? el("p", { class: "prose", text: c.claim }) : null,
+      el("dl", { class: "meta" },
+        el("dt", { text: "Resolved in" }), el("dd", {}, later ? link(later.url || ("https://github.com/" + stack.repo + "/pull/" + later.pr), "#" + later.pr) : "#" + rb.layer),
+        el("dt", { text: "How" }), el("dd", { class: "resolved-note", text: rb.note }),
+        c.weakenings && c.weakenings.length ? [el("dt", { text: "Weakens" }), el("dd", {}, c.weakenings.map((w) => el("div", {}, el("code", { text: w }))))] : null),
+      earlierRoundOf(c), lazy,
+      el("div", { class: "states", role: "group", "aria-label": "Your answer, which overrides the stack's" }, ctl.buttons),
+      el("label", { class: "review-note" }, el("span", { class: "label", text: "Your note" }), ctl.noteBox),
+      ctl.hint));
+    let filled = false;
+    d.addEventListener("toggle", () => {
+      if (!d.open || filled) return;
+      filled = true;
+      lazy.append(el("div", { class: "stack" },
+        el("span", { class: "label", text: "The lines in #" + rb.layer + " that resolve it" }),
+        el("div", { class: "stack resolving" }, later ? rb.ranges.map((r) => diffBlock(stack, later, manifest, r))
+          : el("p", { class: "banner err", text: "Layer #" + rb.layer + " is not in this brief." })),
+        el("span", { class: "label", text: "The code in #" + l.pr }),
+        c.context ? el("p", { class: "prose muted", text: c.context }) : null,
+        codeOf(stack, l, manifest, c),
+        el("div", { class: "card-foot" },
+          el("dl", { class: "meta" }, el("dt", { text: "Commits" }), el("dd", {}, commitsOf(c)),
+            el("dt", { text: "Resolved by" }), el("dd", {}, commitsOf({ ranges: rb.ranges }))),
+          el("span", { class: "muted", text: provenance(c) }))));
+    });
+    return d;
+  }
+
+  // drawResolvedSection is a layer's "Resolved later in the stack": folded,
+  // since the stack merges at once and none of it waits for the user.
+  function drawResolvedSection(stack, l, manifest, resolved) {
+    return el("details", { class: "resolved", id: "resolved-" + l.pr },
+      el("summary", {}, el("strong", { text: "Resolved later in the stack" }),
+        el("span", { class: "muted", text: " · " + count(resolved.length, "item") + ". A later layer resolves each, and the stack merges at once, so they are settled. Answer one only to overturn it." })),
+      el("div", { class: "items" }, resolved.map((c) => drawResolved(stack, l, manifest, c))));
+  }
+
   function drawLayer(stack, l, data, manifest) {
     const cards = data.cards.filter((c) => c.tier === "scrutinize");
     const glance = data.cards.filter((c) => c.tier === "glance");
@@ -911,6 +970,8 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
       if (cleared.length) body.append(el("div", { class: "stack" }, el("h3", { text: "AI-cleared" }), el("div", { class: "items" }, openFirst(cleared).map((c) => drawItem(stack, l, manifest, c)))));
       const verdicts = data.verdicts || [];
       if (verdicts.length) body.append(drawVerdicts(stack, l, manifest, verdicts));
+      const resolved = data.resolved || [];
+      if (resolved.length) body.append(drawResolvedSection(stack, l, manifest, resolved));
       const settled = data.settled || [];
       if (settled.length) body.append(el("details", { class: "item settled-earlier", id: "settled-" + l.pr },
         el("summary", {}, el("strong", { text: "Settled earlier" }),
@@ -948,15 +1009,16 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
   }
 
   // everyItem is every card and item of the stack, in stack order, with its
-  // state: the tiers, the AI's verdicts, then what was settled earlier. A
-  // verdict the user has not answered takes its verdict's state, marked ai.
+  // state: the tiers, the AI's verdicts, what a later layer resolves, then
+  // what was settled earlier. A verdict or a resolved item the user has not
+  // answered takes the AI's state, marked ai.
   function everyItem(stack, layers) {
     const items = [];
     for (const l of stack.layers) {
       const data = layers[l.pr];
-      for (const c of [...data.cards, ...(data.verdicts || []), ...(data.settled || [])]) {
+      for (const c of [...data.cards, ...(data.verdicts || []), ...(data.resolved || []), ...(data.settled || [])]) {
         const s = cardState(stack, c);
-        items.push({ l, c, s: decidedByAI(stack, c) ? { ...s, state: verdictState(c), ai: true } : s });
+        items.push({ l, c, s: decidedByAI(stack, c) ? { ...s, state: aiState(c), ai: true } : s });
       }
     }
     return items;
@@ -1008,6 +1070,7 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
       lines.push("AI verdict: " + (VERDICT_KINDS[c.verdict.kind] || c.verdict.kind) + ". " + c.verdict.reason);
       if (c.verdict.ask && s.state === "change") lines.push("Ask: " + c.verdict.ask);
     }
+    if (c.resolved_by) lines.push("Resolved later in the stack, in #" + c.resolved_by.layer + ": " + c.resolved_by.note);
     if (c.question) lines.push("Question: " + c.question);
     if (s.choice) {
       const o = (c.options || []).find((x) => x.choice === s.choice);
@@ -1058,7 +1121,7 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
       el("div", { class: "row" }, copyGitHub, copyPrompt, copyDecisions, note),
       out,
       el("p", { text: "Your answer on each card or item is its decision: an answer that keeps the code settles it, and one that asks for a change (\"Something else\" and \"Needs a change\" included) requests the change. Answers and notes are kept in this browser only, keyed by each range's content: a rebase keeps them, and a change to the code reopens the card and shows your note on the earlier code." }),
-      el("p", { text: "The GitHub review and the fix prompt list every change request and every note; a settled card with no note is left out. Under \"Tests, decided by AI\", an add-test verdict is a change request and the other kinds settle the code, until you answer one yourself.Paste the review into the PR's \"Review changes\" box (request changes there), or the prompt into a new Claude session to have the changes made." }),
+      el("p", { text: "The GitHub review and the fix prompt list every change request and every note; a settled card with no note is left out. Under \"Tests, decided by AI\", an add-test verdict is a change request and the other kinds settle the code, until you answer one yourself. Under \"Resolved later in the stack\", each item is settled because a later layer resolves it, until you answer it. Paste the review into the PR's \"Review changes\" box (request changes there), or the prompt into a new Claude session to have the changes made." }),
       el("p", { text: "No agent can read this browser. To carry your answers to the next round, press \"Copy decisions for the next round\" and paste the block when you start the next /review-brief: what you settled is not raised again while its code is unchanged, and each change you asked for is checked." }),
       el("p", { text: "Format " + stack.format + ". Approval and merge stay on GitHub." }));
   }

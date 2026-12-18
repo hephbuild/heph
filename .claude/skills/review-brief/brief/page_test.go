@@ -970,6 +970,143 @@ func Test_moved_branch_shows_stale(t *testing.T) {
 	}
 }
 
+const resolvedNote = "Layer 2 puts the assertion back in keeps."
+
+// serveResolved serves a two-layer brief: layer 1 adds g() (a Scrutinize
+// card, so the layer opens) and drops an assertion from keeps, which
+// layer 2 puts back; the weakening is answered by item "weak", resolved
+// in #2.
+func serveResolved(t *testing.T) served {
+	t.Helper()
+	f := newFixture(t)
+	f.write("src/lib.rs", testsBase)
+	f.trunk(f.commit("base"))
+	g := "pub fn g() -> u32 { 2 }\n"
+	f.write("src/lib.rs", g+strings.Replace(testsBase, "        assert!(f() > 0);\n", "", 1))
+	h1 := f.commit("layer 1: g, and drop an assertion")
+	f.write("src/lib.rs", g+testsBase)
+	h2 := f.commit("layer 2: put the assertion back")
+	st := f.stack(ModeWhole, h1, h2)
+	tr, scouts := coverAll(st)
+	for i := range tr.Items {
+		if tr.Items[i].Layer == 1 {
+			tr.Items[i].Tier, tr.Items[i].Reason = TierScrutinize, "engine-flow"
+			cardText(&tr.Items[i])
+		}
+	}
+	ws := st.Weakenings(st.Layers[0])
+	cl := lineAt(t, st.Layers[1], SideNew, "        assert!(f() > 0);")
+	fix := RangeRef{Path: cl.Path, Start: cl.Line, End: cl.Line}
+	weak := item("weak", TierAICleared, *ws[0].Range)
+	weak.Claim, weak.Weakenings = "keeps no longer checks that f() is positive", []string{ws[0].ID}
+	weak.ResolvedBy = &ResolvedBy{Layer: 2, Ranges: []RangeRef{fix}, Note: resolvedNote}
+	tr.Items = append(tr.Items, weak)
+	dir := filepath.Join(t.TempDir(), "brief")
+	mux := http.NewServeMux()
+	mux.Handle("/brief/", http.StripPrefix("/brief/", http.FileServer(http.Dir(dir))))
+	mux.HandleFunc("/api/pulls/", func(w http.ResponseWriter, r *http.Request) { apiDown(w, "") })
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	in := RenderInput{Triage: tr, Scouts: scouts, FreshnessAPI: srv.URL + "/api/pulls/"}
+	if err := st.Render(in, pagePath(t), dir); err != nil {
+		t.Fatal(err)
+	}
+	return served{dir: dir, url: srv.URL + "/brief/index.html", pin: st.Pin}
+}
+
+// A point a later layer resolves is a line under the layer's folded
+// "Resolved later in the stack", not a card: it names the layer and how,
+// reads as settled, and counts in neither the open cards nor the layer's
+// progress.
+func Test_resolved_section_renders(t *testing.T) {
+	s := serveResolved(t)
+	if pl := readLayer(t, s.dir, 1); len(pl.Resolved) != 1 || len(pl.Cards) != 1 {
+		t.Fatalf("fixture: %d resolved, %d cards", len(pl.Resolved), len(pl.Cards))
+	}
+	dom := dumpDOM(t, s.url)
+	i := strings.Index(dom, `<details class="resolved" id="resolved-1">`)
+	if i < 0 {
+		t.Fatalf("no folded resolved section:\n%s", tail(dom))
+	}
+	sec := dom[i:]
+	at := 0
+	for _, want := range []string{
+		"<strong>Resolved later in the stack</strong>", " · 1 item. A later layer resolves each",
+		`<details class="item resolved" id="card-1-weak" data-layer="2"`,
+		`<span class="chip resolved-in">resolved in #2</span><span>keeps no longer checks that f() is positive</span>`,
+		`class="chip state state-settled">settled · resolved in #2</span>`,
+		`>#2</a></dd>`, `<dd class="resolved-note">` + resolvedNote + `</dd>`,
+		`data-choice="Fine"`, `data-choice="Needs a change"`, `class="review-note"`,
+	} {
+		j := strings.Index(sec[at:], want)
+		if j < 0 {
+			t.Fatalf("after offset %d the resolved section lacks %q:\n%s", at, want, sec[:min(3000, len(sec))])
+		}
+		at += j + len(want)
+	}
+	for _, want := range []string{"1 card open", "0 of 1 cards closed."} {
+		if !strings.Contains(dom, want) {
+			t.Errorf("page DOM lacks %q: a resolved item counts as a card", want)
+		}
+	}
+}
+
+// Opening a resolved item draws the resolving lines from the later layer's
+// diffs file. With no answer it is settled and copied nowhere; the user
+// overturning it with Needs a change and a note asks for the change, in the
+// review and the decisions block.
+func Test_resolved_item_overturned(t *testing.T) {
+	s := serveResolved(t)
+	field := driveBrief(t, s.dir, s.url, `
+start(() => {}, () => {
+  const v = doc().getElementById("card-1-weak");
+  const read = () => v.dataset.state + "|" + v.querySelector("summary .chip.state").textContent + "|" + openCount();
+  put("s0", read());
+  put("gh0", copied("Copy GitHub review"));
+  put("dec0", copied("Copy decisions for the next round"));
+  v.open = true;
+  until(() => v.querySelector(".resolving table"), (tbl) => {
+    put("diff", tbl.textContent);
+    button("Needs a change", v).click();
+    typeNote(v, "Restore it in layer 1 too.");
+    put("s1", read());
+    put("gh1", copied("Copy GitHub review"));
+    put("dec1", copied("Copy decisions for the next round"));
+  });
+});`)
+	for id, want := range map[string]string{
+		"s0": "settled|settled · resolved in #2|1 card open",
+		"s1": "change|change requested|1 card open",
+	} {
+		if got := field(id); got != want {
+			t.Errorf("%s: the resolved item reads %q, want %q", id, got, want)
+		}
+	}
+	if d := field("diff"); !strings.Contains(d, "+        assert!(f() > 0);") {
+		t.Errorf("the resolving lines are not layer 2's restored assertion: %q", d)
+	}
+	if g := field("gh0"); g != noReview {
+		t.Errorf("an unanswered resolved item is copied: %q", g)
+	}
+	if d := field("dec0"); !strings.HasPrefix(d, "No card or item has an answer yet") {
+		t.Errorf("an unanswered resolved item is carried as the user's decision:\n%s", d)
+	}
+	g := field("gh1")
+	for _, want := range []string{"1 change request, 1 note.", "### #1 · keeps no longer checks", "**Change requested.**",
+		"Resolved later in the stack, in #2: " + resolvedNote, "> Restore it in layer 1 too."} {
+		if !strings.Contains(g, want) {
+			t.Errorf("the overturn's review lacks %q:\n%s", want, g)
+		}
+	}
+	f, err := parseDecisions([]byte(field("dec1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Decisions) != 1 || f.Decisions[0].Card != "weak" || f.Decisions[0].Decision != "change" {
+		t.Errorf("decisions %+v, want the overturn carried", f.Decisions)
+	}
+}
+
 func tail(s string) string {
 	if len(s) > 3000 {
 		return s[len(s)-3000:]
