@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -290,5 +294,101 @@ func TestFormatUnparsableFileFails(t *testing.T) {
 	_, err = f.format("f.go", []byte("package p\n\nfunc f( {\n"))
 	if err == nil || !strings.Contains(err.Error(), "(gofmt) formatting file f.go") {
 		t.Fatalf("want gofmt's failure, got %v", err)
+	}
+}
+
+// A formatter's failure says which formatter failed on which file, and what
+// to do: fix the file, or turn that formatter off. With no formatter enabled
+// there is nothing to turn off, and the message does not say there is.
+func TestFormatFailureNamesTheNextStep(t *testing.T) {
+	const broken = "package p\n\nfunc f( {\n"
+	for _, tc := range []struct {
+		name, body, formatter, step string
+	}{
+		{"enabled", enable("", "gofumpt"), "(gofumpt) formatting file f.go", "removing it from `formatters.enable` in .golangci.yml"},
+		{"none enabled", "", "(fmt) formatting file f.go", "enables no formatter, so this is plain gofmt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := newFormatter(formatCfg(t, t.TempDir(), tc.body), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.format("f.go", []byte(broken))
+			if err == nil {
+				t.Fatal("an unparsable file must fail")
+			}
+			msg := err.Error()
+			for _, want := range []string{tc.formatter, "next step: fix the file", tc.step} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("want %q in:\n%s", want, msg)
+				}
+			}
+		})
+	}
+}
+
+// runFormatBinary re-executes heph-govet `-format` with args, the config body
+// as its .golangci.yml, from dir. It returns the exit code and stderr.
+func runFormatBinary(t *testing.T, dir, body string, args ...string) (int, string) {
+	t.Helper()
+	cfg := filepath.Join(dir, ".golangci.yml")
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(self, append([]string{"-format", "-heph-module=example.com/m"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), reexecEnv+"=1", configEnvVar+"="+cfg)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, stderr.String()
+	case errors.As(err, &exit):
+		return exit.ExitCode(), stderr.String()
+	default:
+		t.Fatalf("run heph-govet -format: %v", err)
+		return 0, ""
+	}
+}
+
+// The binary, -format and -format -check alike: a file no formatter can read
+// and a gci section golangci-lint refuses both exit 2 (the tool failing, not
+// a check's answer) and leave the file as it was.
+func TestFormatBinaryFailsWithExit2(t *testing.T) {
+	// Parses, but is not formatted: a run that got as far as rewriting would
+	// change it.
+	const unformatted = "package p\nimport (\n\"os\"\n\"fmt\"\n)\nvar _, _ = fmt.Println, os.Exit\n"
+	for _, tc := range []struct {
+		name, body, src, stderr string
+	}{
+		{"unparsable file", enable("", "gofmt", "gci"), "package p\n\nfunc f( {\n", "next step: fix the file"},
+		{"bad gci section", enable("  settings:\n    gci:\n      sections: [standard, nope]\n", "gci"), unformatted, "gci"},
+	} {
+		for _, check := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/check=%v", tc.name, check), func(t *testing.T) {
+				dir := t.TempDir()
+				file := writeGo(t, filepath.Join(dir, "f.go"), tc.src)
+				args := []string{file}
+				if check {
+					args = []string{"-check", file}
+				}
+				code, stderr := runFormatBinary(t, dir, tc.body, args...)
+				if code != 2 {
+					t.Fatalf("want exit 2, got %d:\n%s", code, stderr)
+				}
+				if !strings.Contains(stderr, tc.stderr) {
+					t.Errorf("want %q in stderr:\n%s", tc.stderr, stderr)
+				}
+				if got, err := os.ReadFile(file); err != nil || string(got) != tc.src {
+					t.Errorf("the file changed (%v):\n%s", err, got)
+				}
+			})
+		}
 	}
 }
