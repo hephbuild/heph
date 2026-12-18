@@ -140,7 +140,7 @@ func TestGoheaderYearTokensAreRefused(t *testing.T) {
 // D18: a relative goheader template-path resolves against the module root,
 // where golangci-lint runs, though heph runs heph-govet in the package's
 // directory and stages no toolchain for a goheader-only config (goheader is
-// not a D15 trigger).
+// not a D15 trigger): -heph-module-dir alone makes it the working directory.
 func TestGoheaderTemplatePathIsRelativeToTheModuleRoot(t *testing.T) {
 	u := stagingUnit(linterConfig("  settings:\n    goheader:\n      template-path: header.txt\n", "goheader"),
 		"// Copyright 2023 Other\n\npackage p\n")
@@ -150,6 +150,25 @@ func TestGoheaderTemplatePathIsRelativeToTheModuleRoot(t *testing.T) {
 	got := r.mustReport(t).all()
 	if len(got) != 1 || got[0].Linter != "goheader" {
 		t.Fatalf("want one goheader finding, got %+v\nstderr:\n%s", got, r.stderr)
+	}
+}
+
+// -heph-module-dir and -heph-gomod both name the module root, so a pair that
+// disagrees is refused (exit 2) before anything runs; an empty one is
+// refused too.
+func TestModuleDirMustAgreeWithTheStagedGoMod(t *testing.T) {
+	u := stagingUnit(linterConfig("", "govet"), "package p\n")
+	u.args = []string{"-heph-module-dir=" + t.TempDir()}
+	r := lintUnit(t, u)
+	if r.code != 2 || r.stdout != "" || !strings.Contains(r.stderr, "is not in -heph-module-dir") {
+		t.Fatalf("exit %d, stdout %q; want exit 2 naming the mismatch\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+	// The same directory spelled differently is the same root.
+	if _, _, err := parseHephArgs([]string{"-heph-module-dir=/ws/m/", "-heph-gomod=/ws/x/../m/go.mod"}); err != nil {
+		t.Errorf("an agreeing pair is refused: %v", err)
+	}
+	if _, _, err := parseHephArgs([]string{"-heph-module-dir="}); err == nil {
+		t.Error("an empty -heph-module-dir is accepted")
 	}
 }
 

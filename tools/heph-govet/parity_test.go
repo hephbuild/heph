@@ -338,7 +338,8 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 		if err := os.WriteFile(cfgPath, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		hephArgs := []string{"-heph-root=" + root, "-heph-variant=" + variant}
+		hephArgs := []string{"-heph-root=" + root, "-heph-variant=" + variant,
+			"-heph-module-dir=" + filepath.Dir(p.Module.GoMod)}
 		// D15's staging, as the heph provider adds it for the module's config.
 		hephArgs = append(hephArgs, stagedArgs(t, filepath.Dir(p.Module.GoMod), p.Module.Path)...)
 		if toolchain := goModToolchain(t, root); toolchain != "" && p.Module.Path == parityModulePath {

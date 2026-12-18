@@ -222,6 +222,10 @@ struct GoLintSpec {
     /// gci and gomoddirectives read it, and would otherwise ask `go`.
     #[spec(required)]
     module_path: String,
+    /// The module root's workspace-relative directory (empty at the workspace
+    /// root): heph-govet's working directory (`-heph-module-dir`), where the
+    /// config's relative paths resolve, whatever the config enables.
+    module_dir: String,
     /// Which unit of the package this is: `plain` (the default), `test` (the
     /// package with its `_test.go` files) or `xtest` (its external `_test`
     /// package). Passed to heph-govet, which records it in the report so the
@@ -286,6 +290,9 @@ struct GoLintDef {
     goexperiment: Vec<String>,
     cgo_enabled: bool,
     module_path: String,
+    /// The module root, workspace-relative: `-heph-module-dir`.
+    #[serde(default)]
+    module_dir: String,
     variant: LintVariant,
     import_paths: Vec<String>,
     #[serde(default)]
@@ -314,7 +321,9 @@ struct GoLintDef {
 /// writes report v2.
 /// 4: a standard import's facts come from the std facts directory
 /// (`std_facts_imports`), not a per-package `_lint-facts`.
-const GO_LINT_FORMAT_VERSION: u32 = 4;
+/// 5: every unit passes `-heph-module-dir` (`module_dir`), so heph-govet runs
+/// at the module root whatever the config enables.
+const GO_LINT_FORMAT_VERSION: u32 = 5;
 
 /// Hash `items` as a sorted view, with its length: the provider's import
 /// walks dedup through per-process-randomized sets, so iteration order must
@@ -342,6 +351,10 @@ impl Hash for GoLintDef {
         // and gci's module, and which unit (with or without its tests) is linted.
         self.cgo_enabled.hash(state);
         self.module_path.hash(state);
+        // Reaches the run's argv (`-heph-module-dir`), and moves the directory
+        // the config's relative paths resolve against. The addr, import path
+        // and module path already determine it, so it costs no extra miss.
+        self.module_dir.hash(state);
         self.variant.as_str().hash(state);
         // Order-invariant, exactly as `go_compile` does: the closure walk dedups
         // through a per-process-randomized HashSet, so hash a sorted view or the
@@ -463,6 +476,7 @@ impl ManagedDriver for GoLintDriver {
             goexperiment: spec.goexperiment,
             cgo_enabled: spec.cgo_enabled,
             module_path: spec.module_path,
+            module_dir: spec.module_dir,
             variant,
             import_paths: spec.import_paths,
             std_facts_imports: spec.std_facts_imports,
@@ -521,6 +535,10 @@ impl ManagedDriver for GoLintDriver {
 /// - `-heph-run-go`: golangci-lint's `run.go`, go.mod's `toolchain` name or
 ///   its `go` line with the patch the cfg's `GoVersion` drops. Only when set:
 ///   heph-govet refuses an empty value.
+/// - `-heph-module-dir`: the module root in the sandbox, always: heph-govet
+///   runs there, as golangci-lint runs at the module root, so the config's
+///   relative paths resolve the same whatever linters it enables. No file is
+///   staged for it.
 /// - `-heph-goroot`/`-heph-gomod`/`-heph-gotmp`: D15's staged toolchain, the
 ///   staged go.mod and a scratch directory, only when the config enables a
 ///   linter that reads them. heph-govet pins the environment its `go` calls
@@ -545,6 +563,9 @@ fn govet_args(
     if !def.run_go.is_empty() {
         args.push(flag("run-go", &def.run_go));
     }
+    let mut module_dir = OsString::from("-heph-module-dir=");
+    module_dir.push(module_dir_in(ws_root, &def.module_dir).as_os_str());
+    args.push(module_dir);
     if let Some(go) = go {
         for (name, path) in [
             ("goroot", &go.goroot),
@@ -558,6 +579,17 @@ fn govet_args(
     }
     args.push(OsString::from(cfg_path.as_os_str()));
     args
+}
+
+/// The module root under `ws_root`: the workspace root itself for a module
+/// there (an empty `module_dir`), without the trailing separator a join of ""
+/// would leave.
+fn module_dir_in(ws_root: &std::path::Path, module_dir: &str) -> std::path::PathBuf {
+    if module_dir.is_empty() {
+        ws_root.to_path_buf()
+    } else {
+        ws_root.join(module_dir)
+    }
 }
 
 /// D15's staged paths for one run.
@@ -1746,6 +1778,9 @@ pub struct LintParams<'a> {
     pub import_path: &'a str,
     /// Path of the module the package belongs to (cfg `ModulePath`, A9).
     pub module_path: &'a str,
+    /// The module root's workspace-relative directory (`""` at the workspace
+    /// root): heph-govet's working directory.
+    pub module_dir: &'a str,
     /// Which unit of the package this target lints (A3).
     pub variant: LintVariant,
     pub factors: &'a Factors,
@@ -1814,6 +1849,10 @@ pub fn build_lint_spec(p: LintParams) -> TargetSpec {
     config.insert(
         "variant".to_string(),
         Value::String(p.variant.as_str().to_string()),
+    );
+    config.insert(
+        "module_dir".to_string(),
+        Value::String(p.module_dir.to_string()),
     );
     config.insert(
         "go_version".to_string(),
@@ -2349,6 +2388,7 @@ mod tests {
             addr: addr("lint"),
             import_path: "example.com/mylib",
             module_path: "example.com",
+            module_dir: "",
             variant: LintVariant::Plain,
             factors: &factors(),
             go_version: V,
@@ -2978,6 +3018,7 @@ mod tests {
             goexperiment: vec!["aliastypeparams".into(), "synctest".into()],
             cgo_enabled: false,
             module_path: "example.com/m".into(),
+            module_dir: "m".into(),
             variant: LintVariant::Test,
             import_paths: vec![],
             std_facts_imports: vec![],
@@ -2993,7 +3034,7 @@ mod tests {
     fn govet_args_pass_the_staged_toolchain() {
         let go = LintGo {
             goroot: "/sb/tc/go".into(),
-            go_mod: "/sb/ws/go.mod".into(),
+            go_mod: "/sb/ws/m/go.mod".into(),
             tmp: "/sb/govet-go".into(),
         };
         let args = govet_args(
@@ -3002,15 +3043,16 @@ mod tests {
             std::path::Path::new("c"),
             Some(&go),
         );
-        let tail: Vec<&str> = args[args.len() - 4..]
+        let tail: Vec<&str> = args[args.len() - 5..]
             .iter()
             .map(|a| a.to_str().unwrap())
             .collect();
         assert_eq!(
             tail,
             vec![
+                "-heph-module-dir=/sb/ws/m",
                 "-heph-goroot=/sb/tc/go",
-                "-heph-gomod=/sb/ws/go.mod",
+                "-heph-gomod=/sb/ws/m/go.mod",
                 "-heph-gotmp=/sb/govet-go",
                 "c"
             ]
@@ -3057,6 +3099,7 @@ mod tests {
                 addr: addr("_lint-analyze"),
                 import_path: "example.com/mylib",
                 module_path: "example.com",
+                module_dir: "",
                 variant: LintVariant::Plain,
                 factors: &factors(),
                 go_version: V,
@@ -3158,6 +3201,7 @@ mod tests {
                 "-heph-goarch=arm64",
                 "-heph-cgo-enabled=0",
                 "-heph-goexperiment=aliastypeparams,synctest",
+                "-heph-module-dir=/sb/ws/m",
                 "/sb/ws/p/unitchecker.cfg",
             ]
         );
@@ -3185,11 +3229,71 @@ mod tests {
             std::path::Path::new("c"),
             None,
         );
-        let tail: Vec<&str> = args[args.len() - 2..]
+        let tail: Vec<&str> = args[args.len() - 3..]
             .iter()
             .map(|a| a.to_str().unwrap())
             .collect();
-        assert_eq!(tail, vec!["-heph-run-go=go1.22.5", "c"]);
+        assert_eq!(
+            tail,
+            vec!["-heph-run-go=go1.22.5", "-heph-module-dir=/r/m", "c"]
+        );
+    }
+
+    /// Every unit passes the module root as `-heph-module-dir`, a config that
+    /// stages no toolchain included (a goheader-only one): heph-govet's
+    /// working directory never depends on D15's trigger list. A module at the
+    /// workspace root is the sandbox root itself.
+    #[tokio::test]
+    async fn govet_args_pass_the_module_dir_without_a_staged_toolchain() {
+        let spec = |module_dir: &str| {
+            build_lint_spec(LintParams {
+                addr: addr("_lint-analyze"),
+                import_path: "example.com/m/p",
+                module_path: "example.com/m",
+                module_dir,
+                variant: LintVariant::Plain,
+                factors: &factors(),
+                go_version: V,
+                run_go: None,
+                transitive_libs: &[],
+                facts_libs: &[],
+                src_addrs: &[],
+                govet_addr: &govet(),
+                config_addr: None,
+                toolchain: None,
+                named_files: &[],
+            })
+        };
+        let token = hcore::hasync::StdCancellationToken::new();
+        for (module_dir, want) in [
+            ("sub/m", "-heph-module-dir=/sb/ws/sub/m"),
+            ("", "-heph-module-dir=/sb/ws"),
+        ] {
+            let parsed = GoLintDriver::new()
+                .parse(
+                    ParseRequest {
+                        request_id: "t".to_string(),
+                        target_spec: Arc::new(spec(module_dir)),
+                    },
+                    &token,
+                )
+                .await
+                .unwrap();
+            let def = parsed.target_def.def_de::<GoLintDef>();
+            assert!(def.toolchain.is_none(), "no D15 staging");
+            let args = govet_args(
+                def,
+                std::path::Path::new("/sb/ws"),
+                std::path::Path::new("c"),
+                None,
+            );
+            let flags: Vec<&str> = args
+                .iter()
+                .filter_map(|a| a.to_str())
+                .filter(|a| a.starts_with("-heph-module-dir="))
+                .collect();
+            assert_eq!(flags, vec![want], "module_dir {module_dir:?}");
+        }
     }
 
     /// The cfg carries `ModulePath`, so musttag, gci and gomoddirectives read
@@ -3253,6 +3357,10 @@ mod tests {
             },
             GoLintDef {
                 run_go: "go1.22.5".into(),
+                ..lint_def()
+            },
+            GoLintDef {
+                module_dir: "other".into(),
                 ..lint_def()
             },
         ];
@@ -3353,6 +3461,7 @@ mod tests {
             addr: addr("_lint-analyze"),
             import_path: "example.com/mylib",
             module_path: "example.com",
+            module_dir: "",
             variant: LintVariant::Xtest,
             factors: &race,
             go_version: V,
