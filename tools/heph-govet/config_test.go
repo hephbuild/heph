@@ -105,10 +105,25 @@ func TestRelativePathModeGomodIsCfg(t *testing.T) {
 	}
 }
 
-// A10: a config with no `version:` is golangci-lint's v1 refusal.
+// A10: a config with no `version:` (golangci-lint v1's) is refused through the
+// binary, as golangci-lint v2 refuses it: exit 2, no report, and golangci-lint
+// v2's own message, which names the version it found and links the migration
+// guide. heph-govet does not print `golangci-lint migrate` (docs/GO_LINT.md).
 func TestConfigWithoutVersionIsRefused(t *testing.T) {
-	if _, err := loadYAML(t, "linters:\n  enable: [gosec]\n"); err == nil {
-		t.Fatal("a config with no `version: \"2\"` must be refused")
+	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+		files:  map[string]string{"p.go": "package p\n"},
+		config: cfgBody("linters:\n  enable-all: true\n  disable: [gosec]\n"),
+	})
+	if r.code != 2 || r.stdout != "" {
+		t.Fatalf("want exit 2 and no report, got exit %d\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+	for _, want := range []string{
+		`unsupported version of the configuration: ""`,
+		"https://golangci-lint.run/docs/product/migration-guide",
+	} {
+		if !strings.Contains(r.stderr, want) {
+			t.Errorf("the refusal lacks %q:\n%s", want, r.stderr)
+		}
 	}
 }
 

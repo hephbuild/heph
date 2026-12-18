@@ -34,8 +34,9 @@ set. Findings change for every module with a config.
 **The config is golangci-lint v2's.**
 
 - The file must declare `version: "2"`. A config without it is refused (exit
-  2), as golangci-lint v2 refuses a v1 config; `golangci-lint migrate` converts
-  one.
+  2) with golangci-lint v2's own message for a v1 config, which links its
+  migration guide. To convert one, run `golangci-lint migrate` yourself; heph
+  does not run or suggest it.
 - `linters.default` (`standard`, `all`, `none`, `fast`), `enable`, `disable`,
   `settings`, `exclusions` and `formatters` mean what they mean to
   golangci-lint. A config holding only `version: "2"` runs `standard`, which
