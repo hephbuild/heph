@@ -222,6 +222,23 @@ func TestF(t *testing.T) {
 `,
 }
 
+// printfFuncsModule's Warnf takes a format but forwards it to no print
+// function, so printf infers nothing: its misuse is a finding only when
+// `govet.settings.printf.funcs` names it.
+var printfFuncsModule = map[string]string{
+	"w/w.go": `// Package w has a print function printf cannot infer.
+package w
+
+var last []any
+
+// Warnf keeps its arguments.
+func Warnf(format string, args ...any) { last = append(args, format) }
+
+// Use misuses it.
+func Use() { Warnf("%d\n", "x") }
+`,
+}
+
 // replaceModule's package r calls into a `replace`d module that heph lints
 // too (a printf wrapper and a context-dropping function).
 var replaceModule = map[string]string{
@@ -392,6 +409,19 @@ linters:
       enable: [shadow]
     staticcheck:
       checks: ["all", "-QF1004", "-ST1000"]
+`)},
+		// An analyzer flag set through settings (configureLinter,
+		// valueToString): without printf.funcs, Warnf's call is no finding.
+		{name: "govet printf funcs", module: printfFuncsModule, minFindings: 1,
+			config: cfgBody(`version: "2"
+linters:
+  default: none
+  enable: [govet]
+  settings:
+    govet:
+      settings:
+        printf:
+          funcs: [example.com/m/w.Warnf]
 `)},
 		{name: "exclusions", module: corpusModule, minFindings: 5,
 			config: cfgBody(`version: "2"
