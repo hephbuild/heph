@@ -426,6 +426,13 @@ pub trait StableRunner {
     /// constant per runner, so it does not pay for a future.
     extern "C" fn supplies_environment(&self) -> bool;
 
+    /// Whether a target run through this runner keeps the presented
+    /// credential files it started with — a copy, or a single file
+    /// bind-mounted — so a refresh ahead never reaches it (since 0.25.1):
+    /// `hexecrunner::registry::ExecRunner::pins_presented_files`. Sync and
+    /// constant per runner, like `supplies_environment`.
+    extern "C" fn pins_presented_files(&self) -> bool;
+
     /// Release anything held open. Called from the engine's teardown, because a
     /// runner reachable from a process-global never has its destructor run.
     extern "C" fn shutdown(&self);

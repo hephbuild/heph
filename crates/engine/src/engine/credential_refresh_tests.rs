@@ -252,6 +252,7 @@ fn timed(live: Arc<LiveCredential>) -> Timed {
         memory: Memory::None,
         stamp: None,
         last_attempt: None,
+        warned_runner_pins: false,
     }
 }
 
@@ -299,6 +300,7 @@ async fn each_outcome_emits_its_typed_event() {
                 written: Some(FilesWritten::Written {
                     replaced: vec![],
                     snapshot_only: vec![("tok".into(), SnapshotReason::FilePinned)],
+                    runner_pins: false,
                 }),
             },
             vec![
@@ -307,6 +309,24 @@ async fn each_outcome_emits_its_typed_event() {
                     reason: SnapshotOnlyReason::FilePinned,
                 },
             ],
+        ),
+        // R-E3: written, but the runner keeps the old files: never
+        // `refreshed`, and one event, not a second `file_pinned` for a file
+        // the target would not have seen anyway.
+        (
+            Outcome::Refreshed {
+                from: Origin::Source,
+                old_expires_at: Some(1),
+                new_expires_at: Some(2),
+                written: Some(FilesWritten::Written {
+                    replaced: vec!["tok".into()],
+                    snapshot_only: vec![("cfg".into(), SnapshotReason::FilePinned)],
+                    runner_pins: true,
+                }),
+            },
+            vec![RefreshOutcome::SnapshotOnly {
+                reason: SnapshotOnlyReason::RunnerPinned,
+            }],
         ),
         (Outcome::StillCurrent, vec![RefreshOutcome::StillCurrent]),
         (Outcome::Busy, vec![RefreshOutcome::Busy]),

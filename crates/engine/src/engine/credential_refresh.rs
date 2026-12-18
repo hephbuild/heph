@@ -472,6 +472,9 @@ struct Timed {
     /// The store entry's stamp when the memory was set: a move re-arms.
     stamp: Option<SystemTime>,
     last_attempt: Option<tokio::time::Instant>,
+    /// The run's exec runner was found to keep the files, and the log said
+    /// so: once per credential (R-E3).
+    warned_runner_pins: bool,
 }
 
 /// What the run's task tells: per credential, its counts, the last outcome
@@ -603,6 +606,7 @@ impl RunRefresher {
                 memory: Memory::None,
                 stamp: None,
                 last_attempt: None,
+                warned_runner_pins: false,
             });
         }
         if timed.is_empty() {
@@ -1004,7 +1008,19 @@ fn record(
             if matches!(written, Some(FilesWritten::Closed)) {
                 return false;
             }
-            if let Some(FilesWritten::Written { snapshot_only, .. }) = &written {
+            // R-E3: the files were rewritten, but the runner keeps the ones
+            // the target started with, so this is not a refresh it sees.
+            // That covers a file a rename was refused for too.
+            let runner_pins = matches!(
+                written,
+                Some(FilesWritten::Written {
+                    runner_pins: true,
+                    ..
+                })
+            );
+            if let Some(FilesWritten::Written { snapshot_only, .. }) = &written
+                && !runner_pins
+            {
                 pinned = snapshot_only
                     .iter()
                     .map(|(path, _)| path.display().to_string())
@@ -1025,10 +1041,29 @@ fn record(
             });
             data.old_expires_at = old_expires_at;
             data.new_expires_at = new_expires_at;
-            data.outcome = RefreshOutcome::Refreshed;
+            data.outcome = if runner_pins {
+                if !t.warned_runner_pins {
+                    t.warned_runner_pins = true;
+                    tracing::warn!(
+                        credential = %t.live.addr(),
+                        consumer = %shared.consumer,
+                        "a presented credential file was rewritten ahead of expiry, but the \
+                         target's exec runner keeps the files it started with: the target \
+                         keeps the old token until it expires"
+                    );
+                }
+                RefreshOutcome::SnapshotOnly {
+                    reason: SnapshotOnlyReason::RunnerPinned,
+                }
+            } else {
+                RefreshOutcome::Refreshed
+            };
             let mut tallies = shared.tallies.lock();
             if let Some(tally) = tallies.get_mut(i) {
-                tally.refreshed = tally.refreshed.saturating_add(1);
+                // `stopped` counts refreshes the target saw.
+                if !runner_pins {
+                    tally.refreshed = tally.refreshed.saturating_add(1);
+                }
                 tally.failure = None;
                 tally.expires_at = new_expires_at;
             }

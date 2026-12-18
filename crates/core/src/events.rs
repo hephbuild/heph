@@ -1499,6 +1499,11 @@ pub enum SnapshotOnlyReason {
     /// An environment variable holds the material, which expires within
     /// the run's window (15 minutes, or the target's timeout if longer).
     Env,
+    /// The files were rewritten, but the target runs through an exec runner
+    /// that keeps the files it started with (a copy, or one file
+    /// bind-mounted), or one that did not say it does not: the target keeps
+    /// the old ones.
+    RunnerPinned,
     /// A reason this build does not know, from a newer host.
     #[default]
     #[serde(other)]
@@ -3752,6 +3757,13 @@ mod tests {
             d.outcome,
             RefreshOutcome::SnapshotOnly {
                 reason: SnapshotOnlyReason::Unknown
+            }
+        );
+        let d = decode(r#""outcome":{"kind":"snapshot_only","reason":"runner_pinned"}"#);
+        assert_eq!(
+            d.outcome,
+            RefreshOutcome::SnapshotOnly {
+                reason: SnapshotOnlyReason::RunnerPinned
             }
         );
         // Every reason left out: the defaults, never a decode error.

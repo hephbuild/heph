@@ -194,7 +194,15 @@ async fn present(
     let rs = engine.new_state();
     let consumer = crate::engine::cache_test_support::addr("consumer");
     let (_mounts, teardown) = engine
-        .present_credentials(&rs, &consumer, lease(&sandbox), &held(creds), None, None)
+        .present_credentials(
+            &rs,
+            &consumer,
+            &[],
+            lease(&sandbox),
+            &held(creds),
+            None,
+            None,
+        )
         .await
         .expect("present");
     let root = credential_dir(sandbox.path());
@@ -368,6 +376,7 @@ async fn a_file_whose_render_is_unchanged_is_not_rewritten() {
         FilesWritten::Written {
             replaced: vec![],
             snapshot_only: vec![],
+            runner_pins: false,
         },
     );
     assert_eq!(inode(&path), before, "same bytes: the file is not touched");
@@ -379,6 +388,7 @@ async fn a_file_whose_render_is_unchanged_is_not_rewritten() {
         FilesWritten::Written {
             replaced: vec![path.clone()],
             snapshot_only: vec![],
+            runner_pins: false,
         },
     );
     assert_eq!(read(&path), "s3cret-new");
@@ -730,7 +740,15 @@ async fn snapshot_events(
     let rs = engine.new_state_with_events(false, Some(tx));
     let consumer = crate::engine::cache_test_support::addr("consumer");
     let (_mounts, _teardown) = engine
-        .present_credentials(&rs, &consumer, lease(&sandbox), &held(creds), None, timeout)
+        .present_credentials(
+            &rs,
+            &consumer,
+            &[],
+            lease(&sandbox),
+            &held(creds),
+            None,
+            timeout,
+        )
         .await
         .expect("present");
     let mut out = Vec::new();

@@ -3206,10 +3206,19 @@ impl Engine {
     /// `timeout` is the target's: an environment variable holding material
     /// that expires within `max(SNAPSHOT_WARN, timeout)` is reported once
     /// per credential as a snapshot (R-I9).
+    ///
+    /// `inputs` are the consumer def's: when a file qualifies for a rewrite,
+    /// its runner inputs decide whether the target ever sees one (R-E3,
+    /// [`runner_pins_files`](Self::runner_pins_files)).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one fact of the run the presentation is for; a struct would only rename them"
+    )]
     pub(crate) async fn present_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         consumer: &Addr,
+        inputs: &[crate::engine::driver::targetdef::Input],
         lease: crate::engine::execute::SandboxLease<'_>,
         credentials: &HeldCredentials,
         log: Option<&Arc<crate::engine::run_log::RunLog>>,
@@ -3307,6 +3316,9 @@ impl Engine {
             now,
         );
         if let Some(qualifying) = qualifying {
+            // Asked only here: a run with nothing to rewrite resolves no
+            // runner for it (R-I14).
+            let runner_pins = self.runner_pins_files(rs, inputs).await;
             let kept = qualifying
                 .into_iter()
                 .zip(finished.sections)
@@ -3321,6 +3333,7 @@ impl Engine {
                 merged: finished.merged,
                 merge_dir: finished.merge_dir,
                 res: self.presenters.reservations().clone(),
+                runner_pins,
             })
             .map(Arc::new);
             // A live hold per qualifying credential, the timer's; one a
@@ -4214,6 +4227,9 @@ pub enum FilesWritten {
         /// Files this write found it cannot replace. Each is reported once
         /// and never rewritten again.
         snapshot_only: Vec<(PathBuf, SnapshotReason)>,
+        /// The run's exec runner keeps the files the target started with
+        /// (R-E3): what was replaced never reaches it.
+        runner_pins: bool,
     },
 }
 
@@ -4247,6 +4263,10 @@ struct RunFilesState {
     on_disk: BTreeMap<PathBuf, Vec<u8>>,
     /// Files a rename was refused for: never rewritten again.
     pinned: std::collections::BTreeSet<PathBuf>,
+    /// The run's exec runner keeps the files the target started with
+    /// (R-E3, [`Engine::runner_pins_files`]). The files are still
+    /// rewritten, and each write says so.
+    runner_pins: bool,
     /// The registry's reservations as the run was presented: a re-render is
     /// held to the same checks as the first render.
     res: Reservations,
@@ -4266,6 +4286,7 @@ impl std::fmt::Debug for RunFiles {
             .field("credentials", &state.credentials)
             .field("files", &state.on_disk.keys().collect::<Vec<_>>())
             .field("pinned", &state.pinned)
+            .field("runner_pins", &state.runner_pins)
             .finish()
     }
 }
@@ -4532,6 +4553,7 @@ impl RunFiles {
             merged,
             merge_dir,
             res,
+            runner_pins,
         } = presented;
         // A merged document is rewritten when some contributor's sections
         // of it qualify; then every contributor's sections of it are kept.
@@ -4555,6 +4577,7 @@ impl RunFiles {
         }
         let mut state = RunFilesState {
             res,
+            runner_pins,
             ..RunFilesState::default()
         };
         let mut index = vec![None; credentials.len()];
@@ -4685,6 +4708,7 @@ impl RunFilesState {
         Ok(FilesWritten::Written {
             replaced,
             snapshot_only,
+            runner_pins: self.runner_pins,
         })
     }
 }
@@ -4697,6 +4721,8 @@ struct Kept {
     merge_dir: Option<PathBuf>,
     /// The registry's reservations, a re-render's output is checked against.
     res: Reservations,
+    /// The run's exec runner keeps the files the target started with.
+    runner_pins: bool,
 }
 
 /// One credential of a [`Kept`].

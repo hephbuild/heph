@@ -135,6 +135,7 @@ inspect failure	credential_refresh[].outcome{kind=failed}.reason{kind=source_exi
 inspect failure	credential_refresh[].outcome{kind=failed}.remedy	[string]	free	default
 inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"env"	free	default
 inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"file_pinned"	free	default
+inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"runner_pinned"	free	default
 inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"unknown"	free	default
 inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	string	free	default
 inspect failure	credential_refresh[].outcome{kind=stopped}.attempts	number	free	default
@@ -360,6 +361,7 @@ run	credential_refresh[].outcome{kind=failed}.reason{kind=source_exit}.code	numb
 run	credential_refresh[].outcome{kind=failed}.remedy	[string]	free	default
 run	credential_refresh[].outcome{kind=snapshot_only}.reason	"env"	free	default
 run	credential_refresh[].outcome{kind=snapshot_only}.reason	"file_pinned"	free	default
+run	credential_refresh[].outcome{kind=snapshot_only}.reason	"runner_pinned"	free	default
 run	credential_refresh[].outcome{kind=snapshot_only}.reason	"unknown"	free	default
 run	credential_refresh[].outcome{kind=snapshot_only}.reason	string	free	default
 run	credential_refresh[].outcome{kind=stopped}.attempts	number	free	default

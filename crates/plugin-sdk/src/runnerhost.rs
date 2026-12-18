@@ -142,6 +142,10 @@ impl hplugin_stabby::abi::StableRunner for GuestRunner {
         self.runner.supplies_environment()
     }
 
+    extern "C" fn pins_presented_files(&self) -> bool {
+        self.runner.pins_presented_files()
+    }
+
     extern "C" fn shutdown(&self) {
         self.runner.shutdown();
     }
@@ -168,4 +172,46 @@ async fn run_guest_prepare(
         tty: req.tty,
     };
     runner.prepare(&ctx, req.rewrite).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RunnerImpl, make_dyn_runner};
+    use hexecrunner::SpecRewrite;
+    use hexecrunner::registry::RunnerCtx;
+    use hplugin_stabby::runner::PluginRunner;
+    use std::sync::Arc;
+
+    /// A runner that only says whether it pins presented files.
+    struct Pins(bool);
+
+    #[async_trait::async_trait]
+    impl RunnerImpl for Pins {
+        fn name(&self) -> &str {
+            "pins"
+        }
+        async fn prepare(
+            &self,
+            _ctx: &RunnerCtx<'_>,
+            rewrite: SpecRewrite,
+        ) -> anyhow::Result<SpecRewrite> {
+            Ok(rewrite)
+        }
+        fn pins_presented_files(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// R-E3: what a plugin's runner says about pinning presented files is
+    /// what the host registry holds once it crossed the seam, either way.
+    #[test]
+    fn a_plugin_runners_pin_answer_reaches_the_host() {
+        for pins in [false, true] {
+            let host = PluginRunner::new("pins".into(), make_dyn_runner(Arc::new(Pins(pins))));
+            assert_eq!(
+                hexecrunner::registry::ExecRunner::pins_presented_files(&host),
+                pins
+            );
+        }
+    }
 }

@@ -127,6 +127,7 @@ fn rename_ebusy_becomes_snapshot_only_file_pinned() {
         FilesWritten::Written {
             replaced: vec![free.clone()],
             snapshot_only: vec![(pinned.clone(), SnapshotReason::FilePinned)],
+            runner_pins: false,
         },
         "EBUSY is a typed snapshot outcome, not an error, and the other file is still written"
     );
@@ -139,6 +140,7 @@ fn rename_ebusy_becomes_snapshot_only_file_pinned() {
         FilesWritten::Written {
             replaced: vec![free.clone()],
             snapshot_only: Vec::new(),
+            runner_pins: false,
         }
     );
     assert_eq!(refused.load(Ordering::Relaxed), 1);
@@ -197,6 +199,7 @@ async fn teardown_during_a_write_leaves_no_file_and_no_dir() {
         FilesWritten::Written {
             replaced: vec![token.clone()],
             snapshot_only: Vec::new(),
+            runner_pins: false,
         }
     );
     tokio::time::timeout(Duration::from_secs(30), torn)

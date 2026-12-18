@@ -156,6 +156,7 @@ async fn present(engine: &Arc<Engine>, logs_dir: &std::path::Path, held: &Acquir
         .present_credentials(
             &rs,
             &consumer,
+            &[],
             crate::engine::execute::SandboxLease::Invocation {
                 dir: sandbox.path(),
             },

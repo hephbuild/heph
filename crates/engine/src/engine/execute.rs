@@ -812,6 +812,7 @@ impl Engine {
             .present_credentials(
                 rs,
                 addr,
+                &target.inputs,
                 lease,
                 &credentials,
                 log.as_ref(),

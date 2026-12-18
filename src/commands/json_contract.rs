@@ -604,6 +604,7 @@ mod tests {
             "SnapshotOnlyReason" => Hand(&[
                 ("", "\"file_pinned\""),
                 ("", "\"env\""),
+                ("", "\"runner_pinned\""),
                 ("", "\"unknown\""),
             ]),
             "NotWrittenCause" => Hand(&[
