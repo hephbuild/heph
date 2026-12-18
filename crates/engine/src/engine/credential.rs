@@ -143,6 +143,21 @@ impl HeldCredentials {
 /// one: every material acquired along the chain, a source's own credentials
 /// included, is added to that target's failure scrub (U20). It is neither
 /// identity nor guard, so it reaches no cell and no key.
+///
+/// **Every store entry is written under a key some presentation reads.** The
+/// store is written in one place, `acquire_source`, under the key derived from
+/// the chain it was handed, and every chain is built the same way from the
+/// declarations alone: empty for a consumer's credential (and `heph auth`'s),
+/// `descend` plus the keys of the credentials before it for a source's
+/// credential and a delegation, and for a presentation or a helper refresh
+/// the chain the material was first fetched under
+/// ([`for_source_credential`](Self::for_source_credential), the helper slot's
+/// chain). So the next run with the same declarations asks for every key this
+/// one wrote. A chain built any other way — a source's credential presented
+/// under the chain that already holds its own key, as before
+/// `for_source_credential` — runs its source a second time and files an entry
+/// no run asks for again, which then holds live material until it lapses and
+/// the store's sweep takes it.
 #[derive(Debug, Clone, Default)]
 pub struct Chain {
     visited: Vec<Addr>,
