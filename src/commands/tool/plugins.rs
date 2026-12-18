@@ -301,6 +301,21 @@ mod tests {
                 ],
             }])
         );
+        // Asserted on their own, not only through `before`: a field
+        // `PluginInfo` stopped serializing would vanish from both sides.
+        assert_eq!(
+            (&doc[0]["presenters"], &doc[0]["sources"]),
+            (
+                &serde_json::json!(["auth.netrc", "auth.template"]),
+                &serde_json::json!(["auth.env"])
+            ),
+            "each credential presenter and source, by full name"
+        );
+        assert_eq!(
+            (&doc[2]["presenters"], &doc[2]["sources"]),
+            (&serde_json::json!([]), &serde_json::json!([])),
+            "a plugin with none has empty lists"
+        );
     }
 
     #[test]
