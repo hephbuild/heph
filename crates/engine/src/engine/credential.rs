@@ -3114,7 +3114,7 @@ impl Engine {
             }
         )));
         let out = hexecrunner::output(runner_ref, spec, &deadline).await;
-        drop(presented);
+        presented.close().await;
         // Only a wait that was stopped: a command that exited as the clock
         // ran out is reported as it ended.
         if out.is_err() && deadline.timed_out() {
@@ -3196,7 +3196,7 @@ impl Engine {
     }
 
     /// Present material [`acquire_credentials`](Self::acquire_credentials)
-    /// returned into `sandbox_dir`.
+    /// returned into the sandbox `lease` holds.
     ///
     /// Returns the mounts the driver applies, plus a teardown that deletes the
     /// presented files. Acquires nothing: whatever builds happened before the
@@ -3210,7 +3210,7 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         consumer: &Addr,
-        sandbox_dir: &Path,
+        lease: crate::engine::execute::SandboxLease<'_>,
         credentials: &HeldCredentials,
         log: Option<&Arc<crate::engine::run_log::RunLog>>,
         timeout: Option<std::time::Duration>,
@@ -3220,12 +3220,17 @@ impl Engine {
         }
         let now = self.wall_clock.now();
         let snapshot_by = Some(crate::engine::credential_refresh::snapshot_by(now, timeout));
+        let sandbox_dir = lease.dir();
         let root = credential_dir(sandbox_dir);
         // Armed before the first file is written: a presentation failing
         // half-way (the second credential's template) returns by `?`, and the
         // first credential's files must not outlive it in a failed sandbox
         // kept by `--keep-failed-sandboxes`.
         let mut teardown = CredentialTeardown::at(root.clone());
+        teardown.claim = lease.generation().map(|generation| SandboxClaim {
+            dir: sandbox_dir.to_path_buf(),
+            generation,
+        });
         let chain = Chain::for_consumer(consumer);
         let mut presented = Vec::with_capacity(credentials.held.len());
         for (rc, acquired) in &credentials.held {
@@ -3745,9 +3750,17 @@ pub const AUTH_HELPER_SUBCOMMAND: &str = "__auth-helper";
 /// is abandoned on a timeout (D26).
 ///
 /// When the run's files are rewritten before expiry, it also owns the run's
-/// [`RunFiles`]: teardown takes their mutex, marks them closed and removes the
-/// directories while still holding it, so a rewrite lands wholly before the
-/// removal or not at all (R-I1, R-I4).
+/// [`RunFiles`]: teardown takes their mutex and marks them closed, then
+/// removes the directories, so a rewrite lands wholly before the removal or
+/// not at all (R-I1, R-I4).
+///
+/// The engine [`close`](Self::close)s it at the end of a run, in this order:
+/// the refresh-ahead task stops (its `stopped` event is the run's last),
+/// the socket closes, the live holds close, and then the files are closed
+/// and removed on the blocking pool. A rewrite may hold the files' mutex
+/// while a presenter renders, so no runtime worker ever waits on it.
+/// Dropped without `close` (the run's future was abandoned), it does the
+/// same with the removal detached: it still happens, after the drop.
 pub struct CredentialTeardown {
     dirs: Vec<PathBuf>,
     socket: Option<crate::engine::credential_socket::HelperSocket>,
@@ -3757,8 +3770,82 @@ pub struct CredentialTeardown {
     /// Closed at teardown, after the socket.
     live: Vec<Arc<LiveCredential>>,
     /// The run's refresh-ahead task, when a credential qualified (R-I14):
-    /// stopped after the files are closed and removed (R-I1).
+    /// stopped first at teardown, before the files are closed (R-I1).
     refresher: Option<crate::engine::credential_refresh::RunRefresher>,
+    /// The per-address sandbox claim the run was presented under: a
+    /// removal that runs after the run (an abandoned one's) removes nothing
+    /// once a later run of the address has claimed the path. `None` for a
+    /// directory no other run reuses (an invocation's, a source command's).
+    claim: Option<SandboxClaim>,
+}
+
+/// A per-address sandbox directory and the generation a run claimed it as
+/// (`sandbox_cleaner::generation`).
+#[derive(Debug)]
+struct SandboxClaim {
+    dir: PathBuf,
+    generation: u64,
+}
+
+/// What tearing a run's credentials down leaves to the blocking pool:
+/// closing its rewritable files, then removing its directories.
+///
+/// Runs once, from [`finish`](Self::finish) or, when it is dropped unrun
+/// (a runtime shutting down drops a queued task), inline from its drop: a
+/// removal is never skipped.
+struct FilesRemoval {
+    dirs: Vec<PathBuf>,
+    files: Option<Arc<RunFiles>>,
+    claim: Option<SandboxClaim>,
+}
+
+impl FilesRemoval {
+    fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.files.is_none()
+    }
+
+    /// Blocking: may wait on the files' mutex for a rewrite in progress.
+    fn finish(mut self) {
+        self.run();
+    }
+
+    fn run(&mut self) {
+        // The files' mutex first: a rewrite holding it finishes, and one that
+        // comes after sees `closed` and writes nothing (R-I4). Released before
+        // the removal: nothing writes once `closed` is set, and the rewrite
+        // never creates a directory, so none comes back.
+        if let Some(files) = self.files.take() {
+            files.close_blocking();
+        }
+        let dirs = std::mem::take(&mut self.dirs);
+        if dirs.is_empty() {
+            return;
+        }
+        let remove = move || {
+            for dir in dirs {
+                drop(std::fs::remove_dir_all(dir));
+            }
+            Ok(())
+        };
+        // Lock order: the path's walk lock alone; the files' mutex is not
+        // held here, and no rewrite takes the walk lock.
+        let removed = match self.claim.take() {
+            Some(c) => crate::engine::sandbox_cleaner::generation::run_if_current(
+                &c.dir,
+                c.generation,
+                "credential files removal",
+                remove,
+            ),
+            None => remove(),
+        };
+        drop(removed);
+    }
+}
+
+impl Drop for FilesRemoval {
+    fn drop(&mut self) {
+        self.run();
+    }
 }
 
 impl CredentialTeardown {
@@ -3770,6 +3857,7 @@ impl CredentialTeardown {
             files: None,
             live: Vec::new(),
             refresher: None,
+            claim: None,
         }
     }
 
@@ -3780,6 +3868,54 @@ impl CredentialTeardown {
             files: None,
             live: Vec::new(),
             refresher: None,
+            claim: None,
+        }
+    }
+
+    /// Tear the run's credentials down and wait for its files to be
+    /// removed, the removal on the blocking pool. Dropping this future
+    /// mid-way does not stop the removal.
+    pub(crate) async fn close(mut self) {
+        let removal = self.stop();
+        if removal.is_empty() {
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            // A task of its own, so the removal outlives this future.
+            Ok(handle) => {
+                let joined = handle
+                    .spawn(hcore::blocking::run(move || removal.finish()))
+                    .await;
+                if let Err(e) = joined
+                    && let Ok(panic) = e.try_into_panic()
+                {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            Err(_) => removal.finish(),
+        }
+    }
+
+    /// Every step of teardown but the removal, which is returned: the
+    /// timer, the socket, the live holds. None of them waits on anything.
+    fn stop(&mut self) -> FilesRemoval {
+        // The timer first: its `stopped` event is the run's last, and it
+        // starts no rewrite after (R-I1). A refresh in flight is the cell's;
+        // the run only stops waiting on it.
+        if let Some(r) = self.refresher.take() {
+            r.stop();
+        }
+        // Then the socket: no request is answered once teardown begins.
+        drop(self.socket.take());
+        // Then the live holds: a refresh still in flight holds and scrubs
+        // plugin logs only (R-I16).
+        for live in &self.live {
+            live.close();
+        }
+        FilesRemoval {
+            dirs: std::mem::take(&mut self.dirs),
+            files: self.files.take(),
+            claim: self.claim.take(),
         }
     }
 
@@ -3911,31 +4047,22 @@ impl CredentialTeardown {
     }
 }
 
+/// The teardown of a run that was not [`close`](CredentialTeardown::close)d:
+/// its future was abandoned, or a step before `close` failed. The same
+/// steps, with the removal detached onto the blocking pool when this runs
+/// on a runtime worker, and done inline anywhere else (a blocking job, no
+/// runtime).
 impl Drop for CredentialTeardown {
     fn drop(&mut self) {
-        // The socket first: no request is answered once teardown begins.
-        drop(self.socket.take());
-        // Then the live holds: a refresh still in flight holds and scrubs
-        // plugin logs only (R-I16).
-        for live in &self.live {
-            live.close();
+        let removal = self.stop();
+        if removal.is_empty() {
+            return;
         }
-        // Then the files' mutex, held until the directories are gone: a
-        // rewrite holding it finishes first, and one that comes after sees
-        // `closed` and writes nothing (R-I4). The rewrite never creates a
-        // directory, so none comes back.
-        let mut files = self.files.as_ref().map(|f| f.state.lock());
-        if let Some(state) = files.as_deref_mut() {
-            state.closed = true;
-        }
-        for dir in self.dirs.drain(..) {
-            drop(std::fs::remove_dir_all(dir));
-        }
-        drop(files);
-        // Last, the timer: a refresh in flight is the cell's, and the run
-        // only stops waiting on it (R-I1).
-        if let Some(r) = self.refresher.take() {
-            r.stop();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if !hcore::blocking::in_blocking_job() => {
+                drop(handle.spawn(hcore::blocking::run(move || removal.finish())));
+            }
+            _ => removal.finish(),
         }
     }
 }
@@ -4098,16 +4225,20 @@ pub enum FilesWritten {
 /// netrc or AWS-config section: the update, the merge and the write all
 /// happen under one `parking_lot` mutex, inside one blocking closure with no
 /// `.await` in it (R-I4). The run's [`CredentialTeardown`] takes the same
-/// mutex, sets `closed` and removes the directories before releasing it.
+/// mutex on the blocking pool to set `closed`, then removes the directories.
 #[derive(Default)]
 pub struct RunFiles {
+    /// Set by teardown, only while `state`'s mutex is held: a write under
+    /// the mutex that sees it unset lands before teardown goes on, and one
+    /// that sees it set writes nothing. Kept outside the mutex so
+    /// [`is_closed`](Self::is_closed) never waits on a rewrite in progress:
+    /// the refresh timer asks it on a runtime worker.
+    closed: std::sync::atomic::AtomicBool,
     state: parking_lot::Mutex<RunFilesState>,
 }
 
 #[derive(Default)]
 struct RunFilesState {
-    /// Set by teardown; nothing is written after.
-    closed: bool,
     credentials: Vec<CredentialFiles>,
     merged: Vec<MergedDoc>,
     /// Every rewritable file's bytes as they are on disk: a rewrite writes
@@ -4131,7 +4262,7 @@ impl std::fmt::Debug for RunFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self.state.lock();
         f.debug_struct("RunFiles")
-            .field("closed", &state.closed)
+            .field("closed", &self.is_closed())
             .field("credentials", &state.credentials)
             .field("files", &state.on_disk.keys().collect::<Vec<_>>())
             .field("pinned", &state.pinned)
@@ -4141,8 +4272,17 @@ impl std::fmt::Debug for RunFiles {
 
 impl RunFiles {
     /// Whether teardown has closed the files: nothing is written after.
+    /// Never waits: a rewrite may hold the mutex while a presenter renders.
     pub fn is_closed(&self) -> bool {
-        self.state.lock().closed
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Blocking: wait for a rewrite in progress to land, then close the
+    /// files, so no later write touches them (R-I4).
+    fn close_blocking(&self) {
+        let _state = self.state.lock();
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Keep a credential's part, and return its index for later writes.
@@ -4180,7 +4320,8 @@ impl RunFiles {
         F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>,
     {
         let mut state = self.state.lock();
-        if state.closed {
+        // Under the mutex: teardown stores `closed` only while holding it.
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(FilesWritten::Closed);
         }
         let files = update(&mut state.credentials)?;
@@ -4261,7 +4402,8 @@ impl RunFiles {
         material: &Material,
     ) -> anyhow::Result<FilesWritten> {
         let mut state = self.state.lock();
-        if state.closed {
+        // Under the mutex: teardown stores `closed` only while holding it.
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(FilesWritten::Closed);
         }
         let state = &mut *state;
@@ -4465,6 +4607,7 @@ impl RunFiles {
             });
         }
         Some(Self {
+            closed: std::sync::atomic::AtomicBool::new(false),
             state: parking_lot::Mutex::new(state),
         })
     }

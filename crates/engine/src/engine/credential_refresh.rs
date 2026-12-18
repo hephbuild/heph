@@ -668,7 +668,7 @@ impl RunRefresher {
     }
 
     /// Stop the task and report `stopped` for each credential. Teardown
-    /// calls it after the files are closed and removed (R-I1).
+    /// calls it first, before the files are closed and removed (R-I1).
     pub(crate) fn stop(&self) {
         self.task.abort();
         let counts: Vec<(u32, u32, u32)> = {

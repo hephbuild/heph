@@ -156,7 +156,9 @@ async fn present(engine: &Arc<Engine>, logs_dir: &std::path::Path, held: &Acquir
         .present_credentials(
             &rs,
             &consumer,
-            sandbox.path(),
+            crate::engine::execute::SandboxLease::Invocation {
+                dir: sandbox.path(),
+            },
             &HeldCredentials::for_tests(vec![(rc, held.clone())]),
             None,
             None,
@@ -406,7 +408,7 @@ async fn a_refresh_finishing_after_teardown_publishes_no_file_event_or_scrub() {
         log,
         ..
     } = run;
-    drop(teardown);
+    teardown.close().await;
     assert!(!file.exists());
     gate.notify_one();
     let outcome = refreshing.await.expect("join");

@@ -922,7 +922,10 @@ in different packages cannot collide. And it is deleted at run end regardless of
 outcome — a failed target's sandbox can be kept for inspection with
 `--keep-failed-sandboxes`, and its log is what makes it useful, not the token. A
 target whose outputs are credential material has its failed sandbox removed even
-under that flag.
+under that flag. At run end the refresh task stops first (its `stopped` event is
+the run's last), then the helper socket closes, then the files are closed to
+rewrites and removed on the blocking pool: a rewrite already writing finishes
+first, none starts after, and no runtime thread waits on it.
 
 ### The callback asks the run, not the chain
 

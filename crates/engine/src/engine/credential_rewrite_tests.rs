@@ -172,6 +172,13 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
     }
 }
 
+/// `sandbox` as a directory no other run reuses.
+fn lease(sandbox: &tempfile::TempDir) -> crate::engine::execute::SandboxLease<'_> {
+    crate::engine::execute::SandboxLease::Invocation {
+        dir: sandbox.path(),
+    }
+}
+
 /// Present `creds` to `//pkg:consumer` in a fresh sandbox.
 async fn present(
     creds: Vec<(ResolvedCredential, Material)>,
@@ -187,7 +194,7 @@ async fn present(
     let rs = engine.new_state();
     let consumer = crate::engine::cache_test_support::addr("consumer");
     let (_mounts, teardown) = engine
-        .present_credentials(&rs, &consumer, sandbox.path(), &held(creds), None, None)
+        .present_credentials(&rs, &consumer, lease(&sandbox), &held(creds), None, None)
         .await
         .expect("present");
     let root = credential_dir(sandbox.path());
@@ -554,7 +561,7 @@ async fn a_rerender_after_teardown_writes_nothing() {
     )])
     .await;
     let files = Arc::clone(teardown.files().expect("qualifies"));
-    drop(teardown);
+    teardown.close().await;
     assert_eq!(
         files
             .rerender(0, token("s3cret-new", true))
@@ -563,6 +570,132 @@ async fn a_rerender_after_teardown_writes_nothing() {
         FilesWritten::Closed
     );
     assert!(!root.exists());
+}
+
+/// E5: closing a run's credentials while a rewrite holds its files' mutex
+/// (as a presenter rendering does) blocks no runtime worker: on a
+/// one-worker runtime this task keeps running while the close waits, and
+/// the rewrite lands before the removal. A close that blocked the worker
+/// hangs here, which the spot run's `timeout` reports.
+#[tokio::test(flavor = "current_thread")]
+async fn closing_during_a_rewrite_blocks_no_worker() {
+    let (teardown, root, _sandbox, _engine, _home) = present(vec![(
+        cred("t", templated(&[("token", "${token}")])),
+        token("s3cret-old", true),
+    )])
+    .await;
+    let files = Arc::clone(teardown.files().expect("qualifies"));
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = parking_lot::Mutex::new(release_rx);
+    files.set_before_rename(move |_| {
+        reached_tx.send(()).expect("the test waits for the rename");
+        release_rx
+            .lock()
+            .recv()
+            .expect("the test releases the rename");
+        Ok(())
+    });
+    let write = tokio::spawn({
+        let files = Arc::clone(&files);
+        async move { files.rerender(0, token("s3cret-new", true)).await }
+    });
+    hcore::blocking::run(move || reached_rx.recv())
+        .await
+        .expect("the rewrite reached its rename");
+    // What the refresh timer asks on a worker: answered while the rewrite
+    // holds the files' mutex.
+    assert!(!files.is_closed(), "not closed yet");
+
+    let closing = tokio::spawn(teardown.close());
+    // The only worker: this returns only if the close left it free.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!closing.is_finished(), "the close waits for the rewrite");
+    assert!(root.exists(), "nothing is removed under a rewrite");
+
+    release_tx.send(()).expect("release");
+    closing.await.expect("close");
+    assert!(
+        matches!(
+            write.await.expect("join").expect("rerender"),
+            FilesWritten::Written { .. }
+        ),
+        "the rewrite in progress lands whole"
+    );
+    assert!(!root.exists(), "then the directory goes");
+}
+
+/// E5 / R-I1: closing a run stops its refresh timer first: `stopped` is
+/// reported while the run's credential files are still there, and nothing
+/// is reported after it. A rewrite holding the files' mutex keeps the
+/// removal waiting, so the order is observed, not raced.
+#[tokio::test(flavor = "current_thread")]
+async fn closing_reports_stopped_before_the_files_go() {
+    use hcore::events::{BuildEventKind, RefreshOutcome};
+    let (engine, _home) = engine();
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = engine.new_state_with_events(false, Some(tx));
+    let consumer = crate::engine::cache_test_support::addr("consumer");
+    let (_mounts, teardown) = engine
+        .present_credentials(
+            &rs,
+            &consumer,
+            lease(&sandbox),
+            &held(vec![(
+                cred("t", templated(&[("token", "${token}")])),
+                token("s3cret-old", true),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .expect("present");
+    assert!(teardown.is_armed(), "an expiring file arms the timer");
+    let root = credential_dir(sandbox.path());
+    let files = Arc::clone(teardown.files().expect("qualifies"));
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = parking_lot::Mutex::new(release_rx);
+    files.set_before_rename(move |_| {
+        reached_tx.send(()).expect("the test waits for the rename");
+        release_rx
+            .lock()
+            .recv()
+            .expect("the test releases the rename");
+        Ok(())
+    });
+    let write = tokio::spawn({
+        let files = Arc::clone(&files);
+        async move { files.rerender(0, token("s3cret-new", true)).await }
+    });
+    hcore::blocking::run(move || reached_rx.recv())
+        .await
+        .expect("the rewrite reached its rename");
+
+    let closing = tokio::spawn(teardown.close());
+    let stopped = loop {
+        let e = rx.recv().await.expect("the run reports `stopped`");
+        if let BuildEventKind::CredentialRefresh(d) = e.kind
+            && matches!(d.outcome, RefreshOutcome::Stopped { .. })
+        {
+            break d;
+        }
+    };
+    assert!(root.exists(), "`stopped` comes while the files are there");
+    assert!(!closing.is_finished(), "the removal waits for the rewrite");
+    assert_eq!(stopped.consumer, consumer.to_string());
+
+    release_tx.send(()).expect("release");
+    closing.await.expect("close");
+    drop(write.await.expect("join").expect("rerender"));
+    assert!(!root.exists(), "then the directory goes");
+    while let Ok(e) = rx.try_recv() {
+        assert!(
+            !matches!(e.kind, BuildEventKind::CredentialRefresh(_)),
+            "nothing is reported after `stopped`: {e:?}"
+        );
+    }
 }
 
 /// A presentation setting `env` (and `files`, when given), each a template.
@@ -597,7 +730,7 @@ async fn snapshot_events(
     let rs = engine.new_state_with_events(false, Some(tx));
     let consumer = crate::engine::cache_test_support::addr("consumer");
     let (_mounts, _teardown) = engine
-        .present_credentials(&rs, &consumer, sandbox.path(), &held(creds), None, timeout)
+        .present_credentials(&rs, &consumer, lease(&sandbox), &held(creds), None, timeout)
         .await
         .expect("present");
     let mut out = Vec::new();

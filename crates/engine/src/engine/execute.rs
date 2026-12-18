@@ -812,7 +812,7 @@ impl Engine {
             .present_credentials(
                 rs,
                 addr,
-                &sandbox_dir,
+                lease,
                 &credentials,
                 log.as_ref(),
                 target.timeout.map(hplugin::driver::Timeout::duration),
@@ -991,17 +991,27 @@ impl Engine {
             }
         ));
 
-        hcore::hmemoizer::set_phase("execute:driver_run");
-        let terminal = exec_wrapper(inner).await.stage(Boundary::Run, addr)?;
+        let ran = async {
+            hcore::hmemoizer::set_phase("execute:driver_run");
+            let terminal = exec_wrapper(inner).await.stage(Boundary::Run, addr)?;
 
-        hcore::hmemoizer::set_phase("execute:oneshot_rx");
-        let res = rx
-            .await
-            .map_err(|_recv_err| anyhow::anyhow!("wrapper never invoked inner"))?;
-        // A failed run names each credential whose refresh ahead failed
-        // (R-I8). The teardown, and with it the timer, ends here.
-        let res = res.map_err(|e| credential_teardown.with_refresh_hints(e, self.wall_clock.now()));
-        Ok((res, terminal))
+            hcore::hmemoizer::set_phase("execute:oneshot_rx");
+            let res = rx
+                .await
+                .map_err(|_recv_err| anyhow::anyhow!("wrapper never invoked inner"))?;
+            // A failed run names each credential whose refresh ahead failed
+            // (R-I8).
+            let res =
+                res.map_err(|e| credential_teardown.with_refresh_hints(e, self.wall_clock.now()));
+            anyhow::Ok((res, terminal))
+        }
+        .await;
+        // The teardown, and with it the timer, ends here, whatever the
+        // outcome: the files are removed, on the blocking pool, before the
+        // caller resolves the lease. An abandoned run's drop detaches it.
+        hcore::hmemoizer::set_phase("execute:credential_teardown");
+        credential_teardown.close().await;
+        ran
     }
 
     pub(crate) async fn inputs_result_exec(
@@ -1344,9 +1354,18 @@ impl<'l> SandboxLease<'l> {
         Self::Invocation { dir: sandbox.dir() }
     }
 
-    fn dir(&self) -> &'l std::path::Path {
+    pub(crate) fn dir(&self) -> &'l std::path::Path {
         match *self {
             Self::PerAddr { dir, .. } | Self::Invocation { dir } => dir,
+        }
+    }
+
+    /// The generation a per-address directory was claimed as; `None` for
+    /// an invocation's, which no other run reuses.
+    pub(crate) fn generation(&self) -> Option<u64> {
+        match *self {
+            Self::PerAddr { generation, .. } => Some(generation),
+            Self::Invocation { .. } => None,
         }
     }
 
