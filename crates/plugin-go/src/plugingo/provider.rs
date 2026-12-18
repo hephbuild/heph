@@ -2525,7 +2525,8 @@ impl ProviderInner {
         // They carry no variant of their own, so they also resolve before variant
         // resolution; they enumerate the ancestry variants themselves.
         // `lint-inspect` reads the same reports, so it resolves the same way;
-        // it is never listed (only `inspect lint` reaches it).
+        // it is never listed (only its address, which a failing gate names,
+        // reaches it).
         if VARIANT_AGGREGATE_TARGET_NAMES.contains(&addr.name.as_str())
             || addr.name == LINT_INSPECT_TARGET
         {
@@ -7308,11 +7309,34 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         enable_golangci(sandbox.path());
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
 
-        for name in ["lint", "lint-check"] {
+        for name in ["lint", "lint-check", LINT_INSPECT_TARGET] {
             match provider_get(&p, make_addr("cmd", name)).await {
                 Err(GetError::NotFound) => {}
                 Err(other) => panic!("expected NotFound for {name}, got {other:?}"),
                 Ok(_) => panic!("a variant arg on {name} must be rejected"),
+            }
+        }
+    }
+
+    /// Linting is first-party only: a third-party or standard-library
+    /// package has no gate, fixer or `lint-inspect`, even in a module that
+    /// opts in with a golangci config.
+    #[tokio::test]
+    async fn test_lint_targets_not_found_outside_first_party() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        for pkg in [
+            "@heph/go/thirdparty/example.com/x@v1.0.0",
+            "@heph/go/std/fmt",
+        ] {
+            for name in ["lint-check", "lint", LINT_INSPECT_TARGET] {
+                match provider_get(&p, make_bare_addr(pkg, name)).await {
+                    Err(GetError::NotFound) => {}
+                    Err(other) => panic!("expected NotFound for {pkg}:{name}, got {other:?}"),
+                    Ok(_) => panic!("{pkg}:{name} must not resolve"),
+                }
             }
         }
     }
@@ -7425,6 +7449,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "_lint-analyze",
             "lint-check",
             "lint",
+            LINT_INSPECT_TARGET,
             "format-check",
             "format",
         ] {
@@ -7470,7 +7495,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
         let states = vec![host_variant_state(), state_with_lint_skip("cmd", true)];
 
-        for name in ["lint-check", "lint"] {
+        for name in ["lint-check", "lint", LINT_INSPECT_TARGET] {
             assert!(
                 matches!(
                     provider_get_with_states(&p, make_bare_addr("cmd", name), states.clone()).await,
