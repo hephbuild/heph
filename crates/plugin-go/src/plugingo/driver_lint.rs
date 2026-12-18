@@ -1086,6 +1086,18 @@ fn report_builds(
     Ok(builds)
 }
 
+/// The def hash of a report consumer (the gate or the fixer): its format
+/// version, and its `report_builds`, whose pairing of reports to builds decides
+/// which reports count (A3).
+fn report_consumer_hash(
+    driver: &str,
+    addr: &Addr,
+    format_version: u32,
+    report_builds: &[String],
+) -> Vec<u8> {
+    def_hash(driver, addr, &(format_version, report_builds))
+}
+
 #[async_trait]
 impl ManagedDriver for GoLintGateDriver {
     fn config(&self, _req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
@@ -1109,11 +1121,11 @@ impl ManagedDriver for GoLintGateDriver {
         let inputs = report_consumer_inputs(&spec.deps, &pkg)?;
         let report_builds = report_builds(&spec.deps, spec.report_builds, "go_lint_gate")?;
 
-        // The pairing of reports to builds decides which reports count (A3).
-        let hash = def_hash(
+        let hash = report_consumer_hash(
             "go_lint_gate",
             &req.target_spec.addr,
-            &(GO_LINT_GATE_FORMAT_VERSION, &report_builds),
+            GO_LINT_GATE_FORMAT_VERSION,
+            &report_builds,
         );
 
         Ok(ParseResponse {
@@ -1382,10 +1394,11 @@ impl ManagedDriver for GoLintFixDriver {
         );
 
         let report_builds = report_builds(&spec.deps, spec.report_builds, "go_lint_fix")?;
-        let hash = def_hash(
+        let hash = report_consumer_hash(
             "go_lint_fix",
             &req.target_spec.addr,
-            &(GO_LINT_FIX_FORMAT_VERSION, &report_builds),
+            GO_LINT_FIX_FORMAT_VERSION,
+            &report_builds,
         );
 
         Ok(ParseResponse {
@@ -2555,6 +2568,85 @@ mod tests {
             assert_ne!(hash_of(def), base, "case {i} must move the def hash");
         }
         assert_eq!(hash_of(&lint_def()), base, "the hash is stable");
+    }
+
+    /// The gate's and the fixer's def hashes as `parse` computes them, for
+    /// reports over the same analyze targets paired with `builds`.
+    async fn consumer_hashes(builds: [&str; 2]) -> (Vec<u8>, Vec<u8>) {
+        let reports: Vec<ReportDep> = builds
+            .iter()
+            .zip(["host", "win"])
+            .map(|(b, v)| ReportDep {
+                build: (*b).to_string(),
+                ..report_dep("", BTreeMap::from([("v".to_string(), v.to_string())]))
+            })
+            .collect();
+        let token = hcore::hasync::StdCancellationToken::new();
+        let parse = |spec: TargetSpec| ParseRequest {
+            request_id: "t".to_string(),
+            target_spec: Arc::new(spec),
+        };
+        let gate = GoLintGateDriver
+            .parse(
+                parse(build_lint_gate_spec(addr("lint-check"), &reports, None)),
+                &token,
+            )
+            .await
+            .unwrap();
+        let fix = GoLintFixDriver::new()
+            .parse(
+                parse(build_lint_fix_spec(
+                    addr("lint"),
+                    &reports,
+                    &["//mylib:a.go".to_string()],
+                    &["a.go".to_string()],
+                    None,
+                )),
+                &token,
+            )
+            .await
+            .unwrap();
+        (gate.target_def.hash, fix.target_def.hash)
+    }
+
+    /// The gate's and the fixer's def hashes move with their `report_builds`
+    /// (the same reports paired with other builds count differently, A3) and
+    /// with their format version (a new report format must not reuse a cached
+    /// result).
+    #[tokio::test]
+    async fn gate_and_fix_def_hashes_move_with_report_builds_and_format_version() {
+        let (gate, fix) = consumer_hashes(["b1", "b2"]).await;
+        let (gate_rebuilt, fix_rebuilt) = consumer_hashes(["b1", "b1"]).await;
+        assert_ne!(gate, gate_rebuilt, "the gate's hash ignores report_builds");
+        assert_ne!(fix, fix_rebuilt, "the fixer's hash ignores report_builds");
+        assert_eq!(
+            consumer_hashes(["b1", "b2"]).await,
+            (gate.clone(), fix.clone()),
+            "the hashes are stable"
+        );
+
+        let builds = ["b1".to_string(), "b2".to_string()];
+        for (driver, target, version, parsed) in [
+            (
+                "go_lint_gate",
+                "lint-check",
+                GO_LINT_GATE_FORMAT_VERSION,
+                &gate,
+            ),
+            ("go_lint_fix", "lint", GO_LINT_FIX_FORMAT_VERSION, &fix),
+        ] {
+            let at = |v| report_consumer_hash(driver, &addr(target), v, &builds);
+            assert_eq!(
+                &at(version),
+                parsed,
+                "{driver}: parse hashes its format version and report_builds"
+            );
+            assert_ne!(
+                at(version + 1),
+                at(version),
+                "{driver}: the format version moves the hash"
+            );
+        }
     }
 
     /// The provider-built spec carries the module path, the variant and
