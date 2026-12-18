@@ -1796,7 +1796,9 @@ pub struct LoginRecord {
     choice_unavailable: Option<ChoiceUnavailableView>,
 }
 
-/// How one sign-in ended.
+/// How one sign-in ended. An open enum in `--json` (docs/JSON_OUTPUT.md):
+/// a variant may be added, and a consumer accepts one it does not know. A
+/// decoder of it, should one appear, needs a `#[serde(other)]` variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginOutcome {
