@@ -462,7 +462,7 @@ async fn vendor_kind_matching() -> anyhow::Result<()> {
         ),
         ("env", map(&[("KUBECONFIG", s("${file:kubeconfig}"))])),
     ]);
-    let oidc = || call("oidc", vec![s("generic")], &[("audience", s("aud"))]);
+    let oidc = || call("oidc", vec![s("auth.generic")], &[("audience", s("aud"))]);
     let rows: Vec<(&str, Vec<Value>, Value, Verdict)> = vec![
         (
             "exec key pair to aws",

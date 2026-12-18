@@ -131,7 +131,7 @@ async fn credential_driver_and_auth_functions_come_from_the_auth_bundle() -> any
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.oidc("generic")],
+       sources = [heph.auth.oidc("auth.generic")],
        present = {"env": {"TOK": "${id_token}"}})"#,
     );
     let spec = ws.get_spec("//auth:t").await?;
@@ -511,7 +511,7 @@ target(
     driver  = "auth.credential",
     sources = [
         # Not here: there is no OIDC endpoint in a test process.
-        heph.auth.oidc("github_actions", audience = "x",
+        heph.auth.oidc("gh.actions", audience = "x",
                        present = {"env": {"TOKEN": "${id_token}"}}),
         # Here.
         heph.auth.env(["HEPH_E2E_CRED_TOKEN"]),
@@ -545,7 +545,7 @@ target(
     name    = "t",
     driver  = "auth.credential",
     sources = [
-        heph.auth.oidc("github_actions", audience = "sts.amazonaws.com",
+        heph.auth.oidc("gh.actions", audience = "sts.amazonaws.com",
                        present = {"env": {"T": "${id_token}"}}),
         heph.auth.env(["HEPH_E2E_SURELY_UNSET"]),
     ],
@@ -587,7 +587,7 @@ target(
     assert_eq!(walk.addr, "//auth:t");
     // Every source, in order, with why it was skipped …
     let sources: Vec<_> = walk.sources.iter().map(|s| s.source.as_str()).collect();
-    // `oidc("github_actions")` is `heph.gh.actions_id_token`'s http source (D7).
+    // `oidc("gh.actions")` is `heph.gh.actions_id_token`'s http source (D7).
     assert_eq!(
         sources,
         [
@@ -1090,7 +1090,7 @@ async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Res
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.oidc("generic")],
+       sources = [heph.auth.oidc("auth.generic")],
        present = {"env": {"TOK": "${id_token}"}})"#,
     );
     ws.write_build_file(
@@ -1105,20 +1105,15 @@ async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Res
     Ok(())
 }
 
-/// A bare `heph.auth.oidc(audience = …)` uses the one identity-token
-/// provider available here: with only `HEPH_OIDC_TOKEN` set (and the Actions
-/// variables explicitly unset, since GitHub's runners may set them), that is
-/// `generic`, although the `gh` plugin is configured.
+/// A bare `heph.auth.oidc(audience = …)` names no provider, and there is no
+/// default: it is refused when the BUILD file evaluates, whatever this
+/// process's environment holds (an identity token set here changes
+/// nothing), naming the form to write and every provider configured here,
+/// the `gh` plugin's included. Nothing is acquired.
 #[tokio::test]
-async fn a_bare_oidc_uses_the_one_available_provider() -> anyhow::Result<()> {
+async fn a_bare_oidc_is_refused_at_evaluation_naming_the_providers() -> anyhow::Result<()> {
     let _oidc = GENERIC_OIDC.lock().await;
-    let _job_env = ACTIONS_JOB.lock().await;
-    let _env = [
-        EnvVar::set("HEPH_OIDC_TOKEN", "jwt-from-the-environment"),
-        EnvVar::unset("HEPH_OIDC_TOKEN_FILE"),
-        EnvVar::unset("ACTIONS_ID_TOKEN_REQUEST_URL"),
-        EnvVar::unset("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
-    ];
+    let _env = EnvVar::set("HEPH_OIDC_TOKEN", "jwt-from-the-environment");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
@@ -1126,83 +1121,15 @@ async fn a_bare_oidc_uses_the_one_available_provider() -> anyhow::Result<()> {
        sources = [heph.auth.oidc(audience = "sts.amazonaws.com")],
        present = {"env": {"TOK": "${id_token}"}})"#,
     );
-    ws.write_build_file(
-        "app",
-        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
-       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
-    );
-    assert_eq!(
-        common::artifact_string(&*ws.run("//app:a").await?),
-        "jwt-from-the-environment"
-    );
-    Ok(())
-}
-
-/// With both `generic` and `github_actions` available, a bare
-/// `heph.auth.oidc(…)` picks neither: the walk records why on that source,
-/// naming both and how to choose, and stops there rather than fall through
-/// to the source below it, which would apply.
-#[tokio::test]
-async fn a_bare_oidc_with_several_providers_available_is_refused_naming_them() -> anyhow::Result<()>
-{
-    let _oidc = GENERIC_OIDC.lock().await;
-    let _job_env = ACTIONS_JOB.lock().await;
-    let _actions = actions_job(1);
-    let _env = [
-        EnvVar::set("HEPH_OIDC_TOKEN", "jwt-from-the-environment"),
-        EnvVar::set("HEPH_E2E_BARE_OIDC_FALLBACK", "fallback"),
-    ];
-    let ws = Workspace::new();
-    ws.write_build_file(
-        "auth",
-        r#"target(name = "t", driver = "auth.credential",
-       sources = [
-           heph.auth.oidc(audience = "sts.amazonaws.com",
-                          present = {"env": {"T": "${id_token}"}}),
-           heph.auth.env(["HEPH_E2E_BARE_OIDC_FALLBACK"]),
-       ],
-       present = {"env": {"T": "${heph_e2e_bare_oidc_fallback}"}})"#,
-    );
-    ws.write_build_file(
-        "app",
-        r#"target(name = "a", driver = "bash", run = "true", out = [], cache = False,
-       credentials = ["//auth:t"])"#,
-    );
-    let rs = ws.engine.new_state();
-    let addr = heph::htaddr::parse_addr("//app:a")?;
-    let run = ws
-        .engine
-        .clone()
-        .result_addr(
-            rs.clone(),
-            &addr,
-            heph::engine::OutputMatcher::All,
-            &heph::engine::ResultOptions::default(),
-        )
-        .await;
-    assert!(run.is_err(), "no provider may be picked");
-    let failures = rs.take_failures();
-    let failure = failures.first().context("a recorded failure")?;
-    let walk = failure
-        .record
-        .credential_walk
-        .as_ref()
-        .with_context(|| format!("a typed walk: {:?}", failure.record))?;
-    assert!(walk.sources.iter().all(|s| !s.chosen), "{walk:?}");
-    let oidc = &walk.sources[0];
-    assert_eq!(oidc.source, "oidc(detect: generic, github_actions)");
-    let reason = oidc.skipped.as_deref().unwrap_or_default();
+    let err = expect_err(ws.get_spec("//auth:t").await, "a bare oidc");
+    let msg = format!("{err:#}");
     for want in [
-        "several identity-token providers are available here (`generic`, `github_actions`)",
-        "name one, as in `heph.auth.oidc(\"generic\", …)`, or `\"github_actions\"` in its place",
+        "heph.auth.oidc names no identity-token provider",
+        "`heph.auth.oidc(\"auth.generic\", audience = …)`",
+        "the providers are auth.generic, gh.actions.",
     ] {
-        assert!(reason.contains(want), "{want:?} missing from: {reason}");
+        assert!(msg.contains(want), "{want:?} missing from: {msg}");
     }
-    let lower = walk.sources[1].skipped.as_deref().unwrap_or_default();
-    assert!(
-        lower.starts_with("not reached: an earlier source could not choose"),
-        "{lower}"
-    );
     Ok(())
 }
 
@@ -1247,7 +1174,7 @@ fn actions_endpoint_minting(
     (port, rx)
 }
 
-/// D7: `heph.auth.oidc("github_actions")` is `heph.gh.actions_id_token`'s
+/// D7: `heph.auth.oidc("gh.actions")` is `heph.gh.actions_id_token`'s
 /// `http` source. One GET of `$ACTIONS_ID_TOKEN_REQUEST_URL` with the
 /// audience appended and the job's bearer; the target sees the token, and
 /// nothing of it is written under `<home>/auth` (D22: env-derived material
@@ -1270,7 +1197,7 @@ async fn oidc_github_actions_maps_to_the_gh_http_source() -> anyhow::Result<()> 
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.oidc("github_actions", audience = "sts.amazonaws.com",
+       sources = [heph.auth.oidc("gh.actions", audience = "sts.amazonaws.com",
                                  when = "env:HEPH_E2E_ACTIONS_JOB")],
        present = {"env": {"TOK": "${id_token}"}})"#,
     );
@@ -1528,8 +1455,8 @@ fn workspace_without_gh() -> anyhow::Result<htestkit::Workspace> {
         .build()
 }
 
-/// G8: `github_actions` is an identity-token provider the `gh` plugin
-/// declares. Without the plugin, `heph.auth.oidc("github_actions")` fails at
+/// G8: `gh.actions` is an identity-token provider the `gh` plugin
+/// declares. Without the plugin, `heph.auth.oidc("gh.actions")` fails at
 /// BUILD evaluation listing the providers there are and where the plugins
 /// are listed, rather than at acquire time in CI.
 #[tokio::test]
@@ -1538,7 +1465,7 @@ async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> a
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.oidc("github_actions", audience = "x")],
+       sources = [heph.auth.oidc("gh.actions", audience = "x")],
        present = {"env": {"TOK": "${id_token}"}})"#,
     );
     ws.write_build_file(
@@ -1549,8 +1476,10 @@ async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> a
     let err = expect_err(ws.run("//app:a").await, "no gh plugin");
     let msg = format!("{err:#}");
     for want in [
-        "no configured plugin provides the identity-token provider \"github_actions\"",
-        "the providers are generic.",
+        "heph.auth.oidc(\"gh.actions\"): `gh.actions` would be the `gh` plugin's, and this \
+         workspace configures no plugin `gh` with identity-token providers",
+        "`plugins:` in `.hephconfig`",
+        "The providers are auth.generic;",
         "`heph tool plugins`",
     ] {
         assert!(msg.contains(want), "{want:?} missing from: {msg}");
@@ -3873,7 +3802,7 @@ async fn ci_bootstrap_with_oidc_builds_no_tool() -> anyhow::Result<()> {
     let _token = EnvVar::set("TOKEN", "ci-cache-token");
 
     let oidc =
-        ci_cache_run(r#"heph.auth.oidc("generic", present = {"env": {"T": "${id_token}"}})"#)
+        ci_cache_run(r#"heph.auth.oidc("auth.generic", present = {"env": {"T": "${id_token}"}})"#)
             .await?;
     assert_eq!((oidc.built, oidc.ran), (0, 0), "oidc won: nothing spawned");
     assert!(

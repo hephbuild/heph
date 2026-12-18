@@ -638,7 +638,7 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
         "auth/BUILD",
         r#"target(name = "t", driver = "auth.credential",
        sources = [
-           heph.auth.oidc("generic", audience = "x"),
+           heph.auth.oidc("auth.generic", audience = "x"),
            heph.auth.env(["HEPH_BIN_E2E_SURELY_UNSET"]),
        ],
        present = {"env": {"T": "${id_token}"}})"#,
@@ -649,7 +649,7 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
         .expect("run");
     assert!(!out.status.success(), "{}", describe(&out));
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    // `generic`, not `github_actions`: that one is the `gh` plugin's
+    // `auth.generic`, not `gh.actions`: that one is the `gh` plugin's
     // `actions_id_token` now (D7), which this workspace does not configure.
     assert!(stdout.contains("oidc(generic)"), "{stdout}");
     assert!(stdout.contains("skipped:"), "{stdout}");

@@ -448,10 +448,6 @@ struct Skip {
     reason: String,
     /// See [`WalkStep::sign_in_repairs`].
     sign_in_repairs: bool,
-    /// The walk ends here: no lower source is tried. A source that could
-    /// not choose among several alternatives available here, which the
-    /// author must settle rather than the chain.
-    stops: bool,
 }
 
 impl Skip {
@@ -460,7 +456,6 @@ impl Skip {
         Self {
             reason,
             sign_in_repairs: false,
-            stops: false,
         }
     }
 }
@@ -2388,7 +2383,6 @@ impl Engine {
     ) -> anyhow::Result<Vec<WalkStep>> {
         let mut out = Vec::with_capacity(def.sources.len());
         let mut chosen = false;
-        let mut stopped = false;
         for (index, source) in def.sources.iter().enumerate() {
             // The default hint offers a sign-in only when the skip's typed
             // `sign_in_repairs` says one repairs it.
@@ -2408,20 +2402,6 @@ impl Engine {
                 });
                 continue;
             }
-            if stopped {
-                out.push(WalkStep {
-                    index,
-                    label: source.label(),
-                    skipped: Some(
-                        "not reached: an earlier source could not choose among the \
-                         alternatives available here"
-                            .to_string(),
-                    ),
-                    hint: hint(false),
-                    sign_in_repairs: false,
-                });
-                continue;
-            }
             let skip = match self.probe_source(rs, addr, source).await {
                 Ok(skip) => skip,
                 // A probe that did not answer said nothing about whether its
@@ -2435,7 +2415,6 @@ impl Engine {
                 Err(e) => Some(Skip::because(format!("{e:#}"))),
             };
             chosen |= skip.is_none();
-            stopped |= skip.as_ref().is_some_and(|s| s.stops);
             let sign_in_repairs = skip.as_ref().is_some_and(|s| s.sign_in_repairs);
             out.push(WalkStep {
                 index,
@@ -2487,7 +2466,6 @@ impl Engine {
                 } => Some(Skip {
                     reason,
                     sign_in_repairs,
-                    stops: false,
                 }),
             },
         )
@@ -3692,7 +3670,7 @@ impl CredentialLock {
 /// would probe a different environment and could pick a *different source*,
 /// silently acquiring a different identity than the one the host chose. On a
 /// GitHub Actions runner that is concretely: the host wins on
-/// `oidc(github_actions)`, the callback finds no OIDC endpoint in the sandbox,
+/// an Actions identity-token source, the callback finds no OIDC endpoint in the sandbox,
 /// falls to `exec(aws)`, and the build runs against whatever ambient identity
 /// the runner happened to have. So the helper resolves nothing: it asks the
 /// host, which answers from the material it presented and refreshes only from

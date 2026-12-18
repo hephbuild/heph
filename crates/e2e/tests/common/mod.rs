@@ -28,7 +28,7 @@ pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
 /// kubernetes or docker, or calling `heph.aws.*`, `heph.gcp.*`, `heph.gh.*`,
 /// `heph.k8s.*` or `heph.oci.docker`, names these plugin entries, so the
 /// harness does too. `oci` here is its presenter and its function only:
-/// `heph.auth.oidc("github_actions")` and `when = "ci:github_actions"` are
+/// `heph.auth.oidc("gh.actions")` and `when = "ci:github_actions"` are
 /// the identity-token provider and CI detector `gh` declares as a plugin, not
 /// through its presenter (G8).
 pub type PresenterPlugin = (

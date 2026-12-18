@@ -116,7 +116,7 @@ use them in a real setup:
 | `gcp` | `heph-gcp-plugin` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
 | `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
-| `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `github_actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
+| `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `github_actions` CI detector and the `gh.actions` identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
 
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
 `plugins:`").
@@ -212,7 +212,7 @@ have, which is precisely the class of accident this feature exists to prevent.
 | `file` | path exists | read raw, or pick fields out of JSON | — |
 | `exec` | program resolves (inside `runner`), or, with `tools`, every tool's def resolves | run argv with its `env`; parse stdout through a field map | a *list* of argvs, with the same `env` (and `tools`) |
 | `passthrough` | host paths exist | expose them in place | optional |
-| `oidc` | `generic`: `HEPH_OIDC_TOKEN` or `HEPH_OIDC_TOKEN_FILE` is set; a bare `oidc(audience = …)`: exactly one configured identity-token provider is available here ([detection](#vendor-functions)) | read the token the CI left there, or what the detected provider's source acquires | — |
+| `oidc` | `HEPH_OIDC_TOKEN` or `HEPH_OIDC_TOKEN_FILE` is set (`heph.auth.oidc("auth.generic")`; a plugin's provider is its own source, [vendor functions](#vendor-functions)) | read the token the CI left there | — |
 | `http` | every `$NAME` its request reads is set; with `probe = "connect"`, also a TCP connect within 5s | one `GET`; parse the body as `exec` parses stdout | — |
 | `socket` | every `$NAME` is set and the path is a Unix socket | one HTTP request over the socket; parse the body likewise | — |
 | *an address* | selected by `when` | build it, or delegate to it | delegates |
@@ -605,73 +605,42 @@ than read as "not given".
 | `oci` | [`docker`](plugins/oci.md#credentials) |
 | `gh` | [`cli_token`, `job_token`, `actions_id_token`, `present`, `git`](plugins/gh.md#credentials) |
 
-**`heph.auth.oidc(provider, …)`'s provider is optional.** Named, `"generic"` is
-auth's own (a token named by `HEPH_OIDC_TOKEN` or `HEPH_OIDC_TOKEN_FILE`);
-every other name is an identity-token provider a plugin declares
-(`IdTokenProvider`: a name, one of the plugin's own functions, and when it is
-available; see below), and
-`heph.auth.oidc` calls that function through the function registry with the
-same arguments. The `gh` plugin, for example, declares `github_actions` as
-`heph.gh.actions_id_token` (see [gh](plugins/gh.md#the-github_actions-identity-token-provider)). A plugin declaring a provider whose function it
-does not export, or a name another plugin declared, is refused when it
-registers. A name no configured plugin declares fails at BUILD evaluation:
+**`heph.auth.oidc(provider, …)` names its provider.** There is no default and
+no detection: the provider is a reference, named the way every plugin
+component is, `<plugin>.<name>`. `"auth.generic"` is auth's own (a token
+named by `HEPH_OIDC_TOKEN` or `HEPH_OIDC_TOKEN_FILE`); every other is an
+identity-token provider a plugin declares (`IdTokenProvider`: a local name
+and one of the plugin's own functions), and `heph.auth.oidc` calls that
+function through the function registry with the same arguments. The `gh`
+plugin, for example, declares `actions`, referenced as `gh.actions`, as
+`heph.gh.actions_id_token` (see [gh](plugins/gh.md#the-ghactions-identity-token-provider)).
+A plugin declaring a provider whose function it does not export, a local
+name outside the naming rule, or the same name twice, is refused when it
+registers. A call naming no provider fails at BUILD evaluation, listing the
+providers there are:
 
 ```
-heph.auth.oidc("github_actions"): no configured plugin provides the identity-token provider
-"github_actions"; the providers are generic. A plugin declares its own; `heph tool plugins`
-lists the configured plugins
+heph.auth.oidc names no identity-token provider: name one, as in
+`heph.auth.oidc("auth.generic", audience = …)`; the providers are auth.generic, gh.actions.
+A plugin's provider is `<plugin>.<name>`; `heph tool plugins` lists the configured plugins
 ```
 
-**A bare `heph.auth.oidc(audience = …)` picks its provider when the credential
-is fetched.** Each provider declares the rules under which it is available, and
-it is available here when any one of them holds. A rule holds when every
-variable it names is set and every file it names exists (an absolute path, or a
-path a variable names). `generic` is available when `HEPH_OIDC_TOKEN` is set, or
-when `HEPH_OIDC_TOKEN_FILE` is; the `gh` plugin's `github_actions` when both
-`ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` are. A
-provider that declares no rule is used only when named. As declared:
+So does a reference no configured plugin declares, saying which half is
+missing — the plugin, or the provider in a plugin that is configured:
 
-```json
-{"name": "github_actions", "function": "actions_id_token",
- "available": [{"env": ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}]}
-{"name": "generic", "function": "oidc",
- "available": [{"env": ["HEPH_OIDC_TOKEN"]}, {"env": ["HEPH_OIDC_TOKEN_FILE"]}]}
+```
+heph.auth.oidc("gh.actions"): `gh.actions` would be the `gh` plugin's, and this workspace
+configures no plugin `gh` with identity-token providers: add its entry (`path:` or `url:` of
+its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic; `heph tool
+plugins` lists the configured plugins
 ```
 
-A rule's files are `"files": [{"path": "/abs/path"}]` (that path exists) or
-`[{"env": "VAR"}]` (`VAR` is set and names a path that exists). A rule that
-needs nothing, a relative path or an invalid variable name is refused when the
-plugin registers. Only the configured
-plugins' providers are candidates, and `heph auth status` labels the source by
-them: `oidc(detect: generic, github_actions)`. At fetch:
+The reference is the function's argument only: the source it returns
+declares what it acquires (`auth.generic` is `{"kind": "oidc", "provider":
+"generic"}`, labelled `oidc(generic)`; `gh.actions` is gh's `http` source), so
+nothing about the reference reaches a key.
 
-- **Exactly one is available**: its source is this source, as if it had been
-  named.
-- **None is**: the source does not apply, and the walk goes on to the next one.
-  The skip lists each provider and what it needs:
-
-  ```
-  no identity-token provider is available here: `generic` needs `HEPH_OIDC_TOKEN` set, or
-  `HEPH_OIDC_TOKEN_FILE` set; `github_actions` needs `ACTIONS_ID_TOKEN_REQUEST_URL` and
-  `ACTIONS_ID_TOKEN_REQUEST_TOKEN` set
-  ```
-
-- **Several are**: refused, naming them. The walk stops at this source rather
-  than fall through to a lower one, since the chain meant this one:
-
-  ```
-  several identity-token providers are available here (`generic`, `github_actions`), so heph
-  will not pick one: name one, as in `heph.auth.oidc("generic", …)`, or `"github_actions"` in
-  its place
-  ```
-
-Naming a provider skips detection: `heph.auth.oidc("github_actions", audience =
-…)` reads no rule. Nothing about detection reaches a cache key. The rules are
-read on the host at fetch, no credential reaches a target's key, and the source
-a detection picks has the resolution key its named form has, so a bare `oidc`
-that picks `generic` is keyed as `heph.auth.oidc("generic", …)` is.
-
-<!-- tested: crates/builtins/src/plugincredential/functions.rs::a_bare_oidc_detects_its_provider_at_fetch; crates/e2e/tests/credential.rs::{a_bare_oidc_uses_the_one_available_provider, a_bare_oidc_with_several_providers_available_is_refused_naming_them} -->
+<!-- tested: crates/builtins/src/plugincredential/functions.rs::{a_bare_oidc_is_refused_listing_the_providers, oidc_without_a_declaring_plugin_lists_the_providers}; crates/plugin/src/function.rs::an_id_token_provider_is_refused_unless_its_plugin_exports_it_once; crates/e2e/tests/credential.rs::{a_bare_oidc_is_refused_at_evaluation_naming_the_providers, a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it} -->
 
 A hand-written `{"kind": "oidc"}` dict cannot call a plugin, so one naming
 any provider but `generic`, or none, is refused at parse and pointed at
@@ -1155,7 +1124,7 @@ parameter, presenter, kind or source named after one, outside a short
 allowlist that gives each entry's reason.
 
 **Sources.** `auth` registers the generic kinds as `auth.env`, `auth.file`,
-`auth.exec`, `auth.passthrough`, `auth.oidc` (`generic` only), `auth.http`
+`auth.exec`, `auth.passthrough`, `auth.oidc` (`auth.generic` only), `auth.http`
 and `auth.socket`. It names no vendor's endpoint or environment: the same
 gate fails on one. A vendor's source is a function of the vendor's plugin
 that expands to these (see "Vendor functions"). The BUILD surface is
@@ -1164,8 +1133,9 @@ source's resolution key keeps its bytes (a golden test pins every kind and
 preset), with two exceptions. A presentation with a `helper` (`aws_process`,
 `github`, `docker`, `git`, a kubeconfig template) moved its key once when a
 helper started naming its presenter component, so those credentials
-re-acquire once after the upgrade; and `heph.auth.oidc("github_actions")`'s
-key moved once when it became the `gh` plugin's `http` request.
+re-acquire once after the upgrade; and the Actions identity token's key
+(`heph.auth.oidc("gh.actions")`, once spelled `"github_actions"`) moved once
+when it became the `gh` plugin's `http` request.
 
 **A source receives the registered kinds typed.** A material kind is a
 component a plugin declares (see "Material kinds"), so a source that declares
@@ -1245,10 +1215,11 @@ entry. Everything else does, and the entry is the plugin's cdylib manifest
 
 | You write | Needs the entry for |
 |---|---|
-| `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, `azure_workload`, an `env`/`files` presentation | nothing (builtin `auth`) |
+| `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("auth.generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, `azure_workload`, an `env`/`files` presentation | nothing (builtin `auth`) |
 | `heph.<plugin>.<fn>(...)` | `<plugin>` |
 | a `helper` naming `"<plugin>"` or `"<plugin>.<local>"` | `<plugin>` |
-| `when = "ci:<name>"`, `heph.auth.oidc("<name>")` | the plugin that registers the CI detector or identity-token provider `<name>` |
+| `when = "ci:<name>"` | the plugin that registers the CI detector `<name>` |
+| `heph.auth.oidc("<plugin>.<name>")` | `<plugin>` |
 
 The table under "Plugins" says which plugin provides what, and each plugin's
 page starts with its entry.

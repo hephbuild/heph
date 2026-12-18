@@ -13,7 +13,7 @@
 //! request to the Actions OIDC endpoint (`actions_id_token`, I11, I16).
 //! The plugin registers GitHub Actions as a CI detector and as an
 //! identity-token provider (G8), so `when = "ci:github_actions"` and
-//! `heph.auth.oidc("github_actions", …)` (which calls `actions_id_token`)
+//! `heph.auth.oidc("gh.actions", …)` (which calls `actions_id_token`)
 //! work with this plugin configured, and nowhere else.
 //!
 //! Each returns the same dict the matching `heph.auth.*` constructor returns
@@ -340,9 +340,9 @@ impl CredentialPresenter for Git {
 /// default `when` names.
 pub const ACTIONS_ENV: &str = "GITHUB_ACTIONS";
 
-/// The name GitHub Actions is registered under, both as a CI detector
-/// (`when = "ci:github_actions"`) and as an identity-token provider
-/// (`heph.auth.oidc("github_actions")`), G8.
+/// The name GitHub Actions is registered under as a CI detector
+/// (`when = "ci:github_actions"`), G8. Its identity-token provider is
+/// [`ACTIONS_PROVIDER`].
 pub const ACTIONS_NAME: &str = "github_actions";
 
 /// The function minting the Actions identity token.
@@ -552,8 +552,8 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              `$ACTIONS_ID_TOKEN_REQUEST_TOKEN`, yielding `${id_token}`. Applies only \
              inside GitHub Actions; the job needs `permissions: { id-token: write }`. \
              It reads the job's environment, so its material is never written to disk. \
-             This plugin declares it as the `github_actions` identity-token provider, so \
-             `heph.auth.oidc(\"github_actions\", …)` calls it with the same arguments.",
+             This plugin declares it as the `gh.actions` identity-token provider, so \
+             `heph.auth.oidc(\"gh.actions\", …)` calls it with the same arguments.",
             |_, args| actions_id_token(args),
         ),
         pure_fn(
@@ -625,8 +625,9 @@ mod function_tests {
         )
     }
 
-    /// G8: the plugin's declaration registers `github_actions` as both a CI
-    /// detector (`GITHUB_ACTIONS=true`) and an identity-token provider, and
+    /// G8: the plugin's declaration registers `github_actions` as a CI
+    /// detector (`GITHUB_ACTIONS=true`) and `gh.actions` as an identity-token
+    /// provider, and
     /// the provider's function is one this plugin exports, so the host's
     /// registry takes it.
     #[test]

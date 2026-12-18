@@ -321,7 +321,7 @@ target(
 
 The context's `user` must be the name given to `exec_credential`: kubectl
 finds the user in the presented file and the cluster in the committed one. On
-another CI, `heph.auth.oidc("generic")` reads the token the CI leaves in
+another CI, `heph.auth.oidc("auth.generic")` reads the token the CI leaves in
 `HEPH_OIDC_TOKEN` or `HEPH_OIDC_TOKEN_FILE`; a static token kept in a CI
 secret is `heph.auth.env(["K8S_TOKEN"], kind = "bearer")`. Without `kind`, an
 `env` source yields a field named after the variable (`k8s_token`), which the

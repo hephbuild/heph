@@ -75,7 +75,8 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         function_handle: function_handle.into(),
         // `gh.git`: a credential through the git credential-helper protocol.
         presenters: named_presenters(credential::presenters()),
-        // `github_actions`: a CI detector and an identity-token provider.
+        // `ci:github_actions`, a CI detector, and `gh.actions`, an
+        // identity-token provider.
         credential_decl: encode_credential_decl(&credential::credential_decl())?,
         ..PluginComponents::empty()
     })

@@ -42,7 +42,7 @@ pub(crate) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
 /// `heph.<plugin>.<name>(...)`, from a sealed registry holding `auth`'s
 /// functions and the vendor plugins' (`gh`, `aws`, `gcp`, `oci`), with the
 /// identity-token providers `gh`'s presenter declares, as the engine
-/// registers them: `heph.auth.oidc("github_actions")` calls
+/// registers them: `heph.auth.oidc("gh.actions")` calls
 /// `heph.gh.actions_id_token` through it (G8).
 pub(crate) fn call_fn(
     plugin: &str,
@@ -159,32 +159,28 @@ fn literal(v: &str) -> Value {
 }
 
 /// D8: the vendor row of the engine's builtin source kinds keeps its key
-/// bytes: `oidc("github_actions")` reaches `heph.gh.actions_id_token`.
+/// bytes: `oidc("gh.actions")` reaches `heph.gh.actions_id_token`.
 #[test]
 fn vendor_source_resolution_keys_are_unchanged() {
     let cases: Vec<(&str, Value)> = vec![(
         "oidc_github_actions",
         call(
             "oidc",
-            vec![s("github_actions")],
+            vec![s("gh.actions")],
             &[("audience", s("sts.amazonaws.com"))],
         ),
     )];
     check(cases, GOLDEN_SOURCES);
 }
 
-/// G8, D3: `heph.auth.oidc("github_actions", audience = a)` is
+/// G8, D3: `heph.auth.oidc("gh.actions", audience = a)` is
 /// `heph.gh.actions_id_token(audience = a)`, the function gh declares for the
 /// provider, and both are the `heph.auth.http`
 /// source a BUILD file could write by hand: one declaration, one key.
 #[test]
 fn oidc_github_actions_maps_to_the_gh_http_source() {
     let aud = s("api://a b/$x");
-    let legacy = call(
-        "oidc",
-        vec![s("github_actions")],
-        &[("audience", aud.clone())],
-    );
+    let legacy = call("oidc", vec![s("gh.actions")], &[("audience", aud.clone())]);
     let gh = call_fn("gh", "actions_id_token", vec![], &[("audience", aud)]);
     let by_hand = call(
         "http",
@@ -547,7 +543,7 @@ const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
 // Captured at 432ef87b4, before the presenter seam: the vendor row of the
 // engine's `GOLDEN_SOURCES`.
 const GOLDEN_SOURCES: &[(&str, &str)] = &[
-    // Moved once in stage 4 (D7, D21, Q7): `oidc("github_actions")` is now
+    // Moved once in stage 4 (D7, D21, Q7): `oidc("gh.actions")` is now
     // `heph.gh.actions_id_token`'s `http` source, so its declaration (and so
     // its key) is the request itself. Was 6f2347c38ce69880. The material is
     // minted from the job's environment and never stored (D22), so the move

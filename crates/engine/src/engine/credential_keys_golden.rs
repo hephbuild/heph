@@ -39,7 +39,7 @@ pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
 
 /// `heph.auth.<name>(...)`, from a sealed registry holding `auth`'s functions
 /// alone. The vendor plugins' functions and presets (`heph.aws.*`,
-/// `heph.gh.*`, `oidc("github_actions")`, …) keep their golden keys in
+/// `heph.gh.*`, `oidc("gh.actions")`, …) keep their golden keys in
 /// `crates/e2e/tests/e2e/credential_vendor_keys.rs`, beside the plugins.
 fn call_fn(plugin: &str, name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> Value {
     let slot = hplugin::function::FunctionSlot::new();
@@ -195,7 +195,7 @@ fn auth_source_resolution_keys_are_unchanged() {
         ),
         (
             "oidc_generic",
-            call("oidc", vec![s("generic")], &[("audience", s("aud"))]),
+            call("oidc", vec![s("auth.generic")], &[("audience", s("aud"))]),
         ),
         ("target", s("//auth:minted")),
     ];
@@ -467,7 +467,9 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
     ("passthrough", "00ab9c5bb809bf9d"),
     // Before stage 4 this row passed `provider` by name, which the function
     // ignores, so it keyed `github_actions` with audience `aud`
-    // (5714be054c837ca6). It now passes it positionally and keys `generic`.
+    // (5714be054c837ca6). It now passes it positionally and keys `generic`;
+    // the reference became `auth.generic` without moving the key, since the
+    // declaration still names the builtin `generic`.
     ("oidc_generic", "8af5a27e27625a2f"),
     ("target", "f263b37676e3ca98"),
 ];

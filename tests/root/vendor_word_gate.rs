@@ -179,13 +179,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "oidc",
-        34,
+        25,
         OIDC,
     ),
     (
         "crates/builtins/src/plugincredential/source.rs",
         "oidc",
-        41,
+        24,
         OIDC,
     ),
     (

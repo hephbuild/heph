@@ -4,8 +4,8 @@ The `gh` plugin carries what heph knows about GitHub. For credentials: the
 `gh.git` presenter (git's credential helper), the sources `heph.gh.cli_token`,
 `heph.gh.job_token` and `heph.gh.actions_id_token`, the presentations
 `heph.gh.present` and `heph.gh.git`, the `github_actions` CI detector (for
-`when = "ci:github_actions"`) and the `github_actions` identity-token provider
-(for `heph.auth.oidc("github_actions")`). It also ships release-asset fetching
+`when = "ci:github_actions"`) and the `gh.actions` identity-token provider
+(for `heph.auth.oidc("gh.actions")`). It also ships release-asset fetching
 ([docs/GH_RELEASES.md](../GH_RELEASES.md)) and Actions reporting
 ([docs/GHA_REPORTING.md](../GHA_REPORTING.md)). The credential model is in
 [docs/CREDENTIALS.md](../CREDENTIALS.md).
@@ -13,7 +13,7 @@ The `gh` plugin carries what heph knows about GitHub. For credentials: the
 ## Setup
 
 The plugin ships as its own cdylib, `heph-gh-plugin`. A workspace that calls
-`heph.gh.*`, writes `heph.auth.oidc("github_actions")` or `when =
+`heph.gh.*`, writes `heph.auth.oidc("gh.actions")` or `when =
 "ci:github_actions"`, or presents through a `helper` naming `"gh.git"`, adds its
 manifest to `plugins:` in `.hephconfig`:
 
@@ -33,7 +33,7 @@ its manifest instead of `url:`.
 documentation.
 
 Without it, a BUILD file calling `heph.gh.*` is refused at evaluation, a
-`ci:github_actions` or `oidc("github_actions")` naming no registered detector
+`ci:github_actions` or `oidc("gh.actions")` naming no registered detector
 or provider is refused (see [The chain](../CREDENTIALS.md#the-chain) and
 [Vendor functions](../CREDENTIALS.md#vendor-functions)), and a consumer of a
 credential presenting through `gh.git` is refused before anything is acquired
@@ -156,22 +156,20 @@ The plugin registers the CI detector `github_actions`: `GITHUB_ACTIONS=true`.
 `when = "ci:github_actions"` asks only it, and plain `when = "ci"` holds when it
 matches (see `when` under [The chain](../CREDENTIALS.md#the-chain)).
 
-### The `github_actions` identity-token provider
+### The `gh.actions` identity-token provider
 
-The plugin declares the identity-token provider `github_actions` as
-`heph.gh.actions_id_token`, so `heph.auth.oidc("github_actions", …)` calls that
-function with the same arguments. It is available when both
-`ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` are set,
-which is what lets a bare `heph.auth.oidc(audience = …)` pick it on a runner
-(see [A bare `heph.auth.oidc` on Actions](#a-bare-hephauthoidc-on-actions)).
-Its declaration (`IdTokenProvider`, see [Vendor functions](../CREDENTIALS.md#vendor-functions)):
+The plugin declares the identity-token provider `actions`, referenced as
+`gh.actions` like every plugin component, as `heph.gh.actions_id_token`, so
+`heph.auth.oidc("gh.actions", …)` calls that function with the same
+arguments. A call must name it: `heph.auth.oidc` has no default provider (see
+[Vendor functions](../CREDENTIALS.md#vendor-functions)). Its declaration
+(`IdTokenProvider`):
 
 ```json
-{"name": "github_actions", "function": "actions_id_token",
- "available": [{"env": ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}]}
+{"name": "actions", "function": "actions_id_token"}
 ```
 
-The mapping moved the `github_actions`
+The mapping moved the Actions token
 source's resolution key once: it is the `http` request's now. The token was
 minted from the job's environment and never stored, so nothing re-acquires
 that was not already minted every run.
@@ -379,12 +377,12 @@ function declares, caching the release JSON, and GitHub Enterprise.
 
 ### The Actions OIDC token as another cloud's identity
 
-`heph.gh.actions_id_token(audience)`, or `heph.auth.oidc("github_actions",
+`heph.gh.actions_id_token(audience)`, or `heph.auth.oidc("gh.actions",
 audience = …)` which calls it, is the CI half of a cloud credential: it
 yields `id_token`, and the cloud's presentation hands it to that cloud's SDK
 as a subject token. heph performs no exchange. For Google Cloud:
 
-<!-- tested: oidc("github_actions") is actions_id_token, crates/e2e/tests/credential.rs::oidc_github_actions_maps_to_the_gh_http_source -->
+<!-- tested: oidc("gh.actions") is actions_id_token, crates/e2e/tests/credential.rs::oidc_github_actions_maps_to_the_gh_http_source -->
 ```python
 # //auth/BUILD
 PROVIDER = "projects/123456789/locations/global/workloadIdentityPools/github/providers/github"
@@ -418,58 +416,6 @@ The AWS form, with an SSO laptop half, is on the `aws` page:
 [One credential: SSO on a laptop, OIDC on GitHub Actions](aws.md#one-credential-sso-on-a-laptop-oidc-on-github-actions),
 presented through [`heph.aws.web_identity`](aws.md#hephawsprocess-and-hephawsweb_identity).
 For Google Cloud, see [`heph.gcp.workload_identity`](gcp.md#hephgcpworkload_identity).
-
-### A bare `heph.auth.oidc` on Actions
-
-`heph.auth.oidc(audience = …)` names no provider and picks, when the credential
-is fetched, the one identity-token provider available on the host (see
-[Vendor functions](../CREDENTIALS.md#vendor-functions)). On a GitHub runner
-whose job may mint a token, that is `github_actions`:
-
-<!-- tested: crates/e2e/tests/credential.rs::a_bare_oidc_uses_the_one_available_provider -->
-```python
-# //auth/BUILD
-target(
-    name    = "aws",
-    driver  = "auth.credential",
-    sources = [
-        heph.auth.oidc(
-            audience = "sts.amazonaws.com",
-            present  = heph.aws.web_identity(role = "arn:aws:iam::111111111111:role/ci-deploy"),
-        ),
-    ],
-)
-```
-
-```yaml
-# .github/workflows/deploy.yml
-permissions:
-  id-token: write    # sets ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN for the job
-  contents: read
-```
-
-Without `id-token: write` the runner sets neither variable, so no provider is
-available and the source is skipped, listing what each provider needs. If the
-job also sets `HEPH_OIDC_TOKEN` (or `HEPH_OIDC_TOKEN_FILE`), `generic` is
-available too, and heph refuses to pick:
-
-<!-- tested: crates/e2e/tests/credential.rs::a_bare_oidc_with_several_providers_available_is_refused_naming_them -->
-```
-several identity-token providers are available here (`generic`, `github_actions`), so heph
-will not pick one: name one, as in `heph.auth.oidc("generic", …)`, or `"github_actions"` in
-its place
-```
-
-The walk stops at that source instead of falling through to the next. Name the
-provider, which skips detection:
-
-```python
-heph.auth.oidc(
-    "github_actions",
-    audience = "sts.amazonaws.com",
-    present  = heph.aws.web_identity(role = "arn:aws:iam::111111111111:role/ci-deploy"),
-)
-```
 
 ### GitHub Container Registry
 
@@ -508,7 +454,7 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   `heph tool plugins` shows whether `gh` loaded. The sources are labelled
   `env(GITHUB_TOKEN)` (`job_token`), `exec(gh from //tools:gh)`
   (`cli_token`) and `http($ACTIONS_ID_TOKEN_REQUEST_URL&audience=…)`
-  (`actions_id_token`, and `oidc("github_actions")`, which is it).
+  (`actions_id_token`, and `oidc("gh.actions")`, which is it).
 - Why a source was skipped, as `explain` prints it:
   - `` not running in github_actions: `GITHUB_ACTIONS` is not "true" ``: a
     `when = "ci:github_actions"` source off Actions. `GITHUB_ACTIONS unset`
@@ -527,7 +473,7 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   `.hephconfig`. See `heph inspect functions`
   ```
 
-  A `when = "ci:github_actions"` or `heph.auth.oidc("github_actions")`
+  A `when = "ci:github_actions"` or `heph.auth.oidc("gh.actions")`
   without it is refused too, on a laptop as in CI:
 
   ```
@@ -535,9 +481,10 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   a plugin registers one, and `heph tool plugins` lists the configured plugins
   ```
   ```
-  heph.auth.oidc("github_actions"): no configured plugin provides the identity-token provider
-  "github_actions"; the providers are generic. A plugin declares its own; `heph tool plugins`
-  lists the configured plugins
+  heph.auth.oidc("gh.actions"): `gh.actions` would be the `gh` plugin's, and this workspace
+  configures no plugin `gh` with identity-token providers: add its entry (`path:` or `url:` of
+  its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic; `heph tool
+  plugins` lists the configured plugins
   ```
   <!-- tested: crates/e2e/tests/credential.rs::{ci_github_actions_without_the_gh_plugin_is_refused_at_parse, a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it} -->
 
