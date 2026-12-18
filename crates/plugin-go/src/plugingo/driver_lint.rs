@@ -607,6 +607,60 @@ pub(super) fn unit_dep_shape(group: &str) -> DepShape {
     }
 }
 
+/// The analysis facts of one import (or of the whole standard library) failed
+/// or cannot be used. It names the import and the target that produces its
+/// facts, a `_lint-facts`, an `_lint-analyze` or the std facts target, so the
+/// user knows what to pass to `heph inspect failure`. Both come typed from the
+/// def and the staged inputs, never from a message.
+#[derive(Debug)]
+pub(crate) struct ImportFactsError {
+    /// The import path; `None` for the standard library's one facts target.
+    pub(crate) import_path: Option<String>,
+    /// The producing target's address. `None` when nothing of its dep group
+    /// was staged, so no input names it.
+    pub(crate) facts_target: Option<String>,
+    pub(crate) problem: ImportFactsProblem,
+}
+
+#[derive(Debug)]
+pub(crate) enum ImportFactsProblem {
+    /// Computing them failed: the facts target's own run, as the context of
+    /// its cause (heph-govet's exit).
+    RunFailed,
+    /// The facts dep staged `staged`, which is not a facts file.
+    NotAFactsFile { staged: String },
+    /// The std facts target wrote no facts for the import.
+    NoStdFacts,
+}
+
+impl std::fmt::Display for ImportFactsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let import = match &self.import_path {
+            Some(ip) => format!("import {ip}"),
+            None => "the standard library".to_string(),
+        };
+        let target = self.facts_target.as_deref().unwrap_or("its facts target");
+        match &self.problem {
+            ImportFactsProblem::RunFailed => write!(
+                f,
+                "computing the analysis facts of {import}, which linting a package that \
+                 imports it reads (see heph inspect failure {target})"
+            ),
+            ImportFactsProblem::NotAFactsFile { staged } => write!(
+                f,
+                "the analysis facts of {import}, from {target}, are {staged}, not a \
+                 {LINT_FACTS}: the facts dep must select that target's `facts` output group"
+            ),
+            ImportFactsProblem::NoStdFacts => write!(
+                f,
+                "no analysis facts for {import}: {target} wrote none for it, or was not staged"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ImportFactsError {}
+
 /// [`UnitImports`] for `import_paths`, from the `lib_*` and `facts_*` dep
 /// groups of `deps`, and for `std_facts_imports` from the staged std facts
 /// directory.
@@ -639,21 +693,27 @@ pub(super) fn unit_imports(
             // surfaces as a cryptic "decoding facts: unexpected EOF". The dep
             // selects `|facts`, so the only staged file is the facts one — assert
             // it rather than trust it.
-            anyhow::ensure!(
-                facts.ends_with(LINT_FACTS),
-                "staged facts for {ip} is {facts}, not a {LINT_FACTS} — the facts dep must \
-                 select the analyze target's `facts` output group"
-            );
+            if !facts.ends_with(LINT_FACTS) {
+                return Err(ImportFactsError {
+                    import_path: Some(ip.clone()),
+                    facts_target: deps.producer(req, &facts_group),
+                    problem: ImportFactsProblem::NotAFactsFile { staged: facts },
+                }
+                .into());
+            }
             package_vetx.insert(ip.clone(), facts);
         }
     }
     for ip in std_facts_imports {
         let facts = staged_std_facts_path(&req.sandbox_ws_dir, ip);
-        anyhow::ensure!(
-            facts.is_file(),
-            "no std facts for {ip} at {facts:?}: the std facts target ({STD_FACTS_GROUP} dep \
-             group) wrote none for it, or was not staged"
-        );
+        if !facts.is_file() {
+            return Err(ImportFactsError {
+                import_path: Some(ip.clone()),
+                facts_target: deps.producer(req, STD_FACTS_GROUP),
+                problem: ImportFactsProblem::NoStdFacts,
+            }
+            .into());
+        }
         package_vetx.insert(ip.clone(), facts.to_string_lossy().into_owned());
     }
 
@@ -1897,6 +1957,127 @@ mod tests {
     use hplugin::driver::targetdef::path::Content;
 
     const V: &str = crate::plugingo::toolchain::DEFAULT_GO_VERSION;
+
+    use crate::plugingo::deps::dep_origin;
+
+    /// The input of origin `origin`, produced by `producer`, its list file
+    /// naming `file`.
+    fn staged_from(
+        dir: &std::path::Path,
+        origin: &str,
+        producer: &str,
+        file: &std::path::Path,
+    ) -> hdriver_support::driver_managed::ManagedRunInput {
+        let list = dir.join(format!("{}.list", origin.replace('|', "_")));
+        std::fs::write(&list, format!("{}\n", file.display())).expect("write list");
+        hdriver_support::driver_managed::ManagedRunInput {
+            input: hplugin::driver::RunInput {
+                artifact: hplugin::driver::inputartifact::InputArtifact {
+                    r#type: hplugin::driver::inputartifact::Type::Dep,
+                    origin_id: origin.to_string(),
+                    // Never read: the lookup goes through the list file.
+                    content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
+                },
+                origin_id: origin.to_string(),
+                source_addr: hmodel::htaddr::parse_addr(producer).expect("addr"),
+                filters: vec![],
+                annotations: Default::default(),
+            },
+            list_path: Some(list),
+            unpack_root: std::path::PathBuf::new(),
+        }
+    }
+
+    /// [`unit_imports`]'s error for `import_paths` / `std_facts_imports`
+    /// over `inputs`, the def declaring one dep in each of `groups`.
+    fn unit_imports_error(
+        ws: &std::path::Path,
+        groups: &[&str],
+        inputs: Vec<hdriver_support::driver_managed::ManagedRunInput>,
+        import_paths: &[&str],
+        std_facts_imports: &[&str],
+    ) -> anyhow::Error {
+        let def = TargetDef::default();
+        let id = "t".to_string();
+        let req = ManagedRunRequest {
+            request: hplugin::driver::RunRequest::new(&id, &def, std::path::PathBuf::new()),
+            sandbox_dir: std::path::PathBuf::new(),
+            sandbox_ws_dir: ws.to_path_buf(),
+            sandbox_pkg_dir: ws.to_path_buf(),
+            inputs,
+        };
+        let deps = DepGroups::of(
+            &groups
+                .iter()
+                .map(|g| (g.to_string(), vec![String::new()]))
+                .collect(),
+        );
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        match unit_imports(
+            &req,
+            &deps,
+            &strings(import_paths),
+            &strings(std_facts_imports),
+        ) {
+            Ok(_) => panic!("unit_imports succeeded"),
+            Err(e) => e,
+        }
+    }
+
+    /// A dependency's facts dep that staged something other than a facts
+    /// file names the import and the target that produced it.
+    #[test]
+    fn a_wrong_facts_file_names_the_import_and_its_producer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ip = "example.com/dep";
+        let (lib, facts) = (import_path_to_dep_group(ip), import_path_to_facts_group(ip));
+        let archive = dir.path().join("dep.a");
+        std::fs::write(&archive, "").expect("write archive");
+        let inputs = vec![
+            staged_from(
+                dir.path(),
+                &dep_origin(&lib, 0),
+                "//dep:build_lib",
+                &archive,
+            ),
+            staged_from(
+                dir.path(),
+                &dep_origin(&facts, 0),
+                "//dep:_lint-facts",
+                &archive,
+            ),
+        ];
+        let err = unit_imports_error(dir.path(), &[&lib, &facts], inputs, &[ip], &[]);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the analysis facts of import example.com/dep, from //dep:_lint-facts, are {}, \
+                 not a lint.facts: the facts dep must select that target's `facts` output group",
+                archive.display()
+            )
+        );
+    }
+
+    /// A standard import the std facts target wrote nothing for names the
+    /// import and that target, in the user's terms rather than a dep group's.
+    #[test]
+    fn missing_std_facts_name_the_import_and_the_std_facts_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let facts_dir = dir.path().join("std-facts");
+        std::fs::create_dir_all(&facts_dir).expect("mkdir");
+        let inputs = vec![staged_from(
+            dir.path(),
+            &dep_origin(STD_FACTS_GROUP, 0),
+            "//@heph/go/std:_lint-facts",
+            &facts_dir,
+        )];
+        let err = unit_imports_error(dir.path(), &[STD_FACTS_GROUP], inputs, &[], &["fmt"]);
+        assert_eq!(
+            err.to_string(),
+            "no analysis facts for import fmt: //@heph/go/std:_lint-facts wrote none for it, or \
+             was not staged"
+        );
+    }
 
     /// heph-govet's stdout is the report it returns — `lint-report.json` — and
     /// never the log; its stderr reaches the writers under `log_capture`.
