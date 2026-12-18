@@ -1499,7 +1499,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::engine::remote_cache::RemoteCacheBackend for WedgedRemote {
+    impl crate::engine::remote_cache::stub::StreamStub for WedgedRemote {
         async fn open_read(
             &self,
             key: &str,
@@ -1562,7 +1562,7 @@ mod tests {
             let home = engine.home.to_path_buf();
             Arc::get_mut(&mut engine)
                 .expect("engine is not shared yet")
-                .remote_caches = crate::engine::RemoteCacheSet::with_backend(
+                .remote_caches = crate::engine::RemoteCacheSet::backend_slot(
                 Arc::new(WedgedRemote { at, meta }),
                 home,
             );

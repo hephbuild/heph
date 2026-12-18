@@ -73,6 +73,9 @@ pub struct LoadedComponents {
     pub credential_decl: hplugin::credential::PluginCredentialDecl,
     /// Credential source kinds.
     pub sources: Vec<std::sync::Arc<dyn hplugin::credential::source::CredentialSource>>,
+    /// Remote cache backend kinds, each with the declaration it reported at
+    /// load.
+    pub cache_backends: Vec<std::sync::Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
 }
 
 /// The text a create entry that fails stabby's structural check gets: the
@@ -395,6 +398,7 @@ pub fn load(
         presenters,
         credential_decl,
         sources,
+        cache_backends,
         meta,
     } = comps;
     // A create that failed (an error, or a panic the SDK caught) says so in
@@ -460,6 +464,13 @@ pub fn load(
             )) as std::sync::Arc<dyn hplugin::credential::source::CredentialSource>
         })
         .collect();
+    let mut host_backends: Vec<std::sync::Arc<dyn hplugin::cache_backend::CacheBackendFactory>> =
+        Vec::with_capacity(cache_backends.len());
+    for nb in cache_backends {
+        let backend = crate::backend::PluginBackend::new(name, nb.name.to_string(), nb.backend)
+            .with_context(|| format!("loading plugin {name:?}"))?;
+        host_backends.push(std::sync::Arc::new(backend));
+    }
     Ok(LoadedComponents {
         provider: host_provider,
         drivers: host_drivers,
@@ -469,6 +480,7 @@ pub fn load(
         presenters: host_presenters,
         credential_decl,
         sources: host_sources,
+        cache_backends: host_backends,
     })
 }
 
@@ -1664,26 +1676,26 @@ mod tests {
         assert!(min >= semver::Version::new(0, 23, 0), "{min}");
     }
 
-    /// `abi_lane_0_25`: this host loads the 0.25 lane (credential presenters
-    /// and sources) and nothing else. A 0.24 plugin's component bundle has
-    /// no presenter or source fields, and a 0.26 one is a break this host
-    /// cannot know. And the other way: a 0.24 host's lane refuses this ABI,
-    /// so an old heph never misreads a 0.25 plugin's bundle.
+    /// `abi_lane_0_26`: this host loads the 0.26 lane (cache backends) and
+    /// nothing else. A 0.25 plugin's component bundle has no `cache_backends`
+    /// field, and a 0.27 one is a break this host cannot know. And the other
+    /// way: a 0.25 host's lane refuses this ABI, so an old heph never
+    /// misreads a 0.26 plugin's bundle.
     #[test]
-    fn abi_lane_0_25() {
+    fn abi_lane_0_26() {
         let path = std::path::Path::new("/p/libok.so");
-        for ok in ["0.25.0", "0.25.1", "0.25.9"] {
+        for ok in ["0.26.0", "0.26.1", "0.26.9"] {
             check_plugin_abi(path, Some(ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
         }
-        for refused in ["0.23.1", "0.24.0", "0.24.1", "0.26.0"] {
+        for refused in ["0.24.1", "0.25.0", "0.25.1", "0.27.0"] {
             assert!(
                 check_plugin_abi(path, Some(refused)).is_err(),
                 "{refused} must be refused"
             );
         }
-        let old_host = semver::VersionReq::parse("^0.24.0").expect("req");
+        let old_host = semver::VersionReq::parse("^0.25.0").expect("req");
         let this = semver::Version::parse(plugin_abi::ABI_SEMVER).expect("ABI_SEMVER");
-        assert!(!old_host.matches(&this), "a 0.24 host refuses {this}");
+        assert!(!old_host.matches(&this), "a 0.25 host refuses {this}");
     }
 
     /// A later minor is a break: refused, as newer than this heph.

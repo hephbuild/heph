@@ -57,6 +57,8 @@ impl HomeDir {
     /// walk by exact path, so such a home prunes nothing: the cache and the
     /// sandboxes would be walked as source, and `heph tool gc`'s sweeps would run
     /// over the workspace's own directories.
+    ///
+    /// A home whose path is not UTF-8 is refused too ([`NonUtf8HomeDir`]).
     pub fn resolve(root: &Path, configured: Option<&Path>) -> anyhow::Result<Self> {
         let rel = configured.unwrap_or(Path::new(DEFAULT_HOME_DIR));
         let joined = root.join(rel);
@@ -69,6 +71,9 @@ impl HomeDir {
                 rel.display(),
                 home.display(),
             );
+        }
+        if home.to_str().is_none() {
+            return Err(NonUtf8HomeDir { home }.into());
         }
         Ok(Self(home))
     }
@@ -100,6 +105,31 @@ pub fn normalize(path: &Path) -> anyhow::Result<PathBuf> {
         std::path::absolute(path).with_context(|| format!("making {} absolute", path.display()))?;
     Ok(hcore::paths::lexical(&abs))
 }
+
+/// A heph home whose path is not UTF-8, refused when it is resolved, on every
+/// OS. Paths under the home cross to plugins as text (a cache download's
+/// destination, among others), so such a home would fail those calls one by
+/// one instead of the command at startup. In practice only a Linux path can
+/// be other than UTF-8, but the rule is the same on every OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonUtf8HomeDir {
+    /// The resolved home.
+    pub home: PathBuf,
+}
+
+impl std::fmt::Display for NonUtf8HomeDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the heph home {} is not valid UTF-8, which heph needs to hand its paths to \
+             plugins; move the workspace to a UTF-8 path, or set `homeDir` in `.hephconfig` \
+             to one",
+            self.home.display(),
+        )
+    }
+}
+
+impl std::error::Error for NonUtf8HomeDir {}
 
 impl Deref for HomeDir {
     type Target = Path;
@@ -197,5 +227,30 @@ mod tests {
         let home = HomeDir::resolve(Path::new("/repo/ws"), Some(Path::new("../ws-home")))
             .expect("resolve");
         assert_eq!(home.as_path(), Path::new("/repo/ws-home"));
+    }
+
+    /// A home that is not UTF-8 is refused when it is resolved, typed, on
+    /// every OS: by the configured name, or by a workspace root that is not
+    /// UTF-8. Resolving touches no filesystem, so the bytes need not exist
+    /// (macOS could not create them).
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_home_is_refused_on_every_os() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let bad = Path::new(OsStr::from_bytes(b"state-\xff"));
+        let err = HomeDir::resolve(Path::new("/repo/ws"), Some(bad))
+            .expect_err("a non-UTF-8 homeDir is refused");
+        let typed = err.downcast_ref::<NonUtf8HomeDir>().expect("typed");
+        assert_eq!(typed.home, Path::new("/repo/ws").join(bad));
+        let msg = typed.to_string();
+        assert!(
+            msg.contains("not valid UTF-8") && msg.contains("homeDir"),
+            "{msg}"
+        );
+
+        let root = Path::new(OsStr::from_bytes(b"/repo/w\xffs"));
+        let err = HomeDir::resolve(root, None).expect_err("a non-UTF-8 root's home is refused");
+        assert!(err.downcast_ref::<NonUtf8HomeDir>().is_some(), "{err:#}");
     }
 }

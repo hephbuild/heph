@@ -442,8 +442,177 @@ keeps working. [The `k8s` page](k8s.md) covers kubeconfigs further.
 
 ## Remote cache
 
-<!-- TODO(cred/5): the `s3://` backend (R2 and MinIO through an endpoint),
-its environment and credentials. -->
+The plugin serves `s3://` (and Hadoop's `s3a://`) caches: Amazon S3, and any
+S3-compatible store through the cache's `endpoint`.
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: s3://acme-heph-cache/main     # bucket, then the prefix the cache writes under
+    region: eu-west-1
+```
+
+The backend takes two options from the cache's entry, and refuses any other:
+
+| Key | What it does |
+|---|---|
+| `endpoint` | The service to talk to instead of AWS, e.g. `https://<account>.r2.cloudflarestorage.com` or `http://minio.internal:9000`. An `http://` endpoint opts in to plaintext. |
+| `region` | The region requests are signed for. |
+
+Both outrank the environment (`AWS_ENDPOINT_URL`, `AWS_REGION`), since the
+repository's config is the more specific statement of where its cache lives.
+
+### S3-compatible stores: R2, MinIO
+
+<!-- tested (an s3:// cache with an http endpoint and a region, through the dlopened plugin): crates/bin-e2e/tests/cache_backend.rs::a_dlopened_backend_round_trips -->
+```yaml
+caches:
+  shared:                       # MinIO, or anything else speaking S3
+    uri: s3://heph/cache
+    endpoint: http://minio.internal:9000
+    region: us-east-1
+```
+
+```yaml
+caches:
+  shared:                       # Cloudflare R2
+    uri: s3://acme-heph-cache/main
+    endpoint: https://<account-id>.r2.cloudflarestorage.com
+    region: auto
+```
+
+With an `endpoint`, requests are path-style (`<endpoint>/<bucket>/…`), which
+both accept. R2's keys are an R2 API token's S3 access key pair; hand them
+to this cache alone (next section) so they do not meet an AWS identity the
+shell also carries.
+
+### The `https://` hosts are claimed
+
+With the plugin configured, a cache written over `https://` on S3's or R2's
+own host is refused when the engine starts (a plain HTTP cache would reach
+it unsigned), and the error gives the `s3://` form:
+
+| Written as | Write it as |
+|---|---|
+| `https://s3.<region>.amazonaws.com/<bucket>/<path>`, `https://s3-<region>.amazonaws.com/<bucket>/<path>`, `https://s3-fips.<region>.amazonaws.com/<bucket>/<path>` (path style) | `s3://<bucket>/<path>` |
+| `https://<bucket>.s3.<region>.amazonaws.com/<path>`, `https://<bucket>.s3-<region>.amazonaws.com/<path>` (virtual-hosted) | `s3://<bucket>/<path>` |
+| an S3 host with no bucket in the path (`https://s3.amazonaws.com/`) | refused, with `s3://<bucket>/<path>` as the shape to use |
+| `https://<account>.r2.cloudflarestorage.com/<bucket>/<path>` | `s3://<bucket>/<path>` with `endpoint: https://<account>.r2.cloudflarestorage.com` |
+
+<!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
+
+Only S3's hosts are claimed. Any other `amazonaws.com` host, such as an API
+Gateway (`*.execute-api.<region>.amazonaws.com`) or a load balancer
+(`*.elb.amazonaws.com`) serving a cache, is another AWS service and stays a
+plain HTTP cache, even a load balancer whose name starts with `s3-`.
+<!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::another_service_under_a_claimed_suffix_stays_an_http_cache -->
+
+`heph tool plugins` shows the claimed hosts under `aws.s3`, one line per
+suffix with the host patterns claimed under it (`--json`:
+`cache_backends[].https_hosts`).
+
+The rewrite keeps the bucket and the path, not the region: add `region:`.
+Without the plugin configured, such a URI is a plain HTTP cache, as any
+`https://` one is: nothing refuses it up front, its requests go out unsigned,
+and a bucket that is not public answers 403 at the first lookup. The cache is
+then turned off for the run with an `authentication failed` warning that says
+the cache has no `credential:` and points at the plugin's scheme. Configure
+the plugin, or write the cache as `s3://`.
+<!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_https_refusal_hints_at_a_plugin_scheme -->
+
+### Who signs: the environment
+
+With no `credential:` on the cache, the backend reads its settings and its
+identity from heph's environment, the most specific namespace that sets
+anything taking the store alone:
+
+1. `HEPH_CACHE_SHARED_*`: this cache only (the cache's key upper-cased, with
+   anything a shell cannot spell as `_`);
+2. `HEPH_S3_*`: every `s3://` cache;
+3. the ambient `AWS_*`, as the AWS SDKs read them (keys, `AWS_PROFILE` with
+   SSO and `credential_process`, web identity, the instance or container
+   role).
+
+The suffix is the AWS name with or without its `AWS_` half:
+`HEPH_S3_ACCESS_KEY_ID` and `HEPH_S3_AWS_ACCESS_KEY_ID` are one setting. A
+name under `HEPH_S3_` that is no setting is refused, not ignored. One
+variable in a namespace replaces everything below it, so an
+`AWS_SESSION_TOKEN` left by an SSO login never rides along with an R2 key
+pair:
+
+```sh
+export HEPH_CACHE_SHARED_ACCESS_KEY_ID=…        # the R2 token's access key
+export HEPH_CACHE_SHARED_SECRET_ACCESS_KEY=…
+```
+
+On GitHub Actions without a credential, `aws-actions/configure-aws-credentials`
+(OIDC) exports `AWS_*` into the job, and the cache reads them as the ambient
+identity. An expired session token, which S3 reports as a `400` with
+`ExpiredToken`, turns the cache off for the run like any refused credential.
+
+### Who signs: a credential
+
+With `credential:`, the cache signs with that credential's `aws` material
+(`access_key_id`, `secret_access_key`, optional `session_token`) and reads
+no identity from the environment; `endpoint` and `region` still apply. The
+material is asked of heph on each request, so a session heph renewed is the
+one the next request carries.
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: s3://acme-heph-cache/main
+    region: eu-west-1
+    credential: //auth:cache
+```
+
+The laptop half is `heph.aws.sso_profile`, which yields `aws` material. The
+CI half cannot be `//auth:aws`'s web identity, which yields an OIDC token
+for the SDK to exchange: the cache needs the key pair itself. The CLI makes
+the exchange and prints it, with `//auth:aws` presented to it:
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [
+        # GitHub Actions: //auth:aws presents the job's web identity, and the
+        # CLI exchanges it for the role's session.
+        heph.auth.exec(
+            ["aws", "configure", "export-credentials", "--format", "process"],
+            fields      = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
+                           "session_token": "SessionToken"},
+            expires     = "Expiration",
+            kind        = "aws",
+            tools       = ["//tools:aws"],
+            credentials = ["//auth:aws"],
+            when        = "env:GITHUB_ACTIONS",
+        ),
+        # Laptop: the developer's IAM Identity Center session.
+        heph.aws.sso_profile(profile = "main", tools = "//tools:aws"),
+    ],
+    present = heph.aws.process(profile = "main"),
+)
+```
+
+`present` is there for a target that names the credential; the cache reads
+the material, not the presentation. The role needs `s3:GetObject`,
+`s3:PutObject` and `s3:ListBucket` on the bucket (`write: false` on the
+cache for a role that only reads). `//tools:aws` is built locally, never read
+from the cache this credential unlocks.
+
+For R2 or MinIO keys kept as CI secrets, the source can be
+`heph.auth.env(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"])`, whose
+fields are the lower-cased names, `access_key_id` and `secret_access_key`.
+
+The CI source names a credential of its own, so when its session lapses it
+cannot be re-run under a target's lock: the cache sits out that one
+operation, and the next target that misses locally fetches it again (see
+[Remote caches](../CREDENTIALS.md#remote-caches)). The SSO source is re-run in
+place.
 
 ## Troubleshooting
 
@@ -482,3 +651,27 @@ its environment and credentials. -->
   inapplicable, so the chain falls to the laptop source, which then fails
   running `aws configure export-credentials` (no SSO profile on a runner).
   `heph auth explain` shows the OIDC source skipped.
+- An `s3://` cache without the plugin:
+
+  ```
+  remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
+  ```
+  <!-- tested: crates/bin-e2e/tests/cache_backend.rs::a_missing_backend_plugin_does_not_block_commands_that_use_no_cache -->
+
+  `heph query` and `heph auth` leave the cache out with a warning instead;
+  `heph run` and `heph validate` refuse to start.
+- `` remote cache uri https://acme-heph-cache.s3.eu-west-1.amazonaws.com/main is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `s3://acme-heph-cache/main`, which the cache backend `aws.s3` serves … ``:
+  write the `uri` as it says, and add `region:`.
+- `` the cache takes aws material; the credential has no `access_key_id` (it yielded fields [token]) ``:
+  the cache's credential yields another kind, such as a bearer token or the
+  OIDC token a web identity presents. Use a source that yields the key pair,
+  as in [Who signs: a credential](#who-signs-a-credential).
+  <!-- tested: crates/plugin-aws/src/backend/tests.rs::a_cache_kind_must_fit_its_scheme -->
+- `` unknown remote cache setting `HEPH_S3_…`: `HEPH_S3_` is heph's own namespace, and `…` is not a setting this store understands ``:
+  a misspelt variable.
+  <!-- tested: crates/plugin-aws/src/backend/tests.rs::an_unknown_scoped_setting_is_rejected_by_name -->
+- The cache signs with the wrong identity, or a `403` from R2: a
+  `HEPH_S3_*` or `HEPH_CACHE_<NAME>_*` variable replaces the whole ambient
+  `AWS_*` environment, so set the whole key pair there; and a leftover
+  `AWS_SESSION_TOKEN` in the namespace you chose signs with a token the key
+  never issued.
