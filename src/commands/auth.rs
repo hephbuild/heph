@@ -4291,14 +4291,14 @@ mod tests {
         let mut gh = row("//auth:gh", State::Ok, "env(GH_TOKEN)");
         gh.expires_at = Some("2026-09-08T15:41:00+00:00".to_string());
         gh.material = Some(Checked::Held);
-        let ci = row("//ci:x", State::Unavailable, "oidc(github_actions)");
+        let ci = row("//ci:x", State::Unavailable, "oidc(gh.actions)");
         let rows = [aws, gh, ci];
 
         assert_eq!(
             render_status(&rows, true)?,
             "//auth:aws  needs sign-in  exec(aws)                run: heph auth login //auth:aws\n\
              //auth:gh   ok             env(GH_TOKEN)            held, expires 2026-09-08T15:41:00+00:00\n\
-             //ci:x      unavailable    oidc(github_actions)     \n"
+             //ci:x      unavailable    oidc(gh.actions)         \n"
         );
 
         // Piped, one element per line; absent fields stay absent.
@@ -4307,7 +4307,7 @@ mod tests {
             "[\n\
              {\"addr\":\"//auth:aws\",\"state\":\"needs_sign_in\",\"source\":\"exec(aws)\",\"login\":[[\"aws\",\"sso\",\"login\"]]},\n\
              {\"addr\":\"//auth:gh\",\"state\":\"ok\",\"source\":\"env(GH_TOKEN)\",\"expires_at\":\"2026-09-08T15:41:00+00:00\",\"material\":\"held\"},\n\
-             {\"addr\":\"//ci:x\",\"state\":\"unavailable\",\"source\":\"oidc(github_actions)\"}\n\
+             {\"addr\":\"//ci:x\",\"state\":\"unavailable\",\"source\":\"oidc(gh.actions)\"}\n\
              ]\n"
         );
         Ok(())
