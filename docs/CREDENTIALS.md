@@ -1381,16 +1381,24 @@ a cdylib these are source ids 4–5 and context ids 6–12 (see "ABI").
 
 **State.** Each signing-in declaration has a directory under the user's heph
 home, `~/.heph/auth-state/<digest>/` (0700), where the digest covers a
-state-format version, the component and the declared parts. Nothing a BUILD
+state-layout version, the component and the declared parts. Nothing a BUILD
 file writes becomes a path component. It is per user and shared by every
 checkout and workspace: one sign-in serves them all, and one logout signs out
 of all of them. An unset `HOME` fails the source, naming it. The plugin reads
 and writes it only through the host: paths are `/`-separated parts of
 `[A-Za-z0-9._-]`, never `.`/`..`, never a link below the directory, at most
 1 MiB a file, written atomically at 0600. `meta.json`, `choices.json` and
-`generation` are the host's (each with a `"format"`; a format heph does not
-know is refused, never read as empty), and `tmp/` is the source's scratch,
-which the host empties before and after every login, however it ends.
+`generation` are the host's, and `tmp/` is the source's scratch, which the
+host empties before and after every login, however it ends.
+
+Each host-owned file carries a `"format"` (1 today). A newer heph that
+changes them adds a migration from each older format to the next: a reader
+upgrades an older file in memory, and a login, which holds the state's lock,
+writes the upgrade back (each file atomically) before it goes on, so an
+upgrade of heph never costs a re-login. A format newer than heph knows is
+refused, never read as empty, overwritten or downgraded; `heph auth logout`
+starts over. Only a change to what the digest covers moves the layout
+version, which orphans every state.
 
 What the vendor tool writes there is its own sign-in, in its own format: the
 AWS CLI's SSO token cache (`home/.aws/sso/cache/`, see

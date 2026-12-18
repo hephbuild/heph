@@ -34,10 +34,17 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The state layout's version. It is in every digest's preimage and in
-/// every host-owned file, so a layout change orphans old states (a loud
-/// re-login) rather than reading them wrongly.
+/// The host-owned files' format, written into each of them. A file of an
+/// older format is upgraded through [`MIGRATIONS`]: in memory by any
+/// reader, and on disk by whoever takes the state's lock. A newer format is
+/// refused, never read as empty or downgraded.
 pub const STATE_FORMAT: u32 = 1;
+
+/// The state layout's version: in every digest's preimage, so changing it
+/// orphans every state (a loud re-login). Moving it is for what no migration
+/// can express (what a digest covers); a change to the host-owned files
+/// bumps [`STATE_FORMAT`] and adds a migration instead.
+const STATE_LAYOUT: u32 = 1;
 
 /// The most a state file may hold, read or written.
 pub const STATE_FILE_CAP: usize = 1 << 20;
@@ -92,7 +99,7 @@ pub fn state_lock_dir(home: Option<&OsStr>) -> anyhow::Result<PathBuf> {
 }
 
 /// The state directory's name for a component and the parts its
-/// declaration names: hex(sha256(len-prefixed [`STATE_FORMAT`] ‖ component ‖
+/// declaration names: hex(sha256(len-prefixed [`STATE_LAYOUT`] ‖ component ‖
 /// each part)), first 32 hex characters.
 pub fn state_digest(component: &str, parts: &[String]) -> String {
     let mut hasher = Sha256::new();
@@ -100,7 +107,7 @@ pub fn state_digest(component: &str, parts: &[String]) -> String {
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     };
-    field(&STATE_FORMAT.to_le_bytes());
+    field(&STATE_LAYOUT.to_le_bytes());
     field(component.as_bytes());
     for part in parts {
         field(part.as_bytes());
@@ -323,19 +330,108 @@ struct MetaFile {
     meta: StateMeta,
 }
 
-/// A host-owned file's value, refusing any format but [`STATE_FORMAT`]: a
-/// newer heph's state is never read as empty and then overwritten.
-fn parse_host<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
-    let probe: FormatProbe = serde_json::from_slice(bytes).context("parsing its format")?;
-    match probe.format {
-        Some(STATE_FORMAT) => {}
-        Some(other) => anyhow::bail!(
-            "it has format {other}, and this heph reads format {STATE_FORMAT} \
-             (written by another heph version?); `heph auth logout` starts over"
-        ),
-        None => anyhow::bail!("it has no format"),
+/// One step of the host-owned files' format chain: turns the file `name`
+/// (one of [`HOST_OWNED`]) from format `from` into format `from + 1`, or
+/// removes it (`None`). The runner stamps the new `"format"`; a step changes
+/// the rest. A step sees one file, so a crash between two files' writes
+/// leaves each file at a format the chain still upgrades.
+#[derive(Debug)]
+pub(crate) struct Migration {
+    pub(crate) from: u32,
+    pub(crate) step:
+        fn(name: &str, file: serde_json::Value) -> anyhow::Result<Option<serde_json::Value>>,
+}
+
+/// A format chain: the format it upgrades to and its steps, oldest first,
+/// each `from` one more than the last's and the last's `from + 1` equal to
+/// `current` (`host_chain_is_contiguous` holds [`HOST_CHAIN`] to it).
+#[derive(Debug)]
+pub(crate) struct Chain {
+    pub(crate) current: u32,
+    pub(crate) steps: &'static [Migration],
+}
+
+/// Every migration of the host-owned files. Adding format N + 1 is one
+/// step `{ from: N, step }` here and `STATE_FORMAT` moved to N + 1.
+const MIGRATIONS: &[Migration] = &[];
+
+/// The chain every reader and every lock holder runs.
+pub(crate) const HOST_CHAIN: Chain = Chain {
+    current: STATE_FORMAT,
+    steps: MIGRATIONS,
+};
+
+/// What [`Chain::upgrade`] made of a file.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Upgraded {
+    /// Already at the chain's format: nothing to write.
+    Current(serde_json::Value),
+    /// Upgraded from an older format: the file's new value, or `None` when
+    /// a step removed it.
+    Migrated(Option<serde_json::Value>),
+}
+
+impl Chain {
+    /// `file` (the host-owned file `name`) at this chain's format. A newer
+    /// format, a format older than any step starts from, or no format is
+    /// refused: a newer heph's state is never read as empty and then
+    /// overwritten, nor written back in an older format.
+    pub(crate) fn upgrade(&self, name: &str, file: serde_json::Value) -> anyhow::Result<Upgraded> {
+        let current = self.current;
+        // An array would deserialize positionally into the probe.
+        if !file.is_object() {
+            anyhow::bail!("it is not a JSON object");
+        }
+        let probe = FormatProbe::deserialize(&file).context("parsing its format")?;
+        let Some(mut format) = probe.format else {
+            anyhow::bail!("it has no format");
+        };
+        if format == current {
+            return Ok(Upgraded::Current(file));
+        }
+        if format > current {
+            anyhow::bail!(
+                "it has format {format}, and this heph reads format {current} \
+                 (written by another heph version?); `heph auth logout` starts over"
+            );
+        }
+        let oldest = self.steps.first().map_or(current, |m| m.from);
+        if format < oldest {
+            anyhow::bail!(
+                "it has format {format}, older than any this heph upgrades (format \
+                 {oldest} and later); `heph auth logout` starts over"
+            );
+        }
+        let mut value = file;
+        while format < current {
+            let Some(m) = self.steps.iter().find(|m| m.from == format) else {
+                anyhow::bail!("no migration from format {format} to {}", format + 1);
+            };
+            let Some(mut next) = (m.step)(name, value)
+                .with_context(|| format!("upgrading it from format {format}"))?
+            else {
+                return Ok(Upgraded::Migrated(None));
+            };
+            format += 1;
+            let Some(obj) = next.as_object_mut() else {
+                anyhow::bail!("upgrading it to format {format} gave a value that is not an object");
+            };
+            obj.insert("format".to_owned(), format.into());
+            value = next;
+        }
+        Ok(Upgraded::Migrated(Some(value)))
     }
-    serde_json::from_slice(bytes).context("parsing it")
+}
+
+/// A host-owned file's value at [`STATE_FORMAT`], upgraded in memory when
+/// older (see [`Chain::upgrade`]); `None` when a migration removed it.
+fn parse_host<T: DeserializeOwned>(name: &str, bytes: &[u8]) -> anyhow::Result<Option<T>> {
+    let file: serde_json::Value = serde_json::from_slice(bytes).context("parsing it")?;
+    let value = match HOST_CHAIN.upgrade(name, file)? {
+        Upgraded::Current(v) | Upgraded::Migrated(Some(v)) => v,
+        Upgraded::Migrated(None) => return Ok(None),
+    };
+    T::deserialize(value).map(Some).context("parsing it")
 }
 
 fn choice_key(id: &str, scope: &str) -> String {
@@ -493,14 +589,28 @@ impl SignInState {
         &self.parts
     }
 
-    /// Take this state's lock (see [`StateLocks::lock`]).
+    /// Take this state's lock (see [`StateLocks::lock`]), then bring its
+    /// host-owned files of an older format up to [`STATE_FORMAT`] on disk
+    /// ([`Self::migrate_host_files`]), so a holder proceeds on a current
+    /// state. Upgrading takes no other lock, so it cannot wait on anyone.
+    /// The guard rides into the upgrade's job: a caller dropped mid-upgrade
+    /// detaches the job, and the lock is released only when it ends, so an
+    /// upgrade never writes while another holder does.
     pub async fn lock(
         &self,
         locks: &StateLocks,
         on_wait: impl FnOnce(),
         ctoken: Ctoken<'_>,
     ) -> anyhow::Result<StateGuard> {
-        locks.lock(&self.digest, on_wait, ctoken).await
+        let guard = locks.lock(&self.digest, on_wait, ctoken).await?;
+        let state = self.clone();
+        hcore::blocking::run(move || {
+            state
+                .migrate_host_files(&HOST_CHAIN)
+                .with_context(|| format!("upgrading the sign-in state {}", state.dir.display()))
+                .map(|()| guard)
+        })
+        .await
     }
 
     /// The state directory, created 0700 when `create`. `None` when it does
@@ -755,9 +865,45 @@ impl SignInState {
         let Some(bytes) = self.read_at(name)? else {
             return Ok(None);
         };
-        parse_host(&bytes)
-            .map(Some)
+        parse_host(name, &bytes)
             .with_context(|| format!("reading {name} in the sign-in state {}", self.dir.display()))
+    }
+
+    /// Write every host-owned file of an older format back at `chain`'s
+    /// format, each atomically ([`Self::write`]'s rename), or remove it when
+    /// a step did. A file already current, of a newer format or unreadable
+    /// is left as it is: its reader reports it, and a newer heph's file is
+    /// never downgraded. Only a lock holder calls this ([`Self::lock`]):
+    /// two upgrades never race, and a lockless reader upgrades in memory.
+    pub(crate) fn migrate_host_files(&self, chain: &Chain) -> anyhow::Result<()> {
+        for name in HOST_OWNED {
+            let Some(bytes) = self.read_at(name)? else {
+                continue;
+            };
+            let upgraded = serde_json::from_slice(&bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|file| chain.upgrade(name, file));
+            match upgraded {
+                Ok(Upgraded::Current(_)) => {}
+                Ok(Upgraded::Migrated(Some(value))) => {
+                    let bytes =
+                        serde_json::to_vec(&value).with_context(|| format!("encoding {name}"))?;
+                    self.write_at(name, &bytes).with_context(|| {
+                        format!(
+                            "upgrading {name} in the sign-in state {}",
+                            self.dir.display()
+                        )
+                    })?;
+                }
+                Ok(Upgraded::Migrated(None)) => self.remove_at(name)?,
+                Err(e) => tracing::debug!(
+                    file = name,
+                    error = %format!("{e:#}"),
+                    "a sign-in state file is not upgradable; its reader reports it"
+                ),
+            }
+        }
+        Ok(())
     }
 
     fn write_host<T: Serialize>(&self, name: &str, value: &T) -> anyhow::Result<()> {
