@@ -7,10 +7,14 @@
 //! workspace that does not configure the `gcp` plugin is refused at parse,
 //! naming the component. (`heph.gcp.workload_identity(...)` is the
 //! file-sourced form of the same document, a template presentation that needs
-//! no presenter.)
+//! no presenter.) Its second presenter, `gcp.adc` ([`adc`]), hands an access
+//! token to Application Default Credentials through a token endpoint on the
+//! host's per-run listener (`heph.gcp.token_env()`, unless `adc = False`).
 
+pub mod adc;
 mod backend;
 
+pub use adc::GcpAdc;
 pub use backend::{ExternalAccountAdc, GCS_ENV_PREFIX, GcsBackend, build, cache_backends};
 
 use hplugin::credential::kit::{
@@ -31,7 +35,7 @@ pub const PLUGIN: &str = "gcp";
 
 /// Every presenter this plugin provides.
 pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
-    vec![Arc::new(Gcp)]
+    vec![Arc::new(Gcp), Arc::new(GcpAdc)]
 }
 
 /// The external-account document this presenter writes.
@@ -68,8 +72,9 @@ const GCP_ADC_ENV: &[&str] = &[
 ];
 
 /// The claim every presentation of an application default credential
-/// makes: a process has one, so two credentials of one consumer cannot both
-/// be it, and there is nothing to merge them into.
+/// makes, the external-account document's and the token endpoint's
+/// ([`GcpAdc`]) alike: a process has one, so two credentials of one consumer
+/// cannot both be it, and there is nothing to merge them into.
 fn adc_claim() -> Claim {
     Claim {
         key: "adc".to_string(),

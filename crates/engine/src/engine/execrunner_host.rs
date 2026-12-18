@@ -150,12 +150,7 @@ impl EngineRunnerHost {
         let (engine, rs) = self.request(request_id)?;
 
         // Always resolved, never memoized here — see `parsed`.
-        let res = engine
-            // `All`, not `None`: the config *is* the output, so a matcher that
-            // returns no artifacts leaves nothing to read.
-            .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
-            .await
-            .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+        let res = runner_result(engine, rs, addr, &formatted).await?;
 
         let hashout = res
             .artifacts_meta
@@ -186,6 +181,22 @@ impl EngineRunnerHost {
     }
 }
 
+/// The runner target at `addr`, resolved: `formatted` is its address for
+/// the error.
+async fn runner_result(
+    engine: Arc<Engine>,
+    rs: Arc<RequestState>,
+    addr: &Addr,
+    formatted: &str,
+) -> anyhow::Result<Arc<EResult>> {
+    engine
+        // `All`, not `None`: the config *is* the output, so a matcher that
+        // returns no artifacts leaves nothing to read.
+        .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
+        .await
+        .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))
+}
+
 impl Engine {
     /// Whether a target with `inputs` runs through an exec runner that keeps
     /// the presented credential files it started with (R-E3,
@@ -210,11 +221,11 @@ impl Engine {
     ) -> bool {
         for input in inputs.iter().filter(|i| i.origin == InputOrigin::Runner) {
             let addr = &input.r#ref.r#ref;
-            match self.runner_name(rs, addr).await {
-                Ok(name) => {
+            match self.runner_config(rs, addr).await {
+                Ok(cfg) => {
                     if self
                         .exec_runners
-                        .get(&name)
+                        .get(&cfg.runner)
                         .is_none_or(|r| r.pins_presented_files())
                     {
                         return true;
@@ -234,25 +245,50 @@ impl Engine {
         false
     }
 
-    /// The implementation name the runner target at `addr` selects.
-    async fn runner_name(
+    /// The `runner.json` the runner target at `addr` produced, parsed.
+    async fn runner_config(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<RunnerConfig> {
         let formatted = addr.format();
-        let res = Arc::clone(self)
-            .result_addr(
-                Arc::clone(rs),
-                addr,
-                OutputMatcher::All,
-                &ResultOptions::default(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+        let res = runner_result(Arc::clone(self), Arc::clone(rs), addr, &formatted).await?;
         let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
         drop(res);
-        Ok(RunnerConfig::parse(&bytes, &formatted)?.runner)
+        RunnerConfig::parse(&bytes, &formatted)
+    }
+
+    /// How a process inside a target run through the runner target at
+    /// `addr` reaches `endpoint` on this host
+    /// ([`ExecRunner::route_to_client`]).
+    ///
+    /// Nothing here is cached and nothing reaches a hash: the runner target
+    /// is one of the consumer's hashed inputs, built before it ran, so this
+    /// is a read of a resolved result through the consumer's own request,
+    /// the same read the run's runner host makes, and the result's read
+    /// guard is dropped before the runner is asked (see
+    /// [`EngineRunnerHost::resolve`]). A runner target that cannot be read
+    /// here is unreachable: the answer fails closed, and the spawn would fail
+    /// on the same resolution.
+    ///
+    /// [`ExecRunner::route_to_client`]: hexecrunner::registry::ExecRunner::route_to_client
+    pub(crate) async fn runner_route_to_client(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        endpoint: &hexecrunner::client::ClientEndpoint,
+    ) -> hexecrunner::client::ClientRoute {
+        let cfg = match self.runner_config(rs, addr).await {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return hexecrunner::client::ClientRoute::unreachable(format!(
+                    "its runner.json could not be read: {e:#}"
+                ));
+            }
+        };
+        self.exec_runners
+            .route_to_client(&addr.format(), &cfg, endpoint, rs.ctoken())
+            .await
     }
 }
 

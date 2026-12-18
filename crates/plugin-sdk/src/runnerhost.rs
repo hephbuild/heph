@@ -146,6 +146,24 @@ impl hplugin_stabby::abi::StableRunner for GuestRunner {
         self.runner.pins_presented_files()
     }
 
+    /// A question this side cannot read is answered "no route": the host
+    /// never reads an endpoint or a config it sent wrong as reachable.
+    extern "C" fn route_to_client<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+        let runner = Arc::clone(&self.runner);
+        let fut = async move {
+            let route = run_guest_route(runner.as_ref(), &req)
+                .await
+                .unwrap_or_else(|e| {
+                    hexecrunner::client::ClientRoute::unreachable(format!(
+                        "the exec runner `{}` could not read the question ({e:#})",
+                        runner.name()
+                    ))
+                });
+            SVec::from(hexecrunner::wire::encode_route(&route).as_slice())
+        };
+        hplugin_stabby::vtable::dynify(stabby::boxed::Box::new(fut))
+    }
+
     extern "C" fn shutdown(&self) {
         self.runner.shutdown();
     }
@@ -174,10 +192,30 @@ async fn run_guest_prepare(
     runner.prepare(&ctx, req.rewrite).await
 }
 
+/// Decode a `route_to_client` question and ask the plugin's runner.
+async fn run_guest_route(
+    runner: &dyn RunnerImpl,
+    req: &[u8],
+) -> anyhow::Result<hexecrunner::client::ClientRoute> {
+    let req = hexecrunner::wire::RouteRequest::decode(req)?;
+    let config: serde_json::Value = serde_json::from_str(&req.config_json)
+        .map_err(|e| anyhow::anyhow!("exec runner {}: parse config: {e}", req.addr))?;
+    let ctoken = hcore::hasync::StdCancellationToken::new();
+    let ctx = hexecrunner::registry::RunnerCtx {
+        addr: &req.addr,
+        fingerprint: &req.fingerprint,
+        config: &config,
+        ctoken: &ctoken,
+        tty: false,
+    };
+    Ok(runner.route_to_client(&ctx, &req.endpoint).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{RunnerImpl, make_dyn_runner};
     use hexecrunner::SpecRewrite;
+    use hexecrunner::client::{ClientEndpoint, ClientRoute};
     use hexecrunner::registry::RunnerCtx;
     use hplugin_stabby::runner::PluginRunner;
     use std::sync::Arc;
@@ -213,6 +251,77 @@ mod tests {
                 hexecrunner::registry::ExecRunner::pins_presented_files(&host),
                 pins
             );
+        }
+    }
+
+    /// A runner that reaches a loopback endpoint only when its config says
+    /// `"host": true`, and never a socket.
+    struct ByConfig;
+
+    #[async_trait::async_trait]
+    impl RunnerImpl for ByConfig {
+        fn name(&self) -> &str {
+            "by_config"
+        }
+        async fn prepare(
+            &self,
+            _ctx: &RunnerCtx<'_>,
+            rewrite: SpecRewrite,
+        ) -> anyhow::Result<SpecRewrite> {
+            Ok(rewrite)
+        }
+        async fn route_to_client(
+            &self,
+            ctx: &RunnerCtx<'_>,
+            endpoint: &ClientEndpoint,
+        ) -> ClientRoute {
+            match endpoint {
+                ClientEndpoint::Loopback(_) if ctx.config["host"] == true => ClientRoute::Direct,
+                other => ClientRoute::unreachable(format!("not {other} from {}", ctx.addr)),
+            }
+        }
+    }
+
+    /// A plugin's runner answers from the config and endpoint the host
+    /// asked about, through both halves of the seam; one that does not
+    /// answer at all (the trait's default) is no route, naming itself.
+    #[test]
+    fn a_plugin_runners_route_reaches_the_host() {
+        let loopback = ClientEndpoint::Loopback("127.0.0.1:9".parse().expect("addr"));
+        let socket = ClientEndpoint::HelperSocket {
+            path: "/run/c.sock".into(),
+            command: "/opt/heph".into(),
+        };
+        let ask = |runner: Arc<dyn RunnerImpl>, config: serde_json::Value, e: &ClientEndpoint| {
+            let host = PluginRunner::new(runner.name().into(), make_dyn_runner(runner));
+            let ctoken = hcore::hasync::StdCancellationToken::new();
+            let ctx = RunnerCtx {
+                addr: "//r:r",
+                fingerprint: "f",
+                config: &config,
+                ctoken: &ctoken,
+                tty: false,
+            };
+            futures::executor::block_on(hexecrunner::registry::ExecRunner::route_to_client(
+                &host, &ctx, e,
+            ))
+        };
+        let host = serde_json::json!({"host": true});
+        assert_eq!(
+            ask(Arc::new(ByConfig), host.clone(), &loopback),
+            ClientRoute::Direct
+        );
+        assert_eq!(
+            ask(Arc::new(ByConfig), serde_json::json!({}), &loopback),
+            ClientRoute::unreachable(format!("not {loopback} from //r:r"))
+        );
+        assert_eq!(
+            ask(Arc::new(ByConfig), host.clone(), &socket),
+            ClientRoute::unreachable(format!("not {socket} from //r:r"))
+        );
+        match ask(Arc::new(Pins(false)), host, &loopback) {
+            ClientRoute::Unreachable { reason } => assert!(reason.contains("`pins`"), "{reason}"),
+            other => panic!("a runner that does not answer fails closed: {other:?}"),
         }
     }
 }

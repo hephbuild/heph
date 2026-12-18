@@ -341,6 +341,14 @@ pub struct PresenterDecl {
     /// authority on what a config means.
     #[serde(default)]
     pub helper_fields: Vec<HelperField>,
+    /// An HTTP listener the host opens for each credential presented through
+    /// it as a helper, answered by [`serve`](CredentialPresenter::serve).
+    /// The host hands its address to [`present`](CredentialPresenter::present)
+    /// ([`PresentRequest::listener`]); what the target is told of it is
+    /// whatever `present` renders into its declared [`env`](Self::env).
+    /// Absent from the JSON when unset, so an older host reads none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener: Option<ListenerDecl>,
 }
 
 /// One setting a helper naming a presenter takes
@@ -452,6 +460,79 @@ pub fn helper_union<'a>(
     let names = presenters.iter().map(|(c, _)| ParamType::literal(*c));
     let dicts = presenters.iter().map(|(c, f)| helper_dict_ty(c, f));
     ParamType::union(names.chain(dicts).chain([any_helper()]).collect())
+}
+
+/// What a presenter's HTTP listener forwards to it ([`PresenterDecl::listener`]).
+///
+/// The host binds `127.0.0.1` on a port the kernel picks, once per credential
+/// presented through it in one run, and closes it when the run ends. It checks
+/// no peer: any local process may connect while the run lasts. What the host
+/// does check, for every presenter: a request's `Host` is exactly the bound
+/// address (a web page that rebinds its own name to 127.0.0.1 is refused),
+/// and nothing is answered once the run has ended. Every request then goes to
+/// the presenter's [`admit`](CredentialPresenter::admit) before any material
+/// is fetched for it, and only an admitted one to
+/// [`serve`](CredentialPresenter::serve): a presenter that needs a caller to
+/// prove it was handed the presentation compares the
+/// [`ListenerHandle::secret`] it rendered with what a request carries there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerDecl {
+    /// Request headers handed to `serve`, by name, compared with ASCII case
+    /// folded. Every other header is dropped.
+    #[serde(default)]
+    pub headers: Vec<String>,
+    /// Whether `serve` is handed the request body, at most
+    /// [`LISTENER_BODY_MAX_BYTES`]. A larger one is refused (413) before the
+    /// presenter is called. When unset, no body is read.
+    #[serde(default)]
+    pub body: bool,
+    /// What to do when a consumer cannot reach the listener, in the
+    /// presenter's own words (e.g. the option that presents without one).
+    /// The host appends it to the refusal of a run whose runner says its
+    /// process has no route to the listener
+    /// (`ExecRunner::route_to_client`). Empty: the refusal has no remedy to
+    /// name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unreachable_hint: String,
+}
+
+/// The most bytes of a request body a listener reads ([`ListenerDecl::body`]).
+pub const LISTENER_BODY_MAX_BYTES: usize = 64 * 1024;
+
+/// The listener the host opened for one presentation
+/// ([`PresenterDecl::listener`]), as [`present`](CredentialPresenter::present)
+/// is handed it. Both values move on every run and are never part of any
+/// hash. Its `Debug` prints the secret's length, not the secret, as
+/// [`Material`]'s prints names only; so does that of a [`PresentRequest`]
+/// carrying it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerHandle {
+    /// `127.0.0.1:<port>`.
+    pub address: String,
+    /// A random value the host minted for this listener, the same in every
+    /// [`ServeRequest`] it forwards ([`ServeRequest::secret`]): a presenter
+    /// may render it into what the tool is handed and refuse a request that
+    /// does not carry it, which no other local process can then answer. The
+    /// host scrubs it from the run's log.
+    pub secret: String,
+}
+
+impl std::fmt::Debug for ListenerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListenerHandle")
+            .field("address", &self.address)
+            .field("secret", &Redacted(self.secret.len()))
+            .finish()
+    }
+}
+
+/// A secret or a body in a `Debug`: its length, never its bytes.
+struct Redacted(usize);
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<redacted, {} bytes>", self.0)
+    }
 }
 
 /// What a plugin declares about credentials as a whole, beside any presenter
@@ -623,6 +704,14 @@ pub struct PresentRequest {
     pub files: BTreeMap<String, PathBuf>,
     /// The callback argv, when the presentation has a helper.
     pub helper: Option<HelperCall>,
+    /// The listener the host opened for this presentation, when the presenter
+    /// declares one ([`PresenterDecl::listener`]). Never part of any hash: it
+    /// moves on every run. A presenter that declares a listener must refuse
+    /// to present when this is `None`: that is a host which opens none (one
+    /// whose ABI drops the field at decode), and presenting without it would
+    /// hand the tool an address nothing answers.
+    #[serde(default)]
+    pub listener: Option<ListenerHandle>,
 }
 
 /// A section of a per-consumer document: the names it claims (a profile, a
@@ -686,6 +775,89 @@ pub struct RespondRequest {
     pub config: Option<serde_json::Value>,
 }
 
+/// One HTTP request the host's listener received for a presentation
+/// ([`PresenterDecl::listener`]). Its `Debug` prints the body's and the
+/// secret's lengths, not their bytes: a body may carry the secret (a token
+/// request's `refresh_token`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ServeRequest {
+    /// The request method, as sent (`GET`).
+    pub method: String,
+    /// The path, percent-encoding left as sent.
+    pub path: String,
+    /// The query string, without its `?`.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// The headers the declaration names that the request carried, by
+    /// lowercased name; a repeated header's values joined with `, `.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// The request body, when the declaration asks for it
+    /// ([`ListenerDecl::body`]); empty otherwise.
+    #[serde(default)]
+    pub body: Vec<u8>,
+    /// The listener's secret ([`ListenerHandle::secret`]), to compare with
+    /// what the request carries.
+    #[serde(default)]
+    pub secret: String,
+    /// The current material, refreshed from the chain when it had lapsed;
+    /// `None` when that failed, with the reason in `material_error`. Always
+    /// `None` in [`admit`](CredentialPresenter::admit), which runs before
+    /// any is fetched.
+    #[serde(default)]
+    pub material: Option<Material>,
+    /// Why there is no material: for the response, so the calling tool can
+    /// say it.
+    #[serde(default)]
+    pub material_error: Option<String>,
+    /// The presenter's slice of the declaration.
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+impl std::fmt::Debug for ServeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeRequest")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("query", &self.query)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("body", &Redacted(self.body.len()))
+            .field("secret", &Redacted(self.secret.len()))
+            .field("material", &self.material)
+            .field("material_error", &self.material_error)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+/// The listener's answer to one [`ServeRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServeResponse {
+    /// The HTTP status code.
+    pub status: u16,
+    /// Response headers, in order.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// The body, at most [`RENDERED_MAX_BYTES`].
+    #[serde(default)]
+    pub body: Vec<u8>,
+}
+
+/// A presenter's judgement of one listener request, before the host fetches
+/// any material for it ([`CredentialPresenter::admit`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Admission {
+    /// The request may have the material: the host fetches it (refreshing
+    /// it when it has lapsed) and hands the request to
+    /// [`serve`](CredentialPresenter::serve).
+    Admit,
+    /// The request is refused with this answer. The host writes it back and
+    /// fetches nothing: no refresh starts for it.
+    Refuse(ServeResponse),
+}
+
 /// A presenter: one wire format, rendered from material.
 pub trait CredentialPresenter: Send + Sync {
     /// The local name; the component is `<plugin>.<local>`.
@@ -716,6 +888,43 @@ pub trait CredentialPresenter: Send + Sync {
     /// Answer a helper request: the bytes the calling tool reads on stdout.
     fn respond(&self, _req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("presenter `{}` answers no helper request", self.name())
+    }
+    /// Judge one request to the presentation's HTTP listener
+    /// ([`PresenterDecl::listener`]) before any material is fetched for it:
+    /// whether the caller may have it at all (it carries the
+    /// [`secret`](ServeRequest::secret) the presentation rendered, say). The
+    /// request is the one [`serve`](Self::serve) would be handed, the body
+    /// included when declared, but `material` and `material_error` are always
+    /// `None`. Pure: the host writes a refusal back itself.
+    ///
+    /// The host fetches the material, which may run the credential's source
+    /// to refresh it, only for a request this admits, so a local process that
+    /// cannot prove it was handed the presentation starts no refresh and
+    /// holds none of the listener's connection slots while one runs.
+    ///
+    /// The default refuses every request, with an error the host answers as
+    /// a 500: a presenter that declares a listener says what it admits. One
+    /// whose protocol carries nothing to check returns
+    /// [`Admission::Admit`] itself, and so says in its code that any local
+    /// process may make the run refresh.
+    fn admit(&self, _req: &ServeRequest) -> anyhow::Result<Admission> {
+        anyhow::bail!(
+            "presenter `{}` admits no listener request: it does not implement `admit`",
+            self.name()
+        )
+    }
+    /// Answer one request to the presentation's HTTP listener
+    /// ([`PresenterDecl::listener`]) that [`admit`](Self::admit) admitted,
+    /// with the current material. Pure: the host writes the response.
+    ///
+    /// An answer must never carry anything that selects content (a project,
+    /// a region, an account to work in): those are the consumer's hashed
+    /// inputs, and a presentation reaches no hash (E7). The host cannot check
+    /// what an answer means, so the rule is the presenter's to keep: answer
+    /// what the protocol needs to hand over the material, and refuse
+    /// everything else (404).
+    fn serve(&self, _req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+        anyhow::bail!("presenter `{}` serves no listener", self.name())
     }
 }
 
@@ -1108,6 +1317,14 @@ pub fn credential_shim(name: &str, credential: &str) -> String {
     format!("{name}-{:012x}", h >> 16)
 }
 
+/// An RFC 9110 field name: one or more `tchar`.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 /// Check a presenter's declaration at registration (D20, E7), against every
 /// registered presenter's reservations, its own included.
 pub fn check_declaration(
@@ -1120,6 +1337,19 @@ pub fn check_declaration(
             "presenter `{component}` declares templated names, which only \
              `{TEMPLATE_PRESENTER}` may"
         );
+    }
+    if let Some(listener) = &decl.listener {
+        if decl.templated {
+            anyhow::bail!("presenter `{component}` is templated and declares a listener");
+        }
+        for name in &listener.headers {
+            if !is_header_name(name) {
+                anyhow::bail!(
+                    "presenter `{component}` declares the listener header {name:?}, which is not \
+                     an HTTP header name"
+                );
+            }
+        }
     }
     for name in &decl.env {
         if let EnvName::Indexed(prefix) = name
@@ -1608,6 +1838,29 @@ mod tests {
     }
 
     #[test]
+    fn a_listener_header_that_is_no_header_name_is_refused() {
+        let decl = |headers: &[&str]| PresenterDecl {
+            listener: Some(ListenerDecl {
+                headers: headers.iter().map(|h| (*h).to_string()).collect(),
+                ..ListenerDecl::default()
+            }),
+            ..PresenterDecl::default()
+        };
+        assert!(check_declaration("p.x", &decl(&["X-Flavor", "x_y"]), &res()).is_ok());
+        for bad in ["", "a b", "a:b", "é", "a\nb"] {
+            let e = err_text(check_declaration("p.x", &decl(&[bad]), &res()));
+            assert!(e.contains("not an HTTP header name"), "{bad:?}: {e}");
+        }
+        // The template presenter's names are its declarations': it serves
+        // nothing.
+        let templated = PresenterDecl {
+            templated: true,
+            ..decl(&[])
+        };
+        assert!(check_declaration(TEMPLATE_PRESENTER, &templated, &res()).is_err());
+    }
+
+    #[test]
     fn a_template_rendering_a_reserved_name_is_refused() {
         let decl = PresenterDecl {
             templated: true,
@@ -1876,6 +2129,7 @@ mod tests {
             dir: PathBuf::from("/nonexistent"),
             files: BTreeMap::new(),
             helper: None,
+            listener: None,
         };
         let e = err_text(guarded("t.panics", || Panics.present(&req)));
         assert!(e.contains("`t.panics` panicked"), "{e}");
@@ -2082,5 +2336,94 @@ mod tests {
             serde_json::from_str(&format!(r#"{{"id_token_providers":[{older}]}}"#))
                 .expect("decode the plugin declaration");
         assert_eq!(decl.id_token_providers, [p]);
+    }
+
+    /// A `?req` in a presenter's log line prints neither the listener's
+    /// secret nor a request body (which may carry it), only their lengths.
+    #[test]
+    fn listener_types_debug_without_the_secret_or_the_body() {
+        let secret = "s3cr3t-listener-value-0123456789abcdef";
+        let handle = ListenerHandle {
+            address: "127.0.0.1:1".to_string(),
+            secret: secret.to_string(),
+        };
+        let serve = ServeRequest {
+            method: "POST".to_string(),
+            path: "/token".to_string(),
+            query: None,
+            headers: BTreeMap::new(),
+            body: format!("refresh_token={secret}&body-marker").into_bytes(),
+            secret: secret.to_string(),
+            material: None,
+            material_error: None,
+            config: serde_json::Value::Null,
+        };
+        let present = PresentRequest {
+            credential: "//a:b".to_string(),
+            package: "a".to_string(),
+            material: Material::default(),
+            config: serde_json::Value::Null,
+            deferred: BTreeMap::new(),
+            dir: PathBuf::from("/d"),
+            files: BTreeMap::new(),
+            helper: None,
+            listener: Some(handle.clone()),
+        };
+        for printed in [
+            format!("{handle:?}"),
+            format!("{serve:?}"),
+            format!("{present:?}"),
+        ] {
+            assert!(!printed.contains(secret), "{printed}");
+            assert!(!printed.contains("body-marker"), "{printed}");
+            assert!(
+                printed.contains(&format!("<redacted, {} bytes>", secret.len())),
+                "{printed}"
+            );
+        }
+        assert!(format!("{serve:?}").contains("/token"));
+    }
+
+    /// A presenter that does not say what its listener admits admits
+    /// nothing: the default fails, so the host fetches no material for the
+    /// request. And the judgement's wire shape, which a cdylib's JSON
+    /// carries.
+    #[test]
+    fn admit_refuses_by_default_and_keeps_its_wire_shape() {
+        let req = ServeRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            query: None,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret: "s".to_string(),
+            material: None,
+            material_error: None,
+            config: serde_json::Value::Null,
+        };
+        let e = err_text(Panics.admit(&req));
+        assert!(
+            e.contains("presenter `panics` admits no listener request"),
+            "{e}"
+        );
+
+        assert_eq!(
+            serde_json::to_string(&Admission::Admit).expect("json"),
+            r#""admit""#
+        );
+        let refuse = Admission::Refuse(ServeResponse {
+            status: 401,
+            headers: vec![("a".to_string(), "b".to_string())],
+            body: b"no".to_vec(),
+        });
+        let json = serde_json::to_string(&refuse).expect("json");
+        assert_eq!(
+            json,
+            r#"{"refuse":{"status":401,"headers":[["a","b"]],"body":[110,111]}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Admission>(&json).expect("decode"),
+            refuse
+        );
     }
 }

@@ -85,3 +85,26 @@ fn needles_are_bounded_across_1000_refreshes() {
     assert_eq!(rs.scrub_count(&consumer), KEPT_MATERIALS);
     assert_eq!(log.needle_count(), KEPT_MATERIALS);
 }
+
+/// A presentation handed a listener scrubs its secret from the run's log
+/// beside the material; one under the floor is not handed to the driver.
+#[test]
+fn a_mount_redacts_its_listeners_secret() {
+    let handle = |secret: &str| hplugin::credential::ListenerHandle {
+        address: "127.0.0.1:1".to_string(),
+        secret: secret.to_string(),
+    };
+    let secret = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        mount_redact(&token("material-token"), Some(&handle(secret))),
+        ["material-token", secret]
+    );
+    assert_eq!(
+        mount_redact(&token("material-token"), None),
+        ["material-token"]
+    );
+    assert_eq!(
+        mount_redact(&token("material-token"), Some(&handle("short"))),
+        ["material-token"]
+    );
+}

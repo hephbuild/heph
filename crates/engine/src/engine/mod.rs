@@ -40,6 +40,7 @@ pub mod codegen_lock;
 pub mod credential;
 mod credential_claims;
 mod credential_env_key;
+pub(crate) mod credential_listener;
 pub mod credential_presenter;
 pub mod credential_refresh;
 pub(crate) mod credential_sandbox;
