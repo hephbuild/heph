@@ -43,6 +43,7 @@ import (
 	"github.com/golangci/golangci-lint/v2/pkg/goformat"
 	"github.com/golangci/golangci-lint/v2/pkg/goformatters"
 	"github.com/golangci/golangci-lint/v2/pkg/result/processors"
+	"golang.org/x/tools/imports"
 )
 
 // runFormat implements `heph-govet -format …`. args is os.Args[2:] (everything
@@ -220,6 +221,35 @@ func formatOnlyImports() {
 }
 
 func init() { formatOnlyImports() }
+
+// importsCheckSrc uses fmt without importing it: a live import fixer adds
+// `import "fmt"` (from x/tools' built-in std table, after asking the go
+// command for its environment), or fails when there is no go command. The
+// format-only hook leaves it byte for byte. Already gofmt-formatted.
+const importsCheckSrc = "package p\n\nfunc f() { fmt.Println() }\n"
+
+// checkFormatOnlyImports proves the hook took: the go:linkname above names
+// x/tools' fixer by its unexported name, and the linker accepts it whether or
+// not that symbol exists (a renamed fixImports would leave importsFixImports
+// a variable of heph-govet's own that nothing reads). So heph-govet runs one
+// goimports pass at startup, through the same imports.Process golangci-lint's
+// goimports and swaggo call, and refuses to run unless it changed nothing.
+// The path is in a directory that does not exist: a live fixer would read
+// the file's siblings from it.
+func checkFormatOnlyImports() error {
+	out, err := imports.Process("/heph-govet-imports-check/p.go", []byte(importsCheckSrc), nil)
+	if err == nil && string(out) == importsCheckSrc {
+		return nil
+	}
+	what := "it rewrote a file's imports"
+	if err != nil {
+		what = fmt.Sprintf("it ran and failed: %v", err)
+	}
+	return fmt.Errorf("goimports is not format-only in this build (spec E6): its import fixer is live, %s. "+
+		"format.go replaces golang.org/x/tools/internal/imports.fixImports through a go:linkname, which no "+
+		"longer reaches the fixer imports.Process calls in the golang.org/x/tools this binary links: "+
+		"re-review the linkname against that version, then rebuild heph-govet", what)
+}
 
 // formatSkip decides which files formatting leaves untouched: golangci-lint
 // v2's `formatters.exclusions`, through golangci-lint's own code (its `fmt`

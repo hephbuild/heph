@@ -218,6 +218,12 @@ func resetEnv(opts hephOptions) {
 }
 
 func main() {
+	// Every mode formats through goimports or reports its findings, and none
+	// may add, remove or name an import (E6): refuse to run if the hook that
+	// guarantees it did not take (format.go).
+	if err := checkFormatOnlyImports(); err != nil {
+		fatal(err.Error())
+	}
 	// Formatter subcommand: rewrites files, not go/analysis. Intercept before
 	// unitchecker (which would reject `-format`). See format.go.
 	if len(os.Args) > 1 && os.Args[1] == "-format" {
