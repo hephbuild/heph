@@ -2081,13 +2081,16 @@ impl Engine {
         // names is never persisted, and the key it is handed out under moves
         // with those values, so a credential acquired through it keys apart
         // on a machine whose next job brings another identity. Taken off
-        // here: nothing past this point (store, presenters) sees it.
+        // here: nothing past this point (store, presenters) sees it. What the
+        // key folds in is the digest keyed with this home's secret: the key is
+        // stored and printed, and a plain digest of a secret there would let
+        // a reader confirm a guess at it.
         let env_digest = material.env_digest.take();
         let key = match &env_digest {
             Some(digest) => crate::engine::credential_store::resolution_key(
                 &addr.format(),
                 &key,
-                std::slice::from_ref(digest),
+                &[self.keyed_env_digest(digest)],
             ),
             None => key,
         };
@@ -3633,6 +3636,16 @@ impl Engine {
                 );
             }));
         });
+    }
+
+    /// A source's env digest (D22), keyed with this home's secret: what a
+    /// resolution key folds in, so no key says anything about the values.
+    pub(crate) fn keyed_env_digest(&self, digest: &str) -> String {
+        use crate::engine::credential_env_key as k;
+        let key = self
+            .credential_env_key
+            .get_or_init(|| k::load_or_create(&self.home));
+        k::keyed_digest(key, digest)
     }
 
     /// The cross-process acquisition lock for one resolution key.

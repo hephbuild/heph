@@ -1369,6 +1369,19 @@ expanded request), so a credential acquired *through* it keys apart when the
 values change. An `http` or `socket` source that reads no variable keys on its
 declaration, which then is the request, and is persisted like any other.
 
+That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,
+`<home>/auth.key`: 32 random bytes at mode `0600`, created on the first acquire
+that needs it. The key reaches the disk entries of credentials acquired through
+the material and `heph auth explain`'s output; a plain hash of the values there
+would let anyone who reads it confirm a guess at a short token or a known
+account id. Keyed, it says nothing without the file. The file sits beside
+`<home>/auth/`, not in it, so `heph auth logout` does not re-key the home.
+Losing or corrupting it is harmless: a new one is written, the keys of
+credentials acquired through env-derived material move once, and their old
+entries are simply not read again (the material itself was never stored). A
+home where it cannot be written gets a key for that process alone, so those
+credentials are acquired again by every process rather than failing.
+
 A known gap: entries an older heph wrote for an `env` or `oidc` source whose
 credential declared a `ttl` are still on disk, and are served until that `ttl`
 runs out, because the disk tier is looked up before the source is asked

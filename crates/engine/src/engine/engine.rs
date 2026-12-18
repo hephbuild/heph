@@ -408,6 +408,10 @@ pub struct Engine {
     /// The credential store's sweep runs once per engine, at its first
     /// acquisition (`Engine::sweep_credential_store_once`).
     pub(crate) credential_store_swept: std::sync::Once,
+    /// The home's key for env-derived material's digest (D22), read or
+    /// created on the first acquire that needs it. See
+    /// `credential_env_key`.
+    pub(crate) credential_env_key: std::sync::OnceLock<[u8; 32]>,
 
     /// Deferred option values, keyed on the *producer's* `hashin`.
     ///
@@ -1141,6 +1145,7 @@ impl Engine {
             credential_cache: Default::default(),
             credential_lock,
             credential_store_swept: std::sync::Once::new(),
+            credential_env_key: std::sync::OnceLock::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),
             remote_caches,
             provider_builds: Default::default(),
