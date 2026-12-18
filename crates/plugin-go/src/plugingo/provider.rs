@@ -1650,6 +1650,16 @@ fn lint_units(pkg: &GoPackage, tests: bool) -> Vec<LintVariant> {
     .collect()
 }
 
+/// Whether a lint unit of these coordinates reads the standard library's
+/// facts (`@heph/go/std:_lint-facts`), and so whether that target exists:
+/// never under race, on any OS. A linux race build of std is cgo, and a cgo
+/// standard package does not type-check from its `GoFiles`; darwin's is not,
+/// but reading std facts there alone would make race lint find on macOS what
+/// it cannot on linux.
+fn reads_std_facts(factors: &Factors) -> bool {
+    !factors.race
+}
+
 /// Return true if the closest `test` state applying to `addr_pkg` disables tests
 /// via `test = False`. Like the other per-package knobs, a `test` state applies
 /// to its exact package by default and reaches descendants only when it carries
@@ -2368,14 +2378,14 @@ impl ProviderInner {
         }
 
         // The standard library's facts, one target per variant beside
-        // `install` (see `driver_lint_std_facts`). None under cgo: see
-        // [`Self::lint_facts_addr`].
+        // `install` (see `driver_lint_std_facts`). None under race: see
+        // [`reads_std_facts`].
         if crate::plugingo::driver_lint_std_facts::is_std_facts_addr(addr) {
             let (factors, _vref) =
                 variant::resolve(addr, &req.states, "", req.executor.as_ref(), true)
                     .await
                     .map_err(GetError::Other)?;
-            if crate::plugingo::factors::cgo_required(&factors.goos, factors.race) {
+            if !reads_std_facts(&factors) {
                 return Err(GetError::NotFound);
             }
             let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
@@ -2836,12 +2846,11 @@ impl ProviderInner {
                     )
                     .await
                     .map_err(GetError::Other)?;
-                let cgo_on = crate::plugingo::factors::cgo_required(&factors.goos, factors.race);
                 let facts_libs: Vec<(String, Addr)> = transitive
                     .libs
                     .iter()
                     .filter_map(|(ip, dep)| {
-                        self.lint_facts_addr(dep, cgo_on).map(|a| (ip.clone(), a))
+                        self.lint_facts_addr(dep, &factors).map(|a| (ip.clone(), a))
                     })
                     .collect();
                 let pkg_addrs = self
@@ -2934,11 +2943,10 @@ impl ProviderInner {
                 };
 
                 // One facts dep per direct lib (D12): see `lint_facts_addr`.
-                let cgo_on = crate::plugingo::factors::cgo_required(&factors.goos, factors.race);
                 let facts_libs: Vec<(String, Addr)> = libs
                     .iter()
                     .filter_map(|(ip, dep)| {
-                        self.lint_facts_addr(dep, cgo_on).map(|a| (ip.clone(), a))
+                        self.lint_facts_addr(dep, &factors).map(|a| (ip.clone(), a))
                     })
                     .collect();
 
@@ -4075,9 +4083,9 @@ impl ProviderInner {
     ///
     /// None for a first-party test lib in a config-less module (only an xtest
     /// of a test-only package imports one), and for a standard package under
-    /// cgo: a cgo standard package does not type-check from its `GoFiles`, so
-    /// the importer keeps the types-only stand-in for it.
-    fn lint_facts_addr(&self, dep: &Addr, cgo_on: bool) -> Option<Addr> {
+    /// race ([`reads_std_facts`]): the importer keeps the types-only stand-in
+    /// for it.
+    fn lint_facts_addr(&self, dep: &Addr, factors: &Factors) -> Option<Addr> {
         use crate::plugingo::driver_lint::LintVariant;
         use crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET;
         let with_name = |name: &str| {
@@ -4089,7 +4097,7 @@ impl ProviderInner {
         };
         let pkg = dep.package.as_str();
         if pkg.starts_with("@heph/go/std/") {
-            return (!cgo_on)
+            return reads_std_facts(factors)
                 .then(|| crate::plugingo::driver_lint_std_facts::std_facts_addr(dep.args.clone()));
         }
         let linted = is_firstparty_pkg(pkg)
@@ -6142,25 +6150,54 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "no config, no sources, no per-package deps (A15)"
         );
 
-        // Race: a std facts target exists only where race needs no cgo
-        // (darwin); elsewhere none, and the analyze unit wires none.
+        // Race: no std facts target, on any OS (whether race needs cgo
+        // differs: linux yes, darwin no), and the analyze unit wires none.
         let race_args = VariantRef::new("host", "").with_race(true).to_args();
-        let race_std = crate::plugingo::driver_lint_std_facts::std_facts_addr(race_args.clone());
-        let host_goos = crate::plugingo::toolchain::HostPlatform::current().goos;
-        let race_got = provider_get(&p, race_std).await;
-        if crate::plugingo::factors::cgo_required(host_goos, true) {
-            assert!(matches!(race_got, Err(GetError::NotFound)));
-            let race_analyze = provider_get(
-                &p,
-                Addr::new(PkgBuf::from("cmd"), "_lint-analyze".to_string(), race_args),
-            )
-            .await
-            .unwrap()
-            .target_spec;
-            assert!(std_facts_dep(&race_analyze).is_none());
-        } else {
-            let spec = race_got.unwrap().target_spec;
-            assert!(matches!(spec.config.get("race"), Some(Value::Bool(true))));
+        let race_analyze = provider_get(
+            &p,
+            Addr::new(PkgBuf::from("cmd"), "_lint-analyze".to_string(), race_args),
+        )
+        .await
+        .unwrap()
+        .target_spec;
+        assert!(std_facts_dep(&race_analyze).is_none());
+        let platform = |goos: &str, goarch: &str| {
+            Value::Map(HashMap::from([
+                ("goos".to_string(), Value::String(goos.to_string())),
+                ("goarch".to_string(), Value::String(goarch.to_string())),
+            ]))
+        };
+        let variants = State {
+            package: PkgBuf::from(""),
+            provider: "go".to_string(),
+            state: HashMap::from([(
+                "variants".to_string(),
+                Value::Map(HashMap::from([
+                    ("linux".to_string(), platform("linux", "amd64")),
+                    ("darwin".to_string(), platform("darwin", "arm64")),
+                ])),
+            )]),
+        };
+        for v in ["linux", "darwin"] {
+            for race in [false, true] {
+                let addr = crate::plugingo::driver_lint_std_facts::std_facts_addr(
+                    VariantRef::new(v, "").with_race(race).to_args(),
+                );
+                let req = GetRequest {
+                    states: vec![variants.clone()],
+                    ..make_get_req(addr, sandbox.path())
+                };
+                let got = p.get(req, &StdCancellationToken::new()).await;
+                if race {
+                    assert!(
+                        matches!(got, Err(GetError::NotFound)),
+                        "{v} race: no std facts target, got {:?}",
+                        got.map(|r| r.target_spec.config)
+                    );
+                } else {
+                    assert!(got.is_ok(), "{v}: the std facts target exists");
+                }
+            }
         }
     }
 
@@ -6230,38 +6267,52 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let lib =
             |pkg: &str, name: &str| Addr::new(PkgBuf::from(pkg), name.to_string(), args.clone());
         let name = |a: Option<Addr>| a.map(|a| a.name.clone());
+        let at = |goos: &str, goarch: &str, race: bool| Factors {
+            goos: goos.to_string(),
+            goarch: goarch.to_string(),
+            race,
+            ..Default::default()
+        };
+        let plain = at("linux", "amd64", false);
         let std = lib("@heph/go/std/fmt", "build_lib");
-        assert_eq!(
-            p.inner.lint_facts_addr(&std, false),
-            Some(Addr::new(
-                PkgBuf::from(crate::plugingo::target_std::STD_PKG),
-                "_lint-facts".to_string(),
-                std.args.clone()
-            )),
-            "every std package: the one std facts target, at the archive's args"
-        );
-        assert_eq!(
-            name(p.inner.lint_facts_addr(&std, true)),
-            None,
-            "no std facts under cgo"
-        );
+        for factors in [&plain, &at("darwin", "arm64", false)] {
+            assert_eq!(
+                p.inner.lint_facts_addr(&std, factors),
+                Some(Addr::new(
+                    PkgBuf::from(crate::plugingo::target_std::STD_PKG),
+                    "_lint-facts".to_string(),
+                    std.args.clone()
+                )),
+                "every std package: the one std facts target, at the archive's args ({})",
+                factors.goos
+            );
+        }
+        // Under race, none on any OS, though race needs cgo on linux only.
+        for race in [at("linux", "amd64", true), at("darwin", "arm64", true)] {
+            assert_eq!(
+                name(p.inner.lint_facts_addr(&std, &race)),
+                None,
+                "no std facts under race on {}",
+                race.goos
+            );
+        }
         let tp = lib(
             "@heph/go/thirdparty/github.com/pkg/errors@v0.9.1",
             "build_lib",
         );
         assert_eq!(
-            name(p.inner.lint_facts_addr(&tp, true)).as_deref(),
+            name(p.inner.lint_facts_addr(&tp, &at("linux", "amd64", true))).as_deref(),
             Some("_lint-facts")
         );
         let first = lib("lib", "build_lib");
         assert_eq!(
-            name(p.inner.lint_facts_addr(&first, false)).as_deref(),
+            name(p.inner.lint_facts_addr(&first, &plain)).as_deref(),
             Some("_lint-facts")
         );
         assert_eq!(
             name(
                 p.inner
-                    .lint_facts_addr(&lib("lib", "build_test_lib"), false)
+                    .lint_facts_addr(&lib("lib", "build_test_lib"), &plain)
             ),
             None
         );
@@ -6269,13 +6320,13 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         enable_golangci(sandbox.path());
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
         assert_eq!(
-            name(p.inner.lint_facts_addr(&first, false)).as_deref(),
+            name(p.inner.lint_facts_addr(&first, &plain)).as_deref(),
             Some("_lint-analyze")
         );
         assert_eq!(
             name(
                 p.inner
-                    .lint_facts_addr(&lib("lib", "build_test_lib"), false)
+                    .lint_facts_addr(&lib("lib", "build_test_lib"), &plain)
             )
             .as_deref(),
             Some("_lint-analyze-test")

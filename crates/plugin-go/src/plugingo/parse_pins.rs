@@ -302,10 +302,10 @@ async fn lint_std_facts() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "be14fe793df657bc",
+            "7da65d82dac49af0",
             15119662138548630288,
             14731874694752946588,
-            4410374971944678095
+            10815478826754342418
         )
     );
 }
