@@ -126,17 +126,30 @@ without the flag a refresh got the same token back, and a token fetched with 5
 minutes left lapsed while its target waited for a sandbox or cpu, failing the
 run with `credential //auth:gcp expired while //app:x waited to start`. With
 it every token heph fetches has 15 minutes or more left, and gcloud still
-refreshes once per hour-long token. With `tools = "//tools:gcloud"`:
+refreshes once per hour-long token.
+
+`config-helper` is a hidden command, which gcloud does not promise to keep.
+When it fails, or prints something that is not a token and an expiry that
+parses, the source runs its `fallback`, `gcloud auth print-access-token`,
+and takes the bare token it prints to live **5 minutes** from heph's fetch
+(a debug log line says why the fallback ran). The guess is deliberately
+short: `print-access-token` hands back gcloud's cached token, of any age,
+and gcloud refreshes it only in its last 5 minutes, so 5 minutes is the one
+life every token it returns is sure to have. Overstating it would present a
+token the server already refuses; understating it costs a `gcloud` call
+about every 2.5 minutes (the refresh ahead) while a run lasts. With `tools =
+"//tools:gcloud"`:
 
 ```python
 heph.auth.exec(
     ["gcloud", "config", "config-helper", "--format=json", "--min-expiry=15m"],
-    fields  = {"token": "credential.access_token"},
-    expires = "credential.token_expiry",
-    kind    = "bearer",
-    ttl     = "45m",
-    login   = [["gcloud", "auth", "login"]],
-    tools   = ["//tools:gcloud"],
+    fields   = {"token": "credential.access_token"},
+    expires  = "credential.token_expiry",
+    kind     = "bearer",
+    ttl      = "45m",
+    fallback = {"run": ["gcloud", "auth", "print-access-token"], "ttl": "5m"},
+    login    = [["gcloud", "auth", "login"]],
+    tools    = ["//tools:gcloud"],
 )
 ```
 

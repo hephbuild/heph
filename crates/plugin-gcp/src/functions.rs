@@ -41,6 +41,28 @@ pub const ACCESS_TOKEN_TTL: &str = "45m";
 /// takes at most `1h`; the flag is there since 205.0.0.
 const MIN_EXPIRY: &str = "--min-expiry=15m";
 
+/// What `access_token` runs when `config-helper` fails or prints something
+/// that does not read as a token and an expiry: `config-helper` is hidden
+/// (gcloud does not promise to keep it), and a gcloud that dropped or
+/// changed it should cost a guessed expiry, not a broken build.
+/// `print-access-token` is the documented command, and prints the bare
+/// token.
+const FALLBACK: [&str; 2] = ["auth", "print-access-token"];
+
+/// How long the fallback's token is taken to live, counted from heph's
+/// fetch. A gcloud access token lives an hour, but `print-access-token`
+/// hands back gcloud's cached one, of any age, and refreshes it only in its
+/// last 5 minutes: a fresh token has 60 minutes left, an old one as few as
+/// 5. Overstating its life is the failure that breaks a build (heph presents
+/// a token the server already refuses, and refreshes it too late), while
+/// understating it costs another `gcloud` call. 5 minutes is the one guess
+/// gcloud's own refresh rule makes true for every token it hands back. heph
+/// then refreshes ahead about 2.5 minutes in (a 60 s skew margin and a
+/// quarter of the life), and each refresh gets a new token once the cached
+/// one enters its last 5 minutes. A target waiting longer than that for a
+/// sandbox or cpu acquires again before it starts.
+pub const FALLBACK_TTL: &str = "5m";
+
 /// Where `gcloud config config-helper --format=json` puts the token and its
 /// end (an RFC 3339 timestamp): the keys client-go's gcp auth provider read.
 const TOKEN_PATH: &str = "credential.access_token";
@@ -215,7 +237,10 @@ fn access_token_def(plugin: &str) -> PluginFnDef {
          kind `bearer`, `token` read from `credential.access_token` and expiring at \
          `credential.token_expiry`. gcloud hands back a cached token, refreshed only once \
          it has less than 15 minutes left, so the reported expiry, not a fixed age, says \
-         when to ask again. `heph auth login` runs `<bin> auth login`, or `login` \
+         when to ask again. `config-helper` is hidden: when it fails or prints something \
+         that is not a token and an expiry, the source runs `<bin> auth print-access-token` \
+         instead and takes its token to live 5 minutes (gcloud hands back a cached token \
+         with at least that left). `heph auth login` runs `<bin> auth login`, or `login` \
          instead (one argv or a list of argvs, as `heph.auth.exec` takes it; `[]` declares \
          none; each argv[0] must name a file a tool provides). `env` sets variables for the \
          command and its login, as `heph.auth.exec`'s `env` does (`${workspace}` is the \
@@ -248,7 +273,8 @@ fn access_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     ])
     .field("token", TOKEN_PATH)
     .expires(EXPIRY_PATH)
-    .kind("bearer");
+    .kind("bearer")
+    .fallback(std::iter::once(bin.as_str()).chain(FALLBACK), FALLBACK_TTL);
     source = match login {
         None => source.login([bin.as_str(), "auth", "login"]),
         Some(argvs) => argvs.into_iter().fold(source, ExecSource::login),

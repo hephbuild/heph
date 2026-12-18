@@ -246,6 +246,20 @@ and setting it keeps the source's cached material. The in-sandbox refresh runs
 the same command under the same bound; `login`, which waits on a person, is not
 bounded by it.
 
+`exec`'s `fallback` (`{"run": [...], "fields": ..., "expires": ...,
+"ttl": ...}`) is a second command, run when `run` fails (exits non-zero,
+cannot start, times out) or prints something its `fields` and `expires`
+cannot read (not UTF-8, empty, not JSON, a field missing, an expiry that does
+not parse). It is not a fall-through: it is the same source, run with the
+source's `tools`, `env`, `runner`, `timeout` and `kind`, and it must yield
+what `run` yields (checked when the credential is). Its own field map (none
+reads stdout raw), expiry and `ttl` (the source's when unset) read its
+output. A cancel never runs it, and a debug log line names why it ran; when
+both fail, the error names both. It is part of the declaration, so of the
+resolution key. It exists for a vendor CLI whose best command is one the
+vendor does not promise to keep: `heph.gcp.access_token` falls back from
+gcloud's hidden `config-helper` to `print-access-token` (docs/plugins/gcp.md).
+
 ### `exec` with `tools`
 
 Without `tools`, an `exec` source runs whatever the host's `PATH` (or its

@@ -407,6 +407,87 @@ pub fn check_when(when: &When, detectors: &[CiDetector]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An `exec` source's `fallback`: the command it runs instead when its own
+/// `run` fails (exits non-zero, cannot start, times out) or prints something
+/// its `fields` and `expires` cannot read (not UTF-8, empty, not JSON, a
+/// field missing, an expiry that does not parse). It is the same source,
+/// not another link in the chain: it runs with the source's `tools`, `env`,
+/// `runner`, `timeout` and declared kind, and must yield what `run` yields.
+/// A cancel is never a reason to run it.
+///
+/// It exists for a vendor CLI whose best answer comes from a command the
+/// vendor does not promise to keep: the fallback is the plainer command,
+/// with a `ttl` that guesses the material's life. A chain never falls
+/// through on failure (a misconfigured identity must not quietly become
+/// another one); a fallback runs the same CLI, under the same login.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExecFallback {
+    pub run: Vec<String>,
+    /// As [`SourceKind::Exec`]'s; empty reads stdout raw.
+    pub fields: FieldMap,
+    pub expires: Option<String>,
+    /// How long its material lives when it reports no expiry; the source's
+    /// own `ttl` when unset.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_ttl_secs"
+    )]
+    pub ttl: Option<Duration>,
+}
+
+/// The keys an `exec` source's `fallback` dict takes.
+const FALLBACK_KEYS: [&str; 4] = ["run", "fields", "expires", "ttl"];
+
+/// An `exec` source's `fallback` ([`ExecFallback`]).
+fn parse_exec_fallback(v: &Value) -> anyhow::Result<ExecFallback> {
+    let Value::Map(m) = v else {
+        anyhow::bail!(
+            "an `exec` source's `fallback` must be a dict with `run` (and optionally `fields`, \
+             `expires`, `ttl`)"
+        );
+    };
+    let mut unknown: Vec<&str> = m
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !FALLBACK_KEYS.contains(k))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        anyhow::bail!(
+            "an `exec` source's `fallback` does not take {} — it accepts `run`, `fields`, \
+             `expires` and `ttl`, and runs with the source's own `tools`, `env`, `runner`, \
+             `timeout` and kind",
+            unknown
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let run = strings(
+        m.get("run")
+            .ok_or_else(|| anyhow::anyhow!("an `exec` source's `fallback` needs `run`"))?,
+        "fallback.run",
+    )?;
+    if run.is_empty() {
+        anyhow::bail!("an `exec` source's `fallback` needs a non-empty `run` argv");
+    }
+    let fields = m
+        .get("fields")
+        .map(|v| field_map(v, "fallback.fields"))
+        .transpose()?
+        .unwrap_or_default();
+    let expires = m.get("expires").map(Expires::parse).transpose()?;
+    let expires = Expires::path_only(expires, "exec")?;
+    let ttl = m.get("ttl").map(parse_source_ttl).transpose()?;
+    Ok(ExecFallback {
+        run,
+        fields,
+        expires,
+        ttl,
+    })
+}
+
 /// One way to obtain material.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum SourceKind {
@@ -500,6 +581,12 @@ pub enum SourceKind {
             serialize_with = "ser_ttl_secs"
         )]
         ttl: Option<Duration>,
+        /// A second command, run when `run` fails or prints something its
+        /// `fields` and `expires` cannot read. Part of the declaration, so of
+        /// the resolution key; left out of it when unset, so a source without
+        /// one keeps its key.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fallback: Option<ExecFallback>,
     },
     /// Host paths and variables exposed in place — `~/.aws`, `~/.config/gcloud`.
     /// Nothing is copied into the credential store.
@@ -1214,10 +1301,12 @@ impl SourceDecl {
                         "timeout",
                         "yields",
                         "ttl",
+                        "fallback",
                     ],
                     "exec",
                 )?;
                 let expires = Expires::path_only(expires, "exec")?;
+                let fallback = m.get("fallback").map(parse_exec_fallback).transpose()?;
                 SourceKind::Exec {
                     run,
                     fields,
@@ -1232,6 +1321,7 @@ impl SourceDecl {
                     timeout,
                     yields,
                     ttl,
+                    fallback,
                 }
             }
             InlineKind::Passthrough => {
@@ -2563,6 +2653,7 @@ mod tests {
                 timeout: EXEC_DEFAULT_TIMEOUT,
                 yields: None,
                 ttl: None,
+                fallback: None,
             },
             SourceKind::Passthrough {
                 paths: BTreeMap::from([("c".to_string(), "~/.aws".to_string())]),
@@ -2609,6 +2700,7 @@ mod tests {
                 timeout: EXEC_DEFAULT_TIMEOUT,
                 yields: None,
                 ttl: None,
+                fallback: None,
             },
             when: None,
             credentials: vec![],
@@ -2649,6 +2741,7 @@ mod tests {
                 timeout: EXEC_DEFAULT_TIMEOUT,
                 yields: None,
                 ttl: None,
+                fallback: None,
             },
             when: None,
             credentials: vec![],

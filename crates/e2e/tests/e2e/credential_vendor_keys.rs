@@ -442,6 +442,13 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                     ("kind", s("bearer")),
                     ("ttl", s("45m")),
                     (
+                        "fallback",
+                        map(&[
+                            ("run", list(&["gcloud", "auth", "print-access-token"])),
+                            ("ttl", s("5m")),
+                        ]),
+                    ),
+                    (
                         "login",
                         Value::List(vec![list(&["gcloud", "auth", "login"])]),
                     ),
@@ -477,6 +484,13 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                     ("expires", s("credential.token_expiry")),
                     ("kind", s("bearer")),
                     ("ttl", s("45m")),
+                    (
+                        "fallback",
+                        map(&[
+                            ("run", list(&["gcloud", "auth", "print-access-token"])),
+                            ("ttl", s("5m")),
+                        ]),
+                    ),
                     (
                         "login",
                         Value::List(vec![list(&["gcloud", "auth", "login", "--no-browser"])]),
@@ -534,10 +548,13 @@ fn gcp_token_env_keys_as_the_hand_written_template() {
 }
 
 // Captured when `heph.gcp.token_env` was added (stage 4, U6), with
-// `heph.gcp.access_token`'s `--min-expiry=15m`.
+// `heph.gcp.access_token`'s `--min-expiry=15m`. Moved once, on purpose,
+// when `heph.gcp.access_token` gained its `print-access-token` fallback,
+// part of the declaration. Was 2c376af1dd5b8b60; unreleased, so nobody
+// re-acquires anything they had.
 const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
-    ("gcp_token_env", "2c376af1dd5b8b60"),
-    ("gcp_token_env_by_hand", "2c376af1dd5b8b60"),
+    ("gcp_token_env", "3f4ac346d667dc87"),
+    ("gcp_token_env_by_hand", "3f4ac346d667dc87"),
 ];
 
 // Captured at 432ef87b4, before the presenter seam: the vendor row of the
