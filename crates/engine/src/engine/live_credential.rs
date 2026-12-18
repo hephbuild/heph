@@ -63,6 +63,10 @@ pub(crate) struct Held {
     pub(crate) client: Arc<ClientMaterial>,
     pub(crate) expires_at: Option<u64>,
     pub(crate) acquired_at: SystemTime,
+    /// The resolution key it was acquired under: the store entry, refresh
+    /// in flight and failure memory a lapse shares with every other holder
+    /// of the credential (R-I7, R-I13).
+    pub(crate) key: String,
 }
 
 impl Held {
@@ -71,6 +75,7 @@ impl Held {
             client: Arc::new(client),
             expires_at: acquired.material.expires_at,
             acquired_at: acquired.acquired_at,
+            key: acquired.key.clone(),
         }
     }
 
@@ -167,6 +172,14 @@ impl Refresher {
 
     fn source(&self) -> Option<&SourceDecl> {
         self.def.sources.get(self.source_index)
+    }
+
+    /// Whether a refresh re-runs the source with no engine call at all: no
+    /// target, no runner, no credentials of its own. The only refresh a
+    /// remote-cache operation joins, since it may run while a frame holds
+    /// its lock (D11, D29).
+    pub(crate) fn runs_without_engine(&self) -> bool {
+        self.path() == Ok(RefreshPath::Simple)
     }
 
     /// How the chosen source refreshes, or why it cannot.
@@ -270,9 +283,9 @@ pub(crate) struct Remembered {
     /// The root request it failed in, when known: a refresh under a lock
     /// belongs to none.
     pub(crate) request: Option<String>,
-    /// The material store as it stood after the failure: for a cache
-    /// credential the store root's stamp, for a live one its entry's own
-    /// (R-I7).
+    /// The material store as it stood after the failure: for a cache's
+    /// failed first fetch, which has no entry of its own, the store root's
+    /// stamp; for a refresh, whoever made it, its entry's own (R-I7).
     pub(crate) store: Option<SystemTime>,
 }
 
@@ -527,10 +540,14 @@ enum Joined {
 }
 
 impl CellLive {
-    /// The cell's refresher, installed from `make` by the first live holder.
-    /// A holder whose source differs from it (another key's material in the
-    /// cell) keeps its own.
-    fn refresher(&self, make: impl FnOnce() -> Refresher, source_index: usize) -> Arc<Refresher> {
+    /// The cell's refresher, installed from `make` by the first holder: a
+    /// run, or a remote cache's first fetch. A holder whose source differs
+    /// from it (another key's material in the cell) keeps its own.
+    pub(crate) fn refresher(
+        &self,
+        make: impl FnOnce() -> Refresher,
+        source_index: usize,
+    ) -> Arc<Refresher> {
         let mut st = self.state.lock();
         match &st.refresher {
             Some(r) if r.source_index == source_index => Arc::clone(r),
@@ -561,6 +578,25 @@ impl CellLive {
             return None;
         }
         st.failures.get(i)
+    }
+
+    /// Whether a failure is remembered for `key` (R-I7): one recorded since
+    /// the memory was noted here, or one whose entry in `store` has not moved
+    /// since. Stats that entry only when a failure for `key` is remembered at
+    /// all. What re-arms a remote cache a failed refresh disabled: that
+    /// key's own entry moving, or another holder's refresh succeeding, never
+    /// an unrelated credential's write.
+    pub(crate) fn remembers(&self, key: &str, store: &CredentialStore) -> bool {
+        let seen = {
+            let st = self.state.lock();
+            if !st.failures.iter().any(|f| f.key == key) {
+                return false;
+            }
+            Seen(st.recorded)
+        };
+        // Read after `seen`, outside the lock (see `Seen`).
+        let stamp = store.entry_stamp(key);
+        Self::remembered_in(&mut self.state.lock(), key, seen, stamp).is_some()
     }
 
     /// The failure remembered for `key` against `stamp`, as a reader that
@@ -971,13 +1007,17 @@ impl LiveCredential {
         {
             return outcome;
         }
-        let seen = self.cell.live.seen();
-        let stamp = entry_stamp(&self.store, &self.key).await;
         let baseline = self.held.lock().material.expires_at;
-        let shared = match self
-            .cell
-            .live
-            .join(&self.key, seen, stamp, || self.start(baseline))
+        let shared = match join_refresh(
+            &self.cell,
+            &self.refresher,
+            &self.store,
+            &self.clock,
+            &self.key,
+            &self.addr,
+            baseline,
+        )
+        .await
         {
             Joined::Remembered(message) => {
                 return Outcome::Failed {
@@ -995,30 +1035,6 @@ impl LiveCredential {
             Fetched::Busy => Outcome::Busy,
             Fetched::Cannot(c) => Outcome::CannotRefresh(c),
         }
-    }
-
-    /// The cell's refresh: owns nothing of this run, so a run that stops
-    /// waiting does not stop another's wait (R-I12).
-    fn start(&self, baseline: Option<u64>) -> RefreshFuture {
-        let cell = Arc::clone(&self.cell);
-        let refresher = Arc::clone(&self.refresher);
-        let store = Arc::clone(&self.store);
-        let clock = self.clock.clone();
-        let key = self.key.clone();
-        let addr = self.addr.clone();
-        async move {
-            let fetched = fetch(&cell, &refresher, &store, &clock, &key, &addr, baseline).await;
-            // The stamp a failure is remembered against; read only for one.
-            let stamp = match &fetched {
-                Fetched::Failed { reason, .. } if reason.remembered() => {
-                    entry_stamp(&store, &key).await
-                }
-                _ => None,
-            };
-            cell.live.finish(&key, &fetched, stamp);
-            fetched
-        }
-        .boxed()
     }
 
     async fn adopted(&self, a: Acquired) -> Outcome {
@@ -1088,6 +1104,114 @@ impl LiveCredential {
                  material usable now"
             ),
         })
+    }
+}
+
+/// The failure `cell` remembers for `key`, else the refresh in flight for
+/// holders under `key`, else a new one through `refresher`: every holder of
+/// the credential, a run's task, a helper or a remote cache, takes this one
+/// path, so they share one source run and one failure memory (R-I7, R-I13).
+async fn join_refresh(
+    cell: &Arc<CredentialCell>,
+    refresher: &Arc<Refresher>,
+    store: &Arc<CredentialStore>,
+    clock: &Clock,
+    key: &str,
+    addr: &Addr,
+    baseline: Option<u64>,
+) -> Joined {
+    let seen = cell.live.seen();
+    let stamp = entry_stamp(store, key).await;
+    cell.live.join(key, seen, stamp, || {
+        start_refresh(
+            Arc::clone(cell),
+            Arc::clone(refresher),
+            Arc::clone(store),
+            clock.clone(),
+            key.to_string(),
+            addr.clone(),
+            baseline,
+        )
+    })
+}
+
+/// The cell's refresh: owns nothing of the holder that started it, so a
+/// holder that stops waiting does not stop another's wait (R-I12).
+fn start_refresh(
+    cell: Arc<CredentialCell>,
+    refresher: Arc<Refresher>,
+    store: Arc<CredentialStore>,
+    clock: Clock,
+    key: String,
+    addr: Addr,
+    baseline: Option<u64>,
+) -> RefreshFuture {
+    async move {
+        let fetched = fetch(&cell, &refresher, &store, &clock, &key, &addr, baseline).await;
+        // The stamp a failure is remembered against; read only for one.
+        let stamp = match &fetched {
+            Fetched::Failed { reason, .. } if reason.remembered() => {
+                entry_stamp(&store, &key).await
+            }
+            _ => None,
+        };
+        cell.live.finish(&key, &fetched, stamp);
+        fetched
+    }
+    .boxed()
+}
+
+/// What the shared refresh came to, for a holder outside a run: a remote
+/// cache whose material lapsed.
+#[derive(Debug)]
+pub(crate) enum SharedRefresh {
+    /// New material, published in the cell.
+    Acquired(Acquired),
+    /// The refresh failed, or a failure is remembered for the key and no
+    /// source ran. `remembered`: the cell holds it until the key's entry
+    /// moves (R-I7); a failure that is not the source's answer (a stop, a
+    /// bound) is not, and the next lapse tries again.
+    Failed {
+        message: String,
+        remembered: bool,
+    },
+    /// Another process held the credential lock past its bound (R-I6).
+    Busy,
+    CannotRefresh(CannotRefresh),
+}
+
+/// Refresh `addr`'s material under `key`, expiring at `baseline`, through
+/// the cell's single flight (see [`join_refresh`]). Dropping the future
+/// stops waiting; the source's run stops only when nothing else waits on it
+/// (R-I1).
+pub(crate) async fn refresh_shared(
+    cell: &Arc<CredentialCell>,
+    refresher: &Arc<Refresher>,
+    store: &Arc<CredentialStore>,
+    clock: &Clock,
+    key: &str,
+    addr: &Addr,
+    baseline: Option<u64>,
+) -> SharedRefresh {
+    let shared = match join_refresh(cell, refresher, store, clock, key, addr, baseline).await {
+        Joined::Remembered(message) => {
+            return SharedRefresh::Failed {
+                message,
+                remembered: true,
+            };
+        }
+        Joined::Flight(shared) => shared,
+    };
+    match shared.await {
+        Fetched::Acquired(a) => SharedRefresh::Acquired(a),
+        Fetched::Failed {
+            reason, message, ..
+        } => SharedRefresh::Failed {
+            message,
+            remembered: reason.remembered(),
+        },
+        Fetched::Busy => SharedRefresh::Busy,
+        Fetched::Cannot(c) => SharedRefresh::CannotRefresh(c),
     }
 }
 

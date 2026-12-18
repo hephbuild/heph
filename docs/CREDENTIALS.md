@@ -1588,8 +1588,10 @@ finds it lapsed refreshes it: the source the first fetch chose runs again, in
 the fetch sandbox this process kept for its tools, under the credential lock,
 and the new material goes to the store. The refresh resolves nothing: no
 BUILD evaluation, no tool build, no other target's lock, because it can run
-while a target holds its write lock. One refresh runs at a time; an
-operation that finds one running waits for it and takes its material.
+while a target holds its write lock. It is the same refresh a running
+target's task and its credential helper make: one refresh of a credential
+runs at a time across all of them, and a cache operation, a helper call or a
+task that finds one running waits for it and takes its material.
 
 **When it cannot refresh, the operation skips the cache.** The cache sits out
 that one operation (a lookup finds nothing, an upload is dropped) and the
@@ -1609,10 +1611,16 @@ a cycle or could not be resolved).
 
 **A failure is remembered.** A refresh that fails disables the cache like a
 failed fetch, with the same single warning, and the source does not run again
-for each operation that finds the material lapsed. In a process that serves
-several requests, the failure outlives the request: the credential is fetched
-again only once the material store has changed, which is what `heph auth
-login` does, and never in the request whose first fetch failed.
+for each operation that finds the material lapsed. The failure is the
+credential's, not the cache's: a refresh that failed for a target's task or
+helper is the cache's answer too, and the cache's is theirs, with no source
+run. In a process that serves several requests, the failure outlives the
+request. After a failed refresh the credential is fetched again only once
+its own store entry has changed (`heph auth login`, or another process's
+refresh) or another holder's refresh of it succeeded; another credential's
+entry changing does not count. After a failed first fetch, which wrote no
+entry to watch, it is fetched again only once the material store has
+changed, and never in the request whose first fetch failed.
 
 **How a turned-off cache is reported.** Each turn-off is one typed
 `RemoteCacheDisabled` event on the run's event stream (sessions, hooks):
