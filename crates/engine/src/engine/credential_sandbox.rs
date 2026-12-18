@@ -49,11 +49,13 @@ pub(crate) fn fetch_root(home: &Path) -> PathBuf {
 /// Layout: `tools/` is the link root every tool is staged into, `lists/<i>` the
 /// per-file list of the `i`th tool, and `bin/` one symlink per basename the
 /// tools provide, the first in tools order winning a clash, as for a target's
-/// tools.
+/// tools; `ws/` the command's working directory, where whatever it writes
+/// stays owner-only until the sandbox goes.
 #[derive(Debug)]
 pub(crate) struct KeptSandbox {
     dir: PathBuf,
     bin: PathBuf,
+    ws: PathBuf,
     /// Canonical directories a program may resolve into: `tools/` itself (an
     /// artifact with no content hash is unpacked there, unshared) and each held
     /// stage entry.
@@ -82,6 +84,11 @@ impl KeptSandbox {
     #[cfg(test)]
     pub(crate) fn tools(&self) -> &[String] {
         &self.tools
+    }
+
+    /// `<dir>/ws`, the command's working directory.
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.ws
     }
 
     /// The program to spawn for `run[0]` (or a login's `argv[0]`). See
@@ -179,6 +186,7 @@ pub(crate) async fn prepare(
     // From here every early return drops `sb`, which removes the directory.
     let mut sb = KeptSandbox {
         bin: dir.join("bin"),
+        ws: dir.join("ws"),
         dir,
         roots: Vec::new(),
         tools: tools.iter().map(|t| t.addr.clone()).collect(),
@@ -186,7 +194,7 @@ pub(crate) async fn prepare(
     };
     let tools_dir = sb.dir.join("tools");
     let lists_dir = sb.dir.join("lists");
-    for d in [&tools_dir, &lists_dir, &sb.bin] {
+    for d in [&tools_dir, &lists_dir, &sb.bin, &sb.ws] {
         std::fs::create_dir(d).with_context(|| format!("creating {}", d.display()))?;
     }
     let stage_root = home.join("stage");

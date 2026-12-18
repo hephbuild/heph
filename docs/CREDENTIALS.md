@@ -320,6 +320,14 @@ heph.auth.exec(["aws", "configure", "export-credentials", "--format", "process"]
   of the same name is never run.
 - **`PATH` is the tools' `bin/` first**, then the acquire allowlist's `PATH`,
   so whatever the CLI itself spawns finds its siblings first.
+- **The command runs in the kept sandbox**, in its `ws/` directory, not in
+  the workspace root: a file it writes stays owner-only and goes with the
+  sandbox. A workspace file is named by an absolute path or by
+  `${workspace}`, which the arguments after `run[0]` take as `env` values do
+  (`run = ["aws", "--config", "${workspace}/tools/aws/config"]`; `$$` is a
+  literal `$`, and no other token is accepted). `run[0]` stays literal. A
+  rendered `run` is keyed rendered, as `env` is. A source without `tools`
+  runs in the workspace root and passes `run` as written.
 - **The sandbox is kept** for the engine's life, at
   `<home>/auth/fetch/<pid>/<credential>-<n>` (owner-only), holding the stage
   entries it links: a refresh from inside a run (the helper callback) runs

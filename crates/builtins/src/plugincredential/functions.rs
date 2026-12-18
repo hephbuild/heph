@@ -375,7 +375,10 @@ pub fn definitions() -> Vec<PluginFnDef> {
              targets instead: the probe resolves their definitions and builds nothing, \
              the first fetch builds and stages them into a sandbox kept for the run, \
              and `run[0]` and each `login` argv[0] must name a file a tool provides — \
-             a host binary of the same name is never run. `tools` and `runner` are \
+             a host binary of the same name is never run. With `tools` the command \
+             runs in its kept sandbox, not the workspace root: name a workspace file \
+             with `${workspace}` (in `run` after `run[0]`, or in `env`) or an absolute \
+             path. `tools` and `runner` are \
              exclusive. Stdout is JSON \
              and `fields` maps material field → JSON key (keys may be dotted paths), \
              or → `heph.auth.literal(\"…\")`, a fixed value; with literals only, \

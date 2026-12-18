@@ -192,6 +192,8 @@ struct ExecConfig {
     expires: Option<String>,
     runner: Option<String>,
     #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
     timeout_ms: u64,
 }
@@ -228,9 +230,10 @@ impl CredentialSource for Exec {
         let cfg: ExecConfig = self::config("exec", config)?;
         let program = cfg.run.first().cloned().unwrap_or_default();
         let env = super::source::render_exec_env(&cfg.env, ctx.root())?;
+        let argv = super::source::render_exec_run(&cfg.run, &cfg.tools, ctx.root())?;
         let out = ctx
             .run_command(CommandRequest {
-                argv: cfg.run.clone(),
+                argv,
                 env,
                 runner: cfg.runner.clone(),
                 timeout: Duration::from_millis(cfg.timeout_ms),

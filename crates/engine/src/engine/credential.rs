@@ -2391,6 +2391,12 @@ impl Engine {
         // first on PATH. The sandbox is the one the first fetch kept; this
         // never prepares one, so a refresh under a target's lock resolves and
         // builds nothing (D29). It is held until the command exits.
+        //
+        // With tools the command also runs *in* the kept sandbox, in its
+        // `ws/`: whatever it writes is owner-only and goes when the engine
+        // exits, never into the checkout. A workspace file is named
+        // `${workspace}/…` (rendered by the source) or by an absolute path.
+        // Without tools it runs in the workspace root, as it always has.
         let sandbox = if has_tools(source) {
             let key = source_config_key(source, &self.cfg.root)?;
             let sb = self
@@ -2412,11 +2418,14 @@ impl Engine {
             (None, None) => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
             (None, Some(_)) => PathBuf::from(program),
         };
+        let cwd = sandbox
+            .as_ref()
+            .map_or_else(|| self.cfg.root.clone(), |sb| sb.cwd().to_path_buf());
         let spec = hproc::proc_exec::Spec {
             program: program_path,
             args: args.iter().map(std::ffi::OsString::from).collect(),
             env,
-            cwd: self.cfg.root.clone(),
+            cwd,
             stdin: hproc::proc_exec::StdioSpec::Null,
             stdout: hproc::proc_exec::StdioSpec::Piped,
             stderr: hproc::proc_exec::StdioSpec::Piped,
@@ -3141,13 +3150,19 @@ fn set_tools_path(
 /// whose commands read two different `AWS_CONFIG_FILE`s must not share
 /// material. A source with no `env` keeps the bare declaration as its key, so
 /// its cached material outlives the field's introduction. What the command
-/// reads from those files is not keyed, as `~/.aws/config` never was.
+/// reads from those files is not keyed, as `~/.aws/config` never was. A
+/// tools source's `run` is keyed rendered too, for the same reason, when
+/// rendering changes it.
 fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String> {
     let mut key = serde_json::to_string(source).context("serialize the source declaration")?;
     let env = source_env(source, root)?;
     if !env.is_empty() {
         key.push('\n');
         key.push_str(&serde_json::to_string(&env).context("serialize the source's `env`")?);
+    }
+    if let Some(run) = source.rendered_run(root)? {
+        key.push('\n');
+        key.push_str(&serde_json::to_string(&run).context("serialize the source's `run`")?);
     }
     Ok(key)
 }

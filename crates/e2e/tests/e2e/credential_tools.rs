@@ -62,6 +62,22 @@ fn write_tool(ws: &Workspace, slow: bool) -> Counters {
     Counters { built, ran }
 }
 
+/// `//<name>:<name>`, a bash target whose one output is the file `name`, an
+/// executable shell script with `body` after its shebang. `extra` is spliced
+/// into the target's arguments.
+fn write_script_tool(ws: &Workspace, name: &str, body: &str, extra: &str) {
+    ws.write_file(&format!("{name}/{name}.sh"), &format!("#!/bin/sh\n{body}"));
+    ws.write_build_file(
+        name,
+        &format!(
+            r#"target(name = "{name}", driver = "bash", out = "{name}", {extra}
+       deps = {{"s": "//@heph/fs:file@f={name}/{name}.sh"}},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")
+"#
+        ),
+    );
+}
+
 /// `//auth:t`, sourced from `sources`, presenting `T`; and `//app:a`, an
 /// uncached consumer printing it.
 fn write_credential(ws: &Workspace, sources: &str, extra: &str) {
@@ -551,5 +567,37 @@ async fn changing_the_credentials_tool_leaves_the_consumers_def_hash_and_hashin_
         hashin(&engine, "//app:a").await?,
     );
     assert_eq!(before, after);
+    Ok(())
+}
+
+/// B2: a tools source's command runs in its kept sandbox's `ws/`, not in the
+/// checkout: a file it writes lands there, and `${workspace}` in a `run`
+/// argument names the workspace root.
+#[tokio::test]
+async fn a_tools_command_runs_in_its_kept_sandbox_and_reaches_the_workspace_by_token()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_script_tool(
+        &ws,
+        "cwdcli",
+        "echo scratch > written.txt\nread -r conf < \"$1\"\nprintf '{\"t\":\"%s|%s\"}' \"$(pwd -P)\" \"$conf\"\n",
+        "",
+    );
+    ws.write_file("conf.txt", "from-workspace\n");
+    write_credential(
+        &ws,
+        r#"heph.auth.exec(["cwdcli", "${workspace}/conf.txt"], fields = {"t": "t"}, tools = ["//cwdcli:cwdcli"])"#,
+        "",
+    );
+    let got = run_on(&ws.engine, "//app:a").await?;
+    let kept = kept_sandboxes(&ws.engine.home);
+    assert_eq!(kept.len(), 1, "one kept sandbox: {kept:?}");
+    let cwd = kept[0].join("ws").canonicalize()?;
+    assert_eq!(got, format!("{}|from-workspace", cwd.display()));
+    assert!(cwd.join("written.txt").is_file(), "written in the sandbox");
+    assert!(
+        !ws.dir.path().join("written.txt").exists(),
+        "nothing written into the checkout"
+    );
     Ok(())
 }
