@@ -977,4 +977,128 @@ mod tests {
         assert_eq!(basename("/a/b/c.go"), "c.go");
         assert_eq!(basename("c.go"), "c.go");
     }
+
+    /// A staged input of dep group `group` whose list file names `file`.
+    fn staged_one(
+        dir: &std::path::Path,
+        group: &str,
+        file: &std::path::Path,
+    ) -> hdriver_support::driver_managed::ManagedRunInput {
+        let origin = crate::plugingo::deps::dep_origin(group, 0);
+        let list = dir.join(format!("{}.list", origin.replace('|', "_")));
+        std::fs::write(&list, format!("{}\n", file.display())).expect("write list");
+        hdriver_support::driver_managed::ManagedRunInput {
+            input: hplugin::driver::RunInput {
+                artifact: hplugin::driver::inputartifact::InputArtifact {
+                    r#type: hplugin::driver::inputartifact::Type::Dep,
+                    origin_id: origin.clone(),
+                    // Never read: the lookup goes through the list file.
+                    content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
+                },
+                origin_id: origin,
+                source_addr: hmodel::htaddr::parse_addr("//dep:x").expect("addr"),
+                filters: vec![],
+                annotations: Default::default(),
+            },
+            list_path: Some(list),
+            unpack_root: std::path::PathBuf::new(),
+        }
+    }
+
+    /// `driver`'s run of `def` against a fake heph-govet that records its
+    /// argv, one per line, and exits 0.
+    async fn run_argv(driver: GoFormatDriver, def: &TargetDef) -> Vec<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("ws").join("mylib");
+        std::fs::create_dir_all(&pkg).expect("mkdir pkg");
+        let argv = dir.path().join("argv.txt");
+        let bin = dir.path().join("heph-govet");
+        // Shell builtins only: the tool runs with no PATH.
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\n",
+                argv.display()
+            ),
+        )
+        .expect("write fake");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let src = pkg.join("a.go");
+        std::fs::write(&src, "package mylib\n").expect("write source");
+
+        let id = "t".to_string();
+        let req = ManagedRunRequest {
+            request: hplugin::driver::RunRequest::new(&id, def, dir.path()),
+            sandbox_dir: dir.path().to_path_buf(),
+            sandbox_ws_dir: dir.path().join("ws"),
+            sandbox_pkg_dir: pkg,
+            inputs: vec![
+                staged_one(dir.path(), GOVET_TOOL_GROUP, &bin),
+                staged_one(dir.path(), "", &src),
+            ],
+        };
+        let ct = hcore::hasync::StdCancellationToken::new();
+        driver.run(req, &ct).await.expect("run");
+        std::fs::read_to_string(&argv)
+            .expect("argv.txt")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// D19: run() hands heph-govet the def's module path (gci's
+    /// `localmodule`) and `run.go` (gofumpt's language version), and passes
+    /// neither flag when the def has no value for it.
+    #[tokio::test]
+    async fn run_passes_the_module_and_run_go_to_heph_govet() {
+        let g = govet();
+        let fix = parse_fix(build_format_spec(params(&g, None))).await;
+        let argv = run_argv(GoFormatDriver::fix(), &fix).await;
+        assert_eq!(
+            argv[..3],
+            [
+                "-format",
+                "-heph-module=example.com/m",
+                "-heph-run-go=go1.24"
+            ],
+            "{argv:?}"
+        );
+        assert!(argv[3].starts_with('@'), "the file list: {argv:?}");
+        assert_eq!(argv.len(), 4, "{argv:?}");
+
+        let ct = hcore::hasync::StdCancellationToken::new();
+        let check = GoFormatDriver::check()
+            .parse(
+                ParseRequest {
+                    request_id: "t".to_string(),
+                    target_spec: Arc::new(build_format_check_spec(params(&g, None))),
+                },
+                &ct,
+            )
+            .await
+            .expect("parse")
+            .target_def;
+        let argv = run_argv(GoFormatDriver::check(), &check).await;
+        assert_eq!(
+            argv[..4],
+            [
+                "-format",
+                "-check",
+                "-heph-module=example.com/m",
+                "-heph-run-go=go1.24"
+            ],
+            "{argv:?}"
+        );
+
+        let mut bare = params(&g, None);
+        bare.module_path = "";
+        bare.run_go = "";
+        let bare = parse_fix(build_format_spec(bare)).await;
+        let argv = run_argv(GoFormatDriver::fix(), &bare).await;
+        assert!(
+            !argv.iter().any(|a| a.starts_with("-heph-")),
+            "no value, no flag: {argv:?}"
+        );
+    }
 }
