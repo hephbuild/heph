@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/tools/go/analysis"
+
 	"github.com/golangci/golangci-lint/v2/pkg/result"
 )
 
@@ -145,6 +147,50 @@ func TestUnknownSettingsKeyIsGolangcis(t *testing.T) {
 			})
 			if r.code != 2 || !strings.Contains(r.stderr, "linter govet: "+c.want) {
 				t.Fatalf("exit %d; want 2 with %q\nstderr:\n%s", r.code, c.want, r.stderr)
+			}
+		})
+	}
+}
+
+// listFlag is a comma-separated flag, as printf's `funcs` is.
+type listFlag []string
+
+func (l *listFlag) String() string { return strings.Join(*l, "|") }
+func (l *listFlag) Set(s string) error {
+	*l = append(*l, strings.Split(s, ",")...)
+	return nil
+}
+
+// A4: a setting reaches its analyzer's flag through configureLinter and
+// valueToString, in each shape a YAML value decodes to: bool, int, string, a
+// list (viper's []any) and a []string. The flag's value is what golangci-lint's
+// configure sets.
+func TestSettingsSetAnalyzerFlags(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"bool", true, "true"},
+		{"int", 7, "7"},
+		{"string", "strict", "strict"},
+		{"list", []any{"a.F", "b.G", 3}, "a.F|b.G|3"},
+		{"strings", []string{"a.F", "b.G"}, "a.F|b.G"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := &analysis.Analyzer{Name: "stand", Doc: "stand-in", Run: func(*analysis.Pass) (any, error) { return nil, nil }}
+			a.Flags.Bool("bool", false, "")
+			a.Flags.Int("int", 0, "")
+			a.Flags.String("string", "", "")
+			a.Flags.Var(&listFlag{}, "list", "")
+			a.Flags.Var(&listFlag{}, "strings", "")
+			l := &lintLinter{name: "stand", analyzers: []*analysis.Analyzer{a},
+				cfg: map[string]map[string]any{"stand": {c.name: c.value}}}
+			if err := configureLinter(l); err != nil {
+				t.Fatal(err)
+			}
+			if got := a.Flags.Lookup(c.name).Value.String(); got != c.want {
+				t.Errorf("flag %s = %q, want %q", c.name, got, c.want)
 			}
 		})
 	}
