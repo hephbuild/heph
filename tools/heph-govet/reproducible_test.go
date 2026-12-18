@@ -5,14 +5,17 @@ import (
 	"encoding"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"go/ast"
 	"go/build"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -262,4 +265,48 @@ func TestTrimFileNamesKeepsLineDirectives(t *testing.T) {
 			t.Errorf("no position names %s", n)
 		}
 	}
+}
+
+// TestFailedRunWritesNoFacts: a run that fails (a type error, which fails the
+// whole unit, or an analyzer error, which unitchecker reports after it has
+// written the facts) exits non-zero and leaves no facts file, neither at
+// VetxOutput nor aside: heph would cache a facts file a failed run wrote.
+func TestFailedRunWritesNoFacts(t *testing.T) {
+	typeError := map[string]string{"p.go": "package p\n\nvar X int = \"s\"\n"}
+	for _, c := range []struct {
+		name string
+		u    unit
+	}{
+		{"type error", unit{importPath: "example.com/p", module: "example.com/p", files: typeError, config: linterConfig("", "govet")}},
+		{"type error, facts only", unit{importPath: "example.com/p", module: "example.com/p", files: typeError, args: []string{"-heph-facts-only=1"}}},
+		// asmdecl fails reading an assembly file that is gone
+		// (TestAnalyzerErrorWritesNoReport).
+		{"analyzer error", unit{importPath: "example.com/p", module: "example.com/p",
+			files: map[string]string{"p.go": "package p\n"}, nonGo: []string{"gone_amd64.s"},
+			config: linterConfig("", "govet")}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := lintUnit(t, c.u)
+			if r.code != 1 || r.stdout != "" {
+				t.Fatalf("exit %d, stdout %q; want exit 1 and no report\nstderr:\n%s", r.code, r.stdout, r.stderr)
+			}
+			if _, err := os.Stat(r.vetxOut); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("a failed run left a facts file at %s (stat: %v)", r.vetxOut, err)
+			}
+			aside := filepath.Join(filepath.Dir(r.cfgPath), synthDir)
+			entries, _ := os.ReadDir(aside)
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".vetx") && !isSynthTypesVetx(e.Name()) {
+					t.Errorf("a failed run left %s in %s", e.Name(), aside)
+				}
+			}
+		})
+	}
+}
+
+// isSynthTypesVetx is a types-only vetx file withVetxForEveryImport writes
+// for an import with no facts (<n>.vetx), not a facts file.
+func isSynthTypesVetx(name string) bool {
+	_, err := strconv.Atoi(strings.TrimSuffix(name, ".vetx"))
+	return err == nil
 }

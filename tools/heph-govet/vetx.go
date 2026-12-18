@@ -14,7 +14,8 @@ package main
 // Before unitchecker runs, heph-govet writes a vetx file for each such direct
 // import: its types are read from the archive, and its facts are empty, which is
 // the "no facts for this dependency" that unitchecker treated a missing entry as
-// before. The rewritten cfg is written beside the original, which is left as is.
+// before. The run gets the cfg with those entries added; the file heph wrote is
+// left as is.
 
 import (
 	"bytes"
@@ -43,40 +44,34 @@ const vetxMagic = "vetx"
 // synthDir is the directory, beside the cfg, that holds the synthesized files.
 const synthDir = "heph-govet-vetx"
 
-// withVetxForEveryImport returns the path of a cfg in which every direct import
-// of the package has a PackageVetx entry, whose GoVersion is goVersion if the
-// cfg carries none (goVersion "" leaves it empty), and whose VetxOutput is
-// vetxOutput ("" keeps the cfg's; see reproducible.go). It returns cfgPath
-// unchanged when nothing changes.
-func withVetxForEveryImport(cfgPath, goVersion, vetxOutput string) (string, error) {
+// withVetxForEveryImport returns the cfg at cfgPath, decoded as unitchecker
+// decodes it, with a PackageVetx entry for every direct import of the package
+// and goVersion as its GoVersion if it carries none (goVersion "" leaves it
+// empty). The file at cfgPath is not changed.
+func withVetxForEveryImport(cfgPath, goVersion string) (*unitchecker.Config, error) {
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
-		return "", fmt.Errorf("read unitchecker cfg: %w", err)
+		return nil, fmt.Errorf("read unitchecker cfg: %w", err)
 	}
 	var cfg unitchecker.Config
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return "", fmt.Errorf("decode unitchecker cfg %s: %w", cfgPath, err)
+		return nil, fmt.Errorf("decode unitchecker cfg %s: %w", cfgPath, err)
 	}
 
 	missing, err := importsWithoutVetx(&cfg)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	fillVersion := cfg.GoVersion == "" && goVersion != ""
-	redirect := vetxOutput != "" && cfg.VetxOutput != "" && vetxOutput != cfg.VetxOutput
-	if len(missing) == 0 && !fillVersion && !redirect {
-		return cfgPath, nil
-	}
-	if fillVersion {
+	if cfg.GoVersion == "" {
 		cfg.GoVersion = goVersion
 	}
-	if redirect {
-		cfg.VetxOutput = vetxOutput
+	if len(missing) == 0 {
+		return &cfg, nil
 	}
 
 	out := filepath.Join(filepath.Dir(cfgPath), synthDir)
 	if err := os.MkdirAll(out, 0o755); err != nil {
-		return "", fmt.Errorf("create %s: %w", out, err)
+		return nil, fmt.Errorf("create %s: %w", out, err)
 	}
 	fset := token.NewFileSet()
 	imp := importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
@@ -92,25 +87,15 @@ func withVetxForEveryImport(cfgPath, goVersion, vetxOutput string) (string, erro
 	for i, pkgPath := range missing {
 		pkg, err := imp.Import(pkgPath)
 		if err != nil {
-			return "", fmt.Errorf("load types of %q from its archive: %w", pkgPath, err)
+			return nil, fmt.Errorf("load types of %q from its archive: %w", pkgPath, err)
 		}
 		file := filepath.Join(out, strconv.Itoa(i)+".vetx")
 		if err := writeTypesOnlyVetx(fset, pkg, file); err != nil {
-			return "", fmt.Errorf("write vetx file for %q: %w", pkgPath, err)
+			return nil, fmt.Errorf("write vetx file for %q: %w", pkgPath, err)
 		}
 		cfg.PackageVetx[pkgPath] = file
 	}
-
-	data, err = json.Marshal(&cfg)
-	if err != nil {
-		return "", fmt.Errorf("encode unitchecker cfg: %w", err)
-	}
-	// unitchecker requires the cfg argument to end in ".cfg".
-	rewritten := filepath.Join(out, "unitchecker.cfg")
-	if err := os.WriteFile(rewritten, data, 0o644); err != nil {
-		return "", fmt.Errorf("write unitchecker cfg: %w", err)
-	}
-	return rewritten, nil
+	return &cfg, nil
 }
 
 // importsWithoutVetx returns the package paths of the direct imports that have a

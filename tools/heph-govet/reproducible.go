@@ -14,12 +14,11 @@ package main
 //     before unitchecker exports the types, so only the export sees the new
 //     names: the lint report, built earlier, keeps the real paths.
 //   - The facts section is gob, which writes a map's entries in map iteration
-//     order. unitchecker writes the file and exits in one call
-//     (unitchecker.Main), leaving no point in the process to rewrite it, so
-//     heph-govet runs itself as a child that writes the facts file aside
-//     (rawVetxEnv), then puts its facts in canonical order (gobcanon.go) and
-//     writes cfg.VetxOutput. The child is the whole run; the parent only waits
-//     for it and rewrites the file.
+//     order. unitchecker.Main writes the file and exits in one call, so
+//     heph-govet does not call it: analyzeUnit runs unitchecker's per-package
+//     worker (unitcheckerRun, as `-std-facts` does) with the facts file aside,
+//     puts its facts in canonical order (gobcanon.go) and writes
+//     cfg.VetxOutput, only when the run succeeded.
 //   - Gob numbers a type the first time any encoder in the process sends it,
 //     and writes that id into the stream. A process that writes one facts
 //     file numbers its types in the order that file holds them; one that
@@ -35,38 +34,46 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/scanner"
 	"go/token"
+	"go/types"
 	"io"
 	"io/fs"
+	"log"
 	"os"
-	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
-	"syscall"
 
 	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/unitchecker"
 )
 
-// rawVetxEnv carries, to the child heph-govet, the path its unitchecker writes
-// the facts file to instead of cfg.VetxOutput. Its presence marks the child.
-const rawVetxEnv = "HEPH_GOVET_RAW_VETX"
-
-// runForCanonicalFacts runs heph-govet as a child when the cfg asks for a facts
-// file, then writes that file in canonical form. It returns the exit code for
-// the process, and false when there is nothing to rewrite (in the child, or
-// no VetxOutput), for the caller to do the run itself. A cfg it cannot read is
-// left for the run to report.
-func runForCanonicalFacts(args []string) (int, bool) {
-	if os.Getenv(rawVetxEnv) != "" || len(args) == 0 || !strings.HasSuffix(args[len(args)-1], ".cfg") {
-		return 0, false
+// analyzeUnit is unitchecker.Main(analyzers...) over cfg, the cfg read from
+// cfgPath, in this process, and returns the exit code Main would exit with: 1
+// for a package that fails to load or type-check, an analyzer that fails, or
+// a diagnostic a root analyzer reports, else 0. heph-govet passes unitchecker
+// no flags, so Main's flag handling is left out.
+//
+// The facts file is written aside, beside the cfg, and only a successful
+// run's is put in canonical form at cfg.VetxOutput: a run that fails leaves
+// no facts file for heph to cache (unitchecker writes it even when an
+// analyzer failed).
+func analyzeUnit(cfgPath string, cfg *unitchecker.Config, analyzers ...*analysis.Analyzer) int {
+	// What Main sets: a log line from unitchecker or an analyzer is
+	// "heph-govet: <message>", with no timestamp.
+	log.SetFlags(0)
+	log.SetPrefix(filepath.Base(os.Args[0]) + ": ")
+	if err := analysis.Validate(analyzers); err != nil {
+		fatal(err.Error())
 	}
-	cfgPath := args[len(args)-1]
-	unit, err := readUnitConfig(cfgPath)
-	if err != nil || unit.VetxOutput == "" {
-		return 0, false
+	out := cfg.VetxOutput
+	if out == "" {
+		return unitcheckerExit(cfg, analyzers)
+	}
+	if err := os.Remove(out); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		fatal(fmt.Sprintf("remove stale facts file %s: %v", out, err))
 	}
 	dir := filepath.Join(filepath.Dir(cfgPath), synthDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -76,55 +83,69 @@ func runForCanonicalFacts(args []string) (int, bool) {
 	if err := os.Remove(raw); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		fatal(fmt.Sprintf("remove stale %s: %v", raw, err))
 	}
-
-	self, err := os.Executable()
-	if err != nil {
-		fatal(fmt.Sprintf("locate heph-govet to run it: %v", err))
-	}
-	cmd := exec.Command(self, os.Args[1:]...)
-	cmd.Env = append(os.Environ(), rawVetxEnv+"="+raw)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
-	if err := cmd.Start(); err != nil {
-		fatal(fmt.Sprintf("run heph-govet: %v", err))
-	}
-	go func() {
-		for s := range sigs {
-			_ = cmd.Process.Signal(s)
+	cfg.VetxOutput = raw
+	code := unitcheckerExit(cfg, analyzers)
+	if code == 0 {
+		data, err := os.ReadFile(raw)
+		if err != nil {
+			fatal(fmt.Sprintf("read facts file: %v", err))
 		}
-	}()
-	err = cmd.Wait()
-	signal.Stop(sigs)
-	code := 0
-	if err != nil {
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) {
-			fatal(fmt.Sprintf("run heph-govet: %v", err))
+		if err := canonicalVetx(data); err != nil {
+			fatal(fmt.Sprintf("canonicalize facts file %s: %v", raw, err))
 		}
-		code = ee.ExitCode()
-		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			code = 128 + int(ws.Signal())
+		if err := os.WriteFile(out, data, 0o666); err != nil {
+			fatal(fmt.Sprintf("write facts file: %v", err))
 		}
 	}
-
-	data, err := os.ReadFile(raw)
-	if errors.Is(err, fs.ErrNotExist) {
-		return code, true // no facts written: the child failed, and said why
-	}
-	if err != nil {
-		fatal(fmt.Sprintf("read facts file: %v", err))
-	}
-	if err := canonicalVetx(data); err != nil {
-		fatal(fmt.Sprintf("canonicalize facts file %s: %v", raw, err))
-	}
-	if err := os.WriteFile(unit.VetxOutput, data, 0o666); err != nil {
-		fatal(fmt.Sprintf("write facts file: %v", err))
-	}
-	if err := os.Remove(raw); err != nil {
+	if err := os.Remove(raw); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		fatal(fmt.Sprintf("remove %s: %v", raw, err))
 	}
-	return code, true
+	return code
+}
+
+// unitcheckerExit is unitchecker.Run's analysis and exit code, without the
+// exit: unitcheckerRun, then the errors and diagnostics Run prints (plain
+// text, heph-govet passes no -json), each making the code 1.
+func unitcheckerExit(cfg *unitchecker.Config, analyzers []*analysis.Analyzer) int {
+	if len(cfg.GoFiles) == 0 {
+		// The go command disallows packages with no files (Run's readConfig).
+		log.Printf("package has no files: %s", cfg.ImportPath)
+		return 1
+	}
+	fset := token.NewFileSet()
+	results, err := unitcheckerRun(fset, cfg, analyzers)
+	if err != nil {
+		if cfg.VetxOnly {
+			return 1
+		}
+		// Known diagnostic error types print without the log prefix
+		// (go.dev/issue/34142).
+		switch err.(type) {
+		case types.Error, *scanner.Error, scanner.ErrorList:
+			fmt.Fprintln(os.Stderr, err)
+		default:
+			log.Print(err)
+		}
+		return 1
+	}
+	// In VetxOnly mode the analysis is run only for facts.
+	if cfg.VetxOnly {
+		return 0
+	}
+	code := 0
+	for _, r := range results {
+		if r.err != nil {
+			log.Println(r.err)
+			code = 1
+		}
+	}
+	for _, r := range results {
+		for _, d := range r.diagnostics {
+			fmt.Fprintf(os.Stderr, "%s: %s\n", fset.Position(d.Pos), d.Message)
+			code = 1
+		}
+	}
+	return code
 }
 
 // canonicalVetx puts the facts section of a vetx file (vetx.go's layout) in

@@ -205,12 +205,9 @@ func main() {
 	if err != nil {
 		fatal(err.Error())
 	}
-	// The run itself happens in a child, whose facts file this process puts
-	// in canonical order (reproducible.go). Before resetEnv: the child gets
-	// the environment heph gave.
-	if code, ok := runForCanonicalFacts(rest); ok {
-		os.Exit(code)
-	}
+	// The environment heph gave is read once, by this process, before the
+	// reset: whatever a package read from it at init (go/build.Default) is
+	// what it holds here too, and the analysis below runs under the reset.
 	resetEnv(opts)
 	if opts.root != "" {
 		// Before anything in golangci-lint reads the working directory.
@@ -226,18 +223,18 @@ func main() {
 		fatal(err.Error())
 	}
 
-	if len(rest) == 0 || !strings.HasSuffix(rest[len(rest)-1], ".cfg") {
+	// unitchecker is run in this process (analyzeUnit), with no flags of its own.
+	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") {
 		fatal("usage: heph-govet [-heph-<flag>=<value>…] <unitchecker.cfg>")
 	}
-	cfgPath := rest[len(rest)-1]
+	cfgPath := rest[0]
 	unit, err := readUnitConfig(cfgPath)
 	if err != nil {
 		fatal(err.Error())
 	}
 
 	if opts.factsOnly {
-		runFactsOnly(unit, opts, cfgPath, rest)
-		return
+		os.Exit(runFactsOnly(unit, opts, cfgPath))
 	}
 
 	cfgLog := newRecLog("golangci-lint config")
@@ -269,11 +266,11 @@ func main() {
 
 	// unitchecker reads every direct import's types from its vetx file; give the
 	// imports heph has no facts for (stdlib, unlinted modules) one. See vetx.go.
-	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath, "", os.Getenv(rawVetxEnv)); err != nil {
+	run, err := withVetxForEveryImport(cfgPath, "")
+	if err != nil {
 		fatal(err.Error())
 	}
-	os.Args = append([]string{os.Args[0]}, rest...)
-	unitchecker.Main(emit)
+	os.Exit(analyzeUnit(cfgPath, run, emit))
 }
 
 // factsOnlyGoVersion is `run.go` for a facts-only run of a package whose cfg
@@ -284,8 +281,8 @@ const factsOnlyGoVersion = "go1.22"
 
 // runFactsOnly is the `_lint-facts` run (D12): golangci-lint's default config,
 // no `.golangci.yml` read, the fact producers alone, facts to cfg.VetxOutput
-// and nothing on stdout.
-func runFactsOnly(unit *unitchecker.Config, opts hephOptions, cfgPath string, rest []string) {
+// and nothing on stdout. It returns the exit code.
+func runFactsOnly(unit *unitchecker.Config, opts hephOptions, cfgPath string) int {
 	runGo := cmpOr(opts.runGo, cmpOr(unit.GoVersion, factsOnlyGoVersion))
 	files := unit.GoFiles
 	stub := []*packages.Package{{ID: unitID(unit), PkgPath: unit.ImportPath, GoFiles: files, CompiledGoFiles: files}}
@@ -302,13 +299,13 @@ func runFactsOnly(unit *unitchecker.Config, opts hephOptions, cfgPath string, re
 	if err != nil {
 		fatal(err.Error())
 	}
-	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath, goVersion, os.Getenv(rawVetxEnv)); err != nil {
+	run, err := withVetxForEveryImport(cfgPath, goVersion)
+	if err != nil {
 		fatal(err.Error())
 	}
-	os.Args = append([]string{os.Args[0]}, rest...)
 	// The producers are silent and print their own errors (silence), so one
 	// root after them all is enough: it renames the files for the export.
-	unitchecker.Main(trimAnalyzer(opts.root, analyzers))
+	return analyzeUnit(cfgPath, run, trimAnalyzer(opts.root, analyzers))
 }
 
 // readUnitConfig decodes the unitchecker cfg heph wrote.
