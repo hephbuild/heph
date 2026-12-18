@@ -1469,6 +1469,38 @@ pub struct FailFastStopped {
     pub queued: usize,
 }
 
+/// A [`RequestState`] that does not keep its request alive: what a task
+/// detached from every frame (a cache credential's closure walk, D36) holds
+/// between its steps. Built by [`RequestState::for_closure_walk`].
+pub(crate) struct WeakRequestState {
+    data: Weak<RequestStateData>,
+    skip_providers: Arc<HashSet<String>>,
+    speculative: bool,
+    closure_walks: Option<Arc<[Addr]>>,
+    fetch: Option<Arc<crate::engine::event::FetchScope>>,
+}
+
+impl WeakRequestState {
+    /// The state, while its request lives; `None` once every frame, and the
+    /// request's owner, dropped it. With no parent: the holder is no frame.
+    pub(crate) fn upgrade(&self) -> Option<Arc<RequestState>> {
+        Some(Arc::new(RequestState {
+            data: self.data.upgrade()?,
+            skip_providers: Arc::clone(&self.skip_providers),
+            crumbs: None,
+            speculative: self.speculative,
+            closure_walks: self.closure_walks.clone(),
+            fetch: self.fetch.clone(),
+            tracked: Mutex::new(FxHashSet::default()),
+        }))
+    }
+
+    /// The request's shared data, weakly.
+    pub(crate) fn data(&self) -> &Weak<RequestStateData> {
+        &self.data
+    }
+}
+
 impl RequestState {
     pub fn request_id(&self) -> &String {
         &self.data.request_id
@@ -2352,20 +2384,21 @@ impl RequestState {
     /// walk's `get_spec`/`get_def` record no edge from the target that
     /// started it, and marked with `credential`, so a target a provider's
     /// executor builds under the walk joins its closure set.
-    pub(crate) fn for_closure_walk(&self, credential: &Addr) -> Arc<RequestState> {
+    ///
+    /// Weak: the walk is a task detached from every frame, and must not keep
+    /// the request alive between its steps. Each step upgrades it.
+    pub(crate) fn for_closure_walk(&self, credential: &Addr) -> WeakRequestState {
         let walks: Arc<[Addr]> = match &self.closure_walks {
             None => Arc::from([credential.clone()]),
             Some(w) => w.iter().chain([credential]).cloned().collect(),
         };
-        Arc::new(RequestState {
-            data: Arc::clone(&self.data),
+        WeakRequestState {
+            data: Arc::downgrade(&self.data),
             skip_providers: Arc::clone(&self.skip_providers),
-            crumbs: None,
             speculative: self.speculative,
             closure_walks: Some(walks),
             fetch: self.fetch.clone(),
-            tracked: Mutex::new(FxHashSet::default()),
-        })
+        }
     }
 
     /// Whether this subtree runs under `credential`'s closure walk.
