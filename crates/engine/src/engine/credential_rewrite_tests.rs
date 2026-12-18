@@ -651,6 +651,7 @@ async fn closing_reports_stopped_before_the_files_go() {
         .present_credentials(
             &rs,
             &consumer,
+            &[],
             lease(&sandbox),
             &held(vec![(
                 cred("t", templated(&[("token", "${token}")])),

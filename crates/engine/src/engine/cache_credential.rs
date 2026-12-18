@@ -2157,7 +2157,7 @@ mod tests {
             FailReason, FakeRun, LiveCredential, LiveRun, Outcome,
         };
         use futures::FutureExt as _;
-        use hbuiltins::plugincredential::{CredentialDef, SourceKind};
+        use hbuiltins::plugincredential::{CredentialDef, SourceDecl, SourceKind};
         use std::sync::atomic::AtomicUsize;
 
         fn now_secs() -> u64 {
@@ -2177,7 +2177,6 @@ mod tests {
                     credentials: vec![],
                     present: None,
                     hint: None,
-                    detected: None,
                 }],
                 present: None,
                 ttl: None,
