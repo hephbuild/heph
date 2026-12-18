@@ -284,14 +284,14 @@ impl GoLintInspectDriver {
         .context("wait for heph-govet -explain")?;
         let mut log = ToolLog::new(&mut req.request);
         if !output.status.success() {
-            if let Some(err) = older_govet(&output.stderr) {
-                log.write(&output, Streams::BOTH).await;
-                return Err(err);
-            }
-            return Err(log
-                .failed(&output)
-                .await
-                .context("heph-govet -explain failed"));
+            // A heph-govet pinned to an older release has no -explain, and
+            // fails like any other run (Go's flag package exits 2, as a config
+            // refusal does): its stderr in the log says which. Nothing here
+            // reads that text.
+            return Err(log.failed(&output).await.context(format!(
+                "heph-govet -explain failed (a heph-govet pinned to a release \
+                 older than this heph has no -explain; {GOVET_MISMATCH})"
+            )));
         }
         log.write(&output, Streams::STDERR).await;
         let explain = parse_explain(&output.stdout)?;
@@ -303,20 +303,6 @@ impl GoLintInspectDriver {
             .context("write the lint-inspect text")?;
         Ok(())
     }
-}
-
-/// The error for a heph-govet that predates `-explain`: Go's flag package
-/// rejects the flag it does not define, before any heph code runs.
-fn older_govet(stderr: &[u8]) -> Option<anyhow::Error> {
-    let stderr = String::from_utf8_lossy(stderr);
-    stderr
-        .contains("flag provided but not defined: -explain")
-        .then(|| {
-            anyhow::anyhow!(
-                "the pinned heph-govet is older than this heph: it has no -explain. \
-                 {GOVET_MISMATCH}"
-            )
-        })
 }
 
 /// Decode heph-govet's `-explain` document, refusing a version this heph does
@@ -630,19 +616,10 @@ mod tests {
         .unwrap()
     }
 
-    /// A18: a heph-govet that predates `-explain` (Go's flag package rejects
-    /// the flag), or one that writes another version, is named as the pinned
-    /// heph-govet not matching this heph.
+    /// A18: a heph-govet that writes another `-explain` version is named as
+    /// the pinned heph-govet not matching this heph.
     #[test]
     fn older_govet_is_named() {
-        let err = older_govet(b"flag provided but not defined: -explain\nUsage of heph-govet:\n")
-            .expect("an unknown -explain flag is an older heph-govet");
-        assert!(
-            err.to_string().contains("pinned heph-govet is older"),
-            "{err}"
-        );
-        assert!(older_govet(b"some other failure").is_none());
-
         for v in [serde_json::Value::Null, serde_json::json!(0)] {
             let err = parse_explain(&explain_json(v)).unwrap_err().to_string();
             assert!(err.contains("pinned heph-govet is older"), "{err}");
