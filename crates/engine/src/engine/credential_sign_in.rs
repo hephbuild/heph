@@ -567,19 +567,30 @@ impl Engine {
             None
         };
 
-        let state = &sign_in.state;
-        let _locked = state
+        let locked = sign_in
+            .state
             .lock(
                 self.sign_in_locks()?,
                 || {
                     terminal.notice(&format!(
                         "{addr}: waiting for another sign-in to the same session ({})",
-                        state.dir().display()
+                        sign_in.state.dir().display()
                     ));
                 },
                 rs.ctoken(),
             )
             .await?;
+        // From here every clone of the state carries the lock, and every
+        // blocking job that writes it moves a clone in (the steps below, the
+        // source's `state_write`, a stored choice): the lock is released
+        // when the last of them ends, not when this future is dropped. A
+        // cancelled login thus keeps it until its last write has ended, and
+        // no logout's rename or other login's wipe lands in between.
+        let sign_in = SourceSignIn {
+            state: sign_in.state.holding(locked),
+            ..sign_in
+        };
+        let state = &sign_in.state;
 
         // D-S3: no "signed in meanwhile" shortcut; this source itself is
         // checked again, with a fresh generation read.
@@ -599,8 +610,8 @@ impl Engine {
             }
         }
 
-        // Declared before the step that bumps the generation, so it drops
-        // after `sweep` and before `_locked`: under the lock.
+        // Declared before the step that bumps the generation. Its state
+        // clone carries the lock, so its drop runs under it.
         let mut rekey = RekeyOnExit {
             engine: self,
             rs,

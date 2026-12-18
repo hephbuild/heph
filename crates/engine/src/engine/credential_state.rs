@@ -32,6 +32,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The state layout's version. It is in every digest's preimage and in
 /// every host-owned file, so a layout change orphans old states (a loud
@@ -237,7 +238,7 @@ impl StateLocks {
             .try_write(digest.to_owned())
             .with_context(|| format!("locking sign-in state {digest}"))?
         {
-            return Ok(StateGuard(guard));
+            return Ok(StateGuard(std::sync::Mutex::new(guard)));
         }
         on_wait();
         let guard = self
@@ -245,12 +246,16 @@ impl StateLocks {
             .write(digest.to_owned(), ctoken)
             .await
             .with_context(|| format!("waiting for the lock on sign-in state {digest}"))?;
-        Ok(StateGuard(guard))
+        Ok(StateGuard(std::sync::Mutex::new(guard)))
     }
 }
 
-/// A held state lock; dropping it releases the lock.
-pub struct StateGuard(#[expect(dead_code, reason = "held for its drop")] KeyedFileGuard);
+/// A held state lock; dropping it releases the lock. The mutex is never
+/// locked: it makes the guard `Sync`, so clones of a
+/// [`SignInState::holding`] can share it across blocking jobs.
+pub struct StateGuard(
+    #[expect(dead_code, reason = "held for its drop")] std::sync::Mutex<KeyedFileGuard>,
+);
 
 impl std::fmt::Debug for StateGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -408,6 +413,13 @@ pub struct SignInState {
     digest: String,
     component: String,
     parts: Vec<String>,
+    /// The state's lock, when this value was made under it by
+    /// [`holding`](Self::holding). Every clone keeps it, and every blocking
+    /// job that writes the state moves a clone in, so the lock is released
+    /// when the last of them ends, not when the future that started a job
+    /// is dropped: a cancelled login keeps it until its last write ends.
+    #[expect(dead_code, reason = "held for its drop")]
+    held: Option<Arc<StateGuard>>,
 }
 
 impl SignInState {
@@ -430,7 +442,17 @@ impl SignInState {
             digest,
             component: component.to_owned(),
             parts: parts.to_vec(),
+            held: None,
         })
+    }
+
+    /// This state, carrying `guard` (its own lock, from
+    /// [`lock`](Self::lock)) in every clone: see `held`.
+    pub fn holding(&self, guard: StateGuard) -> Self {
+        Self {
+            held: Some(Arc::new(guard)),
+            ..self.clone()
+        }
     }
 
     /// `<root>/<digest>`.
@@ -655,6 +677,8 @@ impl SignInState {
         if bytes.len() > STATE_FILE_CAP {
             return Err(rel_refusal(rel, "the bytes are more than 1 MiB").into());
         }
+        #[cfg(any(test, feature = "test-support"))]
+        write_pause::reached(&self.dir);
         let Some((parent, last)) = self.parent_of(rel, true)? else {
             anyhow::bail!(
                 "the sign-in state {} vanished while writing",
@@ -1334,13 +1358,17 @@ pub async fn logout_states(
     for digest in digests {
         let guard = locks.lock(&digest, || on_wait(&digest), ctoken).await?;
         let (dir, d) = (root.to_path_buf(), digest.clone());
-        if hcore::blocking::run(move || logout_one(&dir, &d))
-            .await
-            .context("signing out")?
+        // The guard rides into the job: a cancelled logout keeps the lock
+        // until its rename has ended.
+        if hcore::blocking::run(move || {
+            let _guard = guard;
+            logout_one(&dir, &d)
+        })
+        .await
+        .context("signing out")?
         {
             removed += 1;
         }
-        drop(guard);
     }
     Ok(LoggedOutStates {
         root: root.to_path_buf(),
@@ -1361,11 +1389,66 @@ pub async fn logout_state(
 ) -> anyhow::Result<bool> {
     let guard = state.lock(locks, on_wait, ctoken).await?;
     let (root, digest) = (state.root().to_path_buf(), state.digest().to_owned());
-    let removed = hcore::blocking::run(move || logout_one(&root, &digest))
-        .await
-        .context("signing out")?;
-    drop(guard);
+    // As in `logout_states`: the job holds the lock until it ends.
+    let removed = hcore::blocking::run(move || {
+        let _guard = guard;
+        logout_one(&root, &digest)
+    })
+    .await
+    .context("signing out")?;
     Ok(removed)
+}
+
+/// A pause in a state's next write, for a test that needs a blocking job
+/// caught mid-write: [`arm`](write_pause::arm) a state directory, and the
+/// next write to it (in whichever job) waits there until released.
+#[cfg(any(test, feature = "test-support"))]
+pub mod write_pause {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex};
+
+    static ARMED: LazyLock<Mutex<HashMap<PathBuf, Arc<Pause>>>> = LazyLock::new(Mutex::default);
+
+    /// One armed pause.
+    #[derive(Debug, Default)]
+    pub struct Pause {
+        /// Told once a write has stopped here.
+        pub entered: tokio::sync::Notify,
+        released: Mutex<bool>,
+        cond: Condvar,
+    }
+
+    impl Pause {
+        /// Let the paused write go on (or the next one not stop).
+        pub fn release(&self) {
+            *self.released.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.cond.notify_all();
+        }
+    }
+
+    /// Pause the next write to the state at `dir`. Keyed by the directory,
+    /// so tests in one process do not see each other's pauses.
+    pub fn arm(dir: &Path) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        ARMED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_path_buf(), Arc::clone(&pause));
+        pause
+    }
+
+    /// A write to the state at `dir` is starting: wait here if armed.
+    pub(super) fn reached(dir: &Path) {
+        let Some(pause) = ARMED.lock().unwrap_or_else(|e| e.into_inner()).remove(dir) else {
+            return;
+        };
+        pause.entered.notify_one();
+        let mut released = pause.released.lock().unwrap_or_else(|e| e.into_inner());
+        while !*released {
+            released = pause.cond.wait(released).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 #[cfg(test)]
