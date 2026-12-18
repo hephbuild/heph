@@ -2238,6 +2238,7 @@ mod tests {
                 }],
                 present: None,
                 ttl: None,
+                persist: true,
             }
         }
 
@@ -2253,6 +2254,9 @@ mod tests {
                 acquired_at: SystemTime::now(),
                 key: key.into(),
                 from_disk: false,
+                derived_from: Vec::new().into(),
+                env_derived: false,
+                memory_only: false,
             }
         }
 
@@ -2405,6 +2409,7 @@ mod tests {
                     "another-key",
                     "//auth:other",
                     "env(Y)",
+                    &[],
                     &entry,
                     SystemTime::now(),
                 )
@@ -2414,7 +2419,7 @@ mod tests {
                 "another credential's write does not re-arm it"
             );
             store
-                .put(key, "//auth:c", "env(X)", &entry, SystemTime::now())
+                .put(key, "//auth:c", "env(X)", &[], &entry, SystemTime::now())
                 .expect("put");
             assert!(
                 cache.claim("r2", home.path()).is_some(),

@@ -475,7 +475,6 @@ mod tests {
             credentials: vec![],
             present: None,
             hint: hint.map(str::to_owned),
-            detected: None,
         }
     }
 

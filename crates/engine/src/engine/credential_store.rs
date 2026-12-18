@@ -1359,6 +1359,7 @@ mod tests {
             source: "exec(x)".to_string(),
             acquired_at: unix_secs(at),
             material: m.clone(),
+            derived_from: Vec::new(),
         };
         let body = serde_json::to_vec(&entry).expect("serialize");
         write_private_file(&store.entry_path(key), &body).expect("write");
@@ -1387,7 +1388,7 @@ mod tests {
         let now = SystemTime::now();
         let (old, at) = lapsed(now);
         store
-            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .put(&key(1), "//auth:a", "exec(x)", &[], &old, at)
             .expect("put");
         let lapsed_files = files_for(&store, &key(1));
         write_raw(&store, &key(2), STORE_FORMAT, &material(None, now), now);
@@ -1396,6 +1397,7 @@ mod tests {
                 &key(3),
                 "//auth:a",
                 "exec(x)",
+                &[],
                 &material(Some(3600), now),
                 now,
             )
@@ -1433,7 +1435,7 @@ mod tests {
             ..material(None, now)
         };
         store
-            .put(&key(1), "//auth:a", "exec(x)", &m, acquired)
+            .put(&key(1), "//auth:a", "exec(x)", &[], &m, acquired)
             .expect("put");
         assert_eq!(store.sweep(now, free).entries, 1);
         assert!(!store.entry_path(&key(1)).exists());
@@ -1479,10 +1481,10 @@ mod tests {
         let now = SystemTime::now();
         let (old, at) = lapsed(now);
         store
-            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .put(&key(1), "//auth:a", "exec(x)", &[], &old, at)
             .expect("put");
         store
-            .put(&key(2), "//auth:a", "exec(x)", &old, at)
+            .put(&key(2), "//auth:a", "exec(x)", &[], &old, at)
             .expect("put");
         let orphan = files_for(&store, &key(3));
 
@@ -1509,7 +1511,7 @@ mod tests {
         let now = SystemTime::now();
         let (old, at) = lapsed(now);
         store
-            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .put(&key(1), "//auth:a", "exec(x)", &[], &old, at)
             .expect("put");
         // Files with no entry yet: an acquisition promoted them and is about
         // to write the entry.
@@ -1518,7 +1520,14 @@ mod tests {
         let swept = store.sweep(now, |k| {
             // The acquisition holding the lock finishes, then releases it.
             store
-                .put(k, "//auth:a", "exec(x)", &material(Some(3600), now), now)
+                .put(
+                    k,
+                    "//auth:a",
+                    "exec(x)",
+                    &[],
+                    &material(Some(3600), now),
+                    now,
+                )
                 .expect("put");
             files_for(&store, k);
             Ok(Some(()))

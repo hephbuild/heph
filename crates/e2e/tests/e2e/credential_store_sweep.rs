@@ -55,7 +55,7 @@ target(name = "c", driver = "auth.credential",
         ..Material::default()
     };
     let orphan = "00000000000000aa";
-    assert!(store.put(orphan, "//auth:gone", "exec(x)", &lapsed, acquired)?);
+    assert!(store.put(orphan, "//auth:gone", "exec(x)", &[], &lapsed, acquired)?);
     std::fs::create_dir_all(store.files_dir(orphan))?;
     // Files whose entry is gone.
     let stray = store.files_dir("00000000000000bb");
