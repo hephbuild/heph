@@ -53,11 +53,13 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// (`plugin_stabby::backend_wire`). In the same version, never released
 /// apart: a presenter may declare an HTTP `listener` (`PresenterDecl.listener`:
 /// the request `headers` forwarded and whether the `body` is, absent when
-/// unset), which the host opens per presentation and answers through a
-/// presenter method, `PRESENTER_SERVE` (7, `ServeRequest` → `ServeResponse`);
-/// `PresentRequest` gains `listener` (`ListenerHandle`: the address and a
-/// per-listener secret; absent reads as none). A method id and serde-default
-/// fields, no layout of their own.
+/// unset), which the host opens per presentation and answers through two
+/// presenter methods: `PRESENTER_ADMIT` (8, `ServeRequest` without material
+/// → `Admission`), which judges each request before any material is
+/// fetched, then for an admitted one `PRESENTER_SERVE` (7, `ServeRequest` →
+/// `ServeResponse`); `PresentRequest` gains `listener` (`ListenerHandle`:
+/// the address and a per-listener secret; absent reads as none). Method ids
+/// and serde-default fields, no layout of their own.
 ///
 /// 0.25.1 (additive, a patch): `CacheConfig.max_age_local_ms` (4, `uint64`) —
 /// how old a target's local cache entry may be and still hit (D17); absent is

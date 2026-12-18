@@ -1141,10 +1141,21 @@ protocol is the presenter's. The host knows only that it is HTTP/1.1.
   a web page that rebinds its own name to 127.0.0.1 is same-origin with
   itself, so a header the presenter requires does not stop it, but the
   `Host` it sends does. And nothing is answered once the run has ended.
-- **What a request reaches.** The method, the path, the query, the declared
-  headers, the body when declared (at most 64 KiB, else a 413) and the
-  listener's secret go to the presenter's `serve`, with the credential's
-  current material. That material comes from the run's live hold, exactly as
+- **The presenter judges a request before any material is fetched.** The
+  method, the path, the query, the declared headers, the body when declared
+  (at most 64 KiB, else a 413) and the listener's secret go first to the
+  presenter's `admit`, with no material. It admits the request, or refuses
+  it with an answer the host writes back at once: a refused request starts
+  no refresh of the credential, runs no source, and gives its connection
+  back as soon as it is answered. An `admit` that fails is a 500, nothing
+  fetched either. A presenter that does not implement `admit` admits
+  nothing: every request to its listener is that 500, so leaving the
+  judgement out fails closed. One whose protocol carries nothing to check
+  admits every request in its own code, and so lets any local process make
+  the run refresh.
+- **What an admitted request reaches.** The same request goes to the
+  presenter's `serve`, with the credential's current material. That
+  material comes from the run's live hold, exactly as
   the helper socket reads it: valid material is served as held, lapsed
   material is refreshed from the source the host chose (once for every
   request waiting on it), and a failed refresh reaches `serve` as its reason
@@ -1170,14 +1181,17 @@ protocol is the presenter's. The host knows only that it is HTTP/1.1.
   presenter requires the secret.** The helper socket checks the caller's uid
   and a per-credential token. A TCP port carries no uid. A presenter whose
   tool reads a file can render the secret into it and refuse a request
-  without it, as `gcp.adc` does: then only a process that can read that file
-  (the target, anything it runs, another process of the same user) can get
-  the material. One whose tool sends nothing heph could hand it can only
+  without it in `admit`, as `gcp.adc` does: then only a process that can
+  read that file (the target, anything it runs, another process of the same
+  user) can get the material, or make the run refresh it. One whose tool sends nothing heph could hand it can only
   require what the real endpoint requires (a header, say), which stops a
   proxied request but not a local process: any local process, any user's,
   could read the token from it, on a laptop or on a shared CI runner alike.
   Whatever the presenter requires, a local process can deny the run its
-  token by holding all 32 connections.
+  token by holding all 32 connections open, each for up to the 10 seconds
+  a request's headers may take (and, to a presenter reading bodies, 10 more
+  for the body); a request the presenter refuses holds one no longer than
+  that, since no refresh runs for it.
 - **Runners.** A target whose runner isolates the network (a container) has
   its own `127.0.0.1` and cannot reach the listener, as it cannot reach the
   helper socket. heph cannot tell which runners do, so it warns when a

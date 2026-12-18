@@ -43,7 +43,9 @@
 //! hand-written `helper = {"presenter": "gcp.adc"}` takes no setting.
 //!
 //! Who can read the token: the endpoint answers only a request carrying the
-//! secret, which only the presented 0600 file holds. The target, and
+//! secret, which only the presented 0600 file holds, and it judges that in
+//! `admit`, before the host fetches the token: a request without it makes
+//! the run refresh nothing. The target, and
 //! anything it runs, can read that file, and so can another process of the
 //! same user; a process that cannot read it cannot get the token. A web
 //! page cannot either: the host refuses a request whose `Host` is not the
@@ -53,7 +55,7 @@
 use crate::{PLUGIN, adc_claim};
 use hplugin::credential::kit::{accepts, decode_config, exact, path_string, require, strings};
 use hplugin::credential::{
-    CheckRequest, Claim, CredentialPresenter, ListenerDecl, ListenerHandle, Material,
+    Admission, CheckRequest, Claim, CredentialPresenter, ListenerDecl, ListenerHandle, Material,
     PresentRequest, PresenterDecl, Rendered, ServeRequest, ServeResponse,
 };
 use std::collections::BTreeMap;
@@ -160,6 +162,13 @@ impl CredentialPresenter for GcpAdc {
         })
     }
 
+    /// Everything but a refresh-token grant to `/token` carrying the
+    /// listener's secret is refused here, before the host fetches the token,
+    /// so a guess makes the run refresh nothing.
+    fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
+        Ok(judge(req).map_or(Admission::Admit, Admission::Refuse))
+    }
+
     fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -183,27 +192,34 @@ fn adc_document(listener: &ListenerHandle) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The response to `req` at `now` (Unix seconds): the token endpoint, or a
-/// 404.
+/// The response to `req` at `now` (Unix seconds): the current access token
+/// for a request [`judge`] admits, its refusal otherwise. `serve` judges
+/// again, though the host calls it only for an admitted request: the token
+/// is never in an answer the judgement did not allow.
 fn answer(req: &ServeRequest, now: u64) -> ServeResponse {
+    judge(req).unwrap_or_else(|| token(req, now))
+}
+
+/// The refusal of `req`, or `None` for the one request answered: the token
+/// endpoint the presented ADC document names, a POST of a refresh-token
+/// grant whose `refresh_token` is the listener's secret, which only that
+/// document holds. Every other path is a 404. Reads no material.
+fn judge(req: &ServeRequest) -> Option<ServeResponse> {
     if req.path != TOKEN_PATH {
-        return text(
+        return Some(text(
             404,
             &format!(
                 "{}: not served: heph answers only POST {TOKEN_PATH}\n",
                 req.path
             ),
-        );
+        ));
     }
-    refresh(req, now)
-}
-
-/// The token endpoint the presented ADC document names: a refresh-token
-/// grant whose `refresh_token` is the listener's secret, which only that
-/// document holds, answered with the current access token.
-fn refresh(req: &ServeRequest, now: u64) -> ServeResponse {
     if req.method != "POST" {
-        return oauth_error(405, "invalid_request", "the token endpoint takes a POST");
+        return Some(oauth_error(
+            405,
+            "invalid_request",
+            "the token endpoint takes a POST",
+        ));
     }
     let mut grant = None;
     let mut presented = None;
@@ -215,22 +231,22 @@ fn refresh(req: &ServeRequest, now: u64) -> ServeResponse {
         }
     }
     if grant.as_deref() != Some("refresh_token") {
-        return oauth_error(
+        return Some(oauth_error(
             400,
             "unsupported_grant_type",
             "only grant_type=refresh_token is answered",
-        );
+        ));
     }
     if req.secret.is_empty()
         || !presented.is_some_and(|p| same(p.as_bytes(), req.secret.as_bytes()))
     {
-        return oauth_error(
+        return Some(oauth_error(
             401,
             "invalid_grant",
             "the refresh_token is not the one heph presented to this run",
-        );
+        ));
     }
-    token(req, now)
+    None
 }
 
 /// `a == b`, in time that does not depend on where they differ.

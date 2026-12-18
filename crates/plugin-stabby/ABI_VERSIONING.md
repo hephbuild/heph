@@ -283,12 +283,16 @@ skipped in silence.
   kernel-picked port for the run's life and hands `present` a
   `ListenerHandle` in `PresentRequest.listener` (the address and a secret
   minted per listener; absent reads as none, and a presenter that declares
-  a listener refuses then); each request goes to the presenter method
-  `PRESENTER_SERVE` (7): a `ServeRequest` (method, path, query, the declared
-  headers, the body when declared, the listener's secret, the current
-  material or why there is none, the presenter's config) answered by a
-  `ServeResponse` (status, headers, body). A method id and serde-default
-  fields, not a layout of their own.
+  a listener refuses then); each request goes first to the presenter method
+  `PRESENTER_ADMIT` (8): a `ServeRequest` with no material (method, path,
+  query, the declared headers, the body when declared, the listener's
+  secret, the presenter's config) answered by an `Admission` (`"admit"`, or
+  `{"refuse": ServeResponse}`, written back without fetching any material);
+  an error, a guest SDK that predates the method included, is a 500 with
+  nothing fetched. Only an admitted request goes to `PRESENTER_SERVE` (7):
+  the same `ServeRequest` with the current material or why there is none,
+  answered by a `ServeResponse` (status, headers, body). Method ids and
+  serde-default fields, not a layout of their own.
   Every request and reply struct
   (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
   as its default, so a field added in a patch decodes at both ends.
