@@ -396,7 +396,12 @@ pub struct Engine {
     /// Serializes acquisition across processes, per resolution key. Two
     /// concurrent `heph` invocations must not both drive an interactive vendor
     /// CLI for the same credential.
-    pub(crate) credential_lock: crate::engine::credential::CredentialLock,
+    /// Shared with the store's sweep, which runs off the build in a blocking
+    /// task and must not keep the engine alive.
+    pub(crate) credential_lock: Arc<crate::engine::credential::CredentialLock>,
+    /// The credential store's sweep runs once per engine, at its first
+    /// acquisition (`Engine::sweep_credential_store_once`).
+    pub(crate) credential_store_swept: std::sync::Once,
 
     /// Deferred option values, keyed on the *producer's* `hashin`.
     ///
@@ -982,8 +987,10 @@ impl Engine {
         let credential_lock_dir = lock_dir.join("auth");
         std::fs::create_dir_all(&credential_lock_dir)
             .with_context(|| format!("create credential lock dir {credential_lock_dir:?}"))?;
-        let credential_lock =
-            crate::engine::credential::CredentialLock::new(cfg.lock_backend, credential_lock_dir);
+        let credential_lock = Arc::new(crate::engine::credential::CredentialLock::new(
+            cfg.lock_backend,
+            credential_lock_dir,
+        ));
 
         // Remote caches: backends are constructed synchronously here (no
         // network); latency ordering is measured lazily on first use.
@@ -1102,6 +1109,7 @@ impl Engine {
             scratch_lock,
             credential_cache: Default::default(),
             credential_lock,
+            credential_store_swept: std::sync::Once::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),
             remote_caches,
             functions: Arc::new(FunctionRegistry::default()),

@@ -883,6 +883,22 @@ only once the material has earned the right to outlive the process. An unbounded
 producer credential works for the whole run; what it does not do is leave a
 `0600` secret behind that only `heph auth logout` would collect.
 
+An entry nothing asks for again — its declaration changed, so its key did —
+would otherwise stay until `heph auth logout`. The store cannot tell which
+keys a workspace can still produce (a key is a digest, and an entry records no
+parents), so it sweeps what no process could be *served* instead. The first
+time an engine reaches the disk tier, it starts a sweep off the build that
+removes every entry `get` would refuse at that moment (lapsed, inside its skew
+margin, or with no expiry) with its files; every `files/<key>` whose entry is
+gone; and the staged files of dead processes. It keeps a usable entry, an entry
+that does not parse (a write may be in flight), an entry in another store
+format, and any name that is not a resolution key. Each key is removed only
+under its acquisition lock, taken without waiting — a key whose lock is held
+is skipped — and only after its entry is read again under that lock, so an
+acquisition's fresh write is never taken for the stale entry it replaced. An
+orphan therefore lasts until the first `heph` process to acquire a credential
+after it lapses, not until logout.
+
 ## Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
 
 These speak the registry protocol in-process rather than spawning a tool, so
