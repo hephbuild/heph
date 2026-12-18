@@ -9,7 +9,9 @@ gets lint targets for each of its packages:
 - `lint-check` (`go_lint_gate`) fails on any finding in the reports
   golangci-lint would keep;
 - `lint` (`go_lint_fix`) applies the findings' suggested fixes to the
-  workspace.
+  workspace;
+- `lint-inspect` (`go_lint_inspect`, never listed) explains the package's
+  lint: see below.
 
 heph-govet runs golangci-lint v2.14.0's own linters, config loader and result
 processors, one package per process, so a package's findings are the ones
@@ -33,6 +35,29 @@ with its license text), `heph-govet_source.tar.gz` (the source of
 `tools/heph-govet` the binaries were built from, reproducible from the tree)
 and `heph-govet_SOURCE` (which points at the tarball and names the commit)
 beside the `heph-govet_<os>_<arch>` binaries.
+
+## Why a finding was or was not reported
+
+`//pkg:lint-inspect` says what the package's lint does: the config and its
+version, each enabled linter with what enabled it (`default: <group>`, or
+the `enable` entry at config:line), the issue caps, the exclusions, and the
+findings golangci-lint's processors suppressed, counted by reason (`nolint`,
+`exclusion_rule`, `exclusion_preset`, `generated`, `path_exclusion`,
+`uniq_by_line`) with where each was suppressed. It reads the reports
+`lint-check` cached and runs only `heph-govet -explain`, so after a passing
+`lint-check` it lints nothing again.
+
+It has two outputs, read with `heph run`'s output flags:
+
+```
+heph run //svc/api:lint-inspect --cat-out --output text   # the explanation
+heph run //svc/api:lint-inspect --cat-out --output json   # the same, as a document
+```
+
+The `json` document (`lint-inspect.json`) is versioned by its `schema` field
+and carries the rendering as `text`. A plain `--cat-out` prints both outputs,
+the text first. A failing `lint-check` whose reports suppressed anything
+ends with the count and the first command above.
 
 ## Release notes
 

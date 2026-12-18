@@ -2,10 +2,12 @@
 //!
 //! The per-package `lint-inspect` target reads the cached analyze reports the
 //! gate reads and runs `heph-govet -explain` over the module's golangci config,
-//! and writes `lint-inspect.json`: the config, the enabled linters with what
-//! enabled each (config:line), the caps, the exclusions, and the suppressed
-//! findings by reason. The host's `inspect lint` prints its `text`, or the
-//! whole document under `--json`; it knows nothing of Go (U27).
+//! and writes two outputs: `text` (`lint-inspect.txt`, the human rendering)
+//! and `json` (`lint-inspect.json`: the config, the enabled linters with what
+//! enabled each (config:line), the caps, the exclusions, the suppressed
+//! findings by reason, and the same rendering as `text`). Nothing in the host
+//! knows of it (U27): it is read with the generic output flags,
+//! `heph run //pkg:lint-inspect --cat-out --output text` (or `json`).
 //!
 //! Cacheable, and no other target reads it: after a passing `lint-check` it
 //! runs only `-explain`, everything upstream being a cache hit.
@@ -40,11 +42,16 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// The target's name: one per linted package, resolved on `get` only, never
-/// listed (nothing selects it but `inspect lint`).
+/// listed (nothing selects it but its address; a failing gate names it).
 pub(crate) const LINT_INSPECT_TARGET: &str = "lint-inspect";
 
-/// The document the target writes.
-const LINT_INSPECT_FILE: &str = "lint-inspect.json";
+/// The output group holding the human rendering, and its file.
+pub(crate) const LINT_INSPECT_TEXT_GROUP: &str = "text";
+const LINT_INSPECT_TEXT_FILE: &str = "lint-inspect.txt";
+
+/// The output group holding the JSON document, and its file.
+const LINT_INSPECT_JSON_GROUP: &str = "json";
+const LINT_INSPECT_JSON_FILE: &str = "lint-inspect.json";
 
 /// The document's `schema`. A bump is for a change to an existing field's
 /// meaning; a new field is not one.
@@ -63,7 +70,8 @@ const GOVET_MISMATCH: &str = "heph-govet and the Go plugin come from one heph re
      rebuild heph-govet from it";
 
 /// 1: the first version.
-const GO_LINT_INSPECT_FORMAT_VERSION: u32 = 1;
+/// 2: two named outputs, `text` and `json`, in place of one unnamed JSON one.
+const GO_LINT_INSPECT_FORMAT_VERSION: u32 = 2;
 
 pub struct GoLintInspectDriver {
     /// Default exec runner for heph-govet, from the plugin's `runner:` option.
@@ -184,11 +192,23 @@ impl ManagedDriver for GoLintInspectDriver {
             runner,
         };
         let hash = def_hash("go_lint_inspect", &req.target_spec.addr, &def);
-        let outputs = pkg_outputs(
+        let mut outputs = pkg_outputs(
             pkg.as_str(),
-            &HashMap::from([(String::new(), vec![LINT_INSPECT_FILE.to_string()])]),
+            &HashMap::from([
+                (
+                    LINT_INSPECT_TEXT_GROUP.to_string(),
+                    vec![LINT_INSPECT_TEXT_FILE.to_string()],
+                ),
+                (
+                    LINT_INSPECT_JSON_GROUP.to_string(),
+                    vec![LINT_INSPECT_JSON_FILE.to_string()],
+                ),
+            ]),
             &CodegenMode::None,
         );
+        // A stable order, `text` first: a reader of every group (a plain
+        // `--cat-out`) gets the rendering, then the document.
+        outputs.sort_by(|a, b| b.group.cmp(&a.group));
 
         Ok(ParseResponse {
             target_def: TargetDef {
@@ -277,8 +297,10 @@ impl GoLintInspectDriver {
         let explain = parse_explain(&output.stdout)?;
         let doc = InspectDoc::new(package, explain, suppressed)?;
         let json = serde_json::to_vec_pretty(&doc).context("encode the lint-inspect document")?;
-        std::fs::write(pkg_dir.join(LINT_INSPECT_FILE), json)
+        std::fs::write(pkg_dir.join(LINT_INSPECT_JSON_FILE), json)
             .context("write the lint-inspect document")?;
+        std::fs::write(pkg_dir.join(LINT_INSPECT_TEXT_FILE), &doc.text)
+            .context("write the lint-inspect text")?;
         Ok(())
     }
 }
@@ -510,7 +532,7 @@ impl InspectDoc {
     }
 }
 
-/// One record, as `inspect lint` prints it.
+/// One record, as the `text` output prints it.
 fn record_line(r: &SuppressedRecord) -> String {
     let mut line = if r.posn.is_empty() {
         format!("{}: {} finding(s)", r.file, r.count)
@@ -571,7 +593,7 @@ pub fn build_lint_inspect_spec(
         addr,
         driver: listed::DRIVER_LINT_INSPECT.to_string(),
         config,
-        // No labels: nothing selects it but `inspect lint`.
+        // No labels: nothing selects it but its address.
         labels: vec![],
         transitive: Default::default(),
         approval: Default::default(),

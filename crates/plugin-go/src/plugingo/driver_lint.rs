@@ -27,6 +27,7 @@
 //! which export-data-only linting cannot do.
 
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
+use crate::plugingo::driver_lint_inspect::{LINT_INSPECT_TARGET, LINT_INSPECT_TEXT_GROUP};
 use crate::plugingo::driver_lint_std_facts::{
     STD_FACTS_GROUP, is_std_facts_addr, staged_std_facts_path,
 };
@@ -1337,8 +1338,9 @@ struct GateFindings {
 
 impl GateFindings {
     /// The gate's failure message, or `None` when there is nothing to report.
-    /// It ends with the suppressed count and the command that lists them, for
-    /// package `pkg` (A18).
+    /// When something was suppressed, it ends with the count and the command
+    /// that prints package `pkg`'s `lint-inspect` text, which lists them
+    /// (A18).
     fn message(&self, pkg: &str) -> Option<String> {
         if self.total == 0 {
             return None;
@@ -1348,16 +1350,24 @@ impl GateFindings {
             msg.push('\n');
             msg.push_str(line);
         }
-        msg.push_str(&format!(
-            "\n{} suppressed; heph inspect lint //{pkg}",
-            self.suppressed
-        ));
+        if self.suppressed > 0 {
+            let findings = if self.suppressed == 1 {
+                "finding"
+            } else {
+                "findings"
+            };
+            msg.push_str(&format!(
+                "\n{} {findings} suppressed; run `heph run //{pkg}:{LINT_INSPECT_TARGET} \
+                 --cat-out --output {LINT_INSPECT_TEXT_GROUP}` for why",
+                self.suppressed
+            ));
+        }
         Some(msg)
     }
 }
 
 /// The suppressed findings of the selected reports, every reason summed, as
-/// [`merged_suppressed`] counts them: the number `inspect lint` prints.
+/// [`merged_suppressed`] counts them: the number `lint-inspect` prints.
 fn suppressed_total(selected: &SelectedReports) -> u64 {
     merged_suppressed(selected, 0)
         .values()
@@ -2841,8 +2851,35 @@ mod tests {
         );
         let msg = g.message("m").unwrap();
         assert!(
-            msg.ends_with("\n3 suppressed; heph inspect lint //m"),
+            msg.ends_with(
+                "\n3 findings suppressed; run \
+                 `heph run //m:lint-inspect --cat-out --output text` for why"
+            ),
             "{msg}"
+        );
+        // One is singular.
+        let one = GateFindings { suppressed: 1, ..g };
+        assert!(
+            one.message("a/b").unwrap().ends_with(
+                "\n1 finding suppressed; run \
+                 `heph run //a/b:lint-inspect --cat-out --output text` for why"
+            ),
+            "{msg}"
+        );
+    }
+
+    /// A18: a failing gate with nothing suppressed prints no suppressed line;
+    /// its message ends with its last finding.
+    #[test]
+    fn gate_message_has_no_suppressed_line_for_zero() {
+        let findings = serde_json::json!({"example.com/m": {"errcheck": [
+            finding("errcheck", "m/a.go", 1, "unchecked error"),
+        ]}});
+        let g = gate_of(&[("v=a", report_of(findings))]);
+        assert_eq!(g.suppressed, 0);
+        assert_eq!(
+            g.message("m").as_deref(),
+            Some("lint found 1 issue(s):\nm/a.go:1:1: unchecked error (errcheck)")
         );
     }
 
@@ -2984,6 +3021,38 @@ mod tests {
         assert_eq!(r.findings.len(), 1);
     }
 
+    /// `heph:meta.suppressed` is decoded strictly: a block of another shape
+    /// (a list, a reason that is not an object, a count that is not a
+    /// number) refuses the report, so the gate errors rather than passing or
+    /// failing on findings it read beside a block it could not. Inside the
+    /// shape, an unknown reason and a record's unknown field still decode
+    /// (A16: a new reason is not a version bump).
+    #[test]
+    fn suppressed_block_of_another_shape_refuses_the_report() {
+        let findings = serde_json::json!({"m": {"gosec": [finding("gosec", "m/a.go", 1, "x")]}});
+        for bad in [
+            serde_json::json!([{"reason": "nolint", "count": 1}]),
+            serde_json::json!({"nolint": 3}),
+            serde_json::json!({"nolint": {"count": "3"}}),
+            serde_json::json!({"nolint": {"count": 1, "sample": {"posn": "m/a.go:1:1"}}}),
+        ] {
+            let report = report_with_suppressed("plain", findings.clone(), bad.clone());
+            let err = parse_report(&report).expect_err(&format!("{bad} must be refused"));
+            assert!(
+                format!("{err:#}").contains("decode the lint report's \"heph:meta\""),
+                "{bad}: {err:#}"
+            );
+        }
+        let ok = report_with_suppressed(
+            "plain",
+            findings,
+            serde_json::json!({"a_later_reason": {"count": 2, "later_field": true,
+                "sample": [{"posn": "m/a.go:2:1", "later_field": 1}]}}),
+        );
+        let g = gate_of(&[("v=a", ok)]);
+        assert_eq!((g.total, g.suppressed), (1, 2));
+    }
+
     /// Every path is workspace-relative, written by heph-govet: the old
     /// `relativize_report_paths` is gone, and an absolute path is refused in a
     /// finding's file, its `posn` and a fix's `filename` (A16).
@@ -3067,10 +3136,9 @@ mod tests {
         assert_eq!(g.hidden, vec!["2 more hidden by max-same-issues: 3"]);
         let msg = g.message("m").unwrap();
         assert!(msg.starts_with("lint found 5 issue(s):"), "{msg}");
+        // Nothing suppressed: no suppressed line.
         assert!(
-            msg.ends_with(
-                "2 more hidden by max-same-issues: 3\n0 suppressed; heph inspect lint //m"
-            ),
+            msg.ends_with("\n2 more hidden by max-same-issues: 3"),
             "{msg}"
         );
 

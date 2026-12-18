@@ -241,24 +241,37 @@ async fn gate_message_whole(ws: &htestkit::Workspace, pkg: &str) -> Option<Strin
         .map(|err| format!("{err:#}"))
 }
 
-/// `pkg`'s `lint-check` error message without its last line, or `None` when
-/// the gate passes. That line, `N suppressed; heph inspect lint //pkg`, ends
-/// every failing gate's message (A18).
+/// `pkg`'s `lint-check` error message without its suppressed line, or `None`
+/// when the gate passes. That line, `N finding(s) suppressed; run …`, ends a
+/// failing gate's message when something was suppressed (A18).
 async fn gate_message(ws: &htestkit::Workspace, pkg: &str) -> Option<String> {
     Some(findings_part(&gate_message_whole(ws, pkg).await?, pkg))
 }
 
-/// `msg` without the suppressed line every failing gate's message ends with.
+/// The line a failing gate's message ends with when `n` findings of `pkg`
+/// were suppressed.
+fn suppressed_line(n: u64, pkg: &str) -> String {
+    let findings = if n == 1 { "finding" } else { "findings" };
+    format!(
+        "{n} {findings} suppressed; run `heph run //{pkg}:lint-inspect --cat-out --output text` \
+         for why"
+    )
+}
+
+/// `msg` without its suppressed line, when it has one.
 fn findings_part(msg: &str, pkg: &str) -> String {
-    let suffix = format!(" suppressed; heph inspect lint //{pkg}");
-    // No newline: the whole message is checked as the last line, and fails.
-    let (head, last) = msg.rsplit_once('\n').unwrap_or(("", msg));
-    assert!(
-        last.strip_suffix(&suffix)
-            .is_some_and(|n| n.parse::<u64>().is_ok()),
-        "the message ends with the suppressed line: {msg}"
-    );
-    head.to_string()
+    let Some((head, last)) = msg.rsplit_once('\n') else {
+        return msg.to_string();
+    };
+    let suppressed = last
+        .split_once(' ')
+        .and_then(|(n, _)| n.parse::<u64>().ok())
+        .is_some_and(|n| n > 0 && last == suppressed_line(n, pkg));
+    if suppressed {
+        head.to_string()
+    } else {
+        msg.to_string()
+    }
 }
 
 /// A `.golangci.yml` enabling exactly `linters`, with `run.tests` set.
@@ -347,29 +360,32 @@ async fn lint_nolint_directive_in_a_test_file_is_used() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `lint-inspect.json` document a result holds.
-fn lint_inspect_doc(result: &heph::engine::EResult) -> serde_json::Value {
+/// Every file a result holds, by file name, sorted.
+fn output_files(result: &heph::engine::EResult) -> Vec<(String, Vec<u8>)> {
     use heph::hartifactcontent::WalkEntryKind;
-    let mut out = Vec::new();
+    let mut files = Vec::new();
     for artifact in &result.artifacts {
         for entry in artifact.walk().expect("walk artifacts") {
             let entry = entry.expect("artifact entry");
-            if let (true, WalkEntryKind::File { mut data, .. }) =
-                (entry.path.ends_with("lint-inspect.json"), entry.kind)
-            {
-                std::io::Read::read_to_end(&mut data, &mut out).expect("read document");
+            if let WalkEntryKind::File { mut data, .. } = entry.kind {
+                let mut out = Vec::new();
+                std::io::Read::read_to_end(&mut data, &mut out).expect("read output");
+                let name = entry.path.file_name().expect("a file name");
+                files.push((name.to_string_lossy().into_owned(), out));
             }
         }
     }
-    serde_json::from_slice(&out).expect("lint-inspect.json is a JSON document")
+    files.sort();
+    files
 }
 
-/// A18: after a passing `lint-check`, `lint-inspect` (what `heph inspect
-/// lint` prints) reads the reports the gate cached and executes nothing
-/// upstream. Its document names the config line that enabled each linter
-/// and the `//nolint` directive that suppressed a finding, with its
-/// position; `--json` passes this document through as written. A failing
-/// gate then names the suppressed count and the command.
+/// A18: after a passing `lint-check`, `lint-inspect` reads the reports the
+/// gate cached and executes nothing upstream. It has two outputs, read with
+/// the generic output flags: `text` (`--cat-out --output text`, what a
+/// failing gate names) and `json`, the document, which carries the same
+/// text. The document names the config line that enabled each linter and
+/// the `//nolint` directive that suppressed a finding, with its position. A
+/// failing gate then names the suppressed count and the command.
 #[tokio::test]
 async fn lint_inspect_explains_a_passing_gate_from_its_cache() -> anyhow::Result<()> {
     require_go!();
@@ -403,7 +419,29 @@ async fn lint_inspect_explains_a_passing_gate_from_its_cache() -> anyhow::Result
         "the reports are its inputs: {outcomes:#?}"
     );
 
-    let doc = lint_inspect_doc(&*ws.run("//lib:lint-inspect").await?);
+    // `--output json` / `--output text`: each group is its one file.
+    let json = output_files(&*ws.run_addr_outputs("//lib:lint-inspect", &["json"]).await?);
+    let [(json_name, json)] = &json[..] else {
+        panic!("one file in the json output: {json:?}")
+    };
+    assert_eq!(json_name, "lint-inspect.json");
+    let doc: serde_json::Value = serde_json::from_slice(json)?;
+    let text = output_files(&*ws.run_addr_outputs("//lib:lint-inspect", &["text"]).await?);
+    let [(text_name, text_bytes)] = &text[..] else {
+        panic!("one file in the text output: {text:?}")
+    };
+    assert_eq!(text_name, "lint-inspect.txt");
+    assert_eq!(
+        std::str::from_utf8(text_bytes)?,
+        doc["text"].as_str().expect("a text string"),
+        "the text output is the document's rendering"
+    );
+    // Every output (a plain `--cat-out`): both files, nothing else.
+    let all: Vec<String> = output_files(&*ws.run("//lib:lint-inspect").await?)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(all, ["lint-inspect.json", "lint-inspect.txt"]);
     let shown = serde_json::to_string_pretty(&doc)?;
     assert_eq!(doc["schema"], 1, "{shown}");
     assert_eq!(doc["config"], ".golangci.yml", "{shown}");
@@ -457,7 +495,7 @@ async fn lint_inspect_explains_a_passing_gate_from_its_cache() -> anyhow::Result
         .await
         .expect("the unchecked call fails the gate");
     assert!(
-        msg.ends_with("\n1 suppressed; heph inspect lint //lib"),
+        msg.ends_with(&format!("\n{}", suppressed_line(1, "lib"))),
         "{msg}"
     );
     Ok(())
