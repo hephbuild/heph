@@ -88,7 +88,7 @@ DEC=(); [ -f "$ST/decisions.json" ] && DEC=(--decisions "$ST/decisions.json")
 ## 2. Index
 
 The spec's named tests are checked against the top's head: a missing one is a weakening, and
-each weakening needs a Scrutinize card. Write the names from the Test column of every Tests
+the decider decides each weakening (§5). Write the names from the Test column of every Tests
 table in the spec, including tables under other headings, one per line:
 
 ```bash
@@ -96,7 +96,7 @@ rg '^\|' <spec>.md | rg -o '`[a-z][a-z0-9]*(_[a-z0-9]+)+`' | tr -d '`' | sort -u
 ```
 
 That command over-collects (`cfg_attr`, `in_place`). Read the file and keep only test names: a
-wrong name becomes a "missing spec test" card the decider has to answer.
+wrong name becomes a "missing spec test" weakening the decider has to decide.
 
 ```bash
 "$SP/brief" index --pin "$SP/pin.json" --spec-tests "$SP/spec-tests.txt" "${DEC[@]}" --out "$SP/index"
@@ -104,7 +104,7 @@ wrong name becomes a "missing spec test" card the decider has to answer.
 
 `index.md` has one section per layer: its range, changed and live line counts, the Scrutinize
 **budget**, the layer's **fingerprint**, what is Counted, the weakenings (each with the id a
-card must cite), and every live range with its floor, flags and enclosing symbol. Then the files
+verdict item, or a card, must cite), and every live range with its floor, flags and enclosing symbol. Then the files
 several layers touch and the near-identical added blocks. With `--decisions`, "Earlier
 decisions" lists each of the user's answers with where its code is now (unchanged, changed or
 gone, computed from the pins) and what the decider does with it. `index.json` is the same data.
@@ -128,7 +128,9 @@ It prints `no surface: #<PR> at <short head>` for a layer with no file. It rewri
 another finding next round; a qualified one names the finding on that code only. Carry and render
 refuse a surface whose ids are not qualified with the pinned heads, so build it only this way,
 never by hand or with `jq`. Each surface item becomes a card carrying it (`surfaced:` its
-qualified id), at no lower tier than the agent's own call (I4).
+qualified id), at no lower tier than the agent's own call (I4). A `weakened-test` item (a
+test-coverage gap or a weakened test) is the exception: the decider decides it as a verdict item
+at any tier (§5).
 
 ## 4. Scouts
 
@@ -207,7 +209,8 @@ It keeps every item of last round (every tier, cards whole, AI-cleared groups, a
 `not_in_code` points that still apply) whose every range still hashes as it did, moved to where
 its lines are now, in `$SP/carried.json`. `carry.md` lists, per layer, what was carried, what was
 not and why (a range changed or gone, a test gone, a floor raised), and the live ranges no
-carried item covers, with the weakenings and board items no carried card answers. That list is
+carried item covers, with the weakenings no carried verdict or card answers and the board items
+no carried item carries. That list is
 the decider's work. Nobody reads `carried.json`; merge does.
 
 A carried card keeps its board link only when this round's surface has that exact qualified id,
@@ -261,9 +264,26 @@ Its brief states:
   (I7). Never demote a card to fit.
 - **Every item has ranges** (I12), and its claim and question are about those lines. A point
   with no code goes in `not_in_code`, with a link to where it was raised.
-- **Every weakening id** in the index needs a Scrutinize card that lists it in `weakenings`.
-- **Every board item** is carried by a card with `surfaced: <id>` (the qualified id, copied
-  from `surface.json`), at no lower tier than its `tier`. A `surfaced` that names no item of
+- **Test points are decided by the AI, not asked.** The user does not read tests. A test point is
+  a weakening from the index, a `weakened-test` board item, or any "X is untested" a scout
+  proposes. Read the tests and the code, and write a **verdict item**: tier `glance` or
+  `ai-cleared`, no question, no options, and `verdict` with its `kind` and `reason` (at most 300
+  characters):
+  - `covered`: a test at the head covers it. Name the tests in `tests`; each must exist there.
+  - `add-test`: a test must be added or fixed. `ask` (at most 300) says what it asserts and in
+    which layer or crate. The page shows it as a change request decided by AI.
+  - `not-needed`: no test is needed, or the spec's name is not a real test. Say why.
+
+  A verdict item lists each weakening it answers in `weakenings`. Render refuses a weakening id
+  that no verdict item or Scrutinize card lists.
+- **A test point is a card only when the AI cannot decide it**, which is rare. That card has
+  reason `weakened-test` and an `escalation` (at most 300 characters) saying why the user must
+  decide, such as a test that now accepts a different result where which result is right is a
+  product call. When the question is about the behavior and not the test, the card takes the
+  behavior's reason. Render refuses a `weakened-test` card without `escalation`.
+- **Every board item** is carried by an item with `surfaced: <id>` (the qualified id, copied
+  from `surface.json`), at no lower tier than its `tier`. The one exception: a `weakened-test`
+  board item may be carried by a verdict item at any tier. A `surfaced` that names no item of
   this round's surface is refused. Its board notes go in `board` with their status.
 - **Write every card for a reviewer who has not read this code.** Context outweighs a short
   diff. Every Scrutinize card answers three things: what is this for, what reaches it, and what
@@ -286,13 +306,15 @@ Its brief states:
   scouts propose them.
 - **Keep `ranges` to the lines that carry the decision**, not a whole 130-line function. Context
   and `used_by` give the surroundings.
-- `tests` names tests that pin the card's behavior; each must exist at the layer's head.
+- `tests` names tests that pin the card's behavior, or that cover a `covered` verdict; each must
+  exist at the layer's head. A card says nothing about whether its tests suffice: a gap is a
+  verdict item of its own.
 - `proposed_by` is the board agent, `scout:<agent>`, or `decider`. Its own reads go in `reads`
   with `agent: "decider"`.
 - **Every option says whether it asks for a change** (`change: true`) or keeps the code as it is
   (`change: false`: accept, ignore, defer). A Scrutinize card has at least one of each, so "it's
   fine" is one click; render refuses it otherwise.
-- Output: `$SP/triage.json`, format `heph-review-brief-triage/4` (FORMAT.md). Return the path.
+- Output: `$SP/triage.json`, format `heph-review-brief-triage/5` (FORMAT.md). Return the path.
 
 ## 6. Stack review
 
@@ -302,6 +324,12 @@ included: it can promote them like any other), the spec's
 Invariants, Decisions and Accepted exemptions, the PR descriptions and commit messages (in
 `index.md`), and the output path. State
 I11 in the brief as for the decider. It can only promote (I4).
+
+It reads the verdict items as it reads the AI-cleared tier: the user will not. On a verdict it
+disagrees with, it either turns a `covered` or `not-needed` verdict into `add-test` (a
+promotion with `verdict`, at the same tier) or, when the user must decide, escalates the item
+into a card (a promotion to Scrutinize with the card text and an `escalation`). It cannot turn
+`add-test` into anything else.
 
 A BLOCKER or defect it reports is not a card: it goes to a fix round before anything is
 published. Report it to the user with `file:line` and stop. The brief is cut again after the fix
@@ -355,20 +383,28 @@ picking the selected answer again reopens it. A decided card folds to its title 
 (a keeping answer at once, a change answer when the user folds it after the note), and it loads
 folded, after the open cards in its layer. That includes a change asked for in an earlier
 round that is not done yet. "Show card" unfolds it. A Glance or AI-cleared item has "Fine" and "Needs a
-change" and a note. Each layer ends with "Settled earlier": what the user settled on an earlier
+change" and a note. Test points are under each layer's folded "Tests, decided by AI", whose
+header counts them by kind: they are not cards, and no count of open cards includes them. Each
+shows its kind, claim, reason and covering tests or ask, and answers the same way. With no
+answer, an `add-test` verdict is a change request and the other kinds are settled, both marked
+"decided by AI"; an answer overturns it. Each layer ends with "Settled earlier": what the user settled on an earlier
 page whose code has not changed, with that answer, out of the budget and not asked again. A card
 whose code still holds a change the user asked for says "not done yet"; one whose code changed
 since an answer shows the answer. Answers stay in the user's browser, keyed by the code's
 content, and no agent can read them. At the bottom:
 
 - **Copy GitHub review** copies every change request and every note as markdown; a settled card
-  with no note is left out. It goes into the PR's "Review changes" box, where the user requests
-  changes or approves.
+  with no note is left out. An `add-test` verdict the user has not overturned is a change
+  request marked "decided by AI", with its ask. It goes into the PR's "Review changes" box, where
+  the user requests changes or approves.
 - **Copy fix prompt** copies the same list behind a `/goal apply my review of the stack …` line.
-  It starts a fresh session that makes the changes, layer by layer.
+  It starts a fresh session that makes the changes, layer by layer, and writes each test an AI
+  verdict asks for.
 - **Copy decisions for the next round** copies every settled and change-requested card and item
   as a ```` ```json ```` block (`heph-review-brief-decisions/1`, FORMAT.md). It is how the answers
-  reach the next round.
+  reach the next round. A verdict the user did not answer is left out, since it is the AI's
+  decision and the next round makes it again; one the user answered, an overturn included, is
+  carried.
 
 At the end of every round, tell the user: when they have answered, press "Copy decisions for the
 next round" and paste the block into the session that runs the next `/review-brief <pr>`, so
@@ -402,6 +438,7 @@ scouts of every unchanged layer. A `$ST` from before `brief plan` (a `fingerprin
 | **Scrutinize** | A change that needs the user's judgment | A card, top to bottom: title, question, options with their impact, context, diagram, examples, diff, where it's used, why it's flagged, then commits, tests, board and other layers | The decider, for a reason from the list below |
 | **Glance** | A change in protected code, or a notable one, the decider is confident in | Its title (or claim) and a collapsed diff | The decider. Protected paths and tripwires cannot go lower |
 | **AI-cleared** | The rest of the live code | One line per group, the diff one click away | The decider, then the stack reviewer |
+| *Verdict items* | Not a tier: test points the AI decided (`covered`, `add-test`, `not-needed`), each a Glance or AI-cleared item whose lines count at that tier | One line per test point under the layer's folded "Tests, decided by AI": the kind, claim, reason, covering tests or ask, the diff one click away. Off the card budget | The decider, then the stack reviewer, who can turn one into `add-test` or escalate it into a card |
 | **Counted** | Tests, moved blocks, renames, docs, lockfiles, generated code, lines a higher layer replaces | File names and line counts | The program |
 
 ## Reasons a change is Scrutinize
@@ -422,8 +459,8 @@ fails when this table or FORMAT.md's list drifts from it.
 | `unsafe-seam` | `unsafe`, FFI, anything that could panic across the plugin seam |
 | `platform` | A `cfg(target_os)` or `cfg(target_arch)` split in behavior |
 | `decision` | A deviation from the spec, an accepted exemption, an overruled or open board finding, a new dependency, a changed default, a breaking change |
-| `low-confidence` | The decider could not convince itself the change is right, or no test pins it |
-| `weakened-test` | A deleted test, a new `#[ignore]`, a test that lost assertions, a spec test that is missing |
+| `low-confidence` | The decider could not convince itself the change is right. That no test pins it is a test point: a verdict item, not this reason |
+| `weakened-test` | A deleted test, a new `#[ignore]`, a test that lost assertions, a spec test that is missing, a coverage gap. Decided by the AI as a verdict item; a card only with an `escalation` saying why the AI cannot decide |
 | `stack-design` | The stack reviewer's: the same concept built twice, a bypassed helper, a misplaced layer boundary, dead code a lower layer left |
 
 ## What the user is asked to trust
@@ -433,6 +470,10 @@ The page states these, and the user accepts them knowingly:
 - **AI-cleared code is trusted to the triage.** The floor (I3) and promote-only (I4) bound the
   damage; they do not remove it. A wrong change in an unprotected file that the decider and the
   stack reviewer both judged fine reaches `master` unread.
+- **Test points are trusted to the AI's verdict.** Whether a test covers a change, must be added
+  or is not needed is decided by the decider and checked by the stack reviewer; the user sees
+  each verdict folded and is asked about one only when the AI escalated it. A `covered` verdict
+  names tests that exist at the head, but nothing checks that they assert what the reason says.
 - **Moves are trusted by text.** A block counts as moved when its lines are identical after
   trimming. A move that changes meaning through its new surroundings is not detected; a move into
   or within a protected path is Glance for that reason.

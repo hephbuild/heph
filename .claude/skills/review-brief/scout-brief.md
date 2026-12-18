@@ -32,8 +32,16 @@ range with a `note`, `examples` taken from the real code or a test (an actual er
 output or BUILD snippet, labelled such as "Before" / "After"), and a Mermaid `diagram` when the
 change is about a flow, an ordering, a boundary or data crossing components. Keep `ranges` to
 the lines that carry the change, not a whole function.
+Test points are decided, not asked: the user does not read tests. When a change looks untested,
+or a test was deleted, ignored or lost assertions, propose a candidate with reason
+`weakened-test` on the code it is about, and your `verdict` with its evidence: `covered` with
+the covering tests in `tests` ([{name, path}], each a test at {{head}} that asserts the
+behavior; `git grep -n <name> {{head}}`), `add-test` with `ask` (what the test must assert, and
+in which crate), or `not-needed` with why. Each verdict has a `reason` (one or two sentences, at
+most 300 characters). The decider checks it.
 Write {{out}}, format heph-review-brief-scout/1 (fields: format, agent, layer,
-candidates [{claim, reason, tier, why, ranges, context, examples, diagram, used_by}], reads
+candidates [{claim, reason, tier, why, ranges, context, examples, diagram, used_by,
+verdict {kind, reason, ask}, tests}], reads
 [ranges you read]). See
 .claude/skills/review-brief/FORMAT.md. `agent` is "{{agent}}"; `layer` is {{pr}}.
 Report in `reads` every range of this layer's diff you read: a range in a file the layer

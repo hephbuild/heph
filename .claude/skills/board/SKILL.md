@@ -108,6 +108,10 @@ Then a JSON code block headed `surface`: {"items": [...], "vouched": [...]}.
     (your call; the brief cannot put it lower), "status": fixed | overruled | open when it was a
     finding, "ranges": [{"path", "start", "end"}] on the head side ("side": "old" for removed
     lines)}. Every item has a range: a point with no code to show is not an item.
+    A test-coverage gap or a weakened test (deleted, newly ignored, fewer assertions, a spec
+    test missing) is reason weakened-test, on the code it is about. The brief decides it (the
+    test covers it, a test must be added, or none is needed) and shows the user the verdict, not
+    a question; your tier is not a floor for it.
   vouched: [{"path", "start", "end"}] you read and are willing to vouch for.
   Empty lists are a valid answer.
 ```

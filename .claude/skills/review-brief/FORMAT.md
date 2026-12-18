@@ -50,19 +50,22 @@ side, runs past the file's end, or holds none of the layer's changed lines.
 
 ## The four inputs
 
-### triage.json: `heph-review-brief-triage/4`
+### triage.json: `heph-review-brief-triage/5`
 
 The decider's answer. Version 2 added the card text a reviewer who has not read the code needs:
 `title`, `context`, `options`, `examples`, `diagram` and `used_by`. Version 3 added each option's
-`change`, since a card's answer is now its decision. Version 4 added `reopen`. Render refuses an
-older file; `brief carry` still reads last round's `/3` file, which reads the same.
+`change`, since a card's answer is now its decision. Version 4 added `reopen`. Version 5 added an
+item's `verdict` and `escalation`: a test point is decided by the AI, not asked. Render refuses an
+older file; `brief carry` still reads last round's `/3` or `/4` file, which reads the same. A
+carried `/4` weakened-test card with no `escalation` fails render's item checks at the new pins,
+so it is not carried and the decider decides it again.
 
 In round 2 and later the decider's triage holds only the new and changed items, and `brief carry
 merge` writes the whole one (below); render and the stack reviewer read that one.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `format` | string | `heph-review-brief-triage/4` |
+| `format` | string | `heph-review-brief-triage/5` |
 | `items` | Item[] | Every card and group |
 | `not_in_code` | NotInCode[], optional | Points with no code to show (I12). Not cards |
 | `reads` | Read[] | What the decider read |
@@ -88,7 +91,9 @@ merge` writes the whole one (below); render and the stack reviewer read that one
 | `start_from` | string[], optional | For a whole new file: the functions to read first |
 | `tests` | TestRef[], optional | Tests that pin it. Each must exist at the layer's head and not be `#[ignore]`d |
 | `board` | BoardNote[], optional | What each board agent said about this code |
-| `weakenings` | string[], optional | Ids of weakenings from the index this card answers. Only on a Scrutinize card counts |
+| `weakenings` | string[], optional | Ids of weakenings from the index this item answers. Only a verdict item or a Scrutinize card answers one |
+| `verdict` | Verdict, optional | Makes the item a test point the AI decided. Listed in the layer's `verdicts`, not its `cards`, and off the card budget |
+| `escalation` | string, optional | Why the AI cannot decide a test point itself, at most 300 characters. Only on a Scrutinize card; required on one whose reason is `weakened-test` |
 | `surfaced` | string, optional | The qualified `id` of the surface item this card carries; it must name an item of this round's surface |
 | `proposed_by` | string | Who proposed it: a board agent's name, `scout:<agent>`, `decider` |
 | `tiered_by` | string, optional | Defaults to `decider` |
@@ -120,6 +125,27 @@ or `no option has change: true`.
 
 **TestRef**: `name` (the test function's name), `path` (optional, narrows the lookup to one file).
 
+**Verdict**, the AI's decision on a test point (a weakening, a coverage gap a board agent or a
+scout raised, any other "X is untested"):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `kind` | string | `covered` (a test at the head covers it), `add-test` (a test must be added or fixed) or `not-needed` (no test is needed, or the spec's name is not a real test) |
+| `reason` | string | Why, at most 300 characters. Required |
+| `ask` | string | `add-test` only, and required there: what the new or fixed test asserts, and in which layer or crate. At most 300 characters |
+
+**The test-point rules**, each a render refusal:
+
+- A verdict item's tier is `glance` or `ai-cleared`, never `scrutinize`. It has no `question`,
+  no `options` and no `escalation`.
+- A `covered` verdict names its covering tests in the item's `tests` (each must exist at the head,
+  as any TestRef). An `add-test` verdict has `ask`; no other kind has one.
+- A Scrutinize card whose reason is `weakened-test` has `escalation`: the AI could not decide the
+  test point. A card whose question is about the behavior, not the test, takes the behavior's
+  reason. `escalation` anywhere but on a Scrutinize card is refused.
+- Every weakening the program found is listed in `weakenings` of a verdict item or a Scrutinize
+  card of its layer.
+
 **BoardNote**: `agent`, `said`, and `status`, one of `fixed`, `overruled`, `open`. An `open` or
 `overruled` note puts the card in "Decisions waiting for you".
 
@@ -147,7 +173,15 @@ text cites code (I12).
 **Promotion**: `item` (an id in the triage), `tier` (at least the item's current tier; lower is
 refused), `note` (why, shown as "raised by"), and `reason`, `title`, `context`, `question` and
 `options`, which fill the card's own when it had none. A promotion to Scrutinize supplies each one
-the item lacks; the card is then checked like any other.
+the item lacks; the card is then checked like any other. Two optional fields act on a verdict
+item:
+
+- `verdict`: turns a `covered` or `not-needed` verdict into `add-test` (with its `reason` and
+  `ask`), at the same tier. Any other change of kind is refused (I4), as is a `verdict` on an item
+  that has none, or with `tier: "scrutinize"` in the same promotion.
+- `escalation`: with `tier: "scrutinize"`, the verdict item becomes a card. Its verdict is
+  dropped, and the promotion supplies the card text and the `escalation` (required when the
+  reason is `weakened-test`).
 
 **Confirmation**: `layer` and `note`. The page then says "AI-approved: N lines, by triage and
 stack review" for that layer.
@@ -184,7 +218,9 @@ surface with an id that is not qualified with its layer's pinned head, or with a
 | `ranges` | RangeRef[] | The code it is about |
 
 Every surface item must be carried by a triage item whose `surfaced` is its `id`, at no lower
-tier, and every `surfaced` must name an item of the surface.
+tier, and every `surfaced` must name an item of the surface. The one exception: a surface item
+whose reason is `weakened-test` (a test-coverage gap or a weakened test) may be carried by a
+verdict item at any tier, since the brief decides it.
 
 ### scout.json: `heph-review-brief-scout/1`
 
@@ -200,15 +236,16 @@ One scout's answer for one layer, or for its part of a split layer.
 
 **ScoutCandidate**: `claim`, `reason` (optional), `tier` (its own call), `why` (optional, one
 line), `ranges`, and the optional proposals `context`, `examples`, `diagram` and `used_by`, in
-the Item's shapes. Render does not check a scout's proposals; it checks what the decider copies
-into the triage.
+the Item's shapes. A test point is proposed with `verdict` (a Verdict, the scout's call) and
+`tests` (TestRef[], the tests it found covering it), for the decider to check. Render does not
+check a scout's proposals; it checks what the decider copies into the triage.
 
 `brief check-scout --pin pin.json --plan plan.json <scout.json>...` checks a scout's file as soon
 as it is written, before the decider reads it. It refuses a wrong `format`, an `agent` the plan
 does not have or a `layer` other than the plan's, `reads` that miss any line of the ranges the
 plan gave that scout (its part, not only its layer), a range in `reads` or in a candidate's
 `ranges` that render's RangeRef rules refuse, a candidate with no claim, no ranges or no valid
-`tier`, and a `reason` outside the closed list. A file that does not decode (an unknown field, a
+`tier`, a `reason` outside the closed list, and a `verdict` whose `kind` is not one of the three. A file that does not decode (an unknown field, a
 tier that is not one) is refused whole. It prints every refusal per file and exits 1 if there is
 any.
 
@@ -235,6 +272,10 @@ item), `decision` (`settled`: the answer keeps the code; `change`: it asks for a
 for a legacy concern with no answer), `note`, `ranges` (each `path`, `side`, `start`, `end`,
 `hash`, `anchor` and `changed`, from the PageRange), and in the kept file `copied_at`, the time
 of the block it came from.
+
+An AI verdict the user did not answer is not a decision: the block leaves it out, and the next
+round decides it again. One the user answered (agreeing with it or overturning it) is a decision
+like any item's.
 
 Merge is keyed by range hash, newest block wins: a range's hash belongs to the newest decision
 naming it, and an older decision keeps only the ranges no newer one names.
@@ -308,10 +349,10 @@ Agents read them; nobody writes them by hand.
   | `not_in_code_dropped` | object[] | A NotInCode plus `why` |
   | `used_by_dropped` | string[] | used_by sites left off carried cards |
   | `board_links_dropped` | string[] | `surfaced` links left off carried cards: the id is not in this round's surface |
-  | `layers` | object[] | Each `pr`, `carried` (tier to item count), `not_carried`, `last_head` (when the head moved), `description_changed`, `uncovered` (the live ranges no carried item covers, as index's live ranges), `open_weakenings` and `open_board_items` (ids no carried card answers) |
+  | `layers` | object[] | Each `pr`, `carried` (tier to item count), `not_carried`, `last_head` (when the head moved), `description_changed`, `uncovered` (the live ranges no carried item covers, as index's live ranges), `open_weakenings` (ids no carried verdict item or Scrutinize card answers) and `open_board_items` (ids no carried item carries) |
 
   `brief carry merge [--carried carried.json] --triage triage.json --out triage-full.json`
-  writes the whole triage (`/4`, no `reopen`): the carried items not reopened, then the
+  writes the whole triage (`/5`, no `reopen`): the carried items not reopened, then the
   decider's; not_in_code and reads likewise. It refuses a `reopen` id no carried item has and a
   decider's item whose id is a carried item's it did not reopen. Without `--carried` (round 1) it
   refuses any `reopen` and copies. Render then checks the whole triage as it always has: coverage,
@@ -328,8 +369,10 @@ rebase keeps it; a changed diff or a changed set of live lines moves it.
 ## The page data
 
 `brief render` writes these into its output directory, through a temp directory swapped in
-whole, so a refused render changes nothing. Every file has `format: "heph-review-brief/2"`.
+whole, so a refused render changes nothing. Every file has `format: "heph-review-brief/3"`.
 Version 2 added the `settled` sum, the layer's `settled` list and the card's `earlier_round`.
+Version 3 added the layer's `verdicts` list and the card's `verdict` and `escalation`; `brief
+carry` still reads last round's `/2` layer files, which have no verdicts.
 
 ### manifest.json
 
@@ -375,7 +418,8 @@ One per layer, N its PR number.
 | `budget`, `used` | `{lines, cards}` | The Scrutinize budget, and what the cards use |
 | `overflow` | bool | `used` is over `budget`. Every card is still in `cards` (I7) |
 | `confirmation` | string, optional | The stack reviewer's AI-approved line |
-| `cards` | Card[] | Every item of the layer, highest tier first, except the settled ones |
+| `cards` | Card[] | Every item of the layer, highest tier first, except the settled ones and the verdicts |
+| `verdicts` | Card[] | Test points the AI decided (items with a `verdict`): not cards, off the card budget; their lines count at their tier. Shown under "Tests, decided by AI" |
 | `settled` | Card[] | Items whose every range hash the user settled in an earlier round (render `--decisions`), code unchanged. Out of the tiers and the card budget, shown under "Settled earlier" with the earlier answer |
 | `untriaged` | PageRange[] | Live lines no item covers. Empty on a valid brief |
 | `counted` | Counted[] | One row per file and class |
@@ -390,7 +434,8 @@ One per layer, N its PR number.
 `raised_by`), `other_layers` (each `pr`, `symbol`, `link`: other layers that change the same
 function), `floors` (the flags that held a line at this tier, such as `protected`), and
 `earlier_round`, optional: the user's answer on an earlier page about this code, each `decision`
-(`settled` or `change`), `choice`, `note` and `code`. `code` is `unchanged` on a settled item
+(`settled` or `change`), `choice`, `note` and `code`; `verdict` (on an item in `verdicts`) and
+`escalation` (on a card about a test the AI could not decide), as in the triage. `code` is `unchanged` on a settled item
 and on a card whose code the user asked to change and that still has it ("not done yet"), and
 `changed` when the code moved since the answer ("in an earlier round you answered").
 
