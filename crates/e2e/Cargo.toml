@@ -36,8 +36,8 @@ hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = [
 buffa = { workspace = true }
 hplugin = { package = "plugin", path = "../plugin" }
 # `ExecRunner`: `common::Extras::pinning_runner`, a runner that says nothing
-# about the presented credential files; a runner a test exports across the
-# plugin seam, in `credential_presenter`.
+# about the presented credential files, and a runner a test exports across
+# the plugin seam, in `credential_presenter`.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
 async-trait = "0.1"
 hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }

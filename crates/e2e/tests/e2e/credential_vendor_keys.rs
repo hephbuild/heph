@@ -612,9 +612,9 @@ const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
     // (a4364d6e0d4a33e2 and 2c376af1dd5b8b60 before). Every credential over
     // that source is acquired again on its next run, which costs a gcloud
     // call. Unreleased, so nobody re-acquires anything they had.
-    ("gcp_token_env", "TBD"),
-    ("gcp_token_env_adc_on", "TBD"),
-    ("gcp_token_env_adc_by_hand", "TBD"),
+    ("gcp_token_env", "9093dd28feddc81d"),
+    ("gcp_token_env_adc_on", "9093dd28feddc81d"),
+    ("gcp_token_env_adc_by_hand", "9093dd28feddc81d"),
     // Captured when `heph.gcp.token_env` was added (stage 4, U6), as its
     // default: the opt-out is byte for byte the presentation it was.
     ("gcp_token_env_adc_off", "3f4ac346d667dc87"),
