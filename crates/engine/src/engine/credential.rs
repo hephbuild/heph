@@ -6322,9 +6322,13 @@ impl SourceContext for EngineSourceCtx<'_> {
     }
 
     /// The stored answer only: a variable is read by `heph auth login`
-    /// alone (I-S5).
+    /// alone (I-S5). Only in a scope the sign-in declares: the material
+    /// read from it is keyed on that scope's generation.
     async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
         let state = self.state("choice")?;
+        if let Some(sign_in) = self.sign_in {
+            sign_in::check_declared_scope(sign_in, scope)?;
+        }
         let (id, scope) = (id.to_owned(), scope.to_owned());
         Ok(
             hcore::blocking::run(move || state.stored_choice(&id, &scope))

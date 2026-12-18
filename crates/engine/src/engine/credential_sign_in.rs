@@ -15,7 +15,7 @@ use super::{
 use crate::engine::Engine;
 use crate::engine::credential_sandbox::KeptSandbox;
 use crate::engine::credential_state::{
-    self, ChoiceContext, Hold, LoginTerminal, SignInState, StateLocks, TerminalMutex,
+    self, ChoiceContext, Generations, Hold, LoginTerminal, SignInState, StateLocks, TerminalMutex,
 };
 use crate::engine::error::CancelledError;
 use crate::engine::request_state::RequestState;
@@ -31,17 +31,18 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Each sign-in state's generation as one request read it, by state digest.
-/// A cell per digest, so concurrent consumers wait on one read.
+/// One generation read: `None` is signed out.
+type GenerationCell = Arc<tokio::sync::OnceCell<Option<Generations>>>;
+
+/// Each sign-in state's generations as one request read them, by state
+/// digest. A cell per digest, so concurrent consumers wait on one read.
 #[derive(Debug, Default)]
-pub struct SignInGenerations(
-    parking_lot::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<String>>>>>,
-);
+pub struct SignInGenerations(parking_lot::Mutex<HashMap<String, GenerationCell>>);
 
 impl SignInGenerations {
-    fn cell(&self, digest: &str) -> Arc<tokio::sync::OnceCell<Option<String>>> {
+    fn cell(&self, digest: &str) -> GenerationCell {
         Arc::clone(self.0.lock().entry(digest.to_owned()).or_default())
     }
 
@@ -150,15 +151,33 @@ const DISPLAY_VARS: &[&str] = &[
 /// SIGINT, the same number on Linux and macOS.
 const SIGINT_EXIT: i32 = 128 + libc::SIGINT;
 
-/// What a generation adds to a store resolution key, beside the parents'
-/// keys: prefixed, so it never reads as a parent's.
-fn generation_key(generation: &str) -> String {
-    format!("sign-in-generation:{generation}")
+/// What a sign-in adds to a store resolution key, beside the parents' keys:
+/// prefixed, so it never reads as a parent's. The session's generation, then
+/// each scope the declaration lists with its generation (`-` for a scope no
+/// login has moved yet), in the declaration's order. A declaration with no
+/// scopes keys on the session's alone.
+fn generation_key(generations: &Generations, scopes: &[String]) -> String {
+    let mut key = format!("sign-in-generation:{}", generations.session);
+    for scope in scopes {
+        let generation = generations.scopes.get(scope).map_or("-", String::as_str);
+        key.push(';');
+        key.push_str(scope);
+        key.push('=');
+        key.push_str(generation);
+    }
+    key
 }
 
 /// Refuse a declaration's sign-in the host cannot honour: a `pass_env` name
-/// that is not a variable name.
+/// that is not a variable name, or a scope that is not a choice scope.
 fn check_decl(component: &str, decl: &SignInDecl) -> anyhow::Result<()> {
+    for scope in &decl.scopes {
+        credential_state::check_word("scope", scope, credential_state::SCOPE_MAX).map_err(|e| {
+            anyhow::Error::new(e).context(format!(
+                "credential source `{component}` declares a scope the host cannot key"
+            ))
+        })?;
+    }
     for name in &decl.pass_env {
         let mut bytes = name.bytes();
         let ok = bytes
@@ -316,20 +335,21 @@ impl Engine {
         }))
     }
 
-    /// `state`'s generation as `rs` reads it: from disk the first time, the
-    /// same answer every time after (I-S7). `None` is signed out.
+    /// `state`'s generations (the session's and its scopes') as `rs` reads
+    /// them: from disk the first time, the same answer every time after
+    /// (I-S7). `None` is signed out.
     pub(crate) async fn sign_in_generation(
         &self,
         rs: &RequestState,
         state: &SignInState,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<Generations>> {
         let cell = rs.data.sign_in_generations.cell(state.digest());
         let generation = cell
             .get_or_try_init(|| async {
                 self.sign_in_generation_reads
                     .fetch_add(1, Ordering::Relaxed);
                 let state = state.clone();
-                hcore::blocking::run(move || state.generation()).await
+                hcore::blocking::run(move || state.generations()).await
             })
             .await
             .with_context(|| {
@@ -442,10 +462,11 @@ impl Engine {
         self.sign_in_generation_reads.load(Ordering::Relaxed)
     }
 
-    /// The store key's extra element for `source`: its state's generation,
-    /// for a source that signs in itself; `None` for every other source,
-    /// whose key is then what it always was. Signed out is an
-    /// [`AuthRequiredError`], raised before any store lookup.
+    /// The store key's extra element for `source`: its state's session
+    /// generation and those of the scopes its declaration lists, for a
+    /// source that signs in itself; `None` for every other source, whose key
+    /// is then what it always was. Signed out is an [`AuthRequiredError`],
+    /// raised before any store lookup.
     pub(super) async fn signed_in_generation(
         &self,
         rs: &RequestState,
@@ -457,7 +478,7 @@ impl Engine {
             return Ok(None);
         };
         match self.sign_in_generation(rs, &sign_in.state).await? {
-            Some(generation) => Ok(Some(generation_key(&generation))),
+            Some(generations) => Ok(Some(generation_key(&generations, &sign_in.decl.scopes))),
             None => Err(AuthRequiredError {
                 addr: addr.clone(),
                 source: source.label(),
@@ -526,11 +547,14 @@ impl Engine {
     /// and says so to `terminal` while it waits. Without a flag in `req`,
     /// re-checks the source under the lock and stops if it applies; if the
     /// source's own command failed there, the source is asked to `reauth`. A
-    /// state with no generation is emptied first (I-S8). The generation is
+    /// state with no generation is emptied first (I-S8). The generations are
     /// bumped, and the credential forgotten, before the source's first state
     /// change and again however the call ends, success, error or cancel
-    /// (I-S7); `tmp/` is emptied before and however the call ends. The report
-    /// lands in `meta.json`.
+    /// (I-S7): the declared scopes' always, the session's (which re-keys
+    /// every credential on the state) when the login may have changed whose
+    /// session it is: it re-authenticated, started from signed out, ran an
+    /// interactive command, or did not finish. `tmp/` is emptied before and
+    /// however the call ends. The report lands in `meta.json`.
     pub async fn run_source_login(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -621,13 +645,21 @@ impl Engine {
         };
         let sweep = TmpSweep(state.clone());
         let prepared = state.clone();
-        hcore::blocking::run(move || -> anyhow::Result<()> {
-            if prepared.generation()?.is_none() {
+        // The login's own scopes re-key now; every credential on the state
+        // re-keys too when the login may change whose session it is: it
+        // re-authenticates, or the state was signed out (a sign-in starts a
+        // session). An interactive command is the third way, known only at
+        // the end, and the end's bump covers it.
+        let scopes = sign_in.decl.scopes.clone();
+        let reauth = req.reauth;
+        let signed_out = hcore::blocking::run(move || -> anyhow::Result<bool> {
+            let signed_out = prepared.generation()?.is_none();
+            if signed_out {
                 prepared.wipe_contents()?;
             }
             prepared.empty_tmp()?;
-            prepared.bump_generation()?;
-            Ok(())
+            prepared.bump(signed_out || reauth, &scopes)?;
+            Ok(signed_out)
         })
         .await
         .with_context(|| format!("preparing the sign-in state of {addr}"))?;
@@ -651,6 +683,7 @@ impl Engine {
             turn: TerminalMutex::new(),
             rechoose: req.rechoose,
             refused: parking_lot::Mutex::new(None),
+            interactive: AtomicBool::new(false),
         };
         let outcome = signer.login(&ctx, &config, req).await;
         // I-S10 on either transport: a refusal the source swallowed (in
@@ -665,8 +698,11 @@ impl Engine {
 
         let done = state.clone();
         let written = report.clone();
+        // Read after `login` returned: every command it ran has ended.
+        let session = reauth || signed_out || ctx.interactive.load(Ordering::Acquire);
+        let scopes = sign_in.decl.scopes.clone();
         hcore::blocking::run(move || -> anyhow::Result<()> {
-            done.bump_generation()?;
+            done.bump(session, &scopes)?;
             done.write_meta(&written)
         })
         .await
@@ -916,6 +952,31 @@ struct EngineLoginCtx<'a> {
     /// The first refusal any call of this login returned: how the login
     /// ends, whatever the source made of it.
     refused: parking_lot::Mutex<Option<HostRefusal>>,
+    /// Set, and the session's generation moved, before the first
+    /// interactive command starts: a human signed in to something, maybe as
+    /// someone else, so the login re-keys every credential on the state,
+    /// not only its own scopes'.
+    interactive: AtomicBool,
+}
+
+/// Refuse a choice in a scope `sign_in`'s declaration does not list: the
+/// material it answers would not re-key when that scope's choice moves.
+#[expect(clippy::result_large_err, reason = "a refusal is the cold path")]
+pub(crate) fn check_declared_scope(sign_in: &SourceSignIn, scope: &str) -> Result<(), HostRefusal> {
+    if sign_in.decl.scopes.iter().any(|s| s == scope) {
+        return Ok(());
+    }
+    Err(HostRefusal::Choice {
+        reason: format!(
+            "choice scope `{}` refused: the source's sign-in declares {}",
+            hplugin::credential::sign_in::escape_control(scope),
+            if sign_in.decl.scopes.is_empty() {
+                "no scope".to_owned()
+            } else {
+                format!("only {}", sign_in.decl.scopes.join(", "))
+            }
+        ),
+    })
 }
 
 impl EngineLoginCtx<'_> {
@@ -1055,6 +1116,19 @@ impl LoginContext for EngineLoginCtx<'_> {
 
         let _turn = self.turn.turn().await;
         let held = self.terminal.hold(Hold::Input).await;
+        // Before the command can sign anyone in: every credential on the
+        // state re-keys now, as a re-authenticating login's does at its
+        // start, so a login killed outright mid-command leaves nothing
+        // minted from the session as it was before served under the
+        // current generation. The end of the login moves it again. This
+        // login holds the state's lock, and the write takes no other.
+        if !self.interactive.swap(true, Ordering::AcqRel) {
+            let state = sign_in.state.clone();
+            hcore::blocking::run(move || state.bump_generation())
+                .await
+                .with_context(|| format!("re-keying {addr}'s sign-in state"))?;
+            rs.data.sign_in_generations.forget(sign_in.state.digest());
+        }
         let stop = StdCancellationToken::new();
         let _watchdog = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(enclose::enclose!(
             (rs.ctoken() => parent, stop => token) async move {
@@ -1109,6 +1183,7 @@ impl LoginContext for EngineLoginCtx<'_> {
 
     async fn choose(&self, req: ChoiceRequest) -> anyhow::Result<Chosen> {
         let sign_in = self.sign_in()?;
+        self.noted(check_declared_scope(sign_in, &req.scope).map_err(anyhow::Error::new))?;
         let turn = self.turn.turn().await;
         let addr = self.inner.addr.format();
         let env = host_var;

@@ -280,6 +280,9 @@ impl SsoAccount {
                 self.session.clone(),
             ],
             pass_env: PASS_ENV.iter().map(|s| (*s).to_owned()).collect(),
+            // The role is chosen per account: a login re-keys this account's
+            // credentials, not the other accounts' on the same session.
+            scopes: vec![self.account_id.clone()],
         }
     }
 

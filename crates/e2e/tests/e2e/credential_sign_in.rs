@@ -654,6 +654,159 @@ async fn generation_read_before_choice() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Accounts `111` (`//auth:a`, roles dev and ops) and `222` (`//auth:b`,
+/// role dev) in one session, `b` signed in and acquired once; `a_extra` is
+/// appended to `a`'s config.
+async fn shared_session(
+    control: &Arc<Control>,
+    a_extra: &str,
+) -> anyhow::Result<(Workspace, Acquired)> {
+    let ws = workspace(
+        control,
+        &[
+            ("a", account("111", &["dev", "ops"], a_extra)),
+            ("b", account("222", &["dev"], "")),
+        ],
+    );
+    signed_in(login(&ws, "b", PLAIN, &ScriptedTerminal::none()).await?);
+    next_invocation(&ws);
+    let b = acquire(&ws, "b").await?;
+    Ok((ws, b))
+}
+
+/// `//auth:b` acquired by the next invocation: whether the source ran, and
+/// what it got.
+async fn b_again(ws: &Workspace, control: &Control) -> anyhow::Result<(bool, Acquired)> {
+    next_invocation(ws);
+    let acquires = control.acquires.load(Ordering::SeqCst);
+    let b = acquire(ws, "b").await?;
+    Ok((control.acquires.load(Ordering::SeqCst) != acquires, b))
+}
+
+/// I3: a login that only chooses for its own account (the session's person
+/// cannot have changed) re-keys that account's credentials alone; another
+/// account on the same session is still served from the store.
+#[tokio::test]
+async fn a_login_choosing_for_one_account_keeps_another_served() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let (ws, b) = shared_session(&control, "").await?;
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
+    let (ran, again) = b_again(&ws, &control).await?;
+    assert!(!ran, "b is served from the store");
+    assert_eq!(again.key, b.key);
+    assert_eq!(field(&acquire(&ws, "a").await?, "role"), "dev");
+    Ok(())
+}
+
+/// I3: `--rechoose` of one account re-keys that account only.
+#[tokio::test]
+async fn a_rechoose_rekeys_its_own_account_only() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let (ws, b) = shared_session(&control, "").await?;
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
+    next_invocation(&ws);
+    let a = acquire(&ws, "a").await?;
+    let rechoose = LoginRequest {
+        reauth: false,
+        rechoose: true,
+    };
+    signed_in(login(&ws, "a", rechoose, &ScriptedTerminal::tty(&["ops"])).await?);
+    let (ran, again) = b_again(&ws, &control).await?;
+    assert!(!ran, "b is served from the store");
+    assert_eq!(again.key, b.key);
+    let acquires = control.acquires.load(Ordering::SeqCst);
+    let a_after = acquire(&ws, "a").await?;
+    assert_eq!(control.acquires.load(Ordering::SeqCst), acquires + 1);
+    assert_ne!(a_after.key, a.key);
+    assert_eq!(field(&a_after, "role"), "ops");
+    Ok(())
+}
+
+/// I3: a login that re-authenticates may sign someone else in: every
+/// account on the session re-keys.
+#[tokio::test]
+async fn a_forced_login_rekeys_every_account() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let (ws, b) = shared_session(&control, "").await?;
+    signed_in(login(&ws, "a", FORCE, &ScriptedTerminal::tty(&["dev"])).await?);
+    let (ran, again) = b_again(&ws, &control).await?;
+    assert!(ran, "b re-keyed");
+    assert_ne!(again.key, b.key);
+    Ok(())
+}
+
+/// I3: a login that ran an interactive command (a human signed in to
+/// something, maybe as someone else) re-keys every account on the session.
+#[tokio::test]
+async fn an_interactive_login_rekeys_every_account() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let scratch = hcore::fsutil::tempdir()?;
+    let cli = cli_with_login(
+        scratch.path(),
+        "touch \"$HOME/started\"; while [ ! -f \"$HOME/go\" ]; do sleep 0.02; done",
+    );
+    let (ws, b) = shared_session(
+        &control,
+        &format!(", \"cli\": {:?}", cli.display().to_string()),
+    )
+    .await?;
+    let home = state_dir(&ws, "a").await.join("home");
+    let terminal = ScriptedTerminal::tty(&["dev"]);
+    let mut running = Box::pin(login(&ws, "a", PLAIN, &terminal));
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            outcome = &mut running => panic!("the login ended: {outcome:?}"),
+            () = async {
+                while !home.join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("the command started");
+    // Already while the command runs: a login killed outright here leaves
+    // nothing minted before it served.
+    let (ran, during) = b_again(&ws, &control).await?;
+    assert!(ran, "b re-keyed as the command started");
+    assert_ne!(during.key, b.key);
+    std::fs::write(home.join("go"), b"")?;
+    signed_in(
+        tokio::time::timeout(Duration::from_secs(60), running)
+            .await
+            .expect("the login ends")?,
+    );
+    let (ran, after) = b_again(&ws, &control).await?;
+    assert!(ran, "b re-keyed again as the login ended");
+    assert_ne!(after.key, during.key);
+    Ok(())
+}
+
+/// I3: a source choosing, or reading a choice, in a scope its sign-in does
+/// not declare is refused: that material would not re-key when the choice
+/// moves.
+#[tokio::test]
+async fn a_choice_outside_the_declared_scopes_is_refused() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let (ws, _b) = shared_session(&control, r#", "ask_scope": "999""#).await?;
+    let is_choice_refusal = |e: &anyhow::Error| {
+        matches!(
+            hcore::hmemoizer::find::<HostRefusal>(e),
+            Some(HostRefusal::Choice { reason }) if reason.contains("999")
+        )
+    };
+    let e = login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"]))
+        .await
+        .expect_err("asked outside its scopes");
+    assert!(is_choice_refusal(&e), "login: {e:#}");
+    next_invocation(&ws);
+    let e = acquire(&ws, "a")
+        .await
+        .expect_err("read outside its scopes");
+    assert!(is_choice_refusal(&e), "acquire: {e:#}");
+    Ok(())
+}
+
 /// O1: a credential derived from one that signs in is keyed under its
 /// parent's key, and so under the generation: a re-login re-keys it.
 #[tokio::test]
@@ -1363,8 +1516,9 @@ async fn builtin_resolution_keys_unchanged() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S7, O1: a signing-in component's key is the usual one with its
-/// state's generation beside the parents' keys.
+/// I-S7, O1, I3: a signing-in component's key is the usual one with its
+/// state's session generation, and each declared scope's, beside the
+/// parents' keys.
 #[tokio::test]
 async fn generic_component_key_folds_the_generation() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1382,13 +1536,17 @@ async fn generic_component_key_folds_the_generation() -> anyhow::Result<()> {
     let source = def.sources.first().expect("source");
     let config = heph::engine::credential::source_config_key_for_tests(source, ws.dir.path())?;
     let state = ws.engine.source_sign_in(source)?.expect("a sign-in").state;
-    let generation = state.generation()?.expect("signed in");
+    let generations = state.generations()?.expect("signed in");
+    let account = generations.scopes.get("111").expect("the login moved 111");
     assert_eq!(
         got.key,
         heph::engine::credential_store::resolution_key(
             "//auth:a",
             &config,
-            &[format!("sign-in-generation:{generation}")]
+            &[format!(
+                "sign-in-generation:{};111={account}",
+                generations.session
+            )]
         )
     );
     Ok(())

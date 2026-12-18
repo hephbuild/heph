@@ -289,7 +289,24 @@ struct FormatProbe {
 #[derive(Serialize, Deserialize)]
 struct GenerationFile {
     format: u32,
+    /// The session's: moved by a login that may have changed whose session
+    /// it is, and so re-keying every credential on the state.
     generation: String,
+    /// Each choice scope's, moved by a login of a credential declaring it.
+    /// A scope no login has moved yet is absent. A file written before
+    /// scopes were kept has none, which reads as "no scope moved yet": safe,
+    /// since a move always writes a fresh value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    scopes: BTreeMap<String, String>,
+}
+
+/// A state's generations, as one read of its `generation` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generations {
+    /// The session's.
+    pub session: String,
+    /// Each choice scope's that a login has moved, by scope.
+    pub scopes: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -752,22 +769,47 @@ impl SignInState {
     /// file, or no state at all); any other failure is an error, never
     /// "signed out".
     pub fn generation(&self) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .read_host::<GenerationFile>(GENERATION_FILE)?
-            .map(|g| g.generation))
+        Ok(self.generations()?.map(|g| g.session))
     }
 
-    /// Write a fresh random generation and return it.
+    /// The session's generation and each scope's, as one read. `None` is
+    /// signed out, as for [`generation`](Self::generation).
+    pub fn generations(&self) -> anyhow::Result<Option<Generations>> {
+        Ok(self
+            .read_host::<GenerationFile>(GENERATION_FILE)?
+            .map(|g| Generations {
+                session: g.generation,
+                scopes: g.scopes,
+            }))
+    }
+
+    /// Write a fresh random session generation and return it: every
+    /// credential on the state re-keys. The scopes' are kept.
     pub fn bump_generation(&self) -> anyhow::Result<String> {
-        let generation = random_hex16();
-        self.write_host(
-            GENERATION_FILE,
-            &GenerationFile {
+        self.bump(true, &[])
+    }
+
+    /// Move what a login moves, in one write: the session's generation when
+    /// `session` (or when the state has none: a sign-in starts a session),
+    /// and each of `scopes`'. Read-modify-write: the caller holds the state
+    /// lock. Returns the session's generation.
+    pub fn bump(&self, session: bool, scopes: &[String]) -> anyhow::Result<String> {
+        let mut file = self
+            .read_host::<GenerationFile>(GENERATION_FILE)?
+            .unwrap_or(GenerationFile {
                 format: STATE_FORMAT,
-                generation: generation.clone(),
-            },
-        )?;
-        Ok(generation)
+                generation: String::new(),
+                scopes: BTreeMap::new(),
+            });
+        if session || file.generation.is_empty() {
+            file.generation = random_hex16();
+        }
+        for scope in scopes {
+            file.scopes.insert(scope.clone(), random_hex16());
+        }
+        file.format = STATE_FORMAT;
+        self.write_host(GENERATION_FILE, &file)?;
+        Ok(file.generation)
     }
 
     fn read_choices(&self) -> anyhow::Result<ChoicesFile> {
@@ -786,7 +828,7 @@ impl SignInState {
     /// Read-modify-write: the caller holds the state lock.
     pub fn store_choice(&self, id: &str, scope: &str, chosen: &Chosen) -> anyhow::Result<()> {
         check_word("id", id, 32)?;
-        check_word("scope", scope, 64)?;
+        check_word("scope", scope, SCOPE_MAX)?;
         let mut file = self.read_choices()?;
         file.choices.insert(
             choice_key(id, scope),
@@ -847,9 +889,12 @@ impl SignInState {
     }
 }
 
+/// The longest choice scope.
+pub(crate) const SCOPE_MAX: usize = 64;
+
 /// Check a choice id or scope: 1 to `max` of `[a-z0-9]`.
 #[expect(clippy::result_large_err, reason = "a refusal is the cold path")]
-fn check_word(what: &str, s: &str, max: usize) -> Result<(), HostRefusal> {
+pub(crate) fn check_word(what: &str, s: &str, max: usize) -> Result<(), HostRefusal> {
     if s.is_empty()
         || s.len() > max
         || !s
@@ -895,7 +940,7 @@ pub fn choice_var(plugin: &str, id: &str, scope: &str) -> Result<String, HostRef
         });
     }
     check_word("id", id, 32)?;
-    check_word("scope", scope, 64)?;
+    check_word("scope", scope, SCOPE_MAX)?;
     Ok(format!(
         "HEPH_{}_{}_{}",
         plugin.to_ascii_uppercase(),

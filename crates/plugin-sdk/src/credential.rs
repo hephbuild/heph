@@ -1121,6 +1121,7 @@ mod tests {
                 Some(s) => Ok(SignInDecl {
                     state: vec![s.to_owned()],
                     pass_env: vec!["HTTPS_PROXY".to_owned()],
+                    scopes: vec!["1".to_owned()],
                 }),
                 None => anyhow::bail!("`state` is required"),
             }

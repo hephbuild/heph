@@ -349,6 +349,55 @@ fn generation_read_error_is_error() {
     assert_eq!(state.generation().unwrap(), None);
 }
 
+/// I3: a login moves its own scopes and, only when asked, the session's;
+/// the other scopes' generations survive it, and a session bump keeps them.
+#[test]
+fn bump_moves_only_what_it_names() {
+    let (_home, state) = fresh();
+    let scopes = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    // Signed out: even a scope-only bump starts a session.
+    let session = state.bump(false, &scopes(&["a"])).unwrap();
+    let g1 = state.generations().unwrap().expect("signed in");
+    assert_eq!(g1.session, session);
+    assert_eq!(g1.scopes.keys().collect::<Vec<_>>(), ["a"]);
+
+    state.bump(false, &scopes(&["b"])).unwrap();
+    let g2 = state.generations().unwrap().expect("signed in");
+    assert_eq!(
+        g2.session, g1.session,
+        "a scope's login keeps the session's"
+    );
+    assert_eq!(
+        g2.scopes.get("a"),
+        g1.scopes.get("a"),
+        "and the other scopes'"
+    );
+    assert!(g2.scopes.contains_key("b"));
+
+    state.bump(false, &scopes(&["a"])).unwrap();
+    let g3 = state.generations().unwrap().expect("signed in");
+    assert_ne!(g3.scopes.get("a"), g2.scopes.get("a"));
+    assert_eq!(g3.scopes.get("b"), g2.scopes.get("b"));
+
+    let moved = state.bump_generation().unwrap();
+    let g4 = state.generations().unwrap().expect("signed in");
+    assert_ne!(moved, g3.session);
+    assert_eq!(g4.scopes, g3.scopes, "a session bump keeps the scopes'");
+}
+
+/// I3: a `generation` file written before scopes were kept reads as "no
+/// scope moved yet", with its session generation intact.
+#[test]
+fn generation_without_scopes_reads() {
+    let (_home, state) = fresh();
+    let session = state.bump_generation().unwrap();
+    let text = std::fs::read_to_string(state.dir().join("generation")).unwrap();
+    assert!(!text.contains("scopes"), "{text}");
+    let g = state.generations().unwrap().expect("signed in");
+    assert_eq!(g.session, session);
+    assert!(g.scopes.is_empty());
+}
+
 // ---- the choice policy ----
 
 #[derive(Default)]
