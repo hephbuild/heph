@@ -150,13 +150,24 @@ func expandArgFiles(args []string) ([]string, error) {
 type formatter struct {
 	meta *goformatters.MetaFormatter
 	log  *recLog
+	// nextStep is what a failure tells the user to do, which depends on
+	// whether the config enabled any formatter.
+	nextStep string
 }
 
 // newFormatter builds golangci-lint's meta-formatter for cfg, as `golangci-lint
 // fmt` does, with goimports format-only and gci's module from modulePath. An
 // unknown formatter name or a bad gci section fails, as it fails golangci-lint.
 func newFormatter(cfg *config.Config, modulePath string) (*formatter, error) {
-	f := &formatter{log: newRecLog("golangci-lint formatters")}
+	f := &formatter{
+		log: newRecLog("golangci-lint formatters"),
+		nextStep: "next step: fix the file (a file that does not parse fails every formatter), " +
+			"or turn the formatter named above off by removing it from `formatters.enable` in .golangci.yml",
+	}
+	if len(cfg.Formatters.Enable) == 0 {
+		f.nextStep = "next step: fix the file (.golangci.yml enables no formatter, so this is plain gofmt: " +
+			"the file does not parse)"
+	}
 	err := buildGolangci(modulePath, func() error {
 		var err error
 		f.meta, err = goformatters.NewMetaFormatter(f.log, &cfg.Formatters, &cfg.Run)
@@ -172,7 +183,9 @@ func newFormatter(cfg *config.Config, modulePath string) (*formatter, error) {
 // the file fails the run. golangci-lint's `fmt` instead warns, skips that
 // formatter and exits 0; heph keeps the failure, so `format-check` does not
 // pass a file nothing could format, and the fixer fails with the formatter's
-// message (failure outputs, D12).
+// message (failure outputs, D12). golangci-lint's own message names the
+// formatter and the file ("(gofmt) formatting file f.go: …"); heph adds what
+// to do about it.
 func (f *formatter) format(file string, src []byte) ([]byte, error) {
 	out := f.meta.Format(file, src)
 	f.log.mu.Lock()
@@ -180,7 +193,7 @@ func (f *formatter) format(file string, src []byte) ([]byte, error) {
 	f.log.errs, f.log.warns = nil, nil
 	f.log.mu.Unlock()
 	if len(failed) > 0 {
-		return nil, fmt.Errorf("format %s: %s", file, strings.Join(failed, "; "))
+		return nil, fmt.Errorf("format %s: %s\n%s", file, strings.Join(failed, "; "), f.nextStep)
 	}
 	return out, nil
 }
