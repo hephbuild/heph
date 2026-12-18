@@ -288,13 +288,15 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
         .acquire_credential(&ws.engine.new_state(), &parse_addr(CRED)?, &Chain::root())
         .await?;
     assert_eq!(lines(&ran), 1);
-    // The entry lapsed, as it has when the socket refreshes.
+    // The entry lapsed, on disk and in the cell, as it has when the socket
+    // refreshes.
     std::fs::remove_file(
         ws.engine
             .home
             .join("auth")
             .join(format!("{}.json", first.key)),
     )?;
+    ws.engine.forget_credentials();
     let login = CredentialLock::new(LockBackend::Fs, ws.engine.home.join("lock").join("auth"));
     let held = login.write(&first.key).await?;
 
