@@ -92,6 +92,19 @@ type Item struct {
 	// Escalation says why the AI cannot decide a test point itself. A
 	// Scrutinize card whose reason is weakened-test needs one.
 	Escalation string `json:"escalation,omitempty"`
+	// ResolvedBy says a later layer of the stack resolves this item's point:
+	// a stack is reviewed as one change merged at once, so the item is no
+	// card; the page lists it under "Resolved later in the stack".
+	ResolvedBy *ResolvedBy `json:"resolved_by,omitempty"`
+}
+
+// ResolvedBy is the later layer that resolves an item's point and the lines
+// in that layer's diff that do it: a fix, the missing test, the change that
+// makes the point moot, or a corrected description's code.
+type ResolvedBy struct {
+	Layer  int        `json:"layer"`
+	Ranges []RangeRef `json:"ranges"`
+	Note   string     `json:"note"` // how those lines resolve it, at most verdictCap characters
 }
 
 // The kinds of verdict on a test point.
@@ -125,14 +138,18 @@ type Verdict struct {
 const verdictCap = 300
 
 // answersWeakening says whether an item listing a weakening answers it: a
-// verdict item, or a Scrutinize card (escalated, or about the behavior).
-func (it *Item) answersWeakening() bool { return it.Verdict != nil || it.Tier == TierScrutinize }
+// verdict item, a Scrutinize card (escalated, or about the behavior), or an
+// item a later layer resolves (it restores the test).
+func (it *Item) answersWeakening() bool {
+	return it.Verdict != nil || it.Tier == TierScrutinize || it.ResolvedBy != nil
+}
 
 // carriesBoardItem says whether an item that names a surface item carries it
-// at a tier the board allows: never below the agent's call (I4), except that
-// a verdict item may carry a weakened-test item whatever its tier.
+// at a tier the board allows: never below the agent's call (I4), with two
+// exceptions. A verdict item may carry a weakened-test item, and an item a
+// later layer resolves may carry any board item, whatever their tiers.
 func (it *Item) carriesBoardItem(s *SurfaceItem) bool {
-	return it.Tier >= s.Tier || (it.Verdict != nil && s.Reason == "weakened-test")
+	return it.Tier >= s.Tier || (it.Verdict != nil && s.Reason == "weakened-test") || it.ResolvedBy != nil
 }
 
 // Option is one answer to a card's question and what follows from it.
@@ -209,6 +226,16 @@ type Promotion struct {
 	Verdict    *Verdict `json:"verdict,omitempty"`
 }
 
+// ResolvedLater is the stack reviewer moving a card or an item into
+// "Resolved later in the stack": a later layer resolves its point. It is the
+// only way the reviewer moves anything down, and it must cite the lines.
+type ResolvedLater struct {
+	ID     string     `json:"id"`
+	Layer  int        `json:"layer"`
+	Ranges []RangeRef `json:"ranges"`
+	Note   string     `json:"note"`
+}
+
 // Confirmation is the stack reviewer approving a layer's AI-cleared tier.
 type Confirmation struct {
 	Layer int    `json:"layer"`
@@ -222,7 +249,9 @@ type Audit struct {
 	Promotions    []Promotion    `json:"promotions,omitempty"`
 	Items         []Item         `json:"items,omitempty"`
 	Confirmations []Confirmation `json:"confirmations,omitempty"`
-	Reads         []Read         `json:"reads"`
+	// ResolvedLater moves cards and items a later layer resolves.
+	ResolvedLater []ResolvedLater `json:"resolved_later,omitempty"`
+	Reads         []Read          `json:"reads"`
 }
 
 // SurfaceItem is what a board agent asked the user to see.
@@ -388,6 +417,7 @@ func (st *Stack) checkItem(it *Item, ref *Refusals) {
 		}
 	}
 	checkVerdict(it, where, ref)
+	st.checkResolvedBy(it, where, ref)
 	st.checkCard(d, it, where, ref)
 	if len(it.Ranges) == 0 {
 		ref.add("%s: no code range: every card is rooted in code (I12); a point with no code goes in not_in_code", where)
@@ -461,8 +491,94 @@ func checkVerdict(it *Item, where string, ref *Refusals) {
 	}
 }
 
+// layerIndex is a layer's position in the stack, bottom first; -1 when the
+// stack does not have it.
+func (st *Stack) layerIndex(pr int) int {
+	for i, d := range st.Layers {
+		if d.PR == pr {
+			return i
+		}
+	}
+	return -1
+}
+
+// checkResolvedBy applies the whole-stack rule: an item a later layer
+// resolves names a layer strictly above its own and the lines of that
+// layer's diff that resolve it, says how, and asks nothing. A stack merged
+// one layer at a time (per-layer mode) has no such item: each layer lands on
+// its own, so a later fix does not reach it.
+func (st *Stack) checkResolvedBy(it *Item, where string, ref *Refusals) {
+	rb := it.ResolvedBy
+	if rb == nil {
+		return
+	}
+	if st.Pin.Mode == ModePerLayer {
+		ref.add("%s: resolved_by in a per-layer brief: each layer merges on its own, so a later layer resolves nothing below it. Judge the item on its own layer", where)
+		return
+	}
+	if it.Tier == TierScrutinize {
+		ref.add("%s: an item a later layer resolves is not a card: its tier is glance or ai-cleared", where)
+	}
+	if strings.TrimSpace(it.Question) != "" || len(it.Options) > 0 {
+		ref.add("%s: an item a later layer resolves asks no question: drop question and options", where)
+	}
+	if it.Verdict != nil {
+		ref.add("%s: an item has a verdict or resolved_by, not both: when a later layer adds the test, write resolved_by", where)
+	}
+	if it.Escalation != "" {
+		ref.add("%s: an item a later layer resolves has no escalation", where)
+	}
+	if strings.TrimSpace(rb.Note) == "" {
+		ref.add("%s: resolved_by needs a note: how layer #%d's lines resolve the point", where, rb.Layer)
+	}
+	if n := runes(rb.Note); n > verdictCap {
+		ref.add("%s: resolved_by's note is %d characters, over the cap of %d", where, n, verdictCap)
+	}
+	below, above := st.layerIndex(it.Layer), st.layerIndex(rb.Layer)
+	h := st.layer(rb.Layer)
+	switch {
+	case h == nil:
+		ref.add("%s: resolved_by names layer #%d, which is not in the stack", where, rb.Layer)
+		return
+	case above <= below:
+		ref.add("%s: resolved_by names layer #%d, which is not above the item's layer #%d in the stack", where, rb.Layer, it.Layer)
+		return
+	}
+	if len(rb.Ranges) == 0 {
+		ref.add("%s: resolved_by cites no range: name the lines of layer #%d's diff that resolve the point", where, rb.Layer)
+	}
+	for _, r := range rb.Ranges {
+		st.checkRange(h, r, where+" resolved_by", ref)
+	}
+}
+
+// resolveLater applies the stack reviewer's resolved_later entries: each
+// moves a card or an item into "Resolved later in the stack". A card loses
+// its question, a verdict item its verdict; the checks of resolved_by apply
+// to what it becomes.
+func resolveLater(byID map[string]*Item, rls []ResolvedLater, ref *Refusals) {
+	for _, rl := range rls {
+		it, ok := byID[rl.ID]
+		switch {
+		case !ok:
+			ref.add("stack review resolves item %q later, which the triage does not have", rl.ID)
+			continue
+		case it.ResolvedBy != nil:
+			ref.add("stack review resolves item %q later, which already names layer #%d as resolving it", rl.ID, it.ResolvedBy.Layer)
+			continue
+		}
+		it.ResolvedBy = &ResolvedBy{Layer: rl.Layer, Ranges: rl.Ranges, Note: rl.Note}
+		if it.Tier == TierScrutinize {
+			it.Tier = TierGlance
+		}
+		it.Question, it.Options, it.Escalation, it.Verdict = "", nil, "", nil
+		it.TieredBy = "stack-review: resolved later"
+	}
+}
+
 // Merge applies the stack reviewer's answer to the triage: new items are
-// added, promotions raise a tier, and nothing lowers one (I4).
+// added, promotions raise a tier, and nothing lowers one (I4), except an
+// item a later layer resolves (resolved_later).
 func Merge(t *Triage, a *Audit, ref *Refusals) {
 	if a == nil {
 		return
@@ -524,6 +640,16 @@ func Merge(t *Triage, a *Audit, ref *Refusals) {
 			}
 		}
 	}
+	promoted := map[string]bool{}
+	for _, p := range a.Promotions {
+		promoted[p.Item] = true
+	}
+	for _, rl := range a.ResolvedLater {
+		if promoted[rl.ID] {
+			ref.add("stack review both promotes item %q and resolves it later: do one", rl.ID)
+		}
+	}
+	resolveLater(byID, a.ResolvedLater, ref)
 	for _, it := range a.Items {
 		if it.ProposedBy == "" {
 			it.ProposedBy = "stack-review"

@@ -254,6 +254,34 @@ func (rl *relocator) find(d *LayerData, old PageRange) (RangeRef, bool) {
 	return best, found
 }
 
+// carryResolvedBy places an item's resolving lines in the later layer that
+// resolves it, from last round's page: the item carries only while every
+// one of them hashes as it did. It returns why not, if not. The resolving
+// lines are found apart from the later layer's own items, so they never
+// claim a place one of those needs.
+func (rl *relocator) carryResolvedBy(it *Item, card *PageCard) []string {
+	rb := it.ResolvedBy
+	h := rl.st.layer(rb.Layer)
+	switch {
+	case h == nil:
+		return []string{fmt.Sprintf("the layer that resolved it, #%d, is no longer in the stack", rb.Layer)}
+	case card.ResolvedBy == nil || len(card.ResolvedBy.Ranges) != len(rb.Ranges):
+		return []string{"last round's page and triage disagree on the lines that resolve it"}
+	}
+	own := &relocator{st: rl.st, seqs: rl.seqs, done: map[carryKey]relocated{}, claimed: map[carryKey]carryKey{}}
+	nrb := &ResolvedBy{Layer: rb.Layer, Note: rb.Note}
+	for i, r := range rb.Ranges {
+		nr, ok := own.find(h, card.ResolvedBy.Ranges[i])
+		if !ok {
+			return []string{fmt.Sprintf("%s in #%d, which resolved it, changed: no lines there hash as they did", r, rb.Layer)}
+		}
+		nr.Note = r.Note
+		nrb.Ranges = append(nrb.Ranges, nr)
+	}
+	it.ResolvedBy = nrb
+	return nil
+}
+
 func revOf(d *LayerData, side Side) string {
 	if side == SideOld {
 		return d.Base
@@ -353,6 +381,11 @@ func (st *Stack) Carry(in *CarryInput) *Carried {
 					card = &pl.Verdicts[i]
 				}
 			}
+			for i := range pl.Resolved {
+				if pl.Resolved[i].ID == it.ID {
+					card = &pl.Resolved[i]
+				}
+			}
 			for i := range pl.Settled {
 				if pl.Settled[i].ID == it.ID {
 					card = &pl.Settled[i]
@@ -388,6 +421,9 @@ func (st *Stack) Carry(in *CarryInput) *Carried {
 					why = append(why, fmt.Sprintf("%s changed: no lines of the layer hash as they did", r))
 				}
 			}
+		}
+		if len(why) == 0 && it.ResolvedBy != nil {
+			why = append(why, rl.carryResolvedBy(&nit, card)...)
 		}
 		if len(why) == 0 {
 			for i, u := range it.UsedBy {

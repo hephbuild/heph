@@ -112,6 +112,17 @@ type PageCard struct {
 	// Escalation on a card about a test the AI could not decide.
 	Verdict    *Verdict `json:"verdict,omitempty"`
 	Escalation string   `json:"escalation,omitempty"`
+	// ResolvedBy is set on an item a later layer resolves (the layer's
+	// resolved list).
+	ResolvedBy *PageResolved `json:"resolved_by,omitempty"`
+}
+
+// PageResolved is the later layer that resolves an item and the lines that
+// do it. The ranges' diffs are in that layer's diffs file, under each hash.
+type PageResolved struct {
+	Layer  int         `json:"layer"`
+	Note   string      `json:"note"`
+	Ranges []PageRange `json:"ranges"`
 }
 
 type PageCounted struct {
@@ -135,6 +146,7 @@ type PageLayer struct {
 	Confirmation string        `json:"confirmation,omitempty"`
 	Cards        []PageCard    `json:"cards"`
 	Verdicts     []PageCard    `json:"verdicts"` // test points the AI decided: not cards
+	Resolved     []PageCard    `json:"resolved"` // points a later layer of the stack resolves: not cards
 	Settled      []PageCard    `json:"settled"`  // settled in an earlier round, code unchanged
 	Untriaged    []PageRange   `json:"untriaged"`
 	Counted      []PageCounted `json:"counted"`
@@ -545,9 +557,58 @@ func contextHash(lines []string, start, end int) string {
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
+// pageRangeIn is a range of layer d as the page shows it, with its lines:
+// its hash (h, or the content hash when h is empty), the surroundings'
+// hash, its anchor, its link and the commits of d that wrote it.
+func (st *Stack) pageRangeIn(d *LayerData, r RangeRef, h string) (PageRange, []DiffLine, error) {
+	lines := slice(d, r)
+	rev := d.Head
+	if r.side() == SideOld {
+		rev = d.Base
+	}
+	src := st.git.Lines(rev, r.Path)
+	if h == "" {
+		h = rangeHash(r.Path, lines)
+	}
+	pr := PageRange{RangeRef: r, Hash: h, Context: contextHash(src, r.Start, r.End),
+		Link: st.rangeLink(d, r), Changed: changedIn(lines)}
+	pr.Side = r.side()
+	var add, rem []int
+	for _, l := range lines {
+		switch l[0].(string) {
+		case "+":
+			add = append(add, l[2].(int))
+		case "-":
+			rem = append(rem, l[1].(int))
+		}
+		if pr.Anchor == "" && (l[0] == "+" || l[0] == "-") {
+			line := l[2].(int)
+			if l[0] == "-" {
+				line = l[1].(int)
+			}
+			pr.Anchor = r.Path + "#" + enclosingSymbol(src, line)
+		}
+	}
+	var shas []string
+	var err error
+	if r.side() == SideNew {
+		shas, err = st.git.CommitsAdding(d.Base, d.Head, r.Path, add)
+	} else {
+		shas, err = st.git.CommitsRemoving(d.Base, d.Head, r.Path, rem)
+	}
+	if err != nil {
+		return pr, nil, err
+	}
+	for _, s := range shas {
+		pr.Commits = append(pr.Commits, PageCommit{SHA: s, Short: short(s),
+			Link: fmt.Sprintf("https://github.com/%s/pull/%d/commits/%s", st.Pin.Repo, d.PR, s)})
+	}
+	return pr, lines, nil
+}
+
 func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLine, weak []Weakening, symbols map[int]map[string]map[string]bool, dc *decisionContext) (*PageLayer, *PageDiffs, error) {
 	pl := &PageLayer{Format: pageFormat, PR: d.PR, Live: d.LiveLines(), Weakenings: weak, Fingerprint: d.Fingerprint(),
-		Cards: []PageCard{}, Verdicts: []PageCard{}, Settled: []PageCard{}, Untriaged: []PageRange{}, Counted: []PageCounted{}}
+		Cards: []PageCard{}, Verdicts: []PageCard{}, Resolved: []PageCard{}, Settled: []PageCard{}, Untriaged: []PageRange{}, Counted: []PageCounted{}}
 	if pl.Weakenings == nil {
 		pl.Weakenings = []Weakening{}
 	}
@@ -597,60 +658,33 @@ func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLi
 
 	allSHAs := map[string]bool{}
 	pageRange := func(r RangeRef, embed bool) (PageRange, error) {
-		lines := slice(d, r)
-		rev := d.Head
-		if r.side() == SideOld {
-			rev = d.Base
+		h := hashOf[rkey{r.Path, r.side(), r.Start, r.End}]
+		pr, lines, err := st.pageRangeIn(d, r, h)
+		if err != nil {
+			return pr, err
 		}
-		src := st.git.Lines(rev, r.Path)
-		k := rkey{r.Path, r.side(), r.Start, r.End}
-		h := hashOf[k]
-		if h == "" {
-			h = rangeHash(r.Path, lines)
-		}
-		pr := PageRange{RangeRef: r, Hash: h, Context: contextHash(src, r.Start, r.End),
-			Link: st.rangeLink(d, r), Changed: changedIn(lines)}
-		pr.Side = r.side()
-		var add, rem []int
-		for _, l := range lines {
-			switch l[0].(string) {
-			case "+":
-				add = append(add, l[2].(int))
-			case "-":
-				rem = append(rem, l[1].(int))
-			}
-			if pr.Anchor == "" && (l[0] == "+" || l[0] == "-") {
-				line := l[2].(int)
-				if l[0] == "-" {
-					line = l[1].(int)
-				}
-				pr.Anchor = r.Path + "#" + enclosingSymbol(src, line)
-			}
-		}
-		var shas []string
-		if r.side() == SideNew {
-			s, err := st.git.CommitsAdding(d.Base, d.Head, r.Path, add)
-			if err != nil {
-				return pr, err
-			}
-			shas = s
-		} else {
-			s, err := st.git.CommitsRemoving(d.Base, d.Head, r.Path, rem)
-			if err != nil {
-				return pr, err
-			}
-			shas = s
-		}
-		for _, s := range shas {
-			allSHAs[s] = true
-			pr.Commits = append(pr.Commits, PageCommit{SHA: s, Short: short(s),
-				Link: fmt.Sprintf("https://github.com/%s/pull/%d/commits/%s", st.Pin.Repo, d.PR, s)})
+		for _, c := range pr.Commits {
+			allSHAs[c.SHA] = true
 		}
 		if embed {
 			pr.Diff = true
-			diffs.Ranges[h] = lines
+			diffs.Ranges[pr.Hash] = lines
 		}
 		return pr, nil
+	}
+	// The lines a later layer resolves a lower layer's item with live in
+	// this layer's diffs file: the page loads them from here.
+	for _, it := range t.Items {
+		if it.ResolvedBy == nil || it.ResolvedBy.Layer != d.PR {
+			continue
+		}
+		for _, r := range it.ResolvedBy.Ranges {
+			pr, lines, err := st.pageRangeIn(d, r, "")
+			if err != nil {
+				return nil, nil, err
+			}
+			diffs.Ranges[pr.Hash] = lines
+		}
 	}
 
 	tiers := lineTiers(d, t.Items)
@@ -722,6 +756,21 @@ func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLi
 		for _, tr := range it.Tests {
 			c.Tests = append(c.Tests, PageTest{Name: tr.Name, Link: st.testLink(d, tr)})
 		}
+		if rb := it.ResolvedBy; rb != nil {
+			h := st.layer(rb.Layer)
+			c.ResolvedBy = &PageResolved{Layer: rb.Layer, Note: rb.Note, Ranges: []PageRange{}}
+			for _, r := range rb.Ranges {
+				pr, _, err := st.pageRangeIn(h, r, "")
+				if err != nil {
+					return nil, nil, err
+				}
+				pr.Diff = true // in layer #rb.Layer's diffs file
+				for _, m := range pr.Commits {
+					allSHAs[m.SHA] = true
+				}
+				c.ResolvedBy.Ranges = append(c.ResolvedBy.Ranges, pr)
+			}
+		}
 		var hashes, anchors []string
 		for _, r := range c.Ranges {
 			hashes, anchors = append(hashes, r.Hash), append(anchors, r.Anchor)
@@ -736,6 +785,13 @@ func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLi
 			continue
 		}
 		live = append(live, it)
+		if it.ResolvedBy != nil {
+			// A later layer resolves it, and the stack merges at once: listed
+			// apart as settled, never a card, off the card budget. Its lines
+			// count at its tier as any item's.
+			pl.Resolved = append(pl.Resolved, c)
+			continue
+		}
 		if it.Verdict != nil {
 			// A test point the AI decided: listed apart, never a card, and
 			// off the card budget. Its lines count at its tier as any item's.
@@ -820,8 +876,15 @@ func (st *Stack) renderLayer(d *LayerData, t *Triage, a *Audit, untriaged []*CLi
 	for i := range pl.Verdicts {
 		fill(pl.Verdicts[i].Ranges)
 	}
+	for i := range pl.Resolved {
+		fill(pl.Resolved[i].Ranges)
+		fill(pl.Resolved[i].ResolvedBy.Ranges)
+	}
 	for i := range pl.Settled {
 		fill(pl.Settled[i].Ranges)
+		if rb := pl.Settled[i].ResolvedBy; rb != nil {
+			fill(rb.Ranges)
+		}
 	}
 	fill(pl.Untriaged)
 	return pl, diffs, nil
