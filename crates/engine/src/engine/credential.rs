@@ -796,9 +796,11 @@ pub struct CredentialCache {
 ///
 /// Two halves, so a reader never waits on a fetch (D26): `current` is what a
 /// reader takes — the helper socket serving a running target, a consumer that
-/// finds usable material — and `fetch` single-flights the walk that replaces
-/// it. A fetch in flight leaves the previous material readable until it
-/// stores the new.
+/// finds usable material — and `fetch` single-flights every fetch that
+/// replaces it, a chain walk and a helper refresh alike: one fetch per
+/// credential in the process, and a refresh that arrives while a walk is in
+/// flight waits for it and re-checks. A fetch in flight leaves the previous
+/// material readable until it stores the new.
 #[derive(Default)]
 pub(crate) struct CredentialCell {
     fetch: tokio::sync::Mutex<()>,
@@ -818,6 +820,25 @@ impl CredentialCell {
 
     fn set(&self, acquired: Acquired) {
         *self.current.write() = Some(acquired);
+    }
+
+    /// The current material when it is usable at `now` and came from the
+    /// source at `index`: what a refresh of that source may answer with.
+    pub(crate) fn usable_from(&self, now: SystemTime, index: usize) -> Option<Acquired> {
+        self.usable(now).filter(|a| a.source_index == index)
+    }
+
+    /// Store a refresh's material, unless the cell holds another source's: a
+    /// refresh speaks for the source the host chose, and a consumer's walk
+    /// chooses for itself.
+    fn set_refreshed(&self, acquired: Acquired) {
+        let mut current = self.current.write();
+        if current
+            .as_ref()
+            .is_none_or(|c| c.source_index == acquired.source_index)
+        {
+            *current = Some(acquired);
+        }
     }
 
     /// Hold the fetch lock, as a frame walking the chain does.
@@ -1248,6 +1269,11 @@ impl Engine {
     /// folded in, so it reads and writes the store entry the first acquire
     /// did; the same `ttl` for material that reports no expiry; the same
     /// cross-process lock (unbounded until D33 bounds it).
+    ///
+    /// And under the same cell fetch lock a walk takes, so one fetch runs per
+    /// credential in the process: a refresh that arrives while a walk (or
+    /// another socket's refresh) is in flight waits for it, then answers with
+    /// what it stored when that came from this source.
     pub async fn refresh_credential_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1263,6 +1289,13 @@ impl Engine {
                  declaration changed while a target was running"
             )
         })?;
+        // The cell the socket read before asking: the material's address
+        // under the chain it was acquired under.
+        let cell = self.credential_cache.cell(&addr.format(), chain.keys());
+        let _fetch = cell.fetch.lock().await;
+        if let Some(a) = cell.usable_from(SystemTime::now(), source_index) {
+            return Ok(a.material);
+        }
         let skip = match self.probe_source(rs, addr, source).await {
             Ok(skip) => skip,
             // A probe that did not answer fails the refresh as itself.
@@ -1283,7 +1316,9 @@ impl Engine {
             .acquire_source(rs, addr, &def, source_index, &label, chain)
             .await
             .with_context(|| format!("refresh credential {addr} via {label}"))?;
-        Ok(acquired.material)
+        let material = acquired.material.clone();
+        cell.set_refreshed(acquired);
+        Ok(material)
     }
 
     /// Run one sign-in command, in the environment its source runs in.

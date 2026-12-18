@@ -119,13 +119,15 @@ target(name = "c", driver = "auth.credential",
         .acquire_credential(&ws.engine.new_state(), &parse_addr(CRED)?, &Chain::root())
         .await?;
     assert_eq!(first.material.fields["token"], "t1");
-    // The entry lapsed, as it has when the socket refreshes.
+    // The entry lapsed, on disk and in the cell, as it has when the socket
+    // refreshes.
     std::fs::remove_file(
         ws.engine
             .home
             .join("auth")
             .join(format!("{}.json", first.key)),
     )?;
+    ws.engine.forget_credentials();
 
     let refreshed = refresh(&ws).await?;
     assert_eq!(refreshed.fields["token"], "t2");
@@ -138,6 +140,67 @@ target(name = "c", driver = "auth.credential",
         mine,
         vec![(first.key.clone(), "t2".to_string())],
         "the refresh is stored under the first acquire's key, and only there"
+    );
+    Ok(())
+}
+
+/// A refresh that arrives while a chain walk of the same credential is
+/// fetching waits for that walk and answers with what it stored: one fetch
+/// per credential in the process, never a second run of the source beside
+/// the first.
+///
+/// The source reports no expiry and the declaration no `ttl`, so nothing
+/// reaches the store. A bounded one would be deduplicated anyway by the
+/// cross-process lock's store re-check, and the test could not tell the
+/// cell's lock from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_refresh_waits_for_a_walk_in_flight() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("acquisitions");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo >> {counter}; n=0; while read -r l; do n=$((n+1)); done < {counter}; sleep 1; printf '{{\"token\":\"t%s\"}}' $n"],
+                                 fields = {{"token": "token"}})],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            counter = counter.display()
+        ),
+    );
+    let addr = parse_addr(CRED)?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let walk = tokio::spawn({
+            let engine = ws.engine.clone();
+            let addr = addr.clone();
+            async move {
+                engine
+                    .acquire_credential(&engine.new_state(), &addr, &Chain::root())
+                    .await
+            }
+        });
+        // The walk holds the cell's fetch lock once its source has started.
+        while !counter.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let refreshed = refresh(&ws).await?;
+        let walked = walk.await??;
+        assert_eq!(
+            (
+                walked.material.fields["token"].as_str(),
+                refreshed.fields["token"].as_str()
+            ),
+            ("t1", "t1"),
+            "the refresh waits for the walk in flight and answers with its material"
+        );
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(
+        std::fs::read_to_string(&counter)?.lines().count(),
+        1,
+        "the source ran once"
     );
     Ok(())
 }
