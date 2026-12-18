@@ -4432,6 +4432,7 @@ impl Engine {
                 tracing::debug!(
                     entries = swept.entries,
                     orphan_files = swept.orphan_files,
+                    temps = swept.temps,
                     "swept the credential store"
                 );
             }));
