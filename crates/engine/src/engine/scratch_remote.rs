@@ -43,7 +43,7 @@
 //! parent it was last seeded from, and `heph tool scratch push` is the commit.
 
 use crate::engine::Engine;
-use crate::engine::remote_cache::{SNAPSHOT_STREAM_BUF, ScratchSource};
+use crate::engine::remote_cache::{SNAPSHOT_STREAM_BUF, ScratchSource, TempBlob};
 use crate::engine::scratch_store::head_meta_path;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -184,10 +184,10 @@ fn pack<W: std::io::Write>(dir: &Path, out: W) -> anyhow::Result<(Digesting<W>, 
     Ok((enc.finish().context("finish scratch gzip")?, bytes))
 }
 
-/// A snapshot packed into a named temp file beside the scratch dir, which the
-/// upload reads by path; removed when this drops.
+/// A snapshot packed into a temp blob under `remote-tmp`, which the upload
+/// reads by path; removed when this drops.
 struct Packed {
-    archive: tempfile::NamedTempFile,
+    archive: TempBlob,
     /// Content hash of the archive, as the key and meta spell it.
     hash: String,
     /// Compressed size: what the upload moves.
@@ -196,12 +196,21 @@ struct Packed {
     bytes: u64,
 }
 
-/// Pack `dir` into a temp file beside it, hashing the archive on the way out.
-fn pack_to_temp(dir: &Path) -> anyhow::Result<Packed> {
-    let out = std::io::BufWriter::with_capacity(SNAPSHOT_STREAM_BUF, temp_file_beside(dir)?);
+/// Pack `dir` into a temp blob under `tmp_dir` (the engine's `remote-tmp`),
+/// hashing the archive on the way out.
+fn pack_to_temp(dir: &Path, tmp_dir: &Path) -> anyhow::Result<Packed> {
+    // The guard exists before the file does, so an error past this point
+    // unlinks whatever was written.
+    let archive = TempBlob::new(tmp_dir);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(archive.path())
+        .with_context(|| format!("create scratch snapshot temp file {:?}", archive.path()))?;
+    let out = std::io::BufWriter::with_capacity(SNAPSHOT_STREAM_BUF, file);
     let (digest, bytes) = pack(dir, out)?;
     let hash = digest.hash();
-    let archive = digest
+    digest
         .inner
         .into_inner()
         .map_err(std::io::IntoInnerError::into_error)
@@ -217,11 +226,21 @@ fn pack_to_temp(dir: &Path) -> anyhow::Result<Packed> {
 /// Download `key` from `source` and unpack it into `dir`: the bytes
 /// downloaded.
 ///
-/// The archive goes to a temp file beside `dir` first and is unpacked only once
-/// the download completed, so a transfer that dies part way leaves `dir`
-/// exactly as it was.
-async fn pull_snapshot(source: &ScratchSource<'_>, key: &str, dir: &Path) -> anyhow::Result<u64> {
-    let temp = temp_file_beside(dir)?;
+/// The archive goes to a temp blob under `tmp_dir` (the engine's `remote-tmp`)
+/// first and is unpacked only once the download completed, so a transfer that
+/// dies part way leaves `dir` exactly as it was.
+///
+/// Under `remote-tmp` rather than beside `dir`, because a process killed
+/// mid-transfer leaves a whole compressed cache behind, and only that
+/// directory is swept by age. Its filesystem does not matter: the archive is
+/// read from where it landed, never renamed into `dir`.
+async fn pull_snapshot(
+    source: &ScratchSource<'_>,
+    key: &str,
+    dir: &Path,
+    tmp_dir: &Path,
+) -> anyhow::Result<u64> {
+    let temp = TempBlob::new(tmp_dir);
     let n = source
         .read_snapshot_into(key, temp.path())
         .await
@@ -239,27 +258,6 @@ async fn pull_snapshot(source: &ScratchSource<'_>, key: &str, dir: &Path) -> any
     .await
     .context("unpack scratch snapshot")?;
     Ok(n)
-}
-
-/// A named temp file next to `dir`, never inside it, at an absolute path;
-/// removed when it drops.
-///
-/// Beside the directory rather than in memory, because a snapshot is a whole
-/// compressed cache; and beside it rather than in it, so neither a pack nor a
-/// failed download ever touches the tree itself. Named, because a backend
-/// moves a blob by path; a process killed mid-transfer leaves it behind.
-fn temp_file_beside(dir: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
-    match dir.parent() {
-        Some(parent) => {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create scratch lineage dir {parent:?}"))?;
-            let parent = std::path::absolute(parent)
-                .with_context(|| format!("resolve scratch lineage dir {parent:?}"))?;
-            tempfile::NamedTempFile::new_in(&parent)
-                .with_context(|| format!("create scratch snapshot temp file in {parent:?}"))
-        }
-        None => tempfile::NamedTempFile::new().context("create scratch snapshot temp file"),
-    }
 }
 
 /// Recursively append `dir`'s contents to `tar` under `rel`.
@@ -378,7 +376,8 @@ impl Engine {
             .find(|s| s.name() == head.cache)
             .ok_or_else(|| anyhow::anyhow!("remote cache `{}` is gone or paused", head.cache))?;
 
-        pull_snapshot(source, &format!("{}.tar.gz", head.stem), dir).await
+        let tmp_dir = self.remote_tmp_dir().await?;
+        pull_snapshot(source, &format!("{}.tar.gz", head.stem), dir, tmp_dir).await
     }
 
     /// Publish `dir` as the next generation of `scope`'s lineage.
@@ -400,12 +399,14 @@ impl Engine {
         }
 
         let d = dir.to_path_buf();
+        let tmp_dir = self.remote_tmp_dir().await?.to_path_buf();
         let Packed {
             archive,
             hash,
             len: blob_len,
             bytes,
-        } = hcore::blocking::run(move || pack_to_temp(&d).map_err(std::io::Error::other)).await?;
+        } = hcore::blocking::run(move || pack_to_temp(&d, &tmp_dir).map_err(std::io::Error::other))
+            .await?;
 
         // `parent + 1` within this scope. A first publish — or one whose parent
         // came from another lineage — starts this scope at 0, because a
@@ -684,25 +685,77 @@ mod tests {
         );
         assert_eq!(digest.len, digest.inner.len() as u64);
 
-        let packed = pack_to_temp(&src).expect("pack to temp");
+        let remote_tmp = tmp.path().join("remote-tmp");
+        std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
+        let packed = pack_to_temp(&src, &remote_tmp).expect("pack to temp");
         assert_eq!(packed.hash, digest.hash(), "same tree, same archive");
         assert_eq!(packed.len, digest.len);
         let path = packed.archive.path().to_path_buf();
-        assert!(path.is_absolute(), "{path:?}");
         assert_eq!(
             path.parent(),
-            Some(src.parent().expect("lineage")),
-            "beside `head`"
+            Some(remote_tmp.as_path()),
+            "under remote-tmp"
         );
         let on_disk = std::fs::read(&path).expect("read temp");
         assert_eq!(on_disk, digest.inner, "the temp file holds the archive");
         drop(packed);
         assert_eq!(
+            std::fs::read_dir(&remote_tmp)
+                .expect("ls remote-tmp")
+                .count(),
+            0,
+            "the temp file goes with the guard",
+        );
+        assert_eq!(
             std::fs::read_dir(tmp.path().join("lineage"))
                 .expect("ls lineage")
                 .count(),
             1,
-            "the temp file goes with the guard: nothing but `head` in the lineage",
+            "nothing but `head` in the lineage",
+        );
+    }
+
+    /// A heph killed between packing a snapshot and finishing its upload never
+    /// drops the guard, and leaves a whole compressed cache behind. It lands
+    /// under `remote-tmp`, where the age-gated sweep reclaims it like any blob
+    /// temp; beside the lineage dir, nothing ever would.
+    #[test]
+    fn an_abandoned_snapshot_temp_is_reclaimed_by_the_remote_tmp_sweep() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("lineage").join("head");
+        std::fs::create_dir_all(&src).expect("mkdir");
+        std::fs::write(src.join("f"), b"cache contents").expect("write");
+        let remote_tmp = tmp.path().join("remote-tmp");
+        std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
+
+        // The kill: no destructor runs.
+        let packed =
+            std::mem::ManuallyDrop::new(pack_to_temp(&src, &remote_tmp).expect("pack to temp"));
+        let path = packed.archive.path().to_path_buf();
+        assert!(path.exists(), "the killed run left its archive behind");
+
+        // A live run's temp is left alone...
+        crate::engine::remote_cache::sweep_abandoned_temps(&remote_tmp);
+        assert!(path.exists(), "a fresh snapshot temp may be live");
+
+        // ...and one past the sweep age is reclaimed.
+        let when = std::time::SystemTime::now()
+            - crate::engine::remote_cache::TEMP_SWEEP_AGE
+            - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open abandoned temp")
+            .set_times(std::fs::FileTimes::new().set_modified(when))
+            .expect("backdate abandoned temp");
+        crate::engine::remote_cache::sweep_abandoned_temps(&remote_tmp);
+        assert!(!path.exists(), "an abandoned snapshot temp is reclaimed");
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("lineage"))
+                .expect("ls lineage")
+                .count(),
+            1,
+            "and none was ever written beside `head`",
         );
     }
 
@@ -888,8 +941,12 @@ mod tests {
         );
         let sources = set.scratch_sources().await;
         let dir = tmp.path().join("lineage").join("head");
+        // A tree of its own, unrelated to `dir`'s: the archive is unpacked from
+        // where it landed and never renamed into `dir`, so `remote-tmp` may be
+        // on another filesystem than the scratch store.
+        let remote_tmp = tempfile::tempdir().expect("remote-tmp");
 
-        let n = pull_snapshot(&sources[0], "k.tar.gz", &dir)
+        let n = pull_snapshot(&sources[0], "k.tar.gz", &dir, remote_tmp.path())
             .await
             .expect("pull");
         assert_eq!(n, len, "reports the bytes downloaded");
@@ -903,6 +960,13 @@ mod tests {
                 .count(),
             1,
             "no temp file is left beside `head`",
+        );
+        assert_eq!(
+            std::fs::read_dir(remote_tmp.path())
+                .expect("ls remote-tmp")
+                .count(),
+            0,
+            "the downloaded archive is unlinked once unpacked",
         );
     }
 
@@ -925,8 +989,10 @@ mod tests {
         let dir = lineage.join("head");
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("old"), b"was here").expect("write");
+        let remote_tmp = tmp.path().join("remote-tmp");
+        std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
 
-        let err = pull_snapshot(&sources[0], "k.tar.gz", &dir)
+        let err = pull_snapshot(&sources[0], "k.tar.gz", &dir, &remote_tmp)
             .await
             .expect_err("the body fails half way");
         assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
@@ -941,6 +1007,13 @@ mod tests {
             std::fs::read_dir(&lineage).expect("ls lineage").count(),
             1,
             "no temp file is left beside `head`",
+        );
+        assert_eq!(
+            std::fs::read_dir(&remote_tmp)
+                .expect("ls remote-tmp")
+                .count(),
+            0,
+            "the partial download is unlinked",
         );
     }
 
