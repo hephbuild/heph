@@ -900,33 +900,52 @@ async fn a_sole_waiter_stopping_drops_the_run_and_a_shared_one_survives() {
     assert_eq!(started.load(Ordering::SeqCst), 2);
 }
 
+/// A refresh of a hold under `key` while the store holds a fresher valid
+/// entry under the same key, by a credential whose `persist` is `!memory_only`.
+/// What the refresh answered, how many times the source ran, and what the
+/// cell published.
+async fn refresh_over_a_fresher_entry(
+    memory_only: bool,
+    tag: &str,
+) -> (Outcome, usize, Option<Acquired>) {
+    let home = tempfile::tempdir().expect("home");
+    let key = format!("{tag}-key");
+    let calls = Arc::new(AtomicUsize::new(0));
+    CredentialStore::new(home.path())
+        .put(
+            &key,
+            "//auth:c",
+            "env(X)",
+            &[],
+            &token(&format!("{tag}-new"), 7200),
+            SystemTime::now(),
+        )
+        .expect("put");
+    let mut def = env_def();
+    def.persist = !memory_only;
+    let refresher = Refresher::fake(def, 0, counting(&calls, &key, 7200));
+    assert_eq!(refresher.memory_only, memory_only);
+    let mut held = acquired(token(&format!("{tag}-old"), 3600), &key);
+    held.memory_only = memory_only;
+    let cell = Arc::new(CredentialCell::default());
+    let live = LiveCredential::with_parts(
+        &addr("c"),
+        held,
+        Arc::clone(&cell),
+        Arc::new(refresher),
+        CredentialStore::new(home.path()),
+        clock(),
+        LiveRun::detached(),
+    );
+    let outcome = live.refresh().await;
+    (outcome, calls.load(Ordering::SeqCst), cell.current())
+}
+
 /// R-D5, R-I13: a store entry another process refreshed, before its own
 /// refresh point, is adopted with no source run, `from: store`.
 #[tokio::test]
 async fn a_fresher_store_entry_is_adopted_without_a_source_run() {
-    let home = tempfile::tempdir().expect("home");
-    let key = "store-hit-key";
-    let calls = Arc::new(AtomicUsize::new(0));
-    CredentialStore::new(home.path())
-        .put(
-            key,
-            "//auth:c",
-            "env(X)",
-            &[],
-            &token("store-hit-new", 7200),
-            SystemTime::now(),
-        )
-        .expect("put");
-    let cell = Arc::new(CredentialCell::default());
-    let live = live_on(
-        &cell,
-        counting(&calls, key, 7200),
-        home.path(),
-        token("store-hit-old", 3600),
-        key,
-        LiveRun::detached(),
-    );
-    let outcome = live.refresh().await;
+    let (outcome, calls, published) = refresh_over_a_fresher_entry(false, "store-hit").await;
     assert!(
         matches!(
             outcome,
@@ -937,9 +956,35 @@ async fn a_fresher_store_entry_is_adopted_without_a_source_run() {
         ),
         "{outcome:?}"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls, 0);
     assert!(log_redaction_holds("store-hit-new"));
-    assert!(cell.current().is_some_and(|a| a.from_disk), "published");
+    assert!(published.is_some_and(|a| a.from_disk), "published");
+}
+
+/// `persist = False`: a mid-run refresh never reads the store, even though
+/// `persist` is off the key and an entry written before the credential
+/// turned it off sits under the same key. The source runs, and what is
+/// published is its material, not the entry's.
+#[tokio::test]
+async fn a_memory_only_refresh_runs_its_source_over_a_fresher_store_entry() {
+    let (outcome, calls, published) = refresh_over_a_fresher_entry(true, "memory-only").await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Refreshed {
+                from: Origin::Source,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(calls, 1, "the source ran");
+    let published = published.expect("published");
+    assert!(!published.from_disk, "not the store's entry");
+    assert_eq!(
+        published.material.fields.get("token").map(String::as_str),
+        Some("memory-only-key-token-1")
+    );
 }
 
 /// R-D4: a source giving material that expires no later than what is held
