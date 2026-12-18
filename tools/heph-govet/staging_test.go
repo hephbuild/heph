@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"io/fs"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -55,6 +58,62 @@ func TestStagedToolchainEnvironmentIsPinned(t *testing.T) {
 	if want := "go.mod: local replacement are not allowed: example.com/x"; !strings.Contains(strings.Join(got, "\n"), want) {
 		t.Fatalf("findings %q do not include %q\nstderr:\n%s", got, want, r.stderr)
 	}
+}
+
+// D34: the staged go that gomoddirectives runs (`go list -m -json`) reaches
+// neither the runner's proxy nor the go/env file at GOENV's default location.
+// Each case fails with its pin removed from pinToolchainEnv: GOPROXY=off
+// (the proxy is asked for `master`) and GOENV=off (the pinned GOFLAGS is
+// empty, so go falls through to the file's -mod=vendor and `go list` fails).
+func TestStagedToolchainReadsNoProxyNorGoEnvFile(t *testing.T) {
+	var hits atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer proxy.Close()
+
+	// The go/env file at os.UserConfigDir()/go/env, for macOS's HOME and
+	// Linux's XDG_CONFIG_HOME alike.
+	home, xdg := t.TempDir(), t.TempDir()
+	goenv := "GOFLAGS=-mod=vendor\nGOPROXY=" + proxy.URL + "\n"
+	for _, dir := range []string{filepath.Join(home, "Library", "Application Support"), xdg} {
+		writeGo(t, filepath.Join(dir, "go", "env"), goenv)
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GO") {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "HOME="+home, "XDG_CONFIG_HOME="+xdg, "GOPROXY="+proxy.URL)
+
+	t.Run("proxy", func(t *testing.T) {
+		u := stagingUnit(linterConfig("", "gomoddirectives"), "package p\n")
+		u.extra["go.mod"] = stagingGoMod + "\nrequire example.com/x master\n"
+		u.env = env
+		r := lintUnit(t, u)
+		if n := hits.Load(); n != 0 {
+			t.Fatalf("the staged go sent %d request(s) to the runner's GOPROXY\nstderr:\n%s", n, r.stderr)
+		}
+	})
+	t.Run("go/env file", func(t *testing.T) {
+		u := stagingUnit(linterConfig("", "gomoddirectives"), "package p\n")
+		u.extra["go.mod"] = stagingGoMod + "\nrequire example.com/x v0.0.0\n\nreplace example.com/x => ./x\n"
+		u.extra["x/go.mod"] = "module example.com/x\n\ngo 1.24\n"
+		u.env = env
+		r := lintUnit(t, u)
+		if r.code != 0 {
+			t.Fatalf("exit %d: the staged go read the go/env file's GOFLAGS=-mod=vendor\nstderr:\n%s", r.code, r.stderr)
+		}
+		var got []string
+		for _, f := range r.mustReport(t).all() {
+			got = append(got, f.File+": "+f.Message)
+		}
+		if want := "go.mod: local replacement are not allowed: example.com/x"; !slices.Contains(got, want) {
+			t.Fatalf("findings %q do not include %q\nstderr:\n%s", got, want, r.stderr)
+		}
+	})
 }
 
 // D15: gomodguard runs `go env -json` with GOPROXY=off and reads the staged
