@@ -32,6 +32,8 @@ pub struct PluginRunner {
     supplies_environment: bool,
     /// Read once at registration, for the same reason.
     pins_presented_files: bool,
+    /// Read once at registration, for the same reason.
+    isolates_network: bool,
 }
 
 // SAFETY: the handle is an owned `Box<dyn StableRunner + Send + Sync>` on the
@@ -46,11 +48,13 @@ impl PluginRunner {
     pub fn new(name: String, runner: DynRunner) -> Self {
         let supplies_environment = runner.supplies_environment();
         let pins_presented_files = runner.pins_presented_files();
+        let isolates_network = runner.isolates_network();
         Self {
             name,
             runner,
             supplies_environment,
             pins_presented_files,
+            isolates_network,
         }
     }
 }
@@ -67,6 +71,10 @@ impl ExecRunner for PluginRunner {
 
     fn pins_presented_files(&self) -> bool {
         self.pins_presented_files
+    }
+
+    fn isolates_network(&self) -> bool {
+        self.isolates_network
     }
 
     async fn prepare(
@@ -153,6 +161,9 @@ mod tests {
         extern "C" fn pins_presented_files(&self) -> bool {
             true
         }
+        extern "C" fn isolates_network(&self) -> bool {
+            false
+        }
         extern "C" fn shutdown(&self) {}
     }
 
@@ -170,6 +181,29 @@ mod tests {
         extern "C" fn pins_presented_files(&self) -> bool {
             self.0
         }
+        extern "C" fn isolates_network(&self) -> bool {
+            false
+        }
+        extern "C" fn shutdown(&self) {}
+    }
+
+    /// A plugin runner that only answers whether it isolates the network.
+    struct Network(bool);
+
+    impl StableRunner for Network {
+        extern "C" fn prepare<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let bytes = SVec::from(RunnerReply::Ok(rewrite()).encode().as_slice());
+            dynify(stabby::boxed::Box::new(async move { bytes }))
+        }
+        extern "C" fn supplies_environment(&self) -> bool {
+            true
+        }
+        extern "C" fn pins_presented_files(&self) -> bool {
+            true
+        }
+        extern "C" fn isolates_network(&self) -> bool {
+            self.0
+        }
         extern "C" fn shutdown(&self) {}
     }
 
@@ -180,6 +214,20 @@ mod tests {
         for pins in [false, true] {
             let runner = PluginRunner::new("r".into(), dynify(stabby::boxed::Box::new(Pins(pins))));
             assert_eq!(runner.pins_presented_files(), pins);
+        }
+    }
+
+    /// A plugin runner's network answer reaches the registry as it said it,
+    /// either way, and independently of its environment answer.
+    #[test]
+    fn a_plugin_runners_network_answer_crosses_the_seam() {
+        for isolates in [true, false] {
+            let runner = PluginRunner::new(
+                "r".into(),
+                dynify(stabby::boxed::Box::new(Network(isolates))),
+            );
+            assert_eq!(runner.isolates_network(), isolates);
+            assert!(runner.supplies_environment());
         }
     }
 

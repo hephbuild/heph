@@ -310,8 +310,8 @@ Pass it when the consumer cannot use the token endpoint:
 - **It runs in a container.** A runner that isolates the network has its own
   `127.0.0.1` and cannot reach the endpoint on the host's. Linux
   `--network=host` shares the host's loopback; nothing else does. heph warns
-  when a listener is presented to a target with a runner, and names
-  `adc = False`.
+  when a listener is presented to a target whose runner isolates the network
+  (the `oci` container runner; not devenv's), and names `adc = False`.
 - **Its client library predates `external_account_authorized_user`**
   (2023): Go's `golang.org/x/oauth2` before v0.13.0 refuses the document.
   The [table](#laptop-application-default-credentials) has the versions.
@@ -696,7 +696,8 @@ host's `127.0.0.1`, so the listener does not work there, as a helper
 presentation does not. On Linux, a container sharing the host's network
 (`run_args = ["--network=host"]` on an `oci.runner`) reaches it; on macOS it
 does not, since Docker Desktop's host network is its VM's. heph warns when a
-listener is presented to a run with a runner, and the warning names the
+listener is presented to a run whose runner isolates the network (`oci.runner`,
+with or without `--network=host`; not devenv's), and the warning names the
 remedy: present a container's credential with `token_env(adc = False)`,
 which serves nothing (see [`heph.gcp.token_env`](#hephgcptoken_env)).
 
@@ -920,8 +921,11 @@ command sees and how to read the warning when it still fails are in
      knows the GCE metadata server, not ADC's file, is not supported.
   2. Does the target run under a runner? heph warns, naming the credential,
      the address and `adc = False`, when a listener is presented to a run
-     with a runner. A container cannot reach the host's `127.0.0.1`: present
-     its credential with `token_env(adc = False)`.
+     whose runner isolates the network (a container's). A container cannot
+     reach the host's `127.0.0.1`: present its credential with
+     `token_env(adc = False)`. A runner that enters a container through
+     `wrap` or `session` says it does not isolate the network, so heph does
+     not warn there.
   3. `HEPH_LOG=info,engine::engine::credential_listener=debug` on heph logs
      each request the listener answered
      (credential, method, path, status): none means the client never reached

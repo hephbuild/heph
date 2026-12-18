@@ -293,6 +293,10 @@ skipped in silence.
   the same `ServeRequest` with the current material or why there is none,
   answered by a `ServeResponse` (status, headers, body). Method ids and
   serde-default fields, not a layout of their own.
+  `StableRunner` gains `isolates_network` (sync, after
+  `supplies_environment`; read once at registration): whether a target run
+  through the runner has a network of its own, so the host warns about a
+  listener presented to it. A layout change of the runner's vtable.
   Every request and reply struct
   (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
   as its default, so a field added in a patch decodes at both ends.

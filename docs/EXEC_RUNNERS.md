@@ -118,6 +118,28 @@ registration. The answer is a
 property of the code, not of `runner.json`, so it reaches no fingerprint,
 hashout or cache key.
 
+A runner implementation also answers whether it **isolates the network**
+(`ExecRunner::isolates_network`): whether `127.0.0.1` inside the target is
+this host's loopback or one of its own. It decides one warning: a credential
+served on a host-loopback listener (`docs/CREDENTIALS.md`, "Runners") to a run
+through a runner that says yes. It is a property of the implementation, not of
+the runner target: it is not in `runner.json`, so it is in no fingerprint and
+no hash, and a cdylib runner's answer is read once, at registration.
+
+| runner | isolates the network |
+|---|---|
+| `local`, `wrap`, `session` (and so devenv's runner) | no |
+| `oci` (the container runner) | yes |
+| a runner that does not say | no |
+
+The default is no because a runner that says nothing is most likely a host
+process like the builtins, and a wrong no costs only the warning: the tool
+still fails with its own error. A wrong yes would warn on every run through a
+runner that reaches the listener fine. The answer is per implementation, so
+an `oci` runner whose `run_args` give the container the host's network
+(`--network=host`, Linux) is warned about needlessly, and a `wrap` or
+`session` whose argv enters a container is not warned about.
+
 `wrap` config:
 
 - `prefix` — argv prepended to the command. Its head becomes the program.

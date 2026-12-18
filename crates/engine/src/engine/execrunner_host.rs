@@ -304,6 +304,32 @@ impl Engine {
         drop(res);
         Ok(RunnerConfig::parse(&bytes, &formatted)?.runner)
     }
+
+    /// Whether the exec runner the runner target at `addr` names isolates
+    /// the network ([`ExecRunner::isolates_network`]).
+    ///
+    /// For a warning only, so nothing here is cached and nothing reaches a
+    /// hash: the runner target is one of the consumer's hashed inputs, built
+    /// before it ran, so this is a read of a resolved result through the
+    /// consumer's own request, the same read the run's runner host makes.
+    /// The result's read guard is dropped before this returns (see
+    /// [`EngineRunnerHost::resolve`]).
+    ///
+    /// [`ExecRunner::isolates_network`]: hexecrunner::registry::ExecRunner::isolates_network
+    pub(crate) async fn runner_isolates_network(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<bool> {
+        let name = self.runner_name(rs, addr).await?;
+        let runner = self.exec_runners.get(&name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "runner {}: no exec runner named '{name}' is registered",
+                addr.format()
+            )
+        })?;
+        Ok(runner.isolates_network())
+    }
 }
 
 #[async_trait::async_trait]
