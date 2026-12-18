@@ -17,9 +17,9 @@
 //! either direction: its material, and what is derived from it
 //! (`Acquired::memory_only`), is neither written here nor read from here, so
 //! each process acquires it again. The caller decides that; this store only
-//! sees the `put`s it is handed. On macOS the root is excluded from Time
-//! Machine ([`exclude_from_backup`]). See "What is on disk" in
-//! `docs/CREDENTIALS.md`.
+//! sees the `put`s it is handed. The root carries a `CACHEDIR.TAG` for the
+//! backup tools that honour one, and on macOS is excluded from Time Machine
+//! ([`exclude_from_backup`]). See "What is on disk" in `docs/CREDENTIALS.md`.
 //!
 //! # Two rules about what is written
 //!
@@ -231,11 +231,14 @@ impl CredentialStore {
     /// by a `mkdir -p` in someone's setup script, would otherwise be world-readable
     /// and nothing would ever say so.
     ///
-    /// On macOS it is also marked so Time Machine skips it
-    /// ([`exclude_from_backup`]), on every call: a root an older heph made is
-    /// marked the first time this one writes to it.
+    /// It also carries a `CACHEDIR.TAG` ([`write_cachedir_tag`]), on every
+    /// OS, which borg, restic and GNU tar's `--exclude-caches` skip; and on
+    /// macOS it is marked so Time Machine, which ignores the tag, skips it
+    /// ([`exclude_from_backup`]). Both on every call: a root an older heph
+    /// made is marked the first time this one writes to it.
     pub fn ensure_root(&self) -> anyhow::Result<()> {
         ensure_private_dir(&self.root)?;
+        write_cachedir_tag(&self.root);
         #[cfg(target_os = "macos")]
         match rustix::fs::open(
             &self.root,
@@ -622,10 +625,55 @@ pub fn exclude_from_backup(dir: &impl std::os::fd::AsFd, path: &Path) {
     }
 }
 
-/// Linux has no standard marker every backup tool honours, so nothing is
-/// set; see "What is on disk" in `docs/CREDENTIALS.md`.
+/// Time Machine is macOS's; elsewhere the store root's `CACHEDIR.TAG`
+/// ([`write_cachedir_tag`]) is the only marker. See "What is on disk" in
+/// `docs/CREDENTIALS.md`.
 #[cfg(not(target_os = "macos"))]
 pub fn exclude_from_backup(_dir: &impl std::os::fd::AsFd, _path: &Path) {}
+
+/// The Cache Directory Tagging Specification's file name
+/// (<https://bford.info/cachedir/>).
+const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+
+/// What a tool honouring the specification reads: a tag is a file named
+/// [`CACHEDIR_TAG`] whose first 43 bytes are exactly these.
+const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// The whole tag heph writes: the signature, then the specification's
+/// comment.
+const CACHEDIR_TAG_BODY: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by heph.\n\
+# For information about cache directory tags, see:\n\
+#\thttps://bford.info/cachedir/\n";
+
+/// Put a `CACHEDIR.TAG` in `dir` unless one is there already, so borg,
+/// restic, GNU tar's `--exclude-caches` and the other tools that honour the
+/// specification leave it out of backups, on every OS.
+///
+/// An existing file that starts with the signature is left alone, whatever
+/// follows it: it already does its job, and rewriting it would move the
+/// store's stamp ([`store_stamp`]) on every write. Anything else is replaced,
+/// atomically, so a reader never sees a partial tag. Best-effort: the tag only
+/// keeps a copy off a backup, so failing to write it never fails the run.
+fn write_cachedir_tag(dir: &Path) {
+    use std::io::Read as _;
+    let path = dir.join(CACHEDIR_TAG);
+    let mut held = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
+    if std::fs::File::open(&path)
+        .and_then(|mut f| f.read_exact(&mut held))
+        .is_ok()
+        && held == CACHEDIR_TAG_SIGNATURE
+    {
+        return;
+    }
+    if let Err(e) = replace_private_file(&path, CACHEDIR_TAG_BODY) {
+        tracing::debug!(
+            path = %path.display(),
+            error = %e,
+            "could not write the credential store's cache directory tag"
+        );
+    }
+}
 
 /// Create (or tighten) a directory to `0700`.
 pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
@@ -1156,6 +1204,81 @@ mod tests {
         xattr::set(store.root(), BACKUP_EXCLUDE_XATTR, b"other").expect("setxattr");
         store.ensure_root().expect("root");
         assert_eq!(read(store.root()).as_deref(), Some(BACKUP_EXCLUDE_VALUE));
+    }
+
+    /// The store root carries a `CACHEDIR.TAG` on every OS, with the
+    /// specification's signature, written once: a second open leaves the
+    /// same file (same inode), a tag someone else wrote with the signature is
+    /// kept as it is, and a file without it is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn the_store_root_carries_a_cachedir_tag() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let tag = store.root().join(CACHEDIR_TAG);
+        let ino = || std::fs::metadata(&tag).expect("stat tag").ino();
+
+        store.ensure_root().expect("root");
+        let body = std::fs::read(&tag).expect("read tag");
+        assert_eq!(body, CACHEDIR_TAG_BODY);
+        assert_eq!(
+            body.get(..43),
+            Some(&b"Signature: 8a477f597d28d172789f06886806bc55"[..]),
+            "a tool reads exactly the first 43 bytes"
+        );
+
+        let first = ino();
+        store.ensure_root().expect("root again");
+        assert_eq!(ino(), first, "an existing tag is not rewritten");
+
+        let theirs = b"Signature: 8a477f597d28d172789f06886806bc55\n# made by hand\n";
+        std::fs::write(&tag, theirs).expect("write their tag");
+        store.ensure_root().expect("root");
+        assert_eq!(std::fs::read(&tag).expect("read"), theirs);
+
+        std::fs::write(&tag, b"Signature: not this one\n").expect("write a wrong tag");
+        store.ensure_root().expect("root");
+        assert_eq!(std::fs::read(&tag).expect("read"), CACHEDIR_TAG_BODY);
+        assert_eq!(
+            std::fs::read_dir(store.root()).expect("ls").count(),
+            1,
+            "the replacement leaves no temporary file behind"
+        );
+    }
+
+    /// The store's own walks leave the tag alone: `forget` is not confused by
+    /// it and does not remove it, and a `logout` (which removes the root)
+    /// gets it back on the next write.
+    #[test]
+    fn the_cachedir_tag_survives_forget_and_returns_after_logout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let tag = store.root().join(CACHEDIR_TAG);
+        let now = SystemTime::now();
+        let put = |key: &str| {
+            store
+                .put(
+                    key,
+                    "//auth:a",
+                    "env(T)",
+                    &[],
+                    &material(Some(60), now),
+                    now,
+                )
+                .expect("put");
+        };
+        put("k");
+        assert!(tag.is_file(), "a put opens the root, which tags it");
+
+        let forgotten = store.forget("//auth:a").expect("forget");
+        assert_eq!(forgotten.entries, 1);
+        assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
+
+        store.clear().expect("logout");
+        assert!(!store.root().exists(), "logout removes the whole root");
+        put("k");
+        assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
     }
 
     #[cfg(unix)]

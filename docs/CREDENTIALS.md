@@ -1698,16 +1698,29 @@ script) is tightened to `0700` when heph writes to it. Nothing else heph
 writes holds material: a presentation's files live in the run's sandbox and
 go with it, and no artifact, event or def carries material.
 
-**Kept out of Time Machine.** On macOS the store root carries the extended
-attribute `tmutil addexclusion` sets
-(`com.apple.metadata:com_apple_backup_excludeItem`), so Time Machine leaves
-it, and everything under it, out of backups: material must not reach a
-backup disk that outlives its expiry. heph sets it when it creates or opens
-the root and it lacks it, so a root an older heph made is marked the next
-time it is used. A filesystem without extended attributes, or a refusal, is
-a warning, never a failure; `tmutil isexcluded <dir>` says whether it took.
-Linux has no standard marker that backup tools honour, so nothing is set
-there: exclude `<home>/auth` in the backup tool's own configuration.
+**Kept out of backups.** Material must not reach a backup disk that outlives
+its expiry, so the store root is marked twice:
+
+- **`CACHEDIR.TAG`, on Linux and macOS.** The root holds a
+  [Cache Directory Tag](https://bford.info/cachedir/): a file named
+  `CACHEDIR.TAG` starting with `Signature: 8a477f597d28d172789f06886806bc55`.
+  borg (`--exclude-caches`), restic (`--exclude-caches`), GNU tar
+  (`--exclude-caches`) and the other tools that honour it skip the root's
+  contents. heph writes it, atomically, when it creates or opens the root
+  and finds none, so a root an older heph made is tagged the next time it is
+  used; a tag already there that starts with the signature is left as it is.
+  A failure to write it is logged at debug, never a failure. The store's own
+  walks pass over it, and `heph auth logout`, which removes the whole root,
+  gets it back with the next write.
+- **Time Machine, on macOS.** Time Machine ignores the tag, so the root also
+  carries the extended attribute `tmutil addexclusion` sets
+  (`com.apple.metadata:com_apple_backup_excludeItem`), and Time Machine
+  leaves it, and everything under it, out. Set under the same rule as the
+  tag. A filesystem without extended attributes, or a refusal, is a warning,
+  never a failure; `tmutil isexcluded <dir>` says whether it took.
+
+A backup tool that honours neither still copies the root: exclude
+`<home>/auth` in its own configuration.
 
 **`persist = False` keeps a credential off disk.** On a credential,
 `persist = False` (default `True`) keeps its material in the acquiring
