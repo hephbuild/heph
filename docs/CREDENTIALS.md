@@ -293,14 +293,17 @@ language: `ci`, `ci:<provider>`, `interactive`, `env:NAME`, `os:linux`,
 `os:darwin`. The moment it becomes a language, BUILD files start containing
 credential-selection programs that nobody can audit.
 
-**A probe has 30 seconds.** One that has not answered by then is a skip, with
-the reason "the `<component>` probe did not answer within 30s", and the walk
-goes on to the next source. The bound is that long because a probe under a
-`runner` pays for the runner's first preparation in the request (a devenv
-shell evaluating, say). A 5-second bound would turn that one slow first probe
-into a silent skip to the next source, which is the fall-through the chain
-exists to prevent. Dropping a probe at the bound stops a command the host ran
-for it; `exec`'s `timeout` bounds the acquire, not the probe.
+**A probe has 30 seconds.** One that has not answered by then fails the
+credential: "the probe of source `<label>` (`<component>`) did not answer within
+30s". The walk does not go on to the next source. A slow probe says nothing
+about whether its source applies, and choosing the next one would switch
+identity because a tool was slow, which is the fall-through the chain exists
+to prevent. A run that needs the credential fails, `heph auth explain` fails,
+a helper's refresh fails, and `heph auth status` reports the credential
+unavailable, naming that source. The bound is that long because a probe under
+a `runner` pays for the runner's first preparation in the request (a devenv
+shell evaluating, say). Dropping a probe at the bound stops a command the host
+ran for it; `exec`'s `timeout` bounds the acquire, not the probe.
 
 ### Material kinds: what a source yields meets what a presenter reads
 
