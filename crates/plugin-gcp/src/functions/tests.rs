@@ -28,9 +28,8 @@ fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Val
 
 /// D3: the expansion is the `heph.auth.exec(...)` docs/plugins/gcp.md writes
 /// out: `config-helper`'s JSON, asked for a token with at least 15 minutes
-/// left, the token and its reported expiry, kind `bearer`, the `45m` ttl
-/// that bounds a token whose expiry is missing, and `print-access-token`'s
-/// bare token, guessed to live 5 minutes, should config-helper break.
+/// left, the token and its reported expiry, kind `bearer`, and the `45m` ttl
+/// that bounds a token whose expiry is missing.
 #[test]
 fn gcp_access_token_yields_bearer_with_the_ttl() -> anyhow::Result<()> {
     let got = expand("access_token", &[("tools", s("//tools:gcloud"))])?;
@@ -43,7 +42,6 @@ fn gcp_access_token_yields_bearer_with_the_ttl() -> anyhow::Result<()> {
             "expires": "credential.token_expiry",
             "yields": "bearer",
             "ttl": ACCESS_TOKEN_TTL,
-            "fallback": {"run": ["gcloud", "auth", "print-access-token"], "ttl": FALLBACK_TTL},
             "login": [["gcloud", "auth", "login"]],
             "tools": ["//tools:gcloud"],
         })
@@ -73,7 +71,6 @@ fn access_token_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result
         ],
     )?;
     assert_eq!(got["run"][0], "gcloud-beta");
-    assert_eq!(got["fallback"]["run"][0], "gcloud-beta");
     assert_eq!(got["login"], json!([["gcloud-beta", "auth", "login"]]));
     assert_eq!(got["tools"], json!(["//tools:gcloud|bin"]));
     assert_eq!(got["ttl"], "10m");
@@ -89,15 +86,12 @@ fn access_token_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result
 /// `login` and `env` are written only when set: a call without them gives
 /// the declaration, byte for byte, that it gave before they existed, and so
 /// every existing credential's resolution key stays put. One `tools` string
-/// and a list of that one target are the same declaration. (It moved on
-/// purpose twice: when the argv gained `--min-expiry=15m`, and when it
-/// gained the `print-access-token` fallback.)
+/// and a list of that one target are the same declaration. (The argv moved
+/// once, on purpose, when it gained `--min-expiry=15m`.)
 #[test]
 fn access_token_without_login_env_is_byte_identical() -> anyhow::Result<()> {
     const PINNED: &str = concat!(
-        r#"{"expires":"credential.token_expiry","#,
-        r#""fallback":{"run":["gcloud","auth","print-access-token"],"ttl":"5m"},"#,
-        r#""fields":{"token":"credential.access_token"},"#,
+        r#"{"expires":"credential.token_expiry","fields":{"token":"credential.access_token"},"#,
         r#""kind":"exec","login":[["gcloud","auth","login"]],"#,
         r#""run":["gcloud","config","config-helper","--format=json","--min-expiry=15m"],"#,
         r#""tools":["//tools:gcloud"],"ttl":"45m","yields":"bearer"}"#,
@@ -109,6 +103,44 @@ fn access_token_without_login_env_is_byte_identical() -> anyhow::Result<()> {
         &[("tools", Value::List(vec![s("//tools:gcloud")]))],
     )?;
     assert_eq!(serde_json::to_string(&listed)?, PINNED);
+    Ok(())
+}
+
+/// `config_helper = False` declares gcloud's documented `auth
+/// print-access-token` instead of the hidden `config-helper`: stdout is the
+/// bare token (no field map, no expiry), taken to live 5 minutes unless
+/// `ttl` says otherwise. `config_helper = True` is the default, byte for
+/// byte.
+#[test]
+fn access_token_config_helper_false_runs_print_access_token() -> anyhow::Result<()> {
+    const PINNED: &str = concat!(
+        r#"{"kind":"exec","login":[["gcloud","auth","login"]],"#,
+        r#""run":["gcloud","auth","print-access-token"],"#,
+        r#""tools":["//tools:gcloud"],"ttl":"5m","yields":"bearer"}"#,
+    );
+    let tools = ("tools", s("//tools:gcloud"));
+    let got = expand(
+        "access_token",
+        &[tools.clone(), ("config_helper", Value::Bool(false))],
+    )?;
+    assert_eq!(serde_json::to_string(&got)?, PINNED);
+    assert_eq!(got["ttl"], PRINT_ACCESS_TOKEN_TTL);
+
+    let own_ttl = expand(
+        "access_token",
+        &[
+            tools.clone(),
+            ("config_helper", Value::Bool(false)),
+            ("ttl", s("2m")),
+        ],
+    )?;
+    assert_eq!(own_ttl["ttl"], "2m", "an explicit ttl wins");
+
+    let explicit = expand(
+        "access_token",
+        &[tools.clone(), ("config_helper", Value::Bool(true))],
+    )?;
+    assert_eq!(explicit, expand("access_token", &[tools])?);
     Ok(())
 }
 

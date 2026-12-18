@@ -4,7 +4,7 @@
 //! hand over the gcloud CLI, taken from a tool target the workspace declares
 //! (I3: heph runs the declared program, never a host `gcloud`). They hold
 //! gcloud's conventions, and nothing else: the argv, the field map, the
-//! fallback ttl; and, for `token_env`, the file and variable gcloud and
+//! ttl a missing expiry falls back to; and, for `token_env`, the file and variable gcloud and
 //! Terraform read an access token from. Pure: they read only their arguments.
 
 use hcore::htvalue::Value;
@@ -26,6 +26,20 @@ const BIN: &str = "gcloud";
 /// heph, which counts this from its fetch.
 pub const ACCESS_TOKEN_TTL: &str = "45m";
 
+/// How long `config_helper = False`'s token is taken to live, counted from
+/// heph's fetch: `gcloud auth print-access-token` prints a bare token and no
+/// expiry. A gcloud access token lives an hour, but `print-access-token`
+/// hands back gcloud's cached one, of any age, and refreshes it only in its
+/// last 5 minutes: a fresh token has 60 minutes left, an old one as few as
+/// 5. Overstating its life is the failure that breaks a build (heph presents
+/// a token the server already refuses, and refreshes it too late), while
+/// understating it costs another `gcloud` call. 5 minutes is the one guess
+/// gcloud's own refresh rule makes true for every token it hands back. heph
+/// then refreshes ahead about 2.5 minutes in (a 60 s skew margin and a
+/// quarter of the life), and each refresh gets a new token once the cached
+/// one enters its last 5 minutes.
+pub const PRINT_ACCESS_TOKEN_TTL: &str = "5m";
+
 /// What `config-helper` is asked to leave on the token it prints. gcloud
 /// hands back its cached token until 5 minutes before it ends (285.0.0 on;
 /// before that, until it ends), and heph refreshes material up to 6.5
@@ -40,28 +54,6 @@ pub const ACCESS_TOKEN_TTL: &str = "45m";
 /// hour, not on every call. The AWS CLI keeps the same 15 minutes. gcloud
 /// takes at most `1h`; the flag is there since 205.0.0.
 const MIN_EXPIRY: &str = "--min-expiry=15m";
-
-/// What `access_token` runs when `config-helper` fails or prints something
-/// that does not read as a token and an expiry: `config-helper` is hidden
-/// (gcloud does not promise to keep it), and a gcloud that dropped or
-/// changed it should cost a guessed expiry, not a broken build.
-/// `print-access-token` is the documented command, and prints the bare
-/// token.
-const FALLBACK: [&str; 2] = ["auth", "print-access-token"];
-
-/// How long the fallback's token is taken to live, counted from heph's
-/// fetch. A gcloud access token lives an hour, but `print-access-token`
-/// hands back gcloud's cached one, of any age, and refreshes it only in its
-/// last 5 minutes: a fresh token has 60 minutes left, an old one as few as
-/// 5. Overstating its life is the failure that breaks a build (heph presents
-/// a token the server already refuses, and refreshes it too late), while
-/// understating it costs another `gcloud` call. 5 minutes is the one guess
-/// gcloud's own refresh rule makes true for every token it hands back. heph
-/// then refreshes ahead about 2.5 minutes in (a 60 s skew margin and a
-/// quarter of the life), and each refresh gets a new token once the cached
-/// one enters its last 5 minutes. A target waiting longer than that for a
-/// sandbox or cpu acquires again before it starts.
-pub const FALLBACK_TTL: &str = "5m";
 
 /// Where `gcloud config config-helper --format=json` puts the token and its
 /// end (an RFC 3339 timestamp): the keys client-go's gcp auth provider read.
@@ -222,13 +214,10 @@ fn access_token_def(plugin: &str) -> PluginFnDef {
         with_common(vec![
             Param::required("tools", strs()),
             Param::optional("bin", ParamType::String, Value::String(BIN.to_string())),
-            Param::optional(
-                "ttl",
-                ParamType::String,
-                Value::String(ACCESS_TOKEN_TTL.to_string()),
-            ),
+            Param::optional("ttl", ParamType::String, Value::Null()),
             Param::optional("login", login_ty(), Value::Null()),
             Param::optional("env", ParamType::map(ParamType::String), Value::Null()),
+            Param::optional("config_helper", ParamType::Bool, Value::Bool(true)),
         ]),
         exec_source_ty(),
         "A source over gcloud's own login: runs `<bin> config config-helper --format=json \
@@ -237,16 +226,17 @@ fn access_token_def(plugin: &str) -> PluginFnDef {
          kind `bearer`, `token` read from `credential.access_token` and expiring at \
          `credential.token_expiry`. gcloud hands back a cached token, refreshed only once \
          it has less than 15 minutes left, so the reported expiry, not a fixed age, says \
-         when to ask again. `config-helper` is hidden: when it fails or prints something \
-         that is not a token and an expiry, the source runs `<bin> auth print-access-token` \
-         instead and takes its token to live 5 minutes (gcloud hands back a cached token \
-         with at least that left). `heph auth login` runs `<bin> auth login`, or `login` \
+         when to ask again. `config-helper` is a hidden gcloud command: `config_helper = \
+         False` runs the documented `<bin> auth print-access-token` instead, whose bare \
+         token reports no expiry and is taken to live `ttl` (default `5m`: gcloud hands \
+         back a cached token with at least that left). `heph auth login` runs `<bin> auth login`, or `login` \
          instead (one argv or a list of argvs, as `heph.auth.exec` takes it; `[]` declares \
          none; each argv[0] must name a file a tool provides). `env` sets variables for the \
          command and its login, as `heph.auth.exec`'s `env` does (`${workspace}` is the \
          workspace root): `{\"CLOUDSDK_CONFIG\": \"${workspace}/.gcloud\"}` keeps gcloud's \
          state in the workspace. `bin` (default `gcloud`) is the CLI's file name in the \
-         tools; `ttl` (default `45m`) bounds a token whose expiry is missing. It is exactly the `heph.auth.exec(...)` written out in \
+         tools; `ttl` (default `45m` with `config_helper`, `5m` without) bounds a token \
+         whose expiry is missing. It is exactly the `heph.auth.exec(...)` written out in \
          docs/plugins/gcp.md.",
         access_token,
     )
@@ -261,20 +251,32 @@ fn access_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let func = format!("heph.{plugin}.access_token");
     let tools = req_strings(args, &func, "tools")?;
     let bin = req_string(args, &func, "bin")?;
+    let config_helper = match args.named.get("config_helper") {
+        None | Some(Value::Null() | Value::Bool(true)) => true,
+        Some(Value::Bool(false)) => false,
+        Some(other) => anyhow::bail!("{func}: `config_helper` must be a bool, got {other:?}"),
+    };
     let ttl = opt_string(args, &func, "ttl")?;
     let login = opt_argvs(args, &func, "login")?;
     let env = opt_str_map(args, &func, "env")?;
-    let mut source = ExecSource::new([
-        bin.as_str(),
-        "config",
-        "config-helper",
-        "--format=json",
-        MIN_EXPIRY,
-    ])
-    .field("token", TOKEN_PATH)
-    .expires(EXPIRY_PATH)
-    .kind("bearer")
-    .fallback(std::iter::once(bin.as_str()).chain(FALLBACK), FALLBACK_TTL);
+    let (mut source, default_ttl) = if config_helper {
+        let source = ExecSource::new([
+            bin.as_str(),
+            "config",
+            "config-helper",
+            "--format=json",
+            MIN_EXPIRY,
+        ])
+        .field("token", TOKEN_PATH)
+        .expires(EXPIRY_PATH);
+        (source, ACCESS_TOKEN_TTL)
+    } else {
+        // Stdout is the bare token, read raw into `bearer`'s one field.
+        let source = ExecSource::new([bin.as_str(), "auth", "print-access-token"]);
+        (source, PRINT_ACCESS_TOKEN_TTL)
+    };
+    source = source.kind("bearer");
+    let ttl = Some(ttl.unwrap_or_else(|| default_ttl.to_string()));
     source = match login {
         None => source.login([bin.as_str(), "auth", "login"]),
         Some(argvs) => argvs.into_iter().fold(source, ExecSource::login),

@@ -95,13 +95,6 @@ pub fn exec_source_ty() -> ParamType {
         ("env", ParamType::map(ParamType::String)),
         ("yields", ParamType::String),
         ("ttl", ParamType::String),
-        (
-            "fallback",
-            ParamType::strukt(vec![
-                ("run", ParamType::list(ParamType::String)),
-                ("ttl", ParamType::String),
-            ]),
-        ),
         ("when", ParamType::String),
         ("credentials", strs()),
         ("present", presentation_ty()),
@@ -211,27 +204,6 @@ impl ExecSource {
         if let Some(t) = ttl {
             self.out.insert("ttl".to_string(), Value::String(t));
         }
-        self
-    }
-
-    /// The command run instead when `run` fails or prints something its
-    /// field map cannot read (`heph.auth.exec`'s `fallback`): its stdout is
-    /// read raw into the declared kind's one field, and lives `ttl`.
-    pub fn fallback<S: Into<String>>(
-        mut self,
-        run: impl IntoIterator<Item = S>,
-        ttl: &str,
-    ) -> Self {
-        self.out.insert(
-            "fallback".to_string(),
-            Value::Map(HashMap::from([
-                (
-                    "run".to_string(),
-                    Value::List(run.into_iter().map(|a| Value::String(a.into())).collect()),
-                ),
-                ("ttl".to_string(), Value::String(ttl.to_string())),
-            ])),
-        );
         self
     }
 

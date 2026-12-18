@@ -279,19 +279,6 @@ struct ExecConfig {
     timeout_ms: u64,
     yields: Option<String>,
     ttl: Option<u64>,
-    #[serde(default)]
-    fallback: Option<ExecFallbackConfig>,
-}
-
-/// An `exec` source's `fallback`, as [`super::source::ExecFallback`]
-/// serializes it.
-#[derive(Deserialize)]
-struct ExecFallbackConfig {
-    run: Vec<String>,
-    #[serde(default)]
-    fields: FieldMap,
-    expires: Option<String>,
-    ttl: Option<u64>,
 }
 
 impl ExecConfig {
@@ -301,50 +288,6 @@ impl ExecConfig {
             expires: self.expires.as_deref().map(ExpiryAt::Path),
             declared: Declared::find(self.yields.as_deref(), kinds)?,
         })
-    }
-
-    /// The fallback's shape: its own field map and expiry, the source's kind.
-    fn fallback_shape<'a>(
-        &'a self,
-        fallback: &'a ExecFallbackConfig,
-        kinds: &'a [MaterialKindDecl],
-    ) -> anyhow::Result<TextShape<'a>> {
-        Ok(TextShape {
-            fields: &fallback.fields,
-            expires: fallback.expires.as_deref().map(ExpiryAt::Path),
-            declared: Declared::find(self.yields.as_deref(), kinds)?,
-        })
-    }
-
-    /// Run `argv` and read its stdout as `shape`, `ttl` filling in a missing
-    /// expiry.
-    async fn run_one(
-        &self,
-        ctx: &dyn SourceContext,
-        argv: &[String],
-        env: Vec<(String, String)>,
-        shape: TextShape<'_>,
-        ttl: Option<u64>,
-    ) -> anyhow::Result<Material> {
-        let program = argv.first().map(String::as_str).unwrap_or_default();
-        let out = ctx
-            .run_command(CommandRequest {
-                argv: super::source::render_exec_run(argv, &self.tools, ctx.root())?,
-                env,
-                runner: self.runner.clone(),
-                timeout: Duration::from_millis(self.timeout_ms),
-            })
-            .await?;
-        let material = material_from_stdout(program, out.stdout, shape)?;
-        Ok(fill_in_ttl(material, ttl))
-    }
-}
-
-/// The names a [`Yield`] holds, for a message.
-fn yield_names(y: &Yield) -> String {
-    match y {
-        Yield::Fields(f) | Yield::Files(f) => f.iter().cloned().collect::<Vec<_>>().join(", "),
-        Yield::Deferred => "a kind known at acquire".to_string(),
     }
 }
 
@@ -360,19 +303,7 @@ impl CredentialSource for Exec {
         kinds: &[MaterialKindDecl],
     ) -> anyhow::Result<Yield> {
         let cfg: ExecConfig = self::config("exec", config)?;
-        let own = cfg.shape(kinds)?.yields()?;
-        if let Some(fallback) = &cfg.fallback {
-            let theirs = cfg.fallback_shape(fallback, kinds)?.yields()?;
-            if theirs != own {
-                anyhow::bail!(
-                    "an `exec` source's `fallback` must yield what its `run` does: `run` yields \
-                     {} and `fallback` yields {}",
-                    yield_names(&own),
-                    yield_names(&theirs)
-                );
-            }
-        }
-        Ok(own)
+        cfg.shape(kinds)?.yields()
     }
 
     async fn probe(
@@ -394,42 +325,19 @@ impl CredentialSource for Exec {
         config: &serde_json::Value,
     ) -> anyhow::Result<Acquired> {
         let cfg: ExecConfig = self::config("exec", config)?;
+        let program = cfg.run.first().cloned().unwrap_or_default();
         let env = super::source::render_exec_env(&cfg.env, ctx.root())?;
-        let own = cfg
-            .run_one(ctx, &cfg.run, env.clone(), cfg.shape(ctx.kinds())?, cfg.ttl)
-            .await;
-        let (err, fallback) = match (own, &cfg.fallback) {
-            (Ok(material), _) => return Ok(Acquired::Material(material)),
-            (Err(e), Some(fallback)) if !hplugin::error::is_cancelled(&e) => (e, fallback),
-            (Err(e), _) => return Err(e),
-        };
-        let program = cfg.run.first().map(String::as_str).unwrap_or_default();
-        let fallback_program = fallback.run.first().map(String::as_str).unwrap_or_default();
-        // Debug, not warn: the fallback is the declaration's own answer to
-        // this failure, and the material it yields is as good. The error
-        // never holds stdout (`material_from_stdout`'s errors name no byte).
-        tracing::debug!(
-            program,
-            fallback = fallback_program,
-            reason = %format_args!("{err:#}"),
-            "the exec source's command failed or printed nothing it could read; running its \
-             fallback"
-        );
-        let material = cfg
-            .run_one(
-                ctx,
-                &fallback.run,
+        let argv = super::source::render_exec_run(&cfg.run, &cfg.tools, ctx.root())?;
+        let out = ctx
+            .run_command(CommandRequest {
+                argv,
                 env,
-                cfg.fallback_shape(fallback, ctx.kinds())?,
-                fallback.ttl.or(cfg.ttl),
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "`{program}` failed ({err:#}), and so did its fallback `{fallback_program}`"
-                )
-            })?;
-        Ok(Acquired::Material(material))
+                runner: cfg.runner.clone(),
+                timeout: Duration::from_millis(cfg.timeout_ms),
+            })
+            .await?;
+        let material = material_from_stdout(&program, out.stdout, cfg.shape(ctx.kinds())?)?;
+        Ok(Acquired::Material(fill_in_ttl(material, cfg.ttl)))
     }
 }
 
@@ -1349,303 +1257,6 @@ mod tests {
                 format!("{err:#}").contains("is the `http` source's alone"),
                 "{kind}: {err:#}"
             );
-        }
-    }
-
-    /// An `exec` source's `fallback`: run when its own command fails or
-    /// prints something its shape cannot read, never on a cancel, and held
-    /// to the kind `run` yields.
-    mod exec_fallback {
-        use super::*;
-        use hcore::htvalue::Value;
-        use hplugin::credential::source::CommandOutput;
-        use std::path::Path;
-        use std::sync::Mutex;
-
-        /// What a scripted command does.
-        #[derive(Clone)]
-        enum Answer {
-            Prints(&'static str),
-            Fails,
-            Cancelled,
-        }
-
-        /// A context whose commands answer by their argv[1], and which
-        /// records the argvs it ran.
-        struct Ctx {
-            answers: Vec<(&'static str, Answer)>,
-            ran: Mutex<Vec<Vec<String>>>,
-        }
-
-        impl Ctx {
-            fn new(answers: &[(&'static str, Answer)]) -> Self {
-                Self {
-                    answers: answers.to_vec(),
-                    ran: Mutex::new(Vec::new()),
-                }
-            }
-
-            fn ran(&self) -> Vec<String> {
-                self.ran
-                    .lock()
-                    .expect("ran")
-                    .iter()
-                    .map(|a| a.join(" "))
-                    .collect()
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl SourceContext for Ctx {
-            fn root(&self) -> &Path {
-                Path::new("/ws")
-            }
-            fn env(&self, _: &str) -> Option<String> {
-                None
-            }
-            fn kinds(&self) -> &[MaterialKindDecl] {
-                kinds()
-            }
-            async fn resolves(&self, _: &str, _: Option<&str>) -> anyhow::Result<Option<String>> {
-                Ok(None)
-            }
-            async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
-                self.ran.lock().expect("ran").push(req.argv.clone());
-                let sub = req.argv.get(1).map(String::as_str).unwrap_or_default();
-                let answer = self
-                    .answers
-                    .iter()
-                    .find(|(k, _)| *k == sub)
-                    .map(|(_, a)| a.clone())
-                    .unwrap_or(Answer::Fails);
-                match answer {
-                    Answer::Prints(out) => Ok(CommandOutput {
-                        stdout: out.as_bytes().to_vec(),
-                    }),
-                    Answer::Fails => anyhow::bail!("`{}` exited with status 2", req.argv[0]),
-                    Answer::Cancelled => Err(anyhow::Error::new(hplugin::error::CancelledError)),
-                }
-            }
-        }
-
-        fn s(v: &str) -> Value {
-            Value::String(v.to_string())
-        }
-
-        fn map(pairs: &[(&str, Value)]) -> Value {
-            Value::Map(
-                pairs
-                    .iter()
-                    .map(|(k, v)| ((*k).to_string(), v.clone()))
-                    .collect(),
-            )
-        }
-
-        fn argv(a: &[&str]) -> Value {
-            Value::List(a.iter().map(|v| s(v)).collect())
-        }
-
-        /// A vendor CLI's shape: JSON with a token and its end from `helper`, a
-        /// bare token living 5 minutes from `plain`.
-        fn source(fallback: Option<Value>) -> serde_json::Value {
-            let mut pairs = vec![
-                ("kind", s("exec")),
-                ("run", argv(&["cli", "helper"])),
-                ("fields", map(&[("token", s("credential.access_token"))])),
-                ("expires", s("credential.token_expiry")),
-                ("yields", s("bearer")),
-                ("ttl", s("45m")),
-            ];
-            if let Some(f) = fallback {
-                pairs.push(("fallback", f));
-            }
-            super::super::super::source::SourceDecl::parse(&map(&pairs))
-                .unwrap_or_else(|e| panic!("parse: {e:#}"))
-                .config()
-                .expect("config")
-        }
-
-        fn plain() -> Value {
-            map(&[("run", argv(&["cli", "plain"])), ("ttl", s("5m"))])
-        }
-
-        const HELPER_OK: &str = r#"{"credential":{"access_token":"from-helper","token_expiry":"2099-01-01T00:00:00Z"}}"#;
-
-        async fn acquire(ctx: &Ctx, cfg: &serde_json::Value) -> anyhow::Result<Material> {
-            match Exec.acquire(ctx, cfg).await? {
-                Acquired::Material(m) => Ok(m),
-                Acquired::NeedsLogin { .. } => anyhow::bail!("an exec source never asks"),
-            }
-        }
-
-        /// The command works: its token and its reported end, and the
-        /// fallback never runs.
-        #[tokio::test]
-        async fn a_working_command_never_runs_its_fallback() {
-            let ctx = Ctx::new(&[
-                ("helper", Answer::Prints(HELPER_OK)),
-                ("plain", Answer::Prints("from-plain\n")),
-            ]);
-            let m = acquire(&ctx, &source(Some(plain())))
-                .await
-                .expect("acquires");
-            assert_eq!(
-                m.fields.get("token").map(String::as_str),
-                Some("from-helper")
-            );
-            assert_eq!(m.expires_at, Some(4_070_908_800));
-            assert_eq!(ctx.ran(), ["cli helper"]);
-        }
-
-        /// Each way the command can fail to give a token and an expiry runs
-        /// the fallback, whose bare token lives its own `ttl`, not the
-        /// source's.
-        #[tokio::test]
-        async fn every_failure_of_the_command_runs_its_fallback() {
-            let broken: [(&str, Answer); 5] = [
-                ("exits non-zero", Answer::Fails),
-                (
-                    "prints garbage",
-                    Answer::Prints("Usage: cli helper [--flags]\n"),
-                ),
-                ("prints nothing", Answer::Prints("")),
-                ("prints no token", Answer::Prints(r#"{"credential":{}}"#)),
-                (
-                    "prints an expiry that does not parse",
-                    Answer::Prints(r#"{"credential":{"access_token":"t","token_expiry":"soon"}}"#),
-                ),
-            ];
-            for (case, answer) in broken {
-                let ctx = Ctx::new(&[
-                    ("helper", answer),
-                    ("plain", Answer::Prints("from-plain\n")),
-                ]);
-                let before = now_secs();
-                let m = acquire(&ctx, &source(Some(plain())))
-                    .await
-                    .unwrap_or_else(|e| panic!("{case}: {e:#}"));
-                let after = now_secs();
-                assert_eq!(
-                    m.fields.get("token").map(String::as_str),
-                    Some("from-plain"),
-                    "{case}"
-                );
-                let at = m.expires_at.expect("an expiry");
-                assert!(
-                    (before + 300..=after + 300).contains(&at),
-                    "{case}: expires at {at}, fetched {before}..{after}"
-                );
-                assert_eq!(ctx.ran(), ["cli helper", "cli plain"], "{case}");
-            }
-        }
-
-        /// Without a fallback a failure is the source's failure, as before.
-        #[tokio::test]
-        async fn without_a_fallback_a_failure_is_the_sources() {
-            let ctx = Ctx::new(&[("helper", Answer::Fails)]);
-            let err = acquire(&ctx, &source(None)).await.expect_err("fails");
-            assert!(
-                format!("{err:#}").contains("exited with status 2"),
-                "{err:#}"
-            );
-            assert_eq!(ctx.ran(), ["cli helper"]);
-        }
-
-        /// A cancel stops the source: the fallback is for a broken command,
-        /// not a stopped build.
-        #[tokio::test]
-        async fn a_cancel_never_runs_the_fallback() {
-            let ctx = Ctx::new(&[
-                ("helper", Answer::Cancelled),
-                ("plain", Answer::Prints("from-plain")),
-            ]);
-            let err = acquire(&ctx, &source(Some(plain())))
-                .await
-                .expect_err("cancelled");
-            assert!(hplugin::error::is_cancelled(&err), "{err:#}");
-            assert_eq!(ctx.ran(), ["cli helper"]);
-        }
-
-        /// Both failing names both, and keeps no stdout.
-        #[tokio::test]
-        async fn both_failing_names_both() {
-            const CANARY: &str = "STDOUT-CANARY-SECRET-99";
-            let ctx = Ctx::new(&[("helper", Answer::Prints(CANARY)), ("plain", Answer::Fails)]);
-            let err = acquire(&ctx, &source(Some(plain())))
-                .await
-                .expect_err("both fail");
-            let msg = format!("{err:#}");
-            assert!(msg.contains("its fallback `cli`"), "{msg}");
-            assert!(msg.contains("not JSON"), "{msg}");
-            assert!(msg.contains("exited with status 2"), "{msg}");
-            assert!(!msg.contains(CANARY), "{msg}");
-        }
-
-        /// The fallback must yield the kind `run` yields: one reading other
-        /// fields is refused when the credential is checked.
-        #[test]
-        fn a_fallback_yielding_other_fields_is_refused() {
-            let other = map(&[
-                ("run", argv(&["cli", "plain"])),
-                ("fields", map(&[("password", s("p"))])),
-            ]);
-            // Under a declared kind, the kind's own check names the field.
-            let err = Exec
-                .yields(&source(Some(other)), kinds())
-                .expect_err("refused");
-            assert!(format!("{err:#}").contains("`password`"), "{err:#}");
-            // Undeclared, a raw fallback yields `value` where `run` yields
-            // `token`.
-            let mut undeclared = source(Some(plain()));
-            undeclared
-                .as_object_mut()
-                .expect("an object")
-                .remove("yields");
-            let err = Exec.yields(&undeclared, kinds()).expect_err("refused");
-            assert!(
-                format!("{err:#}").contains(
-                    "must yield what its `run` does: `run` yields token and `fallback` yields value"
-                ),
-                "{err:#}"
-            );
-            let ok = Exec
-                .yields(&source(Some(plain())), kinds())
-                .expect("same kind");
-            assert_eq!(ok, Yield::Fields(BTreeSet::from(["token".to_string()])));
-        }
-
-        /// The declaration: a fallback is part of the resolution key, a
-        /// source without one keeps its key, and a bad fallback is refused
-        /// at parse.
-        #[test]
-        fn the_fallback_is_in_the_key_and_checked_at_parse() {
-            let with = source(Some(plain()));
-            assert_eq!(
-                with["fallback"],
-                serde_json::json!({"run": ["cli", "plain"], "fields": {}, "expires": null, "ttl": 300})
-            );
-            assert!(source(None).get("fallback").is_none());
-            for (bad, says) in [
-                (map(&[("ttl", s("5m"))]), "needs `run`"),
-                (map(&[("run", argv(&[]))]), "non-empty `run`"),
-                (
-                    map(&[("run", argv(&["cli"])), ("tools", argv(&["//x:y"]))]),
-                    "does not take `tools`",
-                ),
-                (s("cli plain"), "must be a dict"),
-                (
-                    map(&[("run", argv(&["cli"])), ("ttl", s("0s"))]),
-                    "at least 1s",
-                ),
-            ] {
-                let err = super::super::super::source::SourceDecl::parse(&map(&[
-                    ("kind", s("exec")),
-                    ("run", argv(&["cli", "helper"])),
-                    ("fallback", bad),
-                ]))
-                .expect_err(says);
-                assert!(format!("{err:#}").contains(says), "{says}: {err:#}");
-            }
         }
     }
 }

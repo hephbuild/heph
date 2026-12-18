@@ -64,17 +64,6 @@ fn field_map_ty() -> ParamType {
     ParamType::map(ParamType::union(vec![ParamType::String, literal_ty()]))
 }
 
-/// An `exec` source's `fallback`: `run`, and its own `fields`, `expires`
-/// and `ttl`.
-fn exec_fallback_ty() -> ParamType {
-    ParamType::strukt(vec![
-        ("run", strs()),
-        ("fields", field_map_ty()),
-        ("expires", ParamType::String),
-        ("ttl", ParamType::String),
-    ])
-}
-
 /// `heph.auth.oidc`: the function the builtin [`OIDC_PROVIDERS`] are
 /// declared under.
 pub(crate) const OIDC_FN: &str = "oidc";
@@ -168,7 +157,6 @@ pub(crate) fn source_ty() -> ParamType {
         ("timeout", ParamType::String),
         ("yields", material_kind_ty()),
         ("ttl", ParamType::String),
-        ("fallback", exec_fallback_ty()),
         ("paths", str_map()),
         ("provider", oidc_provider_ty()),
         ("audience", ParamType::String),
@@ -611,7 +599,6 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
                 Param::optional("timeout", ParamType::String, Value::Null()),
                 Param::optional("kind", material_kind_ty(), Value::Null()),
                 Param::optional("ttl", ParamType::String, Value::Null()),
-                Param::optional("fallback", exec_fallback_ty(), Value::Null()),
             ],
             "A source running one command whose **stdout** is the credential. Probes \
              that `run[0]` resolves inside `runner`, then runs it there. With `tools` \
@@ -644,12 +631,7 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
              `username` makes stdout the `password`), and a JSON one must name every \
              field the kind holds. `ttl` (e.g. `45m`) bounds material that reports no \
              expiry, set under the token's real life; it comes before the \
-             credential's `ttl`. `fallback` (`{\"run\": [...], \"fields\": ..., \
-             \"expires\": ..., \"ttl\": ...}`) is a second command, run instead when \
-             `run` fails or prints something `fields`/`expires` cannot read: same \
-             tools, env, runner, timeout and kind, its own field map (none reads \
-             stdout raw), expiry and `ttl` (the source's when unset); it must yield \
-             what `run` yields, and a cancel never runs it. A command \
+             credential's `ttl`. A command \
              that writes files is a target, not a source — there is deliberately no \
              way to name output files here.",
             |args| {
@@ -662,7 +644,7 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
                     ),
                 ]);
                 for k in [
-                    "fields", "expires", "login", "runner", "tools", "env", "timeout", "fallback",
+                    "fields", "expires", "login", "runner", "tools", "env", "timeout",
                 ] {
                     if let Some(v) = args.named.get(k)
                         && !matches!(v, Value::Null())

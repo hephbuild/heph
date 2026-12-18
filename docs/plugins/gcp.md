@@ -108,8 +108,8 @@ are refused when the target is parsed, naming both.
 
 ### `heph.gcp.access_token`
 
-**`heph.gcp.access_token(tools, bin = "gcloud", ttl = "45m", login = None,
-env = None)`**: gcloud's own
+**`heph.gcp.access_token(tools, bin = "gcloud", ttl = None, login = None,
+env = None, config_helper = True)`**: gcloud's own
 login as a bearer token. It reads `gcloud config config-helper --format=json
 --min-expiry=15m` rather than `gcloud auth print-access-token`, which prints a
 cached token with no expiry. gcloud hands back a cached token, so a fixed age
@@ -126,36 +126,58 @@ without the flag a refresh got the same token back, and a token fetched with 5
 minutes left lapsed while its target waited for a sandbox or cpu, failing the
 run with `credential //auth:gcp expired while //app:x waited to start`. With
 it every token heph fetches has 15 minutes or more left, and gcloud still
-refreshes once per hour-long token.
-
-`config-helper` is a hidden command, which gcloud does not promise to keep.
-When it fails, or prints something that is not a token and an expiry that
-parses, the source runs its `fallback`, `gcloud auth print-access-token`,
-and takes the bare token it prints to live **5 minutes** from heph's fetch
-(a debug log line says why the fallback ran). The guess is deliberately
-short: `print-access-token` hands back gcloud's cached token, of any age,
-and gcloud refreshes it only in its last 5 minutes, so 5 minutes is the one
-life every token it returns is sure to have. Overstating it would present a
-token the server already refuses; understating it costs a `gcloud` call
-about every 2.5 minutes (the refresh ahead) while a run lasts. With `tools =
-"//tools:gcloud"`:
+refreshes once per hour-long token. With `tools = "//tools:gcloud"`:
 
 ```python
 heph.auth.exec(
     ["gcloud", "config", "config-helper", "--format=json", "--min-expiry=15m"],
-    fields   = {"token": "credential.access_token"},
-    expires  = "credential.token_expiry",
-    kind     = "bearer",
-    ttl      = "45m",
-    fallback = {"run": ["gcloud", "auth", "print-access-token"], "ttl": "5m"},
-    login    = [["gcloud", "auth", "login"]],
-    tools    = ["//tools:gcloud"],
+    fields  = {"token": "credential.access_token"},
+    expires = "credential.token_expiry",
+    kind    = "bearer",
+    ttl     = "45m",
+    login   = [["gcloud", "auth", "login"]],
+    tools   = ["//tools:gcloud"],
 )
 ```
 
 `tools` is the exec's `tools` as given: one address or a list, in order.
 The `gcloud` the command runs must be a file one of them provides, and so
 must each login argv[0].
+
+`config-helper` is a hidden gcloud command: gcloud does not document it, and
+does not promise to keep it. If a gcloud release drops or changes it, the
+source fails (heph never switches commands on its own). **`config_helper =
+False`** declares the documented `gcloud auth print-access-token` instead:
+
+```python
+heph.gcp.access_token(
+    tools         = "//tools:gcloud",
+    config_helper = False,   # gcloud's hidden config-helper is gone or broken
+)
+```
+
+which is
+
+```python
+heph.auth.exec(
+    ["gcloud", "auth", "print-access-token"],
+    kind  = "bearer",
+    ttl   = "5m",
+    login = [["gcloud", "auth", "login"]],
+    tools = ["//tools:gcloud"],
+)
+```
+
+`print-access-token` prints the bare token and no expiry, so heph takes it to
+live `ttl`, **5 minutes** from its fetch unless `ttl` says otherwise. The
+guess is deliberately short: `print-access-token` hands back gcloud's cached
+token, of any age, and gcloud refreshes it only in its last 5 minutes, so 5
+minutes is the one life every token it returns is sure to have. Overstating
+it would present a token the server already refuses; the cost of
+understating it is a `gcloud` call about every 2.5 minutes (the refresh
+ahead) while a run lasts. The flag is part of the declaration, so switching
+it re-acquires the credential once.
+<!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::gcp_access_token_without_config_helper_reads_print_access_token -->
 
 Two optional arguments go straight to that exec, for a sign-in that is not
 `gcloud auth login` into the user's own `~/.config/gcloud`. Each is written

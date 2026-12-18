@@ -442,13 +442,6 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                     ("kind", s("bearer")),
                     ("ttl", s("45m")),
                     (
-                        "fallback",
-                        map(&[
-                            ("run", list(&["gcloud", "auth", "print-access-token"])),
-                            ("ttl", s("5m")),
-                        ]),
-                    ),
-                    (
                         "login",
                         Value::List(vec![list(&["gcloud", "auth", "login"])]),
                     ),
@@ -485,13 +478,6 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                     ("kind", s("bearer")),
                     ("ttl", s("45m")),
                     (
-                        "fallback",
-                        map(&[
-                            ("run", list(&["gcloud", "auth", "print-access-token"])),
-                            ("ttl", s("5m")),
-                        ]),
-                    ),
-                    (
                         "login",
                         Value::List(vec![list(&["gcloud", "auth", "login", "--no-browser"])]),
                     ),
@@ -500,6 +486,30 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                         "env",
                         map(&[("CLOUDSDK_CONFIG", s("${workspace}/.gcloud"))]),
                     ),
+                ],
+            ),
+        ),
+        (
+            "gcp.access_token with config_helper = False",
+            vendor_call(
+                hplugin_gcp::functions::functions("gcp"),
+                "access_token",
+                &[
+                    ("tools", s("//tools:gcloud")),
+                    ("config_helper", Value::Bool(false)),
+                ],
+            ),
+            call(
+                "exec",
+                vec![list(&["gcloud", "auth", "print-access-token"])],
+                &[
+                    ("kind", s("bearer")),
+                    ("ttl", s("5m")),
+                    (
+                        "login",
+                        Value::List(vec![list(&["gcloud", "auth", "login"])]),
+                    ),
+                    ("tools", list(&["//tools:gcloud"])),
                 ],
             ),
         ),
@@ -528,19 +538,30 @@ fn gcp_token_env_keys_as_the_hand_written_template() {
         ),
     ]);
     assert_eq!(vendor, by_hand, "the expansion");
-    let access_token = || {
+    let access_token = |config_helper: bool| {
+        let mut args = vec![("tools", s("//tools:gcloud"))];
+        if !config_helper {
+            args.push(("config_helper", Value::Bool(false)));
+        }
         vendor_call(
             hplugin_gcp::functions::functions("gcp"),
             "access_token",
-            &[("tools", s("//tools:gcloud"))],
+            &args,
         )
     };
     check(
         vec![
-            ("gcp_token_env", with_present(access_token(), vendor)),
+            (
+                "gcp_token_env",
+                with_present(access_token(true), vendor.clone()),
+            ),
             (
                 "gcp_token_env_by_hand",
-                with_present(access_token(), by_hand),
+                with_present(access_token(true), by_hand),
+            ),
+            (
+                "gcp_token_env_print_access_token",
+                with_present(access_token(false), vendor),
             ),
         ],
         GOLDEN_VENDOR_PRESENTATIONS,
@@ -548,13 +569,13 @@ fn gcp_token_env_keys_as_the_hand_written_template() {
 }
 
 // Captured when `heph.gcp.token_env` was added (stage 4, U6), with
-// `heph.gcp.access_token`'s `--min-expiry=15m`. Moved once, on purpose,
-// when `heph.gcp.access_token` gained its `print-access-token` fallback,
-// part of the declaration. Was 2c376af1dd5b8b60; unreleased, so nobody
-// re-acquires anything they had.
+// `heph.gcp.access_token`'s `--min-expiry=15m`. The
+// `config_helper = False` row was captured when that opt-out was added; the
+// default rows did not move with it.
 const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
-    ("gcp_token_env", "3f4ac346d667dc87"),
-    ("gcp_token_env_by_hand", "3f4ac346d667dc87"),
+    ("gcp_token_env", "2c376af1dd5b8b60"),
+    ("gcp_token_env_by_hand", "2c376af1dd5b8b60"),
+    ("gcp_token_env_print_access_token", "abeafbaf59364f76"),
 ];
 
 // Captured at 432ef87b4, before the presenter seam: the vendor row of the

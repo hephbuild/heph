@@ -162,7 +162,7 @@ async fn ecr_login_yields_aws_and_the_password() -> anyhow::Result<()> {
 }
 
 /// `heph.gcp.access_token` reads `config-helper`'s JSON: the token as
-/// `bearer`, and the expiry gcloud reports rather than the fallback ttl.
+/// `bearer`, and the expiry gcloud reports rather than the ttl.
 #[tokio::test]
 async fn gcp_access_token_reads_the_token_and_its_reported_expiry() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -194,107 +194,42 @@ async fn gcp_access_token_reads_the_token_and_its_reported_expiry() -> anyhow::R
     Ok(())
 }
 
-/// `//tools:gcloud`, a fake whose `config config-helper --format=json
-/// --min-expiry=15m` runs `helper` (shell) and whose `auth
-/// print-access-token` prints `ya29.plain`; any other argv fails.
-fn write_gcloud_with_fallback(ws: &Workspace, helper: &str) {
-    ws.write_file(
-        "tools/gcloud.sh",
-        &format!(
-            "#!/bin/sh\n\
-             case \"$*\" in\n\
-             'config config-helper --format=json --min-expiry=15m') {helper} ;;\n\
-             'auth print-access-token') echo ya29.plain ;;\n\
-             *) echo \"unexpected argv: $*\" >&2; exit 3 ;;\n\
-             esac\n"
-        ),
-    );
-    ws.write_build_file(
-        "tools",
-        r#"
-target(name = "gcloud", driver = "bash", out = "gcloud",
-       deps = {"s": "//@heph/fs:file@f=tools/gcloud.sh"},
-       run = "cp $SRC_S $OUT && chmod +x $OUT")
-"#,
-    );
-}
-
-/// The token `heph.gcp.access_token` acquires and when its material
-/// expires, with the seconds since the epoch around the acquire.
-async fn gcp_token_and_expiry(ws: &Workspace) -> anyhow::Result<(String, Option<u64>, u64, u64)> {
-    let now = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-    };
+/// `config_helper = False` runs gcloud's documented `auth
+/// print-access-token`: its bare stdout is the `bearer` token, which reports
+/// no expiry and so lives the opt-out's `5m` from the fetch. config-helper is
+/// never run (the fake refuses any other argv).
+#[tokio::test]
+async fn gcp_access_token_without_config_helper_reads_print_access_token() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    write_fake_cli(&ws, "gcloud", "auth print-access-token", "ya29.plain\n");
     write_credential(
-        ws,
-        r#"heph.gcp.access_token(tools = "//tools:gcloud",
+        &ws,
+        r#"heph.gcp.access_token(tools = "//tools:gcloud", config_helper = False,
               present = {"env": {"T": "${token}"}})"#,
         r#"\"$T\""#,
     );
-    let before = now()?;
-    let token = consumer_output(ws).await?;
-    let after = now()?;
-    // The stored entry of that acquire, as a helper's refresh reads it.
+    assert_eq!(consumer_output(&ws).await?, "ya29.plain");
+
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
     let m = crate::credential_refresh::refresh_held(
         &ws.engine,
         "//auth:c",
         crate::credential_refresh::never_acquired(),
     )
     .await?;
-    assert_eq!(m.fields.get("token"), Some(&token), "one acquire");
-    Ok((token, m.expires_at, before, after))
-}
-
-/// `config-helper` is hidden. When it breaks (gone from this gcloud, or
-/// printing something that is not its JSON), `heph.gcp.access_token` takes
-/// `print-access-token`'s token instead and guesses it lives 5 minutes from
-/// the fetch, rather than failing the build.
-#[tokio::test]
-async fn gcp_access_token_falls_back_to_print_access_token() -> anyhow::Result<()> {
-    for (case, helper) in [
-        (
-            "config-helper exits non-zero",
-            "echo 'ERROR: (gcloud.config) Invalid choice: config-helper' >&2; exit 2",
-        ),
-        (
-            "config-helper prints garbage",
-            "echo 'config-helper moved; see gcloud help'",
-        ),
-        (
-            "config-helper prints no expiry that parses",
-            "printf '{\"credential\":{\"access_token\":\"ya29.helper\",\"token_expiry\":\"soon\"}}'",
-        ),
-    ] {
-        let ws = Workspace::new();
-        write_gcloud_with_fallback(&ws, helper);
-        let (token, expires_at, before, after) = gcp_token_and_expiry(&ws)
-            .await
-            .with_context(|| case.to_string())?;
-        assert_eq!(token, "ya29.plain", "{case}");
-        let at = expires_at.with_context(|| format!("{case}: no expiry"))?;
-        assert!(
-            (before + 300..=after + 300).contains(&at),
-            "{case}: expires at {at}, not 5 minutes after the fetch ({before}..{after})"
-        );
-    }
-    Ok(())
-}
-
-/// With a working `config-helper` beside it, the fallback never runs: the
-/// token and the end are config-helper's.
-#[tokio::test]
-async fn gcp_access_token_prefers_config_helper_over_its_fallback() -> anyhow::Result<()> {
-    let ws = Workspace::new();
-    write_gcloud_with_fallback(
-        &ws,
-        "printf '{\"credential\":{\"access_token\":\"ya29.helper\",\
-         \"token_expiry\":\"2099-01-01T00:00:00Z\"}}'",
+    assert_eq!(
+        m.fields.get("token").map(String::as_str),
+        Some("ya29.plain")
     );
-    let (token, expires_at, ..) = gcp_token_and_expiry(&ws).await?;
-    assert_eq!(token, "ya29.helper");
-    assert_eq!(expires_at, Some(4_070_908_800));
+    let expires = m.expires_at.context("a ttl gives an expiry")?;
+    // Counted from a fetch no later than now, and no earlier than the
+    // consumer's run: at most 5 minutes from now, never the 45m default.
+    assert!(
+        expires <= before + 5 * 60 + 5 && expires + 120 >= before + 5 * 60,
+        "expires {expires}, now {before}"
+    );
     Ok(())
 }
 
