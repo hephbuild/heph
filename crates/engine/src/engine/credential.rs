@@ -937,6 +937,15 @@ impl CredentialCache {
         self.sandboxes.install(addr, source_key, sb)
     }
 
+    /// The engine's hold on its fetch-sandbox pid directory under `home`,
+    /// which [`crate::engine::credential_sandbox::prepare`] makes a sandbox in.
+    pub(crate) fn sandbox_pid_dir(
+        &self,
+        home: &std::path::Path,
+    ) -> anyhow::Result<Arc<crate::engine::credential_sandbox::PidDirHold>> {
+        self.sandboxes.pid_dir(home)
+    }
+
     /// The cell for one credential *under one root identity*.
     ///
     /// Keyed on the address **and** the parents' resolution keys, not the address
@@ -1212,6 +1221,7 @@ impl Engine {
                     let addr_s = addr.format();
                     let sb = crate::engine::credential_sandbox::prepare(
                         &engine.home,
+                        engine.credential_cache.sandbox_pid_dir(&engine.home)?,
                         &addr_s,
                         results,
                         transitive,

@@ -13,9 +13,13 @@
 //!
 //! The directory is removed when the last [`Arc<KeptSandbox>`] drops: the loser
 //! of an install race at once, the installed one at engine exit. A crash or a
-//! second Ctrl-C skips that, so the next engine's start sweeps the directories
-//! of dead pids ([`sweep_dead_fetch_sandboxes`]); the kernel already dropped
-//! their flocks.
+//! second Ctrl-C skips that, so the next engine's start sweeps every pid
+//! directory nobody holds ([`sweep_unheld_fetch_sandboxes`]). Each engine
+//! holds a shared `flock` on `<pid>/.lock` ([`PidDirHold`]) from its first
+//! sandbox to its exit, and the kernel drops it when the process dies. The
+//! lock, not the pid number, says whether a directory is in use: a pid number
+//! is reused, and in another PID namespace a live engine's pid is one this
+//! process cannot see.
 
 use crate::engine::result::EResult;
 use anyhow::Context as _;
@@ -83,6 +87,9 @@ pub(crate) struct KeptSandbox {
     /// Dropped after the directory is removed (fields drop after `Drop::drop`),
     /// so no link ever points at an unheld entry.
     holds: Vec<StageHold>,
+    /// The engine's hold on the pid directory this sandbox is in: while the
+    /// sandbox exists, no sweep removes it. Dropped last.
+    _pid_dir: Arc<PidDirHold>,
 }
 
 impl KeptSandbox {
@@ -154,18 +161,113 @@ fn sanitize(addr: &str) -> String {
         .collect()
 }
 
-/// Create a fresh `0700` directory for `credential` under this pid.
+/// The lock file of a pid directory.
+const PID_LOCK: &str = ".lock";
+
+/// The name prefix a sweep renames a pid directory to before removing it.
+const SWEEP_PREFIX: &str = ".sweep-";
+
+/// How many times [`PidDirHold::take`] starts over when a sweep removed the
+/// directory between its `mkdir` and its lock. Each round needs a sweep to land
+/// in a window of a few syscalls.
+const HOLD_ATTEMPTS: usize = 8;
+
+/// An engine's hold on its pid directory, `<home>/auth/fetch/<pid>`: a shared
+/// `flock` on `<pid>/.lock`, taken by the engine's first [`prepare`] and kept
+/// until the engine and every sandbox it made are gone.
+///
+/// Each engine opens the file itself, so two engines of one process hold two
+/// locks, and either one keeps the directory. The descriptor is `CLOEXEC`: a
+/// command heph spawns never holds it.
+#[derive(Debug)]
+pub(crate) struct PidDirHold {
+    dir: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl PidDirHold {
+    /// Hold this process's pid directory under `home`, creating it.
+    pub(crate) fn take(home: &Path) -> anyhow::Result<Self> {
+        Self::take_at(fetch_root(home).join(std::process::id().to_string()))
+    }
+
+    /// Hold `dir`, creating it (`0700`) and its lock file.
+    ///
+    /// A sweep that took the lock first renames the directory away before it
+    /// releases it, so the file this locks may no longer be `dir`'s: the hold
+    /// counts only once the path names the inode it locked, and starts over
+    /// otherwise. The shared lock waits on a sweep's exclusive one, which the
+    /// sweep holds across one `stat` and one `rename` and never while waiting
+    /// on anything, so the wait is bounded.
+    fn take_at(dir: PathBuf) -> anyhow::Result<Self> {
+        let lock_path = dir.join(PID_LOCK);
+        for _ in 0..HOLD_ATTEMPTS {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+            let lock = match open_lock(&lock_path) {
+                Ok(f) => f,
+                // Swept between the mkdir and the open.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("opening {}", lock_path.display()));
+                }
+            };
+            loop {
+                match rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockShared) {
+                    Ok(()) => break,
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(e) => {
+                        return Err(std::io::Error::from(e))
+                            .with_context(|| format!("flock(shared) {}", lock_path.display()));
+                    }
+                }
+            }
+            if names_file(&lock_path, &lock)? {
+                return Ok(Self { dir, _lock: lock });
+            }
+        }
+        anyhow::bail!(
+            "holding {}: a sweep removed it {HOLD_ATTEMPTS} times in a row",
+            dir.display()
+        )
+    }
+}
+
+/// Open (creating, `0600`) a pid directory's lock file.
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Whether `path` still names the file `file` has open.
+fn names_file(path: &Path, file: &std::fs::File) -> anyhow::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let open = file
+        .metadata()
+        .with_context(|| format!("reading the metadata of the open {}", path.display()))?;
+    match std::fs::metadata(path) {
+        Ok(md) => Ok(md.dev() == open.dev() && md.ino() == open.ino()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("reading the metadata of {}", path.display())),
+    }
+}
+
+/// Create a fresh `0700` directory for `credential` in the held pid directory.
 ///
 /// Unique per call, not per credential: two requests may stage one
 /// credential's tools at once (D34), and the loser removes only its own.
-fn create_dir(home: &Path, credential: &str) -> anyhow::Result<PathBuf> {
+fn create_dir(pid_dir: &PidDirHold, credential: &str) -> anyhow::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let parent = fetch_root(home).join(std::process::id().to_string());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&parent)
-        .with_context(|| format!("creating {}", parent.display()))?;
+    let parent = &pid_dir.dir;
     let stem = sanitize(credential);
     loop {
         // Relaxed: the counter only has to hand out distinct values.
@@ -179,7 +281,8 @@ fn create_dir(home: &Path, credential: &str) -> anyhow::Result<PathBuf> {
                     .with_context(|| format!("restricting {} to its owner", dir.display()))?;
                 return Ok(dir);
             }
-            // A dead engine's leftover under a reused pid: take the next name.
+            // A sandbox of a process with the same pid number in another PID
+            // namespace, or a leftover not yet swept: take the next name.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 return Err(e).with_context(|| format!("creating {}", dir.display()));
@@ -196,11 +299,15 @@ fn create_dir(home: &Path, credential: &str) -> anyhow::Result<PathBuf> {
 /// staged; the sandbox keeps only the holds. A failed or cancelled staging
 /// removes the directory and holds nothing.
 ///
+/// `pid_dir` is the engine's hold on its pid directory
+/// ([`KeptSandboxes::pid_dir`]), where the sandbox is made.
+///
 /// `transitive` is what the tools hand down: its tools are staged after
 /// `tools` the same way, its runtime deps linked into `ws/` from the same
 /// shared stage, and its env kept for the command.
 pub(crate) async fn prepare(
     home: &Path,
+    pid_dir: Arc<PidDirHold>,
     credential: &str,
     tools: Vec<ToolResult>,
     transitive: Transitive,
@@ -215,7 +322,7 @@ pub(crate) async fn prepare(
         deps,
         env,
     } = transitive;
-    let dir = create_dir(home, credential)?;
+    let dir = create_dir(&pid_dir, credential)?;
     // From here every early return drops `sb`, which removes the directory.
     let mut sb = KeptSandbox {
         bin: dir.join("bin"),
@@ -229,6 +336,7 @@ pub(crate) async fn prepare(
             .map(|t| t.addr.clone())
             .collect(),
         holds: Vec::new(),
+        _pid_dir: pid_dir,
     };
     let tools_dir = sb.dir.join("tools");
     let lists_dir = sb.dir.join("lists");
@@ -439,12 +547,20 @@ pub(crate) fn compose_path(bin: &Path, base: Option<&OsStr>) -> anyhow::Result<O
     Ok(OsString::from_vec(out))
 }
 
-/// Remove the fetch sandboxes of engines whose pid is gone. Never this pid's,
-/// never a live one's.
+/// Remove every pid directory under `<home>/auth/fetch` that no engine holds
+/// ([`PidDirHold`]), and what an interrupted sweep left (`.sweep-*`).
 ///
-/// One `read_dir` and a `kill(pid, 0)` per pid directory; nothing when the
-/// directory does not exist. Best-effort: a failure is logged.
-pub(crate) fn sweep_dead_fetch_sandboxes(home: &Path) {
+/// Whether a directory is held is the lock's answer, never the pid number's:
+/// a held directory is kept whatever its number, an unheld one is removed even
+/// when a live process has that number. This process's own directory is also
+/// kept: on a filesystem that turns `flock` into process-owned record locks
+/// (Linux NFS without `local_lock=flock`), a second engine of this process
+/// would otherwise take the lock its sibling holds. A leftover of an engine of
+/// this process cannot outlive the process, so the next one sweeps it.
+///
+/// One `read_dir`, and per pid directory an `open` and a non-blocking `flock`;
+/// nothing when the root does not exist. Best-effort: a failure is logged.
+pub(crate) fn sweep_unheld_fetch_sandboxes(home: &Path) {
     let root = fetch_root(home);
     let entries = match std::fs::read_dir(&root) {
         Ok(e) => e,
@@ -454,29 +570,100 @@ pub(crate) fn sweep_dead_fetch_sandboxes(home: &Path) {
             return;
         }
     };
-    let me = std::process::id();
+    let me = std::process::id().to_string();
     for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
             continue;
         };
-        let Ok(pid_i) = i32::try_from(pid) else {
-            continue;
-        };
-        if pid == me || hproc::pid_alive(pid_i) {
+        let path = entry.path();
+        if name.starts_with(SWEEP_PREFIX) {
+            // Another sweep may be removing it at this moment: what it
+            // already took is not an error.
+            match hcore::fsutil::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::debug!(
+                    error = %e,
+                    path = %path.display(),
+                    "removing an interrupted sweep's credential fetch sandboxes"
+                ),
+            }
             continue;
         }
-        if let Err(e) = hcore::fsutil::remove_dir_all(&entry.path()) {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
+            continue;
+        }
+        if let Err(e) = sweep_pid_dir(&root, &path) {
             tracing::warn!(
-                error = %e,
-                path = %entry.path().display(),
-                "removing a dead engine's credential fetch sandboxes"
+                error = %format!("{e:#}"),
+                path = %path.display(),
+                "removing an unheld engine's credential fetch sandboxes"
             );
         }
     }
+}
+
+/// Remove the pid directory `dir` (under `root`) if no engine holds it.
+///
+/// Under an exclusive non-blocking lock on its `.lock`, and only if that path
+/// still names the file locked, the directory is renamed to `.sweep-*` and the
+/// lock released; then the renamed tree is removed. An engine taking its hold
+/// meanwhile waits on the lock at most across that `rename`, then finds the
+/// path no longer names what it locked and makes the directory afresh
+/// ([`PidDirHold::take_at`]). Never blocks: a held lock means the directory is
+/// skipped.
+fn sweep_pid_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let lock_path = dir.join(PID_LOCK);
+    let lock = match open_lock(&lock_path) {
+        Ok(f) => f,
+        // Another sweep took it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("opening {}", lock_path.display())),
+    };
+    match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        // Held: an engine is using it.
+        Err(rustix::io::Errno::WOULDBLOCK) => return Ok(()),
+        Err(e) => {
+            return Err(std::io::Error::from(e))
+                .with_context(|| format!("flock(exclusive) {}", lock_path.display()));
+        }
+    }
+    if !names_file(&lock_path, &lock)? {
+        // Another sweep renamed it away between the open and the lock.
+        return Ok(());
+    }
+    let me = std::process::id();
+    for _ in 0..HOLD_ATTEMPTS {
+        // Relaxed: the counter only has to hand out distinct values.
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let grave = root.join(format!("{SWEEP_PREFIX}{me}-{n}"));
+        match std::fs::rename(dir, &grave) {
+            Ok(()) => {
+                drop(lock);
+                return hcore::fsutil::remove_dir_all(&grave)
+                    .with_context(|| format!("removing {}", grave.display()));
+            }
+            // The name is a same-numbered process's sweep in another PID
+            // namespace: take the next one.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("renaming {} to {}", dir.display(), grave.display()));
+            }
+        }
+    }
+    anyhow::bail!(
+        "renaming {}: every name tried under {} was taken",
+        dir.display(),
+        root.display()
+    )
 }
 
 /// The engine's kept sandboxes, keyed by credential address and source config
@@ -485,9 +672,29 @@ pub(crate) fn sweep_dead_fetch_sandboxes(home: &Path) {
 #[derive(Default)]
 pub(crate) struct KeptSandboxes {
     map: parking_lot::Mutex<HashMap<String, Arc<KeptSandbox>>>,
+    /// The engine's hold on its pid directory: taken by the first
+    /// [`Self::pid_dir`], kept until engine exit. Each sandbox keeps a clone,
+    /// so the hold outlives every directory in it.
+    pid_dir: parking_lot::Mutex<Option<Arc<PidDirHold>>>,
 }
 
 impl KeptSandboxes {
+    /// The engine's hold on its pid directory under `home`, taken on the
+    /// first call. A failure holds nothing; the next call tries again.
+    ///
+    /// The mutex is held across [`PidDirHold::take`], whose only wait is on a
+    /// sweep's exclusive lock; a sweep takes no other lock and never this
+    /// mutex, so the wait cannot close a cycle.
+    pub(crate) fn pid_dir(&self, home: &Path) -> anyhow::Result<Arc<PidDirHold>> {
+        let mut slot = self.pid_dir.lock();
+        if let Some(h) = slot.as_ref() {
+            return Ok(Arc::clone(h));
+        }
+        let h = Arc::new(PidDirHold::take(home)?);
+        *slot = Some(Arc::clone(&h));
+        Ok(h)
+    }
+
     fn key(addr: &str, source_key: &str) -> String {
         let mut k = String::with_capacity(addr.len() + 1 + source_key.len());
         k.push_str(addr);
@@ -601,9 +808,16 @@ mod tests {
         ]
     }
 
+    /// A fresh hold on this process's pid directory under `home`, as an
+    /// engine's first `prepare` takes.
+    fn pid_hold(home: &Path) -> Arc<PidDirHold> {
+        Arc::new(PidDirHold::take(home).expect("hold the pid dir"))
+    }
+
     async fn prepared(home: &Path) -> KeptSandbox {
         prepare(
             home,
+            pid_hold(home),
             "//auth:aws",
             two_tools(),
             Transitive::default(),
@@ -715,21 +929,176 @@ mod tests {
             .home
             .to_path_buf();
         let root = fetch_root(&home);
-        // A dead engine's sandbox, with a read-only dir as a staged tree leaves.
+        // A crashed engine's sandbox (its lock file left, nobody holding it),
+        // with a read-only dir as a staged tree leaves.
         let dead = root.join(i32::MAX.to_string());
         let dead_ro = dead.join("auth_aws-0").join("tools");
         std::fs::create_dir_all(&dead_ro).expect("mkdir");
+        std::fs::write(dead.join(PID_LOCK), "").expect("lock file");
         std::fs::write(dead_ro.join("f"), "x").expect("write");
         std::fs::set_permissions(&dead_ro, std::fs::Permissions::from_mode(0o555)).expect("chmod");
-        // A live engine's: our parent process is alive while we run.
-        let live = root
+        // Unheld under a live pid number (our parent's, alive while we run):
+        // the number does not keep it.
+        let reused = root
             .join(std::os::unix::process::parent_id().to_string())
             .join("auth_aws-0");
-        std::fs::create_dir_all(&live).expect("mkdir");
+        std::fs::create_dir_all(&reused).expect("mkdir");
+        // What an interrupted sweep left.
+        let grave = root.join(format!("{SWEEP_PREFIX}1-0")).join("auth_aws-0");
+        std::fs::create_dir_all(&grave).expect("mkdir");
 
         let _engine = Engine::new(Config::for_tests(tmp.path())).expect("engine");
-        assert!(!dead.exists(), "the dead pid's sandboxes are swept");
-        assert!(live.exists(), "a live engine's sandbox is left alone");
+        assert!(!dead.exists(), "an unheld pid directory is swept");
+        assert!(
+            !reused.exists(),
+            "an unheld pid directory is swept though a live process has its number"
+        );
+        assert!(
+            !grave.exists(),
+            "an interrupted sweep's leftover is removed"
+        );
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .expect("read_dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_held_pid_dir_survives_the_sweep_though_its_pid_is_dead() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let home = tmp.path();
+        // No process has pid i32::MAX (pid_max is at most 2^22).
+        let held = fetch_root(home).join(i32::MAX.to_string());
+        let hold = PidDirHold::take_at(held.clone()).expect("hold");
+        std::fs::create_dir(held.join("auth_aws-0")).expect("mkdir");
+        sweep_unheld_fetch_sandboxes(home);
+        assert!(
+            held.join("auth_aws-0").exists(),
+            "a held pid directory is never swept, whatever its pid number"
+        );
+        drop(hold);
+        sweep_unheld_fetch_sandboxes(home);
+        assert!(!held.exists(), "once unheld, the next sweep removes it");
+    }
+
+    /// The flock alone keeps a sibling's directory, whatever the own-pid skip
+    /// in [`sweep_unheld_fetch_sandboxes`]: a second handle in this process
+    /// cannot take the lock another handle holds.
+    #[test]
+    fn a_sibling_engines_hold_keeps_the_pid_dir_in_one_process() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let home = tmp.path();
+        let root = fetch_root(home);
+        let hold = PidDirHold::take(home).expect("hold");
+        std::fs::create_dir(hold.dir.join("auth_aws-0")).expect("mkdir");
+        sweep_pid_dir(&root, &hold.dir).expect("sweep");
+        assert!(hold.dir.join("auth_aws-0").exists(), "held: kept");
+        let dir = hold.dir.clone();
+        drop(hold);
+        sweep_pid_dir(&root, &dir).expect("sweep");
+        assert!(!dir.exists(), "unheld: removed");
+        assert_eq!(
+            std::fs::read_dir(&root).expect("read_dir").count(),
+            0,
+            "the sweep removed what it renamed"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_engines_in_one_process_do_not_sweep_each_other() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let a = Engine::new(Config::for_tests(tmp.path())).expect("engine a");
+        let home = a.home.to_path_buf();
+        let sb = prepare(
+            &home,
+            a.credential_cache.sandbox_pid_dir(&home).expect("hold"),
+            "//auth:aws",
+            two_tools(),
+            Transitive::default(),
+            &StdCancellationToken::new(),
+        )
+        .await
+        .expect("prepare");
+        let a_dir = sb.dir().to_path_buf();
+        a.credential_cache.install_sandbox("//auth:aws", "k", sb);
+
+        // B starts (and sweeps) while A's sandbox is kept.
+        let b = Engine::new(Config::for_tests(tmp.path())).expect("engine b");
+        assert!(a_dir.exists(), "B's start left A's sandbox alone");
+        let sb = prepare(
+            &home,
+            b.credential_cache.sandbox_pid_dir(&home).expect("hold"),
+            "//auth:aws",
+            two_tools(),
+            Transitive::default(),
+            &StdCancellationToken::new(),
+        )
+        .await
+        .expect("prepare");
+        let b_dir = sb.dir().to_path_buf();
+        b.credential_cache.install_sandbox("//auth:aws", "k", sb);
+        assert_eq!(a_dir.parent(), b_dir.parent(), "one pid directory");
+
+        drop(a);
+        assert!(!a_dir.exists(), "A's exit removed its own sandbox");
+        assert!(b_dir.exists(), "and left B's");
+        // A third engine's start sweeps nothing B holds either.
+        let _c = Engine::new(Config::for_tests(tmp.path())).expect("engine c");
+        assert!(b_dir.exists());
+    }
+
+    /// Holders and a sweep racing on one pid directory: a directory made under
+    /// a hold is never removed while the hold lasts, and nothing waits forever.
+    #[test]
+    fn a_hold_taken_during_a_sweep_is_never_swept() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let root = fetch_root(tmp.path());
+        let dir = root.join(i32::MAX.to_string());
+        let sweeper = {
+            let (root, dir) = (root.clone(), dir.clone());
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    sweep_pid_dir(&root, &dir).expect("sweep");
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+            })
+        };
+        let holders: Vec<_> = (0..4)
+            .map(|t| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let hold = PidDirHold::take_at(dir.clone()).expect("hold");
+                        let mine = dir.join(format!("t{t}-{i}"));
+                        std::fs::create_dir(&mine).expect("mkdir under the hold");
+                        std::thread::yield_now();
+                        assert!(mine.exists(), "swept under a hold");
+                        assert!(
+                            names_file(&dir.join(PID_LOCK), &hold._lock).expect("stat"),
+                            "the held lock file was replaced"
+                        );
+                        std::fs::remove_dir(&mine).expect("rmdir");
+                    }
+                })
+            })
+            .collect();
+        // Joined on a thread of its own, so a deadlock fails the test at the
+        // timeout instead of hanging it.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ok = std::iter::once(sweeper)
+                .chain(holders)
+                .map(std::thread::JoinHandle::join)
+                .all(|r| r.is_ok());
+            // The receiver is gone only if the test already timed out.
+            let _sent = done_tx.send(ok);
+        });
+        let ok = done_rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the race finished: no deadlock");
+        assert!(ok, "a sweeper or holder thread failed");
     }
 
     #[tokio::test]
@@ -851,6 +1220,7 @@ mod tests {
         ];
         let sb = prepare(
             tmp.path(),
+            pid_hold(tmp.path()),
             "//auth:x",
             tools,
             Transitive::default(),
@@ -891,6 +1261,7 @@ mod tests {
         tools.push(tool("//tools:broken", vec![Arc::new(Broken)], vec![]));
         let err = prepare(
             tmp.path(),
+            pid_hold(tmp.path()),
             "//auth:aws",
             tools,
             Transitive::default(),
@@ -900,7 +1271,13 @@ mod tests {
         .expect_err("staging fails");
         assert!(format!("{err:#}").contains("//tools:broken"), "{err:#}");
         let pid_dir = fetch_root(tmp.path()).join(std::process::id().to_string());
-        assert_eq!(std::fs::read_dir(pid_dir).expect("read_dir").count(), 0);
+        let left: Vec<_> = std::fs::read_dir(pid_dir)
+            .expect("read_dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n != PID_LOCK)
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     /// A hand-built tool layout for the T-T table: `root` is one tool's output,

@@ -275,9 +275,15 @@ fn kept_fetch_sandboxes(home: &Path) -> Vec<PathBuf> {
         .join("auth")
         .join("fetch")
         .join(std::process::id().to_string());
+    // The pid directory also holds the engines' `.lock`, which is no sandbox.
     std::fs::read_dir(root).map_or_else(
         |_| Vec::new(),
-        |rd| rd.flatten().map(|e| e.path()).collect(),
+        |rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect()
+        },
     )
 }
 

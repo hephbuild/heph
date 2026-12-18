@@ -120,7 +120,11 @@ fn kept_sandboxes(home: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(root) else {
         return Vec::new();
     };
-    rd.flatten().map(|e| e.path()).collect()
+    // The pid directory also holds the engine's `.lock`, which is no sandbox.
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
 }
 
 async fn def_hash(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Result<Vec<u8>> {
