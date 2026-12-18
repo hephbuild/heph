@@ -137,6 +137,12 @@ details.uses .stack { gap: 0.6rem; }
 .chip { display: inline-block; font-size: 0.74rem; padding: 0.05rem 0.5rem; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .chip.reason { color: var(--t-scrutinize); border-color: currentColor; }
 .chip.reopened { color: var(--err-fg); background: var(--err-bg); border-color: transparent; }
+.chip.verdict-add-test { color: var(--t-scrutinize); border-color: currentColor; font-weight: 600; }
+.chip.verdict-covered { color: var(--t-deep); border-color: currentColor; }
+.chip.verdict-not-needed { color: var(--muted); }
+details.item.verdict > summary .chip { margin-right: 0.4rem; }
+details.verdicts > summary { cursor: pointer; }
+details.verdicts[open] > summary { margin-bottom: 0.6rem; }
 .meta { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 0.9rem; font-size: 0.86rem; }
 .meta > dt { color: var(--muted); }
 .meta > dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
@@ -278,7 +284,7 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
 
   function draw(stack, layers, manifest) {
     liveHashes = new Set();
-    for (const l of stack.layers) for (const c of [...layers[l.pr].cards, ...layers[l.pr].settled]) for (const r of c.ranges) liveHashes.add(r.hash);
+    for (const l of stack.layers) for (const c of [...layers[l.pr].cards, ...(layers[l.pr].verdicts || []), ...layers[l.pr].settled]) for (const r of c.ranges) liveHashes.add(r.hash);
     const kids = [];
     kids.push(drawHeader(stack, layers));
     if (stack.assessment) kids.push(drawAssessment(stack));
@@ -637,9 +643,11 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
     }
   }
 
-  function setStateChip(chip, state) {
+  // ai marks a state the AI's verdict on a test point decided, with no answer
+  // from the user in this browser.
+  function setStateChip(chip, state, ai) {
     chip.className = "chip state state-" + state;
-    chip.textContent = state === "settled" ? "settled" : state === "change" ? "change requested" : "open";
+    chip.textContent = (state === "settled" ? "settled" : state === "change" ? "change requested" : "open") + (ai ? " · decided by AI" : "");
   }
 
   // answerControls draws the answers and the note of a card or an item, and
@@ -666,7 +674,7 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
     const refresh = () => {
       const st = cardState(stack, c);
       host.dataset.state = shownState(stack, c);
-      for (const ch of chips) setStateChip(ch, shownState(stack, c));
+      for (const ch of chips) setStateChip(ch, shownState(stack, c), decidedByAI(stack, c));
       for (const b of buttons) b.setAttribute("aria-pressed", String(st.state !== "open" && b.dataset.choice === st.choice));
       hint.hidden = !(st.state === "change" && !(c.options || []).some((o) => o.choice === st.choice) && !st.note.trim());
     };
@@ -690,12 +698,23 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
   }
 
   const notDone = (c) => !!c.earlier_round && c.earlier_round.decision === "change" && c.earlier_round.code === "unchanged";
+  // A test point the AI decided (a verdict) is a decision already made: an
+  // add-test verdict asks for a change, covered and not-needed settle the code.
+  const VERDICT_KINDS = { "covered": "covered", "add-test": "add test", "not-needed": "not needed" };
+  const verdictState = (c) => c.verdict.kind === "add-test" ? "change" : "settled";
+  // decidedByAI says the item's state is its verdict's: the user has not
+  // answered it in this browser.
+  const decidedByAI = (stack, c) => !!c.verdict && !notDone(c) && cardState(stack, c).state === "open";
+
   // shownState is a card's state as the page counts and shows it: a change
   // asked for in an earlier round is a decision already made, even with no
-  // answer in this browser and the change not yet in the code.
+  // answer in this browser and the change not yet in the code; so is an AI
+  // verdict the user has not overturned.
   function shownState(stack, c) {
     const s = cardState(stack, c).state;
-    return s === "open" && notDone(c) ? "change" : s;
+    if (s !== "open") return s;
+    if (notDone(c)) return "change";
+    return c.verdict ? verdictState(c) : s;
   }
 
   function drawCard(stack, l, manifest, c) {
@@ -810,6 +829,54 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
     return d;
   }
 
+  // drawVerdict draws a test point the AI decided: its kind, the claim, the
+  // reason, and the covering tests or what the test to add asserts. It is
+  // answered like an item; with no answer here it keeps the AI's decision.
+  // The diff is drawn when the line is first opened.
+  function drawVerdict(stack, l, manifest, c) {
+    const v = c.verdict;
+    const chip = el("span", { class: "chip state" });
+    const d = el("details", { class: "item verdict", id: "card-" + l.pr + "-" + c.id, "data-kind": v.kind },
+      el("summary", {}, el("span", { class: "chip verdict-" + v.kind, text: VERDICT_KINDS[v.kind] || v.kind }),
+        el("span", { text: c.title || c.claim }), el("span", { class: "muted num", text: " · " + fmt(c.changed) + " lines " }), chip));
+    const ctl = answerControls(stack, c, ITEM_ANSWERS, d, [chip], null);
+    const lazy = el("div", { class: "stack" });
+    d.append(el("div", { class: "stack" },
+      c.title ? el("p", { class: "prose", text: c.claim }) : null,
+      el("dl", { class: "meta" },
+        el("dt", { text: "Why" }), el("dd", { class: "verdict-reason", text: v.reason }),
+        v.kind === "add-test" ? [el("dt", { text: "Add" }), el("dd", { class: "verdict-ask", text: v.ask })] : null,
+        c.tests && c.tests.length ? [el("dt", { text: "Covered by" }), el("dd", {}, c.tests.map((t, i) => [i ? ", " : "", link(t.link, t.name, "mono")]))] : null,
+        c.weakenings && c.weakenings.length ? [el("dt", { text: "Weakens" }), el("dd", {}, c.weakenings.map((w) => el("div", {}, el("code", { text: w }))))] : null),
+      earlierRoundOf(c), lazy,
+      el("div", { class: "states", role: "group", "aria-label": "Your answer, which overrides the AI's" }, ctl.buttons),
+      el("label", { class: "review-note" }, el("span", { class: "label", text: "Your note" }), ctl.noteBox),
+      ctl.hint));
+    let filled = false;
+    d.addEventListener("toggle", () => {
+      if (!d.open || filled) return;
+      filled = true;
+      lazy.append(el("div", { class: "stack" },
+        c.context ? el("p", { class: "prose muted", text: c.context }) : null,
+        codeOf(stack, l, manifest, c),
+        el("div", { class: "card-foot" },
+          el("dl", { class: "meta" }, el("dt", { text: "Commits" }), el("dd", {}, commitsOf(c))),
+          el("span", { class: "muted", text: provenance(c) }))));
+    });
+    return d;
+  }
+
+  // drawVerdicts is a layer's "Tests, decided by AI": folded, since none of
+  // it waits for the user. Its header counts each kind.
+  function drawVerdicts(stack, l, manifest, verdicts) {
+    const by = (k) => verdicts.filter((c) => c.verdict.kind === k).length;
+    const kinds = Object.entries(VERDICT_KINDS).filter(([k]) => by(k)).map(([k, name]) => by(k) + " " + name);
+    return el("details", { class: "verdicts", id: "verdicts-" + l.pr },
+      el("summary", {}, el("strong", { text: "Tests, decided by AI" }),
+        el("span", { class: "muted", text: " · " + count(verdicts.length, "verdict") + " (" + kinds.join(", ") + "). The AI decided each test point; an add-test verdict is a change request in the copied review. Answer one only to overturn it." })),
+      el("div", { class: "items" }, verdicts.map((c) => drawVerdict(stack, l, manifest, c))));
+  }
+
   function drawLayer(stack, l, data, manifest) {
     const cards = data.cards.filter((c) => c.tier === "scrutinize");
     const glance = data.cards.filter((c) => c.tier === "glance");
@@ -842,6 +909,8 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
         cards.length ? openFirst(cards).map((c) => drawCard(stack, l, manifest, c)) : el("p", { class: "muted", text: "No change in this layer needs your judgment." })));
       if (glance.length) body.append(el("div", { class: "stack" }, el("h3", { text: "Glance" }), el("div", { class: "items" }, openFirst(glance).map((c) => drawItem(stack, l, manifest, c)))));
       if (cleared.length) body.append(el("div", { class: "stack" }, el("h3", { text: "AI-cleared" }), el("div", { class: "items" }, openFirst(cleared).map((c) => drawItem(stack, l, manifest, c)))));
+      const verdicts = data.verdicts || [];
+      if (verdicts.length) body.append(drawVerdicts(stack, l, manifest, verdicts));
       const settled = data.settled || [];
       if (settled.length) body.append(el("details", { class: "item settled-earlier", id: "settled-" + l.pr },
         el("summary", {}, el("strong", { text: "Settled earlier" }),
@@ -879,17 +948,25 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
   }
 
   // everyItem is every card and item of the stack, in stack order, with its
-  // state: the tiers, then what was settled earlier.
+  // state: the tiers, the AI's verdicts, then what was settled earlier. A
+  // verdict the user has not answered takes its verdict's state, marked ai.
   function everyItem(stack, layers) {
     const items = [];
-    for (const l of stack.layers) for (const c of [...layers[l.pr].cards, ...(layers[l.pr].settled || [])]) items.push({ l, c, s: cardState(stack, c) });
+    for (const l of stack.layers) {
+      const data = layers[l.pr];
+      for (const c of [...data.cards, ...(data.verdicts || []), ...(data.settled || [])]) {
+        const s = cardState(stack, c);
+        items.push({ l, c, s: decidedByAI(stack, c) ? { ...s, state: verdictState(c), ai: true } : s });
+      }
+    }
     return items;
   }
 
   // reviewedItems is what the copied review and fix prompt list: every card
   // or item that asks for a change, and every one with a note. A card that is
   // settled and has no note needs nothing, so it is left out; an answer
-  // carried from an earlier round is not this round's, so it is too.
+  // carried from an earlier round is not this round's, so it is too. An
+  // add-test verdict the user has not overturned is a change request.
   function reviewedItems(stack, layers) {
     return everyItem(stack, layers).filter(({ s }) => !s.inherited && (s.state === "change" || s.note));
   }
@@ -897,10 +974,13 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
   // decisionsBlock is what "Copy decisions for the next round" copies
   // (heph-review-brief-decisions/1, FORMAT.md): every card or item that is
   // settled or asks for a change, so the next round does not ask it again.
+  // An AI verdict the user did not answer is the AI's decision, not the
+  // user's: it is left out, and the next round decides it again. One the
+  // user answered (an overturn, or an agreement) is carried like any item.
   function decisionsBlock(stack, layers) {
     const decisions = [];
     for (const { l, c, s } of everyItem(stack, layers)) {
-      if (s.state === "open") continue;
+      if (s.state === "open" || s.ai) continue;
       const d = { layer: l.pr, card: c.id, title: c.title || c.claim };
       if (c.question) d.question = c.question;
       d.decision = s.state === "change" ? "change" : "settled";
@@ -921,8 +1001,13 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
   function reviewMarkdown({ l, c, s }) {
     const r = c.ranges[0];
     const lines = ["### #" + l.pr + " · " + (c.title || c.claim), "[`" + refText(r) + "`](" + r.link + ")" + (c.ranges.length > 1 ? " and " + (c.ranges.length - 1) + " more range" + (c.ranges.length > 2 ? "s" : "") : "")];
-    if (s.state === "change") lines.push("**Change requested.**");
+    if (s.state === "change") lines.push(s.ai ? "**Change requested, decided by AI.** A test must be added or fixed." : "**Change requested.**");
     else if (s.state === "settled") lines.push("**No change.** The code stays as it is; the note is for the record.");
+    if (c.verdict) {
+      // The AI's verdict, for context; the user's answer, if any, decides.
+      lines.push("AI verdict: " + (VERDICT_KINDS[c.verdict.kind] || c.verdict.kind) + ". " + c.verdict.reason);
+      if (c.verdict.ask && s.state === "change") lines.push("Ask: " + c.verdict.ask);
+    }
     if (c.question) lines.push("Question: " + c.question);
     if (s.choice) {
       const o = (c.options || []).find((x) => x.choice === s.choice);
@@ -947,7 +1032,8 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
       const items = reviewedItems(stack, layers);
       if (!items.length) { show(empty); return; }
       const changes = items.filter((i) => i.s.state === "change").length;
-      show("Review of " + chain + ", from its review brief: " + count(changes, "change request") + ", " + count(items.filter((i) => i.s.note).length, "note") + ".\n\n" +
+      const ai = items.filter((i) => i.s.ai && i.s.state === "change").length;
+      show("Review of " + chain + ", from its review brief: " + count(changes, "change request") + (ai ? " (" + ai + " decided by AI)" : "") + ", " + count(items.filter((i) => i.s.note).length, "note") + ".\n\n" +
         items.map(reviewMarkdown).join("\n\n"));
     } });
     const copyPrompt = el("button", { type: "button", text: "Copy fix prompt", onclick: () => {
@@ -955,7 +1041,8 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
       if (!items.length) { show(empty); return; }
       show("/goal apply my review of the stack " + chain + ". For each item below marked \"Change requested\", change the code in the layer it names (fix a lower layer from the top branch with a fixup commit), then push. " +
         "Where I picked one of the card's answers, carry out that answer. Where I answered \"Something else\" or \"Needs a change\", do what my note says; if the note is missing or unclear, ask me before changing the code. " +
-        "An item marked \"No change\" is listed only for its note: leave its code as it is.\n\n" +
+        "An item marked \"No change\" is listed only for its note: leave its code as it is. " +
+        "An item marked \"decided by AI\" is a test the AI decided must be added or fixed: write the test its Ask describes.\n\n" +
         items.map(reviewMarkdown).join("\n\n"));
     } });
     const copyDecisions = el("button", { type: "button", text: "Copy decisions for the next round", onclick: () => {
@@ -971,7 +1058,7 @@ textarea#review-text { width: 100%; min-height: 8rem; font: 0.8rem var(--mono); 
       el("div", { class: "row" }, copyGitHub, copyPrompt, copyDecisions, note),
       out,
       el("p", { text: "Your answer on each card or item is its decision: an answer that keeps the code settles it, and one that asks for a change (\"Something else\" and \"Needs a change\" included) requests the change. Answers and notes are kept in this browser only, keyed by each range's content: a rebase keeps them, and a change to the code reopens the card and shows your note on the earlier code." }),
-      el("p", { text: "The GitHub review and the fix prompt list every change request and every note; a settled card with no note is left out. Paste the review into the PR's \"Review changes\" box (request changes there), or the prompt into a new Claude session to have the changes made." }),
+      el("p", { text: "The GitHub review and the fix prompt list every change request and every note; a settled card with no note is left out. Under \"Tests, decided by AI\", an add-test verdict is a change request and the other kinds settle the code, until you answer one yourself.Paste the review into the PR's \"Review changes\" box (request changes there), or the prompt into a new Claude session to have the changes made." }),
       el("p", { text: "No agent can read this browser. To carry your answers to the next round, press \"Copy decisions for the next round\" and paste the block when you start the next /review-brief: what you settled is not raised again while its code is unchanged, and each change you asked for is checked." }),
       el("p", { text: "Format " + stack.format + ". Approval and merge stay on GitHub." }));
   }

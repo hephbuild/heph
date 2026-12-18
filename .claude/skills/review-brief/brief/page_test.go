@@ -98,6 +98,9 @@ type briefOpts struct {
 	// earlier are answers from an earlier round's page, by item id: the
 	// brief is rendered with them as its decisions file.
 	earlier map[string]UserDecision
+	// verdict makes the second item a test point the AI decided; a covered
+	// one names pins_a.
+	verdict *Verdict
 }
 
 type served struct {
@@ -145,6 +148,14 @@ func serveBrief(t *testing.T, api func(w http.ResponseWriter, head string), o br
 		if o.twoCards {
 			tr.Items[1].Tier, tr.Items[1].Reason = TierScrutinize, "security"
 			cardText(&tr.Items[1])
+		}
+		if o.verdict != nil {
+			v := *o.verdict
+			it := &tr.Items[1]
+			it.Tier, it.Verdict, it.Claim = TierAICleared, &v, "S is untested"
+			if v.Kind == VerdictCovered {
+				it.Tests = []TestRef{{Name: "pins_a"}}
+			}
 		}
 		cited := LayerRef{Layer: 1, RangeRef: RangeRef{Path: "src/a.rs", Start: 2, End: 2}}
 		audit := &Audit{Format: auditFormat, Assessment: Assessment{Text: "Hangs together.", Refs: []LayerRef{cited, cited}}}
@@ -575,6 +586,170 @@ start(() => {}, (c) => {
 	}
 	if g := field("gh2"); !strings.Contains(g, "**Change requested.**") || !strings.Contains(g, "> Split it.") {
 		t.Errorf("the item's change request is not in the review:\n%s", g)
+	}
+}
+
+const (
+	verdictReason = "Nothing asserts S's value."
+	verdictAsk    = "Assert S in pins_a, in src/use.rs."
+)
+
+var addTest = &Verdict{Kind: VerdictAddTest, Reason: verdictReason, Ask: verdictAsk}
+
+// A test point the AI decided is a line under the layer's folded "Tests,
+// decided by AI", not a card: it shows its kind, reason and ask, reads as
+// a change request decided by AI, and counts in neither the open cards nor
+// the layer's progress. A covered one names its tests and reads as settled.
+func Test_verdicts_section_renders(t *testing.T) {
+	s := serveBrief(t, apiDown, briefOpts{verdict: addTest})
+	if pl := readLayer(t, s.dir, 1); len(pl.Verdicts) != 1 || len(pl.Cards) != 1 {
+		t.Fatalf("fixture: %d verdicts, %d cards", len(pl.Verdicts), len(pl.Cards))
+	}
+	dom := dumpDOM(t, s.url)
+	i := strings.Index(dom, `<details class="verdicts" id="verdicts-1">`)
+	if i < 0 {
+		t.Fatalf("no folded verdicts section:\n%s", tail(dom))
+	}
+	sec := dom[i:]
+	at := 0
+	for _, want := range []string{
+		"<strong>Tests, decided by AI</strong>", " · 1 verdict (1 add test).",
+		`<details class="item verdict" id="card-1-c1-1" data-kind="add-test"`,
+		`<span class="chip verdict-add-test">add test</span><span>S is untested</span>`,
+		`class="chip state state-change">change requested · decided by AI</span>`,
+		`<dd class="verdict-reason">` + verdictReason + `</dd>`,
+		`<dd class="verdict-ask">` + verdictAsk + `</dd>`,
+		`data-choice="Fine"`, `data-choice="Needs a change"`, `class="review-note"`,
+	} {
+		j := strings.Index(sec[at:], want)
+		if j < 0 {
+			t.Fatalf("after offset %d the verdicts section lacks %q:\n%s", at, want, sec[:min(3000, len(sec))])
+		}
+		at += j + len(want)
+	}
+	for _, want := range []string{"1 card open", "0 of 1 cards closed."} {
+		if !strings.Contains(dom, want) {
+			t.Errorf("page DOM lacks %q: a verdict counts as a card", want)
+		}
+	}
+
+	s = serveBrief(t, apiDown, briefOpts{verdict: &Verdict{Kind: VerdictCovered, Reason: "pins_a checks S."}})
+	dom = dumpDOM(t, s.url)
+	for _, want := range []string{
+		" · 1 verdict (1 covered).", `<span class="chip verdict-covered">covered</span>`,
+		`class="chip state state-settled">settled · decided by AI</span>`, "<dt>Covered by</dt>",
+	} {
+		if !strings.Contains(dom, want) {
+			t.Errorf("a covered verdict's page lacks %q", want)
+		}
+	}
+	if !regexp.MustCompile(`<dt>Covered by</dt><dd><a href="https://github.com/o/r/search\?q=pins_a&amp;type=code"[^>]*>pins_a</a>`).MatchString(dom) {
+		t.Errorf("a covered verdict does not link its test")
+	}
+	if strings.Contains(dom, `class="verdict-ask"`) {
+		t.Errorf("a covered verdict shows an ask")
+	}
+}
+
+// With no answer, an add-test verdict is a change request in both copies,
+// marked decided by AI and carrying its ask, and it is not the user's
+// decision to carry. The user overturning it with Fine settles it, drops it
+// from the review and carries the overturn; Needs a change with a note
+// follows the user.
+func Test_add_test_verdict_is_a_change_request_until_overturned(t *testing.T) {
+	s := serveBrief(t, apiDown, briefOpts{verdict: addTest})
+	field := driveBrief(t, s.dir, s.url, `
+start(() => {}, () => {
+  const v = item();
+  const read = () => v.dataset.state + "|" + v.querySelector("summary .chip.state").textContent + "|" + openCount();
+  put("s0", read());
+  put("gh0", copied("Copy GitHub review"));
+  put("prompt0", copied("Copy fix prompt"));
+  put("dec0", copied("Copy decisions for the next round"));
+  button("Fine", v).click();
+  put("s1", read());
+  put("gh1", copied("Copy GitHub review"));
+  put("dec1", copied("Copy decisions for the next round"));
+  button("Needs a change", v).click();
+  typeNote(v, "Test it in e2e instead.");
+  put("s2", read());
+  put("gh2", copied("Copy GitHub review"));
+});`)
+	for id, want := range map[string]string{
+		"s0": "change|change requested · decided by AI|1 card open",
+		"s1": "settled|settled|1 card open",
+		"s2": "change|change requested|1 card open",
+	} {
+		if got := field(id); got != want {
+			t.Errorf("%s: the verdict reads %q, want %q", id, got, want)
+		}
+	}
+	gh := field("gh0")
+	if !strings.HasPrefix(gh, "Review of #1, from its review brief: 1 change request (1 decided by AI), 0 notes.") {
+		t.Errorf("GitHub review starts %q", gh[:min(100, len(gh))])
+	}
+	for _, want := range []string{"### #1 · S is untested", "**Change requested, decided by AI.**", "AI verdict: add test. " + verdictReason, "Ask: " + verdictAsk} {
+		if !strings.Contains(gh, want) {
+			t.Errorf("GitHub review lacks %q:\n%s", want, gh)
+		}
+		if !strings.Contains(field("prompt0"), want) {
+			t.Errorf("fix prompt lacks %q", want)
+		}
+	}
+	if !strings.Contains(field("prompt0"), `An item marked "decided by AI" is a test the AI decided must be added or fixed`) {
+		t.Errorf("the fix prompt does not say what a decided-by-AI item asks")
+	}
+	if d := field("dec0"); !strings.HasPrefix(d, "No card or item has an answer yet") {
+		t.Errorf("an untouched AI verdict is carried as the user's decision:\n%s", d)
+	}
+	if g := field("gh1"); g != noReview {
+		t.Errorf("an add-test verdict overturned with Fine is still copied: %q", g)
+	}
+	f, err := parseDecisions([]byte(field("dec1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Decisions) != 1 || f.Decisions[0].Card != "c1-1" || f.Decisions[0].Decision != decisionSettled || f.Decisions[0].Choice != "Fine" {
+		t.Errorf("decisions %+v, want the overturn carried", f.Decisions)
+	}
+	g := field("gh2")
+	for _, want := range []string{"1 change request, 1 note.", "**Change requested.**", "Ask: " + verdictAsk, "> Test it in e2e instead."} {
+		if !strings.Contains(g, want) {
+			t.Errorf("the user's change request lacks %q:\n%s", want, g)
+		}
+	}
+	if strings.Contains(g, "decided by AI") {
+		t.Errorf("the user's own answer is marked decided by AI:\n%s", g)
+	}
+}
+
+// A covered verdict settles the code and is copied nowhere; the user
+// overturning it asks for a change, in the user's words.
+func Test_covered_verdict_overturned(t *testing.T) {
+	s := serveBrief(t, apiDown, briefOpts{verdict: &Verdict{Kind: VerdictCovered, Reason: "pins_a checks S."}})
+	field := driveBrief(t, s.dir, s.url, `
+start(() => {}, () => {
+  const v = item();
+  put("gh0", copied("Copy GitHub review"));
+  button("Needs a change", v).click();
+  typeNote(v, "pins_a never reads S.");
+  put("s1", v.dataset.state + "|" + v.querySelector("summary .chip.state").textContent);
+  put("gh1", copied("Copy GitHub review"));
+});`)
+	if g := field("gh0"); g != noReview {
+		t.Errorf("a covered verdict is copied: %q", g)
+	}
+	if s := field("s1"); s != "change|change requested" {
+		t.Errorf("an overturned covered verdict reads %q", s)
+	}
+	g := field("gh1")
+	for _, want := range []string{"**Change requested.**", "AI verdict: covered. pins_a checks S.", "> pins_a never reads S."} {
+		if !strings.Contains(g, want) {
+			t.Errorf("the overturn lacks %q:\n%s", want, g)
+		}
+	}
+	if strings.Contains(g, "Ask:") {
+		t.Errorf("a covered verdict has no ask to copy:\n%s", g)
 	}
 }
 
