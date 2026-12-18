@@ -1395,7 +1395,12 @@ impl Engine {
         const MAX_SANDBOX_ROUNDS: usize = 3;
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
-        for _ in 0..MAX_SANDBOX_ROUNDS {
+        // A walk joins a refresh in flight at most once: what it brings is
+        // read on the next round, and a walk that still finds nothing usable
+        // fetches for itself rather than wait on refresh after refresh.
+        let mut joined_refresh = false;
+        // One round more than the sandbox needs, for that join.
+        for _ in 0..=MAX_SANDBOX_ROUNDS {
             // Aged on the engine's wall clock, the one a refresh's timer
             // reads: one clock decides whether material is still good.
             if let Some(a) = cell.usable(self.wall_clock.now()) {
@@ -1426,6 +1431,32 @@ impl Engine {
                 .await
             {
                 return Err(e);
+            }
+            // A refresh of the cell's material (a run's helper, a remote
+            // cache) is running its source: join it and take what it
+            // publishes rather than run a source beside it (one fetch per
+            // credential in the process). The refresh does not hold the
+            // fetch lock while its source runs, so holders under another key
+            // never queue behind it; the walk checks for it under the lock,
+            // which a refresh registers its flight before taking. Waited
+            // with the lock released: the refresh takes it (bounded) to
+            // re-check the cell before running its source.
+            if !joined_refresh && let Some(flight) = cell.live.flight(cell.current_key().as_deref())
+            {
+                joined_refresh = true;
+                drop(fetch);
+                match lock_wait {
+                    None => flight.await,
+                    Some(waited) => {
+                        tokio::time::timeout(waited, flight)
+                            .await
+                            .map_err(|_elapsed| CredentialLockBusy {
+                                addr: addr.clone(),
+                                waited,
+                            })?
+                    }
+                }
+                continue;
             }
 
             // No context naming `addr` here: every error `walk_and_acquire`

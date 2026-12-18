@@ -1002,10 +1002,11 @@ something else. Otherwise a refresh is that source's acquire: under the same
 key, the credentials the source needs folded in, so it reads and writes the
 store entry the first acquire did, and with the declaration's `ttl` for
 material that reports no expiry. Reading the cell never waits on another frame's fetch, so valid
-material is served while a fetch runs. A refresh is a fetch, though: it takes
-the cell's fetch lock as a chain walk does, so one fetch of a credential runs
-in the process at a time, and a refresh that arrives while a walk is in flight
-waits for it and answers with what it stored. A refresh runs while the target
+material is served while a fetch runs. A refresh is a fetch, though: one fetch
+of a credential runs in the process at a time. A refresh that arrives while a
+walk is in flight waits for it (at most 20 seconds) and answers with what it
+stored; a walk that arrives while a refresh runs its source joins that refresh
+and answers with what it brought. A refresh runs while the target
 holds its lock, so it never builds anything: a source with `tools` refreshes
 only in the fetch sandbox this process kept for them, and with none (the
 material came from the store) the helper fails naming the credential. It waits

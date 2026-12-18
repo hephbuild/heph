@@ -671,6 +671,24 @@ impl CellLive {
         Joined::Flight(shared)
     }
 
+    /// The refresh in flight for holders under `key`, or under any key when
+    /// `key` is `None` (the cell holds no material, so whatever a refresh
+    /// brings is published): what a chain walk joins rather than run a
+    /// source beside it (one fetch per credential in the process). Resolves
+    /// when the refresh ends, whatever it came to; the walk reads the cell
+    /// after.
+    pub(crate) fn flight(
+        &self,
+        key: Option<&str>,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let st = self.state.lock();
+        st.inflight
+            .iter()
+            .filter(|(k, _)| key.is_none_or(|key| k == key))
+            .find_map(|(_, w)| w.upgrade())
+            .map(|shared| shared.map(drop))
+    }
+
     /// The refresh in flight for `key` ended with `fetched`, the entry's
     /// stamp now `stamp` (read for a remembered failure only): remember a
     /// failure, forget one on success.

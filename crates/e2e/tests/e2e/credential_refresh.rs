@@ -286,6 +286,76 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
+/// The converse of `a_helper_refresh_waits_for_a_walk_in_flight`: a chain
+/// walk that arrives while a helper's refresh of the same credential runs its
+/// source joins that refresh and answers with what it published, rather than
+/// run the source a second time beside it (one fetch per credential in the
+/// process). The refresh does not hold the cell's fetch lock while its source
+/// runs (holders under another key must not queue behind it), so this is the
+/// walk joining the refresh in flight, not waiting on a lock.
+///
+/// No expiry and no `ttl`, as in the converse: nothing reaches the store, so
+/// the cross-process lock's store re-check cannot be what deduplicates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_joins_a_helper_refresh_in_flight() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("acquisitions");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo >> {counter}; n=0; while read -r l; do n=$((n+1)); done < {counter}; sleep 1; printf '{{\"token\":\"t%s\"}}' $n"],
+                                 fields = {{"token": "token"}})],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            counter = counter.display()
+        ),
+    );
+    let addr = parse_addr(CRED)?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let first = ws
+            .engine
+            .acquire_credential(&ws.engine.new_state(), &addr, &Chain::root())
+            .await?;
+        assert_eq!(first.material.fields["token"], "t1");
+        ws.engine.forget_credentials();
+        let refresh = tokio::spawn({
+            let engine = ws.engine.clone();
+            let held = Acquired {
+                key: first.key.clone(),
+                ..never_acquired()
+            };
+            async move { refresh_held(&engine, CRED, held).await }
+        });
+        // The refresh's source has started: it is in flight.
+        while lines(&counter) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let walked = ws
+            .engine
+            .acquire_credential(&ws.engine.new_state(), &addr, &Chain::root())
+            .await?;
+        let refreshed = refresh.await??;
+        assert_eq!(
+            (
+                walked.material.fields["token"].as_str(),
+                refreshed.fields["token"].as_str()
+            ),
+            ("t2", "t2"),
+            "the walk joins the refresh in flight and answers with its material"
+        );
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(
+        lines(&counter),
+        2,
+        "the source ran once for the first walk and once for the refresh, never for the second walk"
+    );
+    Ok(())
+}
+
 /// The lines in `path`, 0 when it does not exist.
 fn lines(path: &std::path::Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
