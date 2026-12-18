@@ -40,11 +40,37 @@ type canonGobFact struct {
 	Fact    any
 }
 
+// canonCallee mirrors x/tools' inline.Callee (internal/refactor/inline,
+// callee.go): a GobEncoder on the pointer, so gob sends it under the name ""
+// (nestedGobTypes), whose payload is a gob stream of its own, of an
+// unexported struct holding maps.
+type canonCallee struct{ impl canonCalleeImpl }
+
+type canonCalleeImpl struct {
+	Name    string
+	Params  map[string]int
+	Shadows map[string]map[string]bool
+}
+
+func (c *canonCallee) GobEncode() ([]byte, error) {
+	var buf bytes.Buffer
+	err := gob.NewEncoder(&buf).Encode(c.impl)
+	return buf.Bytes(), err
+}
+
+func (c *canonCallee) GobDecode(data []byte) error {
+	return gob.NewDecoder(bytes.NewReader(data)).Decode(&c.impl)
+}
+
+// canonInlineFact mirrors the inline analyzer's fact, which holds a Callee.
+type canonInlineFact struct{ Callee *canonCallee }
+
 func init() {
 	gob.Register(&canonFact{})
 	gob.Register(canonSetFact{})
 	gob.Register(&canonPlainFact{})
 	gob.Register(&canonMapOfAny{})
+	gob.Register(&canonInlineFact{})
 }
 
 func canonSample() []canonGobFact {
@@ -112,6 +138,45 @@ func TestCanonicalGobIsDeterministic(t *testing.T) {
 	}
 	if len(raw) < 2 {
 		t.Fatal("gob wrote the same bytes 50 times: the sample does not exercise map order")
+	}
+	var got []canonGobFact
+	if err := gob.NewDecoder(bytes.NewReader(first)).Decode(&got); err != nil {
+		t.Fatalf("decode canonical stream: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("canonical stream decodes to\n%#v\nwant\n%#v", got, want)
+	}
+}
+
+// TestCanonicalGobNestedPayload: the maps inside a GobEncoder's payload (the
+// inline analyzer's Callee) are put in order too, and the stream still
+// decodes to the fact.
+func TestCanonicalGobNestedPayload(t *testing.T) {
+	impl := canonCalleeImpl{Name: "f", Params: map[string]int{}, Shadows: map[string]map[string]bool{}}
+	for i, n := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"} {
+		impl.Params[n] = i
+		impl.Shadows[n] = map[string]bool{n + "1": true, n + "2": false, n + "3": true}
+	}
+	want := []canonGobFact{
+		{PkgPath: "p", Object: "F", Fact: &canonInlineFact{Callee: &canonCallee{impl: impl}}},
+		{PkgPath: "p", Object: "G", Fact: &canonPlainFact{Name: "g"}},
+	}
+	raw := map[string]bool{}
+	var first []byte
+	for i := range 50 {
+		data := canonEncode(t, want)
+		raw[string(data)] = true
+		if err := canonicalGob(data); err != nil {
+			t.Fatalf("canonicalGob: %v", err)
+		}
+		if i == 0 {
+			first = data
+		} else if !bytes.Equal(first, data) {
+			t.Fatalf("encoding %d canonicalized to different bytes: the payload's maps were not ordered", i)
+		}
+	}
+	if len(raw) < 2 {
+		t.Fatal("gob wrote the same bytes 50 times: the payload does not exercise map order")
 	}
 	var got []canonGobFact
 	if err := gob.NewDecoder(bytes.NewReader(first)).Decode(&got); err != nil {
