@@ -1101,6 +1101,7 @@ impl Engine {
                     endpoints,
                     // An entrypoint's run is never logged (R22).
                     log: None,
+                    stop: None,
                 },
             )
             .await;

@@ -2187,15 +2187,25 @@ impl Engine {
     ///
     /// Approval is asked here rather than in B, so a producer whose material
     /// the store already holds never prompts.
+    ///
+    /// `stop` is the flight's token, P's run's own stop besides `rs`'s.
     async fn run_producer(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
-        target: &Addr,
-        spec: &crate::engine::spec::EngineTargetSpec,
-        linked: &crate::engine::link::LinkedTargetDef,
-        hashin: &str,
-        key: &str,
+        addr: &Addr,
+        res: &Resolution,
+        stop: &hcore::hasync::StdCancellationToken,
     ) -> anyhow::Result<Material> {
+        let SourceRun::Producer {
+            target,
+            spec,
+            linked,
+            hashin,
+        } = &res.run
+        else {
+            anyhow::bail!("credential {addr}: a producer flight for a source with no producer");
+        };
+        let key = res.key.as_str();
         self.gate_approval(rs, spec, linked)
             .await
             .with_context(|| format!("approval {target}"))?;
@@ -2235,6 +2245,9 @@ impl Engine {
                     // The outputs are material: a failure removes the sandbox
                     // even under `--keep-failed-sandboxes`.
                     outputs_are_material: true,
+                    // The owner leaving stops P's process even while the run
+                    // holds its thread (see `join_producer_flight`).
+                    stop: Some(stop.clone()),
                     ..Default::default()
                 },
             ))
@@ -3610,9 +3623,24 @@ async fn await_flight(
 impl Engine {
     /// Join or create the producer flight on `res`'s key.
     ///
-    /// It runs on its owner's state, polled by whichever waiter polls it; the
-    /// owner leaving (cancelled, or its wait dropped) cancels it, and its
-    /// joiners start again from phase A, one of them as the new owner (I-W5).
+    /// It runs on its owner's state, on a task of its own (as a command
+    /// flight does, §10 A2); the owner leaving (cancelled, or its wait
+    /// dropped) cancels it, and its joiners start again from phase A, one of
+    /// them as the new owner (I-W5).
+    ///
+    /// Its own task, because P's run may hold its thread while its process
+    /// lives (exec's output park on macOS is a `block_in_place`). Polled by
+    /// a waiter, that waiter's poll would not return until P's process
+    /// exited: an aborted owner's abort would never land, so its leave never
+    /// ran and nothing ever stopped the process; a joiner polling it would
+    /// never see the flight's token either. A waiter now only awaits the
+    /// task's handle, and the owner's leave always runs.
+    ///
+    /// The flight's token is also P's run's stop ([`ExecuteFlags::stop`]):
+    /// the run hears the owner leave directly, from the task that waits on
+    /// P's process, and kills it, whether or not the run ever yields.
+    ///
+    /// [`ExecuteFlags::stop`]: crate::engine::execute::ExecuteFlags::stop
     async fn join_producer_flight(
         self: &Arc<Self>,
         crs: &Arc<RequestState>,
@@ -3620,45 +3648,69 @@ impl Engine {
         addr: &Addr,
         res: &Arc<Resolution>,
     ) -> anyhow::Result<Acquired> {
-        let (id, owner, done) =
-            cell.flights
-                .join_or_create(&res.key, FlightKind::Producer, |seed| {
-                    let fut = enclose::enclose!((self => engine, crs, cell, addr, res) async move {
-                        let _remove = RemoveOnExit {
-                            cell: Arc::clone(&cell),
-                            key: res.key.clone(),
-                            id: seed.id,
-                        };
-                        seed.phase.set(Phase::Running);
-                        let producer = match &res.run {
-                            SourceRun::Producer { target, .. } => target.clone(),
-                            _ => addr.clone(),
-                        };
-                        // Polled by whichever waiter polls it: a panic is
-                        // every waiter's `FlightPanicked`, as a command
-                        // flight's is, not a poisoned `Shared`.
-                        let run = std::panic::AssertUnwindSafe(
-                            crate::engine::credential_flight::in_producer_flight(
-                                &producer,
-                                engine.producer_flight(&crs, &addr, &res),
-                            ),
-                        )
-                        .catch_unwind();
-                        tokio::select! {
-                            biased;
-                            () = hcore::hasync::Cancellable::cancelled(&seed.token) => {
+        let (id, owner, done) = cell.flights.join_or_create(
+            &res.key,
+            FlightKind::Producer,
+            |seed| {
+                let flight = enclose::enclose!((self => engine, crs, cell, addr, res) async move {
+                    let _remove = RemoveOnExit {
+                        cell: Arc::clone(&cell),
+                        key: res.key.clone(),
+                        id: seed.id,
+                    };
+                    seed.phase.set(Phase::Running);
+                    let producer = match &res.run {
+                        SourceRun::Producer { target, .. } => target.clone(),
+                        _ => addr.clone(),
+                    };
+                    // A panic is every waiter's `FlightPanicked`, with
+                    // its message, as a command flight's is.
+                    let run = std::panic::AssertUnwindSafe(
+                        crate::engine::credential_flight::in_producer_flight(
+                            &producer,
+                            engine.producer_flight(&crs, &addr, &res, &seed.token),
+                        ),
+                    )
+                    .catch_unwind();
+                    tokio::select! {
+                        biased;
+                        () = hcore::hasync::Cancellable::cancelled(&seed.token) => {
+                            Err(Arc::new(anyhow::Error::new(FlightCancelled)))
+                        }
+                        r = run => match r {
+                            // The owner left while P's run ended: its
+                            // request was cancelled (P's run hears that
+                            // token before the owner's wait does) or its
+                            // wait went. Whatever the run returned then,
+                            // a cancellation as a rule, is the owner's
+                            // own and not the joiners' failure: they take
+                            // over (I-W5). Decided from the tokens, both
+                            // set before a run they stopped can return.
+                            Ok(Err(_))
+                                if seed.token.is_cancelled()
+                                    || crs.ctoken().is_cancelled() =>
+                            {
                                 Err(Arc::new(anyhow::Error::new(FlightCancelled)))
                             }
-                            r = run => match r {
-                                Ok(r) => r.map_err(Arc::new),
-                                Err(panic) => Err(Arc::new(anyhow::Error::new(FlightPanicked {
-                                    message: panic_payload_message(panic.as_ref()),
-                                }))),
-                            },
-                        }
-                    });
-                    fut.boxed().shared()
+                            Ok(r) => r.map_err(Arc::new),
+                            Err(panic) => Err(Arc::new(anyhow::Error::new(FlightPanicked {
+                                message: panic_payload_message(panic.as_ref()),
+                            }))),
+                        },
+                    }
                 });
+                let handle = tokio::spawn(flight);
+                async move {
+                    handle.await.unwrap_or_else(|e| {
+                        Err(Arc::new(anyhow::Error::new(FlightPanicked {
+                            message: panic_message(e),
+                        })))
+                    })
+                }
+                .boxed()
+                .shared()
+            },
+        );
         let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
         await_flight(crs.ctoken(), attached, done).await
     }
@@ -3668,16 +3720,8 @@ impl Engine {
         crs: &Arc<RequestState>,
         addr: &Addr,
         res: &Resolution,
+        stop: &hcore::hasync::StdCancellationToken,
     ) -> anyhow::Result<Acquired> {
-        let SourceRun::Producer {
-            target,
-            spec,
-            linked,
-            hashin,
-        } = &res.run
-        else {
-            anyhow::bail!("credential {addr}: a producer flight for a source with no producer");
-        };
         let source = res.source(addr)?;
         let key = res.key.as_str();
         let _guard = self
@@ -3689,7 +3733,7 @@ impl Engine {
         }
         let acquired_at = SystemTime::now();
         let material = self
-            .run_producer(crs, target, spec, linked, hashin, key)
+            .run_producer(crs, addr, res, stop)
             .await
             .map_err(|e| acquire_failed(e, addr, source))?;
         self.finish_acquired(

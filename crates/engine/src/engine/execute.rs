@@ -16,7 +16,7 @@ use hplugin::diagnostic::{Boundary, StageContext, with_stage};
 use std::sync::Arc;
 
 /// How [`Engine::execute`] runs a target, beyond the target itself.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ExecuteFlags {
     /// An interactive `--shell` in the target's sandbox, not its command.
     pub shell: bool,
@@ -25,6 +25,23 @@ pub(crate) struct ExecuteFlags {
     /// This target's outputs are credential material. The one thing it
     /// changes is the failure path — see the `Err` arm in `execute`.
     pub outputs_are_material: bool,
+    /// A stop of the caller's own, heard by the run as its request's token
+    /// is ([`RunStop`](crate::engine::run_timeout::RunStop)): a credential
+    /// producer flight's token, which its owner leaving cancels. A caller
+    /// that is not a memo cell has no abandonment, and a run that holds its
+    /// thread (exec's output park on macOS) never sees its future dropped.
+    pub stop: Option<hcore::hasync::StdCancellationToken>,
+}
+
+impl std::fmt::Debug for ExecuteFlags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecuteFlags")
+            .field("shell", &self.shell)
+            .field("no_scratch", &self.no_scratch)
+            .field("outputs_are_material", &self.outputs_are_material)
+            .field("stop", &self.stop.is_some())
+            .finish()
+    }
 }
 
 /// What one run of [`Engine::execute`] produced, and the guards its caller
@@ -68,6 +85,7 @@ impl Engine {
             shell,
             no_scratch,
             outputs_are_material,
+            stop,
         } = flags;
         let driver = self
             .drivers_by_name
@@ -300,6 +318,7 @@ impl Engine {
                             // A build binds no endpoint (EP5).
                             endpoints: hplugin::driver::EndpointBinding::default(),
                             log: live.as_ref().map(|(log, _)| Arc::clone(log)),
+                            stop: stop.clone(),
                         },
                     )
                     .await;
@@ -404,7 +423,10 @@ impl Engine {
                         // own failure around the run is judged here.
                         let cancelled = hplugin::error::is_cancelled(&err)
                             || (!stop_decided
-                                && crate::engine::run_timeout::stop_requested(rs.ctoken())
+                                && crate::engine::run_timeout::stop_requested(
+                                    rs.ctoken(),
+                                    stop.as_ref(),
+                                )
                                 && !crate::engine::run_timeout::is_timed_out(&err));
                         let kept = if cancelled {
                             None
@@ -789,6 +811,7 @@ impl Engine {
             allotment,
             endpoints,
             log,
+            stop: caller_stop,
         } = run;
         // N6/N9: only an entrypoint's run is ever sent anything but the
         // default options, whichever path assembled them.
@@ -851,7 +874,8 @@ impl Engine {
         // anywhere, and only this task can see the memo cell it would be
         // abandoned through. Taking it moves the rest of the execute off its
         // caller's stack, whatever was ready before (see `RunStop::new`).
-        let stop = crate::engine::run_timeout::RunStop::new(rs.ctoken()).await;
+        let stop =
+            crate::engine::run_timeout::RunStop::new(rs.ctoken(), caller_stop.as_ref()).await;
         let inner: InteractiveInner = Box::new(enclose!(
             (rs, self => engine, sandbox_dir)
             move |stdin, stdout, stderr, winsize| {
@@ -1437,6 +1461,8 @@ pub(crate) struct SandboxRun {
     /// driver is told `log_capture`. `None` for an invocation, a `--shell`
     /// and a credential source (see [`Engine::execute`]).
     pub log: Option<Arc<crate::engine::run_log::RunLog>>,
+    /// [`ExecuteFlags::stop`]: `None` but for a credential producer's run.
+    pub stop: Option<hcore::hasync::StdCancellationToken>,
 }
 
 /// What a managed run is admitted with on top of what it declares: one
@@ -2017,6 +2043,7 @@ mod tests {
                 allotment: None,
                 endpoints: hplugin::driver::EndpointBinding::default(),
                 log: None,
+                stop: None,
             };
             let _ran = engine
                 .run_in_sandbox(&rs, &addr, SandboxLease::Invocation { dir: &sandbox }, run)
