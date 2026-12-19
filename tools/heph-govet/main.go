@@ -214,10 +214,14 @@ func main() {
 	// golangci-lint's `run.go` is go.mod's `toolchain` line when there is one,
 	// else its `go` directive (config.detectGoVersionFromGoMod). The cfg's
 	// GoVersion stays the type checker's language version, as in `go vet`.
-	runGo := unit.GoVersion
-	if opts.runGo != "" {
-		runGo = opts.runGo
-	}
+	// A cfg with no GoVersion gets golangci-lint's own default (go1.22, as
+	// the provider gives a go.mod with no `go` directive): left empty, the
+	// loader would run `go env` for it, and read the staged toolchain's
+	// go.mod only when a toolchain linter staged one. `run.go` is also what
+	// the loader sets GOSECGOVERSION to, the version gosec's version-gated
+	// rules read instead of running `go list -m` or taking heph-govet's own
+	// Go version.
+	runGo := cmpOr(opts.runGo, cmpOr(unit.GoVersion, formatGoVersion))
 	lc, err := loadLintConfig(os.Getenv(configEnvVar), runGo, cfgLog)
 	if err != nil {
 		fatal(err.Error())

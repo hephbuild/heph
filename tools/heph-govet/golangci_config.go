@@ -157,10 +157,11 @@ func loadLintConfig(path, goVersion string, log logutils.Log) (*lintConfig, erro
 	return lc, nil
 }
 
-// formatGoVersion is `run.go` for `-format`, which has no unitchecker cfg:
-// golangci-lint's own fallback (config.defaultGoVersion), so the loader never
-// runs `go env`. Only gofumpt's language version reads it, and heph-govet
-// does not pass that on (format.go).
+// formatGoVersion is `run.go` for `-format`, which has no unitchecker cfg, and
+// for a lint run whose cfg has no GoVersion: golangci-lint's own fallback
+// (config.defaultGoVersion), so the loader never runs `go env`. In `-format`
+// only gofumpt's language version reads it, and heph-govet does not pass that
+// on (format.go).
 const formatGoVersion = "1.22"
 
 // loadFormatConfig loads path the way `golangci-lint fmt --config path` does.

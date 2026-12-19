@@ -243,3 +243,45 @@ func TestNoSubprocessNoEnv(t *testing.T) {
 		t.Errorf("heph-govet started a subprocess:\n%s", ran)
 	}
 }
+
+// gosec's version-gated rules read the unit's declared Go version, `run.go`
+// (golangci-lint's loader sets GOSECGOVERSION to it): never heph-govet's own
+// Go, which gosec falls back to when it cannot run `go list -m`, nor a
+// GOSECGOVERSION a runner sets. G601, implicit memory aliasing in a range
+// loop, applies below Go 1.22 only. A cfg with no GoVersion gets
+// golangci-lint's default, go1.22, and not go.mod's `go 1.21` through `go env`.
+func TestGosecReadsTheDeclaredGoVersion(t *testing.T) {
+	src := "package p\n\nfunc F(xs []int) []*int {\n\tvar out []*int\n\tfor _, x := range xs {\n" +
+		"\t\tout = append(out, &x)\n\t}\n\treturn out\n}\n"
+	for _, c := range []struct {
+		name, goVersion, goMod, planted string
+		want                            bool
+	}{
+		{"go1.21", "go1.21", "1.21", "", true},
+		{"go1.21 under a runner's go1.25", "go1.21", "1.21", "go1.25", true},
+		{"go1.24", "go1.24", "1.24", "", false},
+		{"go1.24 under a runner's go1.20", "go1.24", "1.24", "go1.20", false},
+		{"none", noGoVersion, "1.21", "", false},
+		{"none under a runner's go1.20", noGoVersion, "1.21", "go1.20", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := os.Environ()
+			if c.planted != "" {
+				env = append(env, "GOSECGOVERSION="+c.planted)
+			}
+			r := lintUnit(t, unit{
+				importPath: "example.com/p", module: "example.com/p", goVersion: c.goVersion,
+				files:  map[string]string{"p.go": src},
+				extra:  map[string]string{"go.mod": "module example.com/p\n\ngo " + c.goMod + "\n"},
+				config: linterConfig("", "gosec"), env: env,
+			})
+			var g601 bool
+			for _, f := range r.mustReport(t).all() {
+				g601 = g601 || strings.HasPrefix(f.Message, "G601")
+			}
+			if g601 != c.want {
+				t.Errorf("G601 reported: %v, want %v\nstdout:\n%s", g601, c.want, r.stdout)
+			}
+		})
+	}
+}
