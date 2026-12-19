@@ -872,7 +872,8 @@ shorter than the wait.
   hour earlier.
 - **Across processes**, under `<home>/auth/` at mode `0700` with entries at
   `0600`, keyed by a resolution key over the address, the chosen source's whole
-  declaration (`when` included), and the resolution keys of the credentials that
+  declaration (`when` included; for a producer, its definition hash too), and
+  the resolution keys of the credentials that
   led there. Mechanically this is what `~/.aws/cli/cache` already is — heph is not
   inventing a mechanism, only owning one — with one difference worth stating:
   `<home>` is the *workspace's* home (`.heph` unless `homeDir` says
@@ -887,13 +888,15 @@ the cached material, as an edited `~/.aws/config` always has. That is an
 accepted exemption. To recover, run `heph auth login --force <addr>`, which
 forgets the cached material, or wait for it to expire.
 
-A producer source's material is keyed the same way: by the declaration that
-names the producer `P`, not by `P`'s content (its input hash). Editing `P`'s
-sources, or anything `P` reads, keeps the cached material, and the identity it
-carries, until it expires or `heph auth login --force <addr>` forgets it. This
-is the same accepted exemption. Folding `P`'s input hash into the key would
-close it, at the cost of re-fetching every stored producer entry once; that
-is a separate decision.
+A producer source's material is keyed by the declaration that names the
+producer `P` and by `P`'s *definition* hash, as an `exec` source's is by its
+command: edit `P`'s definition (its command, its role argument) and the next
+`heph` fetches again. `P`'s input hash is not in the key, so editing `P`'s
+sources, or anything else `P` reads, keeps the cached material, and the
+identity it carries, until it expires or `heph auth login --force <addr>`
+forgets it. This is the same accepted exemption as an `exec` source's files.
+The definition joined the key in one release, so every stored producer entry
+was fetched once more after that upgrade.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so material derived under two different tokens that arrived

@@ -38,6 +38,7 @@ mod credential_errors;
 mod credential_helper_type;
 mod credential_kinds;
 mod credential_presenter;
+mod credential_producer_key;
 mod credential_refresh;
 mod credential_store_sweep;
 mod credential_walk;

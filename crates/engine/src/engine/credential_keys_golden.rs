@@ -196,10 +196,43 @@ fn auth_source_resolution_keys_are_unchanged() {
         ),
         // No provider-less case: `heph.auth.oidc` detects the CI it runs
         // under at call time, so its key depends on the host by design.
+        // A delegation: the bare declaration. A producer adds its definition
+        // ([`golden_key_for_a_producer_source`]).
         ("target", s("//auth:minted")),
     ];
     check(cases, GOLDEN_SOURCES);
 }
+
+/// A target source whose target is a producer `P` is keyed on the declaration
+/// naming `P` plus `P`'s driver and definition hash. It moved once, on
+/// purpose, from the bare declaration (the `target` row of
+/// [`GOLDEN_SOURCES`]), when `P`'s definition joined the key.
+#[test]
+fn golden_key_for_a_producer_source() {
+    let key_with = |driver: &str, hash: &[u8]| {
+        crate::engine::credential_store::resolution_key(
+            "//auth:cred",
+            &producer_config_key(config_of(&s("//auth:minted")), driver, hash),
+            &[],
+        )
+    };
+    let key = key_with("bash", &[0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(key, GOLDEN_PRODUCER, "a producer's resolution key moved");
+    assert_ne!(key, key_of(&s("//auth:minted")), "the definition is keyed");
+    assert_ne!(
+        key,
+        key_with("bash", &[0xde, 0xad, 0xbe, 0xee]),
+        "another definition"
+    );
+    assert_ne!(
+        key,
+        key_with("exec", &[0xde, 0xad, 0xbe, 0xef]),
+        "another driver"
+    );
+}
+
+// Captured when the producer's definition joined its key.
+const GOLDEN_PRODUCER: &str = "637d8e2f1fb54ced";
 
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
 /// bytes, and so does every kind of literal presentation.

@@ -1414,12 +1414,8 @@ impl Engine {
             inner = inner.with_key(got.key);
         }
 
-        let key = crate::engine::credential_store::resolution_key(
-            &addr.format(),
-            &source_config_key(source, &self.cfg.root)
-                .with_context(|| format!("credential {addr} via {label}"))?,
-            inner.keys(),
-        );
+        let config = source_config_key(source, &self.cfg.root)
+            .with_context(|| format!("credential {addr} via {label}"))?;
 
         let run = match self.source_component(source)? {
             Some((_, kind)) => SourceRun::Component {
@@ -1434,6 +1430,16 @@ impl Engine {
                     .map_err(|e| acquire_failed(e, addr, source))?
             }
         };
+        // A producer's definition is part of what decides its material, as an
+        // `exec` source's command is; the def is in hand from `resolve_producer`.
+        let config = match &run {
+            SourceRun::Producer { spec, linked, .. } => {
+                producer_config_key(config, &spec.driver, &linked.target.hash)
+            }
+            SourceRun::Component { .. } | SourceRun::Delegated { .. } => config,
+        };
+        let key =
+            crate::engine::credential_store::resolution_key(&addr.format(), &config, inner.keys());
         Ok(Resolution {
             def: Arc::clone(def),
             index,
@@ -3520,6 +3526,23 @@ fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String>
     Ok(key)
 }
 
+/// [`source_config_key`] for a source whose target is a producer `P`: the
+/// declaration naming `P`, then `P`'s driver and definition hash.
+///
+/// `P`'s definition is to a producer what the command is to an `exec`
+/// source: edit it to fetch another role and the entry the old definition
+/// filed must not be served. Its **definition** hash, not its input hash:
+/// what `P` reads (its sources, its deps' outputs) is not keyed, as the
+/// files an `exec` source's command reads are not. A delegation keeps the
+/// bare declaration: the delegated credential's own key covers its sources.
+fn producer_config_key(mut config: String, driver: &str, def_hash: &[u8]) -> String {
+    config.push_str("\nproducer:");
+    config.push_str(driver);
+    config.push(':');
+    config.push_str(&hex::encode(def_hash));
+    config
+}
+
 /// Where a run's presented credential files go: beside the workspace directory,
 /// never inside it. See the module docs — output collection walks the workspace
 /// directory and packs every regular file it finds.
@@ -3994,11 +4017,13 @@ impl Engine {
     /// the run hears the owner leave directly, from the task that waits on
     /// P's process, and kills it, whether or not the run ever yields.
     ///
-    /// Its material is keyed by the declaration naming P (`res.key`), not by
-    /// P's content: edit P and the cell and store keep the old material, and
-    /// the identity it carries, until it expires or `heph auth login --force`
-    /// forgets it. The accepted exemption an `exec` source's files have
-    /// (`docs/CREDENTIALS.md`); P's input hash is deliberately not in the key.
+    /// Its material is keyed (`res.key`) by the declaration naming P and P's
+    /// definition hash ([`producer_config_key`]), as an `exec` source's by
+    /// its command: edit P's definition and a new process fetches again. P's
+    /// input hash is deliberately not in the key: a file P reads changing
+    /// keeps the stored material, and the identity it carries, until it
+    /// expires or `heph auth login --force` forgets it — the accepted
+    /// exemption an `exec` source's files have (`docs/CREDENTIALS.md`).
     ///
     /// [`ExecuteFlags::stop`]: crate::engine::execute::ExecuteFlags::stop
     async fn join_producer_flight(
