@@ -91,22 +91,13 @@ impl Engine {
             .inputs_result_exec(rs.clone(), &def.inputs)
             .await?;
 
-        // Scratch slots, between dep resolution and the worker permit — see
-        // `acquire_scratch` for why both sides of that sandwich are load-bearing.
-        // In short: after deps, or a dep needing the same slot could never get it;
-        // before the permit, so a target queued on a contended slot holds no
-        // worker, which also makes the wait provably bounded.
-        //
-        // The guards ride to the end of the run and drop with `_scratch_guards`.
-        hcore::hmemoizer::set_phase("execute:scratch_acquire");
+        // Which scratch slots the run declares. They are taken in
+        // `admit_with_credentials`, after the credentials and before the
+        // worker permit.
         let resolved_scratch = self
             .resolve_scratch(&rs, addr, &def.target.inputs)
             .await
             .stage(Boundary::ResolveScratch, addr)?;
-        let (scratch_mounts, _scratch_guards) = self
-            .acquire_scratch(&rs, addr, &resolved_scratch, no_scratch)
-            .await
-            .stage(Boundary::AcquireScratch, addr)?;
 
         // Deferred option values. The producers are already built — they are
         // `hashed` inputs, so `hashin` waited on them — and what is left here is
@@ -130,12 +121,24 @@ impl Engine {
 
         let Admitted {
             credentials,
+            scratch_mounts,
+            scratch_guards: _scratch_guards,
             execute_guard,
             reservation,
             sandbox_slot,
             queued_ms,
         } = self
-            .admit_with_credentials(&rs, addr, &driver, def, resolved_credentials)
+            .admit_with_credentials(
+                &rs,
+                addr,
+                &driver,
+                def,
+                resolved_credentials,
+                RunScratch {
+                    resolved: &resolved_scratch,
+                    no_scratch,
+                },
+            )
             .await?;
 
         // This target resolves again: its last failure no longer describes it.
@@ -1050,8 +1053,8 @@ impl Engine {
     }
 
     /// Everything a run takes before its sandbox exists, in the one order
-    /// that cannot deadlock: credential material, the execute lock, then
-    /// admission — whose request, for a managed driver, carries the run's
+    /// that cannot deadlock: credential material, the scratch slots, the
+    /// execute lock, then admission — whose request, for a managed driver, carries the run's
     /// `sandbox` slot beside its cpu (see `resource_pool`'s module docs).
     ///
     /// **Material before both.** Acquiring can build — a producer source is
@@ -1068,9 +1071,13 @@ impl Engine {
     ///   waits for a slot the consumer holds, and the consumer waits for
     ///   that gateway.
     ///
+    /// - a producer that declares one of the consumer's scratch slots waits
+    ///   for the consumer to give it back, at any `-j`.
+    ///
     /// Acquiring first, the consumer holds only what its caller does (its
-    /// result lock, its scratch slots), none of which a producer's build
-    /// takes.
+    /// result lock, its deps' riding reads), none of which a producer's
+    /// build takes. A round that finds material lapsed gives the scratch
+    /// slots back with everything else.
     ///
     /// **One admission for cpu and sandbox**, atomic: a run waiting
     /// for cleanup holds no cpu, and a run waiting for cpu holds no slot for
@@ -1089,6 +1096,7 @@ impl Engine {
         driver: &crate::engine::engine::Driver,
         def: &LinkedTargetDef,
         resolved: Vec<crate::engine::ResolvedCredential>,
+        scratch: RunScratch<'_>,
     ) -> anyhow::Result<Admitted> {
         /// Acquisitions before a run whose material keeps lapsing fails.
         const MAX_CREDENTIAL_ROUNDS: usize = 3;
@@ -1104,6 +1112,19 @@ impl Engine {
                 .acquire_credentials(rs, addr, resolved)
                 .await
                 .stage(Boundary::Credentials, addr)?;
+
+            // Scratch slots, after the credentials and before the worker
+            // permit — see `acquire_scratch` for why the permit side is
+            // load-bearing. After the credentials, because a credential's
+            // producer may declare the same slot: acquiring it while holding
+            // the slot would wait on itself, at any `-j`.
+            //
+            // The guards ride to the end of the run in `Admitted`.
+            hcore::hmemoizer::set_phase("execute:scratch_acquire");
+            let (scratch_mounts, scratch_guards) = self
+                .acquire_scratch(rs, addr, scratch.resolved, scratch.no_scratch)
+                .await
+                .stage(Boundary::AcquireScratch, addr)?;
 
             // One run of this target at a time, in any process: its sandbox
             // is per addr. After deps and credentials (holding it across a
@@ -1140,6 +1161,8 @@ impl Engine {
             let Some(lapsed) = credentials.lapsed(std::time::SystemTime::now()) else {
                 return Ok(Admitted {
                     credentials,
+                    scratch_mounts,
+                    scratch_guards,
                     execute_guard,
                     reservation,
                     sandbox_slot,
@@ -1163,6 +1186,8 @@ impl Engine {
             drop(reservation);
             drop(sandbox_slot);
             drop(execute_guard);
+            drop(scratch_guards);
+            drop(scratch_mounts);
             resolved = credentials.into_resolved();
         }
     }
@@ -1359,10 +1384,22 @@ impl<'l> SandboxLease<'l> {
     }
 }
 
+/// The scratch slots a run declares, which [`Engine::admit_with_credentials`]
+/// takes after its credentials.
+#[derive(Clone, Copy)]
+struct RunScratch<'a> {
+    resolved: &'a [crate::engine::scratch::ResolvedScratch],
+    /// `--no-scratch`: see [`ExecuteFlags::no_scratch`].
+    no_scratch: bool,
+}
+
 /// What [`Engine::admit_with_credentials`] took for one run, in the order it
 /// took them.
 struct Admitted {
     credentials: crate::engine::credential::HeldCredentials,
+    /// The run's scratch mounts, and the slot guards that ride to its end.
+    scratch_mounts: Vec<crate::engine::driver::ScratchMount>,
+    scratch_guards: Vec<crate::engine::scratch::ScratchGuard>,
     execute_guard: crate::engine::result_lock::ExecuteGuard,
     /// Everything granted but the sandbox slot: released when the run ends.
     reservation: crate::engine::resource_pool::Reservation,
