@@ -1319,9 +1319,22 @@ impl CredentialCell {
         store: CredentialStore,
     ) -> Option<anyhow::Error> {
         let key = self.current_key()?;
+        self.remembered_source_failure_under(addr, key, store).await
+    }
+
+    /// The failure of `addr`'s own source this cell remembers under `key`,
+    /// while `key`'s store entry is as the failure left it (R-I7). Costs no
+    /// stat when none is remembered.
+    async fn remembered_source_failure_under(
+        &self,
+        addr: &Addr,
+        key: String,
+        store: impl std::borrow::Borrow<CredentialStore> + Send + 'static,
+    ) -> Option<anyhow::Error> {
         // Noted before the stamp is read (see `Seen`).
         let seen = self.live.seen_source_failure(addr, &key)?;
-        let (stamp, key) = hcore::blocking::run(move || (store.entry_stamp(&key), key)).await;
+        let (stamp, key) =
+            hcore::blocking::run(move || (store.borrow().entry_stamp(&key), key)).await;
         self.live
             .source_failure(addr, &key, seen, stamp)
             .map(hcore::hmemoizer::unwrap_arc_err)
@@ -6164,7 +6177,10 @@ impl CommandFlight {
                 }
             }),
         ));
-        self.body().await.map_err(Arc::new)
+        let out = self.body().await.map_err(Arc::new);
+        // Before `_remove` takes the entry out of the map.
+        remember_flight_failure(&self.cell, &self.addr, &self.res.key, &out, self.fe.store()).await;
+        out
     }
 
     async fn body(&self) -> anyhow::Result<Acquired> {
@@ -6203,6 +6219,18 @@ impl CommandFlight {
             let a = from_store(hit, &self.res);
             self.publish(&a);
             return Ok(a);
+        }
+        // I-W6, R-I7: a refresh that found no flight may have missed one
+        // that just failed (its waiters had not read the memory yet when it
+        // left the map, which it did only after recording its failure):
+        // the remembered failure is the answer, no source runs again.
+        if self.origin == Origin::Refresh
+            && let Some(e) = self
+                .cell
+                .remembered_source_failure_under(addr, key.to_owned(), self.fe.store())
+                .await
+        {
+            return Err(e);
         }
         let now = SystemTime::now();
         for (n, got) in self.res.nested.iter().zip(&self.nested) {
@@ -6702,6 +6730,30 @@ fn flight_future(
     .shared()
 }
 
+/// I-W6, R-I7: a command flight on `key` that ended with `out`, a failure
+/// it marked as `addr`'s own source failing in a flight a refresh started
+/// ([`remembered_failure`]), records it in `cell`'s memory against `key`'s
+/// entry stamp, **before** its map entry is removed: a refresh arriving
+/// after the flight finds either the flight or the memory, never neither,
+/// so the source does not run twice. A flight no waiter is left on (all
+/// detached) records it too.
+async fn remember_flight_failure(
+    cell: &CredentialCell,
+    addr: &Addr,
+    key: &str,
+    out: &FlightOutcome,
+    store: impl std::borrow::Borrow<CredentialStore> + Send + 'static,
+) {
+    let Err(e) = out else { return };
+    if !remembered_failure(e, addr) {
+        return;
+    }
+    let owned = key.to_owned();
+    let stamp = hcore::blocking::run(move || store.borrow().entry_stamp(&owned)).await;
+    cell.live
+        .remember(key, format!("{e:#}"), Some(Arc::clone(e)), stamp);
+}
+
 /// A refresh's end as [`Rerun`]: a typed [`RefreshCannot`] is `Cannot`, a
 /// detach at its bound ([`CredentialLockBusy`]) is `Busy`.
 fn rerun_of(refreshed: anyhow::Result<Acquired>) -> anyhow::Result<Rerun> {
@@ -6729,6 +6781,7 @@ pub(crate) async fn fake_flight(
     cell: &Arc<CredentialCell>,
     key: &str,
     addr: &Addr,
+    store: &Arc<CredentialStore>,
     permits: Option<Arc<tokio::sync::Semaphore>>,
     fake: crate::engine::live_credential::FakeRun,
 ) -> anyhow::Result<Rerun> {
@@ -6737,10 +6790,10 @@ pub(crate) async fn fake_flight(
         .join_or_create(key, FlightKind::Command, |seed| {
             let id = seed.id;
             let own_key = key.to_owned();
-            let run = enclose::enclose!((cell, addr) async move {
+            let run = enclose::enclose!((cell, addr, store) async move {
                 let _remove = RemoveOnExit {
                     cell: Arc::clone(&cell),
-                    key: own_key,
+                    key: own_key.clone(),
                     id: seed.id,
                 };
                 let _permit: Box<dyn Send> = match permits {
@@ -6748,6 +6801,13 @@ pub(crate) async fn fake_flight(
                     None => Box::new(crate::engine::live_credential::refresh_cli_permit().await),
                 };
                 let fake = async {
+                    // As a refresh's command flight does before its source.
+                    if let Some(e) = cell
+                        .remembered_source_failure_under(&addr, own_key.clone(), Arc::clone(&store))
+                        .await
+                    {
+                        return Err(e);
+                    }
                     match fake().await {
                         Ok(Rerun::Acquired(a)) => Ok(a),
                         Ok(Rerun::Cannot(why)) => Err(RefreshCannot {
@@ -6763,13 +6823,15 @@ pub(crate) async fn fake_flight(
                         Err(e) => Err(e),
                     }
                 };
-                tokio::select! {
+                let out: FlightOutcome = tokio::select! {
                     biased;
                     () = hcore::hasync::Cancellable::cancelled(&seed.token) => {
                         Err(Arc::new(anyhow::Error::new(FlightCancelled)))
                     }
                     r = fake => r.map_err(Arc::new),
-                }
+                };
+                remember_flight_failure(&cell, &addr, &own_key, &out, store).await;
+                out
             });
             flight_future(tokio::spawn(run), Arc::clone(cell), key.to_owned(), id)
         });

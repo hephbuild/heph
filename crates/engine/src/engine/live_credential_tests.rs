@@ -441,6 +441,59 @@ async fn a_refresh_finishing_after_teardown_publishes_no_file_event_or_scrub() {
     assert_eq!(live.held().material.fields.get("token"), Some(&new));
 }
 
+/// I-W6, R-I7: a failed flight records its failure before it leaves the
+/// map, and a refresh's flight reads the memory before its source runs. The
+/// flight here has no waiter that records anything after it (as one whose
+/// waiters all detached, or the window between its entry going and its
+/// waiters' `finish`): a flight created after it, by a refresh that found
+/// no flight, runs no source, and a refresh arriving after it reads the
+/// memory.
+#[tokio::test]
+async fn a_failed_flight_is_remembered_before_it_leaves_the_map() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "flight-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let store = Arc::new(CredentialStore::new(home.path()));
+    let c = addr("c");
+    let flight =
+        || crate::engine::credential::fake_flight(&cell, key, &c, &store, None, failing(&calls));
+    let first = flight().await;
+    assert!(first.is_err(), "the source failed");
+    assert_eq!(cell.flights.len(), 0, "the flight left the map");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // A refresh that missed the flight and creates the next one.
+    let second = flight().await.expect_err("the remembered failure");
+    assert!(
+        crate::engine::credential::remembered_failure(&second, &addr("c")),
+        "{second:#}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no second source run");
+
+    // A refresh arriving after it.
+    let live = live_on(
+        &cell,
+        failing(&calls),
+        home.path(),
+        token("old", 3600),
+        key,
+        LiveRun::detached(),
+    );
+    let again = live.refresh().await;
+    assert!(
+        matches!(
+            again,
+            Outcome::Failed {
+                reason: FailReason::StoreStampUnchanged,
+                ..
+            }
+        ),
+        "{again:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no source run");
+}
+
 /// R-I7: a failed refresh is remembered on the cell until the entry's own
 /// stamp moves; a sign-in writing the entry re-arms it.
 #[tokio::test]
