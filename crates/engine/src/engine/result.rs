@@ -1691,7 +1691,7 @@ impl FixpointRefusal {
 /// [`guard_eresult`] attaches the read lock per caller (see [`GuardSlot`]).
 fn build_eresult(
     produced: Vec<ResultArtifact>,
-    artifacts_meta: Vec<ArtifactMeta>,
+    artifacts_meta: Arc<[ArtifactMeta]>,
     outputs: &[String],
 ) -> EResult {
     // Support files are gated by the same rule the cached read path uses, so a
@@ -1782,7 +1782,7 @@ fn guard_eresult(eresult: &EResult, read: &Arc<ResultReadGuard>) -> EResult {
     EResult {
         artifacts: eresult.artifacts.iter().map(wrap).collect(),
         support_artifacts: eresult.support_artifacts.iter().map(wrap).collect(),
-        artifacts_meta: eresult.artifacts_meta.clone(),
+        artifacts_meta: Arc::clone(&eresult.artifacts_meta),
     }
 }
 
@@ -2000,6 +2000,11 @@ pub(crate) struct LockedResolution {
     /// backend. `Some` exactly when `executed` is `None` (a pre-existing hit);
     /// `None` on the execute / force / shell paths (no pre-existing manifest).
     manifest: Option<Arc<Manifest>>,
+    /// `manifest`'s [`Manifest::artifacts_meta`], built once with it: the
+    /// revision's contribution to its dependents' keys, shared by every caller
+    /// rather than rebuilt per `(outputs, is_top)` cell. `Some` exactly when
+    /// `manifest` is.
+    manifest_meta: Option<Arc<[ArtifactMeta]>>,
     /// The remote revision this hit's blobs can be pulled from — resolved
     /// **lazily**, by the first caller that finds a blob it needs is not local.
     ///
@@ -2365,7 +2370,8 @@ async fn pull_one_remote_blob(
 #[derive(Clone)]
 pub(crate) struct ExecutedArtifacts {
     cached: Vec<ResultArtifact>,
-    meta: Vec<ArtifactMeta>,
+    /// Every Output and SupportFile of the run, built once for the revision.
+    meta: Arc<[ArtifactMeta]>,
     /// The run wrote some of its output to the user's terminal (D6.1). A
     /// failure after the memoized execute, the codegen write-back, records it
     /// from here, as the cache store records it inside. Reaches no hash (E9).
@@ -4003,15 +4009,17 @@ impl Engine {
                     }
                 };
             let mut merged = EResult::default();
-            for r in results {
+            let mut meta = Vec::new();
+            for r in &results {
                 merged.artifacts.extend(r.artifacts.iter().cloned());
                 merged
                     .support_artifacts
                     .extend(r.support_artifacts.iter().cloned());
-                merged
-                    .artifacts_meta
-                    .extend(r.artifacts_meta.iter().cloned());
+                meta.extend(r.artifacts_meta.iter().cloned());
             }
+            // No key reads this result (D12): expansion keys each member on
+            // its own record, so this one allocation is the merge's alone.
+            merged.artifacts_meta = meta.into();
             return Ok(Arc::new(merged));
         }
 
@@ -5252,7 +5260,7 @@ impl Engine {
         };
         // `streamed`: whether the run this caller's artifacts came from wrote to
         // the terminal. False on a hit, which ran nothing.
-        let (cached, meta, streamed): (Vec<ResultArtifact>, Vec<ArtifactMeta>, bool) = match &locked
+        let (cached, meta, streamed): (Vec<ResultArtifact>, Arc<[ArtifactMeta]>, bool) = match &locked
             .executed
         {
             // This cell produced the artifacts; filter the full set to `outputs`.
@@ -5272,8 +5280,8 @@ impl Engine {
                 // against, so the two can never disagree about which revision was
                 // announced.
                 let manifest = locked.manifest.as_deref();
-                let res = match manifest {
-                    Some(manifest) => {
+                let res = match (manifest, &locked.manifest_meta) {
+                    (Some(manifest), Some(meta)) => {
                         // Lazy materialization: probe just the blobs THIS caller
                         // reads, and pull only those it doesn't already have.
                         // A hashout-only caller needs none, so it neither probes
@@ -5301,8 +5309,8 @@ impl Engine {
                             )
                             .await?
                         {
-                            Some(residency) => {
-                                self.artifacts_from_manifest(
+                            Some(residency) => self
+                                .artifacts_from_manifest(
                                     rs.ctoken(),
                                     &def.target.addr,
                                     opts.hashin.as_str(),
@@ -5311,11 +5319,11 @@ impl Engine {
                                     residency,
                                 )
                                 .await?
-                            }
+                                .map(|arts| (arts, Arc::clone(meta))),
                             None => None,
                         }
                     }
-                    None => {
+                    _ => {
                         self.clone()
                             .artifacts_from_local_cache(
                                 rs.ctoken(),
@@ -5742,6 +5750,7 @@ impl Engine {
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed: None,
+                manifest_meta: Some(manifest.artifacts_meta()),
                 manifest: Some(manifest),
                 remote: RemoteCell::new(),
                 // Announced only outside a hash-only request (see
@@ -5882,6 +5891,7 @@ impl Engine {
                     guard,
                     executed: Some(executed),
                     manifest: None,
+                    manifest_meta: None,
                     remote: known_remote(None),
                     hit: None,
                     rebuilt: Default::default(),
@@ -6197,6 +6207,7 @@ impl Engine {
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed,
+                manifest_meta: manifest.as_deref().map(Manifest::artifacts_meta),
                 manifest,
                 remote,
                 hit,
@@ -6708,7 +6719,7 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let Some((arts, _meta)) = self
+        let Some(arts) = self
             .artifacts_from_manifest(
                 rs.ctoken(),
                 &def.target.addr,
@@ -7076,8 +7087,16 @@ impl Engine {
                     let checked = match artifacts
                         .iter()
                         .filter(|a| ManifestArtifactType::from(&a.r#type).reaches_dependents())
-                        .map(|a| Ok(ArtifactMeta { hashout: a.hashout()? }))
-                        .collect::<anyhow::Result<Vec<_>>>()
+                        .filter_map(|a| {
+                            let hashout = match a.hashout() {
+                                Ok(hashout) => hashout,
+                                Err(e) => return Some(Err(e)),
+                            };
+                            ManifestArtifactType::from(&a.r#type)
+                                .meta(hashout, a.group.clone())
+                                .map(Ok)
+                        })
+                        .collect::<anyhow::Result<Arc<[_]>>>()
                         .with_context(|| format!("read artifact metas for {addr}"))
                     {
                         // A run that writes no durable entry (caching off, a
@@ -14920,6 +14939,7 @@ mod tests {
             guard: None,
             executed: None,
             manifest: None,
+            manifest_meta: None,
             remote: RemoteCell::new(),
             hit,
             rebuilt: Default::default(),
@@ -20078,6 +20098,7 @@ mod tests {
             guard: None,
             executed: None,
             manifest: None,
+            manifest_meta: None,
             remote: RemoteCell::new(),
             hit: None,
             rebuilt: Default::default(),

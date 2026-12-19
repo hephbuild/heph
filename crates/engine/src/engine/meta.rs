@@ -1,3 +1,5 @@
+use crate::engine::driver::TargetAddr;
+use crate::engine::driver::targetdef::{Input, InputMode};
 use crate::engine::expand::{ExpandedInputs, PartialExpansion};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
@@ -8,7 +10,9 @@ use enclose::enclose;
 use hcore::debug_hash::DebugHasher;
 use hcore::hmemoizer::{downcast_chain_ref, unwrap_arc_err};
 use hmodel::htaddr::Addr;
+use hplugin::eresult::{ArtifactMeta, MetaKind};
 use std::hash::Hasher;
+use std::ops::Range;
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3Default;
 
@@ -81,56 +85,73 @@ impl Engine {
         // the addr this meta is for.
         debug_assert_eq!(def.target_def.addr, *addr);
         let (inputs, results) = self.clone().inputs_result_meta(rs.clone(), &def).await?;
+        // Expansion replaced every transparent group with its members, each
+        // keeping its own selection: no key path resolves a transparent def.
+        debug_assert!(
+            inputs
+                .with_defs()
+                .all(|(_, def)| !def.target_def.transparent),
+            "{addr}: an expanded input is a transparent group",
+        );
 
-        // `results` is the hashed inputs' results, index for index: each is
-        // paired with its addr, which only the `HEPH_DEBUG_HASH` trace reads.
+        // `results` is the hashed inputs' results, index for index.
         let deps = inputs
             .iter()
             .filter(|input| input.hashed)
-            .map(|input| &input.r#ref.r#ref)
             .zip(results.iter().map(|r| &**r));
         let hashin = self.hashin(&def, deps).with_context(|| "hashin")?;
 
         Ok(ResultMeta { hashin })
     }
 
-    /// The cache key: the driver name, a `0` byte, the def hash, then the
-    /// hashout of every artifact of the hashed deps `deps`, sorted and written
-    /// raw. The hashouts are sorted here, so neither the deps' order nor an
-    /// artifact's place in its dep's result reaches the key; they borrow from
-    /// `deps`, so collecting them allocates one `Vec`.
+    /// The cache key (format `k2`, D4).
     ///
-    /// A dep's addr reaches no key: under `HEPH_DEBUG_HASH` each artifact is
-    /// noted in the trace as `dep <addr>: <hashout>` (a note hashes nothing),
-    /// so a diff of two traces says which dep moved.
+    /// A preamble — `k2\0`, the driver name and the def hash, each behind its
+    /// u64-LE length — then one record per hashed input in `deps` (see
+    /// [`write_record`]). The records are sorted bytewise, so the inputs'
+    /// order never reaches the key; they are a multiset, so a dep listed twice
+    /// contributes twice. All records share one buffer, and each is streamed
+    /// into the hasher in sorted order: no copy of a hashout is made.
+    ///
+    /// A dep's addr reaches no key: under `HEPH_DEBUG_HASH` each record is
+    /// noted in the trace with the dep, its selection and every keyed entry
+    /// (a note hashes nothing), so a diff of two traces says which dep, group
+    /// and kind moved.
     pub(crate) fn hashin<'a>(
         &self,
         def: &ExtendedTargetDef,
-        deps: impl IntoIterator<Item = (&'a Addr, &'a EResult)>,
+        deps: impl IntoIterator<Item = (&'a Input, &'a EResult)>,
     ) -> anyhow::Result<String> {
         let mut h = DebugHasher::new(Xxh3Default::new(), || {
             format!("hashin_{}", def.target_def.addr.format())
         });
-        let mut hashouts: Vec<&str> = Vec::new();
-        for (dep, res) in deps {
-            for m in &res.artifacts_meta {
-                h.note(|| format!("dep {dep}: {}", m.hashout));
-                hashouts.push(m.hashout.as_str());
-            }
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut records: Vec<(Range<usize>, &'a Input, &'a EResult)> = Vec::new();
+        let mut scratch = RecordScratch::default();
+        for (input, res) in deps {
+            let start = buf.len();
+            write_record(&mut buf, &mut scratch, input, &res.artifacts_meta)?;
+            records.push((start..buf.len(), input, res));
         }
-        hashouts.sort_unstable();
+        records.sort_unstable_by(|(a, ..), (b, ..)| buf.get(a.clone()).cmp(&buf.get(b.clone())));
 
         // Driver name is part of the cache key: swapping drivers under the
         // same addr (e.g. `bash` → `sh`, or a custom driver re-registration)
         // must invalidate cached artifacts even when the produced
-        // `TargetDef` bytes happen to match.
-        Hasher::write(&mut h, def.driver.as_bytes());
-        Hasher::write(&mut h, &[0]);
+        // `TargetDef` bytes happen to match. Both are length-prefixed: a
+        // cdylib's def hash may be raw bytes, which must not run into the
+        // first record.
+        Hasher::write(&mut h, KEY_FORMAT);
+        write_len_prefixed(&mut h, def.driver.as_bytes());
+        write_len_prefixed(&mut h, &def.target_def.hash);
 
-        Hasher::write(&mut h, &def.target_def.hash);
-
-        for hashout in hashouts {
-            Hasher::write(&mut h, hashout.as_bytes());
+        for (span, input, res) in records {
+            h.note(|| describe_record(input, &res.artifacts_meta));
+            let record = buf
+                .get(span)
+                .context("a key record's span lies outside its buffer")?;
+            Hasher::write(&mut h, record);
         }
 
         Ok(format!("{:x}", h.finish()))
@@ -203,6 +224,154 @@ impl Engine {
     }
 }
 
+/// The key format's tag, first in every key. Bumped when what a key means
+/// changes; `k2` is never reused (K6).
+const KEY_FORMAT: &[u8] = b"k2\0";
+
+/// A record's first byte: its input's [`InputMode`].
+const MODE_STANDARD: u8 = 0;
+const MODE_LINK: u8 = 1;
+const MODE_TOOL: u8 = 2;
+
+/// An entry's first byte: its [`MetaKind`]. [`MetaKind::Opaque`] has none,
+/// since it never reaches a key ([`keyed_entries`]).
+const KIND_OUTPUT: u8 = 0;
+const KIND_SUPPORT: u8 = 1;
+
+/// Whether the selection of `r` sees the output group `group`: the one it
+/// names, or every group when it names none.
+pub(crate) fn selects(r: &TargetAddr, group: &str) -> bool {
+    r.output.as_deref().is_none_or(|g| g == group)
+}
+
+/// The entries of a dep's `meta` that `input`'s key record holds (D2): every
+/// [`MetaKind::Support`] entry, whatever `input` selected (K5), and every
+/// [`MetaKind::Output`] entry of a group it [`selects`]. A selection with no
+/// group keys every Output entry, without reading the dep's def.
+///
+/// Fails, naming the dep, when `meta` holds an [`MetaKind::Opaque`] entry: a
+/// hashout whose group and type are unknown cannot be keyed by group, and one
+/// reaching a key is a bug, not data.
+pub(crate) fn keyed_entries<'a>(
+    input: &'a Input,
+    meta: &'a [ArtifactMeta],
+) -> anyhow::Result<impl Iterator<Item = &'a ArtifactMeta> + Clone + 'a> {
+    if let Some(m) = meta.iter().find(|m| m.kind == MetaKind::Opaque) {
+        anyhow::bail!(
+            "dep {}: artifact {} carries no output group or type, so no key can \
+             select it; this is a heph bug, please report it",
+            input.r#ref.r#ref,
+            m.hashout,
+        );
+    }
+    Ok(meta.iter().filter(move |m| match m.kind {
+        MetaKind::Support => true,
+        MetaKind::Output => selects(&input.r#ref, &m.group),
+        // Refused above.
+        MetaKind::Opaque => false,
+    }))
+}
+
+/// Buffers [`write_record`] reuses from one record to the next.
+#[derive(Default)]
+struct RecordScratch<'a> {
+    filters: Vec<&'a str>,
+    entries: Vec<&'a ArtifactMeta>,
+}
+
+/// Append `input`'s key record to `buf` (K2, D4): its mode, its selected
+/// group (or none), its sorted filters, and its [`keyed_entries`] sorted by
+/// `(hashout, group, kind)`. Every variable-length field is behind its u64-LE
+/// length, every list behind its u64-LE count, so no two records encode the
+/// same, and a record ends where its own bytes say.
+fn write_record<'a>(
+    buf: &mut Vec<u8>,
+    scratch: &mut RecordScratch<'a>,
+    input: &'a Input,
+    meta: &'a [ArtifactMeta],
+) -> anyhow::Result<()> {
+    let r = &input.r#ref;
+    buf.push(match input.mode {
+        InputMode::Standard => MODE_STANDARD,
+        InputMode::Link => MODE_LINK,
+        InputMode::Tool => MODE_TOOL,
+    });
+    match &r.output {
+        Some(group) => {
+            buf.push(1);
+            put_bytes(buf, group.as_bytes());
+        }
+        None => buf.push(0),
+    }
+
+    scratch.filters.clear();
+    scratch.filters.extend(r.filters.iter().map(String::as_str));
+    scratch.filters.sort_unstable();
+    put_len(buf, scratch.filters.len());
+    for filter in &scratch.filters {
+        put_bytes(buf, filter.as_bytes());
+    }
+
+    scratch.entries.clear();
+    scratch.entries.extend(keyed_entries(input, meta)?);
+    scratch.entries.sort_unstable_by(|a, b| {
+        (a.hashout.as_str(), a.group.as_str(), a.kind).cmp(&(
+            b.hashout.as_str(),
+            b.group.as_str(),
+            b.kind,
+        ))
+    });
+    put_len(buf, scratch.entries.len());
+    for m in &scratch.entries {
+        buf.push(match m.kind {
+            MetaKind::Output => KIND_OUTPUT,
+            MetaKind::Support => KIND_SUPPORT,
+            MetaKind::Opaque => {
+                anyhow::bail!("dep {}: an opaque artifact reached its key", r.r#ref)
+            }
+        });
+        put_bytes(buf, m.group.as_bytes());
+        put_bytes(buf, m.hashout.as_bytes());
+    }
+    Ok(())
+}
+
+fn put_len(buf: &mut Vec<u8>, len: usize) {
+    buf.extend_from_slice(&(len as u64).to_le_bytes());
+}
+
+fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    put_len(buf, bytes.len());
+    buf.extend_from_slice(bytes);
+}
+
+fn write_len_prefixed(h: &mut impl Hasher, bytes: &[u8]) {
+    h.write(&(bytes.len() as u64).to_le_bytes());
+    h.write(bytes);
+}
+
+/// The `HEPH_DEBUG_HASH` note of `input`'s record: which dep, how it was
+/// selected, and each keyed entry's kind, group and hashout.
+fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
+    let mode = match input.mode {
+        InputMode::Standard => "dep",
+        InputMode::Link => "link",
+        InputMode::Tool => "tool",
+    };
+    let mut line = format!("{mode} {}:", input.r#ref);
+    if let Ok(entries) = keyed_entries(input, meta) {
+        for m in entries {
+            let kind = match m.kind {
+                MetaKind::Output => "output",
+                MetaKind::Support => "support",
+                MetaKind::Opaque => "opaque",
+            };
+            line.push_str(&format!(" {kind}|{} {}", m.group, m.hashout));
+        }
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,27 +407,65 @@ mod tests {
         }
     }
 
+    /// A dep whose every artifact is an output of the group `out`.
     fn dep(hashouts: &[&str]) -> EResult {
+        res(hashouts.iter().map(|h| out(h, "out")))
+    }
+
+    fn res(metas: impl IntoIterator<Item = ArtifactMeta>) -> EResult {
         EResult {
-            artifacts_meta: hashouts
-                .iter()
-                .map(|h| ArtifactMeta {
-                    hashout: (*h).to_string(),
-                })
-                .collect(),
+            artifacts_meta: metas.into_iter().collect(),
             ..Default::default()
         }
+    }
+
+    fn out(hashout: &str, group: &str) -> ArtifactMeta {
+        ArtifactMeta::output(hashout, group)
+    }
+
+    fn sup(hashout: &str, group: &str) -> ArtifactMeta {
+        ArtifactMeta::support(hashout, group)
     }
 
     fn dep_addr(name: &str) -> Addr {
         Addr::new(PkgBuf::from("dep"), name.to_string(), BTreeMap::new())
     }
 
-    /// The hashin of `def` whose hashed deps resolved to `deps`, each under the
-    /// addr `//dep:<index>`.
+    /// A hashed `dep`-mode input on `r`, e.g. `//dep:a|x[f]`.
+    fn input(r: &str) -> Input {
+        input_mode(r, InputMode::Standard)
+    }
+
+    fn input_mode(r: &str, mode: InputMode) -> Input {
+        Input::standard(
+            TargetAddr::parse(r, &PkgBuf::from("")).expect("target addr"),
+            mode,
+            "dep0".to_owned(),
+            BTreeMap::new(),
+        )
+    }
+
+    /// The hashin of `def` whose hashed inputs and their results are `deps`.
+    fn key_of(engine: &Engine, def: &ExtendedTargetDef, deps: &[(Input, EResult)]) -> String {
+        engine
+            .hashin(def, deps.iter().map(|(i, r)| (i, r)))
+            .expect("hashin")
+    }
+
+    /// The hashin of a `bash` target over `deps`.
+    fn key(engine: &Engine, deps: &[(Input, EResult)]) -> String {
+        key_of(engine, &ext_def("bash", vec![1, 2, 3]), deps)
+    }
+
+    /// The hashin of `def` whose hashed deps resolved to `deps`, each an
+    /// unselected input on `//dep:<index>`.
     fn hashin_of(engine: &Engine, def: &ExtendedTargetDef, deps: &[EResult]) -> String {
-        let addrs: Vec<Addr> = (0..deps.len()).map(|i| dep_addr(&i.to_string())).collect();
-        engine.hashin(def, addrs.iter().zip(deps)).expect("hashin")
+        let deps: Vec<(Input, EResult)> = deps
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (input(&format!("//dep:{i}")), r.clone()))
+            .collect();
+        key_of(engine, def, &deps)
     }
 
     /// The hashin of a `bash` target whose hashed deps resolved to `deps`.
@@ -266,12 +473,11 @@ mod tests {
         hashin_of(engine, &ext_def("bash", vec![1, 2, 3]), deps)
     }
 
-    /// Golden freeze of the cache-key digest. The hashin folds driver name, the
-    /// target-def hash, and the sorted input hashouts. T1.2 switched the
-    /// caller from cloning + `itertools::sorted()` owned `String`s to borrowing +
-    /// `sort_unstable()` on `&str`; both must hash byte-identically. A change to
-    /// this constant means the cache key drifted — every cached artifact across
-    /// versions would silently invalidate, so this value must not change casually.
+    /// Golden freeze of the cache-key digest (format `k2`). The hashin folds
+    /// the format tag, the driver name, the target-def hash, and one record per
+    /// hashed input. A change to this constant means the cache key drifted —
+    /// every cached artifact across versions would silently invalidate, so
+    /// this value must not change casually. Re-pinned once, for `k2` (K6).
     #[test]
     fn hashin_is_stable_and_keyed_on_driver_and_inputs() {
         let (engine, _dir) = test_engine();
@@ -279,10 +485,7 @@ mod tests {
         let deps = [dep(&["ccc", "aaa"]), dep(&["bbb"])];
 
         let h = hashin_of(&engine, &def, &deps);
-        assert_eq!(
-            h, "49fb4d47cf278c4f",
-            "cache-key digest must stay stable across the borrow/sort refactor"
-        );
+        assert_eq!(h, "1bcb9701906e251c", "cache-key digest must stay stable");
 
         // Driver name and input hashouts both fold into the key.
         assert_ne!(
@@ -296,10 +499,13 @@ mod tests {
             "input hashouts are part of the cache key"
         );
         // A dep's addr only names it in the debug trace.
-        let renamed = [dep_addr("other"), dep_addr("names")];
+        let renamed = [
+            (input("//other:names"), deps[0].clone()),
+            (input("//more:names"), deps[1].clone()),
+        ];
         assert_eq!(
             h,
-            engine.hashin(&def, renamed.iter().zip(&deps)).unwrap(),
+            key_of(&engine, &def, &renamed),
             "a dep's addr is not part of the cache key"
         );
     }
@@ -338,24 +544,27 @@ mod tests {
             hashin_of(&engine, &recorded, &deps),
             hashin_of(&engine, &bare, &deps)
         );
-        assert_eq!(hashin_of(&engine, &recorded, &deps), "49fb4d47cf278c4f");
+        assert_eq!(hashin_of(&engine, &recorded, &deps), "1bcb9701906e251c");
     }
 
-    /// A target with no hashed dep, and one whose deps have no artifacts, fold
-    /// nothing after the def hash: both key as the hashing has always keyed a
-    /// dep-less target. The constant is the bare fold's (driver, `0`, def hash).
+    /// A target with no hashed dep folds nothing after the preamble. A dep
+    /// with no artifacts still contributes its record (its mode, selection and
+    /// an empty entry list), so it moves the key, and each one more moves it
+    /// again: records are a multiset.
     #[test]
-    fn hashin_of_deps_with_no_artifacts_is_that_of_no_deps() {
+    fn hashin_of_deps_with_no_artifacts_keeps_their_records() {
         let (engine, _dir) = test_engine();
         let none = hashin_over(&engine, &[]);
-        assert_eq!(none, "55336fc88812b4d8", "a no-dep key must not move");
-        assert_eq!(hashin_over(&engine, &[dep(&[])]), none);
-        assert_eq!(hashin_over(&engine, &[dep(&[]), dep(&[])]), none);
+        assert_eq!(none, "a7f2fbbf65cf4977", "a no-dep key must not move");
+        let one = hashin_over(&engine, &[dep(&[])]);
+        assert_ne!(one, none);
+        assert_ne!(hashin_over(&engine, &[dep(&[]), dep(&[])]), one);
     }
 
     /// A dep with many artifacts (a big glob, an unpacked tree) keys the same
-    /// whatever order it lists them in, and however they split across deps.
-    /// The constant is the bare fold of `h00000`..`h01499`, sorted.
+    /// whatever order it lists them in. Split across two deps, it is two
+    /// records, a different key. The constant is the record of
+    /// `h00000`..`h01499` in the group `out`.
     #[test]
     fn hashin_of_a_many_artifact_dep_ignores_their_order() {
         let (engine, _dir) = test_engine();
@@ -363,10 +572,7 @@ mod tests {
         let refs: Vec<&str> = hashouts.iter().map(String::as_str).collect();
 
         let forward = hashin_over(&engine, &[dep(&refs)]);
-        assert_eq!(
-            forward, "322f06133ba59372",
-            "a many-artifact key must not move"
-        );
+        assert_eq!(forward, "6cb2dc2ed3003edc", "a many-artifact key must not move");
 
         let mut reversed = refs.clone();
         reversed.reverse();
@@ -378,6 +584,290 @@ mod tests {
             .collect();
         assert_eq!(forward, hashin_over(&engine, &[dep(&shuffled)]));
         let (a, b) = refs.split_at(700);
-        assert_eq!(forward, hashin_over(&engine, &[dep(b), dep(a)]));
+        let split = hashin_over(&engine, &[dep(b), dep(a)]);
+        assert_ne!(forward, split, "two inputs are two records");
+        assert_eq!(split, hashin_over(&engine, &[dep(a), dep(b)]));
+    }
+
+    /// The same bytes moving from one group of a dep to another move the keys
+    /// of the consumers of those two groups, and of the consumer of all of
+    /// them (the entries carry their group); a consumer of a third group keeps
+    /// its key.
+    #[test]
+    fn bytes_moving_between_groups_moves_their_consumers() {
+        let (engine, _dir) = test_engine();
+        let before = res([out("h1", "x"), out("h2", "y"), out("h3", "z")]);
+        let after = res([out("h1", "y"), out("h2", "y"), out("h3", "z")]);
+        for (r, moves) in [
+            ("//dep:a|x", true),
+            ("//dep:a|y", true),
+            ("//dep:a", true),
+            ("//dep:a|z", false),
+        ] {
+            let was = key(&engine, &[(input(r), before.clone())]);
+            let now = key(&engine, &[(input(r), after.clone())]);
+            assert_eq!(was != now, moves, "{r}");
+        }
+    }
+
+    /// `:a|x` with `:a|y` keys both groups and nothing else; `:a` with `:a|x`
+    /// keys every group, and `x` twice (each input its own record).
+    #[test]
+    fn same_dep_two_groups_keys_both() {
+        let (engine, _dir) = test_engine();
+        let base = |x: &str, y: &str, z: &str| res([out(x, "x"), out(y, "y"), out(z, "z")]);
+        let both = |r: &EResult| {
+            key(
+                &engine,
+                &[
+                    (input("//dep:a|x"), r.clone()),
+                    (input("//dep:a|y"), r.clone()),
+                ],
+            )
+        };
+        let k = both(&base("x1", "y1", "z1"));
+        assert_ne!(k, both(&base("x2", "y1", "z1")), "x is keyed");
+        assert_ne!(k, both(&base("x1", "y2", "z1")), "y is keyed");
+        assert_eq!(k, both(&base("x1", "y1", "z2")), "z is not");
+        let x_only = key(&engine, &[(input("//dep:a|x"), base("x1", "y1", "z1"))]);
+        assert_ne!(k, x_only);
+
+        let all_and_x = |r: &EResult| {
+            key(
+                &engine,
+                &[(input("//dep:a"), r.clone()), (input("//dep:a|x"), r.clone())],
+            )
+        };
+        let k = all_and_x(&base("x1", "y1", "z1"));
+        assert_ne!(k, all_and_x(&base("x1", "y1", "z2")), "all groups are keyed");
+        assert_ne!(k, all_and_x(&base("x2", "y1", "z1")));
+        assert_ne!(
+            k,
+            key(&engine, &[(input("//dep:a"), base("x1", "y1", "z1"))]),
+            "the `|x` record adds to the `:a` one"
+        );
+    }
+
+    /// Records are a multiset: the same input listed twice keys twice.
+    #[test]
+    fn duplicate_records_move_key() {
+        let (engine, _dir) = test_engine();
+        let a = (input("//dep:a"), dep(&["h"]));
+        assert_ne!(
+            key(&engine, std::slice::from_ref(&a)),
+            key(&engine, &[a.clone(), a.clone()])
+        );
+        assert_ne!(
+            key(&engine, &[a.clone(), a.clone()]),
+            key(&engine, &[a.clone(), a.clone(), a])
+        );
+    }
+
+    /// Every field is length-prefixed, so no two different records, and no
+    /// preamble and record, encode the same.
+    #[test]
+    fn entry_encoding_is_unambiguous() {
+        let (engine, _dir) = test_engine();
+        let one = |r: &str, metas: Vec<ArtifactMeta>| key(&engine, &[(input(r), res(metas))]);
+
+        // Group and hashout cannot run into each other.
+        assert_ne!(
+            one("//dep:a", vec![out("bc", "a")]),
+            one("//dep:a", vec![out("c", "ab")])
+        );
+        // Two hashouts are not their concatenation.
+        assert_ne!(
+            one("//dep:a", vec![out("a", "g"), out("b", "g")]),
+            one("//dep:a", vec![out("ab", "g")])
+        );
+        // The kind is bound: the same bytes as output and as support differ.
+        assert_ne!(
+            one("//dep:a", vec![out("h", "g")]),
+            one("//dep:a", vec![sup("h", "g")])
+        );
+        // Filters are bound one by one.
+        assert_ne!(
+            one("//dep:a[x,y]", vec![out("h", "g")]),
+            one("//dep:a[xy]", vec![out("h", "g")])
+        );
+        // The empty group is a selection, distinct from none.
+        let empty_group = Input::standard(
+            TargetAddr {
+                r#ref: dep_addr("a"),
+                output: Some(String::new()),
+                filters: vec![],
+            },
+            InputMode::Standard,
+            "dep0".to_owned(),
+            BTreeMap::new(),
+        );
+        let entries = res([out("h", "")]);
+        assert_ne!(
+            key(&engine, &[(empty_group, entries.clone())]),
+            key(&engine, &[(input("//dep:a"), entries)])
+        );
+        // Non-ASCII group names are compared by their bytes: a precomposed
+        // and a decomposed `é` are two groups.
+        assert_ne!(
+            one("//dep:a|\u{e9}", vec![out("h", "\u{e9}")]),
+            one("//dep:a|e\u{301}", vec![out("h", "e\u{301}")])
+        );
+        // A long name is written whole: one byte shorter is another key.
+        let long = "g".repeat(70_000);
+        let shorter = "g".repeat(69_999);
+        assert_ne!(
+            one(&format!("//dep:a|{long}"), vec![out("h", &long)]),
+            one(&format!("//dep:a|{shorter}"), vec![out("h", &shorter)])
+        );
+
+        // The preamble cannot run into the first record: a raw def hash whose
+        // tail is a record's bytes, with no input, is not the shorter def hash
+        // with that record.
+        let dep_in = input("//dep:a");
+        let dep_res = dep(&["h"]);
+        let mut record = Vec::new();
+        write_record(
+            &mut record,
+            &mut RecordScratch::default(),
+            &dep_in,
+            &dep_res.artifacts_meta,
+        )
+        .expect("record");
+        let mut longer_hash = vec![1, 2, 3];
+        longer_hash.extend_from_slice(&record);
+        assert_ne!(
+            key_of(&engine, &ext_def("bash", longer_hash), &[]),
+            key_of(&engine, &ext_def("bash", vec![1, 2, 3]), &[(dep_in, dep_res)])
+        );
+        // Nor can the driver name run into the def hash.
+        assert_ne!(
+            key_of(&engine, &ext_def("bash", vec![1, 2, 3]), &[]),
+            key_of(&engine, &ext_def("bas", [b"h".as_slice(), &[1, 2, 3]].concat()), &[])
+        );
+    }
+
+    /// The k1 key, written as heph wrote it before `k2`: the driver name, `0`,
+    /// the def hash, then every hashout sorted and written raw.
+    fn k1_key(def: &ExtendedTargetDef, deps: &[EResult]) -> String {
+        let mut h = Xxh3Default::new();
+        let mut hashouts: Vec<&str> = deps
+            .iter()
+            .flat_map(|d| d.artifacts_meta.iter().map(|m| m.hashout.as_str()))
+            .collect();
+        hashouts.sort_unstable();
+        h.write(def.driver.as_bytes());
+        h.write(&[0]);
+        h.write(&def.target_def.hash);
+        for hashout in hashouts {
+            h.write(hashout.as_bytes());
+        }
+        format!("{:x}", h.finish())
+    }
+
+    /// Every key moves once (K6): no k2 key equals the k1 key of the same
+    /// target, so an old and a new heph never share a revision.
+    #[test]
+    fn k2_key_differs_from_k1() {
+        let (engine, _dir) = test_engine();
+        let def = ext_def("bash", vec![1, 2, 3]);
+        for deps in [
+            vec![],
+            vec![dep(&["aaa"])],
+            vec![dep(&["ccc", "aaa"]), dep(&["bbb"])],
+        ] {
+            let k1 = k1_key(&def, &deps);
+            assert_ne!(hashin_of(&engine, &def, &deps), k1);
+        }
+        // The k1 writer above is faithful: it reproduces the last k1 golden.
+        assert_eq!(
+            k1_key(&def, &[dep(&["ccc", "aaa"]), dep(&["bbb"])]),
+            "49fb4d47cf278c4f"
+        );
+    }
+
+    /// An `Opaque` entry (a hashout with no group or type) never reaches a
+    /// key: keying it fails, naming the dep, in release as in debug.
+    #[test]
+    fn opaque_meta_never_keys() {
+        let (engine, _dir) = test_engine();
+        let opaque = res([out("h1", "x"), ArtifactMeta::opaque("h2")]);
+        let i = input("//dep:a|x");
+        let err = keyed_entries(&i, &opaque.artifacts_meta)
+            .map(|_| ())
+            .expect_err("an opaque entry is refused");
+        assert!(err.to_string().contains("//dep:a"), "{err:#}");
+        let err = engine
+            .hashin(&ext_def("bash", vec![1]), [(&i, &opaque)])
+            .expect_err("an opaque entry fails the key");
+        assert!(format!("{err:#}").contains("//dep:a"), "{err:#}");
+    }
+
+    /// A record binds its input's mode, so a dep moving between `deps` and
+    /// `tools` moves the key; it binds no position, so reordering the inputs
+    /// does not.
+    #[test]
+    fn input_mode_bound_order_free() {
+        let (engine, _dir) = test_engine();
+        let r = dep(&["h"]);
+        let as_dep = key(&engine, &[(input("//dep:a"), r.clone())]);
+        let as_tool = key(
+            &engine,
+            &[(input_mode("//dep:a", InputMode::Tool), r.clone())],
+        );
+        let as_link = key(
+            &engine,
+            &[(input_mode("//dep:a", InputMode::Link), r.clone())],
+        );
+        assert_ne!(as_dep, as_tool);
+        assert_ne!(as_dep, as_link);
+        assert_ne!(as_tool, as_link);
+
+        let a = (input("//dep:a|x"), res([out("1", "x")]));
+        let b = (input_mode("//dep:b", InputMode::Tool), dep(&["2"]));
+        let c = (input("//dep:c[f]"), dep(&["3"]));
+        assert_eq!(
+            key(&engine, &[a.clone(), b.clone(), c.clone()]),
+            key(&engine, &[c, a, b])
+        );
+    }
+
+    /// A selected group that is declared but produced nothing keys its record
+    /// alone: stable whatever the dep's other groups hold.
+    #[test]
+    fn empty_selected_group_stable_key() {
+        let (engine, _dir) = test_engine();
+        let k = key(&engine, &[(input("//dep:a|x"), res([out("y1", "y")]))]);
+        assert_eq!(
+            k,
+            key(&engine, &[(input("//dep:a|x"), res([out("y2", "y")]))])
+        );
+        assert_eq!(k, key(&engine, &[(input("//dep:a|x"), res([]))]));
+        assert_ne!(k, key(&engine, &[]), "the record itself is keyed");
+    }
+
+    /// A selected dep whose group is empty keeps its record, support files
+    /// included: they are staged whenever a group is selected, so they key.
+    #[test]
+    fn empty_selected_member_keeps_record() {
+        let (engine, _dir) = test_engine();
+        let i = input("//dep:a|x");
+        let with_support = |s: &str| key(&engine, &[(i.clone(), res([sup(s, "y")]))]);
+        assert_ne!(with_support("s1"), with_support("s2"));
+        assert_ne!(with_support("s1"), key(&engine, &[(i.clone(), res([]))]));
+        let metas = [sup("s1", "y"), out("o1", "y")];
+        let keyed: Vec<&str> = keyed_entries(&i, &metas)
+            .expect("keyed")
+            .map(|m| m.hashout.as_str())
+            .collect();
+        assert_eq!(keyed, ["s1"], "support always keyed, the unselected output not");
+    }
+
+    #[test]
+    fn selects_names_one_group_or_all() {
+        let any = TargetAddr::parse("//dep:a", &PkgBuf::from("")).expect("addr");
+        let x = TargetAddr::parse("//dep:a|x", &PkgBuf::from("")).expect("addr");
+        assert!(selects(&any, "x") && selects(&any, ""));
+        assert!(selects(&x, "x"));
+        assert!(!selects(&x, "xx") && !selects(&x, ""));
     }
 }

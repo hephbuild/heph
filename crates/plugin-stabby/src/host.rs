@@ -1370,7 +1370,7 @@ mod tests {
                     self.answer(Arc::new(EResult {
                         artifacts: vec![Arc::new(PathContent("/cache/out".into()))],
                         support_artifacts: Vec::new(),
-                        artifacts_meta: Vec::new(),
+                        artifacts_meta: Default::default(),
                     }))
                 })
             }

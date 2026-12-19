@@ -84,6 +84,29 @@ impl ManifestArtifactType {
             Self::Log => false,
         }
     }
+
+    /// The meta a dependent's key sees for an artifact of this type in
+    /// `group`: `None` for a type that reaches no dependent
+    /// ([`reaches_dependents`](Self::reaches_dependents)).
+    pub(crate) fn meta(&self, hashout: String, group: String) -> Option<ArtifactMeta> {
+        match self {
+            Self::Output => Some(ArtifactMeta::output(hashout, group)),
+            Self::SupportFile => Some(ArtifactMeta::support(hashout, group)),
+            Self::Log => None,
+        }
+    }
+}
+
+impl Manifest {
+    /// The metas of every Output and SupportFile of this revision, whatever a
+    /// caller selected: the revision's contribution to its dependents' keys.
+    /// Built once per revision, then shared by every caller.
+    pub(crate) fn artifacts_meta(&self) -> Arc<[ArtifactMeta]> {
+        self.artifacts
+            .iter()
+            .filter_map(|a| a.r#type.meta(a.hashout.clone(), a.group.clone()))
+            .collect()
+    }
 }
 
 impl From<&outputartifact::Type> for ManifestArtifactType {
@@ -1673,14 +1696,11 @@ impl Engine {
     /// [`read_manifest`](Self::read_manifest) lets a confirmed hit reuse the parsed
     /// manifest instead of re-reading + re-deserializing it for each caller.
     ///
-    /// The two returned sets are deliberately not symmetric:
-    ///
-    /// - the **artifacts** are only the needed ones — what this caller reads;
-    /// - the **metas** are *every* Output and SupportFile of the revision,
-    ///   regardless of what was requested.
-    ///
-    /// The meta set is the target's contribution to its dependents' `hashin`, so
-    /// it must depend on the revision alone. Were it narrowed to the requested
+    /// The artifacts are only the needed ones — what this caller reads. The
+    /// metas, which are *every* Output and SupportFile of the revision, are
+    /// not built here but once per revision by [`Manifest::artifacts_meta`]:
+    /// they are the target's contribution to its dependents' `hashin`, so they
+    /// must depend on the revision alone. Were they narrowed to the requested
     /// groups, what a caller asked for would leak into the cache key — two
     /// dependents of the same revision would compute different keys, and the
     /// hit/miss decision would become an input to itself.
@@ -1695,13 +1715,12 @@ impl Engine {
         manifest: &Manifest,
         outputs: &[String],
         residency: BlobResidency,
-    ) -> anyhow::Result<Option<(Vec<CacheArtifact>, Vec<ArtifactMeta>)>> {
+    ) -> anyhow::Result<Option<Vec<CacheArtifact>>> {
         let local_cache = &self.local_cache;
         // Stays on the calling worker for the same reason as `missing_local_blobs`:
         // point lookups and struct building over a manifest already in memory, with
         // `exists_local` keeping the probe non-blocking.
         let mut results: Vec<CacheArtifact> = Vec::with_capacity(manifest.artifacts.len());
-        let mut result_meta: Vec<ArtifactMeta> = Vec::with_capacity(manifest.artifacts.len());
         let support_needed = support_files_needed(manifest, outputs);
 
         for artifact in &manifest.artifacts {
@@ -1713,13 +1732,9 @@ impl Engine {
                 continue;
             }
 
-            result_meta.push(ArtifactMeta {
-                hashout: artifact.hashout.clone(),
-            });
-
-            // Past the meta, only what this caller actually reads is probed and
-            // handed back — Outputs gated on the requested groups, SupportFiles
-            // gated on there being a requested group at all.
+            // Only what this caller actually reads is probed and handed back —
+            // Outputs gated on the requested groups, SupportFiles gated on
+            // there being a requested group at all.
             if !artifact_is_needed(artifact, outputs, support_needed) {
                 continue;
             }
@@ -1743,33 +1758,37 @@ impl Engine {
             ));
         }
 
-        Ok(Some((results, result_meta)))
+        Ok(Some(results))
     }
 
+    /// This caller's artifacts of the revision `hashin`, read from its
+    /// manifest, and the revision's metas ([`Manifest::artifacts_meta`]).
     pub async fn artifacts_from_local_cache(
         &self,
         ctoken: &dyn Cancellable,
         def: &LinkedTargetDef,
         hashin: &str,
         outputs: Vec<String>,
-    ) -> anyhow::Result<Option<(Vec<CacheArtifact>, Vec<ArtifactMeta>)>> {
+    ) -> anyhow::Result<Option<(Vec<CacheArtifact>, Arc<[ArtifactMeta]>)>> {
         let Some(manifest) = self
             .read_manifest_blocking(ctoken, &def.target.addr, hashin)
             .await?
         else {
             return Ok(None);
         };
-        self.artifacts_from_manifest(
-            ctoken,
-            &def.target.addr,
-            hashin,
-            &manifest,
-            &outputs,
-            // Nothing has established residency for this manifest: it may name
-            // blobs a GC has since reclaimed.
-            BlobResidency::Unknown,
-        )
-        .await
+        let artifacts = self
+            .artifacts_from_manifest(
+                ctoken,
+                &def.target.addr,
+                hashin,
+                &manifest,
+                &outputs,
+                // Nothing has established residency for this manifest: it may
+                // name blobs a GC has since reclaimed.
+                BlobResidency::Unknown,
+            )
+            .await?;
+        Ok(artifacts.map(|artifacts| (artifacts, manifest.artifacts_meta())))
     }
 }
 
@@ -1960,7 +1979,7 @@ mod tests {
             "an unprobed manifest whose blob is gone must degrade to a miss"
         );
 
-        let (arts, meta) = engine
+        let arts = engine
             .artifacts_from_manifest(
                 &ctoken,
                 &addr,
@@ -1973,7 +1992,7 @@ mod tests {
             .expect("read")
             .expect("established residency must serve without probing");
         assert_eq!(arts.len(), 1, "the artifact set is still built in full");
-        assert_eq!(meta.len(), 1);
+        assert_eq!(manifest.artifacts_meta().len(), 1);
     }
 
     /// Every blob of a pushed revision is gzipped into its own temp file first.
