@@ -19,9 +19,7 @@ pub struct Args {
     /// Target address (e.g. //pkg:name)
     #[arg(add = ArgValueCompleter::new(complete_target_addr))]
     pub addr: String,
-    /// Also list what each hashed input contributes to the key: the dep, the
-    /// group it came through, its selection and filters, each output and
-    /// support entry keyed and each output group left out, with the reason.
+    /// Also list each hashed input's key record: what it keys, what it skips, and why.
     #[arg(long)]
     pub inputs: bool,
     #[command(flatten)]
