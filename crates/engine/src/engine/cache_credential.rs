@@ -2188,6 +2188,7 @@ mod tests {
                 acquired_at: SystemTime::now(),
                 key: key.into(),
                 from_disk: false,
+                kept: None,
             }
         }
 

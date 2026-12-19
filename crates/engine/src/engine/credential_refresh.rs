@@ -268,8 +268,7 @@ pub enum Memory {
     /// floor plus the jitter.
     Busy,
     /// The last attempt failed in a way the cell does not remember: a write
-    /// of the run's files, or a nested refresh past `R_MAX`. Retried once
-    /// the floor has passed.
+    /// of the run's files. Retried once the floor has passed.
     Retry,
     /// A failed refresh is remembered on the cell (R-I7): only a moved stamp of
     /// the credential's own store entry re-arms it, checked every floor.
@@ -827,7 +826,7 @@ fn fail_reason(r: FailReason) -> RefreshFailReason {
     match r {
         FailReason::SourceExit { code } => RefreshFailReason::SourceExit { code },
         FailReason::LoginRequired { command } => RefreshFailReason::LoginRequired { command },
-        FailReason::TimedOut | FailReason::RefreshTimedOut => RefreshFailReason::TimedOut,
+        FailReason::TimedOut => RefreshFailReason::TimedOut,
         FailReason::StoreStampUnchanged => RefreshFailReason::StoreStampUnchanged,
         FailReason::Cancelled => RefreshFailReason::Cancelled,
         FailReason::RenderFailed => RefreshFailReason::RenderFailed,
@@ -840,8 +839,9 @@ fn fail_reason(r: FailReason) -> RefreshFailReason {
 fn cannot_reason(c: CannotRefresh) -> CannotRefreshReason {
     match c {
         CannotRefresh::TargetSource => CannotRefreshReason::TargetSource,
-        CannotRefresh::NoSandbox => CannotRefreshReason::NoSandbox,
+        CannotRefresh::NoKeptSandbox => CannotRefreshReason::NoSandbox,
         CannotRefresh::NoSource => CannotRefreshReason::NoSource,
+        CannotRefresh::NotHeld => CannotRefreshReason::NotHeld,
     }
 }
 
@@ -1080,10 +1080,10 @@ fn record(
                 // Never remembered (D30); the new material was held, and
                 // only a presenter failed: retried at its own point.
                 FailReason::Cancelled | FailReason::RenderFailed => Memory::None,
-                // The new material was held and its files failed to write,
-                // or a nested refresh ran past its bound: not the source's
-                // answer, so not remembered, and retried after the floor.
-                FailReason::WriteFailed | FailReason::RefreshTimedOut => Memory::Retry,
+                // The new material was held and its files failed to write:
+                // not the source's answer, so not remembered, and retried
+                // after the floor.
+                FailReason::WriteFailed => Memory::Retry,
                 FailReason::SourceExit { .. }
                 | FailReason::LoginRequired { .. }
                 | FailReason::TimedOut

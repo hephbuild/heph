@@ -404,18 +404,15 @@ async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Resu
     let run = HelperRun::start().await?;
     let (key, _, exp) = run.after_timer_refresh().await?;
     // What the run holds: the timer's material, under its key.
-    let held = Acquired {
-        material: hplugin::credential::Material {
+    let held = Acquired::outside_fetch(
+        hplugin::credential::Material {
             fields: [("token".to_string(), "t2".to_string())].into(),
             expires_at: Some(exp),
             ..Default::default()
         },
-        source: "exec".to_string(),
-        source_index: 0,
-        acquired_at: UNIX_EPOCH,
+        "exec",
         key,
-        from_disk: false,
-    };
+    );
     let ahead = run
         .ws
         .engine

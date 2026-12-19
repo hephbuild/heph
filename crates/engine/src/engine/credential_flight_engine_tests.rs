@@ -34,8 +34,7 @@ const SECRET: &str = "refreshed-secret-0123456789";
 fn fake_material() -> Material {
     Material {
         fields: [("token".to_owned(), "v".to_owned())].into(),
-        files: Default::default(),
-        expires_at: None,
+        ..Material::default()
     }
 }
 
@@ -52,7 +51,11 @@ impl CredentialSource for Fake {
     fn name(&self) -> &str {
         "exec"
     }
-    fn yields(&self, _config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        _config: &serde_json::Value,
+        _kinds: &[hplugin::credential::source::MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         Ok(Yield::Deferred)
     }
     async fn probe(
@@ -639,7 +642,11 @@ impl CredentialSource for AsksThenFails {
     fn name(&self) -> &str {
         "exec"
     }
-    fn yields(&self, _config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        _config: &serde_json::Value,
+        _kinds: &[hplugin::credential::source::MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         Ok(Yield::Deferred)
     }
     async fn probe(
@@ -657,18 +664,37 @@ impl CredentialSource for AsksThenFails {
         if self.runs.fetch_add(1, Ordering::SeqCst) > 0 {
             return Ok(SourceAcquired::Material(fake_material()));
         }
-        // What the helper socket calls for the command's refresh request.
-        let host = EngineHelperHost {
-            engine: self.engine.clone(),
-            owner: HelperOwner::Flight(Arc::clone(&self.answers)),
+        // What the helper socket does for the command's request: the
+        // flight's slot holds the nested credential's LiveCredential, its
+        // material lapsed, and records the answer on the flight.
+        let engine = self.engine.upgrade().context("the engine is gone")?;
+        let lapsed = Acquired {
+            material: Material {
+                expires_at: Some(1),
+                ..fake_material()
+            },
+            source: "exec".to_owned(),
+            source_index: self.nested.index,
+            acquired_at: SystemTime::UNIX_EPOCH,
+            key: self.nested.key.clone(),
+            from_disk: false,
+            kept: self.nested.kept.clone(),
         };
-        let refresh = crate::engine::credential_socket::HelperHost::refresh(
-            &host,
+        let live = crate::engine::live_credential::LiveCredential::new(
+            &engine,
             &self.nested.addr,
-            self.nested.index,
+            &self.nested.def,
+            lapsed,
             &self.nested.under,
-            self.nested.kept.clone(),
+            crate::engine::credential_refresh::Clock::new(engine.wall_clock.clone()),
+            crate::engine::live_credential::LiveRun::detached(),
         );
+        let ask = self.answers.begin(self.nested.addr.clone());
+        let refresh = async move {
+            let material = live.current().await;
+            ask.answer(&material);
+            material
+        };
         if self.until_answered {
             anyhow::ensure!(refresh.await.is_err(), "the nested refresh answered");
             anyhow::bail!("the source's command exited 1");
@@ -792,7 +818,11 @@ impl CredentialSource for Pick {
     fn name(&self) -> &str {
         "exec"
     }
-    fn yields(&self, _config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        _config: &serde_json::Value,
+        _kinds: &[hplugin::credential::source::MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         Ok(Yield::Deferred)
     }
     async fn probe(
