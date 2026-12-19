@@ -155,17 +155,44 @@ fn run_command_goes_through_execrunner() {
     );
 
     // The engine's `SourceContext::run_command` runs the command it is asked
-    // for through the seam, with the source's runner.
+    // for through the seam, with the source's runner: the command flight's
+    // context hands it to `run_flight_command`, which calls the seam. (The
+    // probe's context refuses to run a command at all.)
     let engine = std::fs::read_to_string(root.join("crates/engine/src/engine/credential.rs"))
         .expect("read the engine's credential module");
-    let body = engine
-        .split_once("async fn run_acquire_command(")
+    // The body of the item that starts at `marker`, up to the closing brace
+    // at `indent`.
+    let body_of = |marker: &str, indent: &str| -> Option<String> {
+        let (_, rest) = engine.split_once(marker)?;
+        let end = format!("\n{indent}}}\n");
+        Some(
+            rest.split_once(end.as_str())
+                .map_or(rest, |(b, _)| b)
+                .to_owned(),
+        )
+    };
+    let ctx = body_of("impl SourceContext for FlightSourceCtx", "").expect(
+        "crates/engine/src/engine/credential.rs has no `impl SourceContext for \
+         FlightSourceCtx`: the context a source runs its command in was renamed or \
+         moved; point this gate at its successor",
+    );
+    let run_command = ctx
+        .split_once("async fn run_command(")
         .map(|(_, rest)| rest.split_once("\n    }\n").map_or(rest, |(b, _)| b))
-        .expect("the engine's run_acquire_command");
+        .expect("FlightSourceCtx implements `run_command`");
+    assert!(
+        run_command.contains("run_flight_command("),
+        "FlightSourceCtx::run_command no longer calls `run_flight_command`; point \
+         this gate at the function that now carries the command to hexecrunner"
+    );
+    let body = body_of("async fn run_flight_command(", "    ").expect(
+        "the engine's `run_flight_command` was renamed or moved; point this gate \
+         at the function behind FlightSourceCtx::run_command",
+    );
     assert!(
         body.contains("hexecrunner::output(") && body.contains("RunnerRef::"),
-        "run_acquire_command, behind the sources' `run_command`, no longer goes \
-         through hexecrunner"
+        "run_flight_command, behind the sources' `run_command`, no longer goes \
+         through hexecrunner with the source's runner"
     );
 }
 
