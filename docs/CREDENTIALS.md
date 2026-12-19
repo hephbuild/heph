@@ -1397,6 +1397,14 @@ expanded request), so a credential acquired *through* it keys apart when the
 values change. An `http` or `socket` source that reads no variable keys on its
 declaration, which then is the request, and is persisted like any other.
 
+A **delegation** (a source naming another credential) is keyed on its
+declaration and its delegate's key (`delegate:<key>`), which the delegate is
+acquired first to learn. Material a delegation took from env-derived material
+is env-derived itself: never written to disk, and keyed apart when the
+delegate's values change, so a delegation to an `oidc` token hands the next
+job on a shared runner home its own token. Every stored delegation entry is fetched once more after the
+upgrade, since its key moved.
+
 That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,
 `<home>/auth.key`: 32 random bytes at mode `0600`, created on the first acquire
 that needs it. The key reaches the disk entries of credentials acquired through

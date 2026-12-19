@@ -46,6 +46,7 @@ fn acquired(material: Material, key: &str) -> Acquired {
         key: key.to_string(),
         flight_key: key.to_string(),
         from_disk: false,
+        env_derived: false,
         kept: None,
     }
 }

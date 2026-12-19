@@ -2200,6 +2200,7 @@ mod tests {
                 key: key.into(),
                 flight_key: key.into(),
                 from_disk: false,
+                env_derived: false,
                 kept: None,
             }
         }
@@ -2404,6 +2405,7 @@ mod tests {
             key: "k".into(),
             flight_key: "k".into(),
             from_disk: true,
+            env_derived: false,
             kept: None,
         };
         let client = client_material("http", &lapsed.material).expect("bearer");

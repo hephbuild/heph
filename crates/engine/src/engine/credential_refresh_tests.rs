@@ -91,6 +91,7 @@ fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acqu
         key: key.to_string(),
         flight_key: key.to_string(),
         from_disk: false,
+        env_derived: false,
         kept: None,
     }
 }

@@ -1270,6 +1270,7 @@ async fn fetch(
             // environment, whose flight key is its key.
             flight_key: key.to_string(),
             from_disk: true,
+            env_derived: false,
             // The entry is what the kept resolution writes: a later refresh
             // re-runs that.
             kept: refresher.kept.clone(),

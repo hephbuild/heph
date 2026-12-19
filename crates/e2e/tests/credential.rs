@@ -5908,3 +5908,77 @@ async fn ci_bootstrap_with_oidc_builds_no_tool() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `addr`'s material, acquired by name in a request of its own on `engine`.
+async fn acquire_on(
+    engine: &Arc<heph::engine::Engine>,
+    addr: &str,
+) -> anyhow::Result<heph::engine::credential::Acquired> {
+    let addr = heph::htaddr::parse_addr(addr)?;
+    engine
+        .acquire_credential(
+            &engine.new_state(),
+            &addr,
+            &heph::engine::credential::Chain::root(),
+        )
+        .await
+}
+
+/// `acquired`'s field `name`, or empty.
+fn field_of(acquired: &heph::engine::credential::Acquired, name: &str) -> String {
+    acquired
+        .material
+        .fields
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// D22 through a delegation (board r5 hermeticity 1): material a credential
+/// delegates to, read from the job's environment, keys the delegating
+/// credential under the delegate's digest-folded key and is never written to
+/// disk. The next job on a reused machine (a shared runner home) is handed
+/// its own identity, not the last job's.
+#[tokio::test]
+async fn a_delegation_to_environment_material_follows_the_next_jobs_identity() -> anyhow::Result<()>
+{
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "job", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_R5_DELEGATE"])], ttl = "10m",
+       present = {"env": {"JOB": "${heph_e2e_r5_delegate}"}})
+target(name = "alias", driver = "auth.credential", sources = ["//auth:job"],
+       present = {"env": {"ALIAS": "${heph_e2e_r5_delegate}"}})
+"#,
+    );
+    let first = {
+        let _job = EnvVar::set("HEPH_E2E_R5_DELEGATE", "r5-delegate-job-1");
+        let got = acquire_on(&ws.engine, "//auth:alias").await?;
+        assert_eq!(field_of(&got, "heph_e2e_r5_delegate"), "r5-delegate-job-1");
+        assert!(
+            got.env_derived,
+            "a delegation to env material is env-derived"
+        );
+        got
+    };
+    let _job = EnvVar::set("HEPH_E2E_R5_DELEGATE", "r5-delegate-job-2");
+    let next = ws.reopen()?;
+    let got = acquire_on(&next, "//auth:alias").await?;
+    assert_eq!(
+        field_of(&got, "heph_e2e_r5_delegate"),
+        "r5-delegate-job-2",
+        "the second job is handed its own identity"
+    );
+    assert_ne!(got.key, first.key, "each job's identity keys apart");
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(
+            !body.contains("r5-delegate-job-1") && !body.contains("r5-delegate-job-2"),
+            "a job's material is at rest in {}",
+            f.display()
+        );
+    }
+    Ok(())
+}

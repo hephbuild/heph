@@ -166,6 +166,7 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
                         key: "k".to_string(),
                         flight_key: "k".to_string(),
                         from_disk: false,
+                        env_derived: false,
                         kept: None,
                     },
                 )
