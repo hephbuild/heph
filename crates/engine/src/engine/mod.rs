@@ -67,6 +67,7 @@ pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault_provider;
+mod group_select;
 mod result;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sign_in_fixture;
