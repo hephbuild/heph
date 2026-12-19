@@ -615,7 +615,7 @@ async fn a_source_with_its_own_credentials_refreshes_through_the_bounded_nested_
 /// (2s, under the 20s bound), not `timed_out` at `R_MAX`, and the busy is
 /// not remembered: once the lock is free, the next refresh runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_nested_refresh_is_bounded_by_the_lock_wait_and_timeout() -> anyhow::Result<()> {
+async fn a_nested_refresh_is_bounded_by_its_sources_timeout() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let ran_p = ws.dir.path().join("ran-p");
     let ran_c = ws.dir.path().join("ran-c");
