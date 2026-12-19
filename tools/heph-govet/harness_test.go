@@ -23,9 +23,13 @@ import (
 // unitGoVersion is the GoVersion the fixtures' unitchecker cfgs carry.
 const unitGoVersion = "go1.24"
 
+// noGoVersion as a unit's goVersion writes a cfg with no GoVersion.
+const noGoVersion = "none"
+
 // unit is one package to lint.
 type unit struct {
 	module     string            // the cfg's ModulePath; "" for none
+	goVersion  string            // the cfg's GoVersion; "" is unitGoVersion, noGoVersion none
 	importPath string            // also the package's directory under the workspace
 	files      map[string]string // file name -> source, in the package's directory
 	extra      map[string]string // other files, relative to the workspace (go.mod, ...)
@@ -143,12 +147,16 @@ func writeUnit(t *testing.T, root string, u unit) string {
 	for _, name := range u.nonGo {
 		nonGo = append(nonGo, filepath.Join(pkgDir, name))
 	}
+	goVersion := cmpOr(u.goVersion, unitGoVersion)
+	if goVersion == noGoVersion {
+		goVersion = ""
+	}
 	cfg := unitchecker.Config{
 		ID:          u.importPath,
 		Compiler:    "gc",
 		Dir:         pkgDir,
 		ImportPath:  u.importPath,
-		GoVersion:   unitGoVersion,
+		GoVersion:   goVersion,
 		GoFiles:     goFiles,
 		NonGoFiles:  nonGo,
 		ImportMap:   importMap,
