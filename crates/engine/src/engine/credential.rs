@@ -3662,6 +3662,10 @@ pub type ProducerFlightHook = Arc<
 /// report its own timeout before it stops the source itself (D-W13).
 const SOURCE_BOUND_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// heph's bound on one run of a source that runs no command of its own
+/// (D-W13): the source reports no timeout, so the engine sets one.
+const SOURCE_DEFAULT_BOUND: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Who started a flight: what it publishes to the cell with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
@@ -3917,15 +3921,12 @@ impl CommandFlight {
     }
 }
 
-/// heph's bound on one source run (D-W13): an `exec` source's own `timeout`
-/// plus a grace for it to report its own, or the default.
+/// heph's bound on one source run (D-W13): a command-running source's own
+/// timeout plus a grace for it to report its own, or [`SOURCE_DEFAULT_BOUND`].
 fn source_bound(source: &SourceDecl) -> std::time::Duration {
-    match &source.kind {
-        hbuiltins::plugincredential::source::SourceKind::Exec { timeout, .. } => {
-            timeout.saturating_add(SOURCE_BOUND_GRACE)
-        }
-        _ => hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
-    }
+    source.command_timeout().map_or(SOURCE_DEFAULT_BOUND, |t| {
+        t.saturating_add(SOURCE_BOUND_GRACE)
+    })
 }
 
 /// A source's context inside its command flight: the program lookup and
