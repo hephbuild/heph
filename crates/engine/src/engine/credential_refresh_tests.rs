@@ -89,6 +89,7 @@ fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acqu
         source_index: 0,
         acquired_at: clock.wall() - ago,
         key: key.to_string(),
+        flight_key: key.to_string(),
         from_disk: false,
         kept: None,
     }

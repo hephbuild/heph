@@ -22,42 +22,50 @@ pub use crate::engine::credential::CannotRefresh;
 use crate::engine::credential::{
     AcquireFailed, Acquired, AuthRequiredError, Chain, CommandExit, CommandFailedError,
     CredentialCell, CredentialLockBusy, DeclarationChanged, FilesWritten, Material, RefreshCannot,
-    RenderFailed, Rerun, Resolution, RunFiles, RunRedaction, expires_later, redact_adopted,
+    RefreshWaiter, RenderFailed, Rerun, Resolution, RunFiles, RunRedaction, StoreHit,
+    expires_later, redact_adopted, remembered_failure,
 };
+use crate::engine::credential_flight::SourceTimedOut;
 use crate::engine::credential_refresh::Clock;
 use crate::engine::credential_store::CredentialStore;
 use crate::engine::remote_cache_credential::ClientMaterial;
 use crate::engine::request_state::RequestState;
 use crate::engine::run_log::RunLog;
-use futures::FutureExt as _;
-use futures::future::{BoxFuture, Shared, WeakShared};
+#[cfg(test)]
+use futures::future::BoxFuture;
 use hbuiltins::plugincredential::{CredentialDef, SourceDecl};
 use hmodel::htaddr::Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
-/// At most this many refresh source runs at once in the process, across
-/// credentials (R-I13).
+/// At most this many command flights created by top-level refreshes hold a
+/// permit at once in the process, across credentials (R-I13, D-W10): a
+/// target's refresh (its timer, its helper socket), the remote cache
+/// client's, and a first fetch that found its key's material lapsed
+/// (D-W20). A join adds no run and takes none, nor does a refresh served
+/// inside a flight that holds one (a credential command's nested
+/// credentials), nor a first fetch with nothing lapsed. The cap is never
+/// exceeded: a flight gives its permit back before it waits on another
+/// process's credential lock (D-W11) and never takes one again, so it holds
+/// fewer, never more.
 pub const REFRESH_CLI_MAX: usize = 4;
 
 /// The permits of [`REFRESH_CLI_MAX`]. Never closed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "cred/4 step 2: permit into the flight")
-)]
 static REFRESH_CLI: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REFRESH_CLI_MAX);
 
-/// A permit of [`REFRESH_CLI_MAX`] for one refresh's source command
-/// (R-I13). Taken under the credential lock, once the store was checked
-/// again, so nothing but a running command holds one: not a cell or store
-/// hit, not a wait on the lock (up to `LAPSE_LOCK_WAIT`), not a nested
-/// refresh resolving its declaration and its own credentials. `None` never
-/// happens: the semaphore is never closed.
-#[expect(
-    dead_code,
-    reason = "cred/4 step 2: the permit moves into the command flight"
-)]
+/// A permit of [`REFRESH_CLI_MAX`] for a command flight a top-level refresh
+/// is about to create ([`PermitClass::TopLevel`]). Taken before the flight
+/// exists, while the waiter holds nothing (no flight, no lock, no other
+/// permit), and moved into the flight it creates; a flight that appeared
+/// meanwhile is joined and the permit given back unused. The flight holds
+/// it until its command exits, through any detach, or gives it back when
+/// it finds another process holding the credential lock
+/// (`AwaitingOtherProcess`, D-W11). So nothing waits on a permit while
+/// holding one, and every holder's wait is bounded without one. `None`
+/// never happens: the semaphore is never closed.
+///
+/// [`PermitClass::TopLevel`]: crate::engine::credential::PermitClass::TopLevel
 pub(crate) async fn refresh_cli_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
     REFRESH_CLI.acquire().await.ok()
 }
@@ -108,18 +116,10 @@ pub(crate) struct Refresher {
     /// refresh re-runs and walks nothing. `None`: material built outside a
     /// fetch, which no refresh re-runs.
     pub(crate) kept: Option<Arc<Resolution>>,
-    /// The keys of the chain the first fetch acquired under (no visited
-    /// path, no consumer): a refresh re-runs under them, so it reads and
-    /// writes the store entry and cell the first fetch did. Empty for a
-    /// credential a target or a cache named.
-    // r5: the kept resolution's key already carries the chain keys; the
-    // re-run's cell should follow it (cred/4 step 2).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "cred/4 step 2: chain keys (item 5)")
-    )]
-    pub(crate) chain: Chain,
-    /// Replaces the engine's re-run, after the path and the permit.
+    /// Replaces the engine's re-run, after the path check, in a command
+    /// flight of the holder's cell ([`fake_flight`]).
+    ///
+    /// [`fake_flight`]: crate::engine::credential::fake_flight
     #[cfg(test)]
     pub(crate) fake: Option<FakeRun>,
     /// Replaces the process's permits.
@@ -138,13 +138,13 @@ enum RefreshPath {
 }
 
 impl Refresher {
-    /// `chain` is the chain the first fetch acquired under; only its keys
-    /// are kept.
+    /// A refresh re-runs `kept` into the holder's own cell, the one its
+    /// chain's keys name: no chain is kept here, the kept resolution's key
+    /// carries its keys already.
     pub(crate) fn new(
         engine: &Arc<Engine>,
         def: CredentialDef,
         source_index: usize,
-        chain: &Chain,
         kept: Option<Arc<Resolution>>,
     ) -> Self {
         Self {
@@ -152,7 +152,6 @@ impl Refresher {
             def,
             source_index,
             kept,
-            chain: chain.keys_only(),
             #[cfg(test)]
             fake: None,
             #[cfg(test)]
@@ -160,7 +159,10 @@ impl Refresher {
         }
     }
 
-    /// A refresher whose source run is `fake`, with no engine.
+    /// A refresher whose source run is `fake`, with no engine. The permits
+    /// it runs under are the process's, unless a test sets `permits`: a
+    /// paused-clock test needs its own, since a wait on a permit another
+    /// test's runtime holds lets its clock auto-advance.
     #[cfg(test)]
     pub(crate) fn fake(def: CredentialDef, source_index: usize, fake: FakeRun) -> Self {
         Self {
@@ -168,22 +170,9 @@ impl Refresher {
             def,
             source_index,
             kept: None,
-            chain: Chain::root(),
             fake: Some(fake),
             permits: None,
         }
-    }
-
-    /// The permits a fake source run waits on: the process's, unless a test
-    /// gave this refresher its own. A paused-clock test needs its own: a
-    /// wait on a permit another test's runtime holds lets its clock
-    /// auto-advance.
-    #[cfg(test)]
-    fn permits(&self) -> &tokio::sync::Semaphore {
-        if let Some(own) = &self.permits {
-            return own;
-        }
-        &REFRESH_CLI
     }
 
     fn source(&self) -> Option<&SourceDecl> {
@@ -215,29 +204,34 @@ impl Refresher {
         })
     }
 
-    /// Re-run the source for material expiring at `held`: a store entry
-    /// stands in for the run only when it expires later (R-D5), and the
-    /// source's command runs under a permit of [`REFRESH_CLI_MAX`]
-    /// ([`refresh_cli_permit`]).
-    async fn run(&self, addr: &Addr) -> Fetched {
+    /// Re-run the source into `cell` (the holder's), through the command
+    /// flight on the kept resolution's key, which every holder of the
+    /// credential and a first fetch share (R-I13). `waiter` decides its
+    /// bound and whether a flight it creates takes a permit of
+    /// [`REFRESH_CLI_MAX`] ([`RefreshWaiter`]).
+    async fn run(
+        &self,
+        addr: &Addr,
+        cell: &Arc<CredentialCell>,
+        // The fake's flight key; a real refresh joins the kept resolution's.
+        #[cfg_attr(not(test), expect(unused_variables, reason = "the fake's flight key"))]
+        key: &str,
+        waiter: RefreshWaiter,
+    ) -> Fetched {
         if let Err(cannot) = self.path() {
             return Fetched::Cannot(cannot);
         }
-        self.rerun(addr).await
-    }
-
-    /// [`run`](Self::run)'s re-run of the kept resolution. Every wait in it
-    /// is bounded on its own (the lock waits by `W`, the source by its
-    /// timeout), so the whole is not bounded again.
-    async fn rerun(&self, addr: &Addr) -> Fetched {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
-            // The fake stands in for the command: it runs under the permit
-            // the command would.
-            let Ok(_permit) = self.permits().acquire().await else {
-                return Fetched::Busy;
-            };
-            return Fetched::of(addr, fake().await);
+            let rerun = crate::engine::credential::fake_flight(
+                cell,
+                key,
+                addr,
+                self.permits.clone(),
+                Arc::clone(fake),
+            )
+            .await;
+            return Fetched::of(addr, rerun);
         }
         let Some(engine) = self.engine.upgrade() else {
             // The engine is going away: nothing to remember.
@@ -248,13 +242,13 @@ impl Refresher {
             };
         };
         // Both paths re-run from the kept resolution (refresh mode, D-W18):
-        // a nested source's credentials are refreshed from theirs.
+        // a nested source's credentials are refreshed from theirs. Every
+        // wait in it is bounded on its own (the flight's by `waiter`, the
+        // source by its timeout), so the whole is not bounded again.
         let Some(kept) = &self.kept else {
             return Fetched::Cannot(CannotRefresh::NotHeld);
         };
-        let rerun = engine
-            .rerun_without_engine(addr, kept, engine.lapse_lock_wait())
-            .await;
+        let rerun = engine.rerun_without_engine(addr, cell, kept, waiter).await;
         Fetched::of(addr, rerun)
     }
 }
@@ -299,19 +293,6 @@ pub enum FailReason {
     /// resolve, the material failing its kind check (E2), the store
     /// refusing the write. The message says which.
     Other,
-}
-
-impl FailReason {
-    /// Whether the cell remembers this failure against the entry's stamp
-    /// (D37, R-I7). Not a stop (D30), not a bound on a whole nested
-    /// refresh, which may have waited on another holder, and not a failure
-    /// of the run's own files: none of them is the source's answer.
-    fn remembered(&self) -> bool {
-        !matches!(
-            self,
-            Self::Cancelled | Self::RenderFailed | Self::WriteFailed
-        )
-    }
 }
 
 /// Where adopted material came from (R-D12 `from`). Material another run
@@ -401,12 +382,21 @@ impl Fetched {
             },
         }
     }
+
+    /// Whether the cell remembers this end against the entry's stamp (D37,
+    /// R-I7): only a failure the command flight marked as `addr`'s own
+    /// source failing in a flight a refresh started (I-W6,
+    /// [`remembered_failure`]). Not a stop, a `Busy`, a first fetch's
+    /// failure, a nested answer that was not material, nor a failure of the
+    /// run's own files: none of them is the source's answer.
+    fn remembered(&self, addr: &Addr) -> bool {
+        matches!(self, Self::Failed { error: Some(e), .. } if remembered_failure(e, addr))
+    }
 }
 
 /// Whether `e` is `addr`'s own source failing: its outermost
 /// [`AcquireFailed`] names `addr`. Not a credential the source needed, not
 /// the declaration or the material's kind.
-#[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
 fn source_failed(addr: &Addr, e: &anyhow::Error) -> bool {
     hcore::hmemoizer::find::<AcquireFailed>(e).is_some_and(|a| a.addr == *addr)
 }
@@ -415,6 +405,10 @@ fn source_failed(addr: &Addr, e: &anyhow::Error) -> bool {
 fn fail_reason(addr: &Addr, e: &anyhow::Error) -> FailReason {
     if hplugin::error::is_cancelled(e) {
         return FailReason::Cancelled;
+    }
+    // heph stopped the source at its bound (D-W13).
+    if hcore::hmemoizer::find::<SourceTimedOut>(e).is_some() {
+        return FailReason::TimedOut;
     }
     if let Some(c) = hcore::hmemoizer::find::<CommandFailedError>(e) {
         return match c.exit {
@@ -439,9 +433,10 @@ fn fail_reason(addr: &Addr, e: &anyhow::Error) -> FailReason {
     FailReason::Other
 }
 
-type RefreshFuture = BoxFuture<'static, Fetched>;
-
-/// The refresh state a [`CredentialCell`] shares across runs.
+/// The refresh state a [`CredentialCell`] shares across runs: the refresher
+/// and the failure memory. The refresh in flight is the cell's command
+/// flight ([`CredentialCell::flights`]), one per resolution key, which
+/// every holder, the remote cache client and a first fetch join (R-I13).
 #[derive(Default)]
 pub(crate) struct CellLive {
     state: parking_lot::Mutex<CellLiveState>,
@@ -451,13 +446,6 @@ pub(crate) struct CellLive {
 struct CellLiveState {
     /// The first fetch's choice, kept by the first live holder.
     refresher: Option<Arc<Refresher>>,
-    /// The refresh in flight, per holders' resolution key: holders under
-    /// another key (another source of the chain) share the cell, not its
-    /// refresh, whose material is not theirs (R-I5). Weak: it lives only
-    /// while a run or helper waits on it, and dropping the last waiter
-    /// drops the source's run, which kills its process (R-I1, D25). Almost
-    /// always one entry.
-    inflight: Vec<(String, WeakShared<RefreshFuture>)>,
     /// The last refresh's failure per key, until that key's entry's stamp
     /// moves (R-I7).
     failures: Vec<Failure>,
@@ -470,7 +458,6 @@ struct Failure {
     remembered: Remembered,
     message: String,
     /// The error as it was raised ([`Fetched::Failed`]'s).
-    #[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
     error: Option<Arc<anyhow::Error>>,
     /// The value of `recorded` that counts this failure.
     at: u64,
@@ -483,12 +470,12 @@ struct Failure {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Seen(u64);
 
-/// What [`CellLive::join`] found for a refresh.
+/// What [`join_refresh`] came to.
 enum Joined {
     /// A failure is remembered (R-I7): no source runs.
     Remembered(String),
-    /// The refresh in flight, the caller's own or one it joined.
-    Flight(Shared<RefreshFuture>),
+    /// The refresh's end, the cell's flight's, joined or created.
+    Fetched(Fetched),
 }
 
 impl CellLive {
@@ -564,7 +551,6 @@ impl CellLive {
     /// failure of `addr`'s own source for `key`: what a consumer's first
     /// fetch checks before reading the entry's stamp, so a cell that
     /// remembers none costs no stat.
-    #[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
     pub(crate) fn seen_source_failure(&self, addr: &Addr, key: &str) -> Option<Seen> {
         let st = self.state.lock();
         st.failures
@@ -576,7 +562,6 @@ impl CellLive {
     /// The failure of `addr`'s own source remembered for `key`
     /// ([`remembered_in`](Self::remembered_in)): a consumer's first fetch
     /// takes it as its answer, until the entry's stamp moves (D37).
-    #[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
     pub(crate) fn source_failure(
         &self,
         addr: &Addr,
@@ -592,74 +577,27 @@ impl CellLive {
             .map(Arc::clone)
     }
 
-    /// The failure remembered for `key` ([`remembered_in`]), else the
-    /// refresh in flight for holders under `key`, else `start`'s, now in
-    /// flight. One look under one lock: a refresh that fails between a
-    /// separate check and the join would be started again.
+    /// The message of the failure remembered for `key`
+    /// ([`remembered_in`]), which a refresh takes as its answer rather than
+    /// join or create a flight.
     ///
     /// [`remembered_in`]: Self::remembered_in
-    fn join(
-        &self,
-        key: &str,
-        seen: Seen,
-        stamp: Option<SystemTime>,
-        start: impl FnOnce() -> RefreshFuture,
-    ) -> Joined {
+    fn join(&self, key: &str, seen: Seen, stamp: Option<SystemTime>) -> Option<String> {
         let mut st = self.state.lock();
-        if let Some(f) = Self::remembered_in(&mut st, key, seen, stamp) {
-            return Joined::Remembered(f.message.clone());
-        }
-        st.inflight.retain(|(_, w)| w.upgrade().is_some());
-        if let Some(shared) = st
-            .inflight
-            .iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, w)| w.upgrade())
-        {
-            return Joined::Flight(shared);
-        }
-        let shared = start().shared();
-        if let Some(weak) = shared.downgrade() {
-            st.inflight.push((key.to_string(), weak));
-        }
-        Joined::Flight(shared)
+        Self::remembered_in(&mut st, key, seen, stamp).map(|f| f.message.clone())
     }
 
-    /// The refresh in flight for holders under `key`, or under any key when
-    /// `key` is `None` (the cell holds no material, so whatever a refresh
-    /// brings is published): what a chain walk joins rather than run a
-    /// source beside it (one fetch per credential in the process). Resolves
-    /// when the refresh ends, whatever it came to; the walk reads the cell
-    /// after.
-    #[expect(
-        dead_code,
-        reason = "cred/4 step 2: `inflight` merges into cred/1's flight map"
-    )]
-    pub(crate) fn flight(
-        &self,
-        key: Option<&str>,
-    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
-        let st = self.state.lock();
-        st.inflight
-            .iter()
-            .filter(|(k, _)| key.is_none_or(|key| k == key))
-            .find_map(|(_, w)| w.upgrade())
-            .map(|shared| shared.map(drop))
-    }
-
-    /// The refresh in flight for `key` ended with `fetched`, the entry's
+    /// A refresh of `addr` under `key` ended with `fetched`, the entry's
     /// stamp now `stamp` (read for a remembered failure only): remember a
-    /// failure, forget one on success.
-    fn finish(&self, key: &str, fetched: &Fetched, stamp: Option<SystemTime>) {
+    /// failure the flight marked (I-W6), forget one on success. Every waiter
+    /// of the flight finishes with the same end, so a failure is recorded
+    /// once per waiter, each replacing the last.
+    fn finish(&self, addr: &Addr, key: &str, fetched: &Fetched, stamp: Option<SystemTime>) {
+        let remembered = fetched.remembered(addr);
         let mut st = self.state.lock();
-        st.inflight.retain(|(k, _)| k != key);
         match fetched {
             Fetched::Acquired(_) => st.failures.retain(|f| f.key != key),
-            Fetched::Failed {
-                reason,
-                message,
-                error,
-            } if reason.remembered() => {
+            Fetched::Failed { message, error, .. } if remembered => {
                 st.recorded += 1;
                 let failure = Failure {
                     key: key.to_string(),
@@ -692,12 +630,32 @@ pub struct LiveRun {
     /// Set once: a run's files are kept after its credentials are
     /// presented ([`LiveCredential::attach_files`]).
     files: std::sync::OnceLock<(Arc<RunFiles>, usize)>,
+    /// The hold is a credential command's, served through the helper socket
+    /// its command flight handed it: that flight holds a permit already, so
+    /// this hold's refreshes take none (D-W10, A1).
+    nested: bool,
 }
 
 impl LiveRun {
     /// No run: material is held and scrubbed from plugin logs only.
     pub fn detached() -> Self {
         Self::default()
+    }
+
+    /// A credential command's hold, inside its command flight: detached,
+    /// and its refreshes take no permit ([`RefreshWaiter::Target`]).
+    pub(crate) fn nested() -> Self {
+        Self {
+            nested: true,
+            ..Self::default()
+        }
+    }
+
+    /// Who this hold's refreshes wait as.
+    fn waiter(&self) -> RefreshWaiter {
+        RefreshWaiter::Target {
+            nested: self.nested,
+        }
     }
 
     /// The run on `rs` of `consumer` (`None` for a credential command's
@@ -715,6 +673,7 @@ impl LiveRun {
             consumer: consumer.cloned(),
             log: log.map(Arc::downgrade),
             files: files.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+            nested: false,
         }
     }
 }
@@ -782,15 +741,7 @@ impl LiveCredential {
         let cell = engine.credential_cache.cell(&addr.format(), chain.keys());
         let source_index = acquired.source_index;
         let refresher = cell.live.refresher(
-            || {
-                Refresher::new(
-                    engine,
-                    def.clone(),
-                    source_index,
-                    chain,
-                    acquired.kept.clone(),
-                )
-            },
+            || Refresher::new(engine, def.clone(), source_index, acquired.kept.clone()),
             source_index,
         );
         Self::with_parts(
@@ -992,7 +943,7 @@ impl LiveCredential {
             return outcome;
         }
         let baseline = self.held.lock().material.expires_at;
-        let shared = match join_refresh(
+        let fetched = match join_refresh(
             &self.cell,
             &self.refresher,
             &self.store,
@@ -1000,6 +951,7 @@ impl LiveCredential {
             &self.key,
             &self.addr,
             baseline,
+            self.run.waiter(),
         )
         .await
         {
@@ -1009,9 +961,9 @@ impl LiveCredential {
                     message,
                 };
             }
-            Joined::Flight(shared) => shared,
+            Joined::Fetched(fetched) => fetched,
         };
-        match shared.await {
+        match fetched {
             Fetched::Acquired(a) => self.adopted(a).await,
             Fetched::Failed {
                 reason, message, ..
@@ -1086,14 +1038,11 @@ impl LiveCredential {
             }
             .into(),
             // Typed, as the refusal a run's helper reports.
-            Outcome::CannotRefresh(why @ CannotRefresh::NoKeptSandbox) => RefreshCannot {
+            Outcome::CannotRefresh(why) => RefreshCannot {
                 credential: addr.clone(),
                 why,
             }
             .into(),
-            Outcome::CannotRefresh(why) => {
-                anyhow::anyhow!("credential {addr} expired while a target used it, and {why}")
-            }
             Outcome::Refreshed { .. } | Outcome::StillCurrent => anyhow::anyhow!(
                 "credential {addr} expired while a target used it, and its source gave no \
                  material usable now"
@@ -1102,58 +1051,45 @@ impl LiveCredential {
     }
 }
 
-/// The failure `cell` remembers for `key`, else the refresh in flight for
-/// holders under `key`, else a new one through `refresher`: every holder of
-/// the credential, a run's task, a helper or a remote cache, takes this one
-/// path, so they share one source run and one failure memory (R-I7, R-I13).
+/// The failure `cell` remembers for `key`, else a refresh ([`fetch`]) whose
+/// source run is the cell's command flight, joined or created: every holder
+/// of the credential, a run's task, a helper or a remote cache, takes this
+/// one path, so they share one source run and one failure memory (R-I7,
+/// R-I13). The flight owns nothing of the holder that started it, so a
+/// holder that stops waiting does not stop another's wait (R-I12).
+///
+/// A flight that fails is out of the map before its waiters record the
+/// failure here, so a refresh arriving in between runs the source once
+/// more rather than reading the memory.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "who refreshes (cell, refresher, store, clock), what (key, addr, \
+              baseline) and how it waits (waiter)"
+)]
 async fn join_refresh(
     cell: &Arc<CredentialCell>,
-    refresher: &Arc<Refresher>,
+    refresher: &Refresher,
     store: &Arc<CredentialStore>,
     clock: &Clock,
     key: &str,
     addr: &Addr,
     baseline: Option<u64>,
+    waiter: RefreshWaiter,
 ) -> Joined {
     let seen = cell.live.seen();
     let stamp = entry_stamp(store, key).await;
-    cell.live.join(key, seen, stamp, || {
-        start_refresh(
-            Arc::clone(cell),
-            Arc::clone(refresher),
-            Arc::clone(store),
-            clock.clone(),
-            key.to_string(),
-            addr.clone(),
-            baseline,
-        )
-    })
-}
-
-/// The cell's refresh: owns nothing of the holder that started it, so a
-/// holder that stops waiting does not stop another's wait (R-I12).
-fn start_refresh(
-    cell: Arc<CredentialCell>,
-    refresher: Arc<Refresher>,
-    store: Arc<CredentialStore>,
-    clock: Clock,
-    key: String,
-    addr: Addr,
-    baseline: Option<u64>,
-) -> RefreshFuture {
-    async move {
-        let fetched = fetch(&cell, &refresher, &store, &clock, &key, &addr, baseline).await;
-        // The stamp a failure is remembered against; read only for one.
-        let stamp = match &fetched {
-            Fetched::Failed { reason, .. } if reason.remembered() => {
-                entry_stamp(&store, &key).await
-            }
-            _ => None,
-        };
-        cell.live.finish(&key, &fetched, stamp);
-        fetched
+    if let Some(message) = cell.live.join(key, seen, stamp) {
+        return Joined::Remembered(message);
     }
-    .boxed()
+    let fetched = fetch(cell, refresher, store, clock, key, addr, baseline, waiter).await;
+    // The stamp a failure is remembered against; read only for one.
+    let stamp = if fetched.remembered(addr) {
+        entry_stamp(store, key).await
+    } else {
+        None
+    };
+    cell.live.finish(addr, key, &fetched, stamp);
+    Joined::Fetched(fetched)
 }
 
 /// What the shared refresh came to, for a holder outside a run: a remote
@@ -1188,39 +1124,55 @@ pub(crate) async fn refresh_shared(
     addr: &Addr,
     baseline: Option<u64>,
 ) -> SharedRefresh {
-    let shared = match join_refresh(cell, refresher, store, clock, key, addr, baseline).await {
+    let fetched = match join_refresh(
+        cell,
+        refresher,
+        store,
+        clock,
+        key,
+        addr,
+        baseline,
+        RefreshWaiter::CacheClient,
+    )
+    .await
+    {
         Joined::Remembered(message) => {
             return SharedRefresh::Failed {
                 message,
                 remembered: true,
             };
         }
-        Joined::Flight(shared) => shared,
+        Joined::Fetched(fetched) => fetched,
     };
-    match shared.await {
+    let remembered = fetched.remembered(addr);
+    match fetched {
         Fetched::Acquired(a) => SharedRefresh::Acquired(a),
-        Fetched::Failed {
-            reason, message, ..
-        } => SharedRefresh::Failed {
+        Fetched::Failed { message, .. } => SharedRefresh::Failed {
             message,
-            remembered: reason.remembered(),
+            remembered,
         },
         Fetched::Busy => SharedRefresh::Busy,
         Fetched::Cannot(c) => SharedRefresh::CannotRefresh(c),
     }
 }
 
-/// Under the cell's single flight: the cell's material again, then a
-/// fresher store entry, then the source (R-I13, R-D5). What it brings is
-/// published in the cell, monotonically (R-D6).
+/// The cell's material again, then a fresher store entry
+/// ([`StoreHit::FresherThan`]), then the source through the cell's command
+/// flight (R-I13, R-D5). What it brings is published in the cell,
+/// monotonically (R-D6).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "as join_refresh, whose arguments these are"
+)]
 async fn fetch(
-    cell: &CredentialCell,
+    cell: &Arc<CredentialCell>,
     refresher: &Refresher,
     store: &Arc<CredentialStore>,
     clock: &Clock,
     key: &str,
     addr: &Addr,
     baseline: Option<u64>,
+    waiter: RefreshWaiter,
 ) -> Fetched {
     let published = || {
         cell.current()
@@ -1232,15 +1184,18 @@ async fn fetch(
     // A file read: on the blocking pool, not a runtime worker.
     let fresher = {
         let (store, key, now) = (Arc::clone(store), key.to_string(), clock.wall());
-        hcore::blocking::run(move || store.get_fresher(&key, now)).await
+        hcore::blocking::run(move || StoreHit::FresherThan(baseline).get(&store, &key, now)).await
     };
-    if let Some(hit) = fresher.filter(|h| expires_later(h.material.expires_at, baseline)) {
+    if let Some(hit) = fresher {
         let a = Acquired {
             material: hit.material,
             source: hit.source,
             source_index: refresher.source_index,
             acquired_at: hit.acquired_at,
             key: key.to_string(),
+            // The store keeps only material derived from no host
+            // environment, whose flight key is its key.
+            flight_key: key.to_string(),
             from_disk: true,
             // The entry is what the kept resolution writes: a later refresh
             // re-runs that.
@@ -1249,7 +1204,7 @@ async fn fetch(
         cell.publish(a.clone());
         return Fetched::Acquired(a);
     }
-    let fetched = refresher.run(addr).await;
+    let fetched = refresher.run(addr, cell, key, waiter).await;
     if let Fetched::Acquired(a) = &fetched {
         cell.publish(a.clone());
     }

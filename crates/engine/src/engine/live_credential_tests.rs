@@ -5,6 +5,7 @@
 use super::*;
 use crate::engine::credential::{HeldCredentials, ResolvedCredential};
 use crate::engine::run_log::RunLogs;
+use futures::FutureExt as _;
 use hbuiltins::plugincredential::{Presentation, SourceKind};
 use hdriver_support::redact::Needles;
 use hplugin::driver::Deferred;
@@ -43,6 +44,7 @@ fn acquired(material: Material, key: &str) -> Acquired {
         source_index: 0,
         acquired_at: SystemTime::now(),
         key: key.to_string(),
+        flight_key: key.to_string(),
         from_disk: false,
         kept: None,
     }
@@ -83,12 +85,24 @@ fn counting(calls: &Arc<AtomicUsize>, key: &str, life: u64) -> FakeRun {
     })
 }
 
-/// A source run that always fails, counting its calls.
+/// A source run that always fails, counting its calls: `//auth:c`'s own
+/// source, in a flight a refresh started, as the command flight marks it
+/// (I-W6), so the cell remembers it.
 fn failing(calls: &Arc<AtomicUsize>) -> FakeRun {
     let calls = Arc::clone(calls);
     Arc::new(move || {
         calls.fetch_add(1, Ordering::SeqCst);
-        async { Err(anyhow::anyhow!("the vendor CLI says no")) }.boxed()
+        async {
+            Err(
+                anyhow::anyhow!("the vendor CLI says no").context(AcquireFailed {
+                    addr: addr("c"),
+                    source: "env(X)".to_string(),
+                    sign_in: false,
+                    remember: true,
+                }),
+            )
+        }
+        .boxed()
     })
 }
 
@@ -447,7 +461,7 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     );
     let first = live.refresh().await;
     assert!(
-        matches!(&first, Outcome::Failed { reason: FailReason::Other, message } if message.contains("says no")),
+        matches!(&first, Outcome::Failed { reason: FailReason::SourceExit { code: None }, message } if message.contains("says no")),
         "{first:?}"
     );
     // Another run on the same cell is told too, with no source run.
@@ -491,7 +505,7 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
         matches!(
             rearmed,
             Outcome::Failed {
-                reason: FailReason::Other,
+                reason: FailReason::SourceExit { code: None },
                 ..
             }
         ),
@@ -545,24 +559,20 @@ async fn a_failure_recorded_since_a_refresh_began_is_its_answer(entry: bool) {
         matches!(
             first,
             Outcome::Failed {
-                reason: FailReason::Other,
+                reason: FailReason::SourceExit { code: None },
                 ..
             }
         ),
         "{first:?}"
     );
     assert_eq!(store.entry_stamp(key), None, "the lapsed entry is dropped");
-    // ...then joins: the failure, not a second run.
-    let started = AtomicBool::new(false);
-    let joined = cell.live.join(key, seen, stamp, || {
-        started.store(true, Ordering::SeqCst);
-        async { Fetched::Busy }.boxed()
-    });
+    // ...then reads the memory: the failure is its answer, so it creates
+    // no flight and runs no source.
+    let joined = cell.live.join(key, seen, stamp);
     assert!(
-        matches!(&joined, Joined::Remembered(m) if m.contains("says no")),
+        joined.is_some_and(|m| m.contains("says no")),
         "the failure is the answer"
     );
-    assert!(!started.load(Ordering::SeqCst), "no refresh started");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -802,11 +812,16 @@ async fn a_sole_waiter_stopping_drops_the_run_and_a_shared_one_survives() {
     }
     sole.abort();
     drop(sole.await);
-    assert_eq!(
-        dropped.load(Ordering::SeqCst),
-        1,
-        "the source's run dropped"
-    );
+    // The flight is its own task: its token, cancelled by the last waiter
+    // leaving, drops the run there.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while dropped.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the source's run dropped");
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert!(
         cell.live.remembered(key, None).is_none(),
         "nothing remembered"
@@ -925,7 +940,11 @@ async fn a_target_source_reports_cannot_refresh() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let err = live.current().await.expect_err("nothing usable");
-    assert!(format!("{err:#}").contains("resolves a target"), "{err:#}");
+    assert!(
+        hcore::hmemoizer::find::<RefreshCannot>(&err)
+            .is_some_and(|c| c.why == CannotRefresh::TargetSource),
+        "{err:#}"
+    );
 }
 
 /// A credential a credential command named is acquired under its parent's
@@ -957,11 +976,6 @@ async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() {
         &live.cell,
         &engine.credential_cache.cell(&c.format(), &[])
     ));
-    assert_eq!(live.refresher.chain.keys(), keys);
-    assert!(
-        live.refresher.chain.consumer().is_none(),
-        "a refresh walks for no consumer"
-    );
 
     // A target's own presentation of the same credential is the
     // consumer-level cell, refreshed under no keys.
@@ -978,7 +992,6 @@ async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() {
         &direct.cell,
         &engine.credential_cache.cell(&c.format(), &[])
     ));
-    assert!(direct.refresher.chain.keys().is_empty());
 }
 
 /// A rename that fails (a full disk, a permission) is `write_failed`, not
@@ -1231,7 +1244,7 @@ fn a_first_fetch_reuses_only_its_own_sources_failure() {
     ];
     for (name, fetched, reused) in rows {
         let live = CellLive::default();
-        live.finish("k", &fetched, stamp);
+        live.finish(&c, "k", &fetched, stamp);
         let seen = live.seen_source_failure(&c, "k");
         assert_eq!(seen.is_some(), reused, "{name}");
         let Some(seen) = seen else { continue };
