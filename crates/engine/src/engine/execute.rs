@@ -88,7 +88,7 @@ impl Engine {
         hcore::hmemoizer::set_phase("execute:inputs_result_exec");
         let deps_result = self
             .clone()
-            .inputs_result_exec(rs.clone(), &def.inputs)
+            .inputs_result_exec(rs.clone(), addr, &def.inputs)
             .await?;
 
         // Scratch slots, between dep resolution and the worker permit — see
@@ -988,15 +988,34 @@ impl Engine {
         Ok((res, terminal))
     }
 
+    /// The artifacts `consumer`'s run stages from its linked `inputs`, each
+    /// hashed input's held to its key record first (D7).
     pub(crate) async fn inputs_result_exec(
         self: Arc<Self>,
         rc: Arc<RequestState>,
+        consumer: &Addr,
         inputs: &[LinkedTargetDefInput],
     ) -> anyhow::Result<Vec<RunInput>> {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
                 let res = engine.clone().result_addr(rc.clone(), &input.target.addr, OutputMatcher::Exact(input.output_names.clone()), &ResultOptions::default()).await?;
+                if input.hashed {
+                    // The record's entries, from the dep's `None` result: the
+                    // one the key read, so memoized by now.
+                    let full = engine.clone().result_addr(rc.clone(), &input.target.addr, OutputMatcher::None, &ResultOptions::default()).await?;
+                    let hashouts = |arts: &[Arc<dyn hcore::hartifactcontent::Content>]| {
+                        arts.iter()
+                            .map(|a| a.hashout().with_context(|| format!("hashout of a staged artifact of {}", input.target.addr)))
+                            .collect::<anyhow::Result<Vec<_>>>()
+                    };
+                    let staged = crate::engine::meta::StagedHashouts {
+                        groups: &input.output_names,
+                        outputs: hashouts(&res.artifacts)?,
+                        support: hashouts(&res.support_artifacts)?,
+                    };
+                    crate::engine::meta::check_staged_within_key(consumer, &input.r#ref, &full.artifacts_meta, &staged)?;
+                }
                 for output in &input.tool_outputs_counted_at_run {
                     // The one selected output's artifacts are `res`'s; with
                     // several, ask for that output's alone (memoized).
@@ -1006,7 +1025,7 @@ impl Engine {
                         engine.clone().result_addr(rc.clone(), &input.target.addr, OutputMatcher::Exact(vec![output.clone()]), &ResultOptions::default()).await?.artifacts.clone()
                     };
                     // Counting reads artifact indexes: off the workers.
-                    let (addr, output, filters) = (input.target.addr.clone(), output.clone(), input.filters.clone());
+                    let (addr, output, filters) = (input.target.addr.clone(), output.clone(), input.r#ref.filters.clone());
                     let hint = link::tool_hint(&input.annotations).map(str::to_owned);
                     hcore::blocking::run(move || {
                         link::check_tool_output_files(&addr, &output, &artifacts, &PathFilter::new(&filters), hint.as_deref())
@@ -1021,7 +1040,7 @@ impl Engine {
                     },
                     origin_id: input.origin_id.clone(),
                     source_addr: input.target.addr.clone(),
-                    filters: input.filters.clone(),
+                    filters: input.r#ref.filters.clone(),
                     annotations: input.annotations.clone(),
                 });
                 // Support artifacts share the dep's origin_id/source_addr/

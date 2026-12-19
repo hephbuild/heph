@@ -844,7 +844,7 @@ impl Engine {
             })
         });
         let (inputs, hash_only) = futures::future::join(
-            Arc::clone(self).inputs_result_exec(rs.clone(), &linked.inputs),
+            Arc::clone(self).inputs_result_exec(rs.clone(), &linked.target.addr, &linked.inputs),
             crate::engine::fanout::join_all_failable(hash_only, fail_fast),
         )
         .await;

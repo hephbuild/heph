@@ -243,32 +243,105 @@ pub(crate) fn selects(r: &TargetAddr, group: &str) -> bool {
     r.output.as_deref().is_none_or(|g| g == group)
 }
 
-/// The entries of a dep's `meta` that `input`'s key record holds (D2): every
-/// [`MetaKind::Support`] entry, whatever `input` selected (K5), and every
-/// [`MetaKind::Output`] entry of a group it [`selects`]. A selection with no
-/// group keys every Output entry, without reading the dep's def.
+/// The entries of a dep's `meta` that the key record of an input referencing
+/// it as `r` holds (D2): every [`MetaKind::Support`] entry, whatever `r`
+/// selected (K5), and every [`MetaKind::Output`] entry of a group it
+/// [`selects`]. A selection with no group keys every Output entry, without
+/// reading the dep's def.
 ///
 /// Fails, naming the dep, when `meta` holds an [`MetaKind::Opaque`] entry: a
 /// hashout whose group and type are unknown cannot be keyed by group, and one
 /// reaching a key is a bug, not data.
 pub(crate) fn keyed_entries<'a>(
-    input: &'a Input,
+    r: &'a TargetAddr,
     meta: &'a [ArtifactMeta],
 ) -> anyhow::Result<impl Iterator<Item = &'a ArtifactMeta> + Clone + 'a> {
     if let Some(m) = meta.iter().find(|m| m.kind == MetaKind::Opaque) {
         anyhow::bail!(
             "dep {}: artifact {} carries no output group or type, so no key can \
              select it; this is a heph bug, please report it",
-            input.r#ref.r#ref,
+            r.r#ref,
             m.hashout,
         );
     }
     Ok(meta.iter().filter(move |m| match m.kind {
         MetaKind::Support => true,
-        MetaKind::Output => selects(&input.r#ref, &m.group),
+        MetaKind::Output => selects(r, &m.group),
         // Refused above.
         MetaKind::Opaque => false,
     }))
+}
+
+/// The hashouts a run stages from one hashed dep, by what they are staged as.
+#[derive(Debug, Default)]
+pub(crate) struct StagedHashouts<'a> {
+    /// The dep's output groups the staging selected.
+    pub groups: &'a [String],
+    /// The hashouts of the Output artifacts staged from those groups.
+    pub outputs: Vec<String>,
+    /// The hashouts of the support files staged beside them.
+    pub support: Vec<String>,
+}
+
+/// D7: every artifact a run stages from a hashed input, referenced as `r`,
+/// is among that input's [`keyed_entries`] of the dep's `meta`: K1's backstop
+/// on the staging path. An Output artifact matches an entry by hashout and by
+/// a group the staging selected, a support file by hashout.
+///
+/// A violation is a heph bug, never a user error: it names the consumer, the
+/// dep, the group and the artifact, and fails the target in every build
+/// profile (O1), since a run reading what its key does not hold is a silently
+/// wrong cache entry.
+pub(crate) fn check_staged_within_key(
+    consumer: &Addr,
+    r: &TargetAddr,
+    meta: &[ArtifactMeta],
+    staged: &StagedHashouts<'_>,
+) -> anyhow::Result<()> {
+    let keyed: std::collections::HashSet<(MetaKind, &str, &str)> = keyed_entries(r, meta)?
+        .map(|m| {
+            // Support entries are keyed whatever their group (K5): probe them
+            // by hashout alone.
+            let group = if m.kind == MetaKind::Support {
+                ""
+            } else {
+                m.group.as_str()
+            };
+            (m.kind, group, m.hashout.as_str())
+        })
+        .collect();
+    let beyond = |kind: MetaKind, group: &str, hashout: &str| {
+        anyhow::anyhow!(
+            "{consumer}: staged artifact {hashout} ({kind:?} of group {group:?}) of dep {r} \
+             is not in the dep's key record: the run would read what its cache key does not \
+             hold. This is a heph bug; please report it with the output of \
+             `heph inspect hashin {consumer}`",
+        )
+    };
+    for hashout in &staged.outputs {
+        let in_key = staged
+            .groups
+            .iter()
+            .any(|g| keyed.contains(&(MetaKind::Output, g.as_str(), hashout.as_str())));
+        if !in_key {
+            // Name the group the dep recorded the artifact under, if any.
+            let group = meta
+                .iter()
+                .find(|m| {
+                    m.kind == MetaKind::Output
+                        && m.hashout == *hashout
+                        && staged.groups.contains(&m.group)
+                })
+                .map_or("<unrecorded>", |m| m.group.as_str());
+            return Err(beyond(MetaKind::Output, group, hashout));
+        }
+    }
+    for hashout in &staged.support {
+        if !keyed.contains(&(MetaKind::Support, "", hashout.as_str())) {
+            return Err(beyond(MetaKind::Support, "<unrecorded>", hashout));
+        }
+    }
+    Ok(())
 }
 
 /// Buffers [`write_record`] reuses from one record to the next.
@@ -312,7 +385,7 @@ fn write_record<'a>(
     }
 
     scratch.entries.clear();
-    scratch.entries.extend(keyed_entries(input, meta)?);
+    scratch.entries.extend(keyed_entries(&input.r#ref, meta)?);
     scratch.entries.sort_unstable_by(|a, b| {
         (a.hashout.as_str(), a.group.as_str(), a.kind).cmp(&(
             b.hashout.as_str(),
@@ -358,7 +431,7 @@ fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
         InputMode::Tool => "tool",
     };
     let mut line = format!("{mode} {}:", input.r#ref);
-    if let Ok(entries) = keyed_entries(input, meta) {
+    if let Ok(entries) = keyed_entries(&input.r#ref, meta) {
         for m in entries {
             let kind = match m.kind {
                 MetaKind::Output => "output",
@@ -571,7 +644,10 @@ mod tests {
         let refs: Vec<&str> = hashouts.iter().map(String::as_str).collect();
 
         let forward = hashin_over(&engine, &[dep(&refs)]);
-        assert_eq!(forward, "6cb2dc2ed3003edc", "a many-artifact key must not move");
+        assert_eq!(
+            forward, "6cb2dc2ed3003edc",
+            "a many-artifact key must not move"
+        );
 
         let mut reversed = refs.clone();
         reversed.reverse();
@@ -634,11 +710,18 @@ mod tests {
         let all_and_x = |r: &EResult| {
             key(
                 &engine,
-                &[(input("//dep:a"), r.clone()), (input("//dep:a|x"), r.clone())],
+                &[
+                    (input("//dep:a"), r.clone()),
+                    (input("//dep:a|x"), r.clone()),
+                ],
             )
         };
         let k = all_and_x(&base("x1", "y1", "z1"));
-        assert_ne!(k, all_and_x(&base("x1", "y1", "z2")), "all groups are keyed");
+        assert_ne!(
+            k,
+            all_and_x(&base("x1", "y1", "z2")),
+            "all groups are keyed"
+        );
         assert_ne!(k, all_and_x(&base("x2", "y1", "z1")));
         assert_ne!(
             k,
@@ -736,12 +819,20 @@ mod tests {
         longer_hash.extend_from_slice(&record);
         assert_ne!(
             key_of(&engine, &ext_def("bash", longer_hash), &[]),
-            key_of(&engine, &ext_def("bash", vec![1, 2, 3]), &[(dep_in, dep_res)])
+            key_of(
+                &engine,
+                &ext_def("bash", vec![1, 2, 3]),
+                &[(dep_in, dep_res)]
+            )
         );
         // Nor can the driver name run into the def hash.
         assert_ne!(
             key_of(&engine, &ext_def("bash", vec![1, 2, 3]), &[]),
-            key_of(&engine, &ext_def("bas", [b"h".as_slice(), &[1, 2, 3]].concat()), &[])
+            key_of(
+                &engine,
+                &ext_def("bas", [b"h".as_slice(), &[1, 2, 3]].concat()),
+                &[]
+            )
         );
     }
 
@@ -791,7 +882,7 @@ mod tests {
         let (engine, _dir) = test_engine();
         let opaque = res([out("h1", "x"), ArtifactMeta::opaque("h2")]);
         let i = input("//dep:a|x");
-        let err = keyed_entries(&i, &opaque.artifacts_meta)
+        let err = keyed_entries(&i.r#ref, &opaque.artifacts_meta)
             .map(|_| ())
             .expect_err("an opaque entry is refused");
         assert!(err.to_string().contains("//dep:a"), "{err:#}");
@@ -854,11 +945,65 @@ mod tests {
         assert_ne!(with_support("s1"), with_support("s2"));
         assert_ne!(with_support("s1"), key(&engine, &[(i.clone(), res([]))]));
         let metas = [sup("s1", "y"), out("o1", "y")];
-        let keyed: Vec<&str> = keyed_entries(&i, &metas)
+        let keyed: Vec<&str> = keyed_entries(&i.r#ref, &metas)
             .expect("keyed")
             .map(|m| m.hashout.as_str())
             .collect();
-        assert_eq!(keyed, ["s1"], "support always keyed, the unselected output not");
+        assert_eq!(
+            keyed,
+            ["s1"],
+            "support always keyed, the unselected output not"
+        );
+    }
+
+    /// D7: staging within the key passes; staging an artifact the input's
+    /// record does not hold — an unselected group, a hashout the dep never
+    /// recorded, an unrecorded support file — fails the target with an error
+    /// naming the consumer, the dep, the group and the artifact, as a heph bug.
+    /// A plain error, not a `debug_assert!`: it holds in release too (O1).
+    #[test]
+    fn staging_beyond_key_fails_target() {
+        let consumer = Addr::new(PkgBuf::from("c"), "t".to_string(), BTreeMap::new());
+        let r = input("//dep:a|x").r#ref;
+        let metas = [out("hx", "x"), out("hy", "y"), sup("hs", "y")];
+        let x = ["x".to_string()];
+        let y = ["y".to_string()];
+        let staged = |groups, outputs: &[&str], support: &[&str]| StagedHashouts {
+            groups,
+            outputs: outputs.iter().map(|s| s.to_string()).collect(),
+            support: support.iter().map(|s| s.to_string()).collect(),
+        };
+
+        check_staged_within_key(&consumer, &r, &metas, &staged(&x, &["hx"], &["hs"]))
+            .expect("what linking selected is what the key holds");
+        check_staged_within_key(&consumer, &r, &metas, &staged(&x, &[], &[]))
+            .expect("staging less than the key is fine");
+
+        let beyond = |s: StagedHashouts<'_>| {
+            format!(
+                "{:#}",
+                check_staged_within_key(&consumer, &r, &metas, &s).expect_err("staged beyond key")
+            )
+        };
+        let err = beyond(staged(&y, &["hy"], &[]));
+        for part in [
+            "//c:t",
+            "//dep:a|x",
+            "\"y\"",
+            "hy",
+            "heph bug",
+            "heph inspect hashin //c:t",
+        ] {
+            assert!(err.contains(part), "missing {part:?}: {err}");
+        }
+        let err = beyond(staged(&x, &["hz"], &[]));
+        assert!(err.contains("hz") && err.contains("<unrecorded>"), "{err}");
+        let err = beyond(staged(&x, &["hx"], &["hz"]));
+        assert!(err.contains("hz") && err.contains("Support"), "{err}");
+        // An opaque entry fails the check as it fails the key.
+        let opaque = [ArtifactMeta::opaque("ho")];
+        check_staged_within_key(&consumer, &r, &opaque, &StagedHashouts::default())
+            .expect_err("an opaque entry cannot be keyed");
     }
 
     #[test]
