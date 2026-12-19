@@ -4702,6 +4702,54 @@ async fn two_engines_one_home_run_the_command_once() -> anyhow::Result<()> {
     .await
 }
 
+/// T31, D33: a first fetch waits for another process's credential lock with
+/// no bound. The second engine's `W` is 500ms; the first engine's command
+/// holds the lock for `2 × W`, and the second engine's fetch, in
+/// `AwaitingOtherProcess` all along, ends with the material, not busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_fetch_waits_for_another_processs_login_with_no_bound() -> anyhow::Result<()> {
+    use heph::engine::credential_flight::Phase;
+    const W: std::time::Duration = std::time::Duration::from_millis(500);
+    let ws = Workspace::new();
+    let g = Gates::new()?;
+    let _open = g.open_on_drop();
+    ws.write_build_file("auth", &exec_cred("c", &g.script(PRINT_TOKEN)));
+    let other = ws.reopen()?;
+    other.set_lapse_lock_wait_for_test(W);
+    let c = addr("//auth:c");
+    let acquire = |engine: &Arc<heph::engine::Engine>| {
+        let (engine, c) = (Arc::clone(engine), c.clone());
+        tokio::spawn(async move {
+            engine
+                .acquire_credential(
+                    &engine.new_state(),
+                    &c,
+                    &heph::engine::credential::Chain::root(),
+                )
+                .await
+        })
+    };
+    deadline(&ws, async {
+        let holder = acquire(&ws.engine);
+        until(|| g.runs() == 1).await;
+        let first_fetch = acquire(&other);
+        until(|| other.credential_phase_for_test(&c) == Some(Phase::AwaitingOtherProcess)).await;
+        // Deliberately past the bound: a bounded wait would have ended.
+        tokio::time::sleep(2 * W).await;
+        anyhow::ensure!(
+            other.credential_phase_for_test(&c) == Some(Phase::AwaitingOtherProcess),
+            "the first fetch still waits on the lock"
+        );
+        g.open()?;
+        let (a, b) = (holder.await??, first_fetch.await??);
+        anyhow::ensure!(a.material.fields == b.material.fields, "material, not busy");
+        anyhow::ensure!(g.runs() == 1, "one command run, got {}", g.runs());
+        anyhow::ensure!(other.credential_flights_for_test() == 0);
+        Ok(())
+    })
+    .await
+}
+
 /// A producer credential `//auth:c` from `//auth:p`, whose run is `script`
 /// then writes a token long enough to be scrubbed; and two consumers that
 /// echo it into their log and fail, so the log is kept.
@@ -4786,6 +4834,12 @@ async fn a_producer_failure_reaches_both_requests_and_is_not_kept() -> anyhow::R
         for r in [r1, r2] {
             let err = expect_err(r.await?, "the producer's failure reaches the consumer");
             anyhow::ensure!(!is_cancelled(&err), "a failure, not a cancellation");
+            // T19's producer row: no D37 marker on it (I-W6).
+            anyhow::ensure!(
+                hcore::hmemoizer::find::<heph::engine::credential::AcquireFailed>(&err)
+                    .is_none_or(|f| !f.remember),
+                "a producer's failure is not remembered: {err:#}"
+            );
         }
         anyhow::ensure!(
             failure_logs_with(&ws, "using").is_empty(),

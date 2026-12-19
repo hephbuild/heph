@@ -327,3 +327,250 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
     );
     Ok(())
 }
+
+/// `W` for the tests below, shrunk through the engine's knob (D-W19).
+const W: Duration = Duration::from_millis(500);
+
+/// `//auth:c`, whose source appends a line to `ran`, then, when `gate` is
+/// given, waits for that file to exist, then prints the token `t`.
+fn write_counting(ws: &Workspace, ran: &std::path::Path, gate: Option<&std::path::Path>) {
+    let wait = gate.map_or_else(String::new, |g| {
+        format!("while [ ! -e {} ]; do sleep 0.02; done; ", g.display())
+    });
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo x >> {ran}; {wait}printf '{{\"token\":\"t\"}}'"],
+                                 fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            ran = ran.display(),
+        ),
+    );
+}
+
+/// Acquire `//auth:c`, then make it lapse, on disk and in the cell, as it
+/// has when the socket refreshes; and take its lock as another process
+/// (its own file description, so `flock(2)` excludes the engine).
+async fn lapsed_under_another_process(
+    ws: &Workspace,
+) -> anyhow::Result<Box<dyn std::any::Any + Send>> {
+    let first = ws
+        .engine
+        .acquire_credential(&ws.engine.new_state(), &parse_addr(CRED)?, &Chain::root())
+        .await?;
+    std::fs::remove_file(
+        ws.engine
+            .home
+            .join("auth")
+            .join(format!("{}.json", first.key)),
+    )?;
+    ws.engine.forget_credentials();
+    let login = CredentialLock::new(LockBackend::Fs, ws.engine.home.join("lock").join("auth"));
+    login.write(&first.key).await
+}
+
+/// Poll until no credential flight is in the air.
+async fn until_no_flight(ws: &Workspace) {
+    while ws.engine.credential_flights_for_test() > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// T13, D33: a helper refresh that finds the credential's command running in
+/// this process waits for it with no clock: the command takes 2s, `W` is
+/// 500ms, and the refresh gets the command's material.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_refresh_waits_for_a_slow_in_process_command() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.engine.set_lapse_lock_wait_for_test(W);
+    let ran = ws.dir.path().join("cred-ran");
+    let gate = ws.dir.path().join("gate");
+    write_counting(&ws, &ran, Some(&gate));
+    let addr = parse_addr(CRED)?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let fetch = tokio::spawn({
+            let engine = ws.engine.clone();
+            let addr = addr.clone();
+            async move {
+                engine
+                    .acquire_credential(&engine.new_state(), &addr, &Chain::root())
+                    .await
+            }
+        });
+        while lines(&ran) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let refresh = tokio::spawn({
+            let ws_engine = ws.engine.clone();
+            let addr = addr.clone();
+            async move {
+                ws_engine
+                    .refresh_credential_source(&ws_engine.new_state(), &addr, 0, &Chain::root())
+                    .await
+            }
+        });
+        // The command runs past the bound: 4 × W.
+        tokio::time::sleep(4 * W).await;
+        assert!(!refresh.is_finished(), "the refresh still waits");
+        std::fs::write(&gate, "")?;
+        let refreshed = refresh.await??;
+        assert_eq!(refreshed.fields["token"], "t", "the command's material");
+        fetch.await??;
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(lines(&ran), 1, "the command ran once");
+    Ok(())
+}
+
+/// T14, D33: a refresh is busy only while another process holds the
+/// credential's lock.
+/// - (a) Another process holds it: the flight is `AwaitingOtherProcess`, and
+///   the refresh is a typed busy at `W`, not remembered.
+/// - (c) The lock is released: the detached flight takes it, runs once and
+///   publishes; the next refresh is a cell hit.
+/// - (b) The engine's own flight is parked in its command: the phase is
+///   `Running`, never `AwaitingOtherProcess`, and the refresh waits past
+///   `W`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_is_busy_only_while_another_process_holds_the_flock() -> anyhow::Result<()> {
+    use heph::engine::credential_flight::Phase;
+    let addr = parse_addr(CRED)?;
+
+    // (a)
+    let ws = Workspace::new();
+    ws.engine.set_lapse_lock_wait_for_test(W);
+    let ran = ws.dir.path().join("cred-ran");
+    write_counting(&ws, &ran, None);
+    let held = lapsed_under_another_process(&ws).await?;
+    let started = Instant::now();
+    let pending = tokio::spawn({
+        let ws_engine = ws.engine.clone();
+        let addr = addr.clone();
+        async move {
+            ws_engine
+                .refresh_credential_source(&ws_engine.new_state(), &addr, 0, &Chain::root())
+                .await
+        }
+    });
+    while ws.engine.credential_phase_for_test(&addr) != Some(Phase::AwaitingOtherProcess) {
+        assert!(!pending.is_finished(), "the refresh ended before it waited");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let err = tokio::time::timeout(Duration::from_secs(60), pending)
+        .await??
+        .expect_err("busy at W");
+    let took = started.elapsed();
+    assert!(
+        hcore::hmemoizer::find::<CredentialLockBusy>(&err).is_some(),
+        "(a) a typed busy: {err:#}"
+    );
+    assert!(
+        hcore::hmemoizer::find::<heph::engine::credential::AcquireFailed>(&err)
+            .is_none_or(|f| !f.remember),
+        "(a) not remembered: {err:#}"
+    );
+    assert!(
+        took >= W && took < Duration::from_secs(20),
+        "(a) bounded by W: {took:?}"
+    );
+    assert_eq!(lines(&ran), 1, "(a) nothing ran under the held lock");
+
+    // (c)
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(60), until_no_flight(&ws)).await?;
+    assert_eq!(lines(&ran), 2, "(c) the detached flight ran once");
+    let hit = refresh(&ws).await?;
+    assert_eq!(hit.fields["token"], "t");
+    assert_eq!(lines(&ran), 2, "(c) the next refresh is a cell hit");
+
+    // (b)
+    let ws = Workspace::new();
+    ws.engine.set_lapse_lock_wait_for_test(W);
+    let ran = ws.dir.path().join("cred-ran");
+    let gate = ws.dir.path().join("gate");
+    write_counting(&ws, &ran, Some(&gate));
+    let fetch = tokio::spawn({
+        let engine = ws.engine.clone();
+        let addr = addr.clone();
+        async move {
+            engine
+                .acquire_credential(&engine.new_state(), &addr, &Chain::root())
+                .await
+        }
+    });
+    while lines(&ran) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pending = tokio::spawn({
+        let ws_engine = ws.engine.clone();
+        let addr = addr.clone();
+        async move {
+            ws_engine
+                .refresh_credential_source(&ws_engine.new_state(), &addr, 0, &Chain::root())
+                .await
+        }
+    });
+    // Deliberately past the bound: a bounded wait would have ended.
+    tokio::time::sleep(4 * W).await;
+    assert!(!pending.is_finished(), "(b) the refresh waits past W");
+    assert_eq!(
+        ws.engine.credential_phase_for_test(&addr),
+        Some(Phase::Running),
+        "(b) the engine's own flight runs its command"
+    );
+    std::fs::write(&gate, "")?;
+    let got = tokio::time::timeout(Duration::from_secs(60), pending).await???;
+    assert_eq!(got.fields["token"], "t");
+    tokio::time::timeout(Duration::from_secs(60), fetch).await???;
+    assert_eq!(lines(&ran), 1, "(b) one run");
+    Ok(())
+}
+
+/// C4b, I-W5/I-W6: a helper refresh cancelled while its flight waits for
+/// another process's lock kills the flight (it was the only waiter) and
+/// leaves nothing remembered: once the lock is free, the next refresh runs
+/// the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_in_awaiting_other_process_remembers_nothing() -> anyhow::Result<()> {
+    use heph::engine::credential_flight::Phase;
+    let addr = parse_addr(CRED)?;
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("cred-ran");
+    write_counting(&ws, &ran, None);
+    let held = lapsed_under_another_process(&ws).await?;
+    let rs = ws.engine.new_state();
+    let pending = tokio::spawn({
+        let ws_engine = ws.engine.clone();
+        let (rs, addr) = (rs.clone(), addr.clone());
+        async move {
+            ws_engine
+                .refresh_credential_source(&rs, &addr, 0, &Chain::root())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while ws.engine.credential_phase_for_test(&addr) != Some(Phase::AwaitingOtherProcess) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    rs.ctoken().cancel();
+    let err = tokio::time::timeout(Duration::from_secs(60), pending)
+        .await??
+        .expect_err("cancelled");
+    assert!(
+        hcore::hmemoizer::find::<heph::engine::credential::AcquireFailed>(&err)
+            .is_none_or(|f| !f.remember),
+        "not remembered: {err:#}"
+    );
+    tokio::time::timeout(Duration::from_secs(60), until_no_flight(&ws)).await?;
+    drop(held);
+    let got = refresh(&ws).await?;
+    assert_eq!(got.fields["token"], "t");
+    assert_eq!(lines(&ran), 2, "the next refresh ran the command");
+    Ok(())
+}
