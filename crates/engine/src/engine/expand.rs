@@ -4,7 +4,7 @@ use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
 use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::error::{InputDefFailed, MultiError};
-use crate::engine::group_select::{GroupSelectionRefused, Selection, select};
+use crate::engine::group_select::{GroupSelectionRefused, Selection, names_deps, select};
 use crate::engine::invoke::EntrypointAsInput;
 use crate::engine::meta::matcher_for;
 use crate::engine::request_state::{AddrKey, RequestState};
@@ -636,7 +636,7 @@ impl Engine {
         // members carry the outer reference's selection, so a refusal deeper
         // down names the reference the consumer wrote.
         let passed_through =
-            matches!(selection, Selection::Picked(_)) && group_def.target_def.dep_names.is_empty();
+            matches!(selection, Selection::Picked(_)) && !names_deps(&group_def.target_def);
         // ... and narrowed a dep written without one (migration warning).
         let narrowed = passed_through
             && group_def

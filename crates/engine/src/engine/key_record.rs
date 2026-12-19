@@ -360,7 +360,7 @@ impl Engine {
         };
         let group_def = Arc::clone(self).get_def_no_track(rs.clone(), group).await?;
         let group_def = &group_def.target_def;
-        if !group_def.transparent || group_def.dep_names.is_empty() {
+        if !group_def.transparent || !crate::engine::group_select::names_deps(group_def) {
             return Ok(None);
         }
         let name = group_def

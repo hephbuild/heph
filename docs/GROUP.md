@@ -43,8 +43,10 @@ target(
 - `:G|x`, where `x` is not one of the names, fails and lists the names.
 - The names always decide. Nothing falls through to the members' own output
   groups: `:G|y` fails even though `:b` declares a group `y`.
-- A name with no deps (`{"x": []}`) is declared and empty: `:G|x` stages
-  nothing, with a stable key.
+- A name with no deps (`{"x": []}`) is refused when the BUILD file is
+  parsed: `//p:G: deps["x"] is empty; a named dep list needs at least one dep
+  (drop the name)`. A group's names are the names its deps carry. An empty
+  list (`[]`, or `{"": []}`) is still a group with no deps.
 - The same dep under two names is two members: `:G|a` and `:G|b` each take
   it once, and `:G` takes it twice.
 - A name may not contain `|`, `[`, `]`, `:`, `/` or whitespace, and a dict

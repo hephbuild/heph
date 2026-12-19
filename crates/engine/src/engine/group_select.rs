@@ -87,6 +87,29 @@ pub(crate) struct GroupSelectError {
     pub(crate) declared_names: Vec<String>,
 }
 
+/// Whether `def` names its deps: any input carries a dep name. The engine
+/// refuses a def that names some deps and not others, and a name on any def
+/// but a transparent one, right after `parse`; it appends unnamed deferred
+/// and credential edges after that check, so this asks for any, not all.
+pub(crate) fn names_deps(def: &TargetDef) -> bool {
+    def.inputs.iter().any(|input| !input.dep_name.is_empty())
+}
+
+/// The names `def` gives its deps: its inputs' distinct names, sorted. A
+/// group's names are exactly the ones its deps carry; its driver refuses a
+/// name with no deps.
+pub(crate) fn dep_names(def: &TargetDef) -> Vec<String> {
+    let mut names: Vec<&str> = def
+        .inputs
+        .iter()
+        .map(|input| input.dep_name.as_str())
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names.into_iter().map(str::to_owned).collect()
+}
+
 /// The members of the transparent `group` that `outputs` selects (D13).
 ///
 /// `None` and `All` take every member, borrowed. `Exact` takes, for each of
@@ -105,18 +128,17 @@ pub(crate) fn select<'a>(
     names.sort_unstable();
     names.dedup();
 
+    // The names are listed only on a refusal.
     let refuse = |selector: &str, reason| GroupSelectError {
         group: group.addr.clone(),
         selector: selector.to_owned(),
         reason,
-        declared_names: group.dep_names.clone(),
+        declared_names: dep_names(group),
     };
     let mut picked = SmallVec::new();
-    if !group.dep_names.is_empty() {
+    if names_deps(group) {
         for name in names {
-            if !group.dep_names.iter().any(|declared| declared == name) {
-                return Err(refuse(name, SelectRefusal::UnknownName));
-            }
+            let before = picked.len();
             picked.extend(
                 group
                     .inputs
@@ -124,6 +146,12 @@ pub(crate) fn select<'a>(
                     .filter(|input| input.dep_name == name)
                     .map(Cow::Borrowed),
             );
+            // Every name has a dep, so one that took none is not a name;
+            // nor is `""`, which only an unnamed edge the engine appended
+            // could carry.
+            if name.is_empty() || picked.len() == before {
+                return Err(refuse(name, SelectRefusal::UnknownName));
+            }
         }
         return Ok(Selection::Picked(picked));
     }
@@ -265,18 +293,10 @@ mod tests {
     }
 
     fn group(members: Vec<Input>) -> TargetDef {
-        let mut dep_names: Vec<String> = members
-            .iter()
-            .filter(|m| !m.dep_name.is_empty())
-            .map(|m| m.dep_name.clone())
-            .collect();
-        dep_names.sort();
-        dep_names.dedup();
         TargetDef {
             addr: hmodel::htaddr::parse_addr("//p:G").expect("addr"),
             inputs: members,
             transparent: true,
-            dep_names,
             ..Default::default()
         }
     }
@@ -335,11 +355,16 @@ mod tests {
             SelectRefusal::UnknownName
         );
 
-        // A declared name with no deps selects nothing, and is no error.
-        let mut empty = group(vec![member("//p:a", "lib")]);
-        empty.dep_names.push("x".to_owned());
-        let sel = select(&empty, &exact(&["x"])).expect("empty name");
-        assert_eq!(sel.len(), 0);
+        // The names are the inputs' own: an unnamed edge the engine appended
+        // after the dep-name check (a deferred read) neither unnames the
+        // group nor answers to `""`.
+        let mut appended = group(vec![member("//p:a", "lib"), member("//p:read", "")]);
+        appended.inputs.rotate_right(1);
+        let sel = select(&appended, &exact(&["lib"])).expect("lib");
+        assert_eq!(refs(&sel), ["//p:a"]);
+        let e = refused(&appended, &exact(&[""]));
+        assert_eq!(e.reason, SelectRefusal::UnknownName);
+        assert_eq!(e.declared_names, ["lib"]);
 
         // The same dep under two names is two members.
         let twice = group(vec![member("//p:m", "a"), member("//p:m", "b")]);
@@ -354,10 +379,7 @@ mod tests {
 
         // A single unnamed dep passes the name through, its filters kept;
         // the input returned is the rewritten ref, with no dep name.
-        let mut d = member("//p:d[src/*.go]", "");
-        d.dep_name = "stale".to_owned();
-        let mut single = group(vec![d]);
-        single.dep_names.clear();
+        let single = group(vec![member("//p:d[src/*.go]", "")]);
         let sel = select(&single, &exact(&["x"])).expect("pass-through");
         assert_eq!(refs(&sel), ["//p:d|x[src/*.go]"]);
         let through = sel.iter().next().expect("one");

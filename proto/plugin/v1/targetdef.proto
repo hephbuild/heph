@@ -81,10 +81,10 @@ message Input {
   // value the receiver does not know: not said (an unknown value never fails
   // the decode), and a failure names no option.
   InputOrigin origin = 7;
-  // The name a transparent group gave this dep (since 0.24.1); absent means
+  // The name a transparent group gave this dep (since 0.26.1); absent means
   // unnamed. Only a transparent def may carry one. An older peer drops it,
   // which reads as unnamed: its `|name` selection stages the whole group, as
-  // before 0.24.1.
+  // before 0.26.1.
   string dep_name = 8;
 }
 
@@ -201,11 +201,6 @@ message TargetDef {
   // (since 0.21.0). Absent — what every older plugin sends — is none. Never
   // hashed, never an output.
   repeated FailureOutput failure_outputs = 14;
-  // The dep names a transparent def declares, a name with no deps included
-  // (since 0.24.1); absent means it names none. Every input then carries one
-  // of them in `Input.dep_name`. An older peer drops both, which reads as an
-  // unnamed group.
-  repeated string dep_names = 15;
 }
 
 // Where an entrypoint runs. Mirrors driver::targetdef::Workdir.
