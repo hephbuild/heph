@@ -164,6 +164,7 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
                         source_index: 0,
                         acquired_at: SystemTime::now(),
                         key: "k".to_string(),
+                        flight_key: "k".to_string(),
                         from_disk: false,
                         kept: None,
                     },

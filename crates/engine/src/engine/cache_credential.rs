@@ -191,9 +191,13 @@ pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
 }
 
 /// `W`'s default (the engine's `lapse_lock_wait`, D-W19). The remote cache
-/// client's whole refresh wait is bounded by it: well under the cache's 60s
-/// metadata timeout, so a slow source or a sign-in waiting on a browser in
-/// another terminal costs one skipped operation, not a timed-out one (D-W5).
+/// client's whole refresh wait is bounded by it, the wait for a
+/// [`REFRESH_CLI_MAX`] permit before it creates a flight included: well
+/// under the cache's 60s metadata timeout, so a slow source, a full permit
+/// pool or a sign-in waiting on a browser in another terminal costs one
+/// skipped operation, not a timed-out one (D-W5).
+///
+/// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
 /// Every other refresh (a target's, a helper socket's, a nested one) waits at
 /// most `W`, and at most its source's `timeout`, while its flight waits on
 /// another process's hold of the credential lock (D33). Either way the waiter
@@ -1631,12 +1635,12 @@ impl Engine {
     /// built outside a fetch) leaves a lapse to skip the operation.
     fn refresher(self: &Arc<Self>, acquired: &Acquired) -> Option<Refresher> {
         let kept = acquired.kept.clone()?;
-        // A cache credential is acquired under the root chain (above).
+        // A cache credential is acquired under the root chain (above): its
+        // refreshes re-run into the root chain's cell.
         Some(Refresher::new(
             self,
             kept.def().clone(),
             kept.index(),
-            &Chain::root(),
             Some(kept),
         ))
     }
@@ -2187,6 +2191,7 @@ mod tests {
                 source_index: 0,
                 acquired_at: SystemTime::now(),
                 key: key.into(),
+                flight_key: key.into(),
                 from_disk: false,
                 kept: None,
             }
@@ -2300,7 +2305,19 @@ mod tests {
                 let calls = Arc::clone(&calls);
                 Arc::new(move || {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    async { Err(anyhow::anyhow!("the vendor CLI says no")) }.boxed()
+                    // `//auth:c`'s own source failing in a refresh's
+                    // flight, as the flight marks it (I-W6).
+                    async {
+                        Err(anyhow::anyhow!("the vendor CLI says no").context(
+                            crate::engine::credential::AcquireFailed {
+                                addr: addr("//auth:c"),
+                                source: "env(X)".to_string(),
+                                sign_in: false,
+                                remember: true,
+                            },
+                        ))
+                    }
+                    .boxed()
                 })
             };
             let cell = Arc::new(CredentialCell::default());
@@ -2377,6 +2394,7 @@ mod tests {
             source_index: 0,
             acquired_at: SystemTime::UNIX_EPOCH,
             key: "k".into(),
+            flight_key: "k".into(),
             from_disk: true,
             kept: None,
         };

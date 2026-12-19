@@ -88,8 +88,15 @@ fn run_of(source: &Arc<Source>) -> FakeRun {
                     acquired_at: SystemTime::now(),
                     ..acquired(material("fresh", None))
                 })),
+                // The credential's own source failing in a refresh's
+                // flight, as the flight marks it (I-W6).
                 Some(Failure::Source) => Err(anyhow::anyhow!("the CLI exited 1: session expired")
-                    .context(format!("refresh credential {credential} via exec(cli)"))),
+                    .context(crate::engine::credential::AcquireFailed {
+                        addr: credential,
+                        source: "exec(cli)".to_string(),
+                        sign_in: false,
+                        remember: true,
+                    })),
                 Some(Failure::Cancelled) => Err(hplugin::error::CancelledError.into()),
                 Some(Failure::Busy) => Ok(Rerun::Busy),
             }
@@ -140,6 +147,7 @@ fn acquired(material: Material) -> Acquired {
         source_index: 0,
         acquired_at: SystemTime::now() - Duration::from_secs(7200),
         key: "k".to_string(),
+        flight_key: "k".to_string(),
         from_disk: false,
         kept: None,
     }

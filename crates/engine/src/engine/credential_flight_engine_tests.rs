@@ -336,6 +336,7 @@ impl Harness {
             addr: self.addr.clone(),
             under: Chain::for_consumer(&self.consumer),
             key: key.to_owned(),
+            flight_key: key.to_owned(),
             index: 0,
             kept,
             def: Arc::clone(&self.def),
@@ -383,6 +384,7 @@ async fn refresh_waits_past_20s_for_an_in_process_command() {
             &res,
             &hcore::hasync::StdCancellationToken::new(),
             RefreshScrub::LogsOnly,
+            PermitClass::Exempt,
             WaitBound::None,
         )
         .await
@@ -435,6 +437,7 @@ async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
                 &res,
                 &token,
                 RefreshScrub::LogsOnly,
+                PermitClass::Exempt,
                 WaitBound::None,
             ),
         )
@@ -468,6 +471,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
                 &h.nested("k", None),
                 &token,
                 RefreshScrub::LogsOnly,
+                PermitClass::Exempt,
                 WaitBound::None,
             ),
         )
@@ -488,6 +492,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         source_index: 0,
         acquired_at: SystemTime::now(),
         key: "k".to_owned(),
+        flight_key: "k".to_owned(),
         from_disk: false,
         kept: None,
     };
@@ -503,6 +508,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
             &h.nested("k", None),
             &token,
             RefreshScrub::LogsOnly,
+            PermitClass::Exempt,
             WaitBound::None,
         ),
     )
@@ -522,6 +528,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
             &h.nested("k2", Some(res)),
             &token,
             RefreshScrub::LogsOnly,
+            PermitClass::Exempt,
             WaitBound::None,
         ),
     )
@@ -553,6 +560,7 @@ async fn a_flight_killed_before_it_starts_runs_no_command() {
         nested: Vec::new(),
         answers: Arc::default(),
         origin: Origin::Fetch,
+        permit: parking_lot::Mutex::new(None),
         seed,
     };
     let err = tokio::time::timeout(NO_WAIT, flight.run())
@@ -604,6 +612,7 @@ async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
             &parent,
             rs.ctoken(),
             RefreshScrub::Consumer(&rs, &chain),
+            PermitClass::Exempt,
             WaitBound::None,
         ),
     )
@@ -677,6 +686,7 @@ impl CredentialSource for AsksThenFails {
             source_index: self.nested.index,
             acquired_at: SystemTime::UNIX_EPOCH,
             key: self.nested.key.clone(),
+            flight_key: self.nested.key.clone(),
             from_disk: false,
             kept: self.nested.kept.clone(),
         };
@@ -755,6 +765,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
         nested: Vec::new(),
         answers,
         origin: Origin::Refresh,
+        permit: parking_lot::Mutex::new(None),
         seed: Seed {
             id: u64::MAX,
             token: hcore::hasync::StdCancellationToken::new(),
@@ -788,6 +799,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
             &parent,
             &token,
             RefreshScrub::LogsOnly,
+            PermitClass::Exempt,
             WaitBound::None,
         ),
     )
@@ -1002,6 +1014,7 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
             &res,
             &token,
             RefreshScrub::LogsOnly,
+            PermitClass::Exempt,
             WaitBound::None,
         ),
     )
@@ -1036,6 +1049,7 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
             &res,
             &token,
             RefreshScrub::LogsOnly,
+            PermitClass::Exempt,
             WaitBound::None,
         ),
     )
@@ -1062,6 +1076,7 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
         nested: Vec::new(),
         answers: Arc::default(),
         origin: Origin::Refresh,
+        permit: parking_lot::Mutex::new(None),
         seed: Seed {
             id: u64::MAX,
             token: flight_token.clone(),
@@ -1136,6 +1151,7 @@ async fn a_nested_answer_that_is_not_material_is_not_remembered() {
         nested: Vec::new(),
         answers,
         origin: Origin::Refresh,
+        permit: parking_lot::Mutex::new(None),
         seed: Seed {
             id: u64::MAX,
             token: hcore::hasync::StdCancellationToken::new(),
@@ -1169,6 +1185,7 @@ async fn a_nested_answer_that_is_not_material_is_not_remembered() {
             &parent,
             &token,
             RefreshScrub::LogsOnly,
+            PermitClass::Exempt,
             WaitBound::None,
         ),
     )

@@ -251,17 +251,6 @@ impl Chain {
         &self.keys
     }
 
-    /// Only the keys: what a refresh re-runs under, so it reads and writes
-    /// the store entry and the cell the first fetch did. The visited path
-    /// and the consumer belong to the walk that acquired it, not to a
-    /// refresh.
-    pub(crate) fn keys_only(&self) -> Self {
-        Self {
-            keys: self.keys.clone(),
-            ..Self::default()
-        }
-    }
-
     /// The target the chain is acquired for, when there is one.
     pub(crate) fn consumer(&self) -> Option<&Addr> {
         self.consumer.as_ref()
@@ -390,6 +379,12 @@ pub struct Acquired {
     /// The store key this was cached under. A child credential folds its
     /// parents' keys into its own.
     pub key: String,
+    /// The resolution key before any `env_digest` is folded in (cq 9): what
+    /// the command flight and the credential lock that produced it are keyed
+    /// by, which a refresh joins. Equal to `key` for material whose source
+    /// derives nothing from the host environment, the only material the
+    /// store keeps.
+    pub(crate) flight_key: String,
     /// Whether it came from the disk tier rather than being freshly acquired.
     pub from_disk: bool,
     /// The resolution that produced it, which a refresh starts from: a
@@ -408,6 +403,7 @@ impl Acquired {
             source: source.to_owned(),
             source_index: 0,
             acquired_at: SystemTime::UNIX_EPOCH,
+            flight_key: key.clone(),
             key,
             from_disk: false,
             kept: None,
@@ -462,8 +458,28 @@ pub struct RefreshCannot {
     pub why: CannotRefresh,
 }
 
+/// Who waits on a refresh from a kept resolution
+/// ([`Engine::rerun_without_engine`]): what decides its bound and its
+/// [`PermitClass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshWaiter {
+    /// A target's hold (its timer, its helper socket): D33's `W` over the
+    /// time its flight waits on another process. `nested`: the hold is a
+    /// credential command's, served through the helper socket its command
+    /// flight handed it, and takes no permit (D-W10).
+    Target { nested: bool },
+    /// The remote cache client: one `W` over its whole wait, the permit
+    /// included (D-W5).
+    CacheClient,
+}
+
 /// What [`Engine::rerun_without_engine`] came to.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per refresh, moved straight into the holder's Fetched; \
+              never stored or collected"
+)]
 pub(crate) enum Rerun {
     Acquired(Acquired),
     /// The source cannot re-run from what is kept ([`RefreshCannot`]), and
@@ -498,6 +514,32 @@ impl WaitBound {
     fn passed(self) -> bool {
         matches!(self, Self::Deadline(d) if tokio::time::Instant::now() >= d)
     }
+}
+
+/// Whether a command flight a wait creates counts against
+/// [`REFRESH_CLI_MAX`](crate::engine::live_credential::REFRESH_CLI_MAX)
+/// (R-I13, D-W10).
+///
+/// The permit comes before the flight: a waiter of class
+/// [`TopLevel`](Self::TopLevel) joins a flight already on its key with no
+/// permit, and only when it would create one takes a permit and moves it
+/// into the flight, which holds it until its command exits (through any
+/// detach) or gives it back before it waits on another process's credential
+/// lock (D-W11). So no flight ever waits on a permit: a permit holder waits
+/// only on its own command, which heph bounds, on the lock, which it waits
+/// for with no permit, and on nested flights, which take none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermitClass {
+    /// A top-level refresh: a target's (its timer, its helper socket), the
+    /// remote cache client's, or a first fetch that found the key's material
+    /// lapsed (D-W20). The nested credentials it refreshes first (step 2 of
+    /// refresh mode) are top-level too: each finishes before the caller
+    /// takes its own permit, so none is held across another's wait (A1).
+    TopLevel,
+    /// Takes none: a refresh through the helper socket of a credential's own
+    /// command, whose flight holds a permit already, at any depth below it
+    /// (A1), and a first fetch with nothing lapsed.
+    Exempt,
 }
 
 /// The path check of a refresh: only a source component's command, run
@@ -814,13 +856,8 @@ impl std::error::Error for CredentialLockBusy {}
 /// Which credential-store entry a source acquisition takes instead of
 /// running the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "cred/4 step 2: B's store peek decides the permit (D-W20)"
-)]
 pub(crate) enum StoreHit {
-    /// Any entry still usable: a first fetch, and a cache client whose
-    /// material lapsed.
+    /// Any entry still usable: a fetch's, before it creates a flight.
     Usable,
     /// Only an entry before its own refresh point (R-I3, R-D5) that expires
     /// later than the material a run holds, expiring at the given time (R-D6):
@@ -832,11 +869,8 @@ pub(crate) enum StoreHit {
 }
 
 impl StoreHit {
-    #[expect(
-        dead_code,
-        reason = "cred/4 step 2: B's store peek decides the permit (D-W20)"
-    )]
-    fn get(
+    /// The entry under `key` this hit takes, read at `now`.
+    pub(crate) fn get(
         self,
         store: &CredentialStore,
         key: &str,
@@ -1270,10 +1304,6 @@ impl CredentialCell {
     }
 
     /// The resolution key of the current material, usable or not.
-    #[expect(
-        dead_code,
-        reason = "cred/4 step 2: failure memory follows I-W6 (known item 4)"
-    )]
     fn current_key(&self) -> Option<String> {
         self.current.read().as_ref().map(|a| a.key.clone())
     }
@@ -1283,10 +1313,6 @@ impl CredentialCell {
     /// is as the failure left it. A consumer's first fetch takes it as its
     /// answer, typed and worded as a fetch of its own would fail, rather
     /// than running the source again. Costs no stat when none is remembered.
-    #[expect(
-        dead_code,
-        reason = "cred/4 step 2: failure memory follows I-W6 (known item 4)"
-    )]
     async fn remembered_source_failure(
         &self,
         addr: &Addr,
@@ -1349,10 +1375,11 @@ impl CredentialCell {
         later
     }
 
-    /// The current material when it is usable at `now` and is what resolution
-    /// key `key` stored: what a flight's re-check may answer with.
-    fn usable_under(&self, now: SystemTime, key: &str) -> Option<Acquired> {
-        self.usable(now).filter(|a| a.key == key)
+    /// The current material when it is usable at `now` and came from the
+    /// flight on `flight_key` ([`Acquired::flight_key`]): what a flight's
+    /// re-check may answer with.
+    fn usable_under(&self, now: SystemTime, flight_key: &str) -> Option<Acquired> {
+        self.usable(now).filter(|a| a.flight_key == flight_key)
     }
 
     /// The resolution that produced the current material, usable or not,
@@ -1612,6 +1639,15 @@ impl Engine {
             if let Some(a) = cell.usable(SystemTime::now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
+            }
+            // D37: a refresh of this credential's own source failed, and
+            // its entry has not moved since: that failure is the answer,
+            // with no source run (I-W6 decided what was remembered).
+            if let Some(e) = cell
+                .remembered_source_failure(addr, self.credential_store())
+                .await
+            {
+                return Err(e);
             }
             let (crs, def) =
                 &*walk.get_or_insert_with(|| (rs.with_parent(addr.clone()), Arc::new(def.clone())));
@@ -2077,6 +2113,7 @@ impl Engine {
                 addr: cred_addr,
                 under: inner.clone(),
                 key: got.key.clone(),
+                flight_key: got.flight_key.clone(),
                 index: got.source_index,
                 kept: got.kept.clone(),
                 def: cred_def,
@@ -2212,6 +2249,7 @@ impl Engine {
             source_index: index,
             acquired_at,
             key,
+            flight_key: res.key.clone(),
             from_disk: false,
             kept: Some(Arc::clone(res)),
         })
@@ -2265,41 +2303,83 @@ impl Engine {
                     )
                 })?;
                 refreshable(addr, source)?;
-                let label = source.label();
-                // On the credential's own state, as a walk is: what it
-                // resolves are edges from `addr`.
-                let crs = rs.with_parent(addr.clone());
-                let runners = Arc::new(WalkRunners::default());
-                Arc::new(
-                    self.resolve_source(&crs, addr, &def, source_index, chain, runners)
-                        .await
-                        .with_context(|| format!("refresh credential {addr} via {label}"))?,
-                )
+                self.resolve_for_refresh(rs, addr, &def, source_index, chain)
+                    .await?
             }
         };
         let scrub = RefreshScrub::Consumer(rs, chain);
         let fresh = self
-            .refresh_from(addr, &cell, &res, rs.ctoken(), scrub, self.refresh_bound())
+            .refresh_from(
+                addr,
+                &cell,
+                &res,
+                rs.ctoken(),
+                scrub,
+                PermitClass::TopLevel,
+                self.refresh_bound(),
+            )
             .await?;
         scrub.scrub(&fresh);
         Ok(fresh.material)
     }
 
-    // r5: cred/4 retired `refresh_credential_source` for `live_credential`;
-    // the lower layers' tests still call it (port them in cred/4 step 2).
+    /// Resolve `def`'s source `source_index` once on `rs` (phase B with no
+    /// probe: the host already chose), for a refresh of material that kept
+    /// no resolution.
+    async fn resolve_for_refresh(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &Arc<CredentialDef>,
+        source_index: usize,
+        chain: &Chain,
+    ) -> anyhow::Result<Arc<Resolution>> {
+        let label = def
+            .sources
+            .get(source_index)
+            .map(SourceDecl::label)
+            .unwrap_or_default();
+        // On the credential's own state, as a walk is: what it resolves are
+        // edges from `addr`.
+        let crs = rs.with_parent(addr.clone());
+        let runners = Arc::new(WalkRunners::default());
+        Ok(Arc::new(
+            self.resolve_source(&crs, addr, def, source_index, chain, runners)
+                .await
+                .with_context(|| format!("refresh credential {addr} via {label}"))?,
+        ))
+    }
 
     /// A live hold on `addr`'s material `held`, as a helper would have it
     /// (no run): what tests drive the refresh path through. Resolves the
-    /// declaration now; `held` names the chosen source and the key.
+    /// declaration now; `held` names the chosen source and the key. Material
+    /// that kept no resolution (built outside a fetch) gets one resolved
+    /// once here, as [`refresh_credential_source`] does, when its source
+    /// refreshes at all.
+    ///
+    /// [`refresh_credential_source`]: Self::refresh_credential_source
     #[cfg(any(test, feature = "test-support"))]
     pub async fn live_credential(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
-        held: Acquired,
+        mut held: Acquired,
     ) -> anyhow::Result<Arc<crate::engine::live_credential::LiveCredential>> {
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
         let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
+        if held.kept.is_none()
+            && def
+                .sources
+                .get(held.source_index)
+                .is_some_and(|s| refreshable(addr, s).is_ok())
+        {
+            let def = Arc::new(def.clone());
+            let res = self
+                .resolve_for_refresh(rs, addr, &def, held.source_index, &Chain::root())
+                .await?;
+            held.flight_key.clone_from(&res.key);
+            held.kept = Some(res);
+        }
         Ok(crate::engine::live_credential::LiveCredential::new(
             self,
             addr,
@@ -2311,48 +2391,58 @@ impl Engine {
         ))
     }
 
-    /// Re-run the source a cache credential's first fetch chose, for a cache
-    /// client whose material lapsed mid-operation (D11, D29, D33).
+    /// Re-run the source a holder's material came from, for a holder outside
+    /// any request whose material lapsed: a target's live hold (its timer,
+    /// its helper socket) or a cache client mid-operation (D11, D29, D33).
     ///
     /// Refresh mode from the kept resolution `res` (the one the first fetch
-    /// produced the material with): no request state, no spec, no tool, no
-    /// result lock, no edge. A source that cannot re-run in place
-    /// ([`RefreshCannot`]: a target source, one under a runner, tools with no
-    /// kept sandbox here, a nested credential with nothing held) is
-    /// [`Rerun::Cannot`]. The whole wait is bounded by `lock_wait`
-    /// ([`WaitBound::Deadline`]): past it, the refresh **detaches** from the
-    /// flight it waits on and answers [`Rerun::Busy`]. The flight runs on to
-    /// its source's bound and publishes, so a later operation finds the
-    /// material (D-W12). A timeout around the wait would instead drop its
-    /// attachment as a cancel, and kill a flight this was the only waiter of.
+    /// produced the material with) into `cell`, the one the holder's chain
+    /// names (a nested credential's own, for a credential command's hold): no
+    /// request state, no spec, no tool, no result lock, no edge (D-W18). It
+    /// joins the command flight on `res`'s key, which every holder of the
+    /// credential and a first fetch share, or creates it. A source that
+    /// cannot re-run in place ([`RefreshCannot`]: a target source, one under
+    /// a runner, tools with no kept sandbox here, a nested credential with
+    /// nothing held) is [`Rerun::Cannot`].
+    ///
+    /// `waiter` bounds the wait: a target's by D33's `W`, the cache client's
+    /// whole wait by `W` ([`WaitBound::Deadline`]). Past it, the refresh
+    /// **detaches** from the flight it waits on and answers [`Rerun::Busy`].
+    /// The flight runs on to its source's bound and publishes, so a later
+    /// refresh finds the material (D-W12). A timeout around the wait would
+    /// instead drop its attachment as a cancel, and kill a flight this was
+    /// the only waiter of. Dropping this future leaves as a cancel.
     pub(crate) async fn rerun_without_engine(
         self: &Arc<Self>,
         addr: &Addr,
+        cell: &Arc<CredentialCell>,
         res: &Arc<Resolution>,
-        lock_wait: std::time::Duration,
+        waiter: RefreshWaiter,
     ) -> anyhow::Result<Rerun> {
-        // The first fetch walked under the root chain: its cell.
-        let cell = self
-            .credential_cache
-            .cell(&addr.format(), Chain::root().keys());
-        // No request: nothing cancels this wait but its bound.
+        // No request: nothing cancels this wait but its bound, or its drop.
         let token = hcore::hasync::StdCancellationToken::new();
-        let bound = WaitBound::Deadline(tokio::time::Instant::now() + lock_wait);
-        match self
-            .refresh_from(addr, &cell, res, &token, RefreshScrub::LogsOnly, bound)
-            .await
-        {
-            Ok(acquired) => Ok(Rerun::Acquired(acquired)),
-            Err(e) => {
-                if let Some(cannot) = hcore::hmemoizer::find::<RefreshCannot>(&e) {
-                    Ok(Rerun::Cannot(cannot.why))
-                } else if hcore::hmemoizer::find::<CredentialLockBusy>(&e).is_some() {
-                    Ok(Rerun::Busy)
-                } else {
-                    Err(e)
-                }
+        let (class, bound) = match waiter {
+            RefreshWaiter::Target { nested: true } => (PermitClass::Exempt, self.refresh_bound()),
+            RefreshWaiter::Target { nested: false } => {
+                (PermitClass::TopLevel, self.refresh_bound())
             }
-        }
+            RefreshWaiter::CacheClient => (
+                PermitClass::TopLevel,
+                WaitBound::Deadline(tokio::time::Instant::now() + self.lapse_lock_wait()),
+            ),
+        };
+        rerun_of(
+            self.refresh_from(
+                addr,
+                cell,
+                res,
+                &token,
+                RefreshScrub::LogsOnly,
+                class,
+                bound,
+            )
+            .await,
+        )
     }
 
     /// D33's bound on a refresh: `W`, over the time its flight waits on
@@ -2954,13 +3044,19 @@ impl Engine {
         }
 
         let store = self.credential_store();
+        // D-W20: material for this key that lapsed (in the cell, or an entry
+        // the read below finds unusable) makes this fetch a refresh, which
+        // counts against the process's cap if it creates the flight. Peeked
+        // before the sweep, which would remove a lapsed entry unseen.
+        let lapsed = cell.current().is_some_and(|a| a.flight_key == res.key)
+            || store.entry_stamp(&res.key).is_some();
         self.sweep_credential_store_once();
         // The entry's own acquisition time rides back with it. Substituting `now`
         // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
         // exactly the entries that have been sitting longest, so a one-hour token
         // read with seventy seconds left would be handed out with a 35-second
         // margin instead of the sixty it was written to have.
-        if let Some(hit) = store.get(&res.key, SystemTime::now()) {
+        if let Some(hit) = StoreHit::Usable.get(&store, &res.key, SystemTime::now()) {
             return Ok(from_store(hit, res));
         }
 
@@ -2986,12 +3082,18 @@ impl Engine {
                 }
                 // Phase C of a fetch: no clock on another process's sign-in,
                 // which is what a first fetch waits for (T31).
+                let class = if lapsed {
+                    PermitClass::TopLevel
+                } else {
+                    PermitClass::Exempt
+                };
                 self.command_flight(
                     cell,
                     addr,
                     res,
                     nested,
                     origin,
+                    class,
                     crs.ctoken(),
                     WaitBound::None,
                 )
@@ -3004,10 +3106,16 @@ impl Engine {
     /// Join the command flight on `res`'s key, or create it with `nested`
     /// (what C took of the source's own credentials), and wait on it until
     /// `token` is cancelled or `bound` passes (then it detaches).
+    ///
+    /// A [`PermitClass::TopLevel`] waiter joins a flight in the air with no
+    /// permit; only when it would create one does it take a permit first
+    /// (holding nothing else), and move it into the flight. A flight that
+    /// appeared meanwhile is joined, and the permit given back (D-W10).
     #[expect(
         clippy::too_many_arguments,
         reason = "a flight's identity (cell, addr, res), what it is seeded \
-                  with (nested, origin) and how this waiter waits (token, bound)"
+                  with (nested, origin, class) and how this waiter waits \
+                  (token, bound)"
     )]
     async fn command_flight(
         self: &Arc<Self>,
@@ -3016,6 +3124,7 @@ impl Engine {
         res: &Arc<Resolution>,
         nested: Vec<Acquired>,
         origin: Origin,
+        class: PermitClass,
         token: &hcore::hasync::StdCancellationToken,
         bound: WaitBound,
     ) -> anyhow::Result<Acquired> {
@@ -3027,7 +3136,20 @@ impl Engine {
             }
             b => b,
         };
+        let permit = match class {
+            PermitClass::Exempt => None,
+            PermitClass::TopLevel => {
+                // A join adds no command run: no permit.
+                if let Some((id, done)) = cell.flights.join(&res.key, FlightKind::Command) {
+                    let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, false);
+                    return await_flight(token, attached, done, bound, addr).await;
+                }
+                Some(refresh_permit(token, bound, addr).await?)
+            }
+        };
         let fe = FlightEngine::of(self);
+        // `permit` moves into the flight this creates; when a flight is
+        // joined instead, the closure drops it unrun: given back.
         let (id, owner, done) =
             cell.flights
                 .join_or_create(&res.key, FlightKind::Command, |seed| {
@@ -3040,6 +3162,7 @@ impl Engine {
                         nested,
                         answers: Arc::default(),
                         origin,
+                        permit: parking_lot::Mutex::new(permit),
                         seed,
                     };
                     let handle = tokio::spawn(flight.run());
@@ -3057,12 +3180,20 @@ impl Engine {
     /// ([`refresh_nested`](Self::refresh_nested)), then the store, then the
     /// command flight on `res`'s key, joined or created. Only a source
     /// component's command without a runner runs this way; anything else is
-    /// [`RefreshCannot`]. It takes no permit and holds nothing while it
-    /// waits but its attachment to a flight, which `token` ends as a cancel
-    /// and `bound` ends as a detach ([`CredentialLockBusy`]). Every wait in
-    /// it, nested refreshes included, is on such an attachment under the
-    /// same `bound`.
+    /// [`RefreshCannot`]. It holds nothing while it waits but its attachment
+    /// to a flight, which `token` ends as a cancel and `bound` ends as a
+    /// detach ([`CredentialLockBusy`]), and, of class
+    /// [`PermitClass::TopLevel`] only, the wait for a permit right before it
+    /// creates a flight, when it holds nothing at all. Every wait in it,
+    /// nested refreshes included, is under the same `bound` and `class`: a
+    /// nested credential's refresh finishes before this one takes its own
+    /// permit (A1).
     #[async_recursion::async_recursion]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what is refreshed (addr, cell, res) and how this waiter \
+                  waits (token, scrub, class, bound)"
+    )]
     pub(crate) async fn refresh_from<'a>(
         self: &'a Arc<Self>,
         addr: &'a Addr,
@@ -3070,6 +3201,7 @@ impl Engine {
         res: &'a Arc<Resolution>,
         token: &'a hcore::hasync::StdCancellationToken,
         scrub: RefreshScrub<'a>,
+        class: PermitClass,
         bound: WaitBound,
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
@@ -3116,7 +3248,7 @@ impl Engine {
             let mut nested = Vec::with_capacity(res.nested.len());
             for n in &res.nested {
                 let got = self
-                    .refresh_nested(n, token, scrub, bound)
+                    .refresh_nested(n, token, scrub, class, bound)
                     .await
                     .with_context(|| {
                         format!("{addr} source {} needs {}", source.label(), n.addr)
@@ -3132,7 +3264,16 @@ impl Engine {
                 return Ok(a);
             }
             match self
-                .command_flight(cell, addr, res, nested, Origin::Refresh, token, bound)
+                .command_flight(
+                    cell,
+                    addr,
+                    res,
+                    nested,
+                    Origin::Refresh,
+                    class,
+                    token,
+                    bound,
+                )
                 .await
             {
                 Ok(a) => {
@@ -3166,10 +3307,11 @@ impl Engine {
         n: &NestedDecl,
         token: &hcore::hasync::StdCancellationToken,
         scrub: RefreshScrub<'_>,
+        class: PermitClass,
         bound: WaitBound,
     ) -> anyhow::Result<Acquired> {
         let cell = self.credential_cache.cell(&n.addr.format(), n.under.keys());
-        if let Some(a) = cell.usable_under(SystemTime::now(), &n.key) {
+        if let Some(a) = cell.usable_under(SystemTime::now(), &n.flight_key) {
             return Ok(a);
         }
         let kept = cell.kept_under(&n.key).or_else(|| n.kept.clone());
@@ -3178,8 +3320,9 @@ impl Engine {
             cell.publish(a.clone());
             return Ok(a);
         }
-        if let Some((id, done)) = cell.flights.join(&n.key, FlightKind::Command) {
-            let attached = Attached::new(Arc::clone(&cell), n.key.clone(), id, false);
+        // Flights are keyed before the `env_digest` (cq 9).
+        if let Some((id, done)) = cell.flights.join(&n.flight_key, FlightKind::Command) {
+            let attached = Attached::new(Arc::clone(&cell), n.flight_key.clone(), id, false);
             // A4: a nested refresh applies D33's bound too.
             match await_flight(token, attached, done, bound, &n.addr).await {
                 Ok(a) => return Ok(a),
@@ -3197,7 +3340,7 @@ impl Engine {
             }
             .into());
         };
-        self.refresh_from(&n.addr, &cell, &res, token, scrub, bound)
+        self.refresh_from(&n.addr, &cell, &res, token, scrub, class, bound)
             .await
     }
 
@@ -3699,6 +3842,7 @@ impl Engine {
                     &res,
                     rs.ctoken(),
                     RefreshScrub::Consumer(rs, &chain),
+                    PermitClass::TopLevel,
                     self.refresh_bound(),
                 )
                 .await
@@ -3946,9 +4090,9 @@ impl Engine {
                         LiveRun::new(rs, slot.chain.consumer(), slot.log, None),
                         None,
                     ),
-                    HelperOwner::Flight(answers) => {
-                        (LiveRun::detached(), Some(Arc::clone(answers)))
-                    }
+                    // Served inside a flight that holds a permit: its
+                    // refreshes take none (D-W10).
+                    HelperOwner::Flight(answers) => (LiveRun::nested(), Some(Arc::clone(answers))),
                 };
                 let live = slot.teardown.live_credential(addr, || {
                     LiveCredential::new(
@@ -5912,6 +6056,8 @@ struct NestedDecl {
     /// The chain it was acquired under.
     under: Chain,
     key: String,
+    /// Its [`Acquired::flight_key`]: the flight a refresh of it joins.
+    flight_key: String,
     /// The source it came from, in its own chain.
     index: usize,
     /// The resolution that produced it, which a refresh of this source
@@ -5993,6 +6139,12 @@ struct CommandFlight {
     /// socket, which a failure of the source is put down to (A4).
     answers: Arc<crate::engine::credential_flight::NestedAnswers>,
     origin: Origin,
+    /// The permit a top-level waiter moved in when it created the flight
+    /// (D-W10): held until the command exits, through any detach, or given
+    /// back before a wait on another process's lock and never taken again
+    /// (D-W11, A6). Taking one while holding the lock would make a permit
+    /// holder wait on a permit.
+    permit: parking_lot::Mutex<Option<tokio::sync::SemaphorePermit<'static>>>,
     seed: Seed,
 }
 
@@ -6028,13 +6180,19 @@ impl CommandFlight {
         self.seed.phase.set(Phase::AwaitingOtherProcess);
         let _guard = match self.fe.lock.try_write(key)? {
             Some(g) => g,
-            None => tokio::select! {
+            // Another process holds it, for as long as its sign-in takes:
+            // wait without a permit (D-W11), so this flight's own waiters
+            // never wait on another process through one.
+            None => {
+                drop(self.permit.lock().take());
+                tokio::select! {
                 biased;
                 () = hcore::hasync::Cancellable::cancelled(&self.seed.token) => {
                     return Err(FlightCancelled.into());
                 }
                 g = self.fe.lock.write(key) => g.with_context(|| format!("lock credential {addr}"))?,
-            },
+                }
+            }
         };
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
@@ -6284,6 +6442,40 @@ async fn await_flight(
     }
 }
 
+/// A [`REFRESH_CLI_MAX`](crate::engine::live_credential::REFRESH_CLI_MAX)
+/// permit for a top-level waiter about to create a command flight
+/// ([`PermitClass`]), waited for while it holds nothing: no flight, no lock.
+/// Every holder is a flight whose wait is bounded without a permit (D-W10,
+/// D-W11), so this wait ends. Until `token` is cancelled, or for the cache
+/// client `bound`'s deadline, which covers its whole wait (D-W5).
+async fn refresh_permit(
+    token: &hcore::hasync::StdCancellationToken,
+    bound: WaitBound,
+    addr: &Addr,
+) -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
+    let started = tokio::time::Instant::now();
+    let deadline = async {
+        match bound {
+            WaitBound::Deadline(d) => tokio::time::sleep_until(d).await,
+            WaitBound::None | WaitBound::OtherProcess(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = hcore::hasync::Cancellable::cancelled(token) => {
+            Err(hplugin::error::CancelledError.into())
+        }
+        permit = crate::engine::live_credential::refresh_cli_permit() => {
+            permit.ok_or_else(|| anyhow::anyhow!("credential {addr}: the refresh permits closed"))
+        }
+        () = deadline => Err(CredentialLockBusy {
+            addr: addr.clone(),
+            waited: started.elapsed(),
+        }
+        .into()),
+    }
+}
+
 /// A source's own `timeout`, which D33's bound never exceeds:
 /// [`SOURCE_DEFAULT_BOUND`] for a source that runs no command.
 fn source_timeout(source: &SourceDecl) -> std::time::Duration {
@@ -6431,6 +6623,8 @@ fn stored(
         source_index: index,
         acquired_at: hit.acquired_at,
         key: key.to_owned(),
+        // The store keeps no material keyed by an `env_digest`.
+        flight_key: key.to_owned(),
         from_disk: true,
         kept,
     }
@@ -6470,7 +6664,6 @@ fn source_failed(
 /// credential's own, so a nested credential's failure is not the outer
 /// one's. A cancel, a `Busy`, a first fetch, `InputsLapsed`,
 /// `NestedNotMaterial` and `RunnerNotResolved` carry no marker.
-#[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
 pub(crate) fn remembered_failure(e: &anyhow::Error, credential: &Addr) -> bool {
     hcore::hmemoizer::find::<AcquireFailed>(e).is_some_and(|f| f.remember && f.addr == *credential)
         || hcore::hmemoizer::find::<AuthRequiredError>(e)
@@ -6507,6 +6700,82 @@ fn flight_future(
     }
     .boxed()
     .shared()
+}
+
+/// A refresh's end as [`Rerun`]: a typed [`RefreshCannot`] is `Cannot`, a
+/// detach at its bound ([`CredentialLockBusy`]) is `Busy`.
+fn rerun_of(refreshed: anyhow::Result<Acquired>) -> anyhow::Result<Rerun> {
+    match refreshed {
+        Ok(acquired) => Ok(Rerun::Acquired(acquired)),
+        Err(e) => {
+            if let Some(cannot) = hcore::hmemoizer::find::<RefreshCannot>(&e) {
+                Ok(Rerun::Cannot(cannot.why))
+            } else if hcore::hmemoizer::find::<CredentialLockBusy>(&e).is_some() {
+                Ok(Rerun::Busy)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// A test's stand-in for a refresh's command flight: `fake` runs in a
+/// command flight on `key` in `cell`'s flight map, joined or created as
+/// [`Engine::rerun_without_engine`]'s is, under a permit of `permits` (the
+/// process's when `None`) taken inside the flight. The flight's token drops
+/// `fake` when its last waiter leaves by cancel (R-I1).
+#[cfg(test)]
+pub(crate) async fn fake_flight(
+    cell: &Arc<CredentialCell>,
+    key: &str,
+    addr: &Addr,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
+    fake: crate::engine::live_credential::FakeRun,
+) -> anyhow::Result<Rerun> {
+    let (id, owner, done) = cell
+        .flights
+        .join_or_create(key, FlightKind::Command, |seed| {
+            let id = seed.id;
+            let own_key = key.to_owned();
+            let run = enclose::enclose!((cell, addr) async move {
+                let _remove = RemoveOnExit {
+                    cell: Arc::clone(&cell),
+                    key: own_key,
+                    id: seed.id,
+                };
+                let _permit: Box<dyn Send> = match permits {
+                    Some(p) => Box::new(p.acquire_owned().await),
+                    None => Box::new(crate::engine::live_credential::refresh_cli_permit().await),
+                };
+                let fake = async {
+                    match fake().await {
+                        Ok(Rerun::Acquired(a)) => Ok(a),
+                        Ok(Rerun::Cannot(why)) => Err(RefreshCannot {
+                            credential: addr.clone(),
+                            why,
+                        }
+                        .into()),
+                        Ok(Rerun::Busy) => Err(CredentialLockBusy {
+                            addr: addr.clone(),
+                            waited: std::time::Duration::ZERO,
+                        }
+                        .into()),
+                        Err(e) => Err(e),
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = hcore::hasync::Cancellable::cancelled(&seed.token) => {
+                        Err(Arc::new(anyhow::Error::new(FlightCancelled)))
+                    }
+                    r = fake => r.map_err(Arc::new),
+                }
+            });
+            flight_future(tokio::spawn(run), Arc::clone(cell), key.to_owned(), id)
+        });
+    let attached = Attached::new(Arc::clone(cell), key.to_owned(), id, owner);
+    let token = hcore::hasync::StdCancellationToken::new();
+    rerun_of(await_flight(&token, attached, done, WaitBound::None, addr).await)
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -6733,6 +7002,7 @@ mod tests {
             source_index: 0,
             acquired_at: SystemTime::UNIX_EPOCH,
             key: "k".to_string(),
+            flight_key: "k".to_string(),
             from_disk: false,
             kept: None,
         };
