@@ -232,8 +232,10 @@ pub fn build_spec(
     );
     config.insert(
         "out".to_string(),
+        // The link archive only: a `go install std` archive is not split, so
+        // a compile reads std from here too (I4).
         Value::Map(HashMap::from([(
-            "a".to_string(),
+            crate::plugingo::addr_util::LIB_ARCHIVE_GROUP.to_string(),
             Value::List(vec![Value::String(out_file)]),
         )])),
     );

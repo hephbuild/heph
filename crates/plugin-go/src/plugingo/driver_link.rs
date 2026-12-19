@@ -15,7 +15,7 @@
 //! toolchain resolution, the same exec runner handling, the same `go tool`
 //! environment.
 
-use crate::plugingo::addr_util::import_path_to_dep_group;
+use crate::plugingo::addr_util::{LibUse, import_path_to_dep_group, lib_dep_ref};
 use crate::plugingo::deps::{DepShape, dep_inputs, dep_origin};
 use crate::plugingo::factors::{BuildMode, Factors};
 use crate::plugingo::listed;
@@ -725,13 +725,14 @@ pub struct LinkParams<'a> {
 pub fn build_link_spec(p: LinkParams) -> TargetSpec {
     let str_list = |v: &[String]| Value::List(v.iter().cloned().map(Value::String).collect());
 
+    // Object code: every lib's link archive, never its export data (I4).
     let mut deps: BTreeMap<String, Value> = p
         .libs
         .iter()
         .map(|(ip, a)| {
             (
                 import_path_to_dep_group(ip),
-                Value::List(vec![Value::String(a.format())]),
+                Value::List(vec![Value::String(lib_dep_ref(a, LibUse::Link))]),
             )
         })
         .collect();
@@ -755,7 +756,7 @@ pub fn build_link_spec(p: LinkParams) -> TargetSpec {
         LinkMain::Test { testmain_lib } => {
             deps.insert(
                 TESTMAIN_DEP_GROUP.to_string(),
-                Value::List(vec![Value::String(testmain_lib.format())]),
+                Value::List(vec![Value::String(lib_dep_ref(testmain_lib, LibUse::Link))]),
             );
             ("", true, ("bin".to_string(), "test_binary".to_string()))
         }

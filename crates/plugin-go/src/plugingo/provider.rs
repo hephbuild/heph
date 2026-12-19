@@ -7620,9 +7620,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         // then when golist did, then when std:install took the toolchain as a
         // tool with `GOENV=off` (D3, D20), then when its prelude took `go`
         // from `PATH`, then when it refused a `go` that is not one of `$TOOL_GO`,
-        // then when compiles took the module's `go` line (`module_go_version`).
+        // then when compiles took the module's `go` line (`module_go_version`),
+        // then when compiles split off their export data and every lib ref
+        // named its group (`|export`, `|a`).
         assert_eq!(
-            digest, "7a798387e68c9adf104ea949c309c438a5146059e37eac2a5b764a0a9c1975bd",
+            digest, "27804bf7b2dfb1cbb4e966912c06e67fdd4f72cbd1b62ed3abc98ae652b78d4a",
             "the ordinary tree changed:\n{text}"
         );
 
