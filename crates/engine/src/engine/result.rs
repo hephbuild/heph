@@ -5784,6 +5784,12 @@ impl Engine {
             // TODO(targetdef): expose this as an explicit flag on TargetDef
             // (e.g. `needs_lock`) instead of hardcoding the fs driver name here.
             let skip_lock = opts.spec.driver == hbuiltins::pluginfs::DRIVER_NAME;
+            // A hash-only request runs nothing, so it fetches nothing.
+            if !rs.hash_only() {
+                self.prepare_credential_sandboxes(&rs, addr, &def.target.inputs)
+                    .await
+                    .stage(Boundary::Credentials, addr)?;
+            }
             let write = if skip_lock {
                 None
             } else {
@@ -5885,6 +5891,15 @@ impl Engine {
             return Err(HashUnknownError { addr: addr.clone() }.into());
         }
         drop(read);
+        // Before the write lock (D19): a credential whose winning source runs
+        // from tools builds and stages them here, on the edges target →
+        // credential → tool, when the fetch under the lock may run its
+        // command (nothing usable held or stored) or a helper may refresh it
+        // during the run, which builds nothing. Stored material skips the
+        // build; if it lapses before the lock, the fetch builds there.
+        self.prepare_credential_sandboxes(&rs, addr, &def.target.inputs)
+            .await
+            .stage(Boundary::Credentials, addr)?;
         // The write lock, without queueing behind readers of a revision that
         // has become a hit since the probe. A blocking `write` waits for every
         // reader to drain, and a reader may be a long-running consumer riding
@@ -8026,8 +8041,9 @@ impl Engine {
     }
 
     /// The deps' `transitive`s merged into one sandbox, and who declared
-    /// each entry of it.
-    async fn collect_transitive_deps(
+    /// each entry of it. Also a credential's fetch sandbox's, for its
+    /// source's tools (`credential_tools_transitive`).
+    pub(crate) async fn collect_transitive_deps(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         declarer: &Addr,

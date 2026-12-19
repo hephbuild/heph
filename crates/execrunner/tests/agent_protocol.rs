@@ -205,6 +205,85 @@ fn exit_codes_round_trip() {
     }
 }
 
+/// Every tracing event and span field this process records, as `name=value`:
+/// the agent's logs, which a test reads back.
+static CAPTURED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A subscriber recording every field of every span and event into
+/// [`CAPTURED`], at every level.
+struct Capture;
+
+struct Fields<'a>(&'a mut Vec<String>);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{}={value:?}", field.name()));
+    }
+}
+
+fn captured() -> std::sync::MutexGuard<'static, Vec<String>> {
+    CAPTURED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut Fields(&mut captured()));
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut Fields(&mut captured()));
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut Fields(&mut captured()));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// E8, O9: a credential fetch run through the agent prints its material on
+/// stdout, which the agent hands over as a descriptor and never reads, so no
+/// tracing event or span, at any level, carries it: not on success, not on
+/// a failing exit. The canary is assembled by the target, so the request
+/// itself does not hold it.
+#[test]
+fn the_runner_agent_never_logs_fetch_stdout() {
+    const CANARY: &str = "XR-FETCH-STDOUT-CANARY-91f3";
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        tracing::subscriber::set_global_default(Capture).expect("the only global subscriber");
+    });
+    // The capture has teeth: it records what is logged.
+    tracing::trace!(probe = "xr-capture-probe", "installed");
+    let agent = Agent::start();
+    for exit in [0, 3] {
+        let out = capture();
+        let outcome = run(
+            &agent,
+            &sh(&format!(
+                "a=XR-FETCH-STDOUT; b=-CANARY-91f3; printf '{{\"t\":\"%s%s\"}}' \"$a\" \"$b\"; exit {exit}"
+            )),
+            &out,
+        );
+        assert_eq!(outcome, ExecOutcome::Exited(exit));
+        assert!(read_back(out).contains(CANARY), "the target printed it");
+    }
+    let seen = captured();
+    assert!(
+        seen.iter().any(|l| l.contains("xr-capture-probe")),
+        "{seen:?}"
+    );
+    assert!(!seen.iter().any(|l| l.contains(CANARY)), "{seen:?}");
+}
+
 /// A target killed by a signal must be reported as signalled, not as an exit
 /// code that merely encodes one — heph's `ExitStatus` distinguishes them and so
 /// does every consumer of it.
