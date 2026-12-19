@@ -3344,10 +3344,26 @@ async fn a_cycle_through_the_producer_is_a_cycle_error() -> anyhow::Result<()> {
     producer_cred(&ws, "true", r#"deps = ["//app:u"],"#);
     ws.write_build_file("app", &consumer("u", r#""//auth:c""#, ""));
     deadline(&ws, async {
-        let err = spawn_result(&ws, &ws.engine.new_state(), "//app:u")
+        // The run fails, recorded as U's own failure: a `TargetFailure`,
+        // whose chain is the compacted diagnostic by design (D7b).
+        spawn_result(&ws, &ws.engine.new_state(), "//app:u")
             .await?
             .expect_err("a cycle through the producer fails");
-        let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(&err)
+        // The acquisition itself, typed: on a request where U already
+        // reached C (`//app:u → //auth:c`), resolving P closes the cycle.
+        let u = addr("//app:u");
+        let urs = ws.engine.new_state().with_parent(u.clone());
+        let err = ws
+            .engine
+            .acquire_credential(
+                &urs,
+                &addr("//auth:c"),
+                &heph::engine::credential::Chain::for_consumer(&u),
+            )
+            .await
+            .map(drop)
+            .expect_err("a cycle through the producer fails the acquisition");
+        let cycle = hcore::hmemoizer::find::<hplugin::error::CycleError>(&err)
             .with_context(|| format!("a CycleError, got: {err:#}"))?;
         anyhow::ensure!(
             cycle.path.contains(&addr("//auth:p")),
