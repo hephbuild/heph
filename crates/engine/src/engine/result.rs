@@ -3868,7 +3868,9 @@ impl Engine {
             }
         };
         if def.target_def.transparent {
-            return self.transparent_result(rs, addr, &def, opts, is_top).await;
+            return self
+                .transparent_result(rs, addr, &def, &outputs, opts, is_top)
+                .await;
         }
 
         // Sort Exact output names so distinct caller-side orderings of the same

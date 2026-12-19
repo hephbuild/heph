@@ -1936,6 +1936,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.11.1",
  "similar",
+ "smallvec",
  "sqlite",
  "stacker",
  "strsim 0.11.1",

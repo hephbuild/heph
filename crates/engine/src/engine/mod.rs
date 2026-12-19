@@ -49,6 +49,7 @@ pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault_provider;
+mod group_select;
 mod result;
 mod transparent_merge;
 pub use credential::{Acquired, CredentialTeardown, ResolvedCredential, WalkStep};

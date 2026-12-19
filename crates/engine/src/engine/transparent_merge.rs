@@ -8,20 +8,15 @@
 //! `result_addr` here (D9).
 
 use crate::engine::driver::TargetAddr;
-use crate::engine::driver::targetdef::{Input, TargetDef};
+use crate::engine::driver::targetdef::Input;
 use crate::engine::error::ShellNeedsSingleTarget;
+use crate::engine::group_select::{GroupSelectionRefused, select};
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{ExtendedTargetDef, surface_top};
+use crate::engine::result::{ExtendedTargetDef, OutputMatcher, surface_top};
 use crate::engine::{EResult, Engine, ResultOptions};
 use enclose::enclose;
 use hmodel::htaddr::Addr;
 use std::sync::Arc;
-
-/// The members a read of a transparent target resolves, each by its own
-/// reference: the one place the merge iterates them.
-fn members(def: &TargetDef) -> impl Iterator<Item = &TargetAddr> {
-    def.inputs.iter().map(|input| &input.r#ref)
-}
 
 /// Whether a transparent target's inputs name exactly one distinct member addr.
 ///
@@ -30,8 +25,8 @@ fn members(def: &TargetDef) -> impl Iterator<Item = &TargetAddr> {
 /// same addr-keyed `mem_locked_result` / `mem_execute_cache` cell, so only one
 /// execute — and therefore only one terminal wrapper — ever runs. Allocation-free
 /// on the hot path; the deduplicated list is materialized only for diagnostics.
-pub(crate) fn has_single_member(inputs: &[Input]) -> bool {
-    let mut members = inputs.iter().map(|input| &input.r#ref.r#ref);
+pub(crate) fn has_single_member<'a>(inputs: impl IntoIterator<Item = &'a Input>) -> bool {
+    let mut members = inputs.into_iter().map(|input| &input.r#ref.r#ref);
     match members.next() {
         Some(first) => members.all(|member| member == first),
         None => false,
@@ -41,8 +36,8 @@ pub(crate) fn has_single_member(inputs: &[Input]) -> bool {
 /// The distinct member addrs of a transparent target, in declaration order.
 /// Diagnostics only — quadratic in the member count, which is why the hot-path
 /// check is [`has_single_member`].
-pub(crate) fn distinct_members(inputs: &[Input]) -> Vec<Addr> {
-    let mut out: Vec<Addr> = Vec::with_capacity(inputs.len());
+pub(crate) fn distinct_members<'a>(inputs: impl IntoIterator<Item = &'a Input>) -> Vec<Addr> {
+    let mut out: Vec<Addr> = Vec::new();
     for input in inputs {
         if !out.contains(&input.r#ref.r#ref) {
             out.push(input.r#ref.r#ref.clone());
@@ -52,16 +47,36 @@ pub(crate) fn distinct_members(inputs: &[Input]) -> Vec<Addr> {
 }
 
 impl Engine {
-    /// The result of the transparent target `addr`, whose def is `def`: its
-    /// members' results, merged in declaration order.
+    /// The result of the transparent target `addr`, whose def is `def`: the
+    /// results of the members `outputs` selects ([`select`], the function
+    /// expansion uses, so a read takes what a consumer's records key: K4),
+    /// merged in declaration order.
     pub(crate) async fn transparent_result(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         addr: &Addr,
         def: &ExtendedTargetDef,
+        outputs: &OutputMatcher,
         opts: &ResultOptions,
         is_top: bool,
     ) -> anyhow::Result<Arc<EResult>> {
+        let selection = match select(&def.target_def, outputs) {
+            Ok(selection) => selection,
+            Err(refusal) => {
+                let e = GroupSelectionRefused {
+                    consumer: None,
+                    input: TargetAddr {
+                        r#ref: addr.clone(),
+                        output: Some(refusal.selector.clone()),
+                        filters: Vec::new(),
+                    },
+                    refusal,
+                }
+                .into();
+                let e = self.fail_unscoped(&rs, addr, e, is_top).await;
+                return Err(surface_top(is_top, &rs, e));
+            }
+        };
         let mut opts = opts.clone();
         // `--shell=<this group>`. A transparent target never executes, so it
         // has no sandbox to enter — and unlike bare `--shell`, which reaches
@@ -112,11 +127,11 @@ impl Engine {
         // suppression) underneath its live siblings — including the
         // cursor-position query the resume re-anchor issues, whose reply a
         // sibling's reader can swallow.
-        if !has_single_member(&def.target_def.inputs) {
+        if !has_single_member(selection.iter()) {
             if opts.shell {
                 return Err(ShellNeedsSingleTarget::Group {
                     addr: addr.clone(),
-                    members: distinct_members(&def.target_def.inputs),
+                    members: distinct_members(selection.iter()),
                 }
                 .into());
             }
@@ -128,7 +143,7 @@ impl Engine {
             if dropped_terminal {
                 tracing::debug!(
                     addr = %addr.format(),
-                    members = def.target_def.inputs.len(),
+                    members = selection.len(),
                     reason = "group_multi_member",
                     "group members are dependencies of the run; the terminal is not \
                      forwarded to them",
@@ -136,9 +151,12 @@ impl Engine {
             }
         }
 
-        let futures: Vec<_> = members(&def.target_def)
+        // Each selected member is read by its own reference (a pass-through
+        // by its rewritten `:d|x`): the one place the merge iterates them.
+        let futures: Vec<_> = selection
+            .iter()
             .map(|member| {
-                let member = member.clone();
+                let member = member.r#ref.clone();
                 enclose!((self => engine, rs, opts) async move {
                     // The one surviving GrowStack site: group inlining
                     // recurses without a task hop (deliberately — nothing
