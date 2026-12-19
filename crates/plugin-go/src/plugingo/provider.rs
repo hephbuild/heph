@@ -1565,14 +1565,16 @@ fn is_known_go_target_name(name: &str) -> bool {
         || TEST_TARGET_NAMES.contains(&name)
 }
 
-/// Choose which lib variant of P (the current package) to expose in the
-/// xtest_lib compile and the build_xtest link, so both agree.
+/// The lib of P (the current package) the external tests see when the
+/// choice does not depend on P's in-package tests or the xtest's imports:
+/// [`ProviderInner::xtest_p_lib_name`] makes the full choice and defers here.
 ///
 /// xtest bin's importcfg must reference the SAME .a for P that xtest_lib's
 /// compile embedded — otherwise the linker rejects the fingerprint mismatch.
 ///
-/// - GoFiles non-empty → `build_lib` (normal). Required by the cycle-safety
-///   rule documented on `build_xtest`: all consumers of P agree on normal.
+/// - GoFiles non-empty → `build_lib` (normal). With no in-package tests it is
+///   P's test variant; with them, it is the fallback for the xtest cycle
+///   documented on `build_xtest`, where all consumers of P agree on normal.
 /// - GoFiles empty, TestGoFiles non-empty → `build_test_lib`. test-only and
 ///   test+xtest-only packages have no normal lib, so the test-augmented lib
 ///   is the only available flavor; no cycle is possible because nothing else
@@ -2824,8 +2826,8 @@ impl ProviderInner {
             // Generates testmain.go for the INTERNAL test bin (only `_test` imports).
             // Internal and external (xtest) testmains are emitted separately so each
             // test bin's importcfg is consistent: internal needs P=build_test_lib,
-            // xtest needs P=build_lib (normal) — combining them in one bin is what
-            // creates the fingerprint mismatch on cycle cases.
+            // an xtest cycle needs P=build_lib (normal) — combining them in one bin
+            // is what creates the fingerprint mismatch on cycle cases.
             "testmain" => {
                 if pkg.test_go_files.is_empty() {
                     return Err(GetError::NotFound);
@@ -2933,14 +2935,15 @@ impl ProviderInner {
                 if pkg.xtest_go_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                // xtest (`package P_test`) imports P as a normal external import.
-                // Normally xtest_lib's compile uses P=normal build_lib so its
-                // embedded fingerprint matches the xtest bin's link-time view
-                // (which also uses P=normal — xtest doesn't need P's test
-                // variant). That keeps the xtest cycle (Q→P) consistent.
+                // xtest (`package P_test`) imports P as an external import:
+                // P's test variant (build_test_lib) when P has in-package
+                // tests, so an `export_test.go` is visible, as under `go test`;
+                // the plain build_lib without them, and in the xtest cycle
+                // (Q→P), which keeps every consumer of P on the same .a. The
+                // xtest bin's link asks the same question, so its view
+                // matches this compile's (see `xtest_p_lib_name`).
                 //
-                // Test-only flavors break the "P=normal" rule because P has no
-                // GoFiles, so build_lib doesn't exist:
+                // Test-only flavors have no build_lib, P has no GoFiles:
                 //   - go_files empty, test_go_files non-empty (test+xtest-only)
                 //     → use build_test_lib for P. No cycle is possible because
                 //     nothing can import P normally.
@@ -2957,7 +2960,16 @@ impl ProviderInner {
                     .await
                     .map_err(GetError::Other)?;
 
-                let p_lib_name = pick_xtest_p_lib_name(&pkg);
+                let p_lib_name = Arc::clone(&self)
+                    .xtest_p_lib_name(
+                        Arc::clone(&req.executor),
+                        &pkg,
+                        &import_path,
+                        &vref,
+                        &module_root,
+                    )
+                    .await
+                    .map_err(GetError::Other)?;
                 let rewritten_libs: Vec<(String, Addr)> = transitive
                     .libs
                     .iter()
@@ -3131,26 +3143,47 @@ impl ProviderInner {
                 Ok(GetResponse::new(spec))
             }
             // Link the EXTERNAL (xtest) test bin.
-            // importcfg: P=build_lib (NORMAL — xtest_lib was compiled against
-            // normal P too, so all consumers of P agree on the same .a),
-            // P_test=build_xtest_lib, transitive(P.xtest_imports ∪ P.imports)=build_lib.
-            // Allows xtest cycle (bsfilter→bsquery) because every reference to P
-            // resolves to the SAME normal .a.
+            // importcfg: P=the lib xtest_lib was compiled against
+            // (`xtest_p_lib_name`: build_test_lib when P has in-package tests,
+            // else build_lib), P_test=build_xtest_lib,
+            // transitive(P.xtest_imports ∪ P.imports, ∪ P.test_imports with the
+            // test lib)=build_lib.
+            // The xtest cycle (bsfilter→bsquery) keeps P=build_lib, so every
+            // reference to P resolves to the SAME normal .a.
             "build_xtest" => {
                 if pkg.xtest_go_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
+                let p_lib_name = Arc::clone(&self)
+                    .xtest_p_lib_name(
+                        Arc::clone(&req.executor),
+                        &pkg,
+                        &import_path,
+                        &vref,
+                        &module_root,
+                    )
+                    .await
+                    .map_err(GetError::Other)?;
+                // P's test variant links its test files' imports too. Go
+                // rejects a test import that imports P, so none of them
+                // brings in another archive of P.
+                let p_test_imports: &[String] = if p_lib_name == Some("build_test_lib") {
+                    &pkg.test_imports
+                } else {
+                    &[]
+                };
                 let xtest_root_imports: Vec<String> = pkg
                     .xtest_imports
                     .iter()
                     .chain(&pkg.imports)
+                    .chain(p_test_imports)
                     .cloned()
                     .chain(TESTMAIN_IMPORTS.map(String::from))
                     .chain(race_link_imports(&factors))
                     .collect();
                 // Walk from the xtest root's imports; pkg.imports are already in
                 // there, so the transitive closure covers everything both P
-                // (normal) and P_test (xtest_lib) need.
+                // and P_test (xtest_lib) need.
                 let transitive = Arc::clone(&self)
                     .collect_transitive_libs(
                         Arc::clone(&req.executor),
@@ -3165,10 +3198,10 @@ impl ProviderInner {
                 let mut all_libs: Vec<(String, Addr)> = Vec::new();
                 let mut seen: HashSet<&str> = HashSet::new();
                 // P's flavor in xtest bin must match xtest_lib's compile-time
-                // view (see `pick_xtest_p_lib_name`). For pure xtest-only
+                // view (see `xtest_p_lib_name`). For pure xtest-only
                 // packages P has no lib at all — skip the slot entirely so we
                 // don't request a non-existent target.
-                if let Some(p_lib_name) = pick_xtest_p_lib_name(&pkg) {
+                if let Some(p_lib_name) = p_lib_name {
                     let p_addr = self.make_addr_with_name(&addr.package, p_lib_name, &vref);
                     all_libs.push((import_path.clone(), p_addr));
                     seen.insert(&import_path);
@@ -3885,6 +3918,48 @@ impl ProviderInner {
             false,
         )
         .await
+    }
+
+    /// Choose which lib of P (the package `pkg`, at `import_path`) the
+    /// external test package compiles against. `build_xtest_lib` and the
+    /// `build_xtest` link both ask, so the archive the xtest's export data
+    /// names is the one the linker gets.
+    ///
+    /// `go test` compiles the xtest against P's test variant (`p [p.test]`,
+    /// `build_test_lib`) whenever P has in-package test files, so the xtest
+    /// sees what an `export_test.go` exports; so does heph, except in one
+    /// case. When something the xtest imports itself imports P (the xtest
+    /// cycle, `bsfilter_test → bsquery → bsfilter`), `go test` recompiles that
+    /// importer against `p [p.test]` too. heph does not, so that importer's
+    /// archive names the plain P, and the link would reject a test-variant P
+    /// with a fingerprint mismatch. There P stays `build_lib`, and an
+    /// `export_test.go` identifier is not visible to the xtest.
+    ///
+    /// Without in-package tests the test variant is the plain package:
+    /// [`pick_xtest_p_lib_name`].
+    async fn xtest_p_lib_name(
+        self: Arc<Self>,
+        executor: Arc<dyn ProviderExecutor>,
+        pkg: &GoPackage,
+        import_path: &str,
+        vref: &VariantRef,
+        module_root: &Path,
+    ) -> anyhow::Result<Option<&'static str>> {
+        if pkg.test_go_files.is_empty() || pkg.go_files.is_empty() {
+            return Ok(pick_xtest_p_lib_name(pkg));
+        }
+        let others: Vec<String> = pkg
+            .xtest_imports
+            .iter()
+            .filter(|ip| *ip != import_path)
+            .cloned()
+            .collect();
+        let closure = self
+            .collect_transitive_libs(executor, &others, &[], vref, module_root)
+            .await
+            .with_context(|| format!("walking the imports of {import_path}'s external tests"))?;
+        let cycle = closure.libs.iter().any(|(ip, _)| ip == import_path);
+        Ok(Some(if cycle { "build_lib" } else { "build_test_lib" }))
     }
 
     async fn collect_libs(
@@ -7783,6 +7858,73 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         ] {
             assert!(ips.contains(&ip.to_string()), "{ip} in {ips:?}");
         }
+    }
+
+    /// Every address string among a spec's `deps`.
+    fn dep_addr_strings(spec: &hplugin::provider::TargetSpec) -> Vec<String> {
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("expected a deps map: {:?}", spec.config.get("deps"));
+        };
+        deps.values()
+            .flat_map(|v| match v {
+                Value::List(l) => l.clone(),
+                other => vec![other.clone()],
+            })
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // An xtest of a package with in-package tests, and no xtest cycle, sees
+    // P's test variant in both its compile and its link, as under `go test`:
+    // an `export_test.go` is visible to it.
+    #[tokio::test]
+    async fn xtest_with_internal_tests_uses_test_lib_for_p() {
+        require_go!();
+        let sandbox = copy_fixture("with_test");
+        std::fs::write(
+            sandbox.path().join("pkg/pkg_ext_test.go"),
+            "package pkg_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/with_test/pkg\"\n)\n\n\
+             func TestAddExt(t *testing.T) {\n\tif pkg.Add(1, 2) != 3 {\n\t\tt.Fatal(\"add\")\n\t}\n}\n",
+        )
+        .unwrap();
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        for name in ["build_xtest_lib", "build_xtest"] {
+            let resp = provider_get(&p, make_addr("pkg", name)).await.unwrap();
+            let addrs = dep_addr_strings(&resp.target_spec);
+            assert!(
+                addrs.iter().any(|a| a.starts_with("//pkg:build_test_lib")),
+                "{name}: P must be build_test_lib: {addrs:?}"
+            );
+            assert!(
+                !addrs.iter().any(|a| a.starts_with("//pkg:build_lib")),
+                "{name}: P must not also be build_lib: {addrs:?}"
+            );
+        }
+    }
+
+    // The xtest cycle keeps P plain in the xtest's compile as well as its
+    // link (`test_with_test_cycle_build_xtest_uses_normal_p_and_xtest_lib`),
+    // so the two agree.
+    #[tokio::test]
+    async fn test_with_test_cycle_build_xtest_lib_uses_normal_p() {
+        require_go!();
+        let sandbox = copy_fixture("with_test_cycle");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let resp = provider_get(&p, make_addr("pkgb", "build_xtest_lib"))
+            .await
+            .unwrap();
+        let addrs = dep_addr_strings(&resp.target_spec);
+        assert!(
+            addrs.iter().any(|a| a.starts_with("//pkgb:build_lib")),
+            "P must be build_lib in the cycle: {addrs:?}"
+        );
+        assert!(
+            !addrs.iter().any(|a| a.starts_with("//pkgb:build_test_lib")),
+            "P must not be build_test_lib in the cycle: {addrs:?}"
+        );
     }
 
     // ---- with_embed ----

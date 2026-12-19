@@ -184,13 +184,17 @@ pub fn build_testmain_lib_spec(
 /// Internal vs xtest are linked as SEPARATE binaries (heph-legacy mirror) so
 /// each importcfg is constraint-free:
 /// - internal bin: P → build_test_lib, transitive(P.imports ∪ P.test_imports) → build_lib
-/// - xtest bin:    P → build_lib (normal), P_test → build_xtest_lib, transitive(P.xtest_imports ∪ P.imports) → build_lib
+/// - xtest bin:    P → build_test_lib when P has in-package tests and nothing
+///   the xtest imports imports P, else build_lib; P_test → build_xtest_lib,
+///   transitive(P.xtest_imports ∪ P.imports, ∪ P.test_imports with the test
+///   lib) → build_lib
 ///
 /// Mixing both in one bin requires per-test recompile of every transitive
 /// importer of P (Option X) — much higher cache pressure. The split avoids
 /// it because Go itself rejects internal-test cycles (so internal bin can't
-/// have a transitive importer of P), and xtest's compile uses P=normal (so
-/// the xtest cycle stays fingerprint-consistent).
+/// have a transitive importer of P), and an xtest that does reach an importer
+/// of P compiles against P=normal (so the xtest cycle stays
+/// fingerprint-consistent). See `Provider::xtest_p_lib_name`.
 ///
 /// Output: `test_binary`
 pub fn build_test_spec(
