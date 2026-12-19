@@ -1,6 +1,7 @@
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputMode};
 use crate::engine::expand::{ExpandedInputs, PartialExpansion};
+use crate::engine::key_record::KeyRecord;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
 use crate::engine::{EResult, Engine, OutputMatcher, ResultOptions};
@@ -438,26 +439,14 @@ fn write_len_prefixed(h: &mut impl Hasher, bytes: &[u8]) {
     h.write(bytes);
 }
 
-/// The `HEPH_DEBUG_HASH` note of `input`'s record: which dep, how it was
-/// selected, and each keyed entry's kind, group and hashout.
+/// The `HEPH_DEBUG_HASH` note of `input`'s record: its [`KeyRecord`] (D8),
+/// which dep, how it was selected, each keyed entry's kind, group and
+/// hashout, and each group left out.
 fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
-    let mode = match input.mode {
-        InputMode::Standard => "dep",
-        InputMode::Link => "link",
-        InputMode::Tool => "tool",
-    };
-    let mut line = format!("{mode} {}:", input.r#ref);
-    if let Ok(entries) = keyed_entries(&input.r#ref, meta) {
-        for m in entries {
-            let kind = match m.kind {
-                MetaKind::Output => "output",
-                MetaKind::Support => "support",
-                MetaKind::Opaque => "opaque",
-            };
-            line.push_str(&format!(" {kind}|{} {}", m.group, m.hashout));
-        }
+    match KeyRecord::of(input, meta, None) {
+        Ok(record) => record.to_string(),
+        Err(e) => format!("{}: {e:#}", input.r#ref),
     }
-    line
 }
 
 #[cfg(test)]

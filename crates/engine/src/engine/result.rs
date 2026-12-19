@@ -1951,6 +1951,9 @@ impl StaleReason {
 /// (`StaleOutputChanged`). Its dependents rebuild; a nix re-run of a pinned
 /// ref is expected to come back unchanged, while one of an unlocked ref may
 /// resolve it again and differ.
+///
+/// The log names each output group and kind whose entries moved (D8): what
+/// a dependent's key reads, so what makes it rebuild.
 fn report_stale_rebuild(
     rs: &RequestState,
     addr: String,
@@ -1958,17 +1961,23 @@ fn report_stale_rebuild(
     old: &Manifest,
     new: &[ArtifactMeta],
 ) {
-    let was = manifest_hashouts(old);
-    let mut now: Vec<&str> = new.iter().map(|m| m.hashout.as_str()).collect();
-    now.sort_unstable();
-    if was == now {
+    let was: Vec<ArtifactMeta> = old
+        .artifacts
+        .iter()
+        .filter_map(|a| a.r#type.meta(a.hashout.clone(), a.group.clone()))
+        .collect();
+    let changed = crate::engine::key_record::changed_groups(&was, new);
+    if changed.is_empty() {
         return;
     }
+    let changed: Vec<String> = changed
+        .iter()
+        .map(|(group, kind)| format!("{}|{group}", kind.name()))
+        .collect();
     tracing::info!(
         addr = %addr,
         path,
-        was = ?was,
-        now = ?now,
+        changed = %changed.join(", "),
         "rebuilt a stale cache entry and its output changed: its dependents rebuild too"
     );
     rs.emit(crate::engine::event::BuildEventKind::StaleOutputChanged { addr });
