@@ -164,10 +164,11 @@ impl Refresher {
 
     /// Whether a holder under `flight_key` refreshes through this one: its
     /// kept resolution is under that key. One that kept none (material built
-    /// outside a fetch) re-runs nothing, and any holder of its source shares
-    /// it.
+    /// outside a fetch) re-runs nothing, so it is shared by no holder: the
+    /// next one replaces it, and a holder that has a resolution refreshes
+    /// through its own rather than failing `NotHeld` through this one.
     fn refreshes_under(&self, flight_key: &str) -> bool {
-        self.kept.as_ref().is_none_or(|k| k.key() == flight_key)
+        self.kept.as_ref().is_some_and(|k| k.key() == flight_key)
     }
 
     /// A refresher whose source run is `fake`, with no engine. The permits
