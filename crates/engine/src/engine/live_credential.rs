@@ -21,9 +21,9 @@ use crate::engine::cache_credential::LAPSE_LOCK_WAIT;
 pub use crate::engine::credential::CannotRefresh;
 use crate::engine::credential::{
     AcquireFailed, Acquired, AuthRequiredError, Chain, CommandExit, CommandFailedError,
-    CredentialCell, CredentialLockBusy, DeclarationChanged, FilesWritten, Material, RefreshCannot,
-    RefreshWaiter, RenderFailed, Rerun, Resolution, RunFiles, RunRedaction, StoreHit,
-    expires_later, redact_adopted, remembered_failure,
+    CredentialCell, CredentialLockBusy, FilesWritten, Material, RefreshCannot, RefreshWaiter,
+    RenderFailed, Rerun, Resolution, RunFiles, RunRedaction, StoreHit, expires_later,
+    redact_adopted, remembered_failure,
 };
 use crate::engine::credential_flight::SourceTimedOut;
 use crate::engine::credential_refresh::Clock;
@@ -300,8 +300,6 @@ pub enum FailReason {
     /// failed (a full disk, a permission): the old files stay, and the
     /// held material's files are written again after the floor.
     WriteFailed,
-    /// The declaration no longer declares the source as the run read it.
-    DeclarationChanged,
     /// A failure with no kind of its own: the declaration failing to
     /// resolve, the material failing its kind check (E2), the store
     /// refusing the write. The message says which.
@@ -434,9 +432,6 @@ fn fail_reason(addr: &Addr, e: &anyhow::Error) -> FailReason {
         return FailReason::LoginRequired {
             command: format!("heph auth login {addr}"),
         };
-    }
-    if hcore::hmemoizer::find::<DeclarationChanged>(e).is_some() {
-        return FailReason::DeclarationChanged;
     }
     // The source failed, but not as a command: an http source, a missing
     // variable, a producer.

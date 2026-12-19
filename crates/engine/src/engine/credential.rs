@@ -895,27 +895,6 @@ impl StoreHit {
     }
 }
 
-/// A refresh through a source with credentials of its own found the
-/// declaration no longer declaring that source as the run's first fetch read
-/// it (R-I5): the run keeps the material it has.
-#[derive(Debug)]
-pub struct DeclarationChanged {
-    pub addr: Addr,
-}
-
-impl std::fmt::Display for DeclarationChanged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "credential {}'s declaration changed while a target used it: its source is not \
-             refreshed from a declaration other than the one the run started with",
-            self.addr
-        )
-    }
-}
-
-impl std::error::Error for DeclarationChanged {}
-
 impl AcquireFailed {
     /// What to run about it, when a sign-in may repair it.
     pub fn hint(&self) -> Option<hcore::diagnostic::Hint> {

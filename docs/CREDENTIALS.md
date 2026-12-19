@@ -799,12 +799,12 @@ new file is written beside the old one and renamed over it, so a reader sees
 the old bytes or the new ones, never a partial file. The rewrite reaches
 nothing hashed: not the def, not `hashin`, not a stored artifact.
 
-A source that names credentials of its own is the heavier path. Its
-declaration is resolved again, in a request of its own, and must still
-declare the chosen source, and the same `ttl`, as the run's first fetch read
-them. If it does not, the refresh fails with `declaration_changed` and the
-run keeps the material it has: a refresh never switches a running target to
-a declaration it did not start with. The source's credentials are then
+A source that names credentials of its own is the heavier path. Like the
+simple one it re-runs the resolution the run's first fetch kept, and reads
+no declaration: a refresh never switches a running target to a declaration
+it did not start with, and an edit made mid-run reaches the next run. (The
+`declaration_changed` reason is no longer produced; it stays in the
+`--json` and session formats so older recordings still read.) The source's credentials are then
 acquired as a first fetch would acquire them, and the source re-run, the
 whole of it bounded at 120 s (`timed_out` past it). A source that is a
 target, or runs through a runner target, is never re-run mid-run: it would
@@ -845,7 +845,7 @@ old and new expiry, the attempt and the next one planned. Its `outcome.kind` is 
 | `armed` | The task took this credential: once per run, with the first point, the lead and the floor. |
 | `refreshed` | New material was adopted and the files rewritten. |
 | `still_current` | The source gave material expiring no later than what the run holds; nothing rewritten. |
-| `failed` | The refresh failed; `reason.kind` is `source_exit` (with `code`), `store_stamp_unchanged`, `cancelled`, `login_required` (with `command`), `timed_out`, `render_failed`, `write_failed` (the files were rendered but could not be written: a full disk, a permission), `file_pinned`, `declaration_changed` or `other` (a failure with no kind of its own, such as the store refusing the write or the material failing its kind check; the log's message says which). |
+| `failed` | The refresh failed; `reason.kind` is `source_exit` (with `code`), `store_stamp_unchanged`, `cancelled`, `login_required` (with `command`), `timed_out`, `render_failed`, `write_failed` (the files were rendered but could not be written: a full disk, a permission), `file_pinned`, `declaration_changed` (no longer produced, read in older recordings) or `other` (a failure with no kind of its own, such as the store refusing the write or the material failing its kind check; the log's message says which). |
 | `busy` | Another process held the credential's lock past its bound; retried after the floor. |
 | `cannot_refresh` | The source cannot be re-run mid-run (`target_source`: a target or runner-target source; `no_sandbox`; `no_source`). The task stops for this credential. |
 | `short_lifetime` | The material lives under 60 s: refreshes are paced by the floor. |

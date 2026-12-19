@@ -831,7 +831,6 @@ fn fail_reason(r: FailReason) -> RefreshFailReason {
         FailReason::Cancelled => RefreshFailReason::Cancelled,
         FailReason::RenderFailed => RefreshFailReason::RenderFailed,
         FailReason::WriteFailed => RefreshFailReason::WriteFailed,
-        FailReason::DeclarationChanged => RefreshFailReason::DeclarationChanged,
         FailReason::Other => RefreshFailReason::Other,
     }
 }
@@ -1088,7 +1087,6 @@ fn record(
                 | FailReason::LoginRequired { .. }
                 | FailReason::TimedOut
                 | FailReason::StoreStampUnchanged
-                | FailReason::DeclarationChanged
                 | FailReason::Other => Memory::Remembered { stamp_moved: false },
             };
             let held_moved = matches!(reason, FailReason::RenderFailed | FailReason::WriteFailed);
