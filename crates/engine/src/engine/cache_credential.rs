@@ -241,15 +241,21 @@ pub(crate) struct CacheRefresh {
 
 impl CacheRefresh {
     /// Refresh through `cell`, installing `refresher` as its refresher unless
-    /// a holder installed one for the same source first.
+    /// a holder installed one for the same source under the same
+    /// `flight_key` ([`CellLive::refresher`]).
+    ///
+    /// [`CellLive::refresher`]: crate::engine::live_credential::CellLive::refresher
     pub(crate) fn new(
         cell: Arc<CredentialCell>,
         refresher: Refresher,
+        flight_key: &str,
         store: CredentialStore,
         clock: Clock,
     ) -> Self {
         let source_index = refresher.source_index;
-        let refresher = cell.live.refresher(move || refresher, source_index);
+        let refresher = cell
+            .live
+            .refresher(move || refresher, source_index, flight_key);
         Self {
             cell,
             refresher,
@@ -1302,6 +1308,7 @@ impl Engine {
                     self.credential_cache
                         .cell(&credential.format(), Chain::root().keys()),
                     r,
+                    &acquired.flight_key,
                     CredentialStore::new(&self.home),
                     Clock::new(Arc::clone(&self.wall_clock)),
                 ))
@@ -2211,6 +2218,7 @@ mod tests {
             let refresh = CacheRefresh::new(
                 Arc::clone(cell),
                 Refresher::fake(env_def(), 0, run),
+                key,
                 CredentialStore::new(home),
                 Clock::fake(SystemTime::now()).0,
             );

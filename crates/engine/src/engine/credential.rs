@@ -6103,6 +6103,12 @@ impl Resolution {
         self.index
     }
 
+    /// The resolution key, before any `env_digest`: the key of the command
+    /// flight a refresh of it joins ([`Acquired::flight_key`]).
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
     fn source(&self, addr: &Addr) -> anyhow::Result<&SourceDecl> {
         self.def.sources.get(self.index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
