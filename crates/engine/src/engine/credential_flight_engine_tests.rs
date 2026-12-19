@@ -25,6 +25,10 @@ enum Then {
     Secret,
     /// Fail with [`RunnerNotResolved`]: a runner the walk did not prepare.
     NoRunner,
+    /// Answer with material carrying an `env_digest` (so its key is not its
+    /// flight key), lapsing ten hours after the real time per run so far:
+    /// each run's lapses later than the one before.
+    Digest,
 }
 
 /// The token [`Then::Secret`] answers with.
@@ -70,7 +74,7 @@ impl CredentialSource for Fake {
         _ctx: &dyn SourceContext,
         _config: &serde_json::Value,
     ) -> anyhow::Result<SourceAcquired> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
+        let run = u32::try_from(self.runs.fetch_add(1, Ordering::SeqCst) + 1).unwrap_or(u32::MAX);
         let mut gate = self.gate.clone();
         let _ = gate.wait_for(|open| *open).await;
         match self.then {
@@ -89,6 +93,13 @@ impl CredentialSource for Fake {
             }
             Then::Secret => Ok(SourceAcquired::Material(Material {
                 fields: [("token".to_owned(), SECRET.to_owned())].into(),
+                ..fake_material()
+            })),
+            Then::Digest => Ok(SourceAcquired::Material(Material {
+                expires_at: Some(crate::engine::credential_store::unix_secs(
+                    SystemTime::now() + std::time::Duration::from_secs(10 * 3600) * run,
+                )),
+                env_digest: Some("host-env".to_owned()),
                 ..fake_material()
             })),
         }
@@ -323,6 +334,29 @@ impl Harness {
         })
     }
 
+    /// Material `res` produced, lapsed: what a target's hold refreshes.
+    fn lapsed(&self, res: &Arc<Resolution>) -> Acquired {
+        lapsed(res)
+    }
+
+    /// A target's hold of `held`, in the consumer's cell: what its timer
+    /// and its helper socket refresh through (`run` says which waiter).
+    fn live(
+        &self,
+        held: Acquired,
+        run: crate::engine::live_credential::LiveRun,
+    ) -> Arc<crate::engine::live_credential::LiveCredential> {
+        crate::engine::live_credential::LiveCredential::new(
+            &self.engine,
+            &self.addr,
+            &self.def,
+            held,
+            &Chain::for_consumer(&self.consumer),
+            crate::engine::credential_refresh::Clock::new(self.engine.wall_clock.clone()),
+            run,
+        )
+    }
+
     fn component(&self) -> SourceRun {
         SourceRun::Component {
             kind: Arc::clone(&self.fake) as _,
@@ -360,9 +394,16 @@ const NO_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// waits for it however long its command takes (no 20s bound on cred/1),
 /// rather than starting a second run. On a paused clock: the fake's hour
 /// passes as soon as everything is idle.
+///
+/// cred/4: a target's hold refreshing the same lapsed material (its timer,
+/// through `LiveCredential`, a top-level waiter bounded by `W` only while a
+/// flight waits on another process) joins the same flight with no permit,
+/// waits past `W`, and adopts the material.
 #[tokio::test(start_paused = true)]
 async fn refresh_waits_past_20s_for_an_in_process_command() {
     let h = Harness::new(Then::Slow, &[("timeout", s("2h"))]);
+    // None free: a refresh that took one, rather than joining, would hang.
+    let permits = h.engine.set_refresh_permits_for_test(0);
     h.open();
     let first = h.fetch();
     while h.runs() == 0 {
@@ -375,6 +416,13 @@ async fn refresh_waits_past_20s_for_an_in_process_command() {
             .await
             .expect("the walk resolves the source"),
     );
+    let live = h.live(
+        h.lapsed(&res),
+        crate::engine::live_credential::LiveRun::detached(),
+    );
+    let held = tokio::spawn(async move { live.refresh().await });
+    h.until_waiters(2).await;
+    assert_eq!(permits.available_permits(), 0);
     let t0 = tokio::time::Instant::now();
     let got = h
         .engine
@@ -403,7 +451,15 @@ async fn refresh_waits_past_20s_for_an_in_process_command() {
         .await
         .expect("the first fetch's task")
         .expect("the first fetch gets the same material");
-    assert_eq!(h.runs(), 1, "the refresh joined the running command");
+    let outcome = held.await.expect("the hold's refresh task");
+    assert!(
+        matches!(
+            outcome,
+            crate::engine::live_credential::Outcome::Refreshed { .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(h.runs(), 1, "both refreshes joined the running command");
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
 
@@ -1104,6 +1160,49 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
         .expect("the flight's task")
         .expect_err("the flight was stopped");
     assert!(!remembered_failure(&err, &h.addr), "cancel: {err:#}");
+
+    // cred/4, through a target's hold (`LiveCredential`, the cell's
+    // memory): a first fetch's failure is not remembered, so the hold's
+    // refresh runs the source; that refresh's own failure is, so the next
+    // refresh runs nothing until the store changes.
+    use crate::engine::live_credential::{FailReason, LiveRun, Outcome};
+    let h = Harness::new(Then::Fail, &[]);
+    h.engine.set_refresh_permits_for_test(1);
+    h.open();
+    h.fetch()
+        .await
+        .expect("the fetch's task")
+        .expect_err("the source failed");
+    let rs = h.engine.new_state();
+    let res = Arc::new(
+        h.engine
+            .walk_and_resolve(&rs, &h.addr, &h.def, &Chain::for_consumer(&h.consumer))
+            .await
+            .expect("the walk resolves the source"),
+    );
+    let live = h.live(h.lapsed(&res), LiveRun::detached());
+    let first = tokio::time::timeout(NO_WAIT, live.refresh())
+        .await
+        .expect("the refresh ends");
+    assert!(
+        matches!(&first, Outcome::Failed { reason, .. } if *reason != FailReason::StoreStampUnchanged),
+        "{first:?}"
+    );
+    assert_eq!(h.runs(), 2, "the first fetch's failure was not remembered");
+    let again = tokio::time::timeout(NO_WAIT, live.refresh())
+        .await
+        .expect("the refresh ends");
+    assert!(
+        matches!(
+            &again,
+            Outcome::Failed {
+                reason: FailReason::StoreStampUnchanged,
+                ..
+            }
+        ),
+        "{again:?}"
+    );
+    assert_eq!(h.runs(), 2, "the refresh's own failure was remembered");
 }
 
 /// T33, D-W14 (cq r2 I-W6 a): C's command asks its helper to refresh N while
@@ -1217,4 +1316,342 @@ async fn a_nested_answer_that_is_not_material_is_not_remembered() {
     })
     .await
     .expect("N's detached flight ends");
+}
+
+/// Material `res` produced, lapsed: what a hold of it refreshes.
+fn lapsed(res: &Arc<Resolution>) -> Acquired {
+    Acquired {
+        material: Material {
+            expires_at: Some(1),
+            ..fake_material()
+        },
+        source: "exec".to_owned(),
+        source_index: 0,
+        acquired_at: SystemTime::UNIX_EPOCH,
+        key: res.key.clone(),
+        flight_key: res.key.clone(),
+        from_disk: false,
+        kept: Some(Arc::clone(res)),
+    }
+}
+
+/// A credential command that presents N and, once its gate opens, asks its
+/// helper for N fresh: what the helper socket does for it, a hold of N's
+/// lapsed material in the slot its command flight handed it
+/// (`LiveRun::nested`, D-W10). Answers material once N's refresh did.
+struct RefreshesNested {
+    engine: std::sync::Weak<Engine>,
+    n: NestedDecl,
+    gate: tokio::sync::watch::Receiver<bool>,
+    started: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl CredentialSource for RefreshesNested {
+    fn name(&self) -> &str {
+        "exec"
+    }
+    fn yields(
+        &self,
+        _config: &serde_json::Value,
+        _kinds: &[hplugin::credential::source::MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
+        Ok(Yield::Deferred)
+    }
+    async fn probe(
+        &self,
+        _ctx: &dyn SourceContext,
+        _config: &serde_json::Value,
+    ) -> anyhow::Result<ProbeOutcome> {
+        Ok(ProbeOutcome::Applies)
+    }
+    async fn acquire(
+        &self,
+        _ctx: &dyn SourceContext,
+        _config: &serde_json::Value,
+    ) -> anyhow::Result<SourceAcquired> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let mut gate = self.gate.clone();
+        let _ = gate.wait_for(|open| *open).await;
+        let engine = self.engine.upgrade().context("the engine is gone")?;
+        let kept = self.n.kept.as_ref().context("N's kept resolution")?;
+        let live = crate::engine::live_credential::LiveCredential::new(
+            &engine,
+            &self.n.addr,
+            &self.n.def,
+            lapsed(kept),
+            &self.n.under,
+            crate::engine::credential_refresh::Clock::new(engine.wall_clock.clone()),
+            crate::engine::live_credential::LiveRun::nested(),
+        );
+        live.current().await.context("the helper's refresh of N")?;
+        Ok(SourceAcquired::Material(fake_material()))
+    }
+}
+
+/// One row of T27: `n` permits, each held by a top-level refresh flight of a
+/// credential C1..Cn whose command asks its helper for N, lapsed (and, at
+/// `depth2`, N's own session M lapsed too, so N's refresh starts M's flight
+/// first: A1). A top-level refresh of N waits for a permit meanwhile. Every
+/// refresh finishes with material, N's command (and M's) runs once, and
+/// every permit is free afterwards.
+async fn nested_under_every_permit(n: usize, depth2: bool) {
+    let h = Harness::new(Then::Material, &[]);
+    h.open();
+    let permits = h.engine.set_refresh_permits_for_test(n);
+    let n_res = Arc::new(Resolution {
+        def: Arc::clone(&h.def),
+        index: 0,
+        key: "n".to_owned(),
+        // M is a credential of its own, with a cell of its own.
+        nested: if depth2 {
+            vec![NestedDecl {
+                addr: crate::engine::cache_test_support::addr("m"),
+                ..h.nested("m", Some(h.resolution("m", h.component())))
+            }]
+        } else {
+            Vec::new()
+        },
+        runners: Arc::default(),
+        run: h.component(),
+    });
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let outer = Arc::new(RefreshesNested {
+        engine: Arc::downgrade(&h.engine),
+        n: h.nested("n", Some(Arc::clone(&n_res))),
+        gate,
+        started: AtomicUsize::new(0),
+    });
+    let parent = crate::engine::cache_test_support::addr("parent");
+    let parent_cell = h
+        .engine
+        .credential_cache
+        .cell(&parent.format(), Chain::for_consumer(&h.consumer).keys());
+    let outers: Vec<_> = (0..n)
+        .map(|i| {
+            let res = Arc::new(Resolution {
+                def: Arc::clone(&h.def),
+                index: 0,
+                key: format!("c{i}"),
+                nested: Vec::new(),
+                runners: Arc::default(),
+                run: SourceRun::Component {
+                    kind: Arc::clone(&outer) as _,
+                    config: serde_json::Value::Null,
+                },
+            });
+            let (engine, cell, parent) = (
+                Arc::clone(&h.engine),
+                Arc::clone(&parent_cell),
+                parent.clone(),
+            );
+            tokio::spawn(async move {
+                let bound = WaitBound::OtherProcess(engine.lapse_lock_wait());
+                engine
+                    .refresh_from(
+                        &parent,
+                        &cell,
+                        &res,
+                        &hcore::hasync::StdCancellationToken::new(),
+                        RefreshScrub::LogsOnly,
+                        PermitClass::TopLevel,
+                        bound,
+                        StoreHit::Usable,
+                    )
+                    .await
+            })
+        })
+        .collect();
+    while outer.started.load(Ordering::SeqCst) < n {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "n={n}: every permit is held by a running command"
+    );
+    // N's own target's timer: a top-level refresh, which needs a permit.
+    let top = h.live(
+        h.lapsed(&n_res),
+        crate::engine::live_credential::LiveRun::detached(),
+    );
+    let top = tokio::spawn(async move { top.current().await });
+    open.send_replace(true);
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        for o in outers {
+            o.await
+                .expect("C's refresh task")
+                .expect("C's refresh gets material");
+        }
+        top.await
+            .expect("N's refresh task")
+            .expect("N's top-level refresh gets material");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("n={n} depth2={depth2}: a refresh waited out its bound"));
+    assert_eq!(
+        h.runs(),
+        if depth2 { 2 } else { 1 },
+        "n={n} depth2={depth2}: N's command (and M's) ran once"
+    );
+    assert_eq!(permits.available_permits(), n, "n={n}: every permit back");
+    assert_eq!(h.engine.credential_flights_for_test(), 0);
+}
+
+/// T27 (D-W10, A1): a credential command's nested refresh, through its
+/// helper slot, takes no permit, at any depth. Rows: one permit, every
+/// permit ([`REFRESH_CLI_MAX`]), and one permit with N's own session lapsed
+/// (depth 2). On a paused clock, so a refresh that waited on a permit held
+/// by its own caller would run into the 60s bound (before the commands' 5m)
+/// rather than pass after it.
+///
+/// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
+#[tokio::test(start_paused = true)]
+async fn nested_refreshes_under_every_refresh_cli_permit_complete() {
+    use crate::engine::live_credential::REFRESH_CLI_MAX;
+    for (n, depth2) in [(1, false), (REFRESH_CLI_MAX, false), (1, true)] {
+        nested_under_every_permit(n, depth2).await;
+    }
+}
+
+/// T27 row (c), D-W11, A6: a top-level refresh flight that finds another
+/// process holding its credential lock (a lock the test holds) gives its
+/// permit back before it waits, while its phase is `AwaitingOtherProcess`.
+/// So with every permit's flight waiting on another process, one more
+/// top-level refresh takes a permit and finishes; and each waiting flight,
+/// once the lock is free, runs its command without taking one again.
+/// Rows: one permit, and every permit ([`REFRESH_CLI_MAX`]).
+///
+/// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flight_waiting_on_another_process_holds_no_refresh_permit() {
+    use crate::engine::credential_flight::Phase;
+    for n in [1, crate::engine::live_credential::REFRESH_CLI_MAX] {
+        let h = Harness::new(Then::Material, &[]);
+        h.open();
+        let permits = h.engine.set_refresh_permits_for_test(n);
+        let mut held = Vec::with_capacity(n);
+        for i in 0..n {
+            held.push(
+                h.engine
+                    .credential_lock
+                    .write(&format!("k{i}"))
+                    .await
+                    .expect("the test takes the lock"),
+            );
+        }
+        let refresh = |key: String| {
+            let (engine, addr, cell, res) = (
+                Arc::clone(&h.engine),
+                h.addr.clone(),
+                h.cell(),
+                h.resolution(&key, h.component()),
+            );
+            tokio::spawn(async move {
+                engine
+                    .refresh_from(
+                        &addr,
+                        &cell,
+                        &res,
+                        &hcore::hasync::StdCancellationToken::new(),
+                        RefreshScrub::LogsOnly,
+                        PermitClass::TopLevel,
+                        WaitBound::None,
+                        StoreHit::Usable,
+                    )
+                    .await
+            })
+        };
+        let waits: Vec<_> = (0..n).map(|i| refresh(format!("k{i}"))).collect();
+        // Each flight took a permit to exist, then gave it back on the lock.
+        tokio::time::timeout(NO_WAIT, async {
+            while h.engine.credential_flights_for_test() < n || permits.available_permits() < n {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("n={n}: the waiting flights kept their permits"));
+        assert_eq!(
+            h.engine.credential_phase_for_test(&h.addr),
+            Some(Phase::AwaitingOtherProcess),
+            "n={n}"
+        );
+        assert_eq!(h.runs(), 0, "n={n}");
+
+        tokio::time::timeout(NO_WAIT, refresh("free".to_owned()))
+            .await
+            .unwrap_or_else(|_| panic!("n={n}: a further refresh waited on the lock waiters"))
+            .expect("the further refresh's task")
+            .expect("the further refresh gets material");
+        assert_eq!(h.runs(), 1, "n={n}");
+        assert_eq!(permits.available_permits(), n, "n={n}");
+
+        drop(held);
+        for w in waits {
+            tokio::time::timeout(NO_WAIT, w)
+                .await
+                .unwrap_or_else(|_| panic!("n={n}: a flight did not take the freed lock"))
+                .expect("the waiting refresh's task")
+                .expect("the waiting refresh gets material");
+        }
+        assert_eq!(
+            h.runs(),
+            1 + n,
+            "n={n}: each waiting flight ran its command"
+        );
+        assert_eq!(permits.available_permits(), n, "n={n}");
+        assert_eq!(h.engine.credential_flights_for_test(), 0, "n={n}");
+    }
+}
+
+/// T26 (cq 9): material whose source folds an `env_digest` into its key is
+/// refreshed through the flight on its pre-digest key, the key the first
+/// fetch's flight runs on: a target's hold refreshing it while a first
+/// fetch of the same resolution is in flight joins it, and the command runs
+/// once for both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_joins_under_the_pre_digest_key() {
+    let h = Harness::new(Then::Digest, &[]);
+    h.engine.set_refresh_permits_for_test(1);
+    h.open();
+    let first = h
+        .fetch()
+        .await
+        .expect("the first fetch's task")
+        .expect("the first fetch gets material");
+    assert_ne!(first.key, first.flight_key, "the key folds the env digest");
+    assert_eq!(h.runs(), 1);
+
+    // The material lapses; the next fetch's flight holds at the gate.
+    h.open.send_replace(false);
+    h.engine
+        .advance_wall_clock(std::time::Duration::from_secs(11 * 3600));
+    let second = h.fetch();
+    while h.runs() < 2 {
+        tokio::task::yield_now().await;
+    }
+    // A target's hold of the first fetch's material, lapsed now.
+    let live = h.live(
+        first.clone(),
+        crate::engine::live_credential::LiveRun::detached(),
+    );
+    let refresh = tokio::spawn(async move { live.refresh().await });
+    tokio::time::timeout(NO_WAIT, h.until_waiters(2))
+        .await
+        .expect("the hold's refresh joins the fetch's flight");
+    h.open();
+    second
+        .await
+        .expect("the second fetch's task")
+        .expect("the second fetch gets material");
+    let outcome = refresh.await.expect("the hold's refresh task");
+    assert!(
+        matches!(
+            outcome,
+            crate::engine::live_credential::Outcome::Refreshed { .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(h.runs(), 2, "one command for the fetch and the refresh");
+    assert_eq!(h.engine.credential_flights_for_test(), 0);
 }

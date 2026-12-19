@@ -3158,7 +3158,7 @@ impl Engine {
                     let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, false);
                     return await_flight(token, attached, done, bound, addr).await;
                 }
-                Some(refresh_permit(token, bound, addr).await?)
+                Some(refresh_permit(self.refresh_permits(), token, bound, addr).await?)
             }
         };
         let fe = FlightEngine::of(self);
@@ -4346,6 +4346,29 @@ impl Engine {
             u64::try_from(w.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// The permits this engine's top-level refreshes take
+    /// ([`PermitClass::TopLevel`]): the process's, unless a test set its own.
+    pub(crate) fn refresh_permits(&self) -> &'static tokio::sync::Semaphore {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(p) = self.refresh_permits.get() {
+            return p;
+        }
+        crate::engine::live_credential::refresh_cli()
+    }
+
+    /// Test-only: give this engine `n` permits of its own in place of the
+    /// process's [`REFRESH_CLI_MAX`], and return them, so a test holds
+    /// every one and reads how many are free. The semaphore is leaked (a
+    /// flight's permit borrows it for `'static`); a second call on the same
+    /// engine keeps and returns the first.
+    ///
+    /// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_refresh_permits_for_test(&self, n: usize) -> &'static tokio::sync::Semaphore {
+        self.refresh_permits
+            .get_or_init(|| Box::leak(Box::new(tokio::sync::Semaphore::new(n))))
     }
 
     /// Test-only: the furthest phase of `addr`'s flights, if any is in the air.
@@ -6505,6 +6528,7 @@ async fn await_flight(
 /// D-W11), so this wait ends. Until `token` is cancelled, or for the cache
 /// client `bound`'s deadline, which covers its whole wait (D-W5).
 async fn refresh_permit(
+    permits: &'static tokio::sync::Semaphore,
     token: &hcore::hasync::StdCancellationToken,
     bound: WaitBound,
     addr: &Addr,
@@ -6521,8 +6545,8 @@ async fn refresh_permit(
         () = hcore::hasync::Cancellable::cancelled(token) => {
             Err(hplugin::error::CancelledError.into())
         }
-        permit = crate::engine::live_credential::refresh_cli_permit() => {
-            permit.ok_or_else(|| anyhow::anyhow!("credential {addr}: the refresh permits closed"))
+        permit = permits.acquire() => {
+            permit.with_context(|| format!("credential {addr}: the refresh permits closed"))
         }
         () = deadline => Err(CredentialLockBusy {
             addr: addr.clone(),
@@ -6826,7 +6850,7 @@ pub(crate) async fn fake_flight(
                 };
                 let _permit: Box<dyn Send> = match permits {
                     Some(p) => Box::new(p.acquire_owned().await),
-                    None => Box::new(crate::engine::live_credential::refresh_cli_permit().await),
+                    None => Box::new(crate::engine::live_credential::refresh_cli().acquire().await),
                 };
                 let fake = async {
                     // As a refresh's command flight does before its source.
