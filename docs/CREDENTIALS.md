@@ -1503,7 +1503,8 @@ process cache hands out only usable material.
   hour earlier.
 - **Across processes**, under `<home>/auth/` at mode `0700` with entries at
   `0600`, keyed by a resolution key over the address, the chosen source's whole
-  declaration (`when` included; for a producer, its definition hash too), and
+  declaration (`when` included; for a producer, its definition hash and what
+  its hashed inputs hold too), and
   the resolution keys of the credentials that
   led there. Mechanically this is what `~/.aws/cli/cache` already is — heph is not
   inventing a mechanism, only owning one — with one difference worth stating:
@@ -1604,6 +1605,41 @@ itself: never written to disk, and keyed apart when those values change, so a
 kubeconfig minted from job 1's `oidc` token is not handed to job 2. A
 producer whose closure uses no credential keeps its key; every other stored
 producer entry is fetched once more after the upgrade.
+
+A producer's key folds, last, what its hashed inputs hold, as far as that is
+known without keying on the output of a target whose output need not be a
+function of its inputs (`producer-inputs:<digest>`, absent when it has no
+hashed input, so such a producer keeps its key):
+
+- an input that is cacheable, or has no hashed input of its own (a source
+  file, a glob), keys on its hashouts, as `hashin` does. Editing a file the
+  producer reads (`cluster.txt` from `prod` to `staging`), a cacheable dep,
+  or a `${read://}` value (whose def hash covers only the reference text)
+  mints again rather than serving the other cluster's credential until it
+  expires;
+- an uncached input with hashed inputs of its own does not key on its
+  output: it keys on its driver and def hash, and its own inputs are walked
+  the same way. Editing it, or a file it reads, mints again; what its run
+  happens to print does not, so a dep that writes a nonce or a timestamp
+  does not mint again in every process.
+
+What still keys nothing: what an uncached input's run reads that it does not
+declare (the network, a host file), and runtime-only deps. An uncached
+input-less leaf whose output is not a function of its definition (`date >
+out`) keys the producer's credential apart in every process: no typed signal
+says a run is pure, so it is over-keyed, the safe way. When a producer's
+credential is stale for a reason none of this sees, `heph auth logout` clears
+the store and the next acquire runs the producer again.
+
+What that costs: the inputs resolve after the closure's credentials (so a
+loop through one fails as a loop before any input is built), as the
+producer's `hashin` resolves them, through the request's memoised results:
+each cacheable input's def, `hashin` and cache lookup (hashouts only, no
+bytes fetched), each input-less uncached one run (a source file is hashed in
+process), and on a cold cache each cacheable input built. A store hit does not
+skip them, and an input that fails to build fails the acquire. On a miss the
+producer's run finds them already resolved. Every stored producer entry with
+a hashed input is fetched once more after the upgrade, since its key moved.
 
 That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,
 `<home>/auth.key`: 32 random bytes at mode `0600`, created on the first acquire

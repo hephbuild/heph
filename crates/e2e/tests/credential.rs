@@ -3199,6 +3199,129 @@ target(name = "alias2", driver = "auth.credential", sources = ["//auth:alias"],
     Ok(())
 }
 
+/// What a producer reads reaches its credential's key as well as what it
+/// says: editing the source file it reads (pointing it at another cluster)
+/// leaves its def hash as it was, and the next `heph` mints again rather
+/// than serving the other cluster's credential until it expires.
+#[tokio::test]
+async fn editing_a_producers_source_file_mints_its_credential_again() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_file("auth/cluster.txt", "prod");
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "mint", driver = "bash", cache = False, deps = [file("cluster.txt")],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$(cat $SRC)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-prod"
+    );
+    // Served from the store while nothing changed …
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-prod"
+    );
+    // … and minted again once the file it reads did.
+    ws.write_file("auth/cluster.txt", "staging");
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-staging",
+        "the edited source file's credential, not the old cluster's"
+    );
+    Ok(())
+}
+
+/// A `${read://}` value in a producer reaches its def hash only as the
+/// reference text; the value itself reaches the credential's key through the
+/// producer's inputs, so changing it mints again in the next `heph`.
+#[tokio::test]
+async fn a_read_value_change_mints_a_producers_credential_again() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let infra = |cluster: &str| {
+        format!(
+            r#"target(name = "cluster", driver = "bash", out = "c.txt",
+       run = ["printf {cluster} > c.txt"])"#
+        )
+    };
+    ws.write_build_file("infra", &infra("prod"));
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "mint", driver = "bash", cache = False, out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' '${read://infra:cluster}' > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-prod"
+    );
+    ws.write_build_file("infra", &infra("staging"));
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-staging",
+        "the new value's credential, not the old one's"
+    );
+    Ok(())
+}
+
+/// An uncached dep with inputs of its own does not key its producer's
+/// credential on its output: that need not be a function of its inputs, and
+/// keying on it would mint again in every process. Its definition and inputs
+/// are keyed instead, so a second process is served from the store, and
+/// editing what the dep reads mints again.
+#[tokio::test]
+async fn an_uncached_dep_keys_its_producer_on_its_inputs_not_its_output() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let nonce_runs = ws.dir.path().join("nonce-runs");
+    ws.write_file("auth/seed.txt", "s1");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "nonce", driver = "bash", cache = False, deps = [file("seed.txt")],
+       out = "n.txt",
+       run = ["echo x >> '{n}'; printf '%s-%s' \"$(cat $SRC)\" \"$(($(wc -l < '{n}')))\" > n.txt"])
+target(name = "mint", driver = "bash", cache = False, deps = {{"nonce": [":nonce"]}},
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$(cat $SRC_NONCE)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            n = nonce_runs.display(),
+        ),
+    );
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-s1-1"
+    );
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-s1-1",
+        "served from the store: the uncached dep was not run to key it"
+    );
+    ws.write_file("auth/seed.txt", "s2");
+    let next = ws.reopen()?;
+    // The dep's run count is not asserted: resolving the producer's closure
+    // (its `hashin`) runs the dep on a store hit too.
+    let token = field_of(&acquire_on(&next, "//auth:kc").await?, "token");
+    assert!(
+        token.starts_with("kc-s2-"),
+        "what the uncached dep reads keys the producer's credential: {token}"
+    );
+    Ok(())
+}
+
 /// A producer that names no credential itself, but depends on an uncached
 /// target that uses one and writes a token the producer embeds, is derived
 /// from that credential: forgetting it mints the producer's credential again.
