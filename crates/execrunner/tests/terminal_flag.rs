@@ -18,6 +18,7 @@ use execrunner::{
 use hcore::hasync::{Cancellable, StdCancellationToken};
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
+use hplugin::driver::TargetAddr;
 use hproc::proc_exec;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -78,7 +79,7 @@ impl RunnerHost for RecordingHost {
     async fn prepare(
         &self,
         _request_id: &str,
-        _addr: &Addr,
+        _addr: &TargetAddr,
         rewrite: SpecRewrite,
         tty: bool,
         _ctoken: &(dyn Cancellable + Send + Sync),
@@ -94,8 +95,8 @@ impl RunnerHost for RecordingHost {
     }
 }
 
-fn addr() -> Addr {
-    Addr::new(PkgBuf::from("tools"), "runner".to_string(), BTreeMap::new())
+fn addr() -> TargetAddr {
+    Addr::new(PkgBuf::from("tools"), "runner".to_string(), BTreeMap::new()).into()
 }
 
 /// A child that exits at once, by a path both Linux and macOS have (`/bin/true`

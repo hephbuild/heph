@@ -140,6 +140,17 @@ fn unquoted(v: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
     })
 }
 
+/// The whole target: no `|group`, no filters.
+impl From<Addr> for TargetAddr {
+    fn from(r#ref: Addr) -> Self {
+        Self {
+            r#ref,
+            output: None,
+            filters: Vec::new(),
+        }
+    }
+}
+
 impl TargetAddr {
     pub fn parse(v: &str, base: &PkgBuf) -> anyhow::Result<Self> {
         // Strip optional trailing [filter1,filter2] suffix.

@@ -9,6 +9,7 @@ workspace = true
 [dependencies]
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
+hplugin = { package = "plugin", path = "../plugin" }
 hproc = { package = "proc", path = "../proc" }
 anyhow = "1.0.104"
 async-trait = "0.1"

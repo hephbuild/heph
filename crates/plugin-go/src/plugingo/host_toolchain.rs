@@ -511,7 +511,7 @@ mod tests {
         async fn prepare(
             &self,
             _request_id: &str,
-            _addr: &Addr,
+            _addr: &TargetAddr,
             mut rewrite: hexecrunner::SpecRewrite,
             _tty: bool,
             _ctoken: &(dyn Cancellable + Send + Sync),

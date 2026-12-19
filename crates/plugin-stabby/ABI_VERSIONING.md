@@ -241,6 +241,13 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.26.1** (additive patch) — a runner ref keeps its `|group`. The
+  exec-runner seam's `PrepareRequest.addr` is the runner ref as the target
+  declared it and may now carry `|group`; the host decodes it as a target
+  ref and refuses one with a group, since a runner is read whole. Skew either
+  way is safe: an older cdylib sends the bare address and never trips the
+  host's check (expansion still refuses the `|group`), and an older host
+  fails to parse a `|group` from a newer cdylib, a refusal as well.
 - **0.26.0** (break, layout) — remote cache backends, and a presenter's
   HTTP listener.
   `PluginComponents` gains `cache_backends` (`NamedBackend`: a

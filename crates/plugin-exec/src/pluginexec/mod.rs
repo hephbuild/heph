@@ -2738,7 +2738,8 @@ impl Driver {
         // The runner was resolved at parse and is already a hashed input, so
         // the host's lookup here is a memoizer hit.
         let runner_ref = match &def.runner {
-            Some(target) => RunnerRef::target(rreq.request_id, &target.r#ref),
+            // Whole, `|group` included: the host refuses one (D3).
+            Some(target) => RunnerRef::target(rreq.request_id, target),
             None => RunnerRef::local(),
         };
         // Formatted only on the error path. The spawn error stays a typed

@@ -2054,6 +2054,7 @@ dependencies = [
  "core",
  "libc",
  "model",
+ "plugin",
  "proc",
  "rustix",
  "serde",

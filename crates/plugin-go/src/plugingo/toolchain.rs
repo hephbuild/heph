@@ -1672,7 +1672,7 @@ pub(crate) mod tests {
         async fn prepare(
             &self,
             _request_id: &str,
-            _addr: &Addr,
+            _addr: &hplugin::driver::TargetAddr,
             mut rewrite: hexecrunner::SpecRewrite,
             _tty: bool,
             _ctoken: &(dyn Cancellable + Send + Sync),
@@ -1720,7 +1720,9 @@ pub(crate) mod tests {
             std::fs::canonicalize(&cwd).expect("canon").display()
         );
         let ct = hcore::hasync::StdCancellationToken::new();
-        let runner_addr = hmodel::htaddr::parse_addr("//tools/devenv:runner").expect("addr");
+        let runner_addr = hplugin::driver::TargetAddr::from(
+            hmodel::htaddr::parse_addr("//tools/devenv:runner").expect("addr"),
+        );
         for runner in [
             hexecrunner::RunnerRef::local(),
             hexecrunner::RunnerRef::target(REQ, &runner_addr),
