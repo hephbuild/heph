@@ -8,12 +8,55 @@ use crate::engine::credential_presenter::DUMMY_RENDERS;
 use crate::engine::engine::PluginParts;
 use hbuiltins::plugincredential::present::Netrc;
 use hbuiltins::plugincredential::presenters::NETRC_MERGED_NAME;
-use hbuiltins::plugincredential::{Dialect, Helper, SourceKind};
+use hbuiltins::plugincredential::{Helper, SourceKind};
 use hplugin::driver::Deferred;
 use std::os::unix::fs::MetadataExt as _;
 
-/// An engine with the builtin presenters and kubernetes' (a helper dialect
-/// that writes no document).
+/// The plugin the fixture helper presenter registers under.
+const FIXTURE_PLUGIN: &str = "acme";
+
+/// A helper presenter that writes no document of its own: the author's
+/// template places the callback (`${helper:command}`), as a kubeconfig's
+/// `exec` stanza does.
+#[derive(Debug)]
+struct FixtureHelper;
+
+impl hplugin::credential::CredentialPresenter for FixtureHelper {
+    fn name(&self) -> &str {
+        "helper"
+    }
+
+    fn declaration(&self) -> hplugin::credential::PresenterDecl {
+        hplugin::credential::PresenterDecl {
+            accepts: vec![hplugin::credential::kit::accepts(
+                "token",
+                &["token", "id_token", "value"],
+                true,
+            )],
+            responds: true,
+            ..hplugin::credential::PresenterDecl::default()
+        }
+    }
+
+    fn present(
+        &self,
+        _req: &hplugin::credential::PresentRequest,
+    ) -> anyhow::Result<hplugin::credential::Rendered> {
+        Ok(hplugin::credential::Rendered::default())
+    }
+
+    fn respond(&self, req: &hplugin::credential::RespondRequest) -> anyhow::Result<Vec<u8>> {
+        let token = hplugin::credential::kit::require(
+            &req.material,
+            &["token", "id_token", "value"],
+            "token",
+        )?;
+        Ok(token.as_bytes().to_vec())
+    }
+}
+
+/// An engine with the builtin presenters and a fixture helper presenter
+/// that writes no document.
 fn engine() -> (Arc<Engine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let _rt = crate::engine::test_rt_enter();
@@ -23,10 +66,10 @@ fn engine() -> (Arc<Engine>, tempfile::TempDir) {
     })
     .expect("engine");
     engine
-        .register_plugin(hplugin_k8s::PLUGIN, |_| {
-            Ok(PluginParts::default().with_presenters(hplugin_k8s::presenters()))
+        .register_plugin(FIXTURE_PLUGIN, |_| {
+            Ok(PluginParts::default().with_presenters(vec![Arc::new(FixtureHelper)]))
         })
-        .expect("register the kubernetes presenter");
+        .expect("register the fixture helper presenter");
     (Arc::new(engine), dir)
 }
 
@@ -65,7 +108,8 @@ fn templated(files: &[(&str, &str)]) -> Presentation {
     }
 }
 
-/// A kubeconfig that calls heph back: no material in it.
+/// A templated file (a kubeconfig, say) that calls heph back through the
+/// fixture helper: no material in it.
 fn kubeconfig(extra: &[(&str, &str)]) -> Presentation {
     let mut p = templated(extra);
     p.files.insert(
@@ -73,7 +117,7 @@ fn kubeconfig(extra: &[(&str, &str)]) -> Presentation {
         Deferred::new("command: ${helper:command}\nargs: ${helper:args}\n"),
     );
     p.helper = Some(Helper {
-        dialect: Some(Dialect::Kubernetes),
+        presenter: format!("{FIXTURE_PLUGIN}.helper"),
         ..Helper::default()
     });
     p
@@ -128,6 +172,13 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
     }
 }
 
+/// `sandbox` as a directory no other run reuses.
+fn lease(sandbox: &tempfile::TempDir) -> crate::engine::execute::SandboxLease<'_> {
+    crate::engine::execute::SandboxLease::Invocation {
+        dir: sandbox.path(),
+    }
+}
+
 /// Present `creds` to `//pkg:consumer` in a fresh sandbox.
 async fn present(
     creds: Vec<(ResolvedCredential, Material)>,
@@ -143,7 +194,15 @@ async fn present(
     let rs = engine.new_state();
     let consumer = crate::engine::cache_test_support::addr("consumer");
     let (_mounts, teardown) = engine
-        .present_credentials(&rs, &consumer, sandbox.path(), &held(creds), None)
+        .present_credentials(
+            &rs,
+            &consumer,
+            &[],
+            lease(&sandbox),
+            &held(creds),
+            None,
+            None,
+        )
         .await
         .expect("present");
     let root = credential_dir(sandbox.path());
@@ -317,6 +376,7 @@ async fn a_file_whose_render_is_unchanged_is_not_rewritten() {
         FilesWritten::Written {
             replaced: vec![],
             snapshot_only: vec![],
+            runner_pins: false,
         },
     );
     assert_eq!(inode(&path), before, "same bytes: the file is not touched");
@@ -328,6 +388,7 @@ async fn a_file_whose_render_is_unchanged_is_not_rewritten() {
         FilesWritten::Written {
             replaced: vec![path.clone()],
             snapshot_only: vec![],
+            runner_pins: false,
         },
     );
     assert_eq!(read(&path), "s3cret-new");
@@ -510,7 +571,7 @@ async fn a_rerender_after_teardown_writes_nothing() {
     )])
     .await;
     let files = Arc::clone(teardown.files().expect("qualifies"));
-    drop(teardown);
+    teardown.close().await;
     assert_eq!(
         files
             .rerender(0, token("s3cret-new", true))
@@ -519,4 +580,290 @@ async fn a_rerender_after_teardown_writes_nothing() {
         FilesWritten::Closed
     );
     assert!(!root.exists());
+}
+
+/// E5: closing a run's credentials while a rewrite holds its files' mutex
+/// (as a presenter rendering does) blocks no runtime worker: on a
+/// one-worker runtime this task keeps running while the close waits, and
+/// the rewrite lands before the removal. A close that blocked the worker
+/// hangs here, which the spot run's `timeout` reports.
+#[tokio::test(flavor = "current_thread")]
+async fn closing_during_a_rewrite_blocks_no_worker() {
+    let (teardown, root, _sandbox, _engine, _home) = present(vec![(
+        cred("t", templated(&[("token", "${token}")])),
+        token("s3cret-old", true),
+    )])
+    .await;
+    let files = Arc::clone(teardown.files().expect("qualifies"));
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = parking_lot::Mutex::new(release_rx);
+    files.set_before_rename(move |_| {
+        reached_tx.send(()).expect("the test waits for the rename");
+        release_rx
+            .lock()
+            .recv()
+            .expect("the test releases the rename");
+        Ok(())
+    });
+    let write = tokio::spawn({
+        let files = Arc::clone(&files);
+        async move { files.rerender(0, token("s3cret-new", true)).await }
+    });
+    hcore::blocking::run(move || reached_rx.recv())
+        .await
+        .expect("the rewrite reached its rename");
+    // What the refresh timer asks on a worker: answered while the rewrite
+    // holds the files' mutex.
+    assert!(!files.is_closed(), "not closed yet");
+
+    let closing = tokio::spawn(teardown.close());
+    // The only worker: this returns only if the close left it free.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!closing.is_finished(), "the close waits for the rewrite");
+    assert!(root.exists(), "nothing is removed under a rewrite");
+
+    release_tx.send(()).expect("release");
+    closing.await.expect("close");
+    assert!(
+        matches!(
+            write.await.expect("join").expect("rerender"),
+            FilesWritten::Written { .. }
+        ),
+        "the rewrite in progress lands whole"
+    );
+    assert!(!root.exists(), "then the directory goes");
+}
+
+/// E5 / R-I1: closing a run stops its refresh timer first: `stopped` is
+/// reported while the run's credential files are still there, and nothing
+/// is reported after it. A rewrite holding the files' mutex keeps the
+/// removal waiting, so the order is observed, not raced.
+#[tokio::test(flavor = "current_thread")]
+async fn closing_reports_stopped_before_the_files_go() {
+    use hcore::events::{BuildEventKind, RefreshOutcome};
+    let (engine, _home) = engine();
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = engine.new_state_with_events(false, Some(tx));
+    let consumer = crate::engine::cache_test_support::addr("consumer");
+    let (_mounts, teardown) = engine
+        .present_credentials(
+            &rs,
+            &consumer,
+            &[],
+            lease(&sandbox),
+            &held(vec![(
+                cred("t", templated(&[("token", "${token}")])),
+                token("s3cret-old", true),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .expect("present");
+    assert!(teardown.is_armed(), "an expiring file arms the timer");
+    let root = credential_dir(sandbox.path());
+    let files = Arc::clone(teardown.files().expect("qualifies"));
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = parking_lot::Mutex::new(release_rx);
+    files.set_before_rename(move |_| {
+        reached_tx.send(()).expect("the test waits for the rename");
+        release_rx
+            .lock()
+            .recv()
+            .expect("the test releases the rename");
+        Ok(())
+    });
+    let write = tokio::spawn({
+        let files = Arc::clone(&files);
+        async move { files.rerender(0, token("s3cret-new", true)).await }
+    });
+    hcore::blocking::run(move || reached_rx.recv())
+        .await
+        .expect("the rewrite reached its rename");
+
+    let closing = tokio::spawn(teardown.close());
+    let stopped = loop {
+        let e = rx.recv().await.expect("the run reports `stopped`");
+        if let BuildEventKind::CredentialRefresh(d) = e.kind
+            && matches!(d.outcome, RefreshOutcome::Stopped { .. })
+        {
+            break d;
+        }
+    };
+    assert!(root.exists(), "`stopped` comes while the files are there");
+    assert!(!closing.is_finished(), "the removal waits for the rewrite");
+    assert_eq!(stopped.consumer, consumer.to_string());
+
+    release_tx.send(()).expect("release");
+    closing.await.expect("close");
+    drop(write.await.expect("join").expect("rerender"));
+    assert!(!root.exists(), "then the directory goes");
+    while let Ok(e) = rx.try_recv() {
+        assert!(
+            !matches!(e.kind, BuildEventKind::CredentialRefresh(_)),
+            "nothing is reported after `stopped`: {e:?}"
+        );
+    }
+}
+
+/// A presentation setting `env` (and `files`, when given), each a template.
+fn with_env(env: &[(&str, &str)], files: &[(&str, &str)]) -> Presentation {
+    Presentation {
+        env: env
+            .iter()
+            .map(|(n, t)| (n.to_string(), Deferred::new(*t)))
+            .collect(),
+        ..templated(files)
+    }
+}
+
+/// `{token}`, expiring `secs` from now.
+fn token_for(value: &str, secs: u64) -> Material {
+    Material {
+        expires_at: Some(unix_secs(SystemTime::now()) + secs),
+        ..token(value, false)
+    }
+}
+
+/// Present `creds` to `//pkg:consumer` with the target's `timeout`, and
+/// return the `snapshot_only` events it emitted (R-I9); a qualifying file's
+/// timer emits others.
+async fn snapshot_events(
+    creds: Vec<(ResolvedCredential, Material)>,
+    timeout: Option<std::time::Duration>,
+) -> Vec<hcore::events::CredentialRefreshData> {
+    let (engine, _home) = engine();
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = engine.new_state_with_events(false, Some(tx));
+    let consumer = crate::engine::cache_test_support::addr("consumer");
+    let (_mounts, _teardown) = engine
+        .present_credentials(
+            &rs,
+            &consumer,
+            &[],
+            lease(&sandbox),
+            &held(creds),
+            None,
+            timeout,
+        )
+        .await
+        .expect("present");
+    let mut out = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if let hcore::events::BuildEventKind::CredentialRefresh(d) = e.kind
+            && matches!(
+                d.outcome,
+                hcore::events::RefreshOutcome::SnapshotOnly { .. }
+            )
+        {
+            out.push(*d);
+        }
+    }
+    out
+}
+
+/// FQ1: an env-only presentation of expiring material keeps nothing and
+/// renders no dummy: there is no file or section to compare, and the
+/// material outlives the snapshot window.
+#[tokio::test(flavor = "current_thread")]
+async fn an_env_only_expiring_credential_renders_no_dummy() {
+    DUMMY_RENDERS.with(|n| n.set(0));
+    let (teardown, _root, _sandbox, _engine, _home) = present(vec![(
+        cred("e", with_env(&[("TOKEN", "${token}")], &[])),
+        token("s3cret-value", true),
+    )])
+    .await;
+    assert!(teardown.files().is_none());
+    assert_eq!(DUMMY_RENDERS.with(std::cell::Cell::get), 0);
+}
+
+/// R-I9: one `snapshot_only{env}` per credential whose environment holds
+/// expiring material, however many of its variables hold it, `via: env`,
+/// and no material in the event.
+#[tokio::test]
+async fn snapshot_only_warns_once_per_credential() {
+    let events = snapshot_events(
+        vec![
+            (
+                cred(
+                    "a",
+                    with_env(&[("TOKEN", "${token}"), ("AUTH", "Bearer ${token}")], &[]),
+                ),
+                token_for("s3cret-value-a", 300),
+            ),
+            (
+                cred("b", with_env(&[("B_TOKEN", "${token}")], &[])),
+                token_for("s3cret-value-b", 300),
+            ),
+        ],
+        None,
+    )
+    .await;
+    let mut credentials: Vec<&str> = events.iter().map(|e| e.credential.as_str()).collect();
+    credentials.sort_unstable();
+    assert_eq!(credentials, ["//auth:a", "//auth:b"], "{events:?}");
+    for e in &events {
+        assert_eq!(
+            e.outcome,
+            hcore::events::RefreshOutcome::SnapshotOnly {
+                reason: hcore::events::SnapshotOnlyReason::Env
+            }
+        );
+        assert_eq!(e.via, hcore::events::RefreshVia::Env);
+        let json = serde_json::to_string(e).expect("serialize");
+        assert!(!json.contains("s3cret"), "material in an event: {json}");
+    }
+}
+
+/// R-I9: silent when the material outlives `max(15 min, timeout)`, and when
+/// no variable's value moves with the material: a literal, even one that
+/// contains the secret's text, is no snapshot.
+#[tokio::test]
+async fn snapshot_only_is_silent_for_long_lived_env_material() {
+    let env = || cred("e", with_env(&[("TOKEN", "${token}")], &[]));
+    // 20 minutes left: outside the 15 minute floor.
+    assert!(
+        snapshot_events(vec![(env(), token_for("s3cret-value", 1200))], None)
+            .await
+            .is_empty()
+    );
+    // The same, with a 30 minute timeout: inside the window.
+    assert_eq!(
+        snapshot_events(
+            vec![(env(), token_for("s3cret-value", 1200))],
+            Some(std::time::Duration::from_secs(1800)),
+        )
+        .await
+        .len(),
+        1
+    );
+    // A timeout under the floor keeps the floor.
+    assert!(
+        snapshot_events(
+            vec![(env(), token_for("s3cret-value", 1200))],
+            Some(std::time::Duration::from_secs(60)),
+        )
+        .await
+        .is_empty()
+    );
+    // Expiring in 5 minutes, but the environment holds no material: the
+    // token is a file, and `REGION` a literal that happens to contain it.
+    assert!(
+        snapshot_events(
+            vec![(
+                cred(
+                    "e",
+                    with_env(&[("REGION", "eu-west-1")], &[("token", "${token}")]),
+                ),
+                token_for("west-1", 300),
+            )],
+            None,
+        )
+        .await
+        .is_empty()
+    );
 }

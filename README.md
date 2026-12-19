@@ -6,6 +6,11 @@ execution, so identical inputs hit the cache instead of re-running.
 
 Documentation: https://hephbuild.github.io/docs
 
+The vendor plugins heph releases are not built into the binary, and a workspace
+lists each one it uses in `plugins:`. The table under "Plugins" in
+[docs/CREDENTIALS.md](docs/CREDENTIALS.md#plugins) lists them, with a page each
+under [docs/plugins/](docs/plugins/).
+
 > ⚠️ **Under heavy development.** Breaking changes may arise at any time.
 
 # Developer setup

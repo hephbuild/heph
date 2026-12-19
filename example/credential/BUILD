@@ -42,7 +42,7 @@ demo = target(
         # both. `present` is per-source here because a federated token file and a
         # key pair are genuinely different shapes.
         heph.auth.oidc(
-            "github_actions",
+            "gh.actions",
             audience = "example.heph.invalid",
             present = {"env": {"DEMO_TOKEN": "${id_token}"}},
         ),

@@ -594,17 +594,13 @@ async fn stored_material_presented_by_a_helper_prepares_the_kept_sandbox() -> an
     );
     lapse_store(&engine.home)?;
     engine.forget_credentials();
-    let m = tokio::time::timeout(
-        BOUND,
-        engine.refresh_credential_source(
-            &engine.new_state(),
-            &heph::htaddr::parse_addr("//auth:t")?,
-            0,
-            &heph::engine::credential::Chain::root(),
-        ),
+    let m = crate::credential_refresh::refresh_held(
+        &engine,
+        "//auth:t",
+        crate::credential_refresh::never_acquired(),
     )
     .await
-    .context("the refresh hung")??;
+    .context("the refresh")?;
     assert!(
         m.fields
             .get("token")

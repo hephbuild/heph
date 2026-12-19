@@ -191,7 +191,7 @@ A red `Test darwin/arm64` or `Test linux/arm64` can be a Go smoke test: the fail
 
 ### Credentials
 
-`docs/CREDENTIALS.md`. A credential is a target (`driver = "auth.credential"`)
+`docs/CREDENTIALS.md` (each vendor plugin's sources and presenters: `docs/plugins/<plugin>.md`). A credential is a target (`driver = "auth.credential"`)
 declaring an identity, an ordered chain of ways to obtain it, and the shape it is
 presented in; a consumer names it with `credentials = [...]`.
 

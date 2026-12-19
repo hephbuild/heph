@@ -456,6 +456,13 @@ impl ExecRunner for OciRunner {
         true
     }
 
+    /// The workspace and heph's home, which holds every sandbox, are
+    /// bind-mounted as directories at the same paths (see "Paths" above): a
+    /// rename over a presented file inside them reaches the container.
+    fn pins_presented_files(&self) -> bool {
+        false
+    }
+
     async fn prepare(
         &self,
         ctx: &RunnerCtx<'_>,

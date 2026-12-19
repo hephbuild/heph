@@ -183,7 +183,7 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
     let files = BTreeMap::from([("kc".to_string(), PathBuf::from("/s/.heph/auth/a/kc"))]);
     let helper = HelperCall {
         command: PathBuf::from("/usr/local/bin/heph"),
-        args: vec!["__auth-helper".to_string(), "fixture.helper".to_string()],
+        args: vec!["__auth-helper".to_string(), "k8s.kubernetes".to_string()],
     };
     let deferred = BTreeMap::from([("//infra:role".to_string(), "role:1/deployer".to_string())]);
     let pkg = PkgBuf::from("auth");
@@ -209,21 +209,21 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
     );
     let err = render("${helper:command}", &ctx, &files).expect_err("no helper");
     assert!(err.downcast_ref::<UnknownPresentRef>().is_some(), "{err:#}");
-    let with_dialect = RenderCtx {
+    let with_helper = RenderCtx {
         helper: Some(&helper),
         ..ctx
     };
     assert_eq!(
-        render("${helper:command}", &with_dialect, &files).expect("render"),
+        render("${helper:command}", &with_helper, &files).expect("render"),
         "/usr/local/bin/heph"
     );
     assert_eq!(
-        render("${helper:args}", &with_dialect, &files).expect("render"),
-        r#"["__auth-helper","fixture.helper"]"#
+        render("${helper:args}", &with_helper, &files).expect("render"),
+        r#"["__auth-helper","k8s.kubernetes"]"#
     );
     // An unknown field names what the source did yield, rather than
     // substituting an empty string.
-    let err = render("${nope}", &with_dialect, &files).expect_err("must fail");
+    let err = render("${nope}", &with_helper, &files).expect_err("must fail");
     assert!(format!("{err:#}").contains("token"), "{err:#}");
 }
 

@@ -550,6 +550,15 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   seam keeps at most 64 of its frames: past that, its outermost and
   innermost frames, with `… N frames elided` between them, in the message
   or as one of its causes (`crates/plugin-stabby/ABI_VERSIONING.md`, 0.22.0).
+- `credential_refresh` is what rewriting the target's presented credential
+  files before they expire did while it ran, oldest first: its
+  `credential_refresh` events, each as `run --json` carries it (see
+  `docs/JSON_OUTPUT.md` and "Refresh ahead" in `docs/CREDENTIALS.md`). The
+  record keeps the last 32 when there were more. The `stopped` event is not
+  among them: the run's teardown reports it after the failure was recorded,
+  and `run --json` carries it. Empty for a run that armed no timer and for
+  every failure before the run. It never holds material. The text form does
+  not print it.
 
 **A target in a source file that did not evaluate** has no slot of its own:
 `heph inspect failure //d:t` answers with the file's slot instead. Then

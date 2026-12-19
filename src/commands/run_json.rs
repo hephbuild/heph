@@ -214,6 +214,13 @@ pub struct RunEntry {
     /// each of its required params: which ones, and where its values come
     /// from. Null elsewhere.
     pub family_unbound: Option<FamilyUnboundJson>,
+    /// What refreshing its presented credential files ahead of expiry did
+    /// while it ran, in order: the session's `credential_refresh` events of
+    /// this target, without `consumer`. Empty when none of its credentials'
+    /// files was rewritable, and when nothing ran (a cache hit arms
+    /// nothing). An attempt repeating the outcome before it is not
+    /// repeated; `stopped` counts every attempt.
+    pub credential_refresh: Vec<CredentialRefreshEntry>,
     /// Its output files, the set `--list-out` prints (narrowed by
     /// `--output`). Selecting it costs what `--list-out` does: a remote
     /// hit's outputs are downloaded, which the default fields never do.
@@ -226,6 +233,53 @@ pub struct RunEntry {
     /// Its input hash.
     #[record(built)]
     pub hashin: Option<String>,
+}
+
+/// One element of `run --json`'s `credential_refresh`: a
+/// `credential_refresh` event, as the session records it, less the
+/// `consumer` its record already names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct CredentialRefreshEntry {
+    /// The credential's address.
+    pub credential: String,
+    /// The names of its presented files the run rewrites.
+    pub files: Vec<String>,
+    /// Who asked for the refresh: `file` (the run's timer) or `helper`.
+    pub via: hcore::events::RefreshVia,
+    /// Where refreshed material came from (`source` or `store`); null
+    /// unless it refreshed.
+    pub from: Option<hcore::events::RefreshFrom>,
+    /// When the material held after this outcome was acquired, Unix
+    /// seconds.
+    pub acquired_at: Option<u64>,
+    /// The held material's expiry before this outcome, Unix seconds.
+    pub old_expires_at: Option<u64>,
+    /// The held material's expiry after it, Unix seconds.
+    pub new_expires_at: Option<u64>,
+    /// The attempt this outcome is of, from 1; 0 before the first.
+    pub attempt: u32,
+    /// When the timer tries next, Unix seconds; null when it waits on the
+    /// credential store or stops.
+    pub next_attempt_at: Option<u64>,
+    /// What happened, by `kind`.
+    pub outcome: hcore::events::RefreshOutcome,
+}
+
+impl CredentialRefreshEntry {
+    pub(crate) fn of(d: &hcore::events::CredentialRefreshData) -> Self {
+        Self {
+            credential: d.credential.clone(),
+            files: d.files.clone(),
+            via: d.via,
+            from: d.from,
+            acquired_at: d.acquired_at,
+            old_expires_at: d.old_expires_at,
+            new_expires_at: d.new_expires_at,
+            attempt: d.attempt,
+            next_attempt_at: d.next_attempt_at,
+            outcome: d.outcome.clone(),
+        }
+    }
 }
 
 /// `run --json`'s `family_unbound`: a family requested unbound.
@@ -437,6 +491,7 @@ struct Live {
     ran: bool,
     cache: Option<CacheTier>,
     remote: Option<String>,
+    credential_refresh: Vec<CredentialRefreshEntry>,
 }
 
 /// What the fold asks the request about a culprit: its recorded failure.
@@ -548,6 +603,7 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         boundary: None,
         credential_walk: None,
         family_unbound: None,
+        credential_refresh: Vec::new(),
         outputs: None,
         hashin: None,
     }
@@ -697,6 +753,14 @@ impl Fold {
                 self.live.entry(addr.clone()).or_default().remote = cache.clone();
                 Vec::new()
             }
+            // Only a target still resolving: one emitted after its end has
+            // no record left to reach, and must not start a new one.
+            BuildEventKind::CredentialRefresh(d) => {
+                if let Some(live) = self.live.get_mut(&d.consumer) {
+                    live.credential_refresh.push(CredentialRefreshEntry::of(d));
+                }
+                Vec::new()
+            }
             BuildEventKind::ResultEnd {
                 addr,
                 error,
@@ -763,6 +827,7 @@ impl Fold {
                     .then_some(live.remote)
                     .flatten();
                 entry.cache = live.cache;
+                entry.credential_refresh = live.credential_refresh;
                 entry.duration_ms = live
                     .start_ms
                     .map_or(0, |start| ev.at_unix_ms.saturating_sub(start));
@@ -1754,6 +1819,18 @@ mod tests {
             streamed: true,
             error_is_end: true,
             error_without_end: Some("a remedy".to_string()),
+            credential_refresh: vec![CredentialRefreshEntry {
+                credential: "//auth:t".to_string(),
+                files: vec!["tok".to_string()],
+                via: hcore::events::RefreshVia::File,
+                from: Some(hcore::events::RefreshFrom::Source),
+                acquired_at: Some(1),
+                old_expires_at: Some(2),
+                new_expires_at: Some(3),
+                attempt: 1,
+                next_attempt_at: Some(4),
+                outcome: hcore::events::RefreshOutcome::Refreshed,
+            }],
             boundary: Some("credentials".to_string()),
             credential_walk: Some(CredentialWalk {
                 addr: "//auth:tok".to_string(),

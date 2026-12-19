@@ -38,7 +38,7 @@ fn needles_are_bounded_across_1000_refreshes() {
 
     // What acquiring and spawning registered, before any refresh.
     let mut held = token(&tok(0));
-    redact_plugin_logs(&held);
+    redact_plugin_logs(key, &held);
     rs.add_scrub(&consumer, held.secrets().map(str::to_owned));
     let logs = RunLogs::new(dir.path());
     let (log, _guard) = logs.create();

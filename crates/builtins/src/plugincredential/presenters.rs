@@ -112,7 +112,7 @@ impl CredentialPresenter for Template {
         let mut out = Rendered::default();
 
         // A file's *content* may name another presented file — e.g.
-        // a workload-identity document points at `${file:token}` — so one pass in
+        // `heph.gcp.workload_identity`'s document points at `${file:token}` — so one pass in
         // map order is not enough. Retry until a round makes no progress, then
         // report the error from the file that is still stuck.
         //

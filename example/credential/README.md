@@ -64,5 +64,6 @@ too late.
 - **No `--no-credentials`.** Withholding an identity produces a permission error,
   not an audit. The real audit is two identities and one output hash.
 
-See `docs/CREDENTIALS.md` for the full model, the helper dialects, and the
-security boundary.
+See `docs/CREDENTIALS.md` for the full model, the helper presenters, and the
+security boundary, and `docs/plugins/` for each vendor plugin's sources and
+presenters.

@@ -128,13 +128,9 @@ const VCS: &str = "VCS, not a credential vendor";
 const LOG_TARGET: &str = "a dependency's tracing target in the log filter, not a vendor dispatch";
 /// OpenID Connect is a standard; `oidc` is the auth plugin's generic source.
 const OIDC: &str = "OIDC: a standard, the auth plugin's generic source";
-/// The `heph.auth.*` vendor presets: vendor plugins cannot export BUILD
-/// functions before cred/4, which moves each to its plugin.
-const CRED4: &str = "moves to its plugin in cred/4";
-/// CI detection and the CI OIDC providers become components a plugin
-/// registers in cred/4 (plugin-gh's `github_actions`); the markers with no
-/// plugin home go.
-const CRED4_CI: &str = "CI markers and the CI OIDC provider: registered components in cred/4";
+/// `heph.auth.azure_workload`, the last vendor preset in `heph.auth`: it has
+/// no plugin to move to until plugin-azure exists.
+const CRED5_AZURE: &str = "moves to plugin-azure in cred/5";
 
 /// Mentions that stay, by file and word: `(file, word, mentions, reason)`.
 ///
@@ -155,6 +151,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     ("crates/plugin/src/credential.rs", "netrc", 3, NETRC),
     ("crates/plugin/src/credential/kit.rs", "netrc", 12, NETRC),
+    ("crates/plugin/src/credential/declare.rs", "netrc", 1, NETRC),
     ("crates/plugin/src/driver.rs", "netrc", 1, NETRC),
     ("crates/plugin-abi/src/convert.rs", "netrc", 4, NETRC),
     (
@@ -187,173 +184,27 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "oidc",
-        10,
+        25,
         OIDC,
     ),
     (
         "crates/builtins/src/plugincredential/source.rs",
         "oidc",
-        22,
+        24,
         OIDC,
     ),
     (
         "crates/builtins/src/plugincredential/sources.rs",
         "oidc",
-        39,
+        27,
         OIDC,
     ),
-    // The `heph.auth.*` vendor presets (aws_process, aws_web_identity, gcp,
-    // azure_workload, github, docker, git) and their texts.
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "aws",
-        29,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "ecr",
-        3,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "gcp",
-        4,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "gcloud",
-        1,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "cloudsdk",
-        2,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "google",
-        3,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "googleapis",
-        3,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "sts",
-        1,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "kubectl",
-        1,
-        CRED4,
-    ),
+    // `heph.auth.azure_workload` and its text.
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "azure",
         11,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "github",
-        6,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "gh",
-        5,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "git",
-        12,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "docker",
-        7,
-        CRED4,
-    ),
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "oci",
-        1,
-        CRED4,
-    ),
-    // `oidc("github_actions")` and `when = "ci:<provider>"`.
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "github_actions",
-        3,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "github",
-        6,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "github_actions",
-        6,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "gitlab",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "buildkite",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "circleci",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/source.rs",
-        "jenkins",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/sources.rs",
-        "github",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/sources.rs",
-        "github_actions",
-        2,
-        CRED4_CI,
-    ),
-    (
-        "crates/builtins/src/plugincredential/sources.rs",
-        "actions_id_token",
-        2,
-        CRED4_CI,
+        CRED5_AZURE,
     ),
 ];
 
@@ -366,6 +217,10 @@ const ALLOWED_IMPORTS: &[(&str, &str)] = &[
     ),
     (
         "functions::definitions",
+        "registering the builtin auth plugin",
+    ),
+    (
+        "functions::credential_decl",
         "registering the builtin auth plugin",
     ),
     (
@@ -410,6 +265,11 @@ const ALLOWED_IMPORTS: &[(&str, &str)] = &[
         "present::validate_file_name",
         "the presentation-file name rule the host applies to a producer target's \
          output groups, shared with the presenters so the two cannot disagree",
+    ),
+    (
+        "source::check_when",
+        "the parse-time check that a source's `when = \"ci:<name>\"` names a CI \
+         detector a plugin registered; the engine hands it the registered ones",
     ),
     (
         "sources::parse_expiry",
@@ -703,13 +563,7 @@ const ALLOWED_SURFACE: &[(&str, &str, &str)] = &[
     ("presenter `netrc`", "netrc", NETRC),
     ("function `oidc`", "oidc", OIDC),
     ("source `oidc`", "oidc", OIDC),
-    ("function `aws_process`", "aws", CRED4),
-    ("function `aws_web_identity`", "aws", CRED4),
-    ("function `gcp`", "gcp", CRED4),
-    ("function `azure_workload`", "azure", CRED4),
-    ("function `github`", "github", CRED4),
-    ("function `docker`", "docker", CRED4),
-    ("function `git`", "git", CRED4),
+    ("function `azure_workload`", "azure", CRED5_AZURE),
 ];
 
 /// What the auth plugin registers, by name: its functions and their
@@ -721,7 +575,7 @@ fn auth_surface_names_no_vendor() {
     use hbuiltins::plugincredential::{functions, presenters, sources};
 
     let mut items = Vec::new();
-    for f in functions::definitions() {
+    for f in functions::definitions(hplugin::function::FunctionSlot::new()) {
         let sig = &f.signature;
         for p in sig.positional.iter().chain(&sig.named).chain(&sig.variadic) {
             items.push(format!("parameter `{}` of `{}`", p.name, f.name));

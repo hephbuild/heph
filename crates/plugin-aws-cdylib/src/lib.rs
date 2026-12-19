@@ -3,7 +3,8 @@
 //! Exports a single stabby `create` entry that hands back the plugin's
 //! credential presenter (`aws`, the AWS credential-process contract and web
 //! identity) as an ABI-stable handle, and its BUILD functions
-//! (`heph.aws.sso_profile`, `heph.aws.ecr_login`). No provider, no driver, no
+//! (`heph.aws.sso_profile`, `heph.aws.ecr_login`, `heph.aws.process`,
+//! `heph.aws.web_identity`). No provider, no driver, no
 //! hook. The host registers the presenter exactly as a builtin's, under the
 //! same declaration and render checks.
 //!

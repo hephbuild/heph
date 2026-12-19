@@ -20,9 +20,10 @@
 //!
 //! A declared credential reaches this driver the way it reaches any other: as a
 //! [`CredentialMount`] the host already acquired. The presentation read here is
-//! the Docker helper one (`present = heph.auth.docker([...])`) — a generated
-//! `DOCKER_CONFIG` whose `credHelpers` name `heph`, and the
-//! `docker-credential-heph` shim on the mount's `path_prefix`. The shim is
+//! the Docker helper one (`present = heph.oci.docker([...])`) — a generated
+//! `DOCKER_CONFIG`, one per target, whose `credHelpers` name each
+//! credential's own `heph-<id>`, and that credential's
+//! `docker-credential-heph-<id>` shim on its mount's `path_prefix`. The shim is
 //! called exactly as the docker CLI would call it, so the pinned-source and
 //! refresh rules the host enforces for every other consumer hold here too.
 
@@ -230,6 +231,22 @@ fn select<'m>(
             found.push((m, Helper { server, name }));
         }
     }
+    // The consumer's `oci.docker` credentials share one merged config, so
+    // every one of them finds the registry there: the one it belongs to is
+    // the one holding the helper the entry names, a shim per credential.
+    if found.len() > 1 {
+        let owners: Vec<usize> = found
+            .iter()
+            .enumerate()
+            .filter(|(_, (m, h))| {
+                find_executable(&m.path_prefix, &format!("docker-credential-{}", h.name)).is_some()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if let [only] = owners.as_slice() {
+            return Ok(found.swap_remove(*only));
+        }
+    }
 
     match found.len() {
         1 => Ok(found.remove(0)),
@@ -237,7 +254,7 @@ fn select<'m>(
             let mut msg = format!(
                 "no declared credential covers registry {registry:?}. A target that names \
                  `credentials` authenticates with those only — never with the host's own docker \
-                 login — so list {registry:?} in a credential's `heph.auth.docker([...])` \
+                 login — so list {registry:?} in a credential's `heph.oci.docker([...])` \
                  presentation, or add a credential that does"
             );
             if !without_config.is_empty() {
@@ -263,7 +280,7 @@ fn select<'m>(
 /// A registry host as a Docker config keys it, reduced to one spelling.
 ///
 /// A config key may carry a scheme and a path (`https://index.docker.io/v1/`),
-/// and Docker Hub answers to three hostnames. Without this, `heph.auth.docker(
+/// and Docker Hub answers to three hostnames. Without this, `heph.oci.docker(
 /// ["docker.io"])` would not cover `alpine`, which `oci_client` resolves to
 /// `index.docker.io`.
 fn normalize_registry(s: &str) -> String {
@@ -435,7 +452,7 @@ pub(crate) mod tests {
     use hmodel::htaddr::parse_addr;
 
     /// A presented credential the way the host writes one for
-    /// `heph.auth.docker(registries)`: a `DOCKER_CONFIG` naming `heph`, and a
+    /// `heph.oci.docker(registries)`: a `DOCKER_CONFIG` naming `heph`, and a
     /// `docker-credential-heph` on the mount's `path_prefix`. The shim here is a
     /// script answering with `answer` and recording what it was asked.
     pub(crate) struct Presented {
@@ -730,6 +747,53 @@ pub(crate) mod tests {
             RegistryAuth::Basic("b".into(), "b-material".into())
         );
         assert_eq!(a.asked(), "");
+    }
+
+    /// The host merges one config for a consumer's `oci.docker` credentials,
+    /// each registry naming its own credential's shim: every mount finds
+    /// every registry there, and the one holding the named shim answers.
+    #[tokio::test]
+    async fn a_merged_config_is_answered_by_the_credential_holding_the_helper() {
+        let a = Presented::new(
+            "//auth:a",
+            &["ghcr.io"],
+            r#"{"Username":"a","Secret":"a-material"}"#,
+        );
+        let b = Presented::new(
+            "//auth:b",
+            &["quay.io"],
+            r#"{"Username":"b","Secret":"b-material"}"#,
+        );
+        let merged = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            merged.path().join("config.json"),
+            r#"{"credHelpers":{"ghcr.io":"heph-a","quay.io":"heph-b"}}"#,
+        )
+        .expect("write the merged config");
+        let mut mounts = Vec::new();
+        for (p, helper) in [(&a, "heph-a"), (&b, "heph-b")] {
+            let bin = &p.mount.path_prefix[0];
+            std::fs::rename(
+                bin.join("docker-credential-heph"),
+                bin.join(format!("docker-credential-{helper}")),
+            )
+            .expect("rename the shim");
+            let mut m = p.mount.clone();
+            m.env.insert(
+                "DOCKER_CONFIG".to_string(),
+                merged.path().to_string_lossy().into_owned(),
+            );
+            mounts.push(m);
+        }
+        assert_eq!(
+            resolve(&mounts, "quay.io").await.expect("resolve quay.io"),
+            RegistryAuth::Basic("b".into(), "b-material".into())
+        );
+        assert_eq!(a.asked(), "");
+        assert_eq!(
+            resolve(&mounts, "ghcr.io").await.expect("resolve ghcr.io"),
+            RegistryAuth::Basic("a".into(), "a-material".into())
+        );
     }
 
     #[tokio::test]
