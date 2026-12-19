@@ -155,6 +155,16 @@ impl GroupDeps {
         !self.by_name.is_empty() && !self.by_name.contains_key("")
     }
 
+    /// The first name, in name order, whose list is empty. A group's names
+    /// are its inputs' names, so one with no deps would name nothing `|x`
+    /// could select. The list form (`""`) may be empty.
+    fn empty_name(&self) -> Option<&str> {
+        self.by_name
+            .iter()
+            .find(|(name, deps)| !name.is_empty() && deps.is_empty())
+            .map(|(name, _)| name.as_str())
+    }
+
     /// `(name, dep)` in emitted order.
     fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.by_name
@@ -164,7 +174,7 @@ impl GroupDeps {
 
     /// Folds the names into the def hash, only for a named group, so an
     /// unnamed group's digest stays what it was before names existed. Every
-    /// length is written, so `{"a":[x],"b":[y]}` and `{"a":[],"b":[x,y]}`
+    /// length is written, so `{"a":[x,y],"b":[z]}` and `{"a":[x],"b":[y,z]}`
     /// differ.
     fn hash_names(&self, h: &mut Xxh3) {
         if !self.named() {
@@ -225,6 +235,13 @@ impl hplugin::driver::Driver for Driver {
         let deps = GroupDeps::new(spec.deps).context("group config: `deps`")?;
         let relocating = !transform.is_identity();
         let named = deps.named();
+        if let Some(name) = deps.empty_name() {
+            anyhow::bail!(
+                "{}: deps[{name:?}] is empty; a named dep list needs at least one dep (drop the \
+                 name)",
+                req.target_spec.addr.format()
+            );
+        }
         if named && relocating {
             // A relocating group is a real target with one output group; one
             // output group per name is a separate change.
@@ -326,13 +343,6 @@ impl hplugin::driver::Driver for Driver {
                     spec.resources
                 },
                 transparent: !relocating,
-                // Every declared name, one with no deps included: what `|x`
-                // on this group is checked against.
-                dep_names: if named {
-                    deps.by_name.into_keys().collect()
-                } else {
-                    Vec::new()
-                },
                 // `cache` stays at the default, off, in both modes, for different
                 // reasons: an aggregate group has nothing of its own to cache,
                 // and a relocating one owns no bytes — its artifacts borrow its
@@ -736,7 +746,7 @@ mod tests {
 
     /// D13: a dict naming deps alongside the empty name (the list form) is
     /// refused, naming the names; a named group's inputs carry their names
-    /// in name order, and the def declares every name, an empty one included.
+    /// in name order.
     #[tokio::test]
     async fn group_mixed_named_unnamed_refused() {
         let err = parse_deps(named_deps(&[("", &["//pkg:a"]), ("lib", &["//pkg:b"])]))
@@ -750,7 +760,6 @@ mod tests {
         let def = parse_deps(named_deps(&[
             ("lib", &["//pkg:b", "//pkg:a|y"]),
             ("data", &["//pkg:c"]),
-            ("x", &[]),
         ]))
         .await
         .expect("named");
@@ -764,11 +773,26 @@ mod tests {
             ],
             "sorted by name, then position; ids over the emitted order"
         );
+    }
+
+    /// A name with no deps is refused at parse, with the pinned text naming
+    /// the target and the name (the first, in name order): a group's names
+    /// are its inputs' names, so it would name nothing. The list form may
+    /// be empty, as `{"": []}` too.
+    #[tokio::test]
+    async fn group_empty_named_dep_list_refused() {
+        let err = parse_deps(named_deps(&[("lib", &["//pkg:a"]), ("y", &[]), ("x", &[])]))
+            .await
+            .err()
+            .expect("an empty name is refused");
         assert_eq!(
-            def.dep_names,
-            ["data", "lib", "x"],
-            "a name with no deps is declared"
+            format!("{err}"),
+            r#"//pkg:g: deps["x"] is empty; a named dep list needs at least one dep (drop the name)"#
         );
+        for empty in [deps_value(&[]), named_deps(&[("", &[])])] {
+            let def = parse_deps(empty).await.expect("an empty list");
+            assert!(def.inputs.is_empty());
+        }
     }
 
     /// `{"": [...]}` alone *is* the list form: same def hash, same inputs,
@@ -791,9 +815,8 @@ mod tests {
                 ("//pkg:b".into(), "group:1".into(), String::new()),
             ]
         );
-        assert!(list.dep_names.is_empty() && dict.dep_names.is_empty());
         let empty = parse_deps(named_deps(&[])).await.expect("{}");
-        assert!(empty.inputs.is_empty() && empty.dep_names.is_empty());
+        assert!(empty.inputs.is_empty());
     }
 
     /// A name is written after `|` in a consumer's reference, so one that
@@ -851,7 +874,7 @@ mod tests {
         let entries: &[(&str, &[&str])] = &[
             ("a", &["//pkg:x"]),
             ("b", &["//pkg:y"]),
-            ("c", &[]),
+            ("c", &["//pkg:w"]),
             ("d", &["//pkg:z"]),
         ];
         let first = parse_deps(named_deps(entries)).await.expect("named").hash;
@@ -865,25 +888,23 @@ mod tests {
             .await
             .expect("named")
             .hash;
-        let moved = parse_deps(named_deps(&[("a", &[]), ("b", &["//pkg:x", "//pkg:y"])]))
+        // Same names, same deps in the same order: only the split differs,
+        // which the lengths keep apart.
+        let split = |a: &[&str], b: &[&str]| named_deps(&[("a", a), ("b", b)]);
+        let left = parse_deps(split(&["//pkg:x", "//pkg:y"], &["//pkg:z"]))
             .await
             .expect("named")
             .hash;
-        assert_ne!(moved, first, "which name a dep is under is in the hash");
+        let right = parse_deps(split(&["//pkg:x"], &["//pkg:y", "//pkg:z"]))
+            .await
+            .expect("named")
+            .hash;
+        assert_ne!(left, right, "which name a dep is under is in the hash");
         let renamed = parse_deps(named_deps(&[("a", &["//pkg:x"]), ("c", &["//pkg:y"])]))
             .await
             .expect("named")
             .hash;
         assert_ne!(renamed, first, "a name is in the hash");
-        let declared = parse_deps(named_deps(&[
-            ("a", &["//pkg:x"]),
-            ("b", &["//pkg:y"]),
-            ("z", &[]),
-        ]))
-        .await
-        .expect("named")
-        .hash;
-        assert_ne!(declared, first, "a declared empty name is in the hash");
         let unnamed = parse_deps(deps_value(&["//pkg:x", "//pkg:y"]))
             .await
             .expect("list")
