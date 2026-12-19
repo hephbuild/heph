@@ -1321,3 +1321,29 @@ async fn a_failure_hint_gives_each_reason_its_own_next_action() {
         }
     }
 }
+
+/// `DeclarationChanged` is no longer produced by a refresh, but a recording
+/// made before may still carry it, and the hint renders it (board r5 fq 9):
+/// its name and its own next action, no sign-in.
+#[test]
+fn a_declaration_changed_failure_still_renders_its_hint() {
+    let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let tally = Tally {
+        credential: "//auth:c".to_owned(),
+        failure: Some((RefreshFailReason::DeclarationChanged, Vec::new())),
+        expires_at: Some(unix(now + Duration::from_secs(600))),
+        ..Tally::default()
+    };
+    let hints = failure_hints(&[tally], now);
+    let [hint] = hints.as_slice() else {
+        panic!("{hints:?}");
+    };
+    let text = &hint.text;
+    assert!(text.contains("(declaration_changed)"), "{text}");
+    assert!(
+        text.contains("Run again: the declaration changed mid-run."),
+        "{text}"
+    );
+    assert!(!text.contains("auth login"), "{text}");
+    assert!(text.len() <= hcore::diagnostic::HINT_CAP, "{text}");
+}

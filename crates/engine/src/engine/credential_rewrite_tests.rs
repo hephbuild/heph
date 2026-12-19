@@ -13,13 +13,13 @@ use hplugin::driver::Deferred;
 use std::os::unix::fs::MetadataExt as _;
 
 /// The plugin the fixture helper presenter registers under.
-const FIXTURE_PLUGIN: &str = "acme";
+pub(super) const FIXTURE_PLUGIN: &str = "acme";
 
 /// A helper presenter that writes no document of its own: the author's
 /// template places the callback (`${helper:command}`), as a kubeconfig's
 /// `exec` stanza does.
 #[derive(Debug)]
-struct FixtureHelper;
+pub(super) struct FixtureHelper;
 
 impl hplugin::credential::CredentialPresenter for FixtureHelper {
     fn name(&self) -> &str {
