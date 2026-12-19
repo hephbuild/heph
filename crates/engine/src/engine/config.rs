@@ -120,6 +120,12 @@ pub struct Config {
     ///
     /// [`RemoteCacheSet`]: crate::engine::RemoteCacheSet
     pub remote_caches: Vec<RemoteCacheDef>,
+    /// Test-only: let an `http://` remote cache talk plaintext HTTP, as
+    /// `HEPH_HTTP_ALLOW_HTTP=true` does in a real run. A test's local cache
+    /// server sets it on its own engine instead of on the process.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub remote_cache_allow_http: bool,
     /// Which scratch lineage this run reads and writes. See [`ScratchOptions`].
     pub scratch: ScratchOptions,
     /// Whether this engine's requests act on providers' listed facts. Set by
@@ -190,6 +196,8 @@ impl Config {
             spill_threshold_bytes: DEFAULT_SPILL_THRESHOLD_BYTES,
             telemetry_enabled: true,
             remote_caches: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            remote_cache_allow_http: false,
             scratch: ScratchOptions::default(),
             listed_facts_trust: Default::default(),
             keep_failed_sandboxes: false,
@@ -205,6 +213,15 @@ impl Config {
         let root = root.into();
         let home_dir = HomeDir::resolve(&root, None).expect("resolving a test home dir");
         Self::new(root, home_dir)
+    }
+
+    /// Whether `http://` caches may talk plaintext HTTP without the
+    /// environment's say-so: only ever in a test-built engine.
+    pub(crate) fn remote_cache_allow_http(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        return self.remote_cache_allow_http;
+        #[cfg(not(any(test, feature = "test-support")))]
+        return false;
     }
 }
 
@@ -314,19 +331,33 @@ impl ConfigYamlExt for ConfigYaml {
                 .and_then(|c| c.spill_threshold_bytes)
                 .unwrap_or(defaults.spill_threshold_bytes),
             telemetry_enabled: self.telemetry_enabled(),
+            #[cfg(any(test, feature = "test-support"))]
+            remote_cache_allow_http: defaults.remote_cache_allow_http,
             remote_caches: self
                 .resolved_caches()?
                 .into_iter()
-                .map(|(name, c)| RemoteCacheDef {
-                    name,
-                    uri: c.uri,
-                    read: c.read,
-                    write: c.write,
-                    concurrency: c.concurrency,
-                    endpoint: c.endpoint,
-                    region: c.region,
+                .map(|(name, c)| {
+                    let credential = c
+                        .credential
+                        .as_deref()
+                        .map(|raw| {
+                            hmodel::htaddr::parse_addr(raw).with_context(|| {
+                                format!("caches.{name}.credential {raw:?} is not a target address")
+                            })
+                        })
+                        .transpose()?;
+                    Ok(RemoteCacheDef {
+                        name,
+                        uri: c.uri,
+                        read: c.read,
+                        write: c.write,
+                        concurrency: c.concurrency,
+                        endpoint: c.endpoint,
+                        region: c.region,
+                        credential,
+                    })
                 })
-                .collect(),
+                .collect::<anyhow::Result<_>>()?,
             resources: self
                 .resources
                 .resolve()

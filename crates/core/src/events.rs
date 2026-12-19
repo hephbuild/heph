@@ -254,6 +254,20 @@ pub struct BuildEvent {
     /// Server-stamped at emit time (`SystemTime::now()` since epoch, milliseconds).
     pub at_unix_ms: u64,
     pub kind: BuildEventKind,
+    /// Set on every event emitted under a remote cache credential's first
+    /// fetch (the build of its tools, D30): the work belongs to the fetch,
+    /// not to the targets the user asked for, and a failure there turns the
+    /// cache off rather than failing the run. `None` for everything else, and
+    /// from a host that predates it; left off the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<FetchScope>,
+}
+
+/// The fetch an event's work ran under: see [`BuildEvent::fetch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchScope {
+    /// The credential being fetched (`//auth:cache`).
+    pub credential: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -905,6 +919,46 @@ pub enum BuildEventKind {
         #[serde(default)]
         sandbox: Option<String>,
     },
+    /// A remote cache that names a credential (`caches.<name>.credential`)
+    /// was turned off: its credential could not be acquired or refreshed,
+    /// its material does not fit the cache's scheme, or the credential's
+    /// closure needs the credential itself. Emitted once per turn-off, on
+    /// the request that made it (a refresh that failed inside the cache
+    /// client is reported at the end of the next batch). Builds go on
+    /// without the cache. An older consumer reads it as
+    /// [`BuildEventKind::Unknown`].
+    RemoteCacheDisabled {
+        /// The cache's configured name (`caches:` in `.hephconfig`).
+        #[serde(default)]
+        cache: String,
+        /// The credential's address.
+        #[serde(default)]
+        credential: String,
+        #[serde(default)]
+        phase: CacheDisablePhase,
+        /// One line, for a person; never material. Branch on `phase`.
+        #[serde(default)]
+        reason: String,
+        /// The command that signs in again, as argv; empty when signing in
+        /// would not help (`kind`, `closure`).
+        #[serde(default)]
+        remedy: Vec<String>,
+    },
+    /// The lookups and operations a remote cache that names a credential
+    /// sat out, by reason, over the engine's life: sent at the end of each
+    /// batch, for each such cache that skipped any, so the latest one per
+    /// cache is the total. Keys are the skip reasons (`closure`,
+    /// `closure_pending`, `closure_failed`, `lapsed_under_lock`,
+    /// `credential_busy`, `disabled`); a reason with no skip is left out.
+    /// An older consumer reads it as [`BuildEventKind::Unknown`].
+    RemoteCacheSkips {
+        #[serde(default)]
+        cache: String,
+        #[serde(default)]
+        credential: String,
+        #[serde(default)]
+        skips: BTreeMap<String, u64>,
+    },
     /// An event kind this build of the consumer does not know.
     ///
     /// **Load-bearing for cross-version safety, not a placeholder.** Events ride
@@ -1239,6 +1293,44 @@ pub struct YieldingToData {
     pub need: u64,
 }
 
+/// What turned a credentialed remote cache off, in
+/// [`BuildEventKind::RemoteCacheDisabled`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheDisablePhase {
+    /// The credential's first fetch failed.
+    Acquire,
+    /// The credential's material does not fit the cache's scheme.
+    Kind,
+    /// Re-running the credential's source on a lapse failed.
+    Refresh,
+    /// The credential's closure needs the credential itself, or could not
+    /// be resolved: the cache is off for the request.
+    Closure,
+    /// A phase this build does not know, from a newer host.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl CacheDisablePhase {
+    /// Its name, as its JSON says it (`acquire`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acquire => "acquire",
+            Self::Kind => "kind",
+            Self::Refresh => "refresh",
+            Self::Closure => "closure",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether signing in again can bring the cache back.
+    pub fn sign_in_helps(self) -> bool {
+        matches!(self, Self::Acquire | Self::Refresh)
+    }
+}
+
 /// Which cache tier a hit came from.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -1424,7 +1516,11 @@ pub mod test_support {
     /// and an outcome kind from a newer host that must be ignored.
     pub fn cache_stream() -> Vec<BuildEvent> {
         fn ev(at_unix_ms: u64, kind: BuildEventKind) -> BuildEvent {
-            BuildEvent { at_unix_ms, kind }
+            BuildEvent {
+                fetch: None,
+                at_unix_ms,
+                kind,
+            }
         }
         let a = |s: &str| s.to_string();
         let outcome = |addr: &str, outcome| BuildEventKind::CacheOutcome {
@@ -1699,6 +1795,7 @@ mod tests {
                 std::collections::BTreeMap::from([("f".to_owned(), path.to_owned())]),
             );
             let ev = BuildEvent {
+                fetch: None,
                 at_unix_ms: 1,
                 kind: BuildEventKind::ResultEnd {
                     left_behind: None,
@@ -1878,6 +1975,7 @@ mod tests {
 
         // What a new host puts on the wire.
         let new_start = serde_json::to_string(&BuildEvent {
+            fetch: None,
             at_unix_ms: 2,
             kind: BuildEventKind::ExecuteStart {
                 addr: "//a:x".into(),
@@ -1894,6 +1992,7 @@ mod tests {
         .expect("encode");
         assert!(new_start.contains(r#""admitted":"handoff""#), "{new_start}");
         let new_wait = serde_json::to_string(&BuildEvent {
+            fetch: None,
             at_unix_ms: 2,
             kind: BuildEventKind::AdmissionWaitStart {
                 addr: "//a:x".into(),
@@ -2135,6 +2234,7 @@ mod tests {
         }
 
         let new = BuildEvent {
+            fetch: None,
             at_unix_ms: 2,
             kind: BuildEventKind::ExecuteStart {
                 addr: "//a:x".into(),
@@ -2335,6 +2435,7 @@ mod tests {
     #[test]
     fn structured_failure_detail_round_trips() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
@@ -2394,6 +2495,7 @@ mod tests {
     #[test]
     fn duplicate_end_with_file_round_trips() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
@@ -2449,6 +2551,7 @@ mod tests {
             },
         ];
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 4,
             kind: BuildEventKind::ResultOutputs {
                 addr: "//a:x".into(),
@@ -2472,6 +2575,7 @@ mod tests {
 
         let start = |output_groups: Vec<String>| {
             serde_json::to_string(&BuildEvent {
+                fetch: None,
                 at_unix_ms: 2,
                 kind: BuildEventKind::ExecuteStart {
                     addr: "//a:x".into(),
@@ -2578,6 +2682,7 @@ mod tests {
     fn execute_start_log_not_streamed_is_additive() {
         let start = |log_not_streamed: bool| {
             serde_json::to_string(&BuildEvent {
+                fetch: None,
                 at_unix_ms: 2,
                 kind: BuildEventKind::ExecuteStart {
                     addr: "//a:x".into(),
@@ -2635,6 +2740,7 @@ mod tests {
     #[test]
     fn pool_usage_round_trips_and_old_decoders_see_unknown() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 4,
             kind: BuildEventKind::PoolUsage {
                 pool: "sandbox".into(),
@@ -2712,6 +2818,7 @@ mod tests {
     #[test]
     fn older_consumer_decodes_file_culprit_as_unknown() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 4,
             kind: BuildEventKind::FileFailed {
                 file: "d/BUILD".into(),
@@ -2805,6 +2912,7 @@ mod tests {
             memory_tail: None,
         });
         let end = BuildEvent {
+            fetch: None,
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
@@ -2829,6 +2937,7 @@ mod tests {
         let mut file_rec = FailureRecord::new(Diagnostic::new(Stage::Eval, "bad"));
         file_rec.file = Some("d/BUILD".into());
         let file = BuildEvent {
+            fetch: None,
             at_unix_ms: 8,
             kind: BuildEventKind::FileFailed {
                 file: "d/BUILD".into(),
@@ -2931,6 +3040,7 @@ mod tests {
             }],
         }];
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 9,
             kind: BuildEventKind::SelectionIncomplete {
                 skipped: 412,
@@ -3086,6 +3196,7 @@ mod tests {
             rebuilt(CacheHitKind::Local),
         ] {
             let ev = BuildEvent {
+                fetch: None,
                 at_unix_ms: 3,
                 kind,
             };
@@ -3156,6 +3267,7 @@ mod tests {
         assert_eq!(addr, "//a:x");
         assert_eq!(cache, None);
         let json = serde_json::to_string(&BuildEvent {
+            fetch: None,
             at_unix_ms: 1,
             kind: BuildEventKind::RemoteCacheHit {
                 addr: "//a:x".into(),
