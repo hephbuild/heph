@@ -43,8 +43,13 @@
 //! would leave targets resolving paths that do not exist. That constraint is
 //! unchanged from the `session` form and is why the mounts are not configurable.
 
+use super::docker_cli::docker_output;
+use anyhow::Context as _;
+use futures::future::Either;
+use hcore::hasync::Cancellable;
 use hexecrunner::SpecRewrite;
 use hexecrunner::registry::{ExecRunner, RunnerCtx};
+use hplugin::error::CancelledError;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -141,7 +146,15 @@ pub struct OciRunner {
     /// Keyed on `(addr, fingerprint)` — the same key the builtin session pool
     /// uses, and for the same reason: a rebuilt image moves the fingerprint, so
     /// the next exec gets a new container rather than the stale one.
+    ///
+    /// Held only for a lookup or an insert, never across a `docker` call:
+    /// [`shutdown`](ExecRunner::shutdown) takes it synchronously.
     live: Mutex<HashMap<(String, String), Live>>,
+    /// Held across a container start, so two targets that need the same
+    /// environment at once start one container, not two. An async lock: a
+    /// waiter that is cancelled just stops waiting, and nothing blocks a
+    /// worker thread while the start pulls its image.
+    starting: tokio::sync::Mutex<()>,
 }
 
 impl Default for OciRunner {
@@ -155,7 +168,16 @@ impl OciRunner {
     pub fn new() -> Self {
         Self {
             live: Mutex::new(HashMap::new()),
+            starting: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn live(&self, key: &(String, String)) -> anyhow::Result<Option<(String, Option<OsString>)>> {
+        let live = self
+            .live
+            .lock()
+            .map_err(|_poisoned| anyhow::anyhow!("oci runner container table poisoned"))?;
+        Ok(live.get(key).map(|c| (c.id.clone(), c.path.clone())))
     }
 
     /// The container for this environment, starting one if needed.
@@ -164,18 +186,37 @@ impl OciRunner {
     /// container is a *place to exec into*, so its own entrypoint is irrelevant
     /// and must not be whatever the image happens to declare — an image whose
     /// entrypoint exits immediately would otherwise leave nothing to exec into.
-    fn container(
+    ///
+    /// Every `docker` call here stops on the run's cancellation (see
+    /// [`docker_output`]). A cancel that lands after `docker run` started the
+    /// container removes it again, so a stopped start leaves nothing running
+    /// that `shutdown` does not know about.
+    async fn container(
         &self,
         ctx: &RunnerCtx<'_>,
         cfg: &OciConfig,
     ) -> anyhow::Result<(String, Option<OsString>)> {
         let key = (ctx.addr.to_string(), ctx.fingerprint.to_string());
-        let mut live = self
-            .live
-            .lock()
-            .map_err(|_poisoned| anyhow::anyhow!("oci runner container table poisoned"))?;
-        if let Some(c) = live.get(&key) {
-            return Ok((c.id.clone(), c.path.clone()));
+        if let Some(hit) = self.live(&key)? {
+            return Ok(hit);
+        }
+        let _starting = match futures::future::select(
+            std::pin::pin!(self.starting.lock()),
+            ctx.ctoken.cancelled(),
+        )
+        .await
+        {
+            Either::Left((guard, _)) => guard,
+            Either::Right(((), _)) => {
+                return Err(anyhow::Error::new(CancelledError).context(format!(
+                    "oci runner {}: waiting for another target to start its container",
+                    ctx.addr
+                )));
+            }
+        };
+        // Another target may have started it while this one waited.
+        if let Some(hit) = self.live(&key)? {
+            return Ok(hit);
         }
 
         let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--rm".into()];
@@ -193,10 +234,12 @@ impl OciRunner {
         args.push("-c".into());
         args.push("while :; do sleep 3600; done".into());
 
-        let out = std::process::Command::new(&cfg.docker)
-            .args(&args)
-            .output()
-            .map_err(|e| anyhow::anyhow!("oci runner {}: run `{}`: {e}", ctx.addr, cfg.docker))?;
+        // A cancel that kills the client mid-start can leave a container the
+        // daemon created but never printed: nothing here has its id to remove.
+        // The window is the daemon's create-and-start, not the image pull.
+        let out = docker_output(&cfg.docker, &args, ctx.ctoken)
+            .await
+            .with_context(|| format!("oci runner {}: `{} run`", ctx.addr, cfg.docker))?;
         if !out.status.success() {
             anyhow::bail!(
                 "oci runner {}: `{} run` failed for image {}: {}",
@@ -214,17 +257,71 @@ impl OciRunner {
                 cfg.docker
             );
         }
-        let path = image_path(&cfg.docker, &id);
-        live.insert(
-            key,
-            Live {
-                id: id.clone(),
-                docker: cfg.docker.clone(),
-                path: path.clone(),
-            },
-        );
+        // Up and not yet recorded: a cancel from here on removes it.
+        let started = Unrecorded {
+            docker: &cfg.docker,
+            id: Some(&id),
+        };
+        let path = image_path(&cfg.docker, &id, ctx.ctoken)
+            .await
+            .with_context(|| format!("oci runner {}: inspect container {id}", ctx.addr))?;
+        self.live
+            .lock()
+            .map_err(|_poisoned| anyhow::anyhow!("oci runner container table poisoned"))?
+            .insert(
+                key,
+                Live {
+                    id: id.clone(),
+                    docker: cfg.docker.clone(),
+                    path: path.clone(),
+                },
+            );
+        started.recorded();
         Ok((id, path))
     }
+}
+
+/// A container `docker run` started that the live table does not hold yet.
+///
+/// Dropped before [`recorded`](Self::recorded) — the start was cancelled or its
+/// future dropped — it removes the container, which `shutdown` could not reach.
+/// The removal runs on a thread of its own: a drop must not wait on a daemon,
+/// and it is best-effort the way `shutdown`'s is.
+struct Unrecorded<'a> {
+    docker: &'a str,
+    id: Option<&'a str>,
+}
+
+impl Unrecorded<'_> {
+    fn recorded(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for Unrecorded<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        let (docker, id) = (self.docker.to_string(), id.to_string());
+        let removal = std::thread::Builder::new()
+            .name("oci-docker-rm".into())
+            .spawn(move || remove(&docker, &id));
+        if let Err(e) = removal {
+            tracing::warn!(error = %e, "could not remove a container whose start was cancelled");
+        }
+    }
+}
+
+/// `docker rm -f`, best-effort: teardown has nowhere to report a failure to.
+/// Synchronous on purpose, for `shutdown` (which runs from a `Drop`) and for
+/// [`Unrecorded`]'s own thread.
+fn remove(docker: &str, id: &str) {
+    drop(
+        std::process::Command::new(docker)
+            .args(["rm", "-f", id])
+            .output(),
+    );
 }
 
 /// The `docker exec` argv for one target.
@@ -310,29 +407,41 @@ fn join_path_values(carried: &OsStr, image: Option<&OsStr>) -> OsString {
 /// (`--env`) can override it. Best-effort: an unreadable value costs the image's
 /// own directories on the target's `PATH`, which is a degraded environment but
 /// not a wrong one, and failing the build over it would be worse.
-fn image_path(docker: &str, id: &str) -> Option<OsString> {
-    let out = std::process::Command::new(docker)
-        .args([
+///
+/// The one `Err` is a cancellation: a stopped run is not a degraded one.
+async fn image_path(
+    docker: &str,
+    id: &str,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<Option<OsString>> {
+    let inspected = docker_output(
+        docker,
+        [
             "inspect",
             "--format",
             "{{range .Config.Env}}{{println .}}{{end}}",
             id,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        tracing::debug!(
-            container = id,
-            "could not inspect the container for its PATH; the image's own \
-             directories will not be on the target's PATH"
-        );
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
+        ],
+        ctoken,
+    )
+    .await;
+    let out = match inspected {
+        Ok(out) if out.status.success() => out,
+        Err(e) if e.is::<CancelledError>() => return Err(e),
+        Ok(_) | Err(_) => {
+            tracing::debug!(
+                container = id,
+                "could not inspect the container for its PATH; the image's own \
+                 directories will not be on the target's PATH"
+            );
+            return Ok(None);
+        }
+    };
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|l| l.strip_prefix("PATH="))
         .filter(|v| !v.is_empty())
-        .map(OsString::from)
+        .map(OsString::from))
 }
 
 #[async_trait::async_trait]
@@ -354,7 +463,7 @@ impl ExecRunner for OciRunner {
     ) -> anyhow::Result<SpecRewrite> {
         let cfg = OciConfig::deserialize(ctx.config)
             .map_err(|e| anyhow::anyhow!("oci runner {}: parse config: {e}", ctx.addr))?;
-        let (id, image_path) = self.container(ctx, &cfg)?;
+        let (id, image_path) = self.container(ctx, &cfg).await?;
 
         // `docker exec` rather than a fresh `docker run`: the cwd and the
         // environment are per-exec, and a container that is already up costs
@@ -385,13 +494,7 @@ impl ExecRunner for OciRunner {
             return;
         };
         for (_key, c) in live.drain() {
-            // Best-effort: teardown has nowhere to report to, and `--rm` means a
-            // container we fail to remove still goes when the daemon reaps it.
-            drop(
-                std::process::Command::new(&c.docker)
-                    .args(["rm", "-f", &c.id])
-                    .output(),
-            );
+            remove(&c.docker, &c.id);
         }
     }
 }
@@ -527,5 +630,237 @@ mod tests {
         )
         .expect_err("must reject");
         assert!(format!("{err}").contains("runargs"), "{err}");
+    }
+
+    /// A fake `docker` client: a script that logs each call's arguments to
+    /// `calls` and answers by subcommand. `hang` is the shell pattern of the
+    /// subcommands that never answer, as a stuck Docker Desktop VM or a
+    /// `DOCKER_HOST=ssh://` to a dead host does: such a call records its pid
+    /// and then *becomes* the sleep, so the pid it records is the process a
+    /// kill must reach.
+    struct FakeDocker {
+        dir: tempfile::TempDir,
+    }
+
+    impl FakeDocker {
+        fn new(hang: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let script = dir.path().join("docker");
+            let (calls, pid) = (dir.path().join("calls"), dir.path().join("pid"));
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     echo \"$*\" >> '{calls}'\n\
+                     case \"$1\" in\n\
+                     {hang}) echo $$ > '{pid}.tmp'; mv '{pid}.tmp' '{pid}'; exec sleep 60 ;;\n\
+                     run) echo cid ;;\n\
+                     inspect) echo HOME=/root; echo PATH=/image/bin ;;\n\
+                     esac\n",
+                    calls = calls.display(),
+                    pid = pid.display(),
+                ),
+            )
+            .expect("write the fake docker");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("make the fake docker executable");
+            Self { dir }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn config(&self) -> serde_json::Value {
+            serde_json::json!({
+                "image": "x@sha256:abc",
+                "docker": self.dir.path().join("docker"),
+            })
+        }
+
+        /// The fake's pid, once it is running.
+        async fn pid(&self) -> String {
+            let file = self.dir.path().join("pid");
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&file) {
+                        return pid.trim().to_string();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the fake docker never started")
+        }
+    }
+
+    /// Whether `pid` names a process, a zombie included: a child that was
+    /// killed but never reaped still answers `kill -0`.
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    async fn gone(pid: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while alive(pid) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_elapsed| panic!("docker client {pid} outlived its call"));
+    }
+
+    fn rewrite() -> SpecRewrite {
+        SpecRewrite {
+            program: "/bin/true".into(),
+            args: Vec::new(),
+            env: vec![("PATH".into(), "/sandbox/bin".into())],
+            cwd: "/".into(),
+        }
+    }
+
+    /// `prepare` on a task of its own, under `ctoken`.
+    fn spawn_prepare(
+        runner: &std::sync::Arc<OciRunner>,
+        config: serde_json::Value,
+        ctoken: &std::sync::Arc<hcore::hasync::StdCancellationToken>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<SpecRewrite>> {
+        let (runner, ctoken) = (runner.clone(), ctoken.clone());
+        tokio::spawn(async move {
+            let ctx = RunnerCtx {
+                addr: "//tools:oci",
+                fingerprint: "f",
+                config: &config,
+                ctoken: ctoken.as_ref(),
+                tty: false,
+            };
+            runner.prepare(&ctx, rewrite()).await
+        })
+    }
+
+    /// Cancel `ctoken` once the hung call is running, and return its pid with
+    /// what `prepare` answered.
+    async fn cancel_the_hung_call(
+        docker: &FakeDocker,
+        run: tokio::task::JoinHandle<anyhow::Result<SpecRewrite>>,
+        ctoken: &hcore::hasync::StdCancellationToken,
+    ) -> (String, anyhow::Error) {
+        let pid = docker.pid().await;
+        ctoken.cancel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("prepare ignored the cancellation")
+            .expect("prepare panicked")
+            .expect_err("a cancelled prepare cannot succeed");
+        (pid, err)
+    }
+
+    /// The start path end to end, against a client rather than a daemon: one
+    /// `docker run` and one `inspect` for the environment however many targets
+    /// enter it, and each enters with the image's `PATH` behind its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_container_is_started_once_and_entered_with_the_images_path() {
+        let docker = FakeDocker::new("__never__");
+        let runner = std::sync::Arc::new(OciRunner::new());
+        let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
+        for _ in 0..2 {
+            let rewrite = spawn_prepare(&runner, docker.config(), &ctoken)
+                .await
+                .expect("prepare panicked")
+                .expect("prepare");
+            assert!(
+                rewrite
+                    .args
+                    .windows(2)
+                    .any(|w| w == [OsString::from("-e"), "PATH=/sandbox/bin:/image/bin".into()]),
+                "{:?}",
+                rewrite.args
+            );
+            assert!(
+                rewrite.args.contains(&OsString::from("cid")),
+                "{:?}",
+                rewrite.args
+            );
+        }
+        let calls = docker.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("run ")).count(),
+            1,
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("inspect ")).count(),
+            1,
+            "{calls:?}"
+        );
+    }
+
+    /// Ctrl-C reaches a hung `docker run`: `prepare` returns a cancellation
+    /// promptly, and the client it started is killed and reaped rather than
+    /// left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_docker_call_stops_on_cancellation() {
+        let docker = FakeDocker::new("run");
+        let runner = std::sync::Arc::new(OciRunner::new());
+        let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
+        let run = spawn_prepare(&runner, docker.config(), &ctoken);
+        let (pid, err) = cancel_the_hung_call(&docker, run, &ctoken).await;
+        assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+        gone(&pid).await;
+    }
+
+    /// A cancel after `docker run` started the container, while its `PATH` is
+    /// read, removes the container: it is not in the live table yet, so
+    /// `shutdown` would never reach it and it would run forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_cancelled_once_the_container_is_up_removes_it() {
+        let docker = FakeDocker::new("inspect");
+        let runner = std::sync::Arc::new(OciRunner::new());
+        let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
+        let run = spawn_prepare(&runner, docker.config(), &ctoken);
+        let (pid, err) = cancel_the_hung_call(&docker, run, &ctoken).await;
+        assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+        gone(&pid).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !docker.calls().iter().any(|c| c == "rm -f cid") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_elapsed| panic!("the container was left running: {:?}", docker.calls()));
+    }
+
+    /// The same, when the cancellation arrives as the future being dropped —
+    /// how it reaches a runner in a plugin cdylib, whose own token is never
+    /// cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_docker_call_dies_with_its_dropped_future() {
+        let docker = FakeDocker::new("run");
+        let runner = std::sync::Arc::new(OciRunner::new());
+        // Never cancelled: only the drop reaches the call.
+        let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
+        let run = spawn_prepare(&runner, docker.config(), &ctoken);
+
+        let pid = docker.pid().await;
+        run.abort();
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("the aborted prepare was never dropped");
+        assert!(
+            joined
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_cancelled),
+            "{joined:?}"
+        );
+        gone(&pid).await;
     }
 }
