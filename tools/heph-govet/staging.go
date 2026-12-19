@@ -47,8 +47,8 @@ var toolchainLinters = []string{"depguard", "gocritic", "gomoddirectives", "gomo
 // staged one and nothing else is on PATH, no workspace, toolchain switch,
 // GOFLAGS, go/env file or proxy reaches it, and its caches are fresh
 // directories under -heph-gotmp. So are its HOME and XDG_CONFIG_HOME: the go
-// command keeps telemetry counters under os.UserConfigDir, which is the
-// sandbox's, never the user's home. go/build read GOROOT before main, and a
+// command reads its telemetry mode under os.UserConfigDir, which is the
+// sandbox's, never the user's home, and telemetry is off. go/build read GOROOT before main, and a
 // -trimpath binary has none of its own, so build.Default is updated too.
 func pinToolchainEnv(opts hephOptions) error {
 	dirs := map[string]string{
@@ -63,6 +63,9 @@ func pinToolchainEnv(opts hephOptions) error {
 			return fmt.Errorf("create %s: %w", k, err)
 		}
 		_ = os.Setenv(k, dirs[k])
+	}
+	if err := telemetryOff(); err != nil {
+		return err
 	}
 	for k, v := range map[string]string{
 		"GOROOT":      opts.goroot,
@@ -86,6 +89,28 @@ func pinToolchainEnv(opts hephOptions) error {
 	// go/build in GOPATH mode; A14 refuses every other non-std rule import.
 	build.Default.JoinPath = filepath.Join
 	return serveRuleguardDSL(dirs["GOPATH"])
+}
+
+// telemetryOff writes the go command's telemetry mode file, as `go telemetry
+// off` does, under the sandbox's os.UserConfigDir (pinToolchainEnv has set
+// HOME and XDG_CONFIG_HOME). Without it a fresh home is telemetry's default
+// mode, local: every staged go writes counters and starts a detached sidecar
+// (golang.org/x/telemetry's parent) that outlives it and writes under
+// -heph-gotmp while heph removes it. No environment variable turns it off;
+// the mode file is what x/telemetry reads.
+func telemetryOff() error {
+	cfg, err := os.UserConfigDir()
+	if err != nil {
+		return fmt.Errorf("telemetry mode file: %w", err)
+	}
+	dir := filepath.Join(cfg, "go", "telemetry")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("telemetry mode file: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mode"), []byte("off"), 0o644); err != nil {
+		return fmt.Errorf("telemetry mode file: %w", err)
+	}
+	return nil
 }
 
 // ruleguardDSL is github.com/quasilyte/go-ruleguard/dsl at the version in

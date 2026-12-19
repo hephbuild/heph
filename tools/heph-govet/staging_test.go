@@ -145,6 +145,40 @@ func TestStagedToolchainWritesNothingUnderTheRunnersHome(t *testing.T) {
 	}
 }
 
+// D15: the staged go keeps no telemetry. Every staged run runs it at least
+// once (gci's constructor asks `go env -json GOMOD`), and in a fresh home
+// telemetry's default mode, local, makes it write counters and start a
+// detached sidecar (`go "** telemetry **"`, its own session, working in the
+// telemetry dir's local/) that outlives the run and keeps writing under
+// -heph-gotmp while heph removes it. The sidecar only starts once local/
+// exists, so a telemetry dir holding nothing but its mode file also means no
+// process was left behind.
+func TestStagedToolchainKeepsNoTelemetry(t *testing.T) {
+	goroot, log := loggingGoroot(t)
+	root, gotmp := t.TempDir(), t.TempDir()
+	u := stagingUnit(linterConfig("", "gomoddirectives"), "package p\n")
+	u.args = []string{"-heph-goroot=" + goroot, "-heph-gomod=" + filepath.Join(root, "go.mod"), "-heph-gotmp=" + gotmp}
+	r := lintUnitIn(t, root, u)
+	r.mustReport(t)
+	if calls, err := os.ReadFile(log); err != nil || len(calls) == 0 {
+		t.Fatalf("the staged go never ran (%v), so this test proves nothing", err)
+	}
+	err := filepath.WalkDir(gotmp, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		dir := filepath.Dir(p)
+		if filepath.Base(dir) == "telemetry" && filepath.Base(filepath.Dir(dir)) == "go" && d.Name() != "mode" {
+			t.Errorf("the staged go kept telemetry: %s", p)
+			return fs.SkipDir
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // D15: gomodguard runs `go env -json` with GOPROXY=off and reads the staged
 // go.mod: an import of a blocked module is reported.
 func TestGomodguardRunsOffline(t *testing.T) {
