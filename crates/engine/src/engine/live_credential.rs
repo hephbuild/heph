@@ -251,6 +251,7 @@ impl Refresher {
                 addr,
                 store,
                 self.permits.clone(),
+                want,
                 Arc::clone(fake),
             )
             .await;

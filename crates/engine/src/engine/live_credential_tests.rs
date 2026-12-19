@@ -457,8 +457,17 @@ async fn a_failed_flight_is_remembered_before_it_leaves_the_map() {
     let cell = Arc::new(CredentialCell::default());
     let store = Arc::new(CredentialStore::new(home.path()));
     let c = addr("c");
-    let flight =
-        || crate::engine::credential::fake_flight(&cell, key, &c, &store, None, failing(&calls));
+    let flight = || {
+        crate::engine::credential::fake_flight(
+            &cell,
+            key,
+            &c,
+            &store,
+            None,
+            StoreHit::FresherThan(None),
+            failing(&calls),
+        )
+    };
     let first = flight().await;
     assert!(first.is_err(), "the source failed");
     assert_eq!(cell.flights.len(), 0, "the flight left the map");
@@ -493,6 +502,54 @@ async fn a_failed_flight_is_remembered_before_it_leaves_the_map() {
         "{again:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1, "no source run");
+}
+
+/// R-I13: a refresh that missed a flight which already finished creates the
+/// next one, and that flight answers from what the first published in the
+/// cell before it left the map: no second source run. (The window between a
+/// holder's own check of the cell and its join; the command flight's
+/// re-check under the lock, which the fake mirrors.)
+#[tokio::test]
+async fn a_flight_after_a_finished_one_answers_from_the_cell() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "flight-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let store = Arc::new(CredentialStore::new(home.path()));
+    let c = addr("c");
+    let fake: FakeRun = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let a = acquired(token("new", 7200), "flight-key");
+            async move { Ok(Rerun::Acquired(a)) }.boxed()
+        })
+    };
+    let held = token("old", 3600).expires_at;
+    let flight = || {
+        crate::engine::credential::fake_flight(
+            &cell,
+            key,
+            &c,
+            &store,
+            None,
+            StoreHit::FresherThan(held),
+            Arc::clone(&fake),
+        )
+    };
+    let first = flight().await.expect("the first run");
+    assert!(matches!(first, Rerun::Acquired(_)), "{first:?}");
+    assert_eq!(cell.flights.len(), 0, "the flight left the map");
+
+    let second = flight().await.expect("the cell's material");
+    let Rerun::Acquired(a) = second else {
+        panic!("{second:?}");
+    };
+    assert_eq!(
+        a.material.fields.get("token").map(String::as_str),
+        Some("new")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no second source run");
 }
 
 /// R-I7: a failed refresh is remembered on the cell until the entry's own
@@ -782,7 +839,11 @@ async fn holders_of_one_cell_share_one_source_run() {
         })
     };
     let cell = Arc::new(CredentialCell::default());
-    let refresher = Arc::new(Refresher::fake(env_def(), 0, fake));
+    // Its own permits: the process's are shared with every other test in
+    // the binary, whose flights may hold them all.
+    let mut refresher = Refresher::fake(env_def(), 0, fake);
+    refresher.permits = Some(Arc::new(tokio::sync::Semaphore::new(REFRESH_CLI_MAX)));
+    let refresher = Arc::new(refresher);
     let tasks: Vec<_> = (0..8)
         .map(|_| {
             let live = LiveCredential::with_parts(
@@ -797,7 +858,17 @@ async fn holders_of_one_cell_share_one_source_run() {
             tokio::spawn(async move { (live.refresh().await, live) })
         })
         .collect();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The source is held until every holder waits on a flight: a holder
+    // arriving after the run finished answers from the cell, and would
+    // pass without sharing the run.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while cell.flights.waiters() < 8 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("every holder waits on a flight");
+    assert_eq!(cell.flights.len(), 1, "on one flight");
     gate.add_permits(8);
     for t in tasks {
         let (outcome, live) = t.await.expect("join");
