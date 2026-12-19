@@ -1218,7 +1218,8 @@ protocol is the presenter's. The host knows only that it is HTTP/1.1.
   the runner and its reason, followed by the presenter's remedy when it
   declares one (`ListenerDecl.unreachable_hint`; `gcp.adc`'s names
   `adc = False`), and the failure record carries the same facts typed
-  (`client_unreachable`). Only the first endpoint without a route is named.
+  (`client_unreachable`, also in `heph run --json` and `heph inspect
+  failure --json`). Only the first endpoint without a route is named.
   heph sets up no route itself (no proxy) today: a runner either reaches
   the endpoint directly or the run is refused. A runner that does not
   answer, a runner whose target fails to resolve, and an answer heph cannot

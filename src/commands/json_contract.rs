@@ -516,6 +516,12 @@ mod tests {
             "CacheTier" => Derived(crate::commands::run_json::CacheTier::__OUTPUT_SHAPE),
             "RunFailure" => Derived(crate::commands::run_json::RunFailure::__OUTPUT_SHAPE),
             "CredentialWalk" => Derived(crate::commands::run_json::CredentialWalk::__OUTPUT_SHAPE),
+            "ClientUnreachable" => {
+                Derived(crate::commands::run_json::ClientUnreachable::__OUTPUT_SHAPE)
+            }
+            "ClientEndpointKind" => {
+                Derived(crate::commands::run_json::ClientEndpointKind::__OUTPUT_SHAPE)
+            }
             "PrepareEndpoint" => {
                 Derived(crate::commands::run_json::PrepareEndpoint::__OUTPUT_SHAPE)
             }
@@ -972,6 +978,15 @@ mod tests {
                 ("credential_walk.sources[].chosen", "bool"),
                 ("credential_walk.sources[].skipped", "string?"),
                 ("credential_walk.sources[].hint", "string"),
+                ("client_unreachable", "object?"),
+                ("client_unreachable.credential", "string"),
+                ("client_unreachable.component", "string"),
+                ("client_unreachable.kind", "\"loopback\""),
+                ("client_unreachable.kind", "\"helper_socket\""),
+                ("client_unreachable.kind", "\"unknown\""),
+                ("client_unreachable.endpoint", "string"),
+                ("client_unreachable.runner", "string"),
+                ("client_unreachable.reason", "string"),
                 ("family_unbound", "object?"),
                 ("family_unbound.missing", "[string]"),
                 ("family_unbound.attach", "[string]"),
@@ -994,6 +1009,9 @@ mod tests {
                 ("fixes_not_written", "object?"),
                 ("fixes_not_written.cause", "\"moved_source\""),
                 ("fixes_not_written.detail", "[string]?"),
+                ("client_unreachable", "object?"),
+                ("client_unreachable.kind", "\"helper_socket\""),
+                ("client_unreachable.reason", "string"),
             ] {
                 assert!(
                     kinds(lines, "inspect failure", field)

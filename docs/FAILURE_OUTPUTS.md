@@ -559,15 +559,16 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   and `run --json` carries it. Empty for a run that armed no timer and for
   every failure before the run. It never holds material. The text form does
   not print it.
-- `client_unreachable` is set in `diagnostic.json` only (not in `run
-  --json` or `inspect failure --json`) for a run refused before its command
-  started because its runner has no route to an endpoint a credential is
-  presented through on this host (`docs/CREDENTIALS.md`, "Runners"):
-  `{credential, component, kind, endpoint, runner, reason}`, `kind`
-  `loopback` (`endpoint` its `127.0.0.1:<port>`) or `helper_socket`
-  (`endpoint` the socket's path); a newer heph may add a kind. `endpoint`
-  and `reason` are scrubbed. The message says the same, then the
-  presenter's remedy.
+- `client_unreachable` is set for a run refused before its command started
+  because its runner has no route to an endpoint a credential is presented
+  through on this host (`docs/CREDENTIALS.md`, "Runners"): `{credential,
+  component, kind, endpoint, runner, reason}`, `kind` `loopback`
+  (`endpoint` its `127.0.0.1:<port>`) or `helper_socket` (`endpoint` the
+  socket's path); a newer heph may add a kind, which `--json` reads as
+  `unknown`. `endpoint` and `reason` are scrubbed. `run --json` and
+  `inspect failure --json` carry it as `client_unreachable`
+  (`docs/JSON_OUTPUT.md`); the text form does not print it apart, since the
+  message says the same, then the presenter's remedy.
 
 **A target in a source file that did not evaluate** has no slot of its own:
 `heph inspect failure //d:t` answers with the file's slot instead. Then

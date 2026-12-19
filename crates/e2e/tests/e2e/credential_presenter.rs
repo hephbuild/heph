@@ -819,6 +819,31 @@ async fn refused(
     Ok((refusal, record))
 }
 
+/// `heph run <addr> --json`'s record of a refused run, and `heph inspect
+/// failure <addr> --json`'s view of its slot.
+async fn refusal_json(
+    ws: &htestkit::Workspace,
+    addr: &str,
+) -> anyhow::Result<(serde_json::Value, serde_json::Value)> {
+    let at = heph::htaddr::parse_addr(addr)?;
+    let m = heph::htmatcher::Matcher::Addr(at.clone());
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        crate::run_json::run_json(&ws.engine, &m, &["--json"], None),
+    )
+    .await?;
+    anyhow::ensure!(run.res.is_err(), "{addr} must be refused");
+    ws.engine.failure_slots().writes_drained().await;
+    let entry = run.entry(addr).clone();
+    anyhow::ensure!(
+        entry.get("outcome").and_then(serde_json::Value::as_str) == Some("failed"),
+        "{entry}"
+    );
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &at)?
+        .ok_or_else(|| anyhow::anyhow!("{addr}: no failure slot"))?;
+    Ok((entry, serde_json::to_value(&view)?))
+}
+
 /// A run whose process has to reach the client (a listener, a helper its
 /// rendering hands it) runs here, and through a runner that says the target
 /// reaches this host (`wrap`; an oci container on the host network of a
@@ -864,7 +889,30 @@ async fn a_run_with_no_route_to_the_client_is_refused() -> anyhow::Result<()> {
         assert!(msg.contains(needle), "{needle:?} in {msg}");
     }
 
+    // `run --json` and `inspect failure --json` carry the refusal typed,
+    // the same object in both, and never the credential's material.
+    let (run, inspect) = refusal_json(&ws, "//app:listen_oci").await?;
+    let typed = &run["client_unreachable"];
+    assert_eq!(typed["credential"], "//auth:listen", "{run}");
+    assert_eq!(typed["component"], format!("{PLUGIN}.listening"), "{run}");
+    assert_eq!(typed["kind"], "loopback", "{run}");
+    // Each run listens on a port of its own.
+    let endpoint = typed["endpoint"].as_str().unwrap_or_default();
+    assert!(endpoint.starts_with("127.0.0.1:"), "{run}");
+    assert_eq!(typed["runner"], "//xr:oci", "{run}");
+    assert_eq!(typed["reason"], r.reason.as_str(), "{run}");
+    assert_eq!(
+        inspect["client_unreachable"], *typed,
+        "inspect and run agree"
+    );
+    for json in [&run, &inspect] {
+        assert!(!json.to_string().contains("t-listen"), "material in {json}");
+    }
+
     let (r, _) = refused(&ws, "//app:helper_oci_host").await?;
+    let (run, inspect) = refusal_json(&ws, "//app:helper_oci_host").await?;
+    assert_eq!(run["client_unreachable"]["kind"], "helper_socket", "{run}");
+    assert_eq!(inspect["client_unreachable"], run["client_unreachable"]);
     assert_eq!(r.credential, "//auth:helper");
     assert_eq!(r.component, format!("{PLUGIN}.calling"));
     assert_eq!(

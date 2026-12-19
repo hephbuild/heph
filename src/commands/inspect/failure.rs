@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
-use crate::commands::run_json::{CredentialRefreshEntry, CredentialWalk};
+use crate::commands::run_json::{ClientUnreachable, CredentialRefreshEntry, CredentialWalk};
 use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::Engine;
 use crate::engine::failure_slot::{FIXES, FailureSlots, LOG, OUT, SlotFor, SlotManifest};
@@ -80,6 +80,10 @@ pub struct FailureView {
     /// A credential none of whose sources applies here: its walk, as `run
     /// --json`'s `credential_walk`. Null otherwise.
     pub credential_walk: Option<CredentialWalk>,
+    /// The run was refused before its command started because its runner
+    /// has no route to an endpoint on this host a credential is presented
+    /// through, as `run --json`'s `client_unreachable`. Null otherwise.
+    pub client_unreachable: Option<ClientUnreachable>,
     /// What the run's refresh-ahead timer did before the run failed, oldest
     /// first, as `run --json`'s `credential_refresh` (less the `stopped` the
     /// run's teardown reports after the failure); the latest 32 when there
@@ -259,6 +263,10 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         .as_ref()
         .and_then(|r| r.credential_walk.as_ref())
         .map(|w| CredentialWalk::of(w, |s| line(s, text)));
+    let client_unreachable = record
+        .as_ref()
+        .and_then(|r| r.client_unreachable.as_ref())
+        .map(|c| ClientUnreachable::of(c, |s| line(s, text)));
     let credential_refresh = record.as_ref().map_or_else(Vec::new, |r| {
         r.credential_refresh
             .iter()
@@ -282,6 +290,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         message_without_end,
         boundary,
         credential_walk,
+        client_unreachable,
         credential_refresh,
         hashin: manifest.hashin.filter(|_| !before_run),
         failed_at: (!before_run).then_some(manifest.failed_at),
@@ -695,6 +704,7 @@ mod tests {
             message_without_end: None,
             boundary: None,
             credential_walk: None,
+            client_unreachable: None,
             credential_refresh: Vec::new(),
             hashin: Some("h".into()),
             failed_at: Some(1),
@@ -738,6 +748,7 @@ mod tests {
                 "message_without_end": null,
                 "boundary": null,
                 "credential_walk": null,
+                "client_unreachable": null,
                 "credential_refresh": [],
                 "hashin": "h1",
                 "failed_at": 42,

@@ -210,6 +210,11 @@ pub struct RunEntry {
     /// reports it. Each skipped source's hint is also in `hints`, of kind
     /// `credential_source`. Null elsewhere.
     pub credential_walk: Option<CredentialWalk>,
+    /// On a failed culprit refused before its command started because its
+    /// runner has no route to an endpoint on this host a credential is
+    /// presented through: which credential, endpoint and runner, and the
+    /// runner's reason. Null elsewhere.
+    pub client_unreachable: Option<ClientUnreachable>,
     /// On a failed culprit that is a family requested without a value for
     /// each of its required params: which ones, and where its values come
     /// from. Null elsewhere.
@@ -477,6 +482,61 @@ impl CredentialWalk {
     }
 }
 
+/// A run refused before its command started: a credential is presented
+/// through an endpoint on this host its process has to reach, and its
+/// runner has no route there. `run --json`'s and `inspect failure --json`'s
+/// `client_unreachable`. It names the credential, never its material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct ClientUnreachable {
+    /// The credential's address.
+    pub credential: String,
+    /// The presenter component serving it (`<plugin>.<local>`).
+    pub component: String,
+    /// What kind of endpoint.
+    pub kind: ClientEndpointKind,
+    /// The endpoint: `127.0.0.1:<port>` for `loopback`, the socket's path
+    /// for `helper_socket`. On one line, scrubbed as `error`.
+    pub endpoint: String,
+    /// The runner target the run goes through.
+    pub runner: String,
+    /// What the runner said, on one line, scrubbed as `error`. Its wording
+    /// is not contract.
+    pub reason: String,
+}
+
+/// [`ClientUnreachable::kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientEndpointKind {
+    /// A listener on this host's loopback.
+    Loopback,
+    /// heph's helper socket, called back through `heph`.
+    HelperSocket,
+    /// A kind this heph does not know (a record a newer heph wrote).
+    Unknown,
+}
+
+impl ClientUnreachable {
+    /// `data`, `endpoint` and `reason` through `line` (one line, scrubbed as
+    /// `error`).
+    pub fn of(data: &hcore::failure::ClientUnreachableData, line: impl Fn(&str) -> String) -> Self {
+        use hcore::failure::ClientUnreachableData as D;
+        let kind = match data.kind.as_str() {
+            D::LOOPBACK => ClientEndpointKind::Loopback,
+            D::HELPER_SOCKET => ClientEndpointKind::HelperSocket,
+            _ => ClientEndpointKind::Unknown,
+        };
+        Self {
+            credential: data.credential.clone(),
+            component: data.component.clone(),
+            kind,
+            endpoint: line(&data.endpoint),
+            runner: data.runner.clone(),
+            reason: line(&data.reason),
+        }
+    }
+}
+
 fn opt_paths<S: serde::Serializer>(ps: &Option<Vec<PathBuf>>, s: S) -> Result<S::Ok, S::Error> {
     match ps {
         Some(ps) => output::ser::paths(ps, s),
@@ -602,6 +662,7 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         error_without_end: None,
         boundary: None,
         credential_walk: None,
+        client_unreachable: None,
         family_unbound: None,
         credential_refresh: Vec::new(),
         outputs: None,
@@ -664,6 +725,10 @@ impl Fold {
             .credential_walk
             .as_ref()
             .map(|w| CredentialWalk::of(w, |s| self.line(s)));
+        entry.client_unreachable = rec
+            .client_unreachable
+            .as_ref()
+            .map(|c| ClientUnreachable::of(c, |s| self.line(s)));
         entry.family_unbound = rec.family_unbound.as_ref().map(|f| FamilyUnboundJson {
             missing: f.missing.clone(),
             attach: f.attach.iter().map(|a| self.line(a)).collect(),
@@ -1842,6 +1907,14 @@ mod tests {
                     hint: "set TOKEN".to_string(),
                 }],
                 more: 0,
+            }),
+            client_unreachable: Some(ClientUnreachable {
+                credential: "//auth:tok".to_string(),
+                component: "p.l".to_string(),
+                kind: ClientEndpointKind::Loopback,
+                endpoint: "127.0.0.1:1".to_string(),
+                runner: "//r:r".to_string(),
+                reason: "elsewhere".to_string(),
             }),
             family_unbound: Some(FamilyUnboundJson {
                 missing: vec!["test".to_string()],
