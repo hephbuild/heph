@@ -180,6 +180,9 @@ func silentProducers(pls []producerLinter, cov *factCoverage, enabled map[string
 	for _, pl := range pls {
 		var mine []*analysis.Analyzer
 		for _, a := range pl.producers {
+			if unreadProducer(a) {
+				continue
+			}
 			if !cov.covers(a) {
 				cov.add(a)
 				mine = append(mine, a)
@@ -207,6 +210,26 @@ func silentProducers(pls []producerLinter, cov *factCoverage, enabled map[string
 	return out, nil
 }
 
+// unreadProducer reports whether no analyzer heph-govet runs reads a's facts,
+// so a silent run of it costs time and changes no finding (spec D60):
+//   - findcall's facts feed only its own facts (it exports a package fact when
+//     any object fact is visible); its diagnostics come from the package's own
+//     call sites, never from a fact;
+//   - contextcheck's are read by contextcheck alone, which is refused (D24)
+//     unless contextcheckAllowed.
+//
+// The lint's own analyzers are not silent producers, so an enabled findcall
+// still runs, as golangci-lint runs it.
+func unreadProducer(a *analysis.Analyzer) bool {
+	switch a.Name {
+	case "findcall":
+		return true
+	case "contextcheck":
+		return !contextcheckAllowed
+	}
+	return false
+}
+
 // silence swaps a's Run, in place, for one that drops its diagnostics: a
 // producer run for its facts reports nothing. An error still fails the run, as
 // any action's error fails golangci-lint's (runner.go), and is printed here
@@ -224,7 +247,8 @@ func silence(a *analysis.Analyzer) {
 }
 
 // factsOnlyAnalyzers is the facts-only run's analyzer set (D12): every
-// producer, set up under golangci-lint's default config, silenced. No
+// producer whose facts something reads (unreadProducer, D60), set up under
+// golangci-lint's default config, silenced. No
 // emission analyzer: unitchecker's VetxOnly filter keeps every analyzer that
 // requires a producer, and the emission analyzer requires them all.
 func factsOnlyAnalyzers(unit unitStub, runGo string) ([]*analysis.Analyzer, error) {
