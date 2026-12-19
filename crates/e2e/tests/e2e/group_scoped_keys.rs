@@ -527,3 +527,69 @@ target(name = "c", driver = "bash", out = "c.txt", deps = [":a|x"], runtime_deps
     assert_eq!(runs(&ws, "c"), 2);
     Ok(())
 }
+
+/// `${read://p:a|x}` reads `x` alone, and its key holds `x` alone: an edit to
+/// `y` keeps the reader cached, an edit to `x` reruns it with the new value.
+#[tokio::test]
+async fn deferred_read_group_scoped() -> anyhow::Result<()> {
+    let ws = workspace(
+        "p",
+        &format!(
+            "{DEP_A}{}",
+            r#"
+target(name = "c", driver = "bash", out = "c.txt",
+       run = "echo >> @RUNS@/c; printf '%s' '${read://p:a|x}' > $OUT")
+"#
+        ),
+    );
+    ws.write_file("p/x.src", "x1");
+    ws.write_file("p/y.src", "y1");
+    let first = build(&ws, "//p:c").await?;
+    assert_eq!((first.out.as_str(), runs(&ws, "c")), ("x1", 1));
+
+    ws.write_file("p/y.src", "y2");
+    let second = build(&ws, "//p:c").await?;
+    assert_eq!(runs(&ws, "a"), 2, "the edit to y reran :a");
+    assert_eq!(second.hashin, first.hashin, "y is not read, so not keyed");
+    assert_eq!(runs(&ws, "c"), 1, "the reader stays cached");
+
+    ws.write_file("p/x.src", "x2");
+    let third = build(&ws, "//p:c").await?;
+    assert_ne!(third.hashin, first.hashin, "the read group moved");
+    assert_eq!((third.out.as_str(), runs(&ws, "c")), ("x2", 2));
+    Ok(())
+}
+
+/// `${read://p:G}` over `group([":a|y"])` reads what the member selects, `y`
+/// alone: one file, so a single value (reading `:a` whole would find two).
+/// An edit to `x`, which the key does not hold, keeps the reader cached.
+#[tokio::test]
+async fn deferred_read_through_transparent_group_respects_member_selection() -> anyhow::Result<()> {
+    let ws = workspace(
+        "p",
+        &format!(
+            "{DEP_A}{}",
+            r#"
+target(name = "G", driver = "group", deps = [":a|y"])
+target(name = "c", driver = "bash", out = "c.txt",
+       run = "echo >> @RUNS@/c; printf '%s' '${read://p:G}' > $OUT")
+"#
+        ),
+    );
+    ws.write_file("p/x.src", "x1");
+    ws.write_file("p/y.src", "y1");
+    let first = build(&ws, "//p:c").await?;
+    assert_eq!((first.out.as_str(), runs(&ws, "c")), ("y1", 1));
+
+    ws.write_file("p/x.src", "x2");
+    let second = build(&ws, "//p:c").await?;
+    assert_eq!(runs(&ws, "a"), 2, "the edit to x reran :a");
+    assert_eq!(second.hashin, first.hashin, "x is not read, so not keyed");
+    assert_eq!(runs(&ws, "c"), 1, "the reader stays cached");
+
+    ws.write_file("p/y.src", "y2");
+    let third = build(&ws, "//p:c").await?;
+    assert_ne!(third.hashin, first.hashin, "the member's group moved");
+    assert_eq!((third.out.as_str(), runs(&ws, "c")), ("y2", 2));
+    Ok(())
+}
