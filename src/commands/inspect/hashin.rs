@@ -10,6 +10,7 @@ use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
 use crate::commands::utils::{parse_addr_arg, require_target};
+use crate::engine::key_record::{KEY_FORMAT_NAME, KeyRecord, KeyReport};
 use crate::htaddr::Addr;
 use crate::tui::LogSink;
 
@@ -18,6 +19,11 @@ pub struct Args {
     /// Target address (e.g. //pkg:name)
     #[arg(add = ArgValueCompleter::new(complete_target_addr))]
     pub addr: String,
+    /// Also list what each hashed input contributes to the key: the dep, the
+    /// group it came through, its selection and filters, each output and
+    /// support entry keyed and each output group left out, with the reason.
+    #[arg(long)]
+    pub inputs: bool,
     #[command(flatten)]
     pub dashboard: crate::commands::progress_app::DashboardArgs,
     #[command(flatten)]
@@ -31,6 +37,13 @@ pub struct HashinRecord<'a> {
     addr: &'a Addr,
     /// The target's input hash: the key of its cache entry.
     hashin: &'a str,
+    /// With --inputs: the key's format (`k2`); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_format: Option<&'a str>,
+    /// With --inputs: the record of each hashed input, in input order;
+    /// absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs: Option<&'a [KeyRecord]>,
 }
 
 pub fn execute(
@@ -50,6 +63,7 @@ async fn execute_async(
 ) -> anyhow::Result<()> {
     let addr = parse_addr_arg(&args.addr)?;
     let json = args.out.clone();
+    let with_inputs = args.inputs;
     run_engine_command_out(
         format!("Hashin {}", addr.format()),
         sink,
@@ -67,16 +81,27 @@ async fn execute_async(
             }
             // `meta` may run provider targets, recording rich failures in `rs`;
             // `finalize` prefers those over the returned error and prints on success.
-            let res = Arc::clone(&engine).meta(rs.clone(), &addr).await;
-            crate::commands::errors::finalize(&ctx, &rs, res, None, |meta| {
+            let res = if with_inputs {
+                Arc::clone(&engine).key_report(rs.clone(), &addr).await
+            } else {
+                Arc::clone(&engine)
+                    .meta(rs.clone(), &addr)
+                    .await
+                    .map(|meta| KeyReport {
+                        hashin: meta.hashin,
+                        inputs: Vec::new(),
+                    })
+            };
+            crate::commands::errors::finalize(&ctx, &rs, res, None, |report| {
                 if json.enabled() {
-                    let record = HashinRecord {
-                        addr: &addr,
-                        hashin: &meta.hashin,
-                    };
-                    return json.record(&record, &cancelled);
+                    return json.record(&record(&addr, &report, with_inputs), &cancelled);
                 }
-                writeln!(std::io::stdout(), "{}", meta.hashin).context("printing the hashin")
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{}", report.hashin).context("printing the hashin")?;
+                if with_inputs {
+                    write_inputs(&mut stdout, &report.inputs).context("printing the inputs")?;
+                }
+                Ok(())
             })
             .await
         },
@@ -84,17 +109,83 @@ async fn execute_async(
     .await
 }
 
+/// The JSON record: `{addr, hashin}`, plus `key_format` and `inputs` with
+/// `--inputs`.
+fn record<'a>(addr: &'a Addr, report: &'a KeyReport, with_inputs: bool) -> HashinRecord<'a> {
+    HashinRecord {
+        addr,
+        hashin: &report.hashin,
+        key_format: with_inputs.then_some(KEY_FORMAT_NAME),
+        inputs: with_inputs.then_some(report.inputs.as_slice()),
+    }
+}
+
+/// The text listing of `--inputs`: per input, `addr (via //p:G|name)` and
+/// its selection, then one indented line per keyed entry and skipped group.
+fn write_inputs(w: &mut impl std::io::Write, inputs: &[KeyRecord]) -> std::io::Result<()> {
+    for input in inputs {
+        write!(w, "{}", input.addr.format())?;
+        if let Some(via) = &input.via {
+            write!(w, " (via {})", via.display())?;
+        }
+        write!(w, " selection={}", input.selection)?;
+        if !input.filters.is_empty() {
+            write!(
+                w,
+                " filters=[{}] (filters_ignored_by_content)",
+                input.filters.join(",")
+            )?;
+        }
+        writeln!(w)?;
+        for e in &input.keyed {
+            writeln!(
+                w,
+                "  {} {}|{} {}",
+                e.hashout,
+                e.kind.name(),
+                e.group,
+                e.reason.name()
+            )?;
+        }
+        for s in &input.skipped {
+            writeln!(w, "  skipped {} not_selected", s.group)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn report() -> KeyReport {
+        KeyReport {
+            hashin: "h".to_owned(),
+            inputs: Vec::new(),
+        }
+    }
+
     #[test]
     fn record_keys_subset_of_fields() {
         let addr = crate::htaddr::parse_addr("//a:b").unwrap();
-        output::check_keys(&HashinRecord {
-            addr: &addr,
-            hashin: "h",
-        })
-        .unwrap();
+        let report = report();
+        output::check_keys(&record(&addr, &report, false)).unwrap();
+        output::check_keys(&record(&addr, &report, true)).unwrap();
+    }
+
+    /// D8: without `--inputs` the record is the one `bin-e2e` parses,
+    /// `{addr, hashin}` and nothing else.
+    #[test]
+    fn without_inputs_the_record_is_unchanged() {
+        let addr = crate::htaddr::parse_addr("//a:b").unwrap();
+        let report = report();
+        assert_eq!(
+            serde_json::to_value(record(&addr, &report, false)).unwrap(),
+            serde_json::json!({"addr": "//a:b", "hashin": "h"})
+        );
+        assert_eq!(
+            serde_json::to_value(record(&addr, &report, true)).unwrap(),
+            serde_json::json!({"addr": "//a:b", "hashin": "h", "key_format": "k2", "inputs": []})
+        );
     }
 }
