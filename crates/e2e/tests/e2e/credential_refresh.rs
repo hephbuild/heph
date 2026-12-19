@@ -264,8 +264,9 @@ async fn a_helper_refresh_with_no_kept_sandbox_fails_naming_the_credential() -> 
 /// D33, the helper half of
 /// `a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_lock`:
 /// a sign-in holds the cross-process credential lock; a helper refresh waits
-/// for it at most the source's `timeout` (here 2s, under D25's 20s), then
-/// fails naming the credential, and the source never runs.
+/// for it at most `min(W, the source's timeout)` (here 2s, under `W`'s 20s),
+/// then detaches and fails naming the credential, and the source never runs
+/// under the held lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
 -> anyhow::Result<()> {
@@ -305,6 +306,9 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
         .await
         .expect_err("the sign-in holds the lock past the bound");
     let took = started.elapsed();
+    // Counted under the lock: the refresh detached (D-W12), so its flight
+    // runs the source once the sign-in lets go.
+    let ran_under_lock = lines(&ran);
     drop(held);
 
     let msg = format!("{err:#}");
@@ -317,6 +321,9 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
         took >= Duration::from_secs(2) && took < Duration::from_secs(20),
         "bounded by the source's timeout, under D25's bound: {took:?}"
     );
-    assert_eq!(lines(&ran), 1, "the source never ran under the held lock");
+    assert_eq!(
+        ran_under_lock, 1,
+        "the source never ran under the held lock"
+    );
     Ok(())
 }

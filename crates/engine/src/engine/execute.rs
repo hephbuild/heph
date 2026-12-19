@@ -1230,18 +1230,27 @@ impl Engine {
                 match self.refresh_lapsed(rs, addr, &mut credentials).await {
                     // A refresh is an acquisition, and counts as a round.
                     Ok(()) => round += 1,
+                    // A3: a refresh that gave up on another process's lock
+                    // at `W` (D33) is handled as one that cannot run in
+                    // place. The flight it detached from runs on; this run
+                    // hands its slots back rather than hold them behind a
+                    // sign-in in another terminal.
                     Err(e)
                         if hcore::hmemoizer::find::<crate::engine::credential::RefreshCannot>(
                             &e,
                         )
-                        .is_some() =>
+                        .is_some()
+                            || hcore::hmemoizer::find::<
+                                crate::engine::credential::CredentialLockBusy,
+                            >(&e)
+                            .is_some() =>
                     {
                         tracing::debug!(
                             addr = %addr,
                             credential = %lapsed,
                             error = %e,
-                            "credential cannot be refreshed in place; acquiring it again with \
-                             everything handed back"
+                            "credential cannot be refreshed in place now; acquiring it again \
+                             with everything handed back"
                         );
                         break;
                     }
