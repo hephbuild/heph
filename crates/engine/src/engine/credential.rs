@@ -3122,8 +3122,10 @@ impl Engine {
     ///
     /// A [`PermitClass::TopLevel`] waiter joins a flight in the air with no
     /// permit; only when it would create one does it take a permit first
-    /// (holding nothing else), and move it into the flight. A flight that
-    /// appeared meanwhile is joined, and the permit given back (D-W10).
+    /// (holding nothing else), and move it into the flight. A flight created
+    /// on its key while it waits for the permit is joined and the wait
+    /// dropped ([`join_or_permit`]); one that appeared after it got the
+    /// permit is joined, and the permit given back (D-W10).
     #[expect(
         clippy::too_many_arguments,
         reason = "a flight's identity (cell, addr, res), what it is seeded \
