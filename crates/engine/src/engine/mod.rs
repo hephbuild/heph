@@ -41,6 +41,7 @@ pub use file_targets::{
     Skipped,
 };
 pub use file_view::FileView;
+pub mod key_record;
 pub mod params;
 pub use discovery::{Discovery, Gaps};
 pub use hplugin::error::FamilyUnbound;

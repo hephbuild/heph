@@ -214,6 +214,37 @@ pub(crate) struct ExpandedInputs {
     /// of them on this request, so `link` reads them here instead of
     /// resolving each runtime input again.
     defs: Vec<Arc<ExtendedTargetDef>>,
+    /// Where each input came from, index for index, when a group was met:
+    /// a member's [`Via`], `None` for the target's own input. Empty when no
+    /// input is a group.
+    vias: Vias,
+}
+
+/// The [`Via`] of each expanded input, index for index.
+type Vias = Vec<Option<Arc<Via>>>;
+
+/// The outermost group an expanded member was selected through, and the name
+/// it was selected under there (D8): the member's dep name in that group, or,
+/// for an unnamed group, the selection its reference passed through (`x` of
+/// `:G|x`), or nothing.
+///
+/// In `G{lib: [:H]}`, `H[:a]`, `:a` is via `//p:G|lib`, not via `H`. A side
+/// table beside the expanded inputs, never on the `Input`: only
+/// `heph inspect hashin --inputs` reads it, and nothing of it reaches a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Via {
+    pub(crate) group: Addr,
+    pub(crate) name: String,
+}
+
+impl std::fmt::Display for Via {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.group.format())?;
+        if !self.name.is_empty() {
+            write!(f, "|{}", self.name)?;
+        }
+        Ok(())
+    }
 }
 
 enum InputList {
@@ -227,6 +258,12 @@ impl ExpandedInputs {
     /// Each input with its def, in order.
     pub(crate) fn with_defs(&self) -> impl Iterator<Item = (&Input, &Arc<ExtendedTargetDef>)> {
         self.iter().zip(&self.defs)
+    }
+
+    /// The group the input at `idx` was selected through, when it is a
+    /// group's member.
+    pub(crate) fn via(&self, idx: usize) -> Option<&Via> {
+        self.vias.get(idx).and_then(Option::as_deref)
     }
 }
 
@@ -383,6 +420,8 @@ struct GroupWalk<'a> {
     inputs: &'a mut Vec<Input>,
     /// The def of each of `inputs`, index for index.
     defs: &'a mut Vec<Arc<ExtendedTargetDef>>,
+    /// The [`Via`] of each of `inputs`, index for index.
+    vias: &'a mut Vias,
     /// For each of `defs`, the index of the declared input it came through.
     origins: &'a mut Vec<usize>,
     /// The declared input (a group) this walk expands.
@@ -454,7 +493,7 @@ impl Engine {
         let consumer = &declared.addr;
         let fail_fast = rs.fail_fast();
         let inputs = &declared.inputs;
-        let mut expanded: Option<Vec<Input>> = None;
+        let mut expanded: Option<(Vec<Input>, Vias)> = None;
         let mut defs = Vec::with_capacity(inputs.len());
         let mut origins = Vec::with_capacity(inputs.len());
         let mut errors = Vec::new();
@@ -466,14 +505,17 @@ impl Engine {
         while let Some((idx, next)) = resolved.next().await {
             let step = match next {
                 Ok((input, def)) if def.target_def.transparent => {
-                    let out = expanded.get_or_insert_with(|| {
+                    let (out, vias) = expanded.get_or_insert_with(|| {
                         let mut v = Vec::with_capacity(inputs.len());
                         v.extend_from_slice(inputs.get(..idx).unwrap_or_default());
-                        v
+                        let mut vias = Vec::with_capacity(inputs.len());
+                        vias.resize(v.len(), None);
+                        (v, vias)
                     });
                     let mut walk = GroupWalk {
                         inputs: out,
                         defs: &mut defs,
+                        vias,
                         origins: &mut origins,
                         origin: idx,
                         errors: &mut errors,
@@ -493,15 +535,17 @@ impl Engine {
                             },
                             &def,
                             &ParentOverride::of(input),
+                            None,
                             &mut walk,
                         )
                         .await
                 }
                 Ok((input, def)) => {
-                    if let Some(out) = expanded.as_mut() {
+                    if let Some((out, vias)) = expanded.as_mut() {
                         // A group earlier in the list allocated the result:
                         // copy this pass-through into it.
                         out.push(input.clone());
+                        vias.push(None);
                     }
                     defs.push(def);
                     origins.push(idx);
@@ -525,11 +569,11 @@ impl Engine {
             let resolved = defs.into_iter().zip(origins).collect();
             return Err(PartialExpansion { resolved }.into_error(errors));
         }
-        let inputs = match expanded {
-            Some(inputs) => InputList::Expanded(inputs),
-            None => InputList::Declared(Arc::clone(declared)),
+        let (inputs, vias) = match expanded {
+            Some((inputs, vias)) => (InputList::Expanded(inputs), vias),
+            None => (InputList::Declared(Arc::clone(declared)), Vec::new()),
         };
-        Ok(ExpandedInputs { inputs, defs })
+        Ok(ExpandedInputs { inputs, defs, vias })
     }
 
     /// Appends the `members` of `group` to the walk, each routed by `routing`
@@ -551,6 +595,10 @@ impl Engine {
     /// returned); otherwise it joins `walk.errors` and the walk goes on. Either
     /// way `group` leaves the path before this returns, so a later walk that
     /// meets it again (a second group sharing it) is not a cycle.
+    ///
+    /// `outer` is the [`Via`] of the outermost group on the path, `None`
+    /// when `at` is that group: each member is via `at` then, under its dep
+    /// name, and that one via is what every member nested under it reports.
     #[async_recursion]
     async fn expand_group_into(
         self: Arc<Self>,
@@ -558,6 +606,7 @@ impl Engine {
         at: &GroupRef<'_>,
         group_def: &ExtendedTargetDef,
         routing: &ParentOverride,
+        outer: Option<&Arc<Via>>,
         walk: &mut GroupWalk<'_>,
     ) -> anyhow::Result<()> {
         let &GroupRef {
@@ -604,8 +653,21 @@ impl Engine {
             self.input_defs(&rs, addr, selection.iter(), &group_def.merged_transitives);
         let mut ended = Ok(());
         while let Some(next) = resolved.next().await {
+            // Read before `apply` clears the member's name.
+            let via = |member: &Input| match outer {
+                Some(via) => Arc::clone(via),
+                None => Arc::new(Via {
+                    group: addr.clone(),
+                    name: if member.dep_name.is_empty() {
+                        group.r#ref.output.clone().unwrap_or_default()
+                    } else {
+                        member.dep_name.clone()
+                    },
+                }),
+            };
             let step = match next {
                 Ok((member, def)) if def.target_def.transparent => {
+                    let member_via = via(member);
                     let nested = GroupRef {
                         group: member,
                         declarer: addr,
@@ -619,13 +681,21 @@ impl Engine {
                         },
                     };
                     Arc::clone(&self)
-                        .expand_group_into(rs.clone(), &nested, &def, &routing.nested(member), walk)
+                        .expand_group_into(
+                            rs.clone(),
+                            &nested,
+                            &def,
+                            &routing.nested(member),
+                            Some(&member_via),
+                            walk,
+                        )
                         .await
                 }
                 Ok((member, def)) => {
                     if narrowed {
                         warn_narrowed(selected_by, addr, member, &def.target_def);
                     }
+                    walk.vias.push(Some(via(member)));
                     walk.inputs.push(routing.apply(member));
                     walk.defs.push(def);
                     walk.origins.push(walk.origin);
@@ -1598,7 +1668,8 @@ mod tests {
 
     /// The refusals expansion makes, each naming the reference its author
     /// wrote: a nested pass-through's names the consumer's `:G|x`, not the
-    /// `:H|x` it became (the D8 `via` side table is not built yet).
+    /// `:H|x` it became. And D8's `via`: each member reports the outermost
+    /// group it was selected through, under its name there.
     #[tokio::test]
     async fn via_names_the_outermost_selection() -> anyhow::Result<()> {
         let (engine, _root) = engine_with(vec![
@@ -1635,6 +1706,37 @@ mod tests {
         assert_eq!(
             expand_app(&engine, &["//pkg:N|lib"]).await?,
             ["//pkg:a", "//pkg:b"]
+        );
+        // `N{lib: [:H]}`, `H[:a, :b]`: both via `N|lib`, not `H`; a whole
+        // unnamed group is via the group alone, a pass-through via the
+        // selection it passed; the target's own input via nothing.
+        let expanded = Arc::clone(&engine)
+            .expand_inputs(
+                engine.new_state(),
+                &app(&["//pkg:a", "//pkg:N|lib", "//pkg:G", "//pkg:one|x"]),
+            )
+            .await?;
+        let vias: Vec<(String, Option<String>)> = expanded
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                (
+                    input.r#ref.to_string(),
+                    expanded.via(i).map(ToString::to_string),
+                )
+            })
+            .collect();
+        let via = |r: &str, v: Option<&str>| (r.to_owned(), v.map(str::to_owned));
+        assert_eq!(
+            vias,
+            [
+                via("//pkg:a", None),
+                via("//pkg:a", Some("//pkg:N|lib")),
+                via("//pkg:b", Some("//pkg:N|lib")),
+                via("//pkg:a", Some("//pkg:G")),
+                via("//pkg:b", Some("//pkg:G")),
+                via("//pkg:b|x", Some("//pkg:one|x")),
+            ]
         );
         // K3 holds through a pass-through: `|tpyo` is checked against `b`.
         let msg = expand_app_err(&engine, &["//pkg:one|tpyo"]).await;
