@@ -2503,3 +2503,30 @@ async fn a_hold_under_another_key_refreshes_its_own_resolution() {
         "the later first fetch's refresher replaced the first's"
     );
 }
+
+/// Board r5 code-quality r2: a refresher with no kept resolution (material
+/// built outside a fetch) is shared by no holder. A hold that has one
+/// replaces it and refreshes through its own, rather than failing
+/// `NotHeld` through a refresher that has nothing to re-run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresher_with_no_resolution_gives_way_to_one_that_has_it() {
+    use crate::engine::live_credential::{LiveRun, Outcome, Refresher};
+    let h = Harness::new(Then::Material, &[]);
+    h.engine.set_refresh_permits_for_test(1);
+    h.open();
+    let bare = h.cell().live.refresher(
+        || Refresher::new(&h.engine, (*h.def).clone(), 0, None),
+        0,
+        "kb",
+    );
+    assert!(bare.kept.is_none(), "installed with no resolution");
+    let hold = h.live(
+        h.lapsed(&h.resolution("kb", h.component())),
+        LiveRun::detached(),
+    );
+    let outcome = hold.refresh().await;
+    assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+    assert_eq!(hold.held().key, "kb", "refreshed from its own resolution");
+    assert_eq!(h.runs(), 1);
+    assert_eq!(h.engine.credential_flights_for_test(), 0);
+}
