@@ -72,6 +72,58 @@ func TestReportersComeFirstOnALine(t *testing.T) {
 	}
 }
 
+// D58: golangci-lint's revive runs its rules in map order, so on a line two
+// rules report, uniq_by_line keeps one at random. heph-govet orders revive's
+// issues before the processors (compareUnordered), so every run keeps the same
+// one: the earliest position, then the "rule: message" text that sorts first.
+// Here `max` is both unused and a built-in's name, both reported at its
+// position; 20 runs kept each of the two before the order.
+func TestRevivesTieOnALineIsDeterministic(t *testing.T) {
+	src := "package p\n\n// F returns x.\nfunc F(x, max int) int {\n\treturn x\n}\n"
+	cfg := cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [revive]\n  settings:\n    revive:\n" +
+		"      rules:\n        - name: unused-parameter\n        - name: redefines-builtin-id\n")
+	runs := map[string]int{}
+	for range 20 {
+		r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+			files: map[string]string{"p.go": src}, config: cfg})
+		var got []string
+		for _, f := range r.mustReport(t).all() {
+			got = append(got, f.Linter+" "+f.Posn+" "+f.Message)
+		}
+		runs[strings.Join(got, "\n")]++
+	}
+	want := "revive example.com/p/p.go:4:11 redefines-builtin-id: redefinition of the built-in function max"
+	if len(runs) != 1 || runs[want] != 20 {
+		t.Fatalf("20 runs gave %d outputs, want 20 of %q: %v", len(runs), want, runs)
+	}
+}
+
+// D58: gosec registers its rules and its SSA analyzers by ranging over maps,
+// so its issues reach golangci-lint in a different order from run to run.
+// heph-govet's report lists them by position every run: G706 and G115 (SSA
+// analyzers, whose order swapped between runs before) and G404 (a rule).
+func TestGosecsOrderIsDeterministic(t *testing.T) {
+	src := "package p\n\nimport (\n\t\"log\"\n\t\"math/rand\"\n\t\"os\"\n)\n\n" +
+		"func F(n int64) int32 {\n\tlog.Print(os.Args[1])\n\tx := int32(n)\n\tlog.Print(x, rand.Int())\n\treturn x\n}\n"
+	cfg := cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [gosec]\n")
+	runs := map[string]int{}
+	for range 20 {
+		r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
+			files: map[string]string{"p.go": src}, config: cfg})
+		var got []string
+		for _, f := range r.mustReport(t).all() {
+			got = append(got, f.Posn+" "+f.Message)
+		}
+		runs[strings.Join(got, "\n")]++
+	}
+	want := "example.com/p/p.go:10:11 G706: Log injection via taint analysis\n" +
+		"example.com/p/p.go:11:12 G115: integer overflow conversion int64 -> int32\n" +
+		"example.com/p/p.go:12:15 G404: Use of weak random number generator (math/rand or math/rand/v2 instead of crypto/rand)"
+	if len(runs) != 1 || runs[want] != 20 {
+		t.Fatalf("20 runs gave %d orders, want 20 of\n%s\ngot %v", len(runs), want, runs)
+	}
+}
+
 // A1 (the decided reading): an analyzer that fails fails the run, as
 // golangci-lint's does. heph-govet exits 1 and writes no report, so nothing
 // partial is cached. asmdecl fails reading an assembly file that is gone.

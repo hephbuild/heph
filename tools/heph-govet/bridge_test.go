@@ -306,6 +306,9 @@ func TestMirroredSourceIsPinned(t *testing.T) {
 		"pkg/config/loader.go":         "11a48a13577a19c79974a97e6140a4106c23ba358a403accc93fbac9b2aa52af", // base path, go version
 		"pkg/config/base_loader.go":    "b0374e7c565431d9131fb4988c8967458524d322a0a01db3b4a2af2f9446b205", // config dir
 		"pkg/goformat/runner.go":       "811e8d2c7747c01b7c0569fe8eea7b88f69452fda8ed27e8129f8f1a6ba35d0e", // formatSkip
+		// unorderedReporters (D58): revive's and gosec's issues arrive in map order.
+		"pkg/golinters/revive/revive.go": "e244a195348649a491de5e58f714a1a97d3c913bab4e6e2fa874b22e6ab96ca8",
+		"pkg/golinters/gosec/gosec.go":   "a22a2badc317447876fad9111f04b14aabb9c52f42474739725597bd88387004",
 		// The go:linkname targets: the linker checks a linked symbol's name,
 		// not what it does. A change to one of these files is a change to code
 		// heph-govet calls or hooks without golangci-lint's consent.
