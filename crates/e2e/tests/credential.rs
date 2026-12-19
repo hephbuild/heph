@@ -2935,7 +2935,6 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
 
 /// T1 at `-j 1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until cred/1 r5 part B/C: the refresh still waits on the cell's fetch lock"]
 async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_j1() -> anyhow::Result<()>
 {
     refresh_while_another_walk_waits_for_admission(&Workspace::with_parallelism(1)).await
@@ -2943,7 +2942,6 @@ async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_j1() -
 
 /// T1 with one `sandbox` slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until cred/1 r5 part B/C: the refresh still waits on the cell's fetch lock"]
 async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_sandbox1()
 -> anyhow::Result<()> {
     refresh_while_another_walk_waits_for_admission(&sandbox_pool_ws(1)?).await
