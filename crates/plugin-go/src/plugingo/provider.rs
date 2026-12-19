@@ -817,7 +817,8 @@ impl Provider {
                      family and is unaffected. The internal per-variant `_lint-analyze` \
                      unit stays resolvable so packages that DO lint still get this one's \
                      facts for interprocedural analysis — it produces no user-visible \
-                     diagnostics on its own. By default applies only to this package; set \
+                     diagnostics on its own. A race build (`race=1`) has no lint \
+                     targets. By default applies only to this package; set \
                      `recursive = True` to apply to descendant packages too.",
                 ),
                 field(
@@ -1539,6 +1540,13 @@ const VARIANT_FREE_TARGET_NAMES: &[&str] = &["format", "format-check"];
 /// declared the same `codegen = in_place` source paths — N targets racing to
 /// rewrite one file. One aggregating fixer claims each path once.
 const VARIANT_AGGREGATE_TARGET_NAMES: &[&str] = &["lint-check", "lint"];
+
+/// Whether `name` is one of the per-variant lint units, which exist only for an
+/// ordinary build: a race build (`race=1`) has no lint, as golangci-lint lints
+/// only the ordinary one, so they are not found under race.
+fn is_lint_unit_name(name: &str) -> bool {
+    crate::plugingo::driver_lint::LintVariant::from_analyze_target_name(name).is_some()
+}
 
 /// Workspace-relative package of heph's own go/analysis unitchecker binary
 /// (`heph-govet`), built as an ordinary `build` (package main) target like any
@@ -2579,6 +2587,12 @@ impl ProviderInner {
             }
             None => (addr.name.as_str(), factors, vref),
         };
+
+        // A race build has no lint (see [`is_lint_unit_name`]). The gate and
+        // fixer take no addr args, so `race=1` already names none of them.
+        if factors.race && is_lint_unit_name(&addr.name) {
+            return Err(GetError::NotFound);
+        }
 
         // _golist — generate spec without executing go list (before stdlib check so
         // stdlib packages can also expose a _golist target for cached dep resolution)
@@ -6476,6 +6490,51 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let reports = dep_group(&resp.target_spec, "report");
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].contains(":_lint-analyze@"), "{reports:?}");
+    }
+
+    /// A race build has no lint: golangci-lint lints the ordinary build only,
+    /// so every lint target addressed with `race=1` is not found, while the
+    /// same targets of the ordinary build resolve.
+    #[tokio::test]
+    async fn test_no_lint_targets_under_race() {
+        require_go!();
+        let sandbox = copy_fixture("with_test_cycle");
+        enable_golangci(sandbox.path());
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let race_args = VariantRef::new("host", "").with_race(true).to_args();
+        let units = ["_lint-analyze", "_lint-analyze-test", "_lint-analyze-xtest"];
+        for unit in units {
+            provider_get(&p, make_addr("pkgb", unit))
+                .await
+                .unwrap_or_else(|e| panic!("{unit}: the ordinary build's unit exists: {e:?}"));
+            let got = provider_get(
+                &p,
+                Addr::new(PkgBuf::from("pkgb"), unit.to_string(), race_args.clone()),
+            )
+            .await;
+            assert!(
+                matches!(got, Err(GetError::NotFound)),
+                "{unit}@race=1 must not be found, got {:?}",
+                got.map(|r| r.target_spec.driver)
+            );
+        }
+        let race_only =
+            std::collections::BTreeMap::from([(factors::RACE_ARG.to_string(), "1".to_string())]);
+        for name in VARIANT_AGGREGATE_TARGET_NAMES {
+            provider_get(&p, make_bare_addr("pkgb", name))
+                .await
+                .unwrap_or_else(|e| panic!("{name}: the bare target exists: {e:?}"));
+            let got = provider_get(
+                &p,
+                Addr::new(PkgBuf::from("pkgb"), name.to_string(), race_only.clone()),
+            )
+            .await;
+            assert!(
+                matches!(got, Err(GetError::NotFound)),
+                "{name}@race=1 must not be found, got {:?}",
+                got.map(|r| r.target_spec.driver)
+            );
+        }
     }
 
     /// The fixer stages the test units' files too, so a fix to a `_test.go` file
