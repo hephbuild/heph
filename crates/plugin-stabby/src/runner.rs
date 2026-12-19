@@ -76,10 +76,19 @@ impl ExecRunner for PluginRunner {
             rewrite,
             tty: ctx.tty,
         };
-        let reply = self
-            .runner
-            .prepare(SVec::from(req.encode().as_slice()))
-            .await;
+        // The plugin is handed a token of its own that nothing cancels (a
+        // token cannot cross the seam), so the run's cancel reaches it as the
+        // drop of its future: a runner stuck on a slow environment — a `docker`
+        // whose daemon hangs — stops when the run does, not when it answers.
+        let prepare = self.runner.prepare(SVec::from(req.encode().as_slice()));
+        let reply =
+            match futures::future::select(std::pin::pin!(prepare), ctx.ctoken.cancelled()).await {
+                futures::future::Either::Left((reply, _)) => reply,
+                futures::future::Either::Right(((), _)) => {
+                    return Err(anyhow::Error::new(hplugin::error::CancelledError)
+                        .context(format!("exec runner {}: preparing", ctx.addr)));
+                }
+            };
         match RunnerReply::decode(&reply)? {
             RunnerReply::Ok(rewrite) => Ok(rewrite),
             // The plugin's wire error, decoded as any is: its typed error as
@@ -200,5 +209,64 @@ mod tests {
         assert_eq!(err.to_string(), plugin_abi::convert::UNSPECIFIED_ERROR);
 
         prepare(RunnerReply::Err(vec![0xff])).expect_err("garbage is a failure");
+    }
+
+    /// A plugin runner that never answers, and says when its future is
+    /// dropped.
+    struct Hangs(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    /// Sets the flag when the future holding it is dropped.
+    struct OnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StableRunner for Hangs {
+        extern "C" fn prepare<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let held = OnDrop(self.0.clone());
+            dynify(stabby::boxed::Box::new(async move {
+                let _held = held;
+                futures::future::pending::<SVec<u8>>().await
+            }))
+        }
+        extern "C" fn supplies_environment(&self) -> bool {
+            false
+        }
+        extern "C" fn shutdown(&self) {}
+    }
+
+    /// The run's cancel reaches a plugin runner as the drop of its future —
+    /// the plugin's own token is never cancelled — and `prepare` reads as a
+    /// cancellation, not a failure.
+    #[test]
+    fn a_cancelled_run_drops_the_plugin_runners_prepare() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = PluginRunner::new(
+            "r".into(),
+            dynify(stabby::boxed::Box::new(Hangs(dropped.clone()))),
+        );
+        let config = serde_json::Value::Null;
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx {
+            addr: "//tools:runner",
+            fingerprint: "f",
+            config: &config,
+            ctoken: &ctoken,
+            tty: false,
+        };
+        let run = runner.prepare(&ctx, rewrite());
+        // Polled once while live, so the plugin's future exists and is
+        // pending before the cancel lands.
+        let mut run = std::pin::pin!(run);
+        assert!(
+            futures::executor::block_on(futures::future::poll_immediate(run.as_mut())).is_none()
+        );
+        ctoken.cancel();
+        let err = futures::executor::block_on(run).expect_err("a cancelled prepare cannot succeed");
+        assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
