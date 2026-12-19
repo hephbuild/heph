@@ -18,6 +18,7 @@ package main
 //   - unitchecker still computes facts and writes the vetx file.
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -410,6 +411,47 @@ func (p *plan) emit(pass *analysis.Pass) (any, error) {
 	return nil, p.report(issues)
 }
 
+// unorderedReporters are the issue reporters whose issues golangci-lint
+// receives in a different order from run to run (spec D58). uniq_by_line keeps
+// the first issue on a line and runs before sort_results, so for these
+// golangci-lint itself keeps a random one where two issues share a line.
+// heph-govet orders their issues first (compareUnordered), so a unit's result
+// is the same on every run and machine. Every other linter reports in an order
+// fixed by its code, which heph-govet keeps, so it keeps golangci-lint's pick.
+//
+// revive: GetLintingRules builds its rule list by ranging over the config's
+// rules map, and lints each file in its own goroutine, sending every failure
+// down one channel; within a file the rules run in that list's order.
+//
+// gosec: LoadRules and LoadAnalyzers register its AST rules and its SSA
+// analyzers by ranging over maps. Its issues are the rules' (file by file, in
+// AST walk order, the rules of one node in map order), then the analyzers' (one
+// analyzer's after another's, in map order).
+//
+// The rest were seen in one order across runs (errcheck, gocritic,
+// staticcheck, unused, on x/net's http2) or report from one sequential pass.
+var unorderedReporters = map[string]bool{
+	"revive": true,
+	"gosec":  true,
+}
+
+// compareUnordered is heph-govet's tie-break for an unordered reporter's
+// issues: position (file, line, column), then the issue's text, which both
+// linters start with the rule's name or ID. Where golangci-lint picks at
+// random, any order is one of its outcomes. Where its order is fixed, this key
+// keeps its pick except on a line where:
+//   - one revive rule reports two messages: golangci-lint keeps the rule's
+//     first report, heph-govet the earlier column, then the text;
+//   - a gosec rule and a gosec analyzer both report: golangci-lint keeps the
+//     rule's issue (the rules run first), heph-govet the earlier column;
+//   - two gosec rules report on nodes starting at one column: golangci-lint
+//     keeps the enclosing node's (the walk is pre-order), heph-govet the text
+//     that sorts first.
+func compareUnordered(a, b *result.Issue) int {
+	return cmp.Or(cmp.Compare(a.FilePath(), b.FilePath()), cmp.Compare(a.Line(), b.Line()),
+		cmp.Compare(a.Column(), b.Column()), cmp.Compare(a.Text, b.Text))
+}
+
 // buildIssues is golangci-lint's runAnalyzers + extractDiagnostics +
 // buildIssues for one package: per group, the issues reporters' issues, then
 // the roots' diagnostics in depth-first post-order over Requires, deduplicated
@@ -423,11 +465,15 @@ func (p *plan) buildIssues(pass *analysis.Pass) []*result.Issue {
 			if l.reporter == nil {
 				continue
 			}
+			start := len(issues)
 			for _, is := range l.reporter(l.ctx) {
 				if is.Pkg == nil {
 					is.Pkg = stub
 				}
 				issues = append(issues, is.Issue)
+			}
+			if unorderedReporters[l.name] {
+				slices.SortFunc(issues[start:], compareUnordered)
 			}
 		}
 
