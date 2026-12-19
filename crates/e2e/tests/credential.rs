@@ -4962,7 +4962,8 @@ async fn a_scratch_slot_shared_by_consumer_and_producer_finishes_across_requests
 }
 
 /// T29. The edges a credential's walk commits (its runner, its nested
-/// credential, its producer) are graph edges only: the consumer's def hash
+/// credential, its producer and the credentials the producer's closure
+/// uses) are graph edges only: the consumer's def hash
 /// and `hashin` are the same whatever the credential is sourced from and
 /// whether it was fetched, and the credential's key is the same on a first
 /// fetch and on a later hit.
@@ -5014,6 +5015,27 @@ target(name = "c", driver = "auth.credential",
                 r#"target(name = "fetch", driver = "bash", cache = False,
        out = {{"credential": "cred.json"}},
        run = ["printf '{{\"token\":\"producer\",\"expires_in\":600}}' > cred.json"])
+target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], {present}"#
+            ),
+        ),
+        (
+            // A producer whose closure uses credentials: its own, and its
+            // dep's. They key the credential, never the consumer.
+            "closure",
+            format!(
+                r#"target(name = "n", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"own\"}}'"],
+                                 fields = {{"token": "token"}})],
+       present = {{"env": {{"N": "${{token}}"}}}})
+target(name = "m", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"dep\"}}'"],
+                                 fields = {{"token": "token"}})],
+       present = {{"env": {{"M": "${{token}}"}}}})
+target(name = "tool", driver = "bash", cache = False, credentials = ["//auth:m"],
+       out = "t.txt", run = ["printf '%s' \"$M\" > t.txt"])
+target(name = "fetch", driver = "bash", cache = False, credentials = ["//auth:n"],
+       deps = [":tool"], out = {{"credential": "cred.json"}},
+       run = ["test \"$N\" = own && test \"$(cat $SRC)\" = dep && printf '{{\"token\":\"closure\",\"expires_in\":600}}' > cred.json"])
 target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], {present}"#
             ),
         ),
