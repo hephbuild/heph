@@ -168,12 +168,13 @@ impl ProviderExecutor for GuestExecutor {
             for a in sent {
                 let hashout = a.hashout().to_string();
                 artifacts.push(Arc::new(StableContent { handle: a }) as Arc<dyn Content>);
-                meta.push(ArtifactMeta { hashout });
+                // The seam carries hashouts only: no group, no type.
+                meta.push(ArtifactMeta::opaque(hashout));
             }
             Ok(Arc::new(EResult {
                 artifacts,
                 support_artifacts: vec![],
-                artifacts_meta: meta,
+                artifacts_meta: meta.into(),
             }))
         })
     }
@@ -326,9 +327,7 @@ mod tests {
                 Ok(Arc::new(EResult {
                     artifacts: vec![Arc::new(Bytes(big_payload())) as Arc<dyn Content>],
                     support_artifacts: vec![],
-                    artifacts_meta: vec![ArtifactMeta {
-                        hashout: "h1".into(),
-                    }],
+                    artifacts_meta: [ArtifactMeta::opaque("h1")].into(),
                 }))
             })
         }
@@ -409,9 +408,7 @@ mod tests {
                 Ok(Arc::new(EResult {
                     artifacts: vec![Arc::new(FileBacked { path }) as Arc<dyn Content>],
                     support_artifacts: vec![],
-                    artifacts_meta: vec![ArtifactMeta {
-                        hashout: "h2".into(),
-                    }],
+                    artifacts_meta: [ArtifactMeta::opaque("h2")].into(),
                 }))
             })
         }

@@ -4897,9 +4897,7 @@ mod tests {
                 Ok(Arc::new(EResult {
                     artifacts_meta: artifacts
                         .iter()
-                        .map(|_| ArtifactMeta {
-                            hashout: "test_hashout".to_string(),
-                        })
+                        .map(|_| ArtifactMeta::opaque("test_hashout"))
                         .collect(),
                     artifacts,
                     support_artifacts: vec![],
