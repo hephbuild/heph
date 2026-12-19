@@ -2656,8 +2656,9 @@ async fn a_target_sourced_credential_runs_at_j1() -> anyhow::Result<()> {
 /// `//app:hold` takes the slot and parks on a gate. The consumer acquires its
 /// credential (the first acquisition, which lapses three seconds later) and
 /// queues behind it. The gate opens only once the wall clock is past that
-/// expiry, so the consumer is admitted holding lapsed material, hands
-/// everything back, acquires a second time, and runs with `v2`.
+/// expiry, so the consumer is admitted holding lapsed material, refreshes it
+/// in place (an exec source re-runs from its kept resolution, keeping the
+/// slot: D-W17), and runs with `v2`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_that_lapses_while_queued_is_acquired_again() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(1)?;

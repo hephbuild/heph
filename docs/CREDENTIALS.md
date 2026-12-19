@@ -829,7 +829,8 @@ result(addr)
       → credential resolve  (which declaration, is the set coherent?)
       → credential acquire  ← material in memory; a producer source builds here
       → execute lock → admission (cpu and a sandbox slot, at once)
-      → (material lapsed while waiting? hand both back, acquire again)
+      → (material lapsed while waiting? refresh it in place; if it cannot be,
+         hand everything back and acquire again)
       → sandbox claim
       → credential present  ← files written 0600, beside the workspace dir
       → driver run
@@ -852,9 +853,15 @@ it waits for the slot the consumer held. Only
 *presenting* happens inside the sandbox. Two costs follow: an approval prompt for
 a producer comes before the consumer's queue wait rather than after it, and
 material can lapse during that wait. Lapsed material (expired, or inside its skew
-margin) is never presented: the run hands back its lock, cpu and sandbox slot and
-acquires again, and fails naming the credential after three rounds rather than
-looping when the material lives shorter than the wait.
+margin) is never presented. The run refreshes it in place, keeping its scratch
+slots, lock, cpu and sandbox slot: a refresh re-runs the source's command from
+the resolution that produced the material, walks nothing and builds nothing, so
+it waits on nothing the run holds. A source that cannot re-run in place (a
+producer, a delegation, a command under a runner) is the one case where the run
+hands everything back and acquires again. A refresh whose command fails fails the
+run, so a failing command never runs twice. Either way the run fails naming the
+credential after three acquisitions rather than looping when the material lives
+shorter than the wait.
 
 ## Caching acquired material
 

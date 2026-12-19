@@ -1087,8 +1087,9 @@ impl Engine {
     /// execute lock, and its own admission (cpu and a sandbox slot) — so a run
     /// holding any of its own while it acquires can wait on itself:
     ///
-    /// - the execute lock is a leaf (`ResultLock::lock_execute`): nothing is
-    ///   acquired under it, and a producer's gateway would be;
+    /// - the execute lock is a leaf (`ResultLock::lock_execute`): nothing of
+    ///   the target graph is acquired under it (an in-place refresh, below,
+    ///   takes none), and a producer's gateway would be;
     /// - the producer, or a dep of it, waits for the sandbox slot or the cpu
     ///   its consumer holds — at once with `--resource sandbox=1`, or at
     ///   `-j 1`;
@@ -1110,10 +1111,18 @@ impl Engine {
     /// waits on nothing, so the wait ends.
     ///
     /// **Material that lapsed while the run waited** (expired, or inside its
-    /// skew margin) is acquired again with everything handed back first:
-    /// re-acquiring while holding it is the deadlock above. Bounded —
-    /// material whose lifetime is shorter than the wait fails the run naming
-    /// the credential instead of looping.
+    /// skew margin) is refreshed in place, keeping everything held (D-W17):
+    /// a refresh ([`Engine::refresh_lapsed`]) re-runs the source component's
+    /// command from the resolution that produced the material. It walks
+    /// nothing, builds nothing, takes no permit and no lock of the target
+    /// graph; its waits are on other refreshes and command flights, which
+    /// wait on nothing a run holds. So it is not the deadlock above.
+    /// A source that cannot re-run in place (a producer, a delegation, a
+    /// command under a runner) answers `RefreshCannot`, and only then is
+    /// everything handed back and the material acquired again. Any other
+    /// refresh error fails the run: its command already ran once and failed.
+    /// Bounded — material whose lifetime is shorter than the wait fails the
+    /// run naming the credential instead of looping.
     async fn admit_with_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1183,31 +1192,62 @@ impl Engine {
             // grant, so it is never part of the allotment or `reserved`.
             let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
 
-            let Some(lapsed) = credentials.lapsed(std::time::SystemTime::now()) else {
-                return Ok(Admitted {
-                    credentials,
-                    scratch_mounts,
-                    scratch_guards,
-                    execute_guard,
-                    reservation,
-                    sandbox_slot,
-                    queued_ms,
-                });
-            };
-            if round >= MAX_CREDENTIAL_ROUNDS {
-                anyhow::bail!(
-                    "credential {lapsed} expired while {addr} waited to start, {round} times in a \
-                     row: its material lives shorter than the wait for a sandbox and cpu. Give it \
-                     a longer lifetime (`ttl`, or what its source reports), or build fewer \
-                     targets at once"
+            let mut credentials = credentials;
+            loop {
+                let Some(lapsed) = credentials.lapsed(std::time::SystemTime::now()).cloned() else {
+                    return Ok(Admitted {
+                        credentials,
+                        scratch_mounts,
+                        scratch_guards,
+                        execute_guard,
+                        reservation,
+                        sandbox_slot,
+                        queued_ms,
+                    });
+                };
+                if round >= MAX_CREDENTIAL_ROUNDS {
+                    anyhow::bail!(
+                        "credential {lapsed} expired while {addr} waited to start, {round} times \
+                         in a row: its material lives shorter than the wait for a sandbox and \
+                         cpu. Give it a longer lifetime (`ttl`, or what its source reports), or \
+                         build fewer targets at once"
+                    );
+                }
+                tracing::debug!(
+                    addr = %addr,
+                    credential = %lapsed,
+                    round,
+                    "credential material lapsed while the run waited to start; refreshing it \
+                     in place"
                 );
+                // In place, keeping the slots, the execute lock and the
+                // admission (D-W17): a refresh walks nothing and builds
+                // nothing, so nothing it waits on waits for what is held
+                // here. Only a refresh that cannot run in place hands it all
+                // back; any other error is the source's, and the run fails
+                // rather than running a failing command a second time.
+                hcore::hmemoizer::set_phase("execute:credential_refresh");
+                match self.refresh_lapsed(rs, addr, &mut credentials).await {
+                    // A refresh is an acquisition, and counts as a round.
+                    Ok(()) => round += 1,
+                    Err(e)
+                        if hcore::hmemoizer::find::<crate::engine::credential::RefreshCannot>(
+                            &e,
+                        )
+                        .is_some() =>
+                    {
+                        tracing::debug!(
+                            addr = %addr,
+                            credential = %lapsed,
+                            error = %e,
+                            "credential cannot be refreshed in place; acquiring it again with \
+                             everything handed back"
+                        );
+                        break;
+                    }
+                    Err(e) => return Err(e).stage(Boundary::Credentials, addr),
+                }
             }
-            tracing::debug!(
-                addr = %addr,
-                credential = %lapsed,
-                round,
-                "credential material lapsed while the run waited to start; acquiring it again"
-            );
             drop(reservation);
             drop(sandbox_slot);
             drop(execute_guard);
