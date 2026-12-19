@@ -21,7 +21,12 @@ enum Then {
     Hang,
     /// Answer with material after an hour (on a paused clock).
     Slow,
+    /// Answer with [`SECRET`], long enough to be scrubbed.
+    Secret,
 }
+
+/// The token [`Then::Secret`] answers with.
+const SECRET: &str = "refreshed-secret-0123456789";
 
 /// The material [`Then::Material`] and [`Then::Slow`] answer with.
 fn fake_material() -> Material {
@@ -72,6 +77,10 @@ impl CredentialSource for Fake {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                 Ok(SourceAcquired::Material(fake_material()))
             }
+            Then::Secret => Ok(SourceAcquired::Material(Material {
+                fields: [("token".to_owned(), SECRET.to_owned())].into(),
+                ..fake_material()
+            })),
         }
     }
 }
@@ -363,6 +372,7 @@ async fn refresh_waits_past_20s_for_an_in_process_command() {
             &h.cell(),
             &res,
             &hcore::hasync::StdCancellationToken::new(),
+            RefreshScrub::LogsOnly,
         )
         .await
         .expect("the refresh gets the running command's material");
@@ -406,11 +416,14 @@ async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
         seed_pending(&cell, "k", FlightKind::Command);
         let res = h.resolution("k", run);
         let token = hcore::hasync::StdCancellationToken::new();
-        let err =
-            tokio::time::timeout(NO_WAIT, h.engine.refresh_from(&h.addr, &cell, &res, &token))
-                .await
-                .unwrap_or_else(|_| panic!("{row}: the refresh waited on the flight"))
-                .expect_err("a refresh that cannot run in place fails");
+        let err = tokio::time::timeout(
+            NO_WAIT,
+            h.engine
+                .refresh_from(&h.addr, &cell, &res, &token, RefreshScrub::LogsOnly),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{row}: the refresh waited on the flight"))
+        .expect_err("a refresh that cannot run in place fails");
         let cannot = hcore::hmemoizer::find::<RefreshCannot>(&err)
             .unwrap_or_else(|| panic!("{row}: a RefreshCannot, got: {err:#}"));
         assert_eq!(cannot.why, CannotRefresh::TargetSource, "{row}");
@@ -434,7 +447,8 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         }
         let err = tokio::time::timeout(
             NO_WAIT,
-            h.engine.refresh_nested(&h.nested("k", None), &token),
+            h.engine
+                .refresh_nested(&h.nested("k", None), &token, RefreshScrub::LogsOnly),
         )
         .await
         .unwrap_or_else(|_| panic!("{seeded:?}: the nested refresh waited"))
@@ -464,7 +478,8 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         });
     let got = tokio::time::timeout(
         NO_WAIT,
-        h.engine.refresh_nested(&h.nested("k", None), &token),
+        h.engine
+            .refresh_nested(&h.nested("k", None), &token, RefreshScrub::LogsOnly),
     )
     .await
     .expect("a settled flight answers at once")
@@ -478,11 +493,272 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
     let res = h.resolution("k2", h.component());
     let got = tokio::time::timeout(
         NO_WAIT,
-        h.engine.refresh_nested(&h.nested("k2", Some(res)), &token),
+        h.engine
+            .refresh_nested(&h.nested("k2", Some(res)), &token, RefreshScrub::LogsOnly),
     )
     .await
     .expect("the refresh ends")
     .expect("refreshed from the kept resolution");
     assert_eq!(got.key, "k2");
     assert_eq!(h.runs(), 1);
+}
+
+/// Board r5 cq-2: a flight its last waiter killed before its task first ran
+/// runs no command and publishes nothing; its waiters see `FlightCancelled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flight_killed_before_it_starts_runs_no_command() {
+    let h = Harness::new(Then::Material, &[]);
+    h.open();
+    let cell = h.cell();
+    let seed = Seed {
+        id: u64::MAX,
+        token: hcore::hasync::StdCancellationToken::new(),
+        phase: Arc::default(),
+    };
+    seed.token.cancel();
+    let flight = CommandFlight {
+        fe: FlightEngine::of(&h.engine),
+        cell: Arc::clone(&cell),
+        addr: h.addr.clone(),
+        res: h.resolution("k", h.component()),
+        nested: Vec::new(),
+        answers: Arc::default(),
+        origin: Origin::Fetch,
+        seed,
+    };
+    let err = tokio::time::timeout(NO_WAIT, flight.run())
+        .await
+        .expect("a killed flight ends")
+        .expect_err("a killed flight has no material");
+    assert!(
+        hcore::hmemoizer::find::<FlightCancelled>(&err).is_some(),
+        "{err:#}"
+    );
+    assert_eq!(h.runs(), 0, "no command ran");
+    assert!(
+        cell.usable(SystemTime::now()).is_none(),
+        "nothing published"
+    );
+}
+
+/// Board r5 cq-4: refresh mode scrubs, for the consumer, the nested
+/// credential it refreshes in place, as a first fetch does through
+/// `chain.consumer` (U20): a source command that echoes the nested
+/// credential's new token on stderr does not put it in the consumer's
+/// failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
+    let h = Harness::new(Then::Secret, &[]);
+    h.open();
+    let rs = h.engine.new_state();
+    let chain = Chain::for_consumer(&h.consumer);
+    let parent_addr = crate::engine::cache_test_support::addr("parent");
+    let parent_cell = h
+        .engine
+        .credential_cache
+        .cell(&parent_addr.format(), chain.keys());
+    // The parent's source needs `h.addr`, which it refreshes from its kept
+    // resolution: nothing of it is in a cell, the store or the air.
+    let parent = Arc::new(Resolution {
+        def: Arc::clone(&h.def),
+        index: 0,
+        key: "p".to_owned(),
+        nested: vec![h.nested("n", Some(h.resolution("n", h.component())))],
+        runners: Arc::default(),
+        run: h.component(),
+    });
+    tokio::time::timeout(
+        NO_WAIT,
+        h.engine.refresh_from(
+            &parent_addr,
+            &parent_cell,
+            &parent,
+            rs.ctoken(),
+            RefreshScrub::Consumer(&rs, &chain),
+        ),
+    )
+    .await
+    .expect("the refresh ends")
+    .expect("the parent refreshed");
+    assert_eq!(h.runs(), 2, "the nested credential, then the parent");
+    // `refresh_from` scrubs what it refreshed for the parent's source, and
+    // leaves what it returns to its caller: only the nested scrub is here.
+    let failure = format!("the command said: {SECRET}");
+    let scrubbed = rs.scrub_for(&[&h.consumer]).apply(&failure).into_owned();
+    assert!(
+        !scrubbed.contains(SECRET),
+        "the nested credential's new token reached the consumer's failure: {scrubbed}"
+    );
+}
+
+/// Two `exec` sources over one component: the first's first probe answers,
+/// once the test's gate opens, with an error (its command was killed, as a
+/// stopped request's is); every later probe applies. Material names the
+/// source it came from.
+struct Pick {
+    first: serde_json::Value,
+    gate: tokio::sync::watch::Receiver<bool>,
+    first_probes: AtomicUsize,
+    second_probes: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl CredentialSource for Pick {
+    fn name(&self) -> &str {
+        "exec"
+    }
+    fn yields(&self, _config: &serde_json::Value) -> anyhow::Result<Yield> {
+        Ok(Yield::Deferred)
+    }
+    async fn probe(
+        &self,
+        _ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<ProbeOutcome> {
+        if *config != self.first {
+            self.second_probes.fetch_add(1, Ordering::SeqCst);
+            return Ok(ProbeOutcome::Applies);
+        }
+        if self.first_probes.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut gate = self.gate.clone();
+            let _ = gate.wait_for(|open| *open).await;
+            anyhow::bail!("the probe's command was killed");
+        }
+        Ok(ProbeOutcome::Applies)
+    }
+    async fn acquire(
+        &self,
+        _ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<SourceAcquired> {
+        let who = if *config == self.first {
+            "first"
+        } else {
+            "second"
+        };
+        Ok(SourceAcquired::Material(Material {
+            fields: [("token".to_owned(), who.to_owned())].into(),
+            ..fake_material()
+        }))
+    }
+}
+
+/// Board r5 cq-1: a request stopped while source 0's probe is pending fails
+/// as a stop. Its walk does not fall through to source 1: source 1 is
+/// never probed, the cell holds nothing of it, and the next request gets
+/// source 0's identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_the_walk_is_not_a_skip_to_the_next_source() {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let mut engine = Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine");
+    let addr = crate::engine::cache_test_support::addr("c");
+    let spec = hplugin::provider::TargetSpec {
+        addr: addr.clone(),
+        driver: DRIVER_NAME.to_string(),
+        config: [
+            (
+                "sources".to_string(),
+                hcore::htvalue::Value::List(vec![
+                    call("exec", vec![list(&["first"])], &[]),
+                    call("exec", vec![list(&["second"])], &[]),
+                ]),
+            ),
+            (
+                "present".to_string(),
+                map(&[("env", map(&[("T", s("${token}"))]))]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let def = Arc::new(parse_declaration(&spec).expect("the declaration parses"));
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let pick = Arc::new(Pick {
+        first: def.sources[0].config().expect("the first source's config"),
+        gate,
+        first_probes: AtomicUsize::new(0),
+        second_probes: AtomicUsize::new(0),
+    });
+    engine
+        .credential_sources
+        .insert("auth.exec".to_string(), Arc::clone(&pick) as _);
+    let engine = Arc::new(engine);
+    let consumer = crate::engine::cache_test_support::addr("u");
+    let chain = Chain::for_consumer(&consumer);
+
+    let r1 = engine.new_state();
+    let fetch = tokio::spawn({
+        let (engine, r1, addr, def, chain) = (
+            Arc::clone(&engine),
+            Arc::clone(&r1),
+            addr.clone(),
+            Arc::clone(&def),
+            chain.clone(),
+        );
+        async move { engine.acquire_declared(&r1, &addr, &def, &chain).await }
+    });
+    while pick.first_probes.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    r1.ctoken().cancel();
+    open.send_replace(true);
+    let err = tokio::time::timeout(NO_WAIT, fetch)
+        .await
+        .expect("the stopped fetch ends")
+        .expect("the fetch task")
+        .expect_err("a stopped request has no material");
+    assert!(hplugin::error::is_cancelled(&err), "a stop, got: {err:#}");
+    assert_eq!(
+        pick.second_probes.load(Ordering::SeqCst),
+        0,
+        "the walk fell through to the second source"
+    );
+    let cell = engine.credential_cache.cell(&addr.format(), chain.keys());
+    assert!(
+        cell.usable(SystemTime::now()).is_none(),
+        "nothing published"
+    );
+
+    let r2 = engine.new_state();
+    let got = tokio::time::timeout(NO_WAIT, engine.acquire_declared(&r2, &addr, &def, &chain))
+        .await
+        .expect("the second fetch ends")
+        .expect("the second fetch gets material");
+    assert_eq!(got.source_index, 0, "the first source's identity");
+}
+
+/// Board r5 cq-7: a flight task the runtime dropped before its first poll
+/// (it was shutting down) never built its `RemoveOnExit`. Its waiters get
+/// `FlightCancelled`, from phase A again, and its entry is gone, rather
+/// than every later waiter joining a dead flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flight_task_dropped_before_it_ran_leaves_no_entry() {
+    let h = Harness::new(Then::Material, &[]);
+    let cell = h.cell();
+    // A runtime that has shut down: what it is handed is dropped unpolled.
+    let dead = std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        rt.handle().clone()
+    })
+    .join()
+    .expect("the runtime's thread");
+    let (_, _, done) = cell
+        .flights
+        .join_or_create("k", FlightKind::Command, |seed| {
+            let handle = dead.spawn(std::future::pending::<FlightOutcome>());
+            flight_future(handle, Arc::clone(&cell), "k".to_owned(), seed.id)
+        });
+    assert_eq!(cell.flights.len(), 1);
+    let err = tokio::time::timeout(NO_WAIT, done)
+        .await
+        .expect("a dropped task's flight ends")
+        .expect_err("a dropped task has no material");
+    assert!(
+        hcore::hmemoizer::find::<FlightCancelled>(&err).is_some(),
+        "{err:#}"
+    );
+    assert_eq!(cell.flights.len(), 0, "the dead flight's entry is gone");
 }

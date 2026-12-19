@@ -39,7 +39,7 @@ use crate::engine::Engine;
 use crate::engine::credential_claims::{PresentationClaims, check_consumer, check_uniform};
 use crate::engine::credential_flight::{
     Attached, FlightCancelled, FlightFuture, FlightKind, FlightOutcome, FlightPanicked,
-    InputsLapsed, Phase, RemoveOnExit, Seed, SourceTimedOut,
+    InputsLapsed, NestedSourceChanged, Phase, RemoveOnExit, Seed, SourceTimedOut,
 };
 use crate::engine::credential_presenter::{PresenterPluginMissing, PresenterRegistry};
 use crate::engine::credential_store::unix_secs;
@@ -236,6 +236,29 @@ fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
     redact_plugin_logs(&acquired.material);
     if let Some(consumer) = &chain.consumer {
         rs.add_scrub(consumer, acquired.material.secrets().map(str::to_owned));
+    }
+}
+
+/// Whom the material a refresh obtains is scrubbed for: what a first fetch
+/// does through `chain.consumer` (U20), for refresh mode, which has no walk
+/// to carry the consumer down. [`Engine::refresh_from`] applies it to every
+/// nested credential it refreshes, at any depth; its caller, to what it
+/// returns.
+#[derive(Clone, Copy)]
+pub(crate) enum RefreshScrub<'a> {
+    /// The consumer `chain` names, on its request.
+    Consumer(&'a RequestState, &'a Chain),
+    /// No consumer at hand: a command flight's helper refresh, which serves
+    /// the process. The plugins' log redaction only.
+    LogsOnly,
+}
+
+impl RefreshScrub<'_> {
+    fn scrub(self, acquired: &Acquired) {
+        match self {
+            Self::Consumer(rs, chain) => scrub_for_consumer(rs, chain, acquired),
+            Self::LogsOnly => redact_plugin_logs(&acquired.material),
+        }
     }
 }
 
@@ -656,16 +679,11 @@ impl std::error::Error for RunnerNotResolved {}
 /// targets' results, so nothing is pinned for the walk's length. Lives for
 /// one walk (or one refresh) and the acquire that follows it.
 #[derive(Default)]
-struct WalkRunners(std::sync::Mutex<Vec<Arc<hexecrunner::PreparedRunner>>>);
+struct WalkRunners(parking_lot::Mutex<Vec<Arc<hexecrunner::PreparedRunner>>>);
 
 impl WalkRunners {
     fn get(&self, addr: &Addr) -> Option<Arc<hexecrunner::PreparedRunner>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|p| p.addr() == addr)
-            .cloned()
+        self.0.lock().iter().find(|p| p.addr() == addr).cloned()
     }
 
     /// `addr`, resolved on `rs` the first time this walk names it.
@@ -679,10 +697,7 @@ impl WalkRunners {
             return Ok(p);
         }
         let prepared = Arc::new(engine.prepare_runner(Arc::clone(rs), addr).await?);
-        let mut held = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = self.0.lock();
         if let Some(p) = held.iter().find(|p| p.addr() == addr) {
             return Ok(Arc::clone(p));
         }
@@ -1198,25 +1213,28 @@ impl Engine {
     ) -> anyhow::Result<Acquired> {
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
-        // On the credential's own state: everything the walk resolves (a
-        // runner, a nested credential, a producer) is an edge from `addr`, so
-        // a dependency back to its consumer is a cycle error, not a wait.
-        let crs = rs.with_parent(addr.clone());
-        let def = Arc::new(def.clone());
+        // Built on the first miss, so a warm hit pays for neither. On the
+        // credential's own state: everything the walk resolves (a runner, a
+        // nested credential, a producer) is an edge from `addr`, so a
+        // dependency back to its consumer is a cycle error, not a wait.
+        let mut walk: Option<(Arc<RequestState>, Arc<CredentialDef>)> = None;
         let mut lapses = 0usize;
         loop {
-            // A: the cell, with nothing allocated and nothing held.
+            // A: the cell, with nothing allocated (the credential's state
+            // and the def's copy wait for a miss) and nothing held.
             if let Some(a) = cell.usable(SystemTime::now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
             }
+            let (crs, def) =
+                &*walk.get_or_insert_with(|| (rs.with_parent(addr.clone()), Arc::new(def.clone())));
             // B: this request's walk, once per `(addr, chain keys)`. No
             // context naming `addr` here: every error it returns names it
             // already, and a consumer's failure names the credential once.
-            let res = self.resolve_walk(&crs, addr, &def, chain).await?;
+            let res = self.resolve_walk(crs, addr, def, chain).await?;
             // C: the process's flight on the resolution key.
             match self
-                .run_resolution(&crs, &cell, addr, &res, Origin::Fetch)
+                .run_resolution(crs, &cell, addr, &res, Origin::Fetch)
                 .await
             {
                 Ok(acquired) => {
@@ -1224,8 +1242,9 @@ impl Engine {
                     cell.set(acquired.clone());
                     return Ok(acquired);
                 }
-                // A flight its last waiter cancelled, seen by a waiter whose
-                // own request was not (§10 A5): from phase A again.
+                // A cancelled flight (`FlightCancelled` says by what), seen
+                // by a waiter whose own request was not (§10 A5): from
+                // phase A again.
                 Err(e) if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some() => {}
                 // A nested credential lapsed before the source ran: its own
                 // A/B/C fetches it again, as the admission lapse rule does.
@@ -1560,10 +1579,12 @@ impl Engine {
                 )
             }
         };
-        Ok(self
-            .refresh_from(addr, &cell, &res, rs.ctoken())
-            .await?
-            .material)
+        let scrub = RefreshScrub::Consumer(rs, chain);
+        let fresh = self
+            .refresh_from(addr, &cell, &res, rs.ctoken(), scrub)
+            .await?;
+        scrub.scrub(&fresh);
+        Ok(fresh.material)
     }
 
     /// Run one sign-in command, in the environment its source runs in.
@@ -1694,13 +1715,28 @@ impl Engine {
                 });
                 continue;
             }
-            let skip = match self.probe_source(rs, addr, source, runners).await {
+            let skip = match self
+                .probe_source(rs, addr, source, runners)
+                .await
+                .map_err(|e| stop_reads_as_one(rs, e))
+            {
                 Ok(skip) => skip,
                 // A probe that did not answer said nothing about whether its
                 // source applies: the walk fails rather than fall through.
                 // A runner that closes a cycle is a broken graph, which the
-                // next source down would only hide.
-                Err(e) if e.is::<ProbeTimedOut>() || is_cycle(&e) => return Err(e),
+                // next source down would only hide. A stop (the request's,
+                // typed by `stop_reads_as_one` whatever the probe or the
+                // runner's build returned) is the request's end, not this
+                // source's answer: falling through would run the next
+                // source for a request that is gone, and publish its
+                // identity to the cell for every later one.
+                Err(e)
+                    if e.is::<ProbeTimedOut>()
+                        || is_cycle(&e)
+                        || hplugin::error::is_cancelled(&e) =>
+                {
+                    return Err(e);
+                }
                 // A probe that *errors* is a skip with the error as the reason:
                 // it answers "not applicable here" just as well as a clean miss,
                 // and turning it into a build failure would make an unrelated
@@ -2076,11 +2112,13 @@ impl Engine {
                 .await
                 .with_context(|| format!("{addr} source {} needs {}", source.label(), n.addr))?;
             if got.key != n.key {
-                anyhow::bail!(
-                    "credential {} came from another source while {addr} was being fetched; \
-                     run again",
-                    n.addr
-                );
+                return Err(NestedSourceChanged {
+                    credential: n.addr.clone(),
+                    consumer: addr.clone(),
+                    expected: n.key.clone(),
+                    got: got.key,
+                }
+                .into());
             }
             nested.push(got);
         }
@@ -2132,6 +2170,7 @@ impl Engine {
         let (id, owner, done) =
             cell.flights
                 .join_or_create(&res.key, FlightKind::Command, |seed| {
+                    let id = seed.id;
                     let flight = CommandFlight {
                         fe,
                         cell: Arc::clone(cell),
@@ -2143,15 +2182,7 @@ impl Engine {
                         seed,
                     };
                     let handle = tokio::spawn(flight.run());
-                    async move {
-                        handle.await.unwrap_or_else(|e| {
-                            Err(Arc::new(anyhow::Error::new(FlightPanicked {
-                                message: panic_message(e),
-                            })))
-                        })
-                    }
-                    .boxed()
-                    .shared()
+                    flight_future(handle, Arc::clone(cell), res.key.clone(), id)
                 });
         let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
         await_flight(token, attached, done).await
@@ -2174,6 +2205,7 @@ impl Engine {
         cell: &'a Arc<CredentialCell>,
         res: &'a Arc<Resolution>,
         token: &'a hcore::hasync::StdCancellationToken,
+        scrub: RefreshScrub<'a>,
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
         refreshable(addr, source)?;
@@ -2191,9 +2223,14 @@ impl Engine {
             }
             let mut nested = Vec::with_capacity(res.nested.len());
             for n in &res.nested {
-                let got = self.refresh_nested(n, token).await.with_context(|| {
-                    format!("{addr} source {} needs {}", source.label(), n.addr)
-                })?;
+                let got = self
+                    .refresh_nested(n, token, scrub)
+                    .await
+                    .with_context(|| {
+                        format!("{addr} source {} needs {}", source.label(), n.addr)
+                    })?;
+                // Before the source's command can quote it (U20).
+                scrub.scrub(&got);
                 nested.push(got);
             }
             self.sweep_credential_store_once();
@@ -2236,6 +2273,7 @@ impl Engine {
         self: &Arc<Self>,
         n: &NestedDecl,
         token: &hcore::hasync::StdCancellationToken,
+        scrub: RefreshScrub<'_>,
     ) -> anyhow::Result<Acquired> {
         let cell = self.credential_cache.cell(&n.addr.format(), n.under.keys());
         if let Some(a) = cell.usable_under(SystemTime::now(), &n.key) {
@@ -2265,7 +2303,7 @@ impl Engine {
             }
             .into());
         };
-        self.refresh_from(&n.addr, &cell, &res, token).await
+        self.refresh_from(&n.addr, &cell, &res, token, scrub).await
     }
 
     /// Resolve an address written in a credential declaration.
@@ -2713,7 +2751,13 @@ impl Engine {
             };
             let cell = self.credential_cache.cell(&rc.addr.format(), chain.keys());
             let fresh = self
-                .refresh_from(&rc.addr, &cell, &res, rs.ctoken())
+                .refresh_from(
+                    &rc.addr,
+                    &cell,
+                    &res,
+                    rs.ctoken(),
+                    RefreshScrub::Consumer(rs, &chain),
+                )
                 .await
                 .map_err(|e| stop_reads_as_one(rs, e))?;
             scrub_for_consumer(rs, &chain, &fresh);
@@ -3163,16 +3207,33 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
         // Refresh mode needs no request: a consumer's cancel ends the wait,
         // and a flight's socket ends it by dropping it.
         match &self.owner {
+            // The consumer's command reads what this returns: scrubbed from
+            // its failure, nested credentials refreshed with it included,
+            // as the first fetch scrubbed them (U20).
             HelperOwner::Consumer(rs) => {
                 engine
-                    .refresh_held(credential, source_index, chain, kept, rs.ctoken())
+                    .refresh_held(
+                        credential,
+                        source_index,
+                        chain,
+                        kept,
+                        rs.ctoken(),
+                        RefreshScrub::Consumer(rs, chain),
+                    )
                     .await
             }
             HelperOwner::Flight(answers) => {
                 let ask = answers.begin(credential.clone());
                 let never = hcore::hasync::StdCancellationToken::new();
                 let got = engine
-                    .refresh_held(credential, source_index, chain, kept, &never)
+                    .refresh_held(
+                        credential,
+                        source_index,
+                        chain,
+                        kept,
+                        &never,
+                        RefreshScrub::LogsOnly,
+                    )
                     .await;
                 ask.answer(&got);
                 got
@@ -3191,6 +3252,7 @@ impl Engine {
         chain: &Chain,
         kept: Option<Arc<Resolution>>,
         token: &hcore::hasync::StdCancellationToken,
+        scrub: RefreshScrub<'_>,
     ) -> anyhow::Result<Material> {
         let cell = self
             .credential_cache
@@ -3205,10 +3267,11 @@ impl Engine {
             }
             .into());
         };
-        Ok(self
-            .refresh_from(credential, &cell, &res, token)
-            .await?
-            .material)
+        let fresh = self
+            .refresh_from(credential, &cell, &res, token, scrub)
+            .await?;
+        scrub.scrub(&fresh);
+        Ok(fresh.material)
     }
 }
 
@@ -3764,6 +3827,12 @@ impl CommandFlight {
             }
         }
 
+        // Killed before it ran (its last waiter left before the task was
+        // first polled, or while it took the lock): no command, no publish.
+        // The waiters of a killed flight are gone or start again from A.
+        if self.seed.token.is_cancelled() {
+            return Err(FlightCancelled.into());
+        }
         self.seed.phase.set(Phase::Running);
         let acquired_at = SystemTime::now();
         let ctx = FlightSourceCtx {
@@ -3925,6 +3994,12 @@ impl Engine {
     /// the run hears the owner leave directly, from the task that waits on
     /// P's process, and kills it, whether or not the run ever yields.
     ///
+    /// Its material is keyed by the declaration naming P (`res.key`), not by
+    /// P's content: edit P and the cell and store keep the old material, and
+    /// the identity it carries, until it expires or `heph auth login --force`
+    /// forgets it. The accepted exemption an `exec` source's files have
+    /// (`docs/CREDENTIALS.md`); P's input hash is deliberately not in the key.
+    ///
     /// [`ExecuteFlags::stop`]: crate::engine::execute::ExecuteFlags::stop
     async fn join_producer_flight(
         self: &Arc<Self>,
@@ -3937,6 +4012,7 @@ impl Engine {
             &res.key,
             FlightKind::Producer,
             |seed| {
+                let id = seed.id;
                 let flight = enclose::enclose!((self => engine, crs, cell, addr, res) async move {
                     let _remove = RemoveOnExit {
                         cell: Arc::clone(&cell),
@@ -3985,15 +4061,7 @@ impl Engine {
                     }
                 });
                 let handle = tokio::spawn(flight);
-                async move {
-                    handle.await.unwrap_or_else(|e| {
-                        Err(Arc::new(anyhow::Error::new(FlightPanicked {
-                            message: panic_message(e),
-                        })))
-                    })
-                }
-                .boxed()
-                .shared()
+                flight_future(handle, Arc::clone(cell), res.key.clone(), id)
             },
         );
         let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
@@ -4064,11 +4132,36 @@ fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow:
     })
 }
 
-fn panic_message(e: tokio::task::JoinError) -> String {
-    if !e.is_panic() {
-        return "the flight's task was cancelled".to_owned();
+/// A flight task's handle, as the future every waiter of flight `id` on
+/// `key` awaits.
+///
+/// The task builds its [`RemoveOnExit`] when first polled. A task the
+/// runtime dropped before that (it was shutting down) never did, so its
+/// entry is removed here, by the first waiter that polls this, and every
+/// waiter gets [`FlightCancelled`]: from phase A again, onto a new flight.
+/// Not built in the `create` closure and moved into the task instead: that
+/// closure runs under the flight map's lock, and a spawn onto a runtime
+/// that is shutting down drops the task's future on the spot, so the
+/// guard's `remove` would take that lock again on the same thread.
+fn flight_future(
+    handle: tokio::task::JoinHandle<FlightOutcome>,
+    cell: Arc<CredentialCell>,
+    key: String,
+    id: u64,
+) -> FlightFuture {
+    async move {
+        handle.await.unwrap_or_else(|e| {
+            if e.is_panic() {
+                return Err(Arc::new(anyhow::Error::new(FlightPanicked {
+                    message: panic_payload_message(e.into_panic().as_ref()),
+                })));
+            }
+            cell.flights.remove(&key, id);
+            Err(Arc::new(anyhow::Error::new(FlightCancelled)))
+        })
     }
-    panic_payload_message(e.into_panic().as_ref())
+    .boxed()
+    .shared()
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
