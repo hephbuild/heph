@@ -2693,6 +2693,7 @@ impl ProviderInner {
                             &pkg_addrs.go_files,
                             &self.go_version,
                             &module_rel,
+                            pkg.module.as_ref(),
                             embed_golist,
                             &pkg_addrs.embed_files,
                             &embed_src_addrs,
@@ -2778,6 +2779,7 @@ impl ProviderInner {
                         import_path: &import_path,
                         factors: &factors,
                         go_version: &self.go_version,
+                        module: pkg.module.as_ref(),
                         transitive_libs: &transitive.libs,
                         facts_libs: &facts_libs,
                         src_addrs: &pkg_addrs.go_files,
@@ -2925,6 +2927,7 @@ impl ProviderInner {
                     &embed_src_addrs,
                     &self.go_version,
                     &module_rel,
+                    pkg.module.as_ref(),
                 );
                 Ok(GetResponse::new(spec))
             }
@@ -3005,6 +3008,7 @@ impl ProviderInner {
                     &embed_src_addrs,
                     &self.go_version,
                     &module_rel,
+                    pkg.module.as_ref(),
                 );
                 Ok(GetResponse::new(spec))
             }
@@ -3039,6 +3043,7 @@ impl ProviderInner {
                     &libs,
                     &self.go_version,
                     &module_rel,
+                    pkg.module.as_ref(),
                 );
                 Ok(GetResponse::new(spec))
             }
@@ -3076,6 +3081,7 @@ impl ProviderInner {
                     &libs,
                     &self.go_version,
                     &module_rel,
+                    pkg.module.as_ref(),
                 );
                 Ok(GetResponse::new(spec))
             }
@@ -7615,9 +7621,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         // Retaken when compile and link stopped carrying the `gosdk` dep (D8),
         // then when golist did, then when std:install took the toolchain as a
         // tool with `GOENV=off` (D3, D20), then when its prelude took `go`
-        // from `PATH`, then when it refused a `go` that is not one of `$TOOL_GO`.
+        // from `PATH`, then when it refused a `go` that is not one of `$TOOL_GO`,
+        // then when compiles took the module's `go` line (`module_go_version`).
         assert_eq!(
-            digest, "a5df00f276abeb29383e61158064f5e63080e9ae0b4d2e8a464740fc8f11dc5a",
+            digest, "7a798387e68c9adf104ea949c309c438a5146059e37eac2a5b764a0a9c1975bd",
             "the ordinary tree changed:\n{text}"
         );
 

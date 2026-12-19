@@ -3,6 +3,7 @@ use crate::plugingo::driver_compile::{CompileParams, build_compile_spec};
 use crate::plugingo::driver_link::{LinkMain, LinkParams, build_link_spec};
 use crate::plugingo::factors::Factors;
 use crate::plugingo::listed;
+use crate::plugingo::pkg_analysis::GoModule;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
@@ -57,6 +58,7 @@ fn compile_lib(
     embed_src_addrs: &[String],
     go_version: &str,
     go_module: &str,
+    module: Option<&GoModule>,
 ) -> TargetSpec {
     build_compile_spec(CompileParams {
         addr,
@@ -65,6 +67,7 @@ fn compile_lib(
         factors,
         go_version,
         go_module,
+        module,
         transitive_libs,
         src_addrs: &src_addrs,
         s_files: &[],
@@ -97,6 +100,7 @@ pub fn build_test_lib_spec(
     embed_src_addrs: &[String],
     go_version: &str,
     go_module: &str,
+    module: Option<&GoModule>,
 ) -> TargetSpec {
     let src: Vec<String> = src_addrs
         .iter()
@@ -116,6 +120,7 @@ pub fn build_test_lib_spec(
         embed_src_addrs,
         go_version,
         go_module,
+        module,
     )
 }
 
@@ -133,6 +138,7 @@ pub fn build_xtest_lib_spec(
     embed_src_addrs: &[String],
     go_version: &str,
     go_module: &str,
+    module: Option<&GoModule>,
 ) -> TargetSpec {
     compile_lib(
         addr,
@@ -147,6 +153,7 @@ pub fn build_xtest_lib_spec(
         embed_src_addrs,
         go_version,
         go_module,
+        module,
     )
 }
 
@@ -158,6 +165,7 @@ pub fn build_testmain_lib_spec(
     testmain_libs: &[(String, Addr)],
     go_version: &str,
     go_module: &str,
+    module: Option<&GoModule>,
 ) -> TargetSpec {
     compile_lib(
         addr,
@@ -172,6 +180,7 @@ pub fn build_testmain_lib_spec(
         &[],
         go_version,
         go_module,
+        module,
     )
 }
 
@@ -524,6 +533,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         assert_eq!(spec.driver, "go.compile");
     }
@@ -543,6 +553,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         let out = match spec.config.get("out").unwrap() {
             Value::Map(m) => m,
@@ -578,6 +589,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         assert_eq!(spec.driver, "go.compile");
         assert_eq!(
@@ -602,6 +614,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         let out = match spec.config.get("out").unwrap() {
             Value::Map(m) => m,
@@ -636,6 +649,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         assert_eq!(
             crate::plugingo::driver_compile::test_support::cfg_str(&spec, "p_flag"),
@@ -655,6 +669,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         let out = match spec.config.get("out").unwrap() {
             Value::Map(m) => m,
@@ -681,6 +696,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         assert_eq!(
             crate::plugingo::driver_compile::test_support::cfg_str(&spec, "p_flag"),
@@ -873,6 +889,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         assert_eq!(spec.driver, "go.compile");
         assert_eq!(
@@ -1078,6 +1095,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         assert!(
             spec.labels.contains(&"go-build".to_string()),
@@ -1100,6 +1118,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         assert!(
             spec.labels.contains(&"go-build".to_string()),
@@ -1117,6 +1136,7 @@ mod tests {
             &[],
             V,
             "",
+            None,
         );
         assert!(
             spec.labels.contains(&"go-build".to_string()),
