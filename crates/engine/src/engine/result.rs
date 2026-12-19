@@ -7364,6 +7364,37 @@ impl Engine {
         Ok(hashouts.join(","))
     }
 
+    /// What `input`'s key record holds of its dep as this request resolves it:
+    /// its [`keyed_entries`](crate::engine::meta::keyed_entries), sorted as
+    /// the record writes them. Cloned: only the fixpoint check, a cold path,
+    /// reads it.
+    async fn keyed_input_entries(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        input: &Input,
+    ) -> anyhow::Result<Vec<ArtifactMeta>> {
+        let res = self
+            .result_addr(
+                rs,
+                &input.r#ref.r#ref,
+                OutputMatcher::None,
+                &ResultOptions::default(),
+            )
+            .await?;
+        let mut keyed: Vec<ArtifactMeta> =
+            crate::engine::meta::keyed_entries(input, &res.artifacts_meta)?
+                .cloned()
+                .collect();
+        keyed.sort_unstable_by(|a, b| {
+            (a.hashout.as_str(), a.group.as_str(), a.kind).cmp(&(
+                b.hashout.as_str(),
+                b.group.as_str(),
+                b.kind,
+            ))
+        });
+        Ok(keyed)
+    }
+
     /// The files of an `@heph/fs` input as this request sees them: each one's
     /// root-relative path and the hashout bound to it.
     ///
@@ -7446,40 +7477,51 @@ impl Engine {
             .expanded_inputs_for(fresh.clone(), addr)
             .await
             .with_context(|| format!("re-listing the inputs of {addr} for its fixpoint"))?;
-        // `hashin` folds the hashed inputs of the request it ran on, so the
-        // recompute must have expanded the same ones — as a multiset, since a
-        // duplicated input folds its hashout twice.
-        let hashed_addrs = |inputs: &[Input]| {
-            let mut addrs: Vec<String> = inputs
+        // `hashin` folds one record per hashed input of the request it ran on,
+        // so the recompute must have expanded the same ones. Both expanded the
+        // same def (its hash is equal above), so they pair index by index; each
+        // pair must agree on the whole ref (selection and filters) and mode,
+        // which the record binds.
+        fn hashed(inputs: &[Input]) -> Vec<&Input> {
+            inputs.iter().filter(|i| i.hashed).collect()
+        }
+        let (ran_inputs, fresh_hashed) = (hashed(&inputs), hashed(&fresh_inputs));
+        if ran_inputs.len() != fresh_hashed.len()
+            || ran_inputs
                 .iter()
-                .filter(|i| i.hashed)
-                .map(|i| i.r#ref.r#ref.format())
-                .collect();
-            addrs.sort_unstable();
-            addrs
-        };
-        if hashed_addrs(&inputs[..]) != hashed_addrs(&fresh_inputs[..]) {
+                .zip(&fresh_hashed)
+                .any(|(a, b)| a.r#ref != b.r#ref || a.mode != b.mode)
+        {
             return Ok(Some(FixpointRefusal::target(K::InputSetChanged)));
         }
 
-        for input in inputs.iter().filter(|i| i.hashed) {
+        for input in &ran_inputs {
             let input_addr = &input.r#ref.r#ref;
-            let before_hashout = Arc::clone(&self)
-                .input_hashout(rs.clone(), input_addr)
+            let before_keyed = Arc::clone(&self)
+                .keyed_input_entries(rs.clone(), input)
                 .await
                 .with_context(|| format!("reading the hash {input_addr} had when {addr} ran"))?;
-            let after_hashout = Arc::clone(&self)
-                .input_hashout(fresh.clone(), input_addr)
+            let after_keyed = Arc::clone(&self)
+                .keyed_input_entries(fresh.clone(), input)
                 .await
                 .with_context(|| {
                     format!("re-reading the hash of {input_addr} for the fixpoint of {addr}")
                 })?;
             if !hbuiltins::pluginfs::is_fs_addr(input_addr) {
-                if before_hashout != after_hashout {
+                if before_keyed != after_keyed {
                     return Ok(Some(FixpointRefusal::input(K::Changed, input_addr)));
                 }
                 continue;
             }
+            // An `@heph/fs` input is compared path by path below, so only its
+            // keyed hashouts are set against its files.
+            let joined_hashouts = |keyed: &[ArtifactMeta]| {
+                let mut hashouts: Vec<&str> = keyed.iter().map(|m| m.hashout.as_str()).collect();
+                hashouts.sort_unstable();
+                hashouts.join(",")
+            };
+            let before_hashout = joined_hashouts(&before_keyed);
+            let after_hashout = joined_hashouts(&after_keyed);
             let before = Arc::clone(&self)
                 .fs_input_entries(rs.clone(), input_addr)
                 .await
