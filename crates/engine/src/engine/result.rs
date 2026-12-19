@@ -2566,6 +2566,12 @@ fn culprit_location(
     {
         return c.at.clone();
     }
+    // An input selecting a group its dep does not declare: at that option.
+    if let Some(u) = hcore::hmemoizer::find::<crate::engine::expand::UndeclaredOutputGroup>(e)
+        && &u.consumer == culprit
+    {
+        return u.at.clone();
+    }
     let no_driver = downcast_chain_ref::<hplugin::error::DriverNotFound>(e).is_some();
     if stage != hcore::diagnostic::Stage::Parse && !no_driver {
         return None;

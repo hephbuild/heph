@@ -71,11 +71,10 @@ impl Engine {
 /// for a tool, checked to be one file each.
 fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<LinkedTargetDefInput> {
     let output_names = if let Some(ref output_name) = input.r#ref.output {
-        if !input_def
-            .outputs
-            .iter()
-            .any(|output| &output.group == output_name)
-        {
+        // Expansion already refused this for every input kind
+        // (`UndeclaredOutputGroup`, K3); kept as a backstop on the same
+        // predicate.
+        if !crate::engine::expand::declares_group(input_def, output_name) {
             anyhow::bail!(
                 "Output '{output_name}' not found in target '{}'",
                 input.r#ref.r#ref
