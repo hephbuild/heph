@@ -326,4 +326,26 @@ func TestMirroredSourceIsPinned(t *testing.T) {
 			t.Errorf("golangci-lint's %s changed (sha256 %s): review heph-govet's mirror of it, then update the pin", file, got)
 		}
 	}
+
+	// D59: gosec_imports.go's go:linkname of gosec's version pattern, and
+	// the name lookup it makes deterministic. A bump that touches either
+	// fails here until a human re-reviews the hook.
+	out, err = exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/securego/gosec/v2").Output()
+	if err != nil {
+		t.Fatalf("locate gosec's source: %v", err)
+	}
+	dir = strings.TrimSpace(string(out))
+	for file, want := range map[string]string{
+		"import_tracker.go": "6fb8a058c73a507c44c86bec82a170688095c5d8bf669781432f14223e028b4e", // versioningPackagePattern, importName
+		"helpers.go":        "e9dabdaf662a99b0a1529237948dfcf85f957a47bbca30a3757ee3f37f6d1192", // GetImportPath
+	} {
+		data, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != want {
+			t.Errorf("gosec's %s changed (sha256 %s): re-review gosec_imports.go's hook (D59), then update the pin", file, got)
+		}
+	}
 }
