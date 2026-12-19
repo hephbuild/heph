@@ -3153,12 +3153,15 @@ impl Engine {
         let permit = match class {
             PermitClass::Exempt => None,
             PermitClass::TopLevel => {
-                // A join adds no command run: no permit.
-                if let Some((id, done)) = cell.flights.join(&res.key, FlightKind::Command) {
-                    let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, false);
-                    return await_flight(token, attached, done, bound, addr).await;
+                match join_or_permit(cell, &res.key, self.refresh_permits(), token, bound, addr)
+                    .await?
+                {
+                    JoinOrPermit::Joined(id, done) => {
+                        let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, false);
+                        return await_flight(token, attached, done, bound, addr).await;
+                    }
+                    JoinOrPermit::Permit(p) => Some(p),
                 }
-                Some(refresh_permit(self.refresh_permits(), token, bound, addr).await?)
             }
         };
         let fe = FlightEngine::of(self);
@@ -4350,25 +4353,26 @@ impl Engine {
 
     /// The permits this engine's top-level refreshes take
     /// ([`PermitClass::TopLevel`]): the process's, unless a test set its own.
-    pub(crate) fn refresh_permits(&self) -> &'static tokio::sync::Semaphore {
+    pub(crate) fn refresh_permits(&self) -> Arc<tokio::sync::Semaphore> {
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(p) = self.refresh_permits.get() {
-            return p;
+        if let Some(p) = &*self.refresh_permits.lock() {
+            return Arc::clone(p);
         }
         crate::engine::live_credential::refresh_cli()
     }
 
     /// Test-only: give this engine `n` permits of its own in place of the
     /// process's [`REFRESH_CLI_MAX`], and return them, so a test holds
-    /// every one and reads how many are free. The semaphore is leaked (a
-    /// flight's permit borrows it for `'static`); a second call on the same
-    /// engine keeps and returns the first.
+    /// every one and reads how many are free. A second call replaces them
+    /// for every permit taken after it; a permit taken before goes back to
+    /// the semaphore it came from.
     ///
     /// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_refresh_permits_for_test(&self, n: usize) -> &'static tokio::sync::Semaphore {
-        self.refresh_permits
-            .get_or_init(|| Box::leak(Box::new(tokio::sync::Semaphore::new(n))))
+    pub fn set_refresh_permits_for_test(&self, n: usize) -> Arc<tokio::sync::Semaphore> {
+        let permits = Arc::new(tokio::sync::Semaphore::new(n));
+        *self.refresh_permits.lock() = Some(Arc::clone(&permits));
+        permits
     }
 
     /// Test-only: the furthest phase of `addr`'s flights, if any is in the air.
@@ -6202,7 +6206,7 @@ struct CommandFlight {
     /// back before a wait on another process's lock and never taken again
     /// (D-W11, A6). Taking one while holding the lock would make a permit
     /// holder wait on a permit.
-    permit: parking_lot::Mutex<Option<tokio::sync::SemaphorePermit<'static>>>,
+    permit: parking_lot::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     /// What its re-check under the lock may answer with: any usable
     /// material for a fetch, only material fresher than what it replaces
     /// for a top-level refresh.
@@ -6526,6 +6530,52 @@ async fn await_flight(
     }
 }
 
+/// What a top-level waiter has before it creates a command flight.
+enum JoinOrPermit {
+    /// The flight on its key, joined: a join adds no run and takes no
+    /// permit.
+    Joined(u64, crate::engine::credential_flight::FlightFuture),
+    /// A permit, to move into the flight it creates (D-W10).
+    Permit(tokio::sync::OwnedSemaphorePermit),
+}
+
+/// A top-level waiter's way to a command flight on `key` (D-W10): join the
+/// one in the air, else wait for a permit, holding nothing. A flight
+/// created on `key` while it waits (by an exempt waiter, or one that got a
+/// permit first) is joined, and the permit wait dropped (cq r5 3), rather
+/// than waited past for as long as other credentials' commands run.
+///
+/// Cannot deadlock: the waiter holds nothing while it waits, and the
+/// creation wake-up only ends the wait early; a permit's wait is
+/// [`refresh_permit`]'s. A wake-up for another key's flight re-checks this
+/// key and waits again: at most one loop per flight created in the cell.
+async fn join_or_permit(
+    cell: &CredentialCell,
+    key: &str,
+    permits: Arc<tokio::sync::Semaphore>,
+    token: &hcore::hasync::StdCancellationToken,
+    bound: WaitBound,
+    addr: &Addr,
+) -> anyhow::Result<JoinOrPermit> {
+    loop {
+        // Registered before the check, so a flight created between the
+        // check and the wait still wakes this one.
+        let created = cell.flights.created();
+        tokio::pin!(created);
+        created.as_mut().enable();
+        if let Some((id, done)) = cell.flights.join(key, FlightKind::Command) {
+            return Ok(JoinOrPermit::Joined(id, done));
+        }
+        tokio::select! {
+            biased;
+            permit = refresh_permit(Arc::clone(&permits), token, bound, addr) => {
+                return permit.map(JoinOrPermit::Permit);
+            }
+            () = &mut created => {}
+        }
+    }
+}
+
 /// A [`REFRESH_CLI_MAX`](crate::engine::live_credential::REFRESH_CLI_MAX)
 /// permit for a top-level waiter about to create a command flight
 /// ([`PermitClass`]), waited for while it holds nothing: no flight, no lock.
@@ -6533,11 +6583,11 @@ async fn await_flight(
 /// D-W11), so this wait ends. Until `token` is cancelled, or for the cache
 /// client `bound`'s deadline, which covers its whole wait (D-W5).
 async fn refresh_permit(
-    permits: &'static tokio::sync::Semaphore,
+    permits: Arc<tokio::sync::Semaphore>,
     token: &hcore::hasync::StdCancellationToken,
     bound: WaitBound,
     addr: &Addr,
-) -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
+) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
     let started = tokio::time::Instant::now();
     let deadline = async {
         match bound {
@@ -6550,7 +6600,7 @@ async fn refresh_permit(
         () = hcore::hasync::Cancellable::cancelled(token) => {
             Err(hplugin::error::CancelledError.into())
         }
-        permit = permits.acquire() => {
+        permit = permits.acquire_owned() => {
             permit.with_context(|| format!("credential {addr}: the refresh permits closed"))
         }
         () = deadline => Err(CredentialLockBusy {
@@ -6830,9 +6880,11 @@ fn rerun_of(refreshed: anyhow::Result<Acquired>) -> anyhow::Result<Rerun> {
 
 /// A test's stand-in for a refresh's command flight: `fake` runs in a
 /// command flight on `key` in `cell`'s flight map, joined or created as
-/// [`Engine::rerun_without_engine`]'s is, under a permit of `permits` (the
-/// process's when `None`) taken inside the flight. The flight's token drops
-/// `fake` when its last waiter leaves by cancel (R-I1).
+/// [`Engine::rerun_without_engine`]'s is, as a top-level waiter: it joins
+/// the flight in the air with no permit, else takes a permit of `permits`
+/// (the process's when `None`) before it creates the flight and moves it
+/// in (D-W10's order, [`join_or_permit`]). The flight's token drops `fake`
+/// when its last waiter leaves by cancel (R-I1).
 #[cfg(test)]
 pub(crate) async fn fake_flight(
     cell: &Arc<CredentialCell>,
@@ -6842,7 +6894,13 @@ pub(crate) async fn fake_flight(
     permits: Option<Arc<tokio::sync::Semaphore>>,
     fake: crate::engine::live_credential::FakeRun,
 ) -> anyhow::Result<Rerun> {
-    let (id, owner, done) = cell
+    let token = hcore::hasync::StdCancellationToken::new();
+    let permits = permits.unwrap_or_else(crate::engine::live_credential::refresh_cli);
+    let (id, owner, done) = match join_or_permit(cell, key, permits, &token, WaitBound::None, addr)
+        .await?
+    {
+        JoinOrPermit::Joined(id, done) => (id, false, done),
+        JoinOrPermit::Permit(permit) => cell
         .flights
         .join_or_create(key, FlightKind::Command, |seed| {
             let id = seed.id;
@@ -6853,10 +6911,8 @@ pub(crate) async fn fake_flight(
                     key: own_key.clone(),
                     id: seed.id,
                 };
-                let _permit: Box<dyn Send> = match permits {
-                    Some(p) => Box::new(p.acquire_owned().await),
-                    None => Box::new(crate::engine::live_credential::refresh_cli().acquire().await),
-                };
+                // Held until the fake ends, as a command flight's.
+                let _permit = permit;
                 let fake = async {
                     // As a refresh's command flight does before its source.
                     if let Some(e) = cell
@@ -6891,9 +6947,9 @@ pub(crate) async fn fake_flight(
                 out
             });
             flight_future(tokio::spawn(run), Arc::clone(cell), key.to_owned(), id)
-        });
+        }),
+    };
     let attached = Attached::new(Arc::clone(cell), key.to_owned(), id, owner);
-    let token = hcore::hasync::StdCancellationToken::new();
     rerun_of(await_flight(&token, attached, done, WaitBound::None, addr).await)
 }
 

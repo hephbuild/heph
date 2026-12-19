@@ -52,7 +52,8 @@ use std::time::SystemTime;
 pub const REFRESH_CLI_MAX: usize = 4;
 
 /// The permits of [`REFRESH_CLI_MAX`]. Never closed.
-static REFRESH_CLI: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REFRESH_CLI_MAX);
+static REFRESH_CLI: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(REFRESH_CLI_MAX)));
 
 /// The process's permits of [`REFRESH_CLI_MAX`], one for each command
 /// flight a top-level refresh is about to create
@@ -66,8 +67,8 @@ static REFRESH_CLI: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(R
 /// holder's wait is bounded without one. Never closed.
 ///
 /// [`PermitClass::TopLevel`]: crate::engine::credential::PermitClass::TopLevel
-pub(crate) fn refresh_cli() -> &'static tokio::sync::Semaphore {
-    &REFRESH_CLI
+pub(crate) fn refresh_cli() -> Arc<tokio::sync::Semaphore> {
+    Arc::clone(&REFRESH_CLI)
 }
 
 /// Material the cache client signs with, and when it lapses.

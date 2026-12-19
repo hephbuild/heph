@@ -417,7 +417,7 @@ pub struct Engine {
     ///
     /// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) refresh_permits: std::sync::OnceLock<&'static tokio::sync::Semaphore>,
+    pub(crate) refresh_permits: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Test-only: how many credential walks (phase B) ran.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) credential_walks: std::sync::atomic::AtomicUsize,
@@ -1179,7 +1179,7 @@ impl Engine {
                     .unwrap_or(u64::MAX),
             ),
             #[cfg(any(test, feature = "test-support"))]
-            refresh_permits: std::sync::OnceLock::new(),
+            refresh_permits: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             credential_walks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

@@ -1878,4 +1878,62 @@ mod r5_f4a {
         assert!(remembered_failure(&err, &h.addr), "{err:#}");
         assert_eq!(h.runs(), 1, "the fetch's flight ran no second command");
     }
+
+    /// cq 3: with no permit free, a top-level refresh queued for one wakes
+    /// when an exempt first fetch creates the flight on its key, joins it,
+    /// and gets its material with no permit. On a paused clock: each sleep
+    /// lets everything run until it waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_queued_for_a_permit_joins_a_flight_created_on_its_key() {
+        let h = Harness::new(Then::Material, &[]);
+        // None free, ever: the refresh gets material only by joining.
+        h.engine.set_refresh_permits_for_test(0);
+        let rs = h.engine.new_state();
+        let res = Arc::new(
+            h.engine
+                .walk_and_resolve(&rs, &h.addr, &h.def, &Chain::for_consumer(&h.consumer))
+                .await
+                .expect("the walk resolves the source"),
+        );
+        let (engine, addr, cell) = (Arc::clone(&h.engine), h.addr.clone(), h.cell());
+        let top = tokio::spawn(async move {
+            engine
+                .refresh_from(
+                    &addr,
+                    &cell,
+                    &res,
+                    &hcore::hasync::StdCancellationToken::new(),
+                    RefreshScrub::LogsOnly,
+                    PermitClass::TopLevel,
+                    WaitBound::None,
+                    StoreHit::Usable,
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(h.engine.credential_flights_for_test(), 0, "no flight yet");
+        let first = h.fetch();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            h.engine.credential_waiters_for_test(&h.addr),
+            2,
+            "the queued refresh joined the first fetch's flight"
+        );
+        h.open();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(60), top)
+            .await
+            .expect("the refresh ends")
+            .expect("the refresh's task")
+            .expect("the refresh gets the flight's material");
+        assert_eq!(
+            got.material.fields.get("token").map(String::as_str),
+            Some("v")
+        );
+        first
+            .await
+            .expect("the first fetch's task")
+            .expect("the first fetch gets material");
+        assert_eq!(h.runs(), 1, "one command for both");
+        assert_eq!(h.engine.credential_flights_for_test(), 0);
+    }
 }
