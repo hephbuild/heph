@@ -3274,6 +3274,69 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
+/// The credentials a producer's dependency closure uses: those of a dep's
+/// dep, of a tool, each once however many targets use it, sorted by address
+/// whatever order the producer declares its deps in.
+#[tokio::test]
+async fn a_producers_closure_reaches_deps_of_deps_and_tools_once_each() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let cred = |name: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_CLOSURE_{upper}"])],
+       present = {{"env": {{"{upper}": "${{heph_e2e_closure_{name}}}"}}}})
+"#,
+            upper = name.to_ascii_uppercase(),
+        )
+    };
+    let mut build: String = ["z", "y", "x", "w"].iter().map(|n| cred(n)).collect();
+    build.push_str(
+        r#"
+target(name = "leaf", driver = "bash", cache = False, credentials = [":x"],
+       out = "leaf.txt", run = ["true > leaf.txt"])
+target(name = "mid", driver = "bash", cache = False, deps = [":leaf"],
+       out = "mid.txt", run = ["true > mid.txt"])
+target(name = "tool", driver = "bash", cache = False, credentials = [":y"],
+       out = "tool.sh", run = ["true > tool.sh"])
+target(name = "also_z", driver = "bash", cache = False, credentials = [":z"],
+       out = "z.txt", run = ["true > z.txt"])
+target(name = "deep", driver = "bash", cache = False, credentials = [":z"],
+       deps = [":mid", ":also_z"], tools = [":tool"],
+       out = "o.txt", run = ["true > o.txt"])
+target(name = "ab", driver = "bash", cache = False, deps = [":also_z", ":mid"],
+       out = "o.txt", run = ["true > o.txt"])
+target(name = "ba", driver = "bash", cache = False, deps = [":mid", ":also_z"],
+       out = "o.txt", run = ["true > o.txt"])
+"#,
+    );
+    ws.write_build_file("auth", &build);
+    let closure = |producer: &'static str| {
+        let engine = Arc::clone(&ws.engine);
+        async move {
+            let found = engine
+                .producer_closure_credentials(
+                    &engine.new_state(),
+                    &heph::htaddr::parse_addr(producer)?,
+                )
+                .await?;
+            anyhow::Ok(found.iter().map(|a| a.format()).collect::<Vec<_>>())
+        }
+    };
+    assert_eq!(
+        closure("//auth:deep").await?,
+        ["//auth:x", "//auth:y", "//auth:z"],
+        "a dep's dep's (x), a tool's (y), and z once though two targets use it; \
+         w, which nothing uses, not at all"
+    );
+    assert_eq!(closure("//auth:ab").await?, ["//auth:x", "//auth:z"]);
+    assert_eq!(
+        closure("//auth:ba").await?,
+        closure("//auth:ab").await?,
+        "independent of the order the deps are declared in"
+    );
+    Ok(())
+}
+
 /// An uncached dep with inputs of its own does not key its producer's
 /// credential on its output: that need not be a function of its inputs, and
 /// keying on it would mint again in every process. Its definition and inputs

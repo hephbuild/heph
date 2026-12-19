@@ -1619,7 +1619,7 @@ hashed input, so such a producer keeps its key):
   expires;
 - an uncached input with hashed inputs of its own does not key on its
   output: it keys on its driver and def hash, and its own inputs are walked
-  the same way. Editing it, or a file it reads, mints again; what its run
+  the same way. Editing it, or a file it declares, mints again; what its run
   happens to print does not, so a dep that writes a nonce or a timestamp
   does not mint again in every process.
 

@@ -271,6 +271,59 @@ fn golden_key_for_a_producer_whose_closure_uses_credentials() {
 // Captured when a producer's closure credentials joined its key.
 const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "ad9ba7f9dbfac655";
 
+/// A producer with hashed inputs folds `producer-inputs:<digest>` of what
+/// they hold last, after its closure's credentials. It moved once, on
+/// purpose, from [`GOLDEN_PRODUCER_WITH_CREDENTIAL`]'s shape, when the
+/// inputs joined the key; a producer with no hashed input keeps that shape.
+/// The parts are fixed values here; what resolves them is tested end to end
+/// (`crates/e2e/tests/credential.rs`, `editing_a_producers_source_file_…`).
+#[test]
+fn golden_key_for_a_producer_with_hashed_inputs() {
+    let config = producer_config_key(config_of(&s("//auth:minted")), "bash", &[0xde, 0xad]);
+    let cred = hmodel::htaddr::parse_addr("//auth:g").expect("addr");
+    let inputs: BTreeMap<String, ProducerInputKey> = [
+        (
+            "//auth:_file_cluster.txt".to_string(),
+            ProducerInputKey::Hashouts(vec!["0011223344556677".to_string()]),
+        ),
+        (
+            "//auth:nonce".to_string(),
+            ProducerInputKey::Def {
+                driver: "bash".to_string(),
+                hash: vec![0xca, 0xfe],
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        producer_inputs_part(&BTreeMap::new()),
+        None,
+        "a producer with no hashed input keys without the part"
+    );
+    let part = producer_inputs_part(&inputs).expect("hashed inputs give a part");
+    assert_eq!(part, GOLDEN_PRODUCER_INPUTS_PART, "the inputs digest moved");
+    let credential = super::producer_credential_parent(&cred, "0123456789abcdef");
+    let key = crate::engine::credential_store::resolution_key(
+        "//auth:cred",
+        &config,
+        &[credential.clone(), part],
+    );
+    assert_eq!(
+        key, GOLDEN_PRODUCER_WITH_INPUTS,
+        "a producer's resolution key moved"
+    );
+    assert_ne!(
+        key,
+        crate::engine::credential_store::resolution_key("//auth:cred", &config, &[credential]),
+        "the inputs are keyed"
+    );
+}
+
+// Captured when a producer's hashed inputs joined its key.
+const GOLDEN_PRODUCER_INPUTS_PART: &str = "producer-inputs:db407161e1693fef";
+const GOLDEN_PRODUCER_WITH_INPUTS: &str = "5a6802f854983782";
+
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
 /// bytes, and so does every kind of literal presentation. The vendor
 /// plugins' presets are pinned beside them, in
