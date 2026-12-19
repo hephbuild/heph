@@ -7112,6 +7112,12 @@ fn rerun_of(refreshed: anyhow::Result<Acquired>) -> anyhow::Result<Rerun> {
 /// (the process's when `None`) before it creates the flight and moves it
 /// in (D-W10's order, [`join_or_permit`]). The flight's token drops `fake`
 /// when its last waiter leaves by cancel (R-I1).
+///
+/// Its body is [`CommandFlight::body`]'s where a refresh's sharing rests on
+/// it: it answers from the cell under `want` before `fake` runs, and
+/// publishes what `fake` brings before it leaves the map. Without them a
+/// refresh that missed a finished flight, which the real flight answers
+/// from the cell, ran `fake` a second time.
 #[cfg(test)]
 pub(crate) async fn fake_flight(
     cell: &Arc<CredentialCell>,
@@ -7119,6 +7125,7 @@ pub(crate) async fn fake_flight(
     addr: &Addr,
     store: &Arc<CredentialStore>,
     permits: Option<Arc<tokio::sync::Semaphore>>,
+    want: StoreHit,
     fake: crate::engine::live_credential::FakeRun,
 ) -> anyhow::Result<Rerun> {
     let token = hcore::hasync::StdCancellationToken::new();
@@ -7141,6 +7148,12 @@ pub(crate) async fn fake_flight(
                 // Held until the fake ends, as a command flight's.
                 let _permit = permit;
                 let fake = async {
+                    // As a refresh's command flight re-checks the cell
+                    // before its source: a flight that finished just before
+                    // this one was created published its material there.
+                    if let Some(a) = cell.answer_under(SystemTime::now(), &own_key, want) {
+                        return Ok(a);
+                    }
                     // As a refresh's command flight does before its source.
                     if let Some(e) = cell
                         .remembered_source_failure_under(&addr, own_key.clone(), Arc::clone(&store))
@@ -7149,7 +7162,12 @@ pub(crate) async fn fake_flight(
                         return Err(e);
                     }
                     match fake().await {
-                        Ok(Rerun::Acquired(a)) => Ok(a),
+                        // Published before the flight leaves the map, as
+                        // a refresh's command flight does (D-W12).
+                        Ok(Rerun::Acquired(a)) => {
+                            cell.publish(a.clone());
+                            Ok(a)
+                        }
                         Ok(Rerun::Cannot(why)) => Err(RefreshCannot {
                             credential: addr.clone(),
                             why,
