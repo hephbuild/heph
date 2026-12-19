@@ -2987,7 +2987,40 @@ target(name = "c", driver = "auth.credential",
     .await
     .context("the consumer hung on its credential's runner, which depends on it")?;
     let err = expect_err(res, "a runner that depends on its consumer must fail");
-    let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(&err)
+    // A requested target's cycle is recorded as its own failure (D8), so the
+    // run's error is that record: neither a probe timeout nor a skip.
+    for (what, found) in [
+        (
+            "ProbeTimedOut",
+            hcore::hmemoizer::find::<heph::engine::credential::ProbeTimedOut>(&err).is_some(),
+        ),
+        (
+            "NoApplicableSourceError",
+            hcore::hmemoizer::find::<heph::engine::credential::NoApplicableSourceError>(&err)
+                .is_some(),
+        ),
+    ] {
+        assert!(!found, "a cycle, not a {what}: {err:#}");
+    }
+    let failures = rs.take_failures();
+    let [f] = failures.as_slice() else {
+        panic!("one record, got {failures:#?}");
+    };
+    assert_eq!(f.culprit().to_string(), "//app:u");
+
+    // The walk itself, typed: on a request where the consumer already
+    // reached the credential (`//app:u → //auth:c`), resolving the source's
+    // runner closes the cycle and the walk fails with it rather than skip.
+    let c = heph::htaddr::parse_addr("//auth:c")?;
+    let rs = ws.engine.new_state();
+    let urs = rs.with_parent(u.clone());
+    let spec = Arc::clone(&ws.engine).get_spec(urs.clone(), &c).await?;
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    let walk = tokio::time::timeout(NESTED_DEADLINE, ws.engine.walk_chain(&urs, &c, &def))
+        .await
+        .context("the walk hung on a runner that depends on the consumer")?;
+    let err = expect_err(walk, "a walk whose runner closes a cycle must fail");
+    let cycle = hcore::hmemoizer::find::<hplugin::error::CycleError>(&err)
         .unwrap_or_else(|| panic!("a CycleError, got: {err:#}"));
     let path: Vec<String> = cycle.path.iter().map(heph::htaddr::Addr::format).collect();
     for hop in ["//app:u", "//auth:c", "//r:r"] {
