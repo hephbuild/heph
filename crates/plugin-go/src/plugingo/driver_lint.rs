@@ -167,9 +167,16 @@ struct GoLintSpec {
     /// Target GOARCH.
     #[spec(required)]
     goarch: String,
-    /// Go release whose semantics drive the analysis (cfg `GoVersion`).
+    /// Go toolchain selector of the variant. Keys the target; not what the
+    /// analysis reads (that is `module_go_version`).
     #[spec(required)]
     go_version: String,
+    /// The package's module `go` line, as on `go.compile`: absent with no
+    /// module, empty with no `go` line. Its language form
+    /// is the cfg `GoVersion` analyzers gate on (`printf`'s `%d` of a pointer
+    /// reports only for files at go1.27 or later).
+    #[spec(ty = hcore::htvalue::signature::ParamType::String)]
+    module_go_version: Option<String>,
     /// Variant build tags (affect which files are analyzed).
     build_tags: Vec<String>,
     /// Variant `GOEXPERIMENT` values (sorted).
@@ -199,6 +206,9 @@ struct GoLintDef {
     goos: String,
     goarch: String,
     go_version: String,
+    /// The cfg `GoVersion` (`go1.21`), from the module's `go` line; `None`
+    /// with no module, where heph-govet keeps go/types' own default.
+    lang: Option<String>,
     build_tags: Vec<String>,
     goexperiment: Vec<String>,
     import_paths: Vec<String>,
@@ -214,7 +224,9 @@ struct GoLintDef {
 /// Bump to invalidate every cached `go_lint` result whenever the cfg shape or
 /// the analyzer set baked into `heph-govet` changes in a way the binary's own
 /// input hash does not already capture.
-const GO_LINT_FORMAT_VERSION: u32 = 1;
+/// v2: the cfg `GoVersion` is the module's language, no longer the toolchain
+/// selector's.
+const GO_LINT_FORMAT_VERSION: u32 = 2;
 
 impl Hash for GoLintDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -223,6 +235,7 @@ impl Hash for GoLintDef {
         self.goos.hash(state);
         self.goarch.hash(state);
         self.go_version.hash(state);
+        self.lang.hash(state);
         self.build_tags.hash(state);
         self.goexperiment.hash(state);
         // Order-invariant, exactly as `go_compile` does: the closure walk dedups
@@ -239,6 +252,13 @@ impl Hash for GoLintDef {
         // the analyzer set changes the govet binary's bytes → its input hash →
         // this target's hash.
     }
+}
+
+/// The cfg's `GoVersion`: the module's language, as cmd/go's vet writes it
+/// (D3). Empty with no module: heph-govet then keeps its go/types default.
+/// Never the toolchain's version: lint stages no toolchain to read it from.
+fn unitchecker_go_version(def: &GoLintDef) -> String {
+    def.lang.clone().unwrap_or_default()
 }
 
 /// cfg.json schema understood by `golang.org/x/tools/go/analysis/unitchecker`.
@@ -312,6 +332,7 @@ impl ManagedDriver for GoLintDriver {
             goos: spec.goos,
             goarch: spec.goarch,
             go_version: spec.go_version,
+            lang: crate::plugingo::driver_compile::lang_flag(spec.module_go_version.as_deref())?,
             build_tags: spec.build_tags,
             goexperiment: spec.goexperiment,
             import_paths: spec.import_paths,
@@ -422,7 +443,7 @@ impl GoLintDriver {
             compiler: "gc".to_string(),
             dir: pkg_dir.to_string_lossy().into_owned(),
             import_path: def.import_path.clone(),
-            go_version: format!("go{}", def.go_version),
+            go_version: unitchecker_go_version(def),
             go_files,
             non_go_files: vec![],
             ignored_files: vec![],
@@ -1121,6 +1142,7 @@ impl ManagedDriver for GoLintFixDriver {
 use crate::plugingo::addr_util::import_path_to_dep_group;
 use crate::plugingo::factors::Factors;
 use crate::plugingo::listed;
+use crate::plugingo::pkg_analysis::GoModule;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
@@ -1132,6 +1154,8 @@ pub struct LintParams<'a> {
     pub import_path: &'a str,
     pub factors: &'a Factors,
     pub go_version: &'a str,
+    /// The package's module; its `go` line is the cfg `GoVersion`.
+    pub module: Option<&'a GoModule>,
     /// `(import_path, build_lib archive addr)` — `lib_*` dep groups + cfg
     /// PackageFile entries (type info for every transitive dependency).
     pub transitive_libs: &'a [(String, Addr)],
@@ -1198,6 +1222,12 @@ pub fn build_lint_spec(p: LintParams) -> TargetSpec {
         "go_version".to_string(),
         Value::String(p.go_version.to_string()),
     );
+    if let Some(module) = p.module {
+        config.insert(
+            "module_go_version".to_string(),
+            Value::String(module.go_version.clone().unwrap_or_default()),
+        );
+    }
     if !p.factors.build_tags.is_empty() {
         config.insert(
             "build_tags".to_string(),
@@ -1466,12 +1496,22 @@ mod tests {
         facts: &[(String, Addr)],
         config_addr: Option<&Addr>,
     ) -> TargetSpec {
+        spec_module(libs, facts, config_addr, None)
+    }
+
+    fn spec_module(
+        libs: &[(String, Addr)],
+        facts: &[(String, Addr)],
+        config_addr: Option<&Addr>,
+        module: Option<&GoModule>,
+    ) -> TargetSpec {
         let g = govet();
         build_lint_spec(LintParams {
             addr: addr("lint"),
             import_path: "example.com/mylib",
             factors: &factors(),
             go_version: V,
+            module,
             transitive_libs: libs,
             facts_libs: facts,
             src_addrs: &["//mylib:a.go".to_string()],
@@ -1500,6 +1540,40 @@ mod tests {
                 .collect(),
             _ => panic!("deps not a map"),
         }
+    }
+
+    /// D3: the cfg `GoVersion` is the module's language, as cmd/go's vet
+    /// writes it; with no module it is empty, never the toolchain's version.
+    #[tokio::test]
+    async fn vet_cfg_go_version_follows_module() {
+        async fn cfg_go_version(module: Option<&GoModule>) -> String {
+            let ct = hcore::hasync::StdCancellationToken::new();
+            let def = GoLintDriver::new()
+                .parse(
+                    ParseRequest {
+                        request_id: "t".to_string(),
+                        target_spec: std::sync::Arc::new(spec_module(&[], &[], None, module)),
+                    },
+                    &ct,
+                )
+                .await
+                .expect("parse")
+                .target_def;
+            unitchecker_go_version(def.def_de::<GoLintDef>())
+        }
+        let module = |v: Option<&str>| GoModule {
+            path: "example.com/mylib".to_string(),
+            version: None,
+            dir: None,
+            go_version: v.map(str::to_string),
+        };
+        assert_eq!(
+            cfg_go_version(Some(&module(Some("1.21.3")))).await,
+            "go1.21"
+        );
+        assert_eq!(cfg_go_version(Some(&module(Some("1.27")))).await, "go1.27");
+        assert_eq!(cfg_go_version(Some(&module(None))).await, "go1.16");
+        assert_eq!(cfg_go_version(None).await, "");
     }
 
     #[test]

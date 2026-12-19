@@ -181,7 +181,9 @@ struct GoGolistDef {
 /// as non-reproducible, so none may be served to it.
 /// v20: the toolchain is the tool `go`, outside the workspace, so a pinned
 /// SDK's stdlib `Dir` is `$GOROOT/…` instead of a workspace-relative path.
-const GO_GOLIST_FORMAT_VERSION: u32 = 20;
+/// v21: `GoModule` carries the module's `go` line (`GoVersion`), which
+/// changes `package.bin`'s borsh layout.
+const GO_GOLIST_FORMAT_VERSION: u32 = 21;
 
 /// The environment `go list` runs under.
 ///
@@ -1645,8 +1647,8 @@ mod tests {
     /// Pinned pre-`race` value of `def_hash(def_with(false, vec![]))`. Update it
     /// only alongside a deliberate `GO_GOLIST_FORMAT_VERSION` bump — a change
     /// here means every cached listing is being thrown away. Last moved by v20
-    /// (the toolchain is the tool `go`).
-    const NON_RACE_GOLIST_HASH: u64 = 3810918878274708183;
+    /// (the toolchain is the tool `go`), then by v21 (`GoModule.GoVersion`).
+    const NON_RACE_GOLIST_HASH: u64 = 674834866952346209;
 
     /// `def`'s def hash with no dep inputs.
     fn def_hash(def: &GoGolistDef) -> u64 {
@@ -1687,6 +1689,7 @@ mod tests {
             path: path.to_string(),
             version: version.map(str::to_string),
             dir: Some(dir.to_string()),
+            go_version: None,
         }
     }
 
@@ -1825,6 +1828,7 @@ mod tests {
             path: "example.com/m".to_string(),
             version: None,
             dir: None,
+            go_version: None,
         };
         assert_eq!(pd("/usr/local/go/src/x", Some(&m)), "$GOROOT/src/x");
     }
@@ -1852,6 +1856,7 @@ mod tests {
                 path: "example.com/m".to_string(),
                 version: None,
                 dir: Some("/sandbox/ws".to_string()),
+                go_version: Some("1.21".to_string()),
             }),
             ..Default::default()
         };
@@ -1861,6 +1866,11 @@ mod tests {
         let m = pkg.module.expect("module retained");
         assert_eq!(m.path, "example.com/m", "Module.Path must survive");
         assert_eq!(m.dir, None, "absolute Module.Dir must be dropped");
+        assert_eq!(
+            m.go_version.as_deref(),
+            Some("1.21"),
+            "Module.GoVersion drives -lang and must survive"
+        );
     }
 
     /// The thirdparty `Dir` is rewritten against `Module.Dir`, so that must be
