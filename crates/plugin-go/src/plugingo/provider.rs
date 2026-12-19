@@ -1606,6 +1606,27 @@ fn pick_xtest_p_lib_name(pkg: &GoPackage) -> Option<&'static str> {
     }
 }
 
+/// The lib of P (the current package) its external test package is linted
+/// against: P's test variant (`p [p.test]`, `build_test_lib`) whenever P has
+/// in-package test files, as `go vet` and golangci-lint type-check it, so the
+/// external tests see what an `export_test.go` exports. Without in-package
+/// tests the test variant is the plain package: [`pick_xtest_p_lib_name`].
+///
+/// This is not `build_xtest_lib`'s view, which links against the plain lib
+/// (see there). Lint only type-checks, so nothing needs the two to agree, and
+/// the other imports keep their plain libs and facts: where `go vet` would
+/// recompile an import that itself imports P against P's test variant, heph
+/// type-checks against the plain one. The test variant only adds
+/// declarations, so every name an import's export data refers to in P is
+/// still there.
+fn lint_xtest_p_lib_name(pkg: &GoPackage) -> Option<&'static str> {
+    if pkg.test_go_files.is_empty() {
+        pick_xtest_p_lib_name(pkg)
+    } else {
+        Some("build_test_lib")
+    }
+}
+
 /// The lint units `go list -test` reports for `pkg`, in that order (A3): the
 /// plain package when it has files of its own, `p [p.test]` when it has
 /// in-package tests and `p_test` when it has external ones. `tests` false keeps
@@ -2747,8 +2768,10 @@ impl ProviderInner {
             // package (`_lint-analyze`, whose facts its importers read), the
             // package with its in-package tests (`_lint-analyze-test`, `p [p.test]`)
             // and the external test package (`_lint-analyze-xtest`, `p_test`). Each
-            // type-checks against the same archives its test build compiles with,
-            // so the test units mirror `build_test_lib` and `build_xtest_lib`.
+            // type-checks against the archives its test build compiles with, so
+            // the test units mirror `build_test_lib` and `build_xtest_lib`; except
+            // that the external test package sees P's test variant, as `go vet`
+            // does and `build_xtest_lib` does not (`lint_xtest_p_lib_name`).
             name @ (crate::plugingo::driver_lint::ANALYZE_TARGET
             | crate::plugingo::driver_lint::ANALYZE_TEST_TARGET
             | crate::plugingo::driver_lint::ANALYZE_XTEST_TARGET) => {
@@ -2778,11 +2801,11 @@ impl ProviderInner {
                     )
                     .await
                     .map_err(GetError::Other)?;
-                // The external test package sees P as `build_xtest_lib` does: the
-                // plain lib, or the test lib of a package with no plain files.
+                // The external test package sees P's test variant, as `go vet`
+                // does (see `lint_xtest_p_lib_name`).
                 let libs: std::borrow::Cow<'_, [(String, Addr)]> = match variant {
                     LintVariant::Xtest => {
-                        let p_lib_name = pick_xtest_p_lib_name(&pkg);
+                        let p_lib_name = lint_xtest_p_lib_name(&pkg);
                         std::borrow::Cow::Owned(
                             transitive
                                 .libs
@@ -2810,8 +2833,8 @@ impl ProviderInner {
                 // of the unit its archive compiles (same package + factors), which
                 // produces the `lint.facts` this package consumes for
                 // interprocedural analysis. That is the plain unit, except for P
-                // itself in an external test package of a test-only package,
-                // whose archive is the test lib.
+                // itself in an external test package of a package with in-package
+                // tests, whose archive is the test lib.
                 //
                 // A dep is only linted if ITS module opts in with a golangci
                 // config, so a dep in a config-less module has no `_lint-analyze` target.
@@ -6606,8 +6629,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The external test package is `P_test`, sees P as `build_xtest_lib` does
-    /// (the plain lib) and reads P's facts from P's plain unit.
+    /// The external test package is `P_test`, sees P's test variant (the test
+    /// lib, unlike `build_xtest_lib`), as `go vet` does, so it sees what an
+    /// `export_test.go` exports, and reads P's facts from P's test unit. An
+    /// import that itself imports P (pkga) keeps its plain lib and facts.
     #[tokio::test]
     async fn test_lint_analyze_xtest_unit_spec() {
         require_go!();
@@ -6626,6 +6651,38 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(src_basenames(spec), ["pkgb_xtest_test.go"]);
         let deps = all_deps(spec);
         assert!(
+            deps.iter().any(|d| d.contains("pkgb:build_test_lib@")),
+            "P is the test lib: {deps:?}"
+        );
+        assert!(
+            !deps.iter().any(|d| d.contains("pkgb:build_lib@")),
+            "P's plain lib is not imported beside it: {deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .any(|d| d.contains("pkgb:_lint-analyze-test@") && d.ends_with("|facts")),
+            "P's facts come from its test unit: {deps:?}"
+        );
+        assert!(
+            deps.iter().any(|d| d.contains("pkga:build_lib@")),
+            "an import of P keeps its plain lib: {deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .any(|d| d.contains("pkga:_lint-analyze@") && d.ends_with("|facts")),
+            "an imported first-party package's facts: {deps:?}"
+        );
+
+        // Without in-package tests, P's test variant is its plain package.
+        let sandbox = copy_fixture("with_test_cycle");
+        enable_golangci(sandbox.path());
+        std::fs::remove_file(sandbox.path().join("pkgb/pkgb_test.go")).unwrap();
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let resp = provider_get(&p, make_addr("pkgb", "_lint-analyze-xtest"))
+            .await
+            .unwrap();
+        let deps = all_deps(&resp.target_spec);
+        assert!(
             deps.iter().any(|d| d.contains("pkgb:build_lib@")),
             "P is the plain lib: {deps:?}"
         );
@@ -6633,11 +6690,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             deps.iter()
                 .any(|d| d.contains("pkgb:_lint-analyze@") && d.ends_with("|facts")),
             "P's facts come from its plain unit: {deps:?}"
-        );
-        assert!(
-            deps.iter()
-                .any(|d| d.contains("pkga:_lint-analyze@") && d.ends_with("|facts")),
-            "an imported first-party package's facts: {deps:?}"
         );
     }
 

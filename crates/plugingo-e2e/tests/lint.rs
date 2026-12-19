@@ -352,6 +352,46 @@ async fn lint_reports_an_external_test_package() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An external test package type-checks against the package's test variant
+/// (`lib [lib.test]`), as `go vet` and golangci-lint do: it sees what an
+/// `export_test.go` exports. It also imports a package that imports `lib`,
+/// whose facts and types come from its plain unit.
+#[tokio::test]
+async fn lint_external_test_package_sees_export_test() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("xtest")?)?;
+    ws.write_file(
+        "lib/triple.go",
+        "package lib\n\nfunc triple(n int) int { return n * 3 }\n",
+    );
+    ws.write_file(
+        "lib/export_test.go",
+        "package lib\n\n// Triple is triple, for the external tests.\nvar Triple = triple\n",
+    );
+    ws.write_file(
+        "libtest/libtest.go",
+        "// Package libtest helps lib's tests.\npackage libtest\n\n\
+         import \"example.com/xtest/lib\"\n\n// Six is six.\nfunc Six() int { return lib.Double(3) }\n",
+    );
+    // `printf`: a `%d` verb fed a string, so the unit is seen to analyze.
+    ws.write_file(
+        "lib/lib_ext_test.go",
+        "package lib_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/xtest/lib\"\n\
+         \t\"example.com/xtest/libtest\"\n)\n\n\
+         func TestTriple(t *testing.T) {\n\tt.Logf(\"%d\", \"two\")\n\
+         \tif lib.Triple(2) != libtest.Six() {\n\t\tt.Fatal(\"Triple(2) != 6\")\n\t}\n}\n",
+    );
+    ws.write_file(".golangci.yml", &only_linters("govet", true));
+
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.contains("lint found 1 issue(s):\nlib/lib_ext_test.go:11:10: printf: ")
+            && msg.ends_with("(govet)"),
+        "{msg}"
+    );
+    Ok(())
+}
+
 /// A10: a config naming no linters runs golangci-lint's `standard` set, so
 /// errcheck, ineffassign and unused report beside govet and staticcheck.
 #[tokio::test]
