@@ -825,9 +825,9 @@ result(addr)
   → cache probe            ← a HIT leaves the timeline here, having acquired nothing
   → execute
       → dep resolution
-      → scratch acquire
       → credential resolve  (which declaration, is the set coherent?)
       → credential acquire  ← material in memory; a producer source builds here
+      → scratch acquire     ← after: a producer may declare the same slot
       → execute lock → admission (cpu and a sandbox slot, at once)
       → (material lapsed while waiting? refresh it in place; if it cannot be,
          hand everything back and acquire again)
@@ -886,6 +886,14 @@ command reads are not keyed: a committed `tools/aws/config` that changes keeps
 the cached material, as an edited `~/.aws/config` always has. That is an
 accepted exemption. To recover, run `heph auth login --force <addr>`, which
 forgets the cached material, or wait for it to expire.
+
+A producer source's material is keyed the same way: by the declaration that
+names the producer `P`, not by `P`'s content (its input hash). Editing `P`'s
+sources, or anything `P` reads, keeps the cached material, and the identity it
+carries, until it expires or `heph auth login --force <addr>` forgets it. This
+is the same accepted exemption. Folding `P`'s input hash into the key would
+close it, at the cost of re-fetching every stored producer entry once; that
+is a separate decision.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so material derived under two different tokens that arrived
