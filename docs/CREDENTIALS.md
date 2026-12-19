@@ -299,7 +299,7 @@ credential: "the probe of source `<label>` (`<component>`) did not answer within
 about whether its source applies, and choosing the next one would switch
 identity because a tool was slow, which is the fall-through the chain exists
 to prevent. A run that needs the credential fails, `heph auth explain` fails,
-a helper's refresh fails, and `heph auth status` reports the credential
+and `heph auth status` reports the credential
 unavailable, naming that source. The bound is that long because a probe under
 a `runner` pays for the runner's first preparation in the request (a devenv
 shell evaluating, say). Dropping a probe at the bound stops a command the host
@@ -558,15 +558,30 @@ and a connection that says nothing for 10 seconds is dropped.
 when it holds usable material from the source the host chose, else what was
 presented to the target, else a **refresh** from that source and **only that
 source**, run by the host in its own environment, one at a time per credential.
-If that source no longer applies, heph says so rather than quietly acquiring
-something else. Otherwise a refresh is that source's acquire: under the same
-key, the credentials the source needs folded in, so it reads and writes the
-store entry the first acquire did, and with the declaration's `ttl` for
-material that reports no expiry. Reading the cell never waits on another frame's fetch, so valid
-material is served while a fetch runs. A refresh is a fetch, though: it takes
-the cell's fetch lock as a chain walk does, so one fetch of a credential runs
-in the process at a time, and a refresh that arrives while a walk is in flight
-waits for it and answers with what it stored. The presenter the helper names renders
+
+A refresh starts from the resolution that produced the presented material,
+which the material keeps: the same source, the same key, the same credentials
+the source needs. It walks nothing, probes nothing and resolves nothing, so it
+never picks another source and never waits on a target. It reads and writes the
+store entry the first acquire did, with the declaration's `ttl` for material
+that reports no expiry. The credentials the source needs come from their own
+cells, the store, a fetch of them already running, or their own kept
+resolutions, in that order, again with no walk. It holds nothing while it
+waits, takes no permit, and uses no clock of its own. It joins the fetch of that source
+already running in the process, if there is one, rather than starting a
+second: a refresh that arrives while a walk runs that source answers with
+what the walk stored.
+
+Only an inline source's command, without a `runner`, refreshes this way. A
+target source, a credential delegating to another, a command under a runner,
+or material with nothing kept for it (or for a credential its source needs)
+is refused with a typed `RefreshCannot` naming the credential. Running those
+again needs a new walk, which only a new run makes. When a source's command
+fails while a refresh it asked for through its own helper could not answer
+(refused so, or still pending when the command ended), the failure is a typed
+`NestedNotMaterial` naming that credential. Reading the cell never waits on
+another frame's fetch, so valid material is served while a fetch runs. The
+presenter the helper names renders
 the answer and matches the request (the git host, the Docker registry)
 against the declaration; a socket refuses a helper naming any other
 presenter than the one the credential is presented through.
@@ -1284,10 +1299,12 @@ more than is true:
   off the shared remote — the exposure that crosses machines — but not off this
   disk. heph cannot detect the mistake.
 - **A helper refresh uses only the source the host chose.** It runs in the
-  host, not in the sandbox, so a callback can never *silently* pick a different
-  identity — but if that source no longer applies when the material lapses (a
-  vendor session that ended, a CI OIDC endpoint gone), the refresh fails and says
-  so rather than falling through to the next source.
+  host, not in the sandbox, and re-runs the resolution that produced the
+  material, so a callback can never *silently* pick a different identity. If
+  that source no longer works when the material lapses (a vendor session that
+  ended, a CI OIDC endpoint gone), the refresh fails with that source's error
+  rather than falling through to the next source. A source only a walk can run
+  again is refused as `RefreshCannot`.
 - **An acquire subprocess gets a fixed environment**: `PATH`, `HOME`, `TMPDIR`,
   `LANG`, `LC_ALL`, `TERM`, plus its source's own `env` and whatever its own
   `credentials` present. Not the

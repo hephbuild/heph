@@ -263,6 +263,56 @@ pub struct Acquired {
     pub key: String,
     /// Whether it came from the disk tier rather than being freshly acquired.
     pub from_disk: bool,
+    /// The resolution that produced it, which a refresh starts from: a
+    /// refresh re-runs this source, under these nested credentials, and walks
+    /// nothing. `None` only for material built outside a fetch (a test's).
+    pub(crate) kept: Option<Arc<Resolution>>,
+}
+
+/// Why material cannot be refreshed in place, without a walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannotRefresh {
+    /// The source is a target (a producer, or another credential), or a
+    /// command under a runner: re-running it would reach engine edges a
+    /// refresh does not take.
+    TargetSource,
+    /// Nothing held says how the material was acquired: no kept resolution
+    /// for it, nor for a credential its source needs.
+    NotHeld,
+}
+
+impl std::fmt::Display for CannotRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TargetSource => {
+                "its source runs a target or a command under a runner, which only a new walk \
+                 resolves"
+            }
+            Self::NotHeld => "nothing held records how it was acquired",
+        })
+    }
+}
+
+/// A refresh that cannot run in place. Typed, so a caller that can walk
+/// again (a consumer's admission) tells it from a source that failed.
+#[derive(Debug, thiserror::Error)]
+#[error("credential {credential} cannot be refreshed in place: {why}")]
+pub struct RefreshCannot {
+    pub credential: Addr,
+    pub why: CannotRefresh,
+}
+
+/// The path check of a refresh: only a source component's command, run
+/// without a runner, re-runs from what is kept.
+fn refreshable(addr: &Addr, source: &SourceDecl) -> anyhow::Result<()> {
+    if source.component().is_some() && source.runner().is_none() {
+        return Ok(());
+    }
+    Err(RefreshCannot {
+        credential: addr.clone(),
+        why: CannotRefresh::TargetSource,
+    }
+    .into())
 }
 
 /// One line of a chain walk: a source, and what happened to it.
@@ -933,6 +983,27 @@ impl CredentialCell {
         self.usable(now).filter(|a| a.key == key)
     }
 
+    /// The resolution that produced the current material, usable or not,
+    /// when it is what resolution key `key` stored: what a nested refresh
+    /// starts from.
+    fn kept_under(&self, key: &str) -> Option<Arc<Resolution>> {
+        self.current
+            .read()
+            .as_ref()
+            .filter(|a| a.key == key)
+            .and_then(|a| a.kept.clone())
+    }
+
+    /// The resolution that produced the current material, usable or not,
+    /// when it came from the source at `index`.
+    fn kept_from(&self, index: usize) -> Option<Arc<Resolution>> {
+        self.current
+            .read()
+            .as_ref()
+            .filter(|a| a.source_index == index)
+            .and_then(|a| a.kept.clone())
+    }
+
     /// Store material, as a finished fetch does.
     #[cfg(test)]
     pub(crate) fn store(&self, acquired: Acquired) {
@@ -1303,6 +1374,8 @@ impl Engine {
                 addr: cred_addr,
                 under: inner.clone(),
                 key: got.key.clone(),
+                index: got.source_index,
+                kept: got.kept.clone(),
                 def: cred_def,
                 deferred,
             });
@@ -1341,24 +1414,21 @@ impl Engine {
 
     /// Check, bound by `ttl` and store what a source yielded: what every
     /// source run does with its material, a flight's and a delegation's alike.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "what one source yielded, and everything that names it"
-    )]
+    /// The material keeps `res`, which a refresh starts from.
     fn finish_acquired(
         &self,
         addr: &Addr,
-        def: &CredentialDef,
-        index: usize,
+        res: &Arc<Resolution>,
         source: &SourceDecl,
         mut material: Material,
-        key: &str,
         acquired_at: SystemTime,
     ) -> anyhow::Result<Acquired> {
+        let def = &*res.def;
+        let index = res.index;
         let store = self.credential_store();
         let label = source.label();
         let label = label.as_str();
-        let key = key.to_owned();
+        let key = res.key.clone();
         // Before anything else can log it: a presenter will be handed it.
         redact_plugin_logs(&material);
         // E2: a target's or a deferred kind's yield is known only now. Checked
@@ -1413,6 +1483,7 @@ impl Engine {
             acquired_at,
             key,
             from_disk: false,
+            kept: Some(Arc::clone(res)),
         })
     }
 
@@ -1425,16 +1496,18 @@ impl Engine {
     /// main heph process, in the host's environment, never in the target's
     /// sandbox.
     ///
-    /// Otherwise it is that source's acquire, under the `chain` the presented
-    /// material was acquired under: the same key, the source's own credentials
-    /// folded in, so it reads and writes the store entry the first acquire
-    /// did; the same `ttl` for material that reports no expiry; the same
-    /// cross-process lock (unbounded until D33 bounds it).
+    /// Otherwise it is refresh mode ([`refresh_from`](Self::refresh_from)),
+    /// from the resolution the cell's material from that source keeps: the
+    /// same key and the same nested credentials, so it reads and writes the
+    /// store entry the first acquire did, joining the command flight on that
+    /// key rather than starting a second run. Only a source component's
+    /// command without a runner refreshes; any other source is
+    /// [`RefreshCannot`], before anything is resolved.
     ///
-    /// And under the same cell fetch lock a walk takes, so one fetch runs per
-    /// credential in the process: a refresh that arrives while a walk (or
-    /// another socket's refresh) is in flight waits for it, then answers with
-    /// what it stored when that came from this source.
+    /// When the cell keeps nothing from that source (a test's entry point,
+    /// after [`forget_credentials`](Self::forget_credentials)), it resolves
+    /// the source once on `rs` (phase B, with no probe: the host already
+    /// chose), then refreshes from that.
     pub async fn refresh_credential_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1442,71 +1515,42 @@ impl Engine {
         source_index: usize,
         chain: &Chain,
     ) -> anyhow::Result<Material> {
-        let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
-        let def = Arc::new(parse_declaration(&spec).with_context(|| format!("credential {addr}"))?);
-        let source = def.sources.get(source_index).ok_or_else(|| {
-            anyhow::anyhow!(
-                "credential {addr} no longer has a source at position {source_index} — the \
-                 declaration changed while a target was running"
-            )
-        })?;
         // The cell the socket read before asking: the material's address
         // under the chain it was acquired under.
         let cell = self.credential_cache.cell(&addr.format(), chain.keys());
         if let Some(a) = cell.usable_from(SystemTime::now(), source_index) {
             return Ok(a.material);
         }
-        // On the credential's own state, as a walk is: what the probe and the
-        // acquire resolve are edges from `addr`.
-        let crs = rs.with_parent(addr.clone());
-        let runners = Arc::new(WalkRunners::default());
-        let skip = match self.probe_source(&crs, addr, source, &runners).await {
-            Ok(skip) => skip,
-            // A probe that did not answer fails the refresh as itself, and so
-            // does a runner that closes a dependency cycle.
-            Err(e) if e.is::<ProbeTimedOut>() || is_cycle(&e) => return Err(e),
-            Err(e) => Some(Skip::because(format!("{e:#}"))),
-        };
-        if let Some(Skip { reason, .. }) = skip {
-            anyhow::bail!(
-                "credential {addr} expired while a target used it, and the source the host \
-                 chose, {}, no longer applies: {reason}. A refresh uses that source and no other",
-                source.label()
-            );
-        }
-        // The E2 check included: a source that now yields what the presenter
-        // cannot read is refused here rather than handed to the helper.
-        let label = source.label();
-        let mut lapses = 0usize;
-        let acquired = loop {
-            // No fetch lock: the refresh joins or creates the flight on its
-            // source's key, and holds nothing while it resolves.
-            let res = Arc::new(
-                self.resolve_source(&crs, addr, &def, source_index, chain, Arc::clone(&runners))
-                    .await
-                    .with_context(|| format!("refresh credential {addr} via {label}"))?,
-            );
-            match self
-                .run_resolution(&crs, &cell, addr, &res, Origin::Refresh)
-                .await
-            {
-                Ok(a) => break a,
-                Err(e) if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some() => {}
-                Err(e)
-                    if hcore::hmemoizer::find::<InputsLapsed>(&e).is_some()
-                        && lapses + 1 < LAPSE_ROUNDS =>
-                {
-                    lapses += 1;
-                }
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("refresh credential {addr} via {label}"));
-                }
+        let res = match cell.kept_from(source_index) {
+            Some(res) => res,
+            None => {
+                let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
+                let def = Arc::new(
+                    parse_declaration(&spec).with_context(|| format!("credential {addr}"))?,
+                );
+                let source = def.sources.get(source_index).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "credential {addr} no longer has a source at position {source_index} — \
+                         the declaration changed while a target was running"
+                    )
+                })?;
+                refreshable(addr, source)?;
+                let label = source.label();
+                // On the credential's own state, as a walk is: what it
+                // resolves are edges from `addr`.
+                let crs = rs.with_parent(addr.clone());
+                let runners = Arc::new(WalkRunners::default());
+                Arc::new(
+                    self.resolve_source(&crs, addr, &def, source_index, chain, runners)
+                        .await
+                        .with_context(|| format!("refresh credential {addr} via {label}"))?,
+                )
             }
         };
-        let material = acquired.material.clone();
-        cell.set_refreshed(acquired);
-        Ok(material)
+        Ok(self
+            .refresh_from(addr, &cell, &res, rs.ctoken())
+            .await?
+            .material)
     }
 
     /// Run one sign-in command, in the environment its source runs in.
@@ -2049,46 +2093,166 @@ impl Engine {
                     .await
                     .map_err(|e| acquire_failed(e, addr, source))?
                     .material;
-                self.finish_acquired(
-                    addr,
-                    &res.def,
-                    res.index,
-                    source,
-                    material,
-                    &res.key,
-                    acquired_at,
-                )
+                self.finish_acquired(addr, res, source, material, acquired_at)
             }
             SourceRun::Component { .. } => {
-                let fe = FlightEngine::of(self);
-                let (id, owner, done) =
-                    cell.flights
-                        .join_or_create(&res.key, FlightKind::Command, |seed| {
-                            let flight = CommandFlight {
-                                fe,
-                                cell: Arc::clone(cell),
-                                addr: addr.clone(),
-                                res: Arc::clone(res),
-                                nested,
-                                origin,
-                                seed,
-                            };
-                            let handle = tokio::spawn(flight.run());
-                            async move {
-                                handle.await.unwrap_or_else(|e| {
-                                    Err(Arc::new(anyhow::Error::new(FlightPanicked {
-                                        message: panic_message(e),
-                                    })))
-                                })
-                            }
-                            .boxed()
-                            .shared()
-                        });
-                let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
-                await_flight(crs.ctoken(), attached, done).await
+                self.command_flight(cell, addr, res, nested, origin, crs.ctoken())
+                    .await
             }
             SourceRun::Producer { .. } => self.join_producer_flight(crs, cell, addr, res).await,
         }
+    }
+
+    /// Join the command flight on `res`'s key, or create it with `nested`
+    /// (what C took of the source's own credentials), and wait on it until
+    /// `token` is cancelled.
+    async fn command_flight(
+        self: &Arc<Self>,
+        cell: &Arc<CredentialCell>,
+        addr: &Addr,
+        res: &Arc<Resolution>,
+        nested: Vec<Acquired>,
+        origin: Origin,
+        token: &hcore::hasync::StdCancellationToken,
+    ) -> anyhow::Result<Acquired> {
+        let fe = FlightEngine::of(self);
+        let (id, owner, done) =
+            cell.flights
+                .join_or_create(&res.key, FlightKind::Command, |seed| {
+                    let flight = CommandFlight {
+                        fe,
+                        cell: Arc::clone(cell),
+                        addr: addr.clone(),
+                        res: Arc::clone(res),
+                        nested,
+                        answers: Arc::default(),
+                        origin,
+                        seed,
+                    };
+                    let handle = tokio::spawn(flight.run());
+                    async move {
+                        handle.await.unwrap_or_else(|e| {
+                            Err(Arc::new(anyhow::Error::new(FlightPanicked {
+                                message: panic_message(e),
+                            })))
+                        })
+                    }
+                    .boxed()
+                    .shared()
+                });
+        let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
+        await_flight(token, attached, done).await
+    }
+
+    /// Refresh mode: run `res` again, for material it produced that lapsed,
+    /// and publish to `cell`.
+    ///
+    /// It walks nothing and resolves nothing (no phase B, no engine edge):
+    /// the source's own credentials come from their kept resolutions
+    /// ([`refresh_nested`](Self::refresh_nested)), then the store, then the
+    /// command flight on `res`'s key, joined or created. Only a source
+    /// component's command without a runner runs this way; anything else is
+    /// [`RefreshCannot`]. It takes no permit and holds nothing while it
+    /// waits but its attachment to the flight, which `token` ends.
+    #[async_recursion::async_recursion]
+    pub(crate) async fn refresh_from<'a>(
+        self: &'a Arc<Self>,
+        addr: &'a Addr,
+        cell: &'a Arc<CredentialCell>,
+        res: &'a Arc<Resolution>,
+        token: &'a hcore::hasync::StdCancellationToken,
+    ) -> anyhow::Result<Acquired> {
+        let source = res.source(addr)?;
+        refreshable(addr, source)?;
+        if !matches!(res.run, SourceRun::Component { .. }) {
+            return Err(RefreshCannot {
+                credential: addr.clone(),
+                why: CannotRefresh::TargetSource,
+            }
+            .into());
+        }
+        let mut lapses = 0usize;
+        loop {
+            if let Some(a) = cell.usable_under(SystemTime::now(), &res.key) {
+                return Ok(a);
+            }
+            let mut nested = Vec::with_capacity(res.nested.len());
+            for n in &res.nested {
+                let got = self.refresh_nested(n, token).await.with_context(|| {
+                    format!("{addr} source {} needs {}", source.label(), n.addr)
+                })?;
+                nested.push(got);
+            }
+            self.sweep_credential_store_once();
+            if let Some(hit) = self.credential_store().get(&res.key, SystemTime::now()) {
+                let a = from_store(hit, res);
+                cell.set_refreshed(a.clone());
+                return Ok(a);
+            }
+            match self
+                .command_flight(cell, addr, res, nested, Origin::Refresh, token)
+                .await
+            {
+                Ok(a) => {
+                    cell.set_refreshed(a.clone());
+                    return Ok(a);
+                }
+                // As a fetch does, and never back to a walk: a flight its
+                // last waiter cancelled, or a nested credential that lapsed
+                // before the source ran, goes round again from the kept
+                // resolutions.
+                Err(e) if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some() => {}
+                Err(e) if hcore::hmemoizer::find::<InputsLapsed>(&e).is_some() => {
+                    lapses += 1;
+                    if lapses >= LAPSE_ROUNDS {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// One of a refreshed source's own credentials, without a walk: its
+    /// cell's material under the key the resolution recorded, else the
+    /// store's, else the command flight already running on that key, else a
+    /// refresh from its own kept resolution. A producer flight is never
+    /// joined: it runs on its owner's request state, which a refresh has
+    /// none of.
+    async fn refresh_nested(
+        self: &Arc<Self>,
+        n: &NestedDecl,
+        token: &hcore::hasync::StdCancellationToken,
+    ) -> anyhow::Result<Acquired> {
+        let cell = self.credential_cache.cell(&n.addr.format(), n.under.keys());
+        if let Some(a) = cell.usable_under(SystemTime::now(), &n.key) {
+            return Ok(a);
+        }
+        let kept = cell.kept_under(&n.key).or_else(|| n.kept.clone());
+        if let Some(hit) = self.credential_store().get(&n.key, SystemTime::now()) {
+            let a = stored(hit, n.index, &n.key, kept);
+            cell.set_refreshed(a.clone());
+            return Ok(a);
+        }
+        if let Some((id, done)) = cell.flights.join(&n.key, FlightKind::Command) {
+            let attached = Attached::new(Arc::clone(&cell), n.key.clone(), id, false);
+            match await_flight(token, attached, done).await {
+                Ok(a) => return Ok(a),
+                // Ended without material for anyone: refresh it here.
+                Err(e)
+                    if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some()
+                        || hcore::hmemoizer::find::<InputsLapsed>(&e).is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let Some(res) = kept else {
+            return Err(RefreshCannot {
+                credential: n.addr.clone(),
+                why: CannotRefresh::NotHeld,
+            }
+            .into());
+        };
+        self.refresh_from(&n.addr, &cell, &res, token).await
     }
 
     /// Resolve an address written in a credential declaration.
@@ -2342,7 +2506,7 @@ impl Engine {
             // files while its subprocess is still reading them.
             let dir = presented.add_under(&store_root)?;
             let slot = HelperSlot {
-                rs: None,
+                owner: HelperOwner::Flight(Arc::clone(&flight.answers)),
                 teardown: &mut presented,
                 chain: &n.under,
             };
@@ -2552,7 +2716,7 @@ impl Engine {
                 .await
                 .with_context(|| format!("resolve deferred values for credential {}", rc.addr))?;
             let slot = HelperSlot {
-                rs: Some(rs),
+                owner: HelperOwner::Consumer(Arc::clone(rs)),
                 teardown: &mut teardown,
                 chain: &chain,
             };
@@ -2615,7 +2779,7 @@ impl Engine {
         });
         let helper = match (&present.helper, responder) {
             (Some(_), Some(call)) => {
-                let socket = slot.teardown.helper_socket(self, slot.rs)?;
+                let socket = slot.teardown.helper_socket(self, slot.owner)?;
                 let token = socket.add(crate::engine::credential_socket::NewEntry {
                     addr: addr.clone(),
                     component: call.component.to_string(),
@@ -2890,12 +3054,23 @@ impl CredentialLock {
 /// host, which answers from the material it presented and refreshes only from
 /// the *index of the winning source*.
 pub(crate) struct HelperSlot<'a> {
-    /// The consumer's request, or `None` inside a command flight, which
-    /// holds none (I-W1).
-    pub(crate) rs: Option<&'a Arc<RequestState>>,
+    /// Who the presentation is for, which a refresh through the socket
+    /// answers to.
+    pub(crate) owner: HelperOwner,
     pub(crate) teardown: &'a mut CredentialTeardown,
     /// The chain the material was acquired under, which names its cache cell.
     pub(crate) chain: &'a Chain,
+}
+
+/// Who a helper socket's presentations are for.
+#[derive(Clone)]
+pub(crate) enum HelperOwner {
+    /// A consumer's run: a refresh stops with its request.
+    Consumer(Arc<RequestState>),
+    /// A command flight's own command, which holds no request (I-W1): a
+    /// refresh is recorded on the flight (A4) and stops only when its wait
+    /// is dropped, with the socket.
+    Flight(Arc<crate::engine::credential_flight::NestedAnswers>),
 }
 
 /// The engine, as the helper socket sees it.
@@ -2904,8 +3079,7 @@ pub(crate) struct HelperSlot<'a> {
 /// engine alive (§10 A2).
 struct EngineHelperHost {
     engine: std::sync::Weak<Engine>,
-    /// `None` for a command flight's socket.
-    rs: Option<Arc<RequestState>>,
+    owner: HelperOwner,
 }
 
 impl EngineHelperHost {
@@ -2939,17 +3113,58 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
         credential: &Addr,
         source_index: usize,
         chain: &Chain,
+        kept: Option<Arc<Resolution>>,
     ) -> anyhow::Result<Material> {
         let engine = self.engine()?;
-        // A command flight's socket has no request: its refresh gets its own
-        // (part C replaces this with refresh mode, which needs none).
-        let rs = match &self.rs {
-            Some(rs) => Arc::clone(rs),
-            None => engine.new_state(),
+        // Refresh mode needs no request: a consumer's cancel ends the wait,
+        // and a flight's socket ends it by dropping it.
+        match &self.owner {
+            HelperOwner::Consumer(rs) => {
+                engine
+                    .refresh_held(credential, source_index, chain, kept, rs.ctoken())
+                    .await
+            }
+            HelperOwner::Flight(answers) => {
+                let ask = answers.begin(credential.clone());
+                let never = hcore::hasync::StdCancellationToken::new();
+                let got = engine
+                    .refresh_held(credential, source_index, chain, kept, &never)
+                    .await;
+                ask.answer(&got);
+                got
+            }
+        }
+    }
+}
+
+impl Engine {
+    /// Refresh material a helper presented, from the resolution that
+    /// produced it (`kept`), or the cell's current one from the same source.
+    async fn refresh_held(
+        self: &Arc<Self>,
+        credential: &Addr,
+        source_index: usize,
+        chain: &Chain,
+        kept: Option<Arc<Resolution>>,
+        token: &hcore::hasync::StdCancellationToken,
+    ) -> anyhow::Result<Material> {
+        let cell = self
+            .credential_cache
+            .cell(&credential.format(), chain.keys());
+        let Some(res) = kept
+            .filter(|r| r.index == source_index)
+            .or_else(|| cell.kept_from(source_index))
+        else {
+            return Err(RefreshCannot {
+                credential: credential.clone(),
+                why: CannotRefresh::NotHeld,
+            }
+            .into());
         };
-        engine
-            .refresh_credential_source(&rs, credential, source_index, chain)
-            .await
+        Ok(self
+            .refresh_from(credential, &cell, &res, token)
+            .await?
+            .material)
     }
 }
 
@@ -2994,12 +3209,12 @@ impl CredentialTeardown {
     fn helper_socket(
         &mut self,
         engine: &Arc<Engine>,
-        rs: Option<&Arc<RequestState>>,
+        owner: HelperOwner,
     ) -> anyhow::Result<&crate::engine::credential_socket::HelperSocket> {
         if self.socket.is_none() {
             let host = Arc::new(EngineHelperHost {
                 engine: Arc::downgrade(engine),
-                rs: rs.cloned(),
+                owner,
             });
             self.socket = Some(crate::engine::credential_socket::HelperSocket::bind(
                 Path::new(hexecrunner::session::SOCKET_ROOT),
@@ -3326,8 +3541,12 @@ enum Origin {
 
 /// What phase B resolved for one credential under one chain: the source, its
 /// resolution key, and everything the source run needs, so phase C reaches no
-/// engine edge. It holds no material and no `EResult`; it is dropped with the
-/// request.
+/// engine edge. It holds no material and no `EResult`.
+///
+/// The material it produced keeps it ([`Acquired::kept`]), so a refresh
+/// re-runs it without walking; it lives as long as that material is held (a
+/// cell, a helper socket's entry). Nested credentials keep their own, so the
+/// resolutions form a DAG: a loop is refused before any resolution exists.
 pub(crate) struct Resolution {
     def: Arc<CredentialDef>,
     index: usize,
@@ -3336,6 +3555,15 @@ pub(crate) struct Resolution {
     nested: Vec<NestedDecl>,
     runners: Arc<WalkRunners>,
     run: SourceRun,
+}
+
+impl std::fmt::Debug for Resolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolution")
+            .field("key", &self.key)
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Resolution {
@@ -3352,6 +3580,11 @@ struct NestedDecl {
     /// The chain it was acquired under.
     under: Chain,
     key: String,
+    /// The source it came from, in its own chain.
+    index: usize,
+    /// The resolution that produced it, which a refresh of this source
+    /// starts the nested credential's own refresh from.
+    kept: Option<Arc<Resolution>>,
     def: Arc<CredentialDef>,
     deferred: BTreeMap<String, String>,
 }
@@ -3420,6 +3653,9 @@ struct CommandFlight {
     res: Arc<Resolution>,
     /// The source's own credentials, as C took them.
     nested: Vec<Acquired>,
+    /// The refreshes of them its command asked for through its helper
+    /// socket, which a failure of the source is put down to (A4).
+    answers: Arc<crate::engine::credential_flight::NestedAnswers>,
     origin: Origin,
     seed: Seed,
 }
@@ -3503,6 +3739,19 @@ impl CommandFlight {
                 .into())
             }
         };
+        // A4: the source failed while a credential it needs, asked for again
+        // by its command, had no material for it. Typed, so the failure
+        // names that credential rather than only the command's exit.
+        let got = got.map_err(|e| match self.answers.unmet() {
+            Some((credential, answer)) => {
+                anyhow::Error::new(crate::engine::credential_flight::NestedNotMaterial {
+                    credential,
+                    answer,
+                    source: e.into(),
+                })
+            }
+            None => e,
+        });
         let material = match got.map_err(|e| acquire_failed(e, addr, source))? {
             SourceAcquired::Material(m) => m,
             // Typed, never text: the same refusal a stale session gets, so
@@ -3516,17 +3765,9 @@ impl CommandFlight {
                 .into());
             }
         };
-        let acquired = self.fe.with(|e| {
-            e.finish_acquired(
-                addr,
-                &self.res.def,
-                self.res.index,
-                source,
-                material,
-                key,
-                acquired_at,
-            )
-        })??;
+        let acquired = self
+            .fe
+            .with(|e| e.finish_acquired(addr, &self.res, source, material, acquired_at))??;
         self.publish(&acquired);
         Ok(acquired)
     }
@@ -3719,7 +3960,7 @@ impl Engine {
         self: &Arc<Self>,
         crs: &Arc<RequestState>,
         addr: &Addr,
-        res: &Resolution,
+        res: &Arc<Resolution>,
         stop: &hcore::hasync::StdCancellationToken,
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
@@ -3736,28 +3977,31 @@ impl Engine {
             .run_producer(crs, addr, res, stop)
             .await
             .map_err(|e| acquire_failed(e, addr, source))?;
-        self.finish_acquired(
-            addr,
-            &res.def,
-            res.index,
-            source,
-            material,
-            key,
-            acquired_at,
-        )
+        self.finish_acquired(addr, res, source, material, acquired_at)
     }
 }
 
 /// What the store holds, as an [`Acquired`] from source `res.index`.
-fn from_store(hit: crate::engine::credential_store::Hit, res: &Resolution) -> Acquired {
+fn from_store(hit: crate::engine::credential_store::Hit, res: &Arc<Resolution>) -> Acquired {
+    stored(hit, res.index, &res.key, Some(Arc::clone(res)))
+}
+
+/// What the store holds under `key`, as an [`Acquired`] from source `index`.
+fn stored(
+    hit: crate::engine::credential_store::Hit,
+    index: usize,
+    key: &str,
+    kept: Option<Arc<Resolution>>,
+) -> Acquired {
     redact_plugin_logs(&hit.material);
     Acquired {
         material: hit.material,
         source: hit.source,
-        source_index: res.index,
+        source_index: index,
         acquired_at: hit.acquired_at,
-        key: res.key.clone(),
+        key: key.to_owned(),
         from_disk: true,
+        kept,
     }
 }
 

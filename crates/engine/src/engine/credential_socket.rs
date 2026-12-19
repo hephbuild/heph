@@ -31,15 +31,17 @@
 //! The current material: the credential's cache cell when it holds usable
 //! material from the same source, else what was presented, else a refresh
 //! from the source the host chose (one at a time per credential). Readers never
-//! take the cell's fetch lock, so valid material is served while another frame
-//! fetches. A refresh does take it, as a chain walk does: one fetch per
-//! credential in the process, so a refresh waits behind a walk in flight and
-//! answers with what it stored. The owning presenter renders the answer (`respond`); request
+//! wait on a fetch, so valid material is served while another frame fetches.
+//! A refresh starts from the resolution that produced the presented material
+//! and walks nothing: it joins or creates the command flight on that
+//! resolution's key, so one source run serves the process, and a source that
+//! only a walk can run again is refused as `RefreshCannot`. The owning
+//! presenter renders the answer (`respond`); request
 //! matching is the presenter's.
 //!
 //! [`CredentialTeardown`]: crate::engine::credential::CredentialTeardown
 
-use crate::engine::credential::{Acquired, Chain, CredentialCell};
+use crate::engine::credential::{Acquired, Chain, CredentialCell, Resolution};
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
 use hplugin::credential::{HELPER_STDIN_MAX, Material, RespondRequest};
@@ -86,12 +88,14 @@ pub(crate) trait HelperHost: Send + Sync + 'static {
     /// Render the answer, through the presenter registered as `component`.
     fn respond(&self, component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>>;
     /// Re-acquire from the one source the host chose, under the chain the
-    /// presented material was acquired under.
+    /// presented material was acquired under, starting from `kept`: the
+    /// resolution that produced it.
     async fn refresh(
         &self,
         credential: &Addr,
         source_index: usize,
         chain: &Chain,
+        kept: Option<Arc<Resolution>>,
     ) -> anyhow::Result<Material>;
 }
 
@@ -108,6 +112,9 @@ pub(crate) struct HelperEntry {
     cell: Arc<CredentialCell>,
     /// The chain the material was acquired under, which a refresh keys by.
     chain: Chain,
+    /// The resolution that produced what was presented, which a refresh
+    /// starts from.
+    kept: Option<Arc<Resolution>>,
     /// What was presented, or last refreshed here.
     held: parking_lot::Mutex<(Material, SystemTime)>,
     /// One refresh at a time for this credential.
@@ -187,6 +194,7 @@ impl HelperSocket {
             source_index: new.acquired.source_index,
             cell: new.cell,
             chain: new.chain,
+            kept: new.acquired.kept,
             held: parking_lot::Mutex::new((new.acquired.material, new.acquired.acquired_at)),
             refresh: tokio::sync::Mutex::new(()),
         }));
@@ -383,9 +391,11 @@ async fn read_frame(stream: &mut tokio::net::UnixStream, max: u32) -> anyhow::Re
 
 /// The material to answer with: the cell's, when it is usable and from the
 /// source the host chose; else what this socket holds; else a refresh, one at
-/// a time. Reading never waits on the cell's fetch lock; only the refresh
-/// takes it, inside the host. Lock order: `entry.refresh`, then the cell's
-/// fetch lock; nothing holding a fetch lock waits on an `entry.refresh`.
+/// a time. Reading never waits on a fetch. The refresh holds `entry.refresh`
+/// while it waits on the command flight of this entry's credential, which
+/// waits only on the flights of the credentials *its* source needs: the
+/// waits follow the resolution DAG down, and a loop is refused before any
+/// resolution exists, so they cannot close a cycle.
 async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow::Result<Material> {
     let usable = || {
         let now = SystemTime::now();
@@ -404,7 +414,12 @@ async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow:
     }
     let at = SystemTime::now();
     let fresh = host
-        .refresh(&entry.addr, entry.source_index, &entry.chain)
+        .refresh(
+            &entry.addr,
+            entry.source_index,
+            &entry.chain,
+            entry.kept.clone(),
+        )
         .await?;
     *entry.held.lock() = (fresh.clone(), at);
     Ok(fresh)

@@ -145,14 +145,14 @@ target(name = "c", driver = "auth.credential",
 }
 
 /// A refresh that arrives while a chain walk of the same credential is
-/// fetching waits for that walk and answers with what it stored: one fetch
-/// per credential in the process, never a second run of the source beside
-/// the first.
+/// fetching joins that walk's command flight and answers with what it
+/// stored: one source run per resolution key in the process, never a second
+/// run beside the first.
 ///
 /// The source reports no expiry and the declaration no `ttl`, so nothing
 /// reaches the store. A bounded one would be deduplicated anyway by the
 /// cross-process lock's store re-check, and the test could not tell the
-/// cell's lock from it.
+/// joined flight from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_waits_for_a_walk_in_flight() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -180,7 +180,7 @@ target(name = "c", driver = "auth.credential",
                     .await
             }
         });
-        // The walk holds the cell's fetch lock once its source has started.
+        // The walk's flight is Running once its source has started.
         while !counter.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
