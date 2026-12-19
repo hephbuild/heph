@@ -1216,6 +1216,44 @@ fn is_cycle(e: &anyhow::Error) -> bool {
     hcore::hmemoizer::find::<hplugin::error::CycleError>(e).is_some()
 }
 
+/// `producer`'s resolution, failed on a dependency cycle whose closing edge
+/// runs from `producer` itself into a credential `chain` is acquiring, is
+/// that credential's [`CredentialLoop`]: the producer uses the credential it
+/// produces, directly (`a → a`) or through another credential's producer
+/// (`a → b → a`). Phase B resolves the producer on the credential's own
+/// edges, so the producer's `get_def`, whose `resolve_credentials` names the
+/// credential, meets the cycle before `producer_closure` could name the loop
+/// as `acquire_credential` does; this names it the same way.
+///
+/// Read from the cycle's typed path, never its text: the path starts at the
+/// member the rejected edge re-entered and its next-to-last member is where
+/// that edge came from. A cycle closed anywhere else stays the dependency
+/// cycle it is: one re-entering the consumer, or a credential reached
+/// through a target in the producer's closure (that target's own credential
+/// edge closes it, as `a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors`
+/// asserts).
+async fn cycle_into_loop(
+    rs: &Arc<RequestState>,
+    producer: &Addr,
+    chain: &Chain,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let Some((path, closing)) = hcore::hmemoizer::find::<hplugin::error::CycleError>(&e)
+        .filter(|c| c.path.iter().rev().nth(1) == Some(producer))
+        .and_then(|c| c.path.first())
+        .and_then(|entered| chain.loop_through(entered))
+    else {
+        return e;
+    };
+    let at = rs.decl_field_loc(closing, Some("sources")).await;
+    CredentialLoop {
+        path,
+        closing: closing.clone(),
+        at,
+    }
+    .into()
+}
+
 /// A credential whose source needs a credential already being acquired
 /// further up, under the source's `credentials` or as the source itself (a
 /// delegation): a loop, which no acquisition can finish. Its failure is the
@@ -3799,7 +3837,10 @@ impl Engine {
                 memory_only: got.memory_only,
             });
         }
-        let run = self.resolve_producer(rs, target, chain).await?;
+        let run = match self.resolve_producer(rs, target, chain).await {
+            Ok(run) => run,
+            Err(e) => return Err(cycle_into_loop(rs, target, chain, e).await),
+        };
         if let SourceRun::Producer { closure, .. } = &run {
             derived_from.extend(closure.derived_from.iter().cloned());
         }

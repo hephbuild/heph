@@ -653,6 +653,37 @@ async fn a_producer_using_its_own_credential_is_a_loop() -> anyhow::Result<()> {
     assert_no_secret_for(&ws, &run, &["//app:use", "//auth:c"])
 }
 
+/// Two producers, each using the credential the other produces, are one
+/// loop: the failure of the credential whose producer closes it, in walk
+/// order, never the dependency cycle the producers' edges also form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn producers_using_each_others_credentials_are_a_loop() -> anyhow::Result<()> {
+    let ws = producer_workspace(
+        "//auth:d",
+        r#"target(name = "mint2", driver = "bash", cache = False, credentials = ["//auth:c"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kd\",\"expires_in\":3600}' > cred.json"])
+target(name = "d", driver = "auth.credential", sources = ["//auth:mint2"],
+       present = {"env": {"D": "${token}"}})"#,
+    );
+    let m = Matcher::Addr(parse_addr("//app:use")?);
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_json(&ws.engine, &m, &["--json"], None),
+    )
+    .await
+    .expect("a producer loop ends");
+    ws.engine.failure_slots().writes_drained().await;
+    run.res.as_ref().expect_err("//app:use must fail");
+    let d = run.entry("//auth:d");
+    assert_eq!(d["outcome"], "failed", "{d}");
+    assert_eq!(
+        d["error"], "credential loop: //auth:c → //auth:d → //auth:c",
+        "{d}"
+    );
+    assert_no_secret_for(&ws, &run, &["//app:use", "//auth:d"])
+}
+
 /// A credential the producer's closure uses that is signed out fails the
 /// produced credential naming which target uses it, and offers that
 /// credential's sign-in.
