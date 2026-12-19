@@ -6306,7 +6306,11 @@ impl CommandFlight {
             source,
         };
         let bound = source_bound(source);
-        let got = match tokio::time::timeout(bound, kind.acquire(&ctx, config)).await {
+        let acquire = kind.acquire(&ctx, config);
+        #[cfg(test)]
+        let acquire = crate::engine::credential_flight::FLIGHT_ANSWERS
+            .scope(Arc::clone(&self.answers), acquire);
+        let got = match tokio::time::timeout(bound, acquire).await {
             Ok(got) => got,
             Err(_) => {
                 self.seed.token.cancel_timed_out();

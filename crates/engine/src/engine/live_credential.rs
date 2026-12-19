@@ -356,6 +356,14 @@ pub enum Outcome {
         /// For the helper and the log: the error as it was raised. Never
         /// material: a source's errors carry its stderr only.
         message: String,
+        /// The error as it was raised, typed: what [`LiveCredential::current`]
+        /// returns, so a nested ask's answer classifies it
+        /// ([`NestedAsk::answer`]) rather than reading `message`. `None`
+        /// for a failure with no error of its own (a remembered one, a
+        /// shutdown, the refresh's bound).
+        ///
+        /// [`NestedAsk::answer`]: crate::engine::credential_flight::NestedAsk::answer
+        error: Option<Arc<anyhow::Error>>,
     },
     /// Another process held the credential lock past its bound (R-I6).
     /// Never remembered.
@@ -935,6 +943,7 @@ impl LiveCredential {
             Err(e) => Outcome::Failed {
                 reason: files_failed(&e),
                 message: format!("{e:#}"),
+                error: Some(Arc::new(e)),
             },
         })
     }
@@ -983,6 +992,7 @@ impl LiveCredential {
                 return Outcome::Failed {
                     reason: FailReason::StoreStampUnchanged,
                     message,
+                    error: None,
                 };
             }
             Joined::Fetched(fetched) => fetched,
@@ -990,8 +1000,14 @@ impl LiveCredential {
         match fetched {
             Fetched::Acquired(a) => self.adopted(a).await,
             Fetched::Failed {
-                reason, message, ..
-            } => Outcome::Failed { reason, message },
+                reason,
+                message,
+                error,
+            } => Outcome::Failed {
+                reason,
+                message,
+                error,
+            },
             Fetched::Busy => Outcome::Busy,
             Fetched::Cannot(c) => Outcome::CannotRefresh(c),
         }
@@ -1008,6 +1024,7 @@ impl LiveCredential {
             } => Outcome::Failed {
                 reason: files_failed(&e),
                 message: format!("{e:#}"),
+                error: Some(Arc::new(e)),
             },
             Adopted::Held { written } => Outcome::Refreshed {
                 from,
@@ -1046,10 +1063,15 @@ impl LiveCredential {
             Outcome::Failed {
                 reason: FailReason::StoreStampUnchanged,
                 message,
+                ..
             } => anyhow::anyhow!(
                 "{message} (a refresh failed here before, and is not re-run until the credential \
                  store changes: run `heph auth login {addr}`)"
             ),
+            // Typed, through the shared adapter the memoizer's lookups walk:
+            // a nested ask's answer tells a nested failure (`NestedNotMaterial`,
+            // `RefreshCannot`, ...) from the source's own by type.
+            Outcome::Failed { error: Some(e), .. } => hcore::hmemoizer::unwrap_arc_err(e),
             Outcome::Failed { message, .. } => anyhow::anyhow!(message),
             // The bound the refresh's flight wait used: the engine's `W`.
             Outcome::Busy => CredentialLockBusy {

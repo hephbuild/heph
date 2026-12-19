@@ -290,6 +290,7 @@ async fn each_outcome_emits_its_typed_event() {
     let failed = |reason| Outcome::Failed {
         reason,
         message: "the vendor CLI says no".to_string(),
+        error: None,
     };
     let rows: Vec<(Outcome, Vec<RefreshOutcome>)> = vec![
         (refreshed(Origin::Source), vec![RefreshOutcome::Refreshed]),
@@ -581,6 +582,7 @@ async fn repeated_identical_outcomes_collapse_into_one_event() {
     let exit = |code| Outcome::Failed {
         reason: FailReason::SourceExit { code: Some(code) },
         message: "no".to_string(),
+        error: None,
     };
     let refreshed = |new| Outcome::Refreshed {
         from: Origin::Source,
@@ -1114,6 +1116,7 @@ async fn nothing_is_counted_or_emitted_after_teardown() {
         Outcome::Failed {
             reason: FailReason::SourceExit { code: Some(1) },
             message: "the vendor CLI says no".to_string(),
+            error: None,
         },
         &Timing::default(),
     );
@@ -1162,6 +1165,7 @@ async fn a_write_failure_is_retried_after_the_floor() {
             Outcome::Failed {
                 reason,
                 message: "the disk is full".to_string(),
+                error: None,
             },
             &Timing::default(),
         );
@@ -1282,6 +1286,7 @@ async fn a_failure_hint_gives_each_reason_its_own_next_action() {
             Outcome::Failed {
                 reason,
                 message: "no".to_string(),
+                error: None,
             },
             &Timing::default(),
         );

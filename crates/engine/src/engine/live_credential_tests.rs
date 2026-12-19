@@ -514,7 +514,7 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     );
     let first = live.refresh().await;
     assert!(
-        matches!(&first, Outcome::Failed { reason: FailReason::SourceExit { code: None }, message } if message.contains("says no")),
+        matches!(&first, Outcome::Failed { reason: FailReason::SourceExit { code: None }, message, .. } if message.contains("says no")),
         "{first:?}"
     );
     // Another run on the same cell is told too, with no source run.

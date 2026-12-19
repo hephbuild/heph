@@ -387,6 +387,15 @@ pub struct NestedNotMaterial {
     pub source: Box<dyn std::error::Error + Send + Sync>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Tests only: the running command flight's [`NestedAnswers`], set
+    /// around its source's `acquire`, so a fake source can record a nested
+    /// ask on it as the helper socket does for a real command (which a fake
+    /// has no socket for).
+    pub(crate) static FLIGHT_ANSWERS: Arc<NestedAnswers>;
+}
+
 /// The nested refreshes a command flight's own command asked for, as its
 /// helper socket answered them.
 #[derive(Debug, Default)]
