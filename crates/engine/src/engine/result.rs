@@ -8029,8 +8029,9 @@ impl Engine {
     }
 
     /// The deps' `transitive`s merged into one sandbox, and who declared
-    /// each entry of it.
-    async fn collect_transitive_deps(
+    /// each entry of it. Also a credential's fetch sandbox's, for its
+    /// source's tools (`credential_tools_transitive`).
+    pub(crate) async fn collect_transitive_deps(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         declarer: &Addr,
