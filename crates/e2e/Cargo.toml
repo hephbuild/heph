@@ -47,6 +47,9 @@ futures = "0.3"
 # `resources::clamp_is_logged_once_per_addr_per_request` captures the engine's
 # `info` line with a thread-local subscriber.
 tracing-subscriber = "0.3"
+# `group_selection::group_selection_narrowing_warns` reads a warning's fields
+# through its own layer.
+tracing = "0.1"
 anyhow = "1"
 tempfile = "3"
 # `codegen_index_write::write_back_still_sets_xattr` reads the stamp back;
