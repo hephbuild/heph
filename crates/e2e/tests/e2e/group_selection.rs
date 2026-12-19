@@ -920,10 +920,10 @@ target(name = "rs", driver = "bash", out = "rs.txt",
         (first[0].out.as_str(), first[1].out.as_str()),
         ("a1", "bx1")
     );
-    // Built here whatever the reads did: today the read memoizes its value
-    // on `G`'s own `hashin` (`read_deferred_value_cached`), and computing it
-    // builds every member of `G`, `data`'s included. Over-building only: the
-    // reader's key holds `lib` alone, as the asserts below show.
+    // The reads built `lib` alone
+    // (`deferred_read_group_builds_only_the_selection`); `:c` is built here
+    // so the edit below has a run to count.
+    assert_eq!(runs(&ws, "c"), 0);
     build(&ws, "//p:c").await?;
     let before = (runs(&ws, "c"), runs(&ws, "b"));
 
@@ -949,6 +949,54 @@ target(name = "rs", driver = "bash", out = "rs.txt",
         ("a2", "bx2")
     );
     assert_eq!((runs(&ws, "rl"), runs(&ws, "rs")), (2, 2));
+    Ok(())
+}
+
+/// `${read://p:G|lib}` builds what `:G|lib` as a dep builds, and nothing
+/// else: `data`'s `:bad` would fail the build, and neither the reader nor
+/// the dep consumer runs it.
+#[tokio::test]
+async fn deferred_read_group_builds_only_the_selection() -> anyhow::Result<()> {
+    let ws = abc_workspace(&format!(
+        r#"
+target(name = "bad", driver = "bash", out = "bad.txt", run = "echo >> @RUNS@/bad; exit 1")
+target(name = "G", driver = "group", deps = {{"lib": [":a"], "data": [":bad"]}})
+target(name = "rl", driver = "bash", out = "rl.txt",
+       run = "echo >> @RUNS@/rl; printf '%s' '${{read://p:G|lib}}' > $OUT")
+{}"#,
+        consumer("k", ":G|lib"),
+    ));
+    let read = build(&ws, "//p:rl").await?;
+    assert_eq!(read.out, "a1");
+    assert_eq!(runs(&ws, "bad"), 0, "the read builds lib alone");
+
+    let dep = build(&ws, "//p:k").await?;
+    assert_eq!(dep.out, "a.txt=a1");
+    assert_eq!(runs(&ws, "bad"), 0, "as the dep does");
+    assert_eq!(runs(&ws, "a"), 1);
+    Ok(())
+}
+
+/// Through an unnamed single-dep group, a read selects as a dep does: `:S|x`
+/// is `:b|x`, and `:T|x` over `group([":S"])` passes through twice. Each reads
+/// `b`'s `x`, as the dep `:S|x` stages it, and `:b` runs once.
+#[tokio::test]
+async fn deferred_read_group_pass_through() -> anyhow::Result<()> {
+    let ws = abc_workspace(&format!(
+        r#"
+target(name = "S", driver = "group", deps = [":b"])
+target(name = "T", driver = "group", deps = [":S"])
+target(name = "rs", driver = "bash", out = "rs.txt",
+       run = "printf '%s' '${{read://p:S|x}}' > $OUT")
+target(name = "rt", driver = "bash", out = "rt.txt",
+       run = "printf '%s' '${{read://p:T|x}}' > $OUT")
+{}"#,
+        consumer("k", ":S|x"),
+    ));
+    let built = build_all(&ws, &["//p:rs", "//p:rt", "//p:k"]).await?;
+    let outs: Vec<&str> = built.iter().map(|b| b.out.as_str()).collect();
+    assert_eq!(outs, ["bx1", "bx1", "bx.txt=bx1"]);
+    assert_eq!(runs(&ws, "b"), 1);
     Ok(())
 }
 
