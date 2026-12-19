@@ -272,6 +272,42 @@ func TestFactsOnlyRun(t *testing.T) {
 	}
 }
 
+// TestFactsOnlyWritesNoUnreadFacts (D60): a facts-only run over a package
+// contextcheck has facts about writes none of contextcheck's or findcall's:
+// nothing heph-govet runs reads them while contextcheck is refused (D24).
+// With contextcheck allowed, its facts are written again.
+func TestFactsOnlyWritesNoUnreadFacts(t *testing.T) {
+	ctxUnit := func(env []string) unit {
+		return unit{importPath: "c", args: []string{"-heph-facts-only=1"}, env: env, files: map[string]string{
+			"c.go": "// Package c passes contexts.\npackage c\n\nimport \"context\"\n\n" +
+				"// F takes a context.\nfunc F(ctx context.Context) { _ = ctx }\n\n" +
+				"// G makes one.\nfunc G() { F(context.Background()) }\n"}}
+	}
+	unread := func(res unitResult) []string {
+		t.Helper()
+		if res.code != 0 {
+			t.Fatalf("facts-only: exit %d\n%s", res.code, res.stderr)
+		}
+		var got []string
+		for _, f := range decodeFacts(t, res.vetxOut) {
+			pkg := reflect.TypeOf(f.Fact).Elem().PkgPath()
+			if strings.HasPrefix(pkg, "github.com/kkHAIKE/contextcheck") || strings.HasSuffix(pkg, "/passes/findcall") {
+				got = append(got, pkg)
+			}
+		}
+		return got
+	}
+	if got := unread(lintUnit(t, ctxUnit(nil))); len(got) != 0 {
+		t.Errorf("facts-only wrote facts nothing reads: %v", got)
+	}
+	allowed := append(os.Environ(), contextcheckEnv+"=1")
+	if got := unread(lintUnit(t, ctxUnit(allowed))); !slices.ContainsFunc(got, func(p string) bool {
+		return strings.HasPrefix(p, "github.com/kkHAIKE/contextcheck")
+	}) {
+		t.Errorf("with contextcheck allowed, facts-only wrote no contextcheck fact: %v", got)
+	}
+}
+
 // TestFactsOnlyUnsafe (D12): a facts-only run over a package importing
 // `unsafe` (no archive, no facts of its own) succeeds.
 func TestFactsOnlyUnsafe(t *testing.T) {
