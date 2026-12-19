@@ -247,7 +247,12 @@ skipped in silence.
   ref and refuses one with a group, since a runner is read whole. Skew either
   way is safe: an older cdylib sends the bare address and never trips the
   host's check (expansion still refuses the `|group`), and an older host
-  fails to parse a `|group` from a newer cdylib, a refusal as well.
+  fails to parse a `|group` from a newer cdylib, a refusal as well. The same
+  patch adds `Input.dep_name` (8, `string`): the name a transparent group
+  gave a dep, absent when unnamed. Skew either way is safe: an older cdylib
+  sends no name, which reads as unnamed, the only meaning it had; a newer
+  cdylib on an older host has its names dropped, so `:G|x` stages the whole
+  group as before (over-staging, never a wrong build).
 - **0.24.0** (break, wire) — attached targets. `GetResponse.meta` (2, a
   `TargetMeta`: doc, params with optional defaults, attach entries as
   declared, listed args, and `endpoints` (6, `EndpointDecl`: name,

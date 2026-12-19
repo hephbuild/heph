@@ -1170,6 +1170,17 @@ pub mod targetdef {
         /// It crosses the plugin seam on its own proto field.
         #[serde(skip)]
         pub origin: InputOrigin,
+        /// The name a transparent group gave this dep (`deps = {"lib":
+        /// [...]}`), empty when the dep is unnamed. Only a transparent def
+        /// may carry one (the engine refuses it anywhere else), and only
+        /// group expansion reads it; it never reaches a consumer, since
+        /// expansion clears it on every member it places.
+        ///
+        /// Hashed and serialized **only when non-empty**, so a def that
+        /// names no dep hashes and serializes byte-for-byte as before the
+        /// field existed.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub dep_name: String,
     }
 
     /// Every field but [`Input::origin`], in declaration order — the bytes the
@@ -1185,6 +1196,7 @@ pub mod targetdef {
                 hashed,
                 runtime,
                 origin: _,
+                dep_name,
             } = self;
             r#ref.hash(state);
             mode.hash(state);
@@ -1201,8 +1213,19 @@ pub mod targetdef {
             }
             hashed.hash(state);
             runtime.hash(state);
+            // Only a named dep writes anything here, so an unnamed one hashes
+            // as it did before the field existed. The tag starts with a NUL,
+            // which no `Addr` hash (the next element of a stream of inputs)
+            // can start with, so the stream stays unambiguous.
+            if !dep_name.is_empty() {
+                state.write(DEP_NAME_HASH_TAG);
+                dep_name.hash(state);
+            }
         }
     }
+
+    /// Written before a non-empty [`Input::dep_name`] in [`Input`]'s hash.
+    const DEP_NAME_HASH_TAG: &[u8] = b"\0dep_name\0";
 
     impl Input {
         /// Default flags: contributes to both hash and runtime.
@@ -1220,6 +1243,7 @@ pub mod targetdef {
                 hashed: true,
                 runtime: true,
                 origin: InputOrigin::Unspecified,
+                dep_name: String::new(),
             }
         }
     }
@@ -2547,6 +2571,56 @@ mod input_origin_tests {
             input_hash(&plain),
             "other keys still count"
         );
+    }
+
+    /// An unnamed dep hashes and serializes byte-for-byte as an `Input` did
+    /// before `dep_name` existed (the stream and the JSON pinned here are
+    /// origin/master's), so no def that names no dep moves. A name moves
+    /// both, and the JSON without the field still reads as unnamed.
+    #[test]
+    fn dep_name_off_the_hash_when_empty() {
+        use super::targetdef::{Input, InputMode};
+        use std::hash::{Hash, Hasher};
+        let r#ref =
+            super::TargetAddr::parse("//p:lib", &hmodel::htpkg::PkgBuf::from("")).expect("addr");
+        let annotations = std::collections::BTreeMap::from([("k".to_owned(), "v".to_owned())]);
+        let plain = Input::standard(
+            r#ref,
+            InputMode::Standard,
+            "group:0".to_owned(),
+            annotations,
+        );
+
+        // The stream origin/master's impl wrote: every field, no `dep_name`.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        plain.r#ref.hash(&mut h);
+        plain.mode.hash(&mut h);
+        plain.origin_id.hash(&mut h);
+        plain.annotations.hash(&mut h);
+        plain.hashed.hash(&mut h);
+        plain.runtime.hash(&mut h);
+        assert_eq!(input_hash(&plain), h.finish(), "an unnamed input re-keyed");
+
+        const GOLDEN: &str = r#"{"ref":"//p:lib","mode":"Standard","origin_id":"group:0","annotations":{"k":"v"},"hashed":true,"runtime":true}"#;
+        let json = serde_json::to_string(&plain).expect("serialize");
+        assert_eq!(json, GOLDEN, "an unnamed input's JSON moved");
+        let back: Input = serde_json::from_str(GOLDEN).expect("deserialize");
+        assert!(back.dep_name.is_empty());
+
+        let mut named = plain.clone();
+        named.dep_name = "lib".to_owned();
+        assert_ne!(
+            input_hash(&named),
+            input_hash(&plain),
+            "a name moves the hash"
+        );
+        let mut other = plain.clone();
+        other.dep_name = "data".to_owned();
+        assert_ne!(input_hash(&named), input_hash(&other), "names hash apart");
+        let named_json = serde_json::to_string(&named).expect("serialize");
+        assert_ne!(named_json, json, "a name moves the JSON");
+        let back: Input = serde_json::from_str(&named_json).expect("deserialize");
+        assert_eq!(back.dep_name, "lib");
     }
 }
 

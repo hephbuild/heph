@@ -40,6 +40,7 @@ fn is_introspect_outputs(addr: &Addr) -> bool {
 /// the managed bridge merges them into one list file).
 fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
     Input {
+        dep_name: String::new(),
         r#ref: TargetAddr {
             r#ref: fs_addr,
             output: None,
@@ -185,6 +186,10 @@ impl ParentOverride {
     }
 
     /// A group member as this routing places it in the parent's inputs.
+    ///
+    /// The member's `dep_name` is cleared: the name is the group's, read only
+    /// by expansion, and a consumer (its link, records and bridge) never sees
+    /// it, so renaming a dep swaps no visible fact.
     fn apply(&self, member: &Input) -> Input {
         Input {
             r#ref: member.r#ref.clone(),
@@ -194,6 +199,7 @@ impl ParentOverride {
             hashed: self.hashed,
             runtime: self.runtime,
             origin: self.origin,
+            dep_name: String::new(),
         }
     }
 }
@@ -1311,6 +1317,7 @@ mod tests {
 
     fn input(addr: &str, origin: &str, ann: &[(&str, &str)]) -> Input {
         Input {
+            dep_name: String::new(),
             r#ref: TargetAddr::parse(addr, &PkgBuf::from("")).expect("parse addr"),
             mode: InputMode::Tool,
             origin_id: origin.to_string(),
@@ -1322,6 +1329,22 @@ mod tests {
             runtime: true,
             origin: InputOrigin::Unspecified,
         }
+    }
+
+    /// D13: a member's dep name is the group's, read only by expansion. The
+    /// member placed in the consumer's inputs carries none, so no link,
+    /// record or bridge of the consumer ever sees it.
+    #[test]
+    fn apply_clears_dep_name() {
+        let parent = input("//p:G", "deps|0", &[]);
+        let mut member = input("//p:a", "group:0", &[]);
+        member.dep_name = "lib".to_owned();
+        let routing = ParentOverride::of(&parent);
+        let placed = routing.apply(&member);
+        assert_eq!(placed.r#ref.r#ref, member.r#ref.r#ref);
+        assert!(placed.dep_name.is_empty(), "{:?}", placed.dep_name);
+        let nested = routing.nested(&member).apply(&member);
+        assert!(nested.dep_name.is_empty());
     }
 
     // Regression: when a tool input refers to a transparent group, the parent

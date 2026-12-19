@@ -924,6 +924,7 @@ impl ManagedDriver for Driver {
                     .with_context(|| format!("parse `tar` {tar:?}"))?;
                 let tar = r#ref.to_string();
                 inputs.push(Input {
+                    dep_name: String::new(),
                     r#ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
@@ -948,6 +949,7 @@ impl ManagedDriver for Driver {
                     // must be one key.
                     srcs.push(r#ref.to_string());
                     inputs.push(Input {
+                        dep_name: String::new(),
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Unspecified,

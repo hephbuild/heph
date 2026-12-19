@@ -246,6 +246,7 @@ mod tests {
 
     fn tool_input() -> Input {
         Input {
+            dep_name: String::new(),
             r#ref: TargetAddr::parse("//p:t", &hmodel::htpkg::PkgBuf::from("p")).expect("addr"),
             mode: InputMode::Tool,
             origin_id: "tool:0".to_string(),
