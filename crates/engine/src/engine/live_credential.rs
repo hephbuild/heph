@@ -505,10 +505,6 @@ struct Failure {
 pub(crate) struct Seen(u64);
 
 /// What [`join_refresh`] came to.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient: `Acquired::derived_from` becomes an `Arc<[String]>` in the next commits"
-)]
 enum Joined {
     /// A failure is remembered (R-I7): no source runs.
     Remembered(String),
@@ -1179,10 +1175,6 @@ async fn join_refresh(
 /// What the shared refresh came to, for a holder outside a run: a remote
 /// cache whose material lapsed.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient: `Acquired::derived_from` becomes an `Arc<[String]>` in the next commits"
-)]
 pub(crate) enum SharedRefresh {
     /// New material, published in the cell.
     Acquired(Acquired),
@@ -1289,7 +1281,7 @@ async fn fetch(
             // The entry is what the kept resolution writes: a later refresh
             // re-runs that.
             kept: refresher.kept.clone(),
-            derived_from: hit.derived_from,
+            derived_from: hit.derived_from.into(),
         };
         cell.publish(a.clone());
         return Fetched::Acquired(a);

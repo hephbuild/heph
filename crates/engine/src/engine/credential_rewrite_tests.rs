@@ -168,7 +168,7 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
                         from_disk: false,
                         env_derived: false,
                         kept: None,
-                        derived_from: Vec::new(),
+                        derived_from: Vec::new().into(),
                     },
                 )
             })

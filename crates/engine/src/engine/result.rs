@@ -7053,6 +7053,7 @@ impl Engine {
                         execute_guard: _execute_guard,
                         live_log: _live_log,
                         streamed,
+                        credentials: _,
                     } = engine
                         .clone()
                         .execute(

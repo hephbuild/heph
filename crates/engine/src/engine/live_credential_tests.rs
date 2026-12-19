@@ -48,7 +48,7 @@ fn acquired(material: Material, key: &str) -> Acquired {
         from_disk: false,
         env_derived: false,
         kept: None,
-        derived_from: Vec::new(),
+        derived_from: Vec::new().into(),
     }
 }
 

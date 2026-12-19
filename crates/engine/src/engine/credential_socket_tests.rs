@@ -151,7 +151,7 @@ fn acquired(material: Material) -> Acquired {
         from_disk: false,
         env_derived: false,
         kept: None,
-        derived_from: Vec::new(),
+        derived_from: Vec::new().into(),
     }
 }
 
