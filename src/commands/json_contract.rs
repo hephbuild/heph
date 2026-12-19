@@ -614,6 +614,7 @@ mod tests {
                 ("", "\"no_sandbox\""),
                 ("", "\"no_source\""),
                 ("", "\"not_held\""),
+                ("", "\"during_sign_in\""),
                 ("", "\"unknown\""),
             ]),
             "SnapshotOnlyReason" => Hand(&[
@@ -1075,11 +1076,17 @@ mod tests {
             R::NoSandbox,
             R::NoSource,
             R::NotHeld,
+            R::DuringSignIn,
             R::Unknown,
         ];
         for r in all {
             match r {
-                R::TargetSource | R::NoSandbox | R::NoSource | R::NotHeld | R::Unknown => {}
+                R::TargetSource
+                | R::NoSandbox
+                | R::NoSource
+                | R::NotHeld
+                | R::DuringSignIn
+                | R::Unknown => {}
             }
         }
         let serde: Vec<String> = all

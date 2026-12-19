@@ -1491,6 +1491,10 @@ pub enum CannotRefreshReason {
     /// Nothing held records how the material was acquired: no kept
     /// resolution to re-run.
     NotHeld,
+    /// The hold is a sign-in's own command's (`heph auth login`): it is
+    /// served only what was acquired before the sign-in took its state's
+    /// lock, and never waits on a refresh under it.
+    DuringSignIn,
     /// A reason this build does not know, from a newer host.
     #[default]
     #[serde(other)]

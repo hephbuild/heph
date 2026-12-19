@@ -191,6 +191,7 @@ inspect failure	credential_refresh[].outcome.kind	"unknown"	free	default
 inspect failure	credential_refresh[].outcome{kind=armed}.first_point	number	free	default
 inspect failure	credential_refresh[].outcome{kind=armed}.floor_secs	number	free	default
 inspect failure	credential_refresh[].outcome{kind=armed}.lead_secs	number	free	default
+inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	"during_sign_in"	free	default
 inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	"no_sandbox"	free	default
 inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	"no_source"	free	default
 inspect failure	credential_refresh[].outcome{kind=cannot_refresh}.reason	"not_held"	free	default
@@ -429,6 +430,7 @@ run	credential_refresh[].outcome.kind	"unknown"	free	default
 run	credential_refresh[].outcome{kind=armed}.first_point	number	free	default
 run	credential_refresh[].outcome{kind=armed}.floor_secs	number	free	default
 run	credential_refresh[].outcome{kind=armed}.lead_secs	number	free	default
+run	credential_refresh[].outcome{kind=cannot_refresh}.reason	"during_sign_in"	free	default
 run	credential_refresh[].outcome{kind=cannot_refresh}.reason	"no_sandbox"	free	default
 run	credential_refresh[].outcome{kind=cannot_refresh}.reason	"no_source"	free	default
 run	credential_refresh[].outcome{kind=cannot_refresh}.reason	"not_held"	free	default
