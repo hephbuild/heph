@@ -3710,6 +3710,7 @@ impl Engine {
         outputs: OutputMatcher,
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
+        crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
         self.result_addr_impl(rs, addr, outputs, opts)
     }
 
@@ -7755,6 +7756,7 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<ExtendedTargetDef>> {
+        crate::engine::credential_flight::debug_assert_no_producer_flight("get_def", addr);
         rs.track_dep(addr).map_err(anyhow::Error::new)?;
         let rs = rs.with_parent(addr.clone());
         self.get_def_no_track(rs, addr).await

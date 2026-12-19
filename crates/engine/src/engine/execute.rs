@@ -63,6 +63,7 @@ impl Engine {
         exec_wrapper: Option<InteractiveWrapper>,
         flags: ExecuteFlags,
     ) -> anyhow::Result<Executed> {
+        crate::engine::credential_flight::debug_assert_no_producer_flight("execute", addr);
         let ExecuteFlags {
             shell,
             no_scratch,

@@ -400,6 +400,11 @@ pub struct Engine {
     /// Test-only: how many credential walks (phase B) ran.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) credential_walks: std::sync::atomic::AtomicUsize,
+    /// Test-only: run inside a producer flight, after `lock_target(P)` and
+    /// before `execute(P)` (I-W1's T10).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) producer_flight_hook:
+        parking_lot::Mutex<Option<crate::engine::credential::ProducerFlightHook>>,
     /// Serializes acquisition across processes, per resolution key. Two
     /// concurrent `heph` invocations must not both drive an interactive vendor
     /// CLI for the same credential.
@@ -1121,6 +1126,8 @@ impl Engine {
             credential_flights: hcore::hasync::StdCancellationToken::new(),
             #[cfg(any(test, feature = "test-support"))]
             credential_walks: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            producer_flight_hook: Default::default(),
             credential_lock,
             credential_store_swept: std::sync::Once::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),
