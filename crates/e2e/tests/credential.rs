@@ -3201,3 +3201,520 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], {pres
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Part B's flights (design §7): single flight, cancellation, I-W1.
+// ---------------------------------------------------------------------------
+
+/// Files a scenario synchronizes on: a counter each run appends to, and a
+/// gate the test opens.
+struct Gates {
+    dir: tempfile::TempDir,
+}
+
+impl Gates {
+    fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            dir: tempfile::tempdir()?,
+        })
+    }
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+    fn runs(&self) -> usize {
+        acquisitions(&self.path("counter"))
+    }
+    fn open(&self) -> anyhow::Result<()> {
+        Ok(std::fs::write(self.path("gate"), "")?)
+    }
+    /// A shell line that counts its run, waits for the gate, then runs `then`.
+    fn script(&self, then: &str) -> String {
+        format!(
+            "echo x >> '{c}'; while [ ! -e '{g}' ]; do sleep 0.02; done; {then}",
+            c = self.path("counter").display(),
+            g = self.path("gate").display(),
+        )
+    }
+}
+
+/// An `exec` credential named `name` running `script`, presented as `T`.
+fn exec_cred(name: &str, script: &str) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "{script}"], fields = {{"token": "token"}})],
+       ttl = "10m", present = {{"env": {{"T": "${{token}}"}}}})
+"#
+    )
+}
+
+const PRINT_TOKEN: &str = r#"printf '{\"token\":\"v\"}'"#;
+
+/// A consumer of `creds` (quoted addresses) that writes what `T` held.
+fn consumer(name: &str, creds: &str, extra: &str) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "bash", out = "o.txt", cache = False, {extra}
+       credentials = [{creds}], run = ["printf '%s' \"$T\" > o.txt"])
+"#
+    )
+}
+
+/// A producer credential `//auth:c` from `//auth:p`, whose run is `script`
+/// then writes the material; `p_extra` goes into P's target.
+fn producer_cred(ws: &htestkit::Workspace, script: &str, p_extra: &str) {
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "p", driver = "bash", cache = False, out = {{"credential": "cred.json"}}, {p_extra}
+       run = ["{script}; printf '{{\"token\":\"p\",\"expires_in\":600}}' > cred.json"])
+target(name = "c", driver = "auth.credential", sources = ["//auth:p"],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#
+        ),
+    );
+}
+
+fn addr(s: &str) -> heph::htaddr::Addr {
+    heph::htaddr::parse_addr(s).expect("a test address")
+}
+
+type Run = tokio::task::JoinHandle<anyhow::Result<()>>;
+
+/// `addr`'s result on `rs`, as its own task.
+fn spawn_result(
+    ws: &htestkit::Workspace,
+    rs: &Arc<heph::engine::request_state::RequestState>,
+    target: &str,
+) -> Run {
+    let (engine, rs, target) = (Arc::clone(&ws.engine), Arc::clone(rs), addr(target));
+    tokio::spawn(async move {
+        engine
+            .result_addr(
+                rs,
+                &target,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            )
+            .await
+            .map(drop)
+    })
+}
+
+/// `cred`'s acquisition on `rs`, from the root chain, as its own task.
+fn spawn_acquire(
+    ws: &htestkit::Workspace,
+    rs: &Arc<heph::engine::request_state::RequestState>,
+    cred: &str,
+) -> Run {
+    let (engine, rs, cred) = (Arc::clone(&ws.engine), Arc::clone(rs), addr(cred));
+    tokio::spawn(async move {
+        engine
+            .acquire_credential(&rs, &cred, &heph::engine::credential::Chain::root())
+            .await
+            .map(drop)
+    })
+}
+
+/// Poll `cond` until it holds; the scenario's deadline bounds the wait.
+async fn until(mut cond: impl FnMut() -> bool) {
+    while !cond() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+async fn deadline<F: std::future::Future<Output = anyhow::Result<()>>>(
+    ws: &htestkit::Workspace,
+    scenario: F,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(NESTED_DEADLINE, scenario)
+        .await
+        .with_context(|| format!("hung: {:?}", ws.engine.resource_snapshot()))?
+}
+
+fn is_cancelled(e: &anyhow::Error) -> bool {
+    hcore::hmemoizer::find::<hplugin::error::CancelledError>(e).is_some()
+}
+
+/// T5. One request: U declares C, C's source is P, and P depends on U. The
+/// walk of C resolves P on C's own edges, so the loop is a `CycleError`,
+/// not a wait. Guard (green at 439a9761f).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_through_the_producer_is_a_cycle_error() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    producer_cred(&ws, "true", r#"deps = ["//app:u"],"#);
+    ws.write_build_file("app", &consumer("u", r#""//auth:c""#, ""));
+    deadline(&ws, async {
+        let err = spawn_result(&ws, &ws.engine.new_state(), "//app:u")
+            .await?
+            .expect_err("a cycle through the producer fails");
+        let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(&err)
+            .with_context(|| format!("a CycleError, got: {err:#}"))?;
+        anyhow::ensure!(
+            cycle.path.contains(&addr("//auth:p")),
+            "the cycle passes through the producer: {:?}",
+            cycle.path
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// T7. One request, two consumers of C, whose command fails once both are
+/// attached: one walk, one run, and both consumers get its error.
+///
+/// Red-before at 439a9761f (two probes, two runs), not shown here: the walk
+/// counter and the waiter hook are part B's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_walk_is_not_repeated_for_a_second_consumer() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let g = Gates::new()?;
+    ws.write_build_file("auth", &exec_cred("c", &g.script("exit 3")));
+    ws.write_build_file(
+        "app",
+        &(consumer("u1", r#""//auth:c""#, "") + &consumer("u2", r#""//auth:c""#, "")),
+    );
+    let c = addr("//auth:c");
+    deadline(&ws, async {
+        let rs = ws.engine.new_state();
+        let (r1, r2) = (
+            spawn_result(&ws, &rs, "//app:u1"),
+            spawn_result(&ws, &rs, "//app:u2"),
+        );
+        until(|| ws.engine.credential_waiters_for_test(&c) == 2).await;
+        g.open()?;
+        for r in [r1, r2] {
+            r.await?.expect_err("both consumers get the failure");
+        }
+        anyhow::ensure!(g.runs() == 1, "one command run, got {}", g.runs());
+        let walks = ws.engine.credential_walks_for_test();
+        anyhow::ensure!(walks == 1, "one walk, got {walks}");
+        anyhow::ensure!(ws.engine.credential_flights_for_test() == 0);
+        Ok(())
+    })
+    .await
+}
+
+/// T9. R1's producer run is parked on a gate. R2, a second request, runs
+/// its own walk (its graph holds `C → P`) and joins R1's producer flight:
+/// P runs once.
+///
+/// Red-before at 439a9761f ("R2's graph holds `U → P`, not `C → P`") needs
+/// the edge hook backported; not shown here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_request_runs_its_own_walk_and_joins_the_producer_run() -> anyhow::Result<()> {
+    use heph::engine::credential_flight::Phase;
+    let ws = sandbox_pool_ws(8)?;
+    let g = Gates::new()?;
+    producer_cred(&ws, &g.script("true"), "");
+    ws.write_build_file(
+        "app",
+        &(consumer("u1", r#""//auth:c""#, "") + &consumer("u2", r#""//auth:c""#, "")),
+    );
+    let (c, p) = (addr("//auth:c"), addr("//auth:p"));
+    deadline(&ws, async {
+        let r1 = spawn_result(&ws, &ws.engine.new_state(), "//app:u1");
+        until(|| g.runs() == 1).await;
+        anyhow::ensure!(ws.engine.credential_phase_for_test(&c) == Some(Phase::Running));
+        let rs2 = ws.engine.new_state();
+        let r2 = spawn_result(&ws, &rs2, "//app:u2");
+        until(|| ws.engine.credential_waiters_for_test(&c) == 2).await;
+        anyhow::ensure!(
+            rs2.has_edge_for_test(&c, &p),
+            "R2's own walk put C → P on its graph"
+        );
+        g.open()?;
+        r1.await??;
+        r2.await??;
+        anyhow::ensure!(g.runs() == 1, "P ran once, got {}", g.runs());
+        Ok(())
+    })
+    .await
+}
+
+/// T24. A target with no credentials, and a consumer whose credential the
+/// cell already holds (a warm hit in A), touch no walk and no flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_credential_target_touches_no_walk_state() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let g = Gates::new()?;
+    g.open()?;
+    ws.write_build_file("auth", &exec_cred("c", &g.script(PRINT_TOKEN)));
+    ws.write_build_file(
+        "app",
+        &(r#"target(name = "plain", driver = "bash", out = "o.txt", cache = False, run = ["echo > o.txt"])
+"#
+        .to_owned()
+            + &consumer("u1", r#""//auth:c""#, "")
+            + &consumer("u2", r#""//auth:c""#, "")),
+    );
+    deadline(&ws, async {
+        spawn_result(&ws, &ws.engine.new_state(), "//app:plain").await??;
+        anyhow::ensure!(
+            ws.engine.credential_walks_for_test() == 0,
+            "no walk for a plain target"
+        );
+        anyhow::ensure!(ws.engine.credential_flights_for_test() == 0);
+        spawn_result(&ws, &ws.engine.new_state(), "//app:u1").await??;
+        let warm = ws.engine.credential_walks_for_test();
+        spawn_result(&ws, &ws.engine.new_state(), "//app:u2").await??;
+        anyhow::ensure!(
+            ws.engine.credential_walks_for_test() == warm,
+            "a warm hit in A walks nothing"
+        );
+        anyhow::ensure!(ws.engine.credential_flights_for_test() == 0);
+        anyhow::ensure!(g.runs() == 1);
+        Ok(())
+    })
+    .await
+}
+
+/// C1. The creator of a command flight is cancelled while another request
+/// waits on it: the command keeps running, once, and the waiter gets the
+/// material.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_the_creator_of_a_command_flight_with_a_waiter() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let g = Gates::new()?;
+    ws.write_build_file("auth", &exec_cred("c", &g.script(PRINT_TOKEN)));
+    let c = addr("//auth:c");
+    deadline(&ws, async {
+        let rs1 = ws.engine.new_state();
+        let r1 = spawn_acquire(&ws, &rs1, "//auth:c");
+        until(|| g.runs() == 1).await;
+        let r2 = spawn_acquire(&ws, &ws.engine.new_state(), "//auth:c");
+        until(|| ws.engine.credential_waiters_for_test(&c) == 2).await;
+        rs1.ctoken().cancel();
+        let e = r1.await?.expect_err("the creator was cancelled");
+        anyhow::ensure!(is_cancelled(&e), "{e:#}");
+        g.open()?;
+        r2.await??;
+        anyhow::ensure!(g.runs() == 1, "the command ran once, got {}", g.runs());
+        anyhow::ensure!(ws.engine.credential_flights_for_test() == 0);
+        Ok(())
+    })
+    .await
+}
+
+/// C2. The sole waiter of a command flight is cancelled: the command's
+/// process is killed, nothing is stored or remembered, and the next fetch
+/// runs the command again (it would wait forever on a flock left behind).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_the_sole_waiter_kills_the_command() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let g = Gates::new()?;
+    let pid = g.path("pid");
+    // The first run parks forever and records its pid; the second answers.
+    ws.write_build_file(
+        "auth",
+        &exec_cred(
+            "c",
+            &format!(
+                "echo x >> '{c}'; if [ $(wc -l < '{c}') = 1 ]; then echo $$ > '{p}'; while :; do sleep 0.02; done; fi; {PRINT_TOKEN}",
+                c = g.path("counter").display(),
+                p = pid.display(),
+            ),
+        ),
+    );
+    deadline(&ws, async {
+        let rs = ws.engine.new_state();
+        let r = spawn_acquire(&ws, &rs, "//auth:c");
+        until(|| std::fs::read_to_string(&pid).is_ok_and(|s| s.ends_with('\n'))).await;
+        let pid = std::fs::read_to_string(&pid)?.trim().to_owned();
+        rs.ctoken().cancel();
+        let e = r.await?.expect_err("the sole waiter was cancelled");
+        anyhow::ensure!(is_cancelled(&e), "{e:#}");
+        anyhow::ensure!(ws.engine.credential_flights_for_test() == 0);
+        until(|| {
+            !std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .await;
+        spawn_acquire(&ws, &ws.engine.new_state(), "//auth:c").await??;
+        anyhow::ensure!(g.runs() == 2, "the next fetch ran again, got {}", g.runs());
+        Ok(())
+    })
+    .await
+}
+
+/// C3. R1 is cancelled while its walk (phase B) waits on the runner its
+/// first source probes under. R2's own walk is untouched: it builds the
+/// runner and gets the material.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_b() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let g = Gates::new()?;
+    ws.write_build_file(
+        "r",
+        &format!(
+            r#"
+target(name = "r", driver = "bash", out = "runner.json", cache = False,
+       run = """{script}
+cat > $OUT <<'JSON'
+{{"version": 1, "fingerprint": "fp-r", "runner": "wrap", "config": {{"prefix": ["/usr/bin/env"]}}}}
+JSON""")
+"#,
+            script = g.script("true"),
+        ),
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [
+           heph.auth.exec(["heph-c3-absent-program"], runner = "//r:r", fields = {{"token": "token"}}),
+           heph.auth.exec(["sh", "-c", "{PRINT_TOKEN}"], fields = {{"token": "token"}}),
+       ],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#
+        ),
+    );
+    let c = addr("//auth:c");
+    deadline(&ws, async {
+        let rs1 = ws.engine.new_state();
+        let r1 = spawn_acquire(&ws, &rs1, "//auth:c");
+        let r2 = spawn_acquire(&ws, &ws.engine.new_state(), "//auth:c");
+        until(|| g.runs() >= 1 && ws.engine.credential_walks_for_test() == 2).await;
+        anyhow::ensure!(
+            ws.engine.credential_phase_for_test(&c).is_none(),
+            "no flight yet"
+        );
+        rs1.ctoken().cancel();
+        let e = r1.await?.expect_err("R1 was cancelled");
+        anyhow::ensure!(is_cancelled(&e), "{e:#}");
+        g.open()?;
+        r2.await??;
+        Ok(())
+    })
+    .await
+}
+
+/// C5 (cancelled) and T36 (dropped): the owner of a producer flight leaves
+/// while a joiner waits. The flight ends `Cancelled`, the joiner starts again
+/// from phase A as the new owner, and P runs again: nothing of the first run
+/// is remembered (I-W5).
+async fn a_producer_flights_owner_leaves(abort: bool) -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let g = Gates::new()?;
+    producer_cred(&ws, &g.script("true"), "");
+    let c = addr("//auth:c");
+    deadline(&ws, async {
+        let rs1 = ws.engine.new_state();
+        let r1 = spawn_acquire(&ws, &rs1, "//auth:c");
+        until(|| g.runs() == 1).await;
+        let r2 = spawn_acquire(&ws, &ws.engine.new_state(), "//auth:c");
+        until(|| ws.engine.credential_waiters_for_test(&c) == 2).await;
+        if abort {
+            r1.abort();
+            anyhow::ensure!(r1.await.is_err_and(|e| e.is_cancelled()));
+        } else {
+            rs1.ctoken().cancel();
+            let e = r1.await?.expect_err("the owner was cancelled");
+            anyhow::ensure!(is_cancelled(&e), "{e:#}");
+        }
+        until(|| g.runs() == 2).await;
+        g.open()?;
+        r2.await??;
+        anyhow::ensure!(
+            g.runs() == 2,
+            "P ran again for the new owner, got {}",
+            g.runs()
+        );
+        anyhow::ensure!(ws.engine.credential_flights_for_test() == 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "RED, part B bug: the joiner ends with the owner's cancellation instead of FlightCancelled, so it never takes over"]
+async fn a_producer_flights_cancelled_owner_hands_over() -> anyhow::Result<()> {
+    a_producer_flights_owner_leaves(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "RED, part B bug: HANGS past its own deadline; execute(P) blocks a worker in block_in_place after the owner's task is aborted"]
+async fn a_producer_flights_dropped_owner_hands_over() -> anyhow::Result<()> {
+    a_producer_flights_owner_leaves(true).await
+}
+
+/// T10, debug builds only (`InProducerFlight` is a debug assertion; CI runs
+/// the dev profile, where it is on). A producer flight that reaches a
+/// foreign engine edge (`result_addr` of another target, after
+/// `lock_target(P)`) trips I-W1 inside the flight: the owner's task and the
+/// joiner's, spawned on its own, both get `FlightPanicked` carrying the
+/// assertion, whichever of them polled the flight when it fired.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_flight_trips_on_a_foreign_engine_edge() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    producer_cred(&ws, "true", "");
+    ws.write_build_file(
+        "app",
+        r#"target(name = "other", driver = "bash", out = "o.txt", cache = False, run = ["echo > o.txt"])"#,
+    );
+    let c = addr("//auth:c");
+    let hook_c = c.clone();
+    ws.engine
+        .set_producer_flight_hook_for_test(Arc::new(move |engine, rs| {
+            let c = hook_c.clone();
+            Box::pin(async move {
+                until(|| engine.credential_waiters_for_test(&c) == 2).await;
+                let other = addr("//app:other");
+                // The assertion fires at the call, inside the flight's poll.
+                drop(
+                    Arc::clone(&engine)
+                        .result_addr(
+                            rs,
+                            &other,
+                            heph::engine::OutputMatcher::All,
+                            &heph::engine::ResultOptions::default(),
+                        )
+                        .await,
+                );
+            })
+        }));
+    deadline(&ws, async {
+        let a = spawn_acquire(&ws, &ws.engine.new_state(), "//auth:c");
+        let b = spawn_acquire(&ws, &ws.engine.new_state(), "//auth:c");
+        for r in [a, b] {
+            let e = r.await?.expect_err("the flight panicked");
+            let p = hcore::hmemoizer::find::<heph::engine::credential_flight::FlightPanicked>(&e)
+                .with_context(|| format!("a FlightPanicked, got: {e:#}"))?;
+            anyhow::ensure!(p.message.starts_with("I-W1:"), "{}", p.message);
+        }
+        anyhow::ensure!(ws.engine.credential_flights_for_test() == 0);
+        Ok(())
+    })
+    .await
+}
+
+/// T11, debug builds only: the producer flight's own `execute(P)`, with
+/// P's deps resolved in B and P declaring a credential of its own (joined in
+/// DAG order inside `execute(P)`), passes I-W1's assertion.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_flights_own_execute_passes_the_assertion() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let g = Gates::new()?;
+    g.open()?;
+    producer_cred(
+        &ws,
+        "test -n \\\"$T\\\"",
+        r#"deps = ["//dep:d"], credentials = ["//inner:d"],"#,
+    );
+    ws.write_build_file("inner", &exec_cred("d", &g.script(PRINT_TOKEN)));
+    ws.write_build_file(
+        "dep",
+        r#"target(name = "d", driver = "bash", out = "d.txt", cache = False, run = ["echo > d.txt"])"#,
+    );
+    ws.write_build_file("app", &consumer("u", r#""//auth:c""#, ""));
+    deadline(&ws, async {
+        spawn_result(&ws, &ws.engine.new_state(), "//app:u").await??;
+        anyhow::ensure!(g.runs() == 1, "P's own credential was acquired");
+        Ok(())
+    })
+    .await
+}

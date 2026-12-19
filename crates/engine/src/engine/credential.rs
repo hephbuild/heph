@@ -2215,8 +2215,16 @@ impl Engine {
             )
             .await?;
 
-        let run = Arc::clone(self)
-            .execute(
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = self.producer_flight_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(Arc::clone(self), Arc::clone(rs)).await;
+            }
+        }
+
+        let run =
+            crate::engine::credential_flight::outside_producer_flight(Arc::clone(self).execute(
                 rs.clone(),
                 target,
                 spec,
@@ -2229,7 +2237,7 @@ impl Engine {
                     outputs_are_material: true,
                     ..Default::default()
                 },
-            )
+            ))
             .await;
 
         // A credential source has no live log (its output is material), and
@@ -2765,6 +2773,14 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Test-only: run `hook` inside every producer flight, after
+    /// `lock_target(P)` and before `execute(P)`, on the flight's engine and
+    /// owner state.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_producer_flight_hook_for_test(&self, hook: ProducerFlightHook) {
+        *self.producer_flight_hook.lock() = Some(hook);
+    }
+
     fn credential_store(&self) -> CredentialStore {
         CredentialStore::new(&self.home)
     }
@@ -3278,6 +3294,12 @@ impl SourceContext for EngineSourceCtx<'_> {
 /// B and its flight, as the admission lapse rule does.
 const LAPSE_ROUNDS: usize = 3;
 
+/// Test-only: what a producer flight runs before `execute(P)`.
+#[cfg(any(test, feature = "test-support"))]
+pub type ProducerFlightHook = Arc<
+    dyn Fn(Arc<Engine>, Arc<RequestState>) -> futures::future::BoxFuture<'static, ()> + Send + Sync,
+>;
+
 /// Past the source's own `timeout`, how long heph waits for a command to
 /// report its own timeout before it stops the source itself (D-W13).
 const SOURCE_BOUND_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -3608,13 +3630,31 @@ impl Engine {
                             id: seed.id,
                         };
                         seed.phase.set(Phase::Running);
-                        let run = engine.producer_flight(&crs, &addr, &res);
+                        let producer = match &res.run {
+                            SourceRun::Producer { target, .. } => target.clone(),
+                            _ => addr.clone(),
+                        };
+                        // Polled by whichever waiter polls it: a panic is
+                        // every waiter's `FlightPanicked`, as a command
+                        // flight's is, not a poisoned `Shared`.
+                        let run = std::panic::AssertUnwindSafe(
+                            crate::engine::credential_flight::in_producer_flight(
+                                &producer,
+                                engine.producer_flight(&crs, &addr, &res),
+                            ),
+                        )
+                        .catch_unwind();
                         tokio::select! {
                             biased;
                             () = hcore::hasync::Cancellable::cancelled(&seed.token) => {
                                 Err(Arc::new(anyhow::Error::new(FlightCancelled)))
                             }
-                            r = run => r.map_err(Arc::new),
+                            r = run => match r {
+                                Ok(r) => r.map_err(Arc::new),
+                                Err(panic) => Err(Arc::new(anyhow::Error::new(FlightPanicked {
+                                    message: panic_payload_message(panic.as_ref()),
+                                }))),
+                            },
                         }
                     });
                     fut.boxed().shared()
@@ -3696,7 +3736,10 @@ fn panic_message(e: tokio::task::JoinError) -> String {
     if !e.is_panic() {
         return "the flight's task was cancelled".to_owned();
     }
-    let payload = e.into_panic();
+    panic_payload_message(e.into_panic().as_ref())
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
@@ -4702,3 +4745,7 @@ mod keys_golden;
 #[cfg(test)]
 #[path = "credential_kinds_tests.rs"]
 mod kinds_tests;
+
+#[cfg(test)]
+#[path = "credential_flight_engine_tests.rs"]
+mod flight_engine_tests;

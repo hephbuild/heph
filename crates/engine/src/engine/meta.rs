@@ -23,6 +23,7 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<ResultMeta> {
+        crate::engine::credential_flight::debug_assert_no_producer_flight("meta", addr);
         // Called with `addr` as the parent from `inner_result_addr`, which
         // already tracked it. Called from anywhere else (`inspect hashin`, a
         // fixpoint check), it enters the graph here, as `result_addr` does:

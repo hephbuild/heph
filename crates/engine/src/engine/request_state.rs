@@ -1982,6 +1982,16 @@ impl RequestState {
         self.data.dep_dag.lock().add_dep(from, to)
     }
 
+    /// Whether the request's graph holds the edge `from → to`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_edge_for_test(&self, from: &Addr, to: &Addr) -> bool {
+        let dag = self.data.dep_dag.lock();
+        match (dag.index(from), dag.index(to)) {
+            (Some(f), Some(t)) => dag.edges.contains(&edge_key(f, t)),
+            _ => false,
+        }
+    }
+
     /// Note that `addr` failed only because `root` did. Bounded per root: the
     /// first [`TookDown::NAMED`] addrs and a count, so a root that takes
     /// down thousands costs no more than one that takes down a few.

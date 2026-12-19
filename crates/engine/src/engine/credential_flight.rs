@@ -296,6 +296,64 @@ pub struct SourceTimedOut {
     pub after: std::time::Duration,
 }
 
+#[cfg(debug_assertions)]
+tokio::task_local! {
+    /// `Some(P)` while a producer flight for `P` is polled (I-W1). Scoped
+    /// *inside* the flight's shared future, so it holds whichever waiter's
+    /// task polls it; `execute(P)` runs with it set to `None`.
+    static IN_PRODUCER_FLIGHT: Option<hmodel::htaddr::Addr>;
+}
+
+/// Run a producer flight for `producer` with I-W1's debug check armed.
+pub(crate) async fn in_producer_flight<F: std::future::Future>(
+    producer: &hmodel::htaddr::Addr,
+    fut: F,
+) -> F::Output {
+    #[cfg(debug_assertions)]
+    {
+        IN_PRODUCER_FLIGHT.scope(Some(producer.clone()), fut).await
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = producer;
+        fut.await
+    }
+}
+
+/// Run a producer flight's own `execute(P)` with I-W1's debug check cleared:
+/// what `P`'s execute reaches (its own credentials, joined in DAG order) is
+/// `P`'s, not the flight's.
+pub(crate) async fn outside_producer_flight<F: std::future::Future>(fut: F) -> F::Output {
+    #[cfg(debug_assertions)]
+    {
+        IN_PRODUCER_FLIGHT.scope(None, fut).await
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        fut.await
+    }
+}
+
+/// I-W1, debug only: no producer flight reaches an engine edge (`edge` is its
+/// name, `addr` its target) other than through `execute(P)`. A flight that
+/// did would wait on another target's result while every joiner waits on it.
+#[inline]
+#[cfg_attr(
+    debug_assertions,
+    expect(clippy::panic, reason = "a debug assertion, compiled out of release")
+)]
+pub(crate) fn debug_assert_no_producer_flight(edge: &str, addr: &hmodel::htaddr::Addr) {
+    #[cfg(debug_assertions)]
+    if let Ok(Some(producer)) = IN_PRODUCER_FLIGHT.try_with(Clone::clone) {
+        panic!(
+            "I-W1: the producer flight for {producer} reached the engine edge {edge}({addr}); \
+             a producer flight resolves nothing after phase B"
+        );
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (edge, addr);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
