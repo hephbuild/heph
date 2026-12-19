@@ -3761,3 +3761,196 @@ async fn a_producer_flights_own_execute_passes_the_assertion() -> anyhow::Result
     })
     .await
 }
+
+// ---------------------------------------------------------------------------
+// Refresh mode: a lapsed credential re-runs from what produced it
+// ---------------------------------------------------------------------------
+
+/// A credential `name` whose exec source counts its runs in `counter`,
+/// yields `token`, lives `ttl`, needs `creds` (quoted addresses) and is
+/// presented as `var`.
+fn counted_exec(
+    name: &str,
+    counter: &std::path::Path,
+    token: &str,
+    ttl: &str,
+    creds: &str,
+    var: &str,
+) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{c}'; printf '{{\"token\":\"{token}\"}}'"],
+           fields = {{"token": "token"}}, credentials = [{creds}])],
+       ttl = "{ttl}", present = {{"env": {{"{var}": "${{token}}"}}}})
+"#,
+        c = counter.display()
+    )
+}
+
+/// Wait until `a`'s material is no longer usable, then a second more: what
+/// was acquired before it with the same lifetime has lapsed too, whichever
+/// way the whole-second expiry rounded.
+async fn until_lapsed(a: &heph::engine::credential::Acquired) {
+    while a
+        .material
+        .usable_at(std::time::SystemTime::now(), a.acquired_at)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+}
+
+/// T16. An SSO-style role on a session, both lapsed: the role's refresh
+/// starts the session's own refresh from its kept resolution, then runs the
+/// role's command. One session command, one role command, fresh material,
+/// and no walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_refresh_starts_the_inner_refresh_when_both_lapsed() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let (sess, role_runs) = (ws.dir.path().join("sess"), ws.dir.path().join("role"));
+    ws.write_build_file(
+        "auth",
+        &(counted_exec("sess", &sess, "s", "2s", "", "S")
+            + &counted_exec("role", &role_runs, "r", "2s", r#""//auth:sess""#, "R")),
+    );
+    let role = addr("//auth:role");
+    let root = heph::engine::credential::Chain::root();
+    deadline(&ws, async {
+        let first = ws
+            .engine
+            .acquire_credential(&ws.engine.new_state(), &role, &root)
+            .await?;
+        anyhow::ensure!((acquisitions(&sess), acquisitions(&role_runs)) == (1, 1));
+        until_lapsed(&first).await;
+        let walks = ws.engine.credential_walks_for_test();
+        let m = ws
+            .engine
+            .refresh_credential_source(&ws.engine.new_state(), &role, 0, &root)
+            .await?;
+        anyhow::ensure!(m.fields.get("token").map(String::as_str) == Some("r"));
+        anyhow::ensure!(
+            (acquisitions(&sess), acquisitions(&role_runs)) == (2, 2),
+            "one session command and one role command, got {:?}",
+            (acquisitions(&sess), acquisitions(&role_runs))
+        );
+        anyhow::ensure!(
+            ws.engine.credential_walks_for_test() == walks,
+            "a refresh walks nothing"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// T17, and T35 row (b). The role's session is sourced by a producer, and
+/// both lapsed: the role's refresh is `RefreshCannot` for the session (a
+/// target source), at once. The producer does not run again, nothing
+/// queues for the single `sandbox` slot, and nothing walks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_refresh_never_walks() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(1)?;
+    let (p_runs, role_runs) = (ws.dir.path().join("p"), ws.dir.path().join("role"));
+    ws.write_build_file(
+        "auth",
+        &(format!(
+            r#"
+target(name = "p", driver = "bash", cache = False, out = {{"credential": "cred.json"}},
+       run = ["echo x >> '{p}'; printf '{{\"token\":\"n\",\"expires_in\":2}}' > cred.json"])
+target(name = "n", driver = "auth.credential", sources = ["//auth:p"],
+       present = {{"env": {{"N": "${{token}}"}}}})
+"#,
+            p = p_runs.display()
+        ) + &counted_exec("role", &role_runs, "r", "2s", r#""//auth:n""#, "R")),
+    );
+    let role = addr("//auth:role");
+    let root = heph::engine::credential::Chain::root();
+    deadline(&ws, async {
+        let first = ws
+            .engine
+            .acquire_credential(&ws.engine.new_state(), &role, &root)
+            .await?;
+        anyhow::ensure!((acquisitions(&p_runs), acquisitions(&role_runs)) == (1, 1));
+        until_lapsed(&first).await;
+        let walks = ws.engine.credential_walks_for_test();
+        let err = ws
+            .engine
+            .refresh_credential_source(&ws.engine.new_state(), &role, 0, &root)
+            .await
+            .expect_err("a nested target source cannot refresh in place");
+        let cannot = hcore::hmemoizer::find::<heph::engine::credential::RefreshCannot>(&err)
+            .with_context(|| format!("a RefreshCannot, got: {err:#}"))?;
+        anyhow::ensure!(cannot.credential == addr("//auth:n"), "{err:#}");
+        anyhow::ensure!(
+            cannot.why == heph::engine::credential::CannotRefresh::TargetSource,
+            "{err:#}"
+        );
+        anyhow::ensure!(
+            (acquisitions(&p_runs), acquisitions(&role_runs)) == (1, 1),
+            "nothing ran again"
+        );
+        anyhow::ensure!(queued(&ws) == 0, "nothing queued for the slot");
+        anyhow::ensure!(ws.engine.credential_walks_for_test() == walks);
+        Ok(())
+    })
+    .await
+}
+
+/// T8, a positive control: one credential needed by two sources, each after
+/// a different credential, is acquired under two chain keys (the key before
+/// it), so it is walked and run once under each. The same chain again walks
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distinct_chain_keys_walk_twice() -> anyhow::Result<()> {
+    let ws = sandbox_pool_ws(8)?;
+    let d = ws.dir.path();
+    let runs = |n: &str| d.join(n);
+    let c_runs = runs("c");
+    ws.write_build_file(
+        "auth",
+        &[
+            counted_exec("c", &c_runs, "c", "10m", "", "C"),
+            counted_exec("x", &runs("x"), "x", "10m", "", "X"),
+            counted_exec("y", &runs("y"), "y", "10m", "", "Y"),
+            counted_exec(
+                "a",
+                &runs("a"),
+                "a",
+                "10m",
+                r#""//auth:x", "//auth:c""#,
+                "A",
+            ),
+            counted_exec(
+                "b",
+                &runs("b"),
+                "b",
+                "10m",
+                r#""//auth:y", "//auth:c""#,
+                "B",
+            ),
+        ]
+        .concat(),
+    );
+    let root = heph::engine::credential::Chain::root();
+    deadline(&ws, async {
+        for parent in ["//auth:a", "//auth:b"] {
+            ws.engine
+                .acquire_credential(&ws.engine.new_state(), &addr(parent), &root)
+                .await?;
+        }
+        anyhow::ensure!(
+            acquisitions(&c_runs) == 2,
+            "c under x's key and under y's, got {}",
+            acquisitions(&c_runs)
+        );
+        let walks = ws.engine.credential_walks_for_test();
+        anyhow::ensure!(walks == 6, "a, x, c, b, y, c, got {walks}");
+        ws.engine
+            .acquire_credential(&ws.engine.new_state(), &addr("//auth:a"), &root)
+            .await?;
+        anyhow::ensure!(ws.engine.credential_walks_for_test() == walks);
+        anyhow::ensure!(acquisitions(&c_runs) == 2);
+        Ok(())
+    })
+    .await
+}
