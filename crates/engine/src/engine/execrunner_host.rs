@@ -10,6 +10,7 @@
 use crate::engine::Engine;
 use crate::engine::request_state::RequestState;
 use crate::engine::result::{OutputMatcher, ResultOptions};
+use anyhow::Context as _;
 use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::registry::RunnerRegistry;
@@ -146,7 +147,11 @@ impl EngineRunnerHost {
     /// file, with nothing pointing at locks.
     async fn resolve(&self, request_id: &str, addr: &Addr) -> anyhow::Result<RunnerConfig> {
         let (engine, rs) = self.request(request_id)?;
-        resolve_config(&engine, rs, addr, &self.registry, Some(&self.parsed)).await
+        // A spawn's runner failure is reported as text, as it always was:
+        // only `prepare_runner`'s callers read its causes.
+        resolve_config(&engine, rs, addr, &self.registry, Some(&self.parsed))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
     }
 }
 
@@ -172,7 +177,9 @@ async fn resolve_config(
         // returns no artifacts leaves nothing to read.
         .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
         .await
-        .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+        // Typed causes kept: a credential walk tells a cycle from a skip by
+        // its `CycleError`.
+        .with_context(|| format!("runner {formatted}: resolve"))?;
 
     let hashout = res
         .artifacts_meta
