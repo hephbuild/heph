@@ -269,6 +269,12 @@ func main() {
 	if err != nil {
 		fatal(err.Error())
 	}
+	if opts.goroot != "" {
+		// go/importer reads std export data from the cfg, not `go list` (D57).
+		if err := serveStdExports(opts.goroot, opts.gotmp, unit.PackageFile); err != nil {
+			fatal(err.Error())
+		}
+	}
 
 	if opts.factsOnly {
 		os.Exit(runFactsOnly(unit, opts, cfgPath))

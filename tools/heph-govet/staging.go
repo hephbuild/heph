@@ -5,7 +5,8 @@ package main
 //
 // Some linters read the Go toolchain or the module's go.mod: gocritic
 // type-checks its embedded ruleguard rules against $GOROOT/src, depguard's
-// default rule expands `$gostd` from it, revive's importer reads it,
+// default rule expands `$gostd` from it, revive's importer finds std imports
+// under it (and reads their export data from the cfg, stdexport.go),
 // gomodguard and gomodguard_v2 read go.mod (and run `go env -json`), and
 // gomoddirectives runs `go list -m -json`. heph stages the workspace's Go and
 // the module's go.mod into the analyze target when its config names one of

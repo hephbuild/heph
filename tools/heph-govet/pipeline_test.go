@@ -182,8 +182,8 @@ func failingTool(t *testing.T, path, marker string) {
 // GOROOT a `go`) that record being run.
 //
 // Two linters that read the Go toolchain are left out, as D15 stages it for
-// them: revive's importer runs $GOROOT/bin/go for std imports (exemption E7,
-// spec A20), and gocritic type-checks its embedded ruleguard rules against
+// them: revive's importer finds std imports under $GOROOT/src (their export
+// data comes from the cfg, D57; a non-std one is exemption E7, spec A20), and gocritic type-checks its embedded ruleguard rules against
 // `fmt` from $GOROOT/src.
 func TestNoSubprocessNoEnv(t *testing.T) {
 	root := t.TempDir()
