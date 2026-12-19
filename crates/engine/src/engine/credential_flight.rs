@@ -356,6 +356,11 @@ pub enum NestedAnswer {
     ///
     /// [`RefreshCannot`]: crate::engine::credential::RefreshCannot
     Cannot,
+    /// It left at its bound ([`CredentialLockBusy`]): another process held
+    /// the credential's lock (D33).
+    ///
+    /// [`CredentialLockBusy`]: crate::engine::credential::CredentialLockBusy
+    Busy,
     /// It had not answered when the source ended.
     Pending,
 }
@@ -364,6 +369,7 @@ impl std::fmt::Display for NestedAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Cannot => "it cannot be refreshed in place",
+            Self::Busy => "another process held its lock",
             Self::Pending => "its refresh had not answered",
         })
     }
@@ -425,18 +431,28 @@ pub(crate) struct NestedAsk {
 impl NestedAsk {
     /// Record the refresh's outcome: material, or a failure that is not the
     /// refresh's to make, clears it; a refresh that cannot run in place
-    /// stays, as `Cannot`.
+    /// stays, as `Cannot`, and one that left at its bound, as `Busy`
+    /// (D-W14: neither says the asking command's source fails).
     pub(crate) fn answer<T>(self, outcome: &anyhow::Result<T>) {
-        let cannot = outcome.as_ref().err().is_some_and(|e| {
-            hcore::hmemoizer::find::<crate::engine::credential::RefreshCannot>(e).is_some()
+        let not_material = outcome.as_ref().err().and_then(|e| {
+            if hcore::hmemoizer::find::<crate::engine::credential::RefreshCannot>(e).is_some()
                 || hcore::hmemoizer::find::<crate::engine::credential::RunnerNotResolved>(e)
                     .is_some()
                 || hcore::hmemoizer::find::<NestedNotMaterial>(e).is_some()
+            {
+                Some(NestedAnswer::Cannot)
+            } else if hcore::hmemoizer::find::<crate::engine::credential::CredentialLockBusy>(e)
+                .is_some()
+            {
+                Some(NestedAnswer::Busy)
+            } else {
+                None
+            }
         });
         let mut open = self.answers.open.lock();
-        if cannot {
+        if let Some(answer) = not_material {
             if let Some(entry) = open.iter_mut().find(|(id, _, _)| *id == self.id) {
-                entry.2 = NestedAnswer::Cannot;
+                entry.2 = answer;
             }
         } else {
             open.retain(|(id, _, _)| *id != self.id);
@@ -646,6 +662,20 @@ mod tests {
             answers.unmet(),
             Some((addr("//auth:n"), NestedAnswer::Cannot)),
             "Cannot is preferred to an earlier pending ask"
+        );
+
+        // D-W14: a refresh that left at its bound stays, as Busy.
+        let answers = Arc::new(NestedAnswers::default());
+        answers.begin(addr("//auth:b")).answer(&Err::<(), _>(
+            anyhow::Error::new(crate::engine::credential::CredentialLockBusy {
+                addr: addr("//auth:b"),
+                waited: std::time::Duration::from_millis(500),
+            })
+            .context("refresh //auth:b"),
+        ));
+        assert_eq!(
+            answers.unmet(),
+            Some((addr("//auth:b"), NestedAnswer::Busy))
         );
     }
 }
