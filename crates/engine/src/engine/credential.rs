@@ -567,6 +567,86 @@ impl std::fmt::Display for ProbeTimedOut {
 
 impl std::error::Error for ProbeTimedOut {}
 
+/// A source's command asked for a runner its walk never resolved: neither
+/// the source's own `runner` nor one its probe named in `resolves`.
+///
+/// Every runner a credential's command runs under is resolved by the walk,
+/// on the credential's own request state, so its build is an edge of the
+/// dependency graph (a runner that depends on the credential's consumer is a
+/// cycle error) and never runs under the probe bound or inside a command. A
+/// runner first named at acquire would be built there, so it is refused.
+#[derive(Debug)]
+pub struct RunnerNotResolved {
+    pub credential: Addr,
+    /// The source's label, as the chain is read.
+    pub source: String,
+    pub runner: Addr,
+}
+
+impl std::fmt::Display for RunnerNotResolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "credential {}: source {} runs a command under runner {}, which its walk did not \
+             resolve; a source's command runs only under its own `runner` or one its probe \
+             asked about",
+            self.credential, self.source, self.runner
+        )
+    }
+}
+
+impl std::error::Error for RunnerNotResolved {}
+
+/// The runners one credential walk resolved, held as parsed configs.
+///
+/// Resolved on the credential's own request state (`rs.with_parent(C)`), so
+/// `C → runner` is an edge of the request's dependency graph, outside any
+/// probe bound. Holds [`hexecrunner::PreparedRunner`]s, never the runner
+/// targets' results, so nothing is pinned for the walk's length. Lives for
+/// one walk (or one refresh) and the acquire that follows it.
+#[derive(Default)]
+struct WalkRunners(std::sync::Mutex<Vec<Arc<hexecrunner::PreparedRunner>>>);
+
+impl WalkRunners {
+    fn get(&self, addr: &Addr) -> Option<Arc<hexecrunner::PreparedRunner>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|p| p.addr() == addr)
+            .cloned()
+    }
+
+    /// `addr`, resolved on `rs` the first time this walk names it.
+    async fn prepare(
+        &self,
+        engine: &Arc<Engine>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<Arc<hexecrunner::PreparedRunner>> {
+        if let Some(p) = self.get(addr) {
+            return Ok(p);
+        }
+        let prepared = Arc::new(engine.prepare_runner(Arc::clone(rs), addr).await?);
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = held.iter().find(|p| p.addr() == addr) {
+            return Ok(Arc::clone(p));
+        }
+        held.push(Arc::clone(&prepared));
+        Ok(prepared)
+    }
+}
+
+/// Whether `e` is, or wraps, a dependency cycle: a walk fails on one rather
+/// than skipping the source it was resolving for. Found through the walker,
+/// as the engine finds one: a cycle riding one member of an aggregate counts.
+fn is_cycle(e: &anyhow::Error) -> bool {
+    hcore::hmemoizer::find::<hplugin::error::CycleError>(e).is_some()
+}
+
 /// A credential whose source needs a credential already being acquired
 /// further up, under the source's `credentials` or as the source itself (a
 /// delegation): a loop, which no acquisition can finish. Its failure is the
@@ -1044,7 +1124,12 @@ impl Engine {
         // No context naming `addr` here: every error `walk_and_acquire`
         // returns names it already, and a consumer's failure names the
         // credential once.
-        let acquired = self.walk_and_acquire(rs, addr, def, chain).await?;
+        //
+        // On the credential's own state: everything the walk resolves (a
+        // runner, a nested credential, a producer) is an edge from `addr`, so
+        // a dependency back to its consumer is a cycle error, not a wait.
+        let crs = rs.with_parent(addr.clone());
+        let acquired = self.walk_and_acquire(&crs, addr, def, chain).await?;
         scrub_for_consumer(rs, chain, &acquired);
         cell.set(acquired.clone());
         Ok(acquired)
@@ -1066,7 +1151,8 @@ impl Engine {
         def: &CredentialDef,
         chain: &Chain,
     ) -> anyhow::Result<Acquired> {
-        let walk = self.walk_chain(rs, addr, def).await?;
+        let runners = WalkRunners::default();
+        let walk = self.walk_chain_on(rs, addr, def, &runners).await?;
         let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
             // A chain that applies nowhere but *could* be repaired by signing in
             // is a different failure from one that could not, and the difference
@@ -1102,7 +1188,7 @@ impl Engine {
             }
             .into());
         };
-        self.acquire_source(rs, addr, def, step.index, &step.label, chain)
+        self.acquire_source(rs, addr, def, step.index, chain, &runners)
             .await
     }
 
@@ -1113,18 +1199,23 @@ impl Engine {
     /// own credentials first, whose keys make this one's identity-specific;
     /// then the store; then the source itself under the cross-process lock,
     /// checked for its kind, bounded by `ttl` and stored.
+    ///
+    /// `rs` is the credential's own state, and `runners` what its walk (or
+    /// the refresh's probe) resolved: a command runs only under those.
     async fn acquire_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         def: &CredentialDef,
         index: usize,
-        label: &str,
         chain: &Chain,
+        runners: &WalkRunners,
     ) -> anyhow::Result<Acquired> {
         let source = def.sources.get(index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
         })?;
+        let label = source.label();
+        let label = label.as_str();
 
         // The parents this source itself needs, acquired first — their keys are
         // what makes this credential's key identity-specific. `descend` is what
@@ -1198,7 +1289,7 @@ impl Engine {
 
         let acquired_at = SystemTime::now();
         let mut material = self
-            .acquire_from(rs, addr, source, &key, &inner)
+            .acquire_from(rs, addr, source, &key, &inner, runners)
             .await
             .map_err(|e| {
                 // A delegation that closes a loop: the loop's failure, as
@@ -1312,10 +1403,15 @@ impl Engine {
         if let Some(a) = cell.usable_from(SystemTime::now(), source_index) {
             return Ok(a.material);
         }
-        let skip = match self.probe_source(rs, addr, source).await {
+        // On the credential's own state, as a walk is: what the probe and the
+        // acquire resolve are edges from `addr`.
+        let crs = rs.with_parent(addr.clone());
+        let runners = WalkRunners::default();
+        let skip = match self.probe_source(&crs, addr, source, &runners).await {
             Ok(skip) => skip,
-            // A probe that did not answer fails the refresh as itself.
-            Err(e) if e.is::<ProbeTimedOut>() => return Err(e),
+            // A probe that did not answer fails the refresh as itself, and so
+            // does a runner that closes a dependency cycle.
+            Err(e) if e.is::<ProbeTimedOut>() || is_cycle(&e) => return Err(e),
             Err(e) => Some(Skip::because(format!("{e:#}"))),
         };
         if let Some(Skip { reason, .. }) = skip {
@@ -1329,7 +1425,7 @@ impl Engine {
         // cannot read is refused here rather than handed to the helper.
         let label = source.label();
         let acquired = self
-            .acquire_source(rs, addr, &def, source_index, &label, chain)
+            .acquire_source(&crs, addr, &def, source_index, chain, &runners)
             .await
             .with_context(|| format!("refresh credential {addr} via {label}"))?;
         let material = acquired.material.clone();
@@ -1419,12 +1515,30 @@ impl Engine {
     ///
     /// Fails only on a probe that does not answer within [`PROBE_BOUND`]
     /// ([`ProbeTimedOut`]): no source after it is probed, since choosing one
-    /// would switch identity because a tool was slow.
+    /// would switch identity because a tool was slow. And on a source's runner
+    /// that closes a dependency cycle ([`CycleError`]), which no source below
+    /// it repairs.
+    ///
+    /// [`CycleError`]: hplugin::error::CycleError
     pub async fn walk_chain(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         def: &CredentialDef,
+    ) -> anyhow::Result<Vec<WalkStep>> {
+        let crs = rs.with_parent(addr.clone());
+        self.walk_chain_on(&crs, addr, def, &WalkRunners::default())
+            .await
+    }
+
+    /// [`walk_chain`](Self::walk_chain) on the credential's own state `rs`,
+    /// resolving each probed source's runner into `runners`.
+    async fn walk_chain_on(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &CredentialDef,
+        runners: &WalkRunners,
     ) -> anyhow::Result<Vec<WalkStep>> {
         let mut out = Vec::with_capacity(def.sources.len());
         let mut chosen = false;
@@ -1447,11 +1561,13 @@ impl Engine {
                 });
                 continue;
             }
-            let skip = match self.probe_source(rs, addr, source).await {
+            let skip = match self.probe_source(rs, addr, source, runners).await {
                 Ok(skip) => skip,
                 // A probe that did not answer said nothing about whether its
                 // source applies: the walk fails rather than fall through.
-                Err(e) if e.is::<ProbeTimedOut>() => return Err(e),
+                // A runner that closes a cycle is a broken graph, which the
+                // next source down would only hide.
+                Err(e) if e.is::<ProbeTimedOut>() || is_cycle(&e) => return Err(e),
                 // A probe that *errors* is a skip with the error as the reason:
                 // it answers "not applicable here" just as well as a clean miss,
                 // and turning it into a build failure would make an unrelated
@@ -1473,16 +1589,29 @@ impl Engine {
     }
 
     /// `Ok(None)` = applicable. `Ok(Some(skip))` = skipped, with the reason.
+    ///
+    /// A source whose `when` holds has its own `runner` resolved into
+    /// `runners` first, on `rs` and outside the probe's bound: a runner's
+    /// build is a build, which waits for its pools like any other, not a
+    /// probe that hangs.
     async fn probe_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         source: &SourceDecl,
+        runners: &WalkRunners,
     ) -> anyhow::Result<Option<Skip>> {
         if let Some(when) = &source.when
             && let Some(reason) = when.unmet(&host_env)
         {
             return Ok(Some(Skip::because(reason)));
+        }
+        if let Some(runner) = source.runner() {
+            let runner_addr = self.parse_credential_addr(runner, addr)?;
+            runners
+                .prepare(self, rs, &runner_addr)
+                .await
+                .with_context(|| format!("resolve runner {runner_addr}"))?;
         }
         // A target has no cheap probe — you cannot ask "is this applicable
         // here?" of a target without running it — so it is selected by `when`
@@ -1498,6 +1627,7 @@ impl Engine {
             addr,
             source,
             chain: None,
+            runners,
         };
         let probe = kind.probe(&ctx, &config);
         Ok(
@@ -1712,12 +1842,17 @@ impl Engine {
     /// host's: probing the host for a program that lives in a devenv shell answers
     /// the wrong question, and answering it wrongly is how a chain silently picks
     /// the next source down.
+    ///
+    /// The runner is resolved into the walk's `runners` (on `rs`, the
+    /// credential's own state) when the source did not name it already, so a
+    /// command the source runs later may run under it.
     async fn probe_program(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         program: &str,
         runner: Option<&str>,
+        runners: &WalkRunners,
     ) -> anyhow::Result<Option<String>> {
         let Some(runner) = runner else {
             // A name with a `/` is a path, as `execvp` reads it: never looked
@@ -1731,6 +1866,10 @@ impl Engine {
                 .then(|| format!("`{program}` not found on PATH")));
         };
         let runner_addr = self.parse_credential_addr(runner, addr)?;
+        let prepared = runners
+            .prepare(self, rs, &runner_addr)
+            .await
+            .with_context(|| format!("resolve runner {runner_addr}"))?;
         // `command -v` through a POSIX shell is the portable "does this resolve
         // here" question, and it is the only one that can be asked *inside*
         // another environment without running the tool itself.
@@ -1751,7 +1890,7 @@ impl Engine {
             ctty: false,
         };
         let out = hexecrunner::output(
-            hexecrunner::RunnerRef::target(rs.request_id(), &runner_addr),
+            hexecrunner::RunnerRef::prepared(&prepared),
             spec,
             rs.ctoken(),
         )
@@ -1767,6 +1906,7 @@ impl Engine {
         source: &SourceDecl,
         key: &str,
         chain: &Chain,
+        runners: &WalkRunners,
     ) -> anyhow::Result<Material> {
         let Some((_, kind)) = self.source_component(source)? else {
             let target = source.target().unwrap_or_default();
@@ -1782,6 +1922,7 @@ impl Engine {
             addr,
             source,
             chain: Some(chain),
+            runners,
         };
         match kind.acquire(&ctx, &config).await? {
             SourceAcquired::Material(m) => Ok(m),
@@ -1818,6 +1959,13 @@ impl Engine {
         key: &str,
         chain: &Chain,
     ) -> anyhow::Result<Material> {
+        // A delegation back into the chain is a loop, and `acquire_credential`
+        // says so before anything is resolved. Resolving the spec first would
+        // commit `rs`'s credential → `target` to the graph, and the loop would
+        // surface as a dependency cycle instead.
+        if chain.loop_through(target).is_some() {
+            return Ok(self.acquire_credential(rs, target, chain).await?.material);
+        }
         let spec = Arc::clone(self).get_spec(rs.clone(), target).await?;
         if spec.driver == DRIVER_NAME {
             // Delegation: take that credential's material, apply this
@@ -1846,6 +1994,10 @@ impl Engine {
     /// deps, its admission for cpu and a `sandbox` slot — which is sound only
     /// because nothing up the stack holds any of them: a consumer acquires
     /// before its execute lock and admission (`Engine::acquire_credentials`).
+    ///
+    /// `rs` is the credential's own state, so the producer and everything it
+    /// resolves are edges from the credential: a producer that depends on the
+    /// credential's consumer is a cycle error.
     async fn material_from_producer(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1941,6 +2093,7 @@ impl Engine {
         source: &SourceDecl,
         req: CommandRequest,
         chain: &Chain,
+        runners: &WalkRunners,
     ) -> anyhow::Result<Vec<u8>> {
         let CommandRequest {
             argv,
@@ -2031,8 +2184,19 @@ impl Engine {
             }
         }
 
-        let runner_addr = runner
-            .map(|r| self.parse_credential_addr(r, addr))
+        // Only a runner the walk resolved: building one here would put a
+        // build inside a command, off the credential's graph.
+        let prepared = runner
+            .map(|r| {
+                let runner_addr = self.parse_credential_addr(r, addr)?;
+                runners.get(&runner_addr).ok_or_else(|| {
+                    anyhow::Error::new(RunnerNotResolved {
+                        credential: addr.clone(),
+                        source: source.label(),
+                        runner: runner_addr,
+                    })
+                })
+            })
             .transpose()?;
         // The probe answered with `which::which` against *this* PATH, so the
         // spawn has to ask the same question or the two disagree: a bare program
@@ -2040,7 +2204,7 @@ impl Engine {
         // which is `/usr/bin:/bin` — where neither `aws` nor `gcloud` nor `vault`
         // is installed on any supported target. Under a runner the runner supplies
         // the PATH and resolves the name itself, so leave it alone there.
-        let program_path = match runner_addr {
+        let program_path = match prepared {
             None => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
             Some(_) => PathBuf::from(program),
         };
@@ -2055,8 +2219,8 @@ impl Engine {
             setsid: false,
             ctty: false,
         };
-        let runner_ref = match &runner_addr {
-            Some(a) => hexecrunner::RunnerRef::target(rs.request_id(), a),
+        let runner_ref = match &prepared {
+            Some(p) => hexecrunner::RunnerRef::prepared(p),
             None => hexecrunner::RunnerRef::local(),
         };
         // The command's own token: the request's cancel forwarded to it, and
@@ -2064,8 +2228,8 @@ impl Engine {
         // rather than raced against the wait, because the wait may hold its
         // thread (the output park on macOS) and a race would not be polled
         // until it let go; cancelling the token is what stops the process.
-        // The clock covers the runner's preparation too, which the probe has
-        // already done for this request.
+        // The clock covers the runner's preparation too (its session, not its
+        // build: the walk resolved the runner already).
         let deadline = hcore::hasync::StdCancellationToken::new();
         let _watchdog = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(enclose::enclose!(
             (rs.ctoken() => parent, deadline => token) async move {
@@ -2838,6 +3002,9 @@ struct EngineSourceCtx<'a> {
     source: &'a SourceDecl,
     /// `None` on a probe, which runs no command of the source's own.
     chain: Option<&'a Chain>,
+    /// The runners the walk resolved: `resolves` adds the one it names, and
+    /// `run_command` runs only under one of them.
+    runners: &'a WalkRunners,
 }
 
 #[async_trait::async_trait]
@@ -2856,7 +3023,7 @@ impl SourceContext for EngineSourceCtx<'_> {
         runner: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
         self.engine
-            .probe_program(self.rs, self.addr, program, runner)
+            .probe_program(self.rs, self.addr, program, runner, self.runners)
             .await
     }
 
@@ -2866,7 +3033,7 @@ impl SourceContext for EngineSourceCtx<'_> {
         };
         let stdout = self
             .engine
-            .run_acquire_command(self.rs, self.addr, self.source, req, chain)
+            .run_acquire_command(self.rs, self.addr, self.source, req, chain, self.runners)
             .await?;
         Ok(CommandOutput { stdout })
     }
