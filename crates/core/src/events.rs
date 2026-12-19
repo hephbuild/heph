@@ -1462,6 +1462,11 @@ pub enum RefreshFailReason {
     /// The file cannot be replaced (a bind-mounted single file).
     FilePinned,
     /// The declaration no longer declares the source the run read.
+    ///
+    /// No longer produced since review round 5 (a refresh re-runs the kept
+    /// resolution and reads no declaration); kept so older session
+    /// recordings and `--json` consumers (`credential_refresh[]`'s
+    /// `reason.kind`) still read.
     DeclarationChanged,
     /// A failure with no kind of its own (the declaration failing to
     /// resolve, the material failing its kind check, the store refusing the

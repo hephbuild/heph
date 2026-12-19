@@ -356,10 +356,6 @@ async fn each_outcome_emits_its_typed_event() {
             (FailReason::Cancelled, RefreshFailReason::Cancelled),
             (FailReason::RenderFailed, RefreshFailReason::RenderFailed),
             (FailReason::WriteFailed, RefreshFailReason::WriteFailed),
-            (
-                FailReason::DeclarationChanged,
-                RefreshFailReason::DeclarationChanged,
-            ),
             (FailReason::Other, RefreshFailReason::Other),
         ]
         .into_iter()
@@ -1226,12 +1222,6 @@ async fn a_failure_hint_gives_each_reason_its_own_next_action() {
             FailReason::RenderFailed,
             false,
             &["(render_failed)", "presentation"],
-        ),
-        (
-            true,
-            FailReason::DeclarationChanged,
-            false,
-            &["(declaration_changed)", "Run again"],
         ),
         (
             true,

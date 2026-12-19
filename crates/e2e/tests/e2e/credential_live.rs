@@ -21,7 +21,7 @@ use anyhow::Context as _;
 use heph::engine::Engine;
 use heph::engine::credential::{Acquired, Chain};
 use heph::engine::credential_refresh::{Clock, Timing};
-use heph::engine::live_credential::{CannotRefresh, FailReason, LiveCredential, LiveRun, Outcome};
+use heph::engine::live_credential::{CannotRefresh, LiveCredential, LiveRun, Outcome};
 use heph::engine::wall_clock::WallClock;
 use heph::htaddr::{Addr, parse_addr};
 use std::path::{Path, PathBuf};
@@ -200,6 +200,18 @@ async fn kept_def(
         .get_spec(engine.new_state(), addr)
         .await?;
     hbuiltins::plugincredential::parse_declaration(&spec)
+}
+
+/// What a run's first fetch of `addr` on `engine` holds before it has run
+/// anything: the source it chose and the resolution it keeps, resolved from
+/// the declaration `engine` reads now. A refresh re-runs that resolution
+/// and reads no declaration (refresh mode, D-W18), so a hold that kept none
+/// cannot refresh at all (`NotHeld`).
+async fn kept_hold(engine: &Arc<Engine>, addr: &Addr) -> anyhow::Result<Acquired> {
+    Ok(engine
+        .live_credential(&engine.new_state(), addr, never_acquired())
+        .await?
+        .held())
 }
 
 /// A live hold of `held` on `engine`, over a def kept earlier, perhaps by
@@ -476,6 +488,7 @@ async fn refresh_ahead_neither_resolves_a_spec_nor_probes() -> anyhow::Result<()
     );
     let addr = parse_addr(CRED)?;
     let def = kept_def(&ws.engine, &addr).await?;
+    let held = kept_hold(&ws.engine, &addr).await?;
     ws.write_build_file("auth", "this is not starlark(\n");
     let engine = ws.reopen()?;
     assert!(
@@ -485,7 +498,7 @@ async fn refresh_ahead_neither_resolves_a_spec_nor_probes() -> anyhow::Result<()
             .is_err(),
         "the declaration no longer resolves"
     );
-    let live = live_on(&engine, &addr, &def, never_acquired());
+    let live = live_on(&engine, &addr, &def, held);
 
     let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
     assert!(
@@ -531,7 +544,7 @@ async fn a_refresh_before_the_held_entrys_point_runs_the_source() -> anyhow::Res
     std::fs::write(&fresh, "")?;
     let addr = parse_addr(CRED)?;
     let def = kept_def(&ws.engine, &addr).await?;
-    let live = live_on(&ws.engine, &addr, &def, never_acquired());
+    let live = live_on(&ws.engine, &addr, &def, kept_hold(&ws.engine, &addr).await?);
     let first = tokio::time::timeout(BOUND, live.refresh()).await?;
     assert!(matches!(first, Outcome::Refreshed { .. }), "{first:?}");
     assert_eq!(token(&live.held().material), "t1");
@@ -554,10 +567,9 @@ async fn a_refresh_before_the_held_entrys_point_runs_the_source() -> anyhow::Res
 }
 
 /// The nested-path workspace: `//auth:c`'s one source names `//auth:p` as a
-/// credential of its own. `c`'s command, when `edited`, yields another
-/// token.
-fn nested_workspace(ws: &Workspace, ran: &Path, edited: bool) {
-    let token = if edited { "edited" } else { "kept" };
+/// credential of its own. `c`'s command yields the token `kept`.
+fn nested_workspace(ws: &Workspace, ran: &Path) {
+    let token = "kept";
     ws.write_build_file(
         "auth",
         &format!(
@@ -585,7 +597,7 @@ async fn a_source_with_its_own_credentials_refreshes_through_the_bounded_nested_
 -> anyhow::Result<()> {
     let ws = Workspace::new();
     let ran = ws.dir.path().join("ran");
-    nested_workspace(&ws, &ran, false);
+    nested_workspace(&ws, &ran);
     let live = ws
         .engine
         .live_credential(&ws.engine.new_state(), &parse_addr(CRED)?, never_acquired())
@@ -594,41 +606,6 @@ async fn a_source_with_its_own_credentials_refreshes_through_the_bounded_nested_
     assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
     assert_eq!(token(&live.held().material), "kept");
     assert_eq!(runs_lines(&ran), 1);
-    Ok(())
-}
-
-/// R-I5: a nested source whose declaration was edited mid-run is not
-/// refreshed from the edit: the outcome is `failed{declaration_changed}`,
-/// and the edited command never runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_declaration_edited_mid_run_reports_failed_declaration_changed() -> anyhow::Result<()> {
-    let ws = Workspace::new();
-    let ran = ws.dir.path().join("ran");
-    nested_workspace(&ws, &ran, false);
-    let addr = parse_addr(CRED)?;
-    let def = kept_def(&ws.engine, &addr).await?;
-    nested_workspace(&ws, &ran, true);
-    let engine = ws.reopen()?;
-    assert_ne!(
-        kept_def(&engine, &addr).await?,
-        def,
-        "the engine reads the edit"
-    );
-    let live = live_on(&engine, &addr, &def, never_acquired());
-
-    let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
-    assert!(
-        matches!(
-            outcome,
-            Outcome::Failed {
-                reason: FailReason::DeclarationChanged,
-                ..
-            }
-        ),
-        "{outcome:?}"
-    );
-    assert_eq!(runs_lines(&ran), 0, "nothing ran from the edit");
-    assert_eq!(token(&live.held().material), "", "nothing adopted");
     Ok(())
 }
 
@@ -737,6 +714,7 @@ async fn a_declaration_edited_mid_run_refreshes_from_the_kept_def() -> anyhow::R
     declare("kept");
     let addr = parse_addr(CRED)?;
     let def = kept_def(&ws.engine, &addr).await?;
+    let held = kept_hold(&ws.engine, &addr).await?;
     declare("edited");
     let engine = ws.reopen()?;
     assert_ne!(
@@ -744,7 +722,7 @@ async fn a_declaration_edited_mid_run_refreshes_from_the_kept_def() -> anyhow::R
         def,
         "the engine reads the edit"
     );
-    let live = live_on(&engine, &addr, &def, never_acquired());
+    let live = live_on(&engine, &addr, &def, held);
 
     let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
     assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");

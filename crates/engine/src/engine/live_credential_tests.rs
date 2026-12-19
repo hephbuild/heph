@@ -1288,11 +1288,6 @@ fn a_first_fetch_reuses_only_its_own_sources_failure() {
             )),
             false,
         ),
-        (
-            "declaration changed",
-            failed(Some(DeclarationChanged { addr: addr("c") }.into())),
-            false,
-        ),
         ("raised by the refresh", failed(None), false),
     ];
     for (name, fetched, reused) in rows {
