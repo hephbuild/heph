@@ -670,18 +670,24 @@ target(name = "c", driver = "auth.credential",
         )
         .await?;
     assert_eq!(runs_lines(&ran_p), 1);
-    // `p` lapsed: its entry is gone, and an engine that never held it
-    // refreshes `c`.
-    std::fs::remove_file(ws.engine.home.join("auth").join(format!("{}.json", p.key)))?;
-    let engine = ws.reopen()?;
+    // Before the sign-in takes the lock: `c` kept no resolution, so this
+    // resolves its source, a first fetch of `p`, which waits on another
+    // process's sign-in with no bound (T31). Under the lock held below it
+    // would wait on this test's own hold. `p` is in the cell: nothing runs.
+    let engine = Arc::clone(&ws.engine);
+    let live = tokio::time::timeout(
+        BOUND,
+        engine.live_credential(&engine.new_state(), &parse_addr(CRED)?, never_acquired()),
+    )
+    .await??;
+    assert_eq!(runs_lines(&ran_p), 1);
+    // `p` lapsed: it is gone from this process and from the store.
+    engine.forget_credential(&parse_addr("//auth:p")?)?;
     let login = heph::engine::credential::CredentialLock::new(
         heph::engine::LockBackend::Fs,
         engine.home.join("lock").join("auth"),
     );
     let held = login.write(&p.key).await?;
-    let live = engine
-        .live_credential(&engine.new_state(), &parse_addr(CRED)?, never_acquired())
-        .await?;
 
     let started = std::time::Instant::now();
     let outcome = tokio::time::timeout(Duration::from_secs(15), live.refresh())
