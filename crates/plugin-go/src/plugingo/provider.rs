@@ -4070,9 +4070,10 @@ impl ProviderInner {
     ///   default config. The importer's config is not an input of it (A15), so
     ///   a config edit does not move any `_lint-facts` key.
     ///
-    /// None for a first-party test lib in a config-less module (only an xtest
-    /// of a test-only package imports one): the importer keeps the types-only
-    /// stand-in for it.
+    /// None for a first-party test lib in a config-less module (only an
+    /// external test unit imports a test lib, its own package's, see
+    /// `lint_xtest_p_lib_name`): the importer keeps the types-only stand-in
+    /// for it.
     fn lint_facts_addr(&self, dep: &Addr) -> Option<Addr> {
         use crate::plugingo::driver_lint::LintVariant;
         use crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET;
