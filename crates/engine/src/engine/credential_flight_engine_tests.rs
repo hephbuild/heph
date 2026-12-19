@@ -1825,4 +1825,57 @@ mod r5_f4a {
         .await
         .expect("every flight ends");
     }
+
+    /// cq 2, D37: a first fetch that passed A before a refresh F failed,
+    /// and creates its flight in C after F recorded its failure, takes the
+    /// remembered failure as its answer under the lock: its flight runs no
+    /// second command. (The fetch's flight is built as C builds it.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_first_fetch_flight_takes_a_failure_remembered_since_a() {
+        let h = Harness::new(Then::Fail, &[]);
+        h.open();
+        let res = h.resolution("k", h.component());
+        let token = hcore::hasync::StdCancellationToken::new();
+        let err = tokio::time::timeout(
+            NO_WAIT,
+            h.engine.refresh_from(
+                &h.addr,
+                &h.cell(),
+                &res,
+                &token,
+                RefreshScrub::LogsOnly,
+                PermitClass::Exempt,
+                WaitBound::None,
+                StoreHit::Usable,
+            ),
+        )
+        .await
+        .expect("F ends")
+        .expect_err("F's source failed");
+        assert!(remembered_failure(&err, &h.addr), "F: {err:#}");
+        assert_eq!(h.runs(), 1);
+
+        let fetch = CommandFlight {
+            fe: FlightEngine::of(&h.engine),
+            cell: h.cell(),
+            addr: h.addr.clone(),
+            res,
+            nested: Vec::new(),
+            answers: Arc::default(),
+            origin: Origin::Fetch,
+            permit: parking_lot::Mutex::new(None),
+            want: StoreHit::Usable,
+            seed: Seed {
+                id: u64::MAX,
+                token: hcore::hasync::StdCancellationToken::new(),
+                phase: Arc::default(),
+            },
+        };
+        let err = tokio::time::timeout(NO_WAIT, fetch.run())
+            .await
+            .expect("the fetch's flight ends")
+            .expect_err("the remembered failure is its answer");
+        assert!(remembered_failure(&err, &h.addr), "{err:#}");
+        assert_eq!(h.runs(), 1, "the fetch's flight ran no second command");
+    }
 }
