@@ -556,6 +556,13 @@ impl Engine {
     {
         let def = Arc::clone(self).get_def(Arc::clone(rs), &input.r#ref.r#ref);
         async move {
+            // A runner is read whole (D3): its config is its output, so a
+            // `|group` would key one group while the host reads them all.
+            // Refused before its def is read; the runner host refuses it too,
+            // whatever the driver labelled the input.
+            if input.origin == InputOrigin::Runner && input.r#ref.output.is_some() {
+                return Err(Box::pin(runner_group_selection(rs, declarer, merged, input)).await);
+            }
             let def = match def.await {
                 Ok(def) => def,
                 Err(e) => {
@@ -666,6 +673,63 @@ async fn undeclared_group(
     }
     .into()
 }
+
+/// The refusal of a runner `input` that selects an output group (D3).
+async fn runner_group_selection(
+    rs: &RequestState,
+    declarer: &Addr,
+    merged: &MergedTransitives,
+    input: &Input,
+) -> anyhow::Error {
+    let at = InputDeclAt::of(rs, declarer, merged, input).await;
+    RunnerGroupSelection {
+        consumer: Some(at.declarer),
+        runner: input.r#ref.clone(),
+        at: at.at,
+    }
+    .into()
+}
+
+/// A runner named with a `|group` (D3): `//p:c: runner "//t:r|g" selects
+/// output group "g": a runner is read whole, so it takes no |group; name it
+/// "//t:r"`.
+///
+/// A runner's config is its whole output, so the host reads every group,
+/// while a `|group` would key only one: refused at expansion (naming the
+/// consumer) and again by the runner host (which knows no consumer), so the
+/// refusal does not rest on the driver labelling the input a runner.
+#[derive(Debug)]
+pub(crate) struct RunnerGroupSelection {
+    /// The target naming the runner; `None` at the runner host.
+    pub(crate) consumer: Option<Addr>,
+    /// The runner as written, its `|group` included.
+    pub(crate) runner: TargetAddr,
+    /// Where the consumer names it, when its provider reports a source.
+    pub(crate) at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for RunnerGroupSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            consumer, runner, ..
+        } = self;
+        if let Some(consumer) = consumer {
+            write!(f, "{consumer}: ")?;
+        }
+        let group = runner.output.as_deref().unwrap_or_default();
+        let whole = TargetAddr {
+            output: None,
+            ..runner.clone()
+        };
+        write!(
+            f,
+            "runner \"{runner}\" selects output group {group:?}: a runner is read whole, so it \
+             takes no |group; name it \"{whole}\""
+        )
+    }
+}
+
+impl std::error::Error for RunnerGroupSelection {}
 
 /// Whether `def` declares an output group named `group`.
 pub(crate) fn declares_group(def: &TargetDef, group: &str) -> bool {
@@ -835,6 +899,27 @@ mod undeclared_group_tests {
         assert_eq!(
             text("//p:a|bins", Some("deps"), &["bin", "bins_x", "data"]),
             r#"//p:app: input "//p:a|bins" in `deps`: //p:a declares no output group "bins" (it declares "bin", "bins_x", "data"); did you mean "bin"?"#
+        );
+    }
+
+    /// The runner refusal's text (D3), pinned, at expansion (with the
+    /// consumer) and at the host (without).
+    #[test]
+    fn runner_group_selection_texts() {
+        let runner = TargetAddr::parse("//t:r|g", &PkgBuf::from("")).expect("ref");
+        let mut err = super::RunnerGroupSelection {
+            consumer: Some(parse_addr("//p:c").expect("addr")),
+            runner,
+            at: None,
+        };
+        assert_eq!(
+            err.to_string(),
+            r#"//p:c: runner "//t:r|g" selects output group "g": a runner is read whole, so it takes no |group; name it "//t:r""#
+        );
+        err.consumer = None;
+        assert_eq!(
+            err.to_string(),
+            r#"runner "//t:r|g" selects output group "g": a runner is read whole, so it takes no |group; name it "//t:r""#
         );
     }
 }

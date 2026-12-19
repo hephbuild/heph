@@ -32,6 +32,15 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.24.1 (additive, a patch): a runner ref keeps its `|group`. The
+/// exec-runner seam's `PrepareRequest.addr` is the runner ref as the target
+/// declared it, which may now carry `|group`; the host decodes it as a
+/// target ref and refuses one with a group, since a runner is read whole (its
+/// whole output is its config). Skew either way is safe: an older cdylib
+/// sends the bare address and never trips the host's check (expansion still
+/// refuses the `|group` for it), and an older host would fail to parse a
+/// `|group` a newer cdylib sends, which is a refusal too.
+///
 /// 0.24.0 (a break): attached targets. `GetResponse.meta` (2, `TargetMeta`:
 /// a target's doc, params with optional defaults, attach entries as
 /// declared, listed args and `endpoints` (6, `EndpointDecl`: name, protocol,
@@ -454,7 +463,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.24.0";
+pub const ABI_SEMVER: &str = "0.24.1";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
@@ -471,7 +480,7 @@ pub const MIN_PLUGIN_ABI: &str = "0.24.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.24.0";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.24.1";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with

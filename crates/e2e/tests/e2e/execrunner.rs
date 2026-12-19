@@ -402,3 +402,78 @@ target(
     );
     Ok(())
 }
+
+/// A runner's config is its whole output, so the consumer's key covers all of
+/// it (K1): an edit to the config alone, the fingerprint kept, reruns the
+/// consumer. `changing_the_runner_rekeys_its_consumers` moves the fingerprint
+/// too, so it cannot tell the two apart. An unchanged runner keeps the
+/// consumer cached, so the rerun is the edit's.
+#[tokio::test]
+async fn runner_config_change_reruns() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let runs = ws.dir.path().join("runs");
+    std::fs::create_dir_all(&runs)?;
+    let count = runs.join("c");
+    let consumer = format!(
+        r#"
+target(
+    name = "consumer",
+    driver = "bash",
+    run = "echo >> {count}; echo \"$XR_MARK\" > $OUT",
+    out = "result.txt",
+    runner = "//xr:runner",
+)
+"#,
+        count = count.display()
+    );
+    let with_mark = |mark: &str| {
+        let mut build = runner_target(
+            "runner",
+            &format!(
+                r#"{{"version": 1, "fingerprint": "fp-1", "runner": "wrap",
+ "config": {{"env": {{"XR_MARK": "{mark}"}}}}}}"#
+            ),
+        );
+        build.push_str(&consumer);
+        build
+    };
+    let runs = || std::fs::read_to_string(&count).map_or(0, |s| s.lines().count());
+
+    // Each build is the next `heph` invocation: a fresh engine over the same
+    // on-disk cache, so the rewritten BUILD file is read.
+    let build = || async {
+        let engine = ws.reopen()?;
+        let rs = engine.new_state();
+        let result = engine
+            .clone()
+            .result_addr(
+                rs.clone(),
+                &heph::htaddr::parse_addr("//xr:consumer")?,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            )
+            .await?;
+        let out = common::artifact_string(&result);
+        drop(result);
+        common::drain(rs).await;
+        anyhow::Ok(out)
+    };
+
+    ws.write_build_file("xr", &with_mark("one"));
+    assert!(build().await?.contains("one"));
+    assert!(build().await?.contains("one"));
+    assert_eq!(runs(), 1, "an unchanged runner keeps its consumer cached");
+
+    ws.write_build_file("xr", &with_mark("two"));
+    let after = build().await?;
+    assert_eq!(
+        runs(),
+        2,
+        "a config edit under the same fingerprint reruns the consumer"
+    );
+    assert!(
+        after.contains("two"),
+        "and the rerun runs under the new config; got {after:?}"
+    );
+    Ok(())
+}

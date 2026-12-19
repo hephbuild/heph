@@ -44,7 +44,7 @@ pub mod session;
 pub mod wire;
 
 use hcore::hasync::Cancellable;
-use hmodel::htaddr::Addr;
+use hplugin::driver::TargetAddr;
 use hproc::proc_exec;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -60,7 +60,11 @@ use std::sync::{Arc, OnceLock};
 pub struct RunnerRef<'a> {
     pub request_id: &'a str,
     /// `None` is the builtin `local` runner: spawn directly on this host.
-    pub addr: Option<&'a Addr>,
+    ///
+    /// The ref as the target declared it, `|group` included: a runner is read
+    /// whole, so the host refuses one that selects a group rather than read
+    /// what the selection's key does not cover.
+    pub addr: Option<&'a TargetAddr>,
 }
 
 impl RunnerRef<'static> {
@@ -82,7 +86,7 @@ impl RunnerRef<'static> {
 
 impl<'a> RunnerRef<'a> {
     /// A runner named by target address.
-    pub fn target(request_id: &'a str, addr: &'a Addr) -> Self {
+    pub fn target(request_id: &'a str, addr: &'a TargetAddr) -> Self {
         Self {
             request_id,
             addr: Some(addr),
@@ -250,12 +254,15 @@ pub trait RunnerHost: Send + Sync {
     /// Rewrite `rewrite` for the runner at `addr`, within request `request_id`.
     /// `tty` is [`registry::RunnerCtx::tty`]: the target runs on a terminal.
     ///
+    /// `addr` is the ref as declared; a host fails one that carries a
+    /// `|group`, since a runner is read whole.
+    ///
     /// May start a session (an agent runner holds a live environment), so it is
     /// async and may be slow on first use for a given runner.
     async fn prepare(
         &self,
         request_id: &str,
-        addr: &Addr,
+        addr: &TargetAddr,
         rewrite: SpecRewrite,
         tty: bool,
         ctoken: &(dyn Cancellable + Send + Sync),
@@ -341,7 +348,7 @@ fn host_for(request_id: &str) -> Option<Arc<dyn RunnerHost>> {
 /// sends a spec and gets a spec.
 pub async fn prepare_for_plugin(
     request_id: &str,
-    addr: &Addr,
+    addr: &TargetAddr,
     rewrite: SpecRewrite,
     tty: bool,
     ctoken: &(dyn Cancellable + Send + Sync),
@@ -350,7 +357,7 @@ pub async fn prepare_for_plugin(
         anyhow::anyhow!(
             "exec runner {}: no runner host owns request '{}' on the host side of the plugin \
              seam",
-            addr.format(),
+            addr,
             request_id,
         )
     })?;
@@ -395,7 +402,7 @@ async fn prepare(
                 "target requests exec runner {} but no installed runner host owns request '{}'. \
                  The runner is resolved while the target that named it is executing, so this \
                  means the request was dropped mid-execution.",
-                addr.format(),
+                addr,
                 runner.request_id,
             )
         } else {
@@ -405,7 +412,7 @@ async fn prepare(
                  handed a handle to the host's at load time via `heph_plugin_set_runner_host`; a \
                  plugin built against an SDK older than that symbol does not export it and cannot \
                  run targets anywhere but locally. Rebuild the plugin against this heph's SDK.",
-                addr.format(),
+                addr,
             )
         }
     })?;
@@ -556,7 +563,7 @@ pub async fn output_with_path(
     path: &PathPolicy,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<std::process::Output> {
-    let named = runner.addr.map(Addr::format);
+    let named = runner.addr.map(ToString::to_string);
     let tty = spec.ctty;
     prepare(runner, &mut spec, path, tty, ctoken).await?;
     // Name what was *actually* executed when a runner changed it. Under a wrap
@@ -648,8 +655,9 @@ mod tests {
     use hmodel::htpkg::PkgBuf;
     use std::collections::BTreeMap;
 
-    fn addr() -> Addr {
-        Addr::new(PkgBuf::from("tools"), "runner".to_string(), BTreeMap::new())
+    fn addr() -> TargetAddr {
+        hmodel::htaddr::Addr::new(PkgBuf::from("tools"), "runner".to_string(), BTreeMap::new())
+            .into()
     }
 
     fn spec(program: &str) -> proc_exec::Spec {
