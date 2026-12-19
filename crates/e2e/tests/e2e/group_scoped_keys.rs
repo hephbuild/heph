@@ -31,14 +31,14 @@ target(name = "a", driver = "bash", out = {"x": "x.txt", "y": "y.txt"},
 
 /// One build of a consumer: its artifact and the key that request used.
 #[derive(Debug)]
-struct Built {
-    out: String,
-    hashin: String,
+pub(crate) struct Built {
+    pub(crate) out: String,
+    pub(crate) hashin: String,
 }
 
 /// A workspace whose BUILD files may use `@RUNS@`, the directory run counters
 /// are appended to.
-fn workspace(pkg: &str, build: &str) -> Workspace {
+pub(crate) fn workspace(pkg: &str, build: &str) -> Workspace {
     let ws = Workspace::new();
     let runs = ws.dir.path().join("runs");
     std::fs::create_dir_all(&runs).expect("mkdir runs");
@@ -47,19 +47,19 @@ fn workspace(pkg: &str, build: &str) -> Workspace {
 }
 
 /// Rewrite `pkg`'s BUILD file, `@RUNS@` substituted.
-fn rewrite_build(ws: &Workspace, pkg: &str, build: &str) {
+pub(crate) fn rewrite_build(ws: &Workspace, pkg: &str, build: &str) {
     let runs = ws.dir.path().join("runs");
     ws.write_build_file(pkg, &build.replace("@RUNS@", &runs.display().to_string()));
 }
 
 /// How many times the target counting into `name` has run.
-fn runs(ws: &Workspace, name: &str) -> usize {
+pub(crate) fn runs(ws: &Workspace, name: &str) -> usize {
     std::fs::read_to_string(ws.dir.path().join("runs").join(name)).map_or(0, |s| s.lines().count())
 }
 
 /// Build `addrs` on one request of a fresh engine (the next `heph run`),
 /// concurrently, and read each one's key from that request.
-async fn build_all(ws: &Workspace, addrs: &[&str]) -> anyhow::Result<Vec<Built>> {
+pub(crate) async fn build_all(ws: &Workspace, addrs: &[&str]) -> anyhow::Result<Vec<Built>> {
     let engine = ws.reopen()?;
     let rs = engine.new_state();
     let futs = addrs.iter().map(|a| {
@@ -85,7 +85,7 @@ async fn build_all(ws: &Workspace, addrs: &[&str]) -> anyhow::Result<Vec<Built>>
     Ok(built)
 }
 
-async fn build(ws: &Workspace, addr: &str) -> anyhow::Result<Built> {
+pub(crate) async fn build(ws: &Workspace, addr: &str) -> anyhow::Result<Built> {
     let mut built = build_all(ws, &[addr]).await?;
     built
         .pop()
