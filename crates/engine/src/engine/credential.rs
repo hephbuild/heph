@@ -3306,6 +3306,92 @@ mod tests {
         assert!(msg.contains("30s"), "{msg}");
         assert!(msg.contains("exec(acme)"), "{msg}");
     }
+
+    /// A component whose probe applies without asking `resolves`, and whose
+    /// acquire runs a command under a runner nobody named before.
+    struct UnprobedRunner;
+
+    #[async_trait::async_trait]
+    impl hplugin::credential::source::CredentialSource for UnprobedRunner {
+        fn name(&self) -> &str {
+            "exec"
+        }
+        fn yields(
+            &self,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<hplugin::credential::source::Yield> {
+            Ok(hplugin::credential::source::Yield::Deferred)
+        }
+        async fn probe(
+            &self,
+            _ctx: &dyn SourceContext,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<ProbeOutcome> {
+            Ok(ProbeOutcome::Applies)
+        }
+        async fn acquire(
+            &self,
+            ctx: &dyn SourceContext,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<hplugin::credential::source::Acquired> {
+            ctx.run_command(CommandRequest {
+                argv: vec!["true".to_string()],
+                env: vec![],
+                runner: Some("//r:r".to_string()),
+                timeout: std::time::Duration::from_secs(5),
+            })
+            .await?;
+            anyhow::bail!("a command under an unresolved runner must not run")
+        }
+    }
+
+    /// A source's command runs only under a runner its walk resolved: one
+    /// first named at acquire is refused, typed, rather than built inside the
+    /// command, off the credential's graph and under its timeout.
+    #[tokio::test]
+    async fn a_command_under_a_runner_the_walk_did_not_resolve_is_refused() {
+        use super::keys_golden::{call, list, map, s};
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let mut engine = Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine");
+        engine
+            .credential_sources
+            .insert("auth.exec".to_string(), Arc::new(UnprobedRunner));
+        let engine = Arc::new(engine);
+        let addr = crate::engine::cache_test_support::addr("c");
+        let spec = hplugin::provider::TargetSpec {
+            addr: addr.clone(),
+            driver: DRIVER_NAME.to_string(),
+            config: [
+                (
+                    "sources".to_string(),
+                    hcore::htvalue::Value::List(vec![call("exec", vec![list(&["acme"])], &[])]),
+                ),
+                (
+                    "present".to_string(),
+                    map(&[("env", map(&[("T", s("${token}"))]))]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let def = parse_declaration(&spec).expect("the declaration parses");
+        let consumer = crate::engine::cache_test_support::addr("u");
+
+        let err = engine
+            .acquire_declared(
+                &engine.new_state(),
+                &addr,
+                &def,
+                &Chain::for_consumer(&consumer),
+            )
+            .await
+            .expect_err("an unresolved runner fails the acquire");
+        let refused = hcore::hmemoizer::find::<RunnerNotResolved>(&err)
+            .unwrap_or_else(|| panic!("a RunnerNotResolved, got: {err:#}"));
+        assert_eq!(refused.credential, addr);
+        assert_eq!(refused.runner.format(), "//r:r");
+    }
     use hbuiltins::plugincredential::presenters::NETRC_MERGED_NAME;
     use hplugin::driver::Deferred;
     use hplugin_aws::{AWS_CONFIG_NAME, AWS_CREDENTIALS_NAME, AWS_NO_DEFAULT_PROFILE};
