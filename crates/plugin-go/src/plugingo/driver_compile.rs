@@ -12,6 +12,7 @@
 //! `-shared`, `-symabis`, `-asmhdr`, `-embedcfg`) so archives stay
 //! byte-compatible.
 
+use crate::plugingo::addr_util::{LIB_ARCHIVE_GROUP, LIB_EXPORT_GROUP, LibUse, lib_dep_ref};
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
 use crate::plugingo::embed;
 use crate::plugingo::factors::BuildMode;
@@ -185,6 +186,12 @@ struct GoCompileSpec {
 struct GoCompileDef {
     p_flag: String,
     out_file: String,
+    /// The export data file (`-o`), when the target's `out` declares a
+    /// [`LIB_EXPORT_GROUP`]: the compile is then split, its object code going
+    /// to `out_file` through `-linkobj`. `None` is one archive holding both,
+    /// as a hand-written target without that group gets.
+    #[serde(default)]
+    export_file: Option<String>,
     goos: String,
     goarch: String,
     go_version: String,
@@ -232,13 +239,20 @@ struct GoCompileDef {
 /// Bump to invalidate every cached `go_compile` archive whenever the compile
 /// command shape or embed resolution semantics change.
 /// v6: `-lang` from the module's `go` line.
-const GO_COMPILE_FORMAT_VERSION: u32 = 6;
+/// v7: export data split from the object code (`-linkobj`).
+const GO_COMPILE_FORMAT_VERSION: u32 = 7;
 
 impl Hash for GoCompileDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         GO_COMPILE_FORMAT_VERSION.hash(state);
         self.p_flag.hash(state);
         self.out_file.hash(state);
+        // The group with the file: what the archive in `out_file` holds
+        // depends on whether the export data went elsewhere.
+        self.export_file
+            .as_deref()
+            .map(|f| (LIB_EXPORT_GROUP, f))
+            .hash(state);
         self.goos.hash(state);
         self.goarch.hash(state);
         self.go_version.hash(state);
@@ -334,6 +348,7 @@ impl ManagedDriver for GoCompileDriver {
         // failed the decode.
         let buildmode = spec.buildmode;
         let lang = lang_flag(spec.module_go_version.as_deref())?;
+        let export_file = export_file(&spec.out, &spec.out_file)?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
@@ -346,6 +361,7 @@ impl ManagedDriver for GoCompileDriver {
             runner,
             p_flag: spec.p_flag,
             out_file: spec.out_file,
+            export_file,
             goos: spec.goos,
             goarch: spec.goarch,
             go_version: spec.go_version,
@@ -524,6 +540,27 @@ fn language_form(v: &str) -> Option<String> {
     tail_ok.then(|| format!("{major}.{minor}"))
 }
 
+/// The export data file a compile writes, when its `out` declares a
+/// [`LIB_EXPORT_GROUP`] (D5): exactly one file, which splits the compile. No
+/// such group keeps the single archive.
+fn export_file(
+    out: &HashMap<String, Vec<String>>,
+    out_file: &str,
+) -> anyhow::Result<Option<String>> {
+    match out.get(LIB_EXPORT_GROUP).map(Vec::as_slice) {
+        None => Ok(None),
+        Some([file]) if file == out_file => anyhow::bail!(
+            "go.compile: the export data file {file:?} (output group `{LIB_EXPORT_GROUP}`) \
+             must differ from `out_file`, which receives the object code"
+        ),
+        Some([file]) => Ok(Some(file.clone())),
+        Some(files) => anyhow::bail!(
+            "go.compile: output group `{LIB_EXPORT_GROUP}` holds the export data file and must \
+             list exactly one file, got {files:?}"
+        ),
+    }
+}
+
 /// Which optional parts a compile's argv carries.
 #[derive(Debug, Clone, Copy)]
 struct CompileSteps<'a> {
@@ -576,8 +613,18 @@ fn compile_args(
         cargs.push("embedcfg".to_string());
     }
     cargs.extend(steps.shared.map(str::to_string));
-    cargs.push("-o".to_string());
-    cargs.push(def.out_file.clone());
+    // Split (I3): one compiler process writes the export data to `-o` and
+    // the object code to `-linkobj`, so the two always agree. Each is an
+    // archive (`-pack`): `__.PKGDEF` alone, then `_go_.o` alone.
+    match &def.export_file {
+        Some(export) => cargs.extend([
+            "-o".to_string(),
+            export.clone(),
+            "-linkobj".to_string(),
+            def.out_file.clone(),
+        ]),
+        None => cargs.extend(["-o".to_string(), def.out_file.clone()]),
+    }
     cargs.push(format!("@{rsp}"));
     cargs
 }
@@ -966,7 +1013,7 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
         .map(|(import_path, dep_addr)| {
             (
                 import_path_to_dep_group(import_path),
-                Value::List(vec![Value::String(dep_addr.format())]),
+                Value::List(vec![Value::String(lib_dep_ref(dep_addr, LibUse::Types))]),
             )
         })
         .collect();
@@ -1056,12 +1103,24 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
         },
     );
     config.insert("deps".to_string(), Value::Map(deps.into_iter().collect()));
+    // Split (D5): the link archive stays in `a`, the export data goes to
+    // `export`, next to it under the same name.
+    let export_file = std::path::Path::new(&p.out_file)
+        .with_extension("x")
+        .to_string_lossy()
+        .into_owned();
     config.insert(
         "out".to_string(),
-        Value::Map(HashMap::from([(
-            "a".to_string(),
-            Value::List(vec![Value::String(p.out_file)]),
-        )])),
+        Value::Map(HashMap::from([
+            (
+                LIB_ARCHIVE_GROUP.to_string(),
+                Value::List(vec![Value::String(p.out_file)]),
+            ),
+            (
+                LIB_EXPORT_GROUP.to_string(),
+                Value::List(vec![Value::String(export_file)]),
+            ),
+        ])),
     );
     // NOTE: unlike the old `sh` compile, GOOS/GOARCH/CGO/GOTOOLCHAIN/GOWORK and
     // read-only/host-env handling are NOT config keys — the managed driver sets
@@ -1519,6 +1578,162 @@ mod driver_tests {
         );
     }
 
+    /// I3, D5: a split compile writes the export data to `-o` and the object
+    /// code to `-linkobj`, in the one compiler process; an unsplit one writes
+    /// one archive to `-o`.
+    #[test]
+    fn split_compile_writes_export_and_linkobj() {
+        let steps = CompileSteps {
+            asm: false,
+            embed: false,
+            shared: None,
+        };
+        let def = compile_def(false);
+        let args = compile_args(&def, "-trimpath=/ws", "importcfg", steps, "gofiles.rsp");
+        let tail: Vec<&str> = args
+            .iter()
+            .rev()
+            .take(5)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            tail,
+            ["-o", "x.x", "-linkobj", "x.a", "@gofiles.rsp"],
+            "{args:?}"
+        );
+
+        let mut whole = compile_def(false);
+        whole.export_file = None;
+        let args = compile_args(&whole, "-trimpath=/ws", "importcfg", steps, "gofiles.rsp");
+        assert!(!args.iter().any(|a| a == "-linkobj"), "{args:?}");
+        let tail: Vec<&str> = args
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(tail, ["-o", "x.a", "@gofiles.rsp"], "{args:?}");
+    }
+
+    /// D5: a generated compile declares both groups, the export data under
+    /// the archive's name with `.x`, and parses into a split def.
+    #[tokio::test]
+    async fn generated_compile_declares_export_group() {
+        let spec = spec_with_buildmode(BuildMode::Exe);
+        let Some(Value::Map(out)) = spec.config.get("out") else {
+            panic!("no out map: {:?}", spec.config.get("out"));
+        };
+        let group = |g: &str| match out.get(g) {
+            Some(Value::List(l)) => l.clone(),
+            other => panic!("group {g}: {other:?}"),
+        };
+        assert_eq!(group("a"), vec![Value::String("x.a".to_string())]);
+        assert_eq!(group("export"), vec![Value::String("x.x".to_string())]);
+        assert_eq!(out.len(), 2, "{out:?}");
+
+        let def = parse_def(spec).await;
+        assert_eq!(
+            def.def::<GoCompileDef>().export_file.as_deref(),
+            Some("x.x")
+        );
+        let mut groups: Vec<&str> = def.outputs.iter().map(|o| o.group.as_str()).collect();
+        groups.sort_unstable();
+        assert_eq!(groups, ["a", "export"]);
+    }
+
+    /// D5: a hand-written `go.compile` whose `out` has no `export` group is
+    /// not split: one archive, as before.
+    #[tokio::test]
+    async fn compile_without_export_group_is_not_split() {
+        let mut spec = spec_with_buildmode(BuildMode::Exe);
+        spec.config.insert(
+            "out".to_string(),
+            Value::Map(HashMap::from([(
+                "a".to_string(),
+                Value::List(vec![Value::String("x.a".to_string())]),
+            )])),
+        );
+        let def = parse_def(spec).await;
+        let def = def.def::<GoCompileDef>();
+        assert_eq!(def.export_file, None);
+        let steps = CompileSteps {
+            asm: false,
+            embed: false,
+            shared: None,
+        };
+        let args = compile_args(def, "-trimpath=/ws", "importcfg", steps, "gofiles.rsp");
+        assert!(!args.iter().any(|a| a == "-linkobj"), "{args:?}");
+    }
+
+    /// The `export` group names one file, distinct from the archive: zero,
+    /// two, or the archive's own name fail the parse.
+    #[tokio::test]
+    async fn export_group_must_be_one_distinct_file() {
+        for (files, want) in [
+            (vec![], "exactly one file"),
+            (vec!["x.x", "y.x"], "exactly one file"),
+            (vec!["x.a"], "must differ from `out_file`"),
+        ] {
+            let mut spec = spec_with_buildmode(BuildMode::Exe);
+            spec.config.insert(
+                "out".to_string(),
+                Value::Map(HashMap::from([
+                    (
+                        "a".to_string(),
+                        Value::List(vec![Value::String("x.a".to_string())]),
+                    ),
+                    (
+                        "export".to_string(),
+                        Value::List(
+                            files
+                                .iter()
+                                .map(|f| Value::String((*f).to_string()))
+                                .collect(),
+                        ),
+                    ),
+                ])),
+            );
+            let Err(err) = parse_for_test(spec).await else {
+                panic!("export group {files:?} must not parse");
+            };
+            assert!(format!("{err:#}").contains(want), "{files:?}: {err:#}");
+        }
+    }
+
+    /// D6: the export file and its group reach the def hash, so a split
+    /// archive and a whole one never share a key.
+    #[test]
+    fn export_file_reaches_def_hash() {
+        let split = compile_def(false);
+        let mut whole = compile_def(false);
+        whole.export_file = None;
+        let mut renamed = compile_def(false);
+        renamed.export_file = Some("y.x".to_string());
+        assert_ne!(def_hash(&split), def_hash(&whole));
+        assert_ne!(def_hash(&split), def_hash(&renamed));
+    }
+
+    /// I4: a compile reads a non-std lib's `export` group and a std lib's
+    /// `a`; no lib ref is left unqualified.
+    #[test]
+    fn compile_reads_export_of_non_std_and_archive_of_std() {
+        let vref = crate::plugingo::factors::VariantRef::new("host", "");
+        let std = crate::plugingo::addr_util::encode_stdlib("fmt", &vref);
+        let dep = Addr::new(PkgBuf::from("dep"), "build_lib".to_string(), vref.to_args());
+        let spec = spec_with_libs(&[
+            ("fmt".to_string(), std.clone()),
+            ("example.com/dep".to_string(), dep.clone()),
+        ]);
+        let deps = test_support::deps_map(&spec);
+        assert_eq!(deps["lib_fmt"], vec![format!("{}|a", std.format())]);
+        assert_eq!(
+            deps["lib_example_com_dep"],
+            vec![format!("{}|export", dep.format())]
+        );
+    }
+
     /// The def keeps the language form: a patch bump of the `go` line rebuilds
     /// nothing, a language bump rebuilds the package (D1, D6).
     #[tokio::test]
@@ -1768,15 +1983,17 @@ mod driver_tests {
         assert_eq!(def_hash(&compile_def(false)), NON_RACE_COMPILE_HASH);
     }
 
-    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 6 (`-lang`), for a linux/amd64
-    /// SDK.
-    const NON_RACE_COMPILE_HASH: u64 = 7187184755371460815;
+    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 7 (the `-linkobj` split), for a
+    /// linux/amd64 SDK.
+    const NON_RACE_COMPILE_HASH: u64 = 11909998966943371198;
 
     fn compile_def(race: bool) -> GoCompileDef {
         GoCompileDef {
             runner: None,
             p_flag: "example.com/mylib".to_string(),
             out_file: "x.a".to_string(),
+            // Split, as every generated compile is.
+            export_file: Some("x.x".to_string()),
             goos: "linux".to_string(),
             goarch: "amd64".to_string(),
             go_version: crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION.to_string(),
@@ -1812,6 +2029,7 @@ mod driver_tests {
             runner: None,
             p_flag: "example.com/mylib".to_string(),
             out_file: "x.a".to_string(),
+            export_file: None,
             goos: "linux".to_string(),
             goarch: "amd64".to_string(),
             go_version: crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION.to_string(),
