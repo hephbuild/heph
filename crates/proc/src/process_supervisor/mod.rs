@@ -431,6 +431,49 @@ pub(crate) fn kill_group(pgid: i32) {
     }
 }
 
+/// `SIGKILL` what is left of the group `pgid` leads, then wait, up to
+/// `within`, until no process is left in it. `true` only once the kernel says
+/// the group is gone (`ESRCH`); `false` when a member is still there at the
+/// deadline, or cannot be signalled (`EPERM`).
+///
+/// For a child that has just been **reaped**, as [`kill_group`] is: the same
+/// window makes the id safe to signal. Its descendants are not this process's
+/// children, so they are reaped by whoever adopted them (init, a subreaper);
+/// a member this process did adopt is reaped here (`waitpid(-pgid)`), so a
+/// subreaper or a container's pid 1 does not wait on its own zombies.
+///
+/// Blocking: it sleeps between probes. Call it off the async workers.
+pub fn kill_group_until_empty(pgid: i32, within: std::time::Duration) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    kill_group(pgid);
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        // Reap any member this process adopted; `ECHILD` (none) is the
+        // common answer.
+        loop {
+            // SAFETY: waitpid on a group id with WNOHANG; `status` is a local.
+            let reaped = unsafe {
+                let mut status = 0;
+                libc::waitpid(-pgid, &mut status, libc::WNOHANG)
+            };
+            if reaped <= 0 {
+                break;
+            }
+        }
+        // SAFETY: signal 0 delivers nothing; it asks whether the group has a
+        // member this process may signal.
+        if unsafe { libc::killpg(pgid, 0) } != 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// `SIGKILL` a child that has not been reaped — what a `Handle` dropped
 /// before its wait finished does, on both backends. An unreaped pid is still
 /// held, so neither it nor a group it leads can name anyone else.
@@ -523,6 +566,25 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
     use std::time::{Duration, Instant};
+
+    /// A leader that left a background job in its group: once the leader is
+    /// reaped, the job is killed and the group is confirmed empty.
+    #[test]
+    fn kill_group_until_empty_confirms_a_group_with_a_leftover() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & exit 1"])
+            .process_group(0)
+            .spawn()
+            .expect("spawn sh");
+        let pgid = i32::try_from(child.id()).expect("pid fits");
+        assert!(!child.wait().expect("wait sh").success());
+        // SAFETY: signal 0 only probes the group.
+        assert_eq!(unsafe { libc::killpg(pgid, 0) }, 0, "the sleep is left");
+        assert!(kill_group_until_empty(pgid, Duration::from_secs(10)));
+        // SAFETY: as above.
+        assert_ne!(unsafe { libc::killpg(pgid, 0) }, 0, "the group is gone");
+    }
 
     /// A stand-in for `heph __supervisor`: it reports the fd it was handed, then
     /// echoes everything it reads on that fd back down it, and exits on EOF —

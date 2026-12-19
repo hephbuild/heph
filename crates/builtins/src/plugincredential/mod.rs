@@ -165,9 +165,14 @@ fn parse_ttl(v: &Value) -> anyhow::Result<Option<Duration>> {
     let Some(raw) = <Option<String> as hplugin::htspec::FromSpecValue>::from_spec_value(v)? else {
         return Ok(None);
     };
-    Ok(Some(
-        hcore::units::parse_duration(&raw).context("credential `ttl`")?,
-    ))
+    let ttl = hcore::units::parse_duration(&raw).context("credential `ttl`")?;
+    // Expiry is kept in whole seconds (`expires_at`), and so is the def's
+    // `ttl`: a sub-second part would be dropped from both, and `1s500ms`
+    // would hash as `1s`. A lifetime that fine is a false precision.
+    if ttl.subsec_nanos() != 0 {
+        anyhow::bail!("credential `ttl` {raw:?} must be a whole number of seconds");
+    }
+    Ok(Some(ttl))
 }
 
 /// The AWS sections a presentation claims, for a message: `` `[default]`,
@@ -533,6 +538,34 @@ mod tests {
             def.presentation_for(src)
                 .expect("every source is covered by the credential's presentation");
         }
+    }
+
+    /// `ttl` reads the shared duration grammar, but not its `ms`: expiry and
+    /// the def's `ttl` are whole seconds, so `1s500ms` would act and hash as
+    /// `1s`. A whole number of seconds written in `ms` is still one.
+    #[test]
+    fn a_ttl_with_a_sub_second_part_is_refused() {
+        let ttl = |t: &str| {
+            parse_declaration(&spec(&[
+                (
+                    "sources",
+                    list(vec![map(&[("kind", s("env")), ("names", s("TOKEN"))])]),
+                ),
+                ("present", map(&[("env", map(&[("T", s("${token}"))]))])),
+                ("ttl", s(t)),
+            ]))
+        };
+        for bad in ["500ms", "1s500ms"] {
+            let err = ttl(bad).expect_err(bad);
+            assert!(
+                format!("{err:#}").contains("whole number of seconds"),
+                "{bad}: {err:#}"
+            );
+        }
+        assert_eq!(
+            ttl("2000ms").expect("2000ms").ttl,
+            Some(Duration::from_secs(2))
+        );
     }
 
     #[tokio::test]

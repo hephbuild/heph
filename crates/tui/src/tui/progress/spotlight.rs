@@ -405,11 +405,16 @@ impl BuildState {
             }
             SpotRef::Run(addr) => {
                 let start = self.dash.open_since(addr)?;
+                let ran = elapsed(now_ms.saturating_sub(start));
                 Some(Spot {
                     icon: "▶",
                     style: Style::default().fg(Color::Cyan),
                     name: clean_inline(addr).into_owned(),
-                    detail: elapsed(now_ms.saturating_sub(start)),
+                    // An attempt of it failed retryably: which one runs now.
+                    detail: match self.retrying(addr) {
+                        Some(retrying) => format!("{ran} · {retrying}"),
+                        None => ran,
+                    },
                 })
             }
         }
@@ -448,6 +453,43 @@ mod tests {
     }
 
     const ICONS: [&str; 4] = ["✦", "✗", "▶", "⧗"];
+
+    /// D13: a running target an attempt of which failed retryably says
+    /// which attempt runs after its run time, and stops once it ends.
+    #[test]
+    fn spotlight_names_the_retry() {
+        let retry = BuildEventKind::ExecuteRetry {
+            addr: "//r:run".into(),
+            attempt: 2,
+            max_attempts: 4,
+            kind: "http_status".into(),
+            detail: "429".into(),
+            backoff_ms: 100,
+        };
+        let mut events = vec![
+            at(0, start("//r:run")),
+            at(30, exec("//r:run")),
+            at(40, retry),
+        ];
+        let s = fold(&events);
+        let line = shown(&s, 20_000).expect("a run");
+        assert!(line.contains("//r:run"), "{line}");
+        assert!(
+            line.ends_with(" · retrying (attempt 2 of 4, 429)"),
+            "{line}"
+        );
+
+        events.push(at(
+            50,
+            BuildEventKind::ExecuteEnd {
+                addr: "//r:run".into(),
+                error: None,
+            },
+        ));
+        events.push(at(60, exec("//r:run")));
+        let line = shown(&fold(&events), 20_000).expect("a run");
+        assert!(!line.contains("retrying"), "{line}");
+    }
 
     /// Approval > root failure > longest run > longest lock or scratch wait,
     /// for each pair, as the line shows it.

@@ -996,9 +996,11 @@ fn decode_address_args(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
 /// computes every location itself, so no driver needs it. Leaving it out makes
 /// I1 structural for an out-of-tree driver too: one that keys its def on the
 /// spec's bytes cannot rebuild when a declaration moves, and one cannot carry
-/// the location into its run. Field 7 travels only provider to host.
+/// the location into its run. Field 7 travels only provider to host. So does
+/// `TargetSpec.retry` (8): the policy is the engine's, and a driver that keys
+/// its def on the spec's bytes must not rebuild when only `retry` changes.
 fn parse_request_to_pb(req: ParseRequest, driver: &str) -> pb::ParseRequest {
-    let spec = convert::target_spec_to_pb_without_source(req.target_spec.as_ref());
+    let spec = convert::target_spec_to_pb_for_parse(req.target_spec.as_ref());
     pb::ParseRequest {
         request_id: Some(req.request_id),
         target_spec: spec.into(),
@@ -1932,6 +1934,34 @@ mod tests {
             encode_svec(&first).as_slice(),
             encode_svec(&at(9)).as_slice(),
             "a moved declaration sends the same bytes"
+        );
+    }
+
+    /// I1: a cdylib driver is never sent the target's `retry`, and its parse
+    /// request has the same bytes with or without one.
+    #[test]
+    fn retry_left_out_of_the_driver_parse_request() {
+        let with = |retry: Option<hplugin::provider::RetrySpec>| {
+            parse_request_to_pb(
+                ParseRequest {
+                    request_id: "r".to_string(),
+                    target_spec: Arc::new(hplugin::provider::TargetSpec {
+                        addr: hmodel::htaddr::parse_addr("//p:t").expect("addr"),
+                        driver: "exec".to_string(),
+                        retry,
+                        ..Default::default()
+                    }),
+                },
+                "exec",
+            )
+        };
+        let sent = with(Some(hplugin::provider::RetrySpec::retries(5)));
+        let wire = sent.target_spec.as_option().expect("target_spec");
+        assert!(!wire.retry.is_set(), "retry left out of the parse request");
+        assert_eq!(
+            encode_svec(&sent).as_slice(),
+            encode_svec(&with(None)).as_slice(),
+            "a retry edit sends the same bytes"
         );
     }
 

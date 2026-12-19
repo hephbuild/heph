@@ -1179,6 +1179,7 @@ mod tests {
         apply(
             &mut m,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,

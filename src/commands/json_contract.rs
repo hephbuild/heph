@@ -515,11 +515,18 @@ mod tests {
             "CredentialSource" => {
                 Derived(crate::commands::run_json::CredentialSource::__OUTPUT_SHAPE)
             }
+            "RetryJson" => Derived(crate::commands::run_json::RetryJson::__OUTPUT_SHAPE),
+            "AttemptJson" => Derived(crate::commands::run_json::AttemptJson::__OUTPUT_SHAPE),
             "ValidateProblem" => {
                 Derived(crate::commands::validate::ValidateProblem::__OUTPUT_SHAPE)
             }
             "Check" => Derived(crate::commands::validate::Check::__OUTPUT_SHAPE),
             "FixesNotWritten" => Derived(inspect::failure::FixesNotWritten::__OUTPUT_SHAPE),
+            "BackoffView" => Derived(inspect::retry::BackoffView::__OUTPUT_SHAPE),
+            "SourcedBool" => Derived(inspect::retry::SourcedBool::__OUTPUT_SHAPE),
+            "SourcedInteger" => Derived(inspect::retry::SourcedInteger::__OUTPUT_SHAPE),
+            "SourcedNumber" => Derived(inspect::retry::SourcedNumber::__OUTPUT_SHAPE),
+            "PolicySource" => Derived(inspect::retry::PolicySource::__OUTPUT_SHAPE),
             "DocView" => Derived(crate::commands::meta_json::DocView::__OUTPUT_SHAPE),
             "ParamView" => Derived(crate::commands::meta_json::ParamView::__OUTPUT_SHAPE),
             "AttachView" => Derived(crate::commands::meta_json::AttachView::__OUTPUT_SHAPE),

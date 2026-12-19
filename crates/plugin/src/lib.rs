@@ -29,6 +29,7 @@ pub mod htspec;
 pub mod lsp;
 pub mod param_ref;
 pub mod provider;
+pub mod retry;
 
 // The `htspec` derive macros (SpecEnum/SpecStruct/…) expand to code that
 // references `crate::htvalue`. Alias it here so those expansions resolve inside

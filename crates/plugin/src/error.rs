@@ -309,29 +309,53 @@ impl fmt::Display for FamilyUnbound {
 
 impl std::error::Error for FamilyUnbound {}
 
-/// A driver's schema declares an option named like a target's metadata
-/// ([`META_KEYS`](crate::provider::META_KEYS): `doc`, `params`, `attach`,
-/// `debug`). A provider carries those beside the spec and never hands them to
-/// a driver (I1), so the option could never be set: the engine refuses the
-/// driver when its plugin registers, rather than drop the value silently.
+/// A driver's schema declares an option named like a key every target
+/// reserves: its metadata ([`META_KEYS`](crate::provider::META_KEYS): `doc`,
+/// `params`, `attach`, `endpoints`), or its retry policy (`retry`). A provider
+/// carries those beside the driver's config and never hands them to a driver
+/// (I1), so the option could never be set: the engine refuses the driver when
+/// its plugin registers, rather than drop the value silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservedDriverOption {
     /// The driver's full name (`<plugin>` or `<plugin>.<local>`).
     pub driver: String,
     /// The option its schema declares.
     pub option: String,
+    /// What a target reserves the key for.
+    pub reserved_for: ReservedFor,
+}
+
+/// What a target reserves a [`ReservedDriverOption`]'s key for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservedFor {
+    /// The target's metadata, [`META_KEYS`](crate::provider::META_KEYS).
+    Metadata,
+    /// The target's own retry policy, `target(retry = …)`
+    /// ([`TargetSpec::retry`](crate::provider::TargetSpec::retry)).
+    Retry,
 }
 
 impl fmt::Display for ReservedDriverOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "driver {:?} declares an option `{}`, which every target reserves for its own \
-             metadata ({}) and never passes to a driver; rename the option",
-            self.driver,
-            self.option,
-            crate::provider::META_KEYS.join(", ")
-        )
+        match self.reserved_for {
+            ReservedFor::Metadata => write!(
+                f,
+                "driver {:?} declares an option `{}`, which every target reserves for its own \
+                 metadata ({}) and never passes to a driver; rename the option",
+                self.driver,
+                self.option,
+                crate::provider::META_KEYS.join(", ")
+            ),
+            ReservedFor::Retry => write!(
+                f,
+                "driver {:?} declares an option `{}`, which every target reserves for its own \
+                 retry policy (`target(retry = …)`, kept by the engine) and never passes to a \
+                 driver; rename the option in the driver's schema (e.g. `retries`), and to give \
+                 the driver's targets a default retry policy, set `TargetDef.retry` in its \
+                 `parse` instead",
+                self.driver, self.option,
+            ),
+        }
     }
 }
 
@@ -1219,6 +1243,147 @@ impl std::error::Error for FailureOutNotKept {}
 pub fn is_after_exit_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
     f.downcast_ref::<FailureOutNotKept>().is_some()
         || f.downcast_ref::<FixesNotWrittenWhy>().is_some()
+}
+
+/// Why a driver called its run's failure retryable: what an attempt header,
+/// an event and a record say, and nothing else. Every kind is retryable; the
+/// engine never decides by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RetryableKind {
+    /// The other side answered with a status worth another try (429, 5xx).
+    HttpStatus,
+    /// The request failed before any answer (a reset, a refused connect).
+    Transport,
+    /// A line of the run's output matched one of the target's
+    /// `retry_on_log` patterns.
+    LogMatch,
+    /// The attempt ran past its `timeout` (the engine marks it).
+    Timeout,
+    /// A kind this build does not know, from a newer plugin across the ABI,
+    /// or none said. Still retryable.
+    Other,
+}
+
+impl RetryableKind {
+    /// The kind as events, `--json` and the attempt header spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HttpStatus => "http_status",
+            Self::Transport => "transport",
+            Self::LogMatch => "log_match",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for RetryableKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A driver's mark that its run failed for a reason worth another attempt
+/// (I3): attached to the run's own error as a context
+/// ([`Retryable::mark`]) and read with [`retryable`], never from text. The
+/// engine reads it only on the error `Driver::run` returned, and retries
+/// only under an effective policy.
+///
+/// Empty `Display`: it marks a chain, it adds no words to it, and no
+/// rendered message shows it ([`is_retryable_frame`]). It crosses the plugin
+/// ABI typed, as `RunFailure.retryable` (since 0.24.1), never as a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retryable {
+    pub kind: RetryableKind,
+    /// What the attempt header shows after the kind: a status (`429`), the
+    /// matched pattern, the failed request. Never hashed.
+    pub detail: String,
+}
+
+impl Retryable {
+    pub fn new(kind: RetryableKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// `e`, marked retryable.
+    pub fn mark(self, e: anyhow::Error) -> anyhow::Error {
+        e.context(self)
+    }
+}
+
+impl fmt::Display for Retryable {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for Retryable {}
+
+/// The [`Retryable`] mark on `err`'s chain, through shared memoizer errors,
+/// or `None` when the failure is final.
+pub fn retryable(err: &anyhow::Error) -> Option<&Retryable> {
+    hcore::hmemoizer::downcast_chain_ref::<Retryable>(err)
+}
+
+/// Whether `f` is a [`Retryable`] mark: a frame no rendered message shows,
+/// and one a `RunFailure` carries in a field of its own. A typed downcast,
+/// never a text match.
+pub fn is_retryable_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
+    f.downcast_ref::<Retryable>().is_some()
+}
+
+/// A driver's mark that its run's failure would have been [`Retryable`],
+/// but that it could not confirm nothing the run started is still running
+/// (I6 case b), so the failure is final: the engine reports it as
+/// `still_running` rather than `not_retryable`. Attached as a context
+/// ([`StillRunning::mark`]) and read with [`still_running`], never from
+/// text. A chain carries this or [`Retryable`], never both.
+///
+/// Empty `Display`, as [`Retryable`]'s: no rendered message shows it
+/// ([`is_still_running_frame`]). It crosses the plugin ABI typed, as
+/// `RunFailure.still_running` (since 0.24.1), never as a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StillRunning {
+    /// What would have been retried, and why the run could not be confirmed
+    /// over. Never hashed.
+    pub detail: String,
+}
+
+impl StillRunning {
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+
+    /// `e`, marked final because something the run started may be running.
+    pub fn mark(self, e: anyhow::Error) -> anyhow::Error {
+        e.context(self)
+    }
+}
+
+impl fmt::Display for StillRunning {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for StillRunning {}
+
+/// The [`StillRunning`] mark on `err`'s chain, through shared memoizer
+/// errors, or `None`.
+pub fn still_running(err: &anyhow::Error) -> Option<&StillRunning> {
+    hcore::hmemoizer::downcast_chain_ref::<StillRunning>(err)
+}
+
+/// Whether `f` is a [`StillRunning`] mark: a frame no rendered message
+/// shows, and one a `RunFailure` carries in a field of its own. A typed
+/// downcast, never a text match.
+pub fn is_still_running_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
+    f.downcast_ref::<StillRunning>().is_some()
 }
 
 impl fmt::Display for RemoteProcessFailed {

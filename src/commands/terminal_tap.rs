@@ -162,7 +162,13 @@ where
 {
     let used = finish(tap, stdout, stderr).await;
     let end = result?;
-    if let Some(rec) = end.exec_failure.as_deref().filter(|_| used.streamed) {
+    // An attempt the engine runs again is not the target's failure: the next
+    // attempt's line, or its end, tells.
+    if let Some(rec) = end
+        .exec_failure
+        .as_deref()
+        .filter(|_| used.streamed && !end.retrying)
+    {
         let ctx = crate::tui::failure_report::RenderCtx {
             color: stderr.tap.is_some() && crate::tui::color::stderr_color_enabled(),
             ..text.clone()
@@ -298,7 +304,26 @@ mod tests {
         rec.message_is_end = true;
         crate::engine::RunEnd {
             exec_failure: Some(Box::new(rec)),
+            retrying: false,
         }
+    }
+
+    /// Engine-retry D8: an attempt the engine will run again streamed and
+    /// failed, and gets no `✗` line; its streams are still finished.
+    #[tokio::test]
+    async fn retrying_attempt_is_quiet() -> anyhow::Result<()> {
+        let tap = TerminalTap::new();
+        let (mut out, mut err) = (in_memory(Some(&tap)), in_memory(Some(&tap)));
+        out.write_all(b"half a line").await?;
+        let end = crate::engine::RunEnd {
+            retrying: true,
+            ..exec_failure("//p:t")
+        };
+        let used = finish_run(&tap, &mut out, &mut err, Ok(end), &text()).await?;
+        assert!(used.streamed);
+        assert_eq!(out.inner, b"half a line");
+        assert_eq!(err.inner, b"\n", "only the open line's break, no `✗` line");
+        Ok(())
     }
 
     /// D6.1c, U6: a run that streamed and whose process failed gets its one

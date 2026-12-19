@@ -355,6 +355,7 @@ impl ManagedDriver for Driver {
                         hplugin::driver::Resources::IO_CPU,
                     )
                     .context("oci.pull resources")?,
+                retry: Some(Arc::clone(&super::retry::DEFAULT)),
                 ..Default::default()
             },
         })
@@ -409,7 +410,7 @@ impl ManagedDriver for Driver {
                 .await
                 .map_err(|e| {
                     let context = creds.failure_context(format!("pull image {}", def.src), &e);
-                    e.context(context)
+                    super::retry::mark(e.context(context))
                 })?;
         let super::registry::Pulled {
             index,
@@ -550,6 +551,9 @@ mod tests {
         ));
         assert!(resp.target_def.cache.enabled);
         assert!(resp.target_def.cache.remote_enabled);
+        // The registry retry default, one `Arc` for every target (D1).
+        let advertised = resp.target_def.retry.as_ref().expect("a retry default");
+        assert!(Arc::ptr_eq(advertised, &super::super::retry::DEFAULT));
     }
 
     /// A credential is an edge the cache key cannot see: annotated, neither

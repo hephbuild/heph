@@ -7,9 +7,10 @@ use crate::engine::error::{
     MissingDep, MultiError, RevisionChangedError, ShellNeedsSingleTarget, TargetFailure,
     TargetNotFoundError, UpstreamFailed,
 };
+#[cfg(test)]
+use crate::engine::provider::TargetSpec;
 use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
-    TargetSpec,
 };
 use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
 use crate::engine::request_state::{AddrKey, RequestState};
@@ -1818,6 +1819,10 @@ pub type InteractiveInner = Box<
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunEnd {
     pub exec_failure: Option<Box<hcore::failure::FailureRecord>>,
+    /// The run failed and the engine will run it again (engine-retry D8):
+    /// the wrapper tells nothing of this attempt, whose failure is not the
+    /// target's.
+    pub retrying: bool,
 }
 
 /// What an [`InteractiveWrapper`] reports about the run it wrapped.
@@ -1882,8 +1887,9 @@ pub enum OutputMatcher {
 struct ExecuteOptions<'a> {
     hashin: &'a String,
     /// Shared, not borrowed plainly: the memoizer closures below need owned,
-    /// `'static` copies, and an `Arc::clone` is all that costs.
-    spec: &'a Arc<TargetSpec>,
+    /// `'static` copies, and an `Arc::clone` is all that costs. The engine's
+    /// spec, which carries the target's `retry` (I1).
+    spec: &'a Arc<EngineTargetSpec>,
     def: &'a Arc<LinkedTargetDef>,
     force: bool,
     interactive: Option<InteractiveWrapper>,
@@ -3132,6 +3138,9 @@ fn result_end_event(
             };
             let addr_str = addr.format();
             let cancelled = rs.end_is_cancelled(&addr_str, &d);
+            // What retrying did, as the record says it: a stop during a
+            // backoff says it too (`cancelled`), though it gets no box.
+            let retry = record.as_ref().and_then(|r| r.retry.clone()).map(Box::new);
             // The record is the culprit's box: a stop is no failure to box.
             // It answers whether the log is readable as the end does, as
             // `take_failures_with_logs_where` makes the exit's record answer:
@@ -3158,6 +3167,7 @@ fn result_end_event(
                 rs.record_took_down(root, &addr_str);
             }
             crate::engine::event::BuildEventKind::ResultEnd {
+                retry,
                 addr: addr.clone(),
                 error: Some(message),
                 upstream_of: d.upstream_of,
@@ -3177,6 +3187,9 @@ fn result_end_event(
             }
         }
         None => crate::engine::event::BuildEventKind::ResultEnd {
+            // Only a target that passed after a retry has one; a cache hit
+            // and a first-try pass never do.
+            retry: rs.take_retried(addr),
             cancelled: false,
             duplicate: false,
             addr: addr.clone(),
@@ -4855,7 +4868,7 @@ impl Engine {
                             output_names,
                             &ExecuteOptions {
                                 hashin: &meta.hashin,
-                                spec: &spec.spec,
+                                spec: &spec,
                                 def: &def,
                                 force,
                                 interactive,
@@ -6984,6 +6997,7 @@ impl Engine {
                         execute_guard: _execute_guard,
                         live_log: _live_log,
                         streamed,
+                        retry,
                     } = engine
                         .clone()
                         .execute(
@@ -7001,6 +7015,10 @@ impl Engine {
                         )
                         .await
                         .stage(Boundary::Execute, &addr)?;
+                    // Passed after a retry: its `ResultEnd` says so (D13).
+                    if let Some(retry) = &retry {
+                        rs.record_retried(&addr, retry);
+                    }
 
                     let checked = match artifacts
                         .iter()
@@ -7825,7 +7843,7 @@ impl Engine {
             .parse(
                 ParseRequest {
                     request_id: rs.request_id().to_string(),
-                    target_spec: Arc::clone(&spec.spec),
+                    target_spec: Arc::clone(spec.spec()),
                 },
                 rs.ctoken(),
             )
@@ -7868,7 +7886,7 @@ impl Engine {
         // unresolved reference while the producer's content still reaches
         // `hashin` — the correct behaviour as a consequence of where the work
         // happens rather than as a rule anyone follows.
-        let deferred_refs = self.deferred_refs(&spec.spec, &spec.driver)?;
+        let deferred_refs = self.deferred_refs(spec.spec(), &spec.driver)?;
         def.inputs
             .extend(crate::engine::deferred::inputs_for(&deferred_refs));
 
@@ -7949,6 +7967,18 @@ impl Engine {
 
         if def.hash.is_empty() {
             anyhow::bail!("missing hash");
+        }
+        // The driver's advertised retry default goes through the check every
+        // declaration does: the host checks a cdylib's at the seam, and
+        // nothing else would check an in-process driver's.
+        if let Some(r) = &def.retry {
+            r.check().with_context(|| {
+                format!(
+                    "{}: the retry default driver `{}` advertises is invalid",
+                    addr.format(),
+                    driver.name
+                )
+            })?;
         }
         // I9: a `${runtime_read://…}` adds nothing to `hashin`, so without a
         // marker a heph that predates the kind (which reads it as literal
@@ -8369,11 +8399,11 @@ impl Engine {
                 None => crate::engine::params::refused(e),
             })?;
 
-            return anyhow::Ok(Arc::new(EngineTargetSpec {
-                spec: Arc::new(spec),
+            return anyhow::Ok(Arc::new(EngineTargetSpec::new(
+                spec,
                 meta,
-                provider: provider.name.clone(),
-            }));
+                provider.name.clone(),
+            )?));
         }
 
         // No provider produced a spec. If one cycled, that's the meaningful
@@ -10111,7 +10141,7 @@ mod tests {
         let addr = Addr::new(PkgBuf::from(""), "t".to_string(), Default::default());
         let spec = SArc::clone(&engine).get_spec(rs, &addr).await?;
 
-        let mut srcs = match spec.spec.config.get("srcs") {
+        let mut srcs = match spec.config.get("srcs") {
             Some(hcore::htvalue::Value::List(l)) => l
                 .iter()
                 .map(|e| match e {
@@ -11726,7 +11756,7 @@ mod tests {
         let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
         let spec = engine.clone().get_spec(engine.new_state(), &addr).await?;
         assert_eq!(
-            spec.spec.labels,
+            spec.labels,
             vec!["lbl".to_string()],
             "must resolve via the non-cyclic provider"
         );
@@ -21613,7 +21643,7 @@ mod tests {
             let gaps = crate::engine::Gaps::new("label(x)");
             let top: Vec<String> = SArc::clone(&engine)
                 .query_spec(rs.clone(), &x, Discovery::KeepGoing(gaps.clone()))
-                .map_ok(|s| s.spec.addr.format())
+                .map_ok(|s| s.addr.format())
                 .try_collect()
                 .await?;
             assert_eq!(top, ["//pkg:good"]);

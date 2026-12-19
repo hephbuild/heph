@@ -93,7 +93,7 @@ message DeclaredTarget {
   Value transitive = 4;
   Approval approval = 5;
   // Driver options. The keys `target()` consumes itself (`name`, `driver`,
-  // `labels`, `transitive`, `approval`, `doc`, `params`, `attach`,
+  // `labels`, `transitive`, `approval`, `retry`, `doc`, `params`, `attach`,
   // `endpoints`) are rejected host-side.
   map<string, Value> config = 6;
   // The target's metadata, as `target()` takes it (since 0.24.0), checked
@@ -101,7 +101,15 @@ message DeclaredTarget {
   string doc = 7;
   repeated MetaParam params = 8;
   repeated AttachDecl attach = 9;
+  // `debug` (a `DebugDecl`) in the attached-targets branch before endpoints
+  // replaced it; it never reached master, but pre-release builds of that
+  // branch sent it. Never reuse.
+  reserved 10;
+  reserved debug;
   repeated EndpointDecl endpoints = 11;
+  // `target(retry = …)` (since 0.24.1), checked host-side as a BUILD file's
+  // is. Absent is none declared; a host before 0.24.1 drops it.
+  RetrySpec retry = 12;
 }
 
 // Package-level provider state a plugin function declared, mirroring the

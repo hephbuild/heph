@@ -706,6 +706,15 @@ pub mod targetdef {
 
     erased_serde::serialize_trait_object!(RawDef);
 
+    /// `Arc<T>` serializes only with serde's `rc` feature: serialize what it
+    /// points at.
+    fn serialize_retry<S: serde::Serializer>(
+        r: &Option<Arc<crate::provider::RetrySpec>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        r.as_deref().serialize(s)
+    }
+
     fn serialize_raw_def<S: serde::Serializer>(
         d: &Arc<dyn RawDef>,
         s: S,
@@ -963,6 +972,23 @@ pub mod targetdef {
         /// other target is unchanged.
         #[serde(rename = "timeout_ms", skip_serializing_if = "Option::is_none")]
         pub timeout: Option<super::Timeout>,
+        /// The retry policy the driver advertises for its targets, which a
+        /// target's own `retry` overrides field by field
+        /// ([`RetryPolicy::resolve`](crate::retry::RetryPolicy::resolve)).
+        /// `None` advertises nothing.
+        ///
+        /// Set by the driver's `parse`, one `Arc` shared by every target of
+        /// the driver, so a def carries no per-target payload. **Never part of
+        /// a def hash**: how often a run is tried does not change what a
+        /// passing run produces. Crosses the plugin ABI as
+        /// `pb::TargetDef.retry` (since 0.24.1); a def from an older plugin
+        /// decodes to `None`. Skipped when `None`, so `inspect def --json` of
+        /// every other target is unchanged.
+        #[serde(
+            serialize_with = "serialize_retry",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub retry: Option<Arc<crate::provider::RetrySpec>>,
     }
 
     /// For tests and struct-update syntax (`..Default::default()`); `raw_def` is
@@ -985,6 +1011,7 @@ pub mod targetdef {
                 resources: super::Resources::default(),
                 demand: super::Demand::default(),
                 timeout: None,
+                retry: None,
             }
         }
     }

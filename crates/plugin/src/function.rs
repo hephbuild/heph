@@ -77,9 +77,13 @@ pub struct DeclaredTarget {
     /// declared target cannot carry a transitive sandbox a BUILD file could not.
     pub transitive: Value,
     pub approval: Approval,
+    /// `target(retry = …)`, as [`TargetSpec::retry`](crate::provider::TargetSpec::retry).
+    /// The host checks it ([`RetrySpec::check`](crate::provider::RetrySpec::check))
+    /// as it checks a BUILD file's. Lost on a host before ABI 0.24.1.
+    pub retry: Option<crate::provider::RetrySpec>,
     /// Driver options. The keys `target()` consumes itself (`name`, `driver`,
-    /// `labels`, `transitive`, `approval`, `doc`, `params`, `attach`, `endpoints`)
-    /// are rejected here — they have fields.
+    /// `labels`, `transitive`, `approval`, `retry`, `doc`, `params`, `attach`,
+    /// `endpoints`) are rejected here — they have fields.
     pub config: HashMap<String, Value>,
     /// `target(doc = …)`, raw. This field and the three below are the
     /// target's metadata, checked by the host exactly as a BUILD file's
@@ -104,6 +108,7 @@ impl Default for DeclaredTarget {
             labels: Vec::new(),
             transitive: Value::Null(),
             approval: Approval::default(),
+            retry: None,
             config: HashMap::new(),
             doc: None,
             params: Vec::new(),

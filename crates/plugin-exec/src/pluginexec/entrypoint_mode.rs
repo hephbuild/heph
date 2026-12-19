@@ -106,6 +106,11 @@ const REFUSED_FIELDS: &[(&str, &str)] = &[
          caller's environment. Drop `runner`; the workspace default runner does not apply to an \
          entrypoint",
     ),
+    (
+        "retry_on_log",
+        "an entrypoint's output goes to your terminal and is not captured, so there is nothing \
+         to match it against, and an entrypoint is never retried. Drop `retry_on_log`",
+    ),
 ];
 
 /// Refuse the fields an entrypoint does not take, by name, before the generic

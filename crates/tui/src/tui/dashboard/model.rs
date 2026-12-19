@@ -1207,6 +1207,7 @@ mod tests {
         let redact = Redact::default();
         let mut m = Model::default();
         let end = |error: Option<&str>| BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             upstream_file: None,
@@ -1371,6 +1372,7 @@ mod tests {
                     _ => (Some("boom".to_owned()), Some(addr(rng)), false),
                 };
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,

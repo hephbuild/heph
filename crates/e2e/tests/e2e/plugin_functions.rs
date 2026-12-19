@@ -139,12 +139,12 @@ async fn glob_reflects_a_changed_tree_across_engines() -> anyhow::Result<()> {
         r#"target(name = "t", driver = "bash", run = "true", srcs = heph.fs.glob("*.txt"))"#,
     );
     let before = ws.get_spec("//p:t").await?;
-    assert_eq!(srcs(&before.spec, "srcs"), ["a.txt"]);
+    assert_eq!(srcs(before.spec(), "srcs"), ["a.txt"]);
 
     ws.write_file("p/b.txt", "b");
     let next = ws.reopen()?;
     let addr = heph::htaddr::parse_addr("//p:t")?;
     let after = Arc::clone(&next).get_spec(next.new_state(), &addr).await?;
-    assert_eq!(srcs(&after.spec, "srcs"), ["a.txt", "b.txt"]);
+    assert_eq!(srcs(after.spec(), "srcs"), ["a.txt", "b.txt"]);
     Ok(())
 }

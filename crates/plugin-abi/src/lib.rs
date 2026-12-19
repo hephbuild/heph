@@ -32,6 +32,34 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.24.1 (additive, a patch): engine-level target retry. A run's failure
+/// may carry the driver's typed mark that it is worth another attempt,
+/// `RunFailure.retryable` (11, `Retryable { Kind kind, string detail }`,
+/// `KIND_UNSPECIFIED = 0`); the host reads an unspecified or unknown kind
+/// as `other`, still retryable, and the mark is never also a frame of the
+/// error. `RunFailure.still_running` (12, `StillRunning { string detail }`)
+/// is the driver's typed mark that a failure it would have called retryable
+/// is final because something the run started may still be running; it is
+/// carried as `retryable` is, and absent is no such fact. A target's own
+/// policy, `TargetSpec.retry` (8) and
+/// `DeclaredTarget.retry` (12), and the default a driver advertises,
+/// `TargetDef.retry` (15), are a `RetrySpec` (targetdef.proto: `enabled`,
+/// `max_retries`, `backoff { initial_ms, max_ms, multiplier }`, each
+/// optional and inherited when absent), checked at decode as a BUILD file's
+/// is. Absent is no retry everywhere; none of it is hashed. `TargetSpec.retry`
+/// travels provider to host only: the host leaves it out of the
+/// `ParseRequest.target_spec` it sends a driver, as it does `source`. The
+/// skew, accepted: a 0.24.1 driver that relies on the host to retry (the oci
+/// and http drivers, whose own loops are gone) loses its retries on a 0.24.0
+/// host, which ignores the mark; the failure is loud and nothing wrong is
+/// cached. A 0.24.0 plugin on a 0.24.1 host sends no mark and keeps its own
+/// loop. A plugin function's `retry` is dropped by a 0.24.0 host. Also an
+/// intentional load-time break, outside the wire: a driver that declares an
+/// option named `retry` is refused at registration, naming the driver, the
+/// option and the rename (`target()` consumes the key); none is known. An
+/// option named `approval`, which `target()` has always consumed, only
+/// warns. `MIN_PLUGIN_ABI` stays 0.24.0: no plugin must be rebuilt.
+///
 /// 0.24.0 (a break): attached targets. `GetResponse.meta` (2, `TargetMeta`:
 /// a target's doc, params with optional defaults, attach entries as
 /// declared, listed args and `endpoints` (6, `EndpointDecl`: name, protocol,
@@ -454,7 +482,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.24.0";
+pub const ABI_SEMVER: &str = "0.24.1";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
@@ -471,7 +499,7 @@ pub const MIN_PLUGIN_ABI: &str = "0.24.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.24.0";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.24.1";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with

@@ -401,6 +401,49 @@ message RunFailure {
   // a line to the run's error. Absent, or with an empty `why`, is no such
   // fact.
   FixesNotWritten fixes_not_written = 9;
+  // The driver's mark that the run failed for a reason worth another
+  // attempt (since 0.24.1), typed (hplugin's Retryable). Never also a frame
+  // of `error`: the sender leaves it out, and the host puts it back over the
+  // rebuilt error as the same typed context. Absent is a final failure — what
+  // every older plugin sends. Never hashed.
+  Retryable retryable = 11;
+  // The driver's mark that it would have called the failure retryable but
+  // could not confirm that nothing the run started is still running (since
+  // 0.24.1), typed (hplugin's StillRunning). The failure is final. Carried
+  // like `retryable`: never also a frame of `error`. Absent is no such fact
+  // — what every older plugin sends. Never hashed.
+  StillRunning still_running = 12;
+}
+
+// Why a failure that would have been retryable is final: something the run
+// started may still be running.
+message StillRunning {
+  // What would have been retried, and why the run could not be confirmed
+  // over.
+  string detail = 1;
+}
+
+// Why a run's failure is retryable. Every kind is retryable: the host reads
+// an unspecified or unknown kind (a newer plugin's) as `other`, still
+// retryable. `kind` is for display only.
+message Retryable {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // The other side answered with a status worth another try (429, 5xx).
+    KIND_HTTP_STATUS = 1;
+    // The request failed before any answer.
+    KIND_TRANSPORT = 2;
+    // A line of the run's output matched a `retry_on_log` pattern.
+    KIND_LOG_MATCH = 3;
+    // The attempt ran past its timeout.
+    KIND_TIMEOUT = 4;
+    // A kind of no specific name.
+    KIND_OTHER = 5;
+  }
+  Kind kind = 1;
+  // What the attempt header shows after the kind: a status, the matched
+  // pattern, the failed request.
+  string detail = 2;
 }
 
 // An in_place write-back on failure that wrote nothing, as the run's error

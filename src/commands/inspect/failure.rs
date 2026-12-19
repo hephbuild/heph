@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
-use crate::commands::run_json::CredentialWalk;
+use crate::commands::run_json::{CredentialWalk, RetryJson};
 use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::Engine;
 use crate::engine::failure_slot::{FIXES, FailureSlots, LOG, OUT, SlotFor, SlotManifest};
@@ -80,6 +80,10 @@ pub struct FailureView {
     /// A credential none of whose sources applies here: its walk, as `run
     /// --json`'s `credential_walk`. Null otherwise.
     pub credential_walk: Option<CredentialWalk>,
+    /// What retrying did, when the failure was retryable, as `run --json`'s
+    /// `retry`. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryJson>,
     /// The input hash of the run that failed. It may no longer be the
     /// target's: nothing is resolved to compare. Null for a failure before
     /// the run, which had no run to hash.
@@ -254,6 +258,10 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         .as_ref()
         .and_then(|r| r.credential_walk.as_ref())
         .map(|w| CredentialWalk::of(w, |s| line(s, text)));
+    let retry = record
+        .as_ref()
+        .and_then(|r| r.retry.as_ref())
+        .map(|r| RetryJson::of(r, |s| line(s, text)));
     let (not_kept, fixes_not_written) = record
         .as_ref()
         .map(|rec| after_exit(rec, |s| line(s, text)))
@@ -271,6 +279,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         message_without_end,
         boundary,
         credential_walk,
+        retry,
         hashin: manifest.hashin.filter(|_| !before_run),
         failed_at: (!before_run).then_some(manifest.failed_at),
         log,
@@ -681,6 +690,7 @@ mod tests {
             message_without_end: None,
             boundary: None,
             credential_walk: None,
+            retry: None,
             hashin: Some("h".into()),
             failed_at: Some(1),
             log: None,

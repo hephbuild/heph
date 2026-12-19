@@ -152,6 +152,88 @@ pub struct FailureRecord {
     /// [`CredentialSource`](crate::diagnostic::HintKind::CredentialSource).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_walk: Option<CredentialWalkData>,
+    /// What retrying did, when the failure was retryable: how it ended and
+    /// each attempt. Absent on a failure that was never retryable, and from
+    /// a host that predates retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryData>,
+}
+
+/// The most bytes one attempt's [`AttemptData::detail`] keeps.
+pub const ATTEMPT_DETAIL_CAP: usize = 256;
+
+/// What retrying did to one execute (engine-retry D13): on a
+/// [`FailureRecord`], on a `ResultEnd` and in `heph inspect failure --json`.
+/// Absent on a first-try success, on a cache hit and on a failure that was
+/// never retryable. Its names are plain strings, never enums: a newer host's
+/// value never fails a reader's decode, and a reader treats an unknown one as
+/// opaque.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryData {
+    /// How it ended: `passed_after_retry`, `not_retryable`, `no_policy`,
+    /// `disabled`, `exhausted`, `abandoned`, `still_running` or `cancelled`.
+    pub outcome: String,
+    /// The attempts run, the last included.
+    pub attempts: u32,
+    /// "Attempt n of M"'s `M`: the first attempt and every retry the policy
+    /// allows.
+    pub max_attempts: u32,
+    /// The attempts, oldest first. A record whose text is over its cap keeps
+    /// only the most recent: `attempts` is the count either way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts_detail: Vec<AttemptData>,
+}
+
+/// One attempt of a [`RetryData`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptData {
+    /// Why it was worth another (`http_status`, `transport`, `log_match`,
+    /// `timeout`, `other`); absent for an attempt that passed or failed for
+    /// good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// What the attempt header says after the kind: a status (`429`), the
+    /// matched pattern, the failed request. Within [`ATTEMPT_DETAIL_CAP`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// The attempt's run, its waits left out.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// The wait after it, as actually waited; 0 for the last.
+    #[serde(default)]
+    pub backoff_ms: u64,
+    /// How long its admission waited for resources.
+    #[serde(default)]
+    pub queue_wait_ms: u64,
+    /// Where the attempt starts in the run's log, in bytes; absent while the
+    /// log keeps no attempt offsets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_offset: Option<u64>,
+}
+
+impl AttemptData {
+    /// The bytes of text it holds, as [`RetryData::text_len`] counts them.
+    pub fn text_len(&self) -> usize {
+        self.kind.as_ref().map_or(0, String::len) + self.detail.len()
+    }
+}
+
+impl RetryData {
+    /// The bytes of text it holds, as [`FailureRecord::text_len`] counts them.
+    pub fn text_len(&self) -> usize {
+        self.outcome.len()
+            + self
+                .attempts_detail
+                .iter()
+                .map(AttemptData::text_len)
+                .sum::<usize>()
+    }
+
+    /// A pass after at least one retry, or a failure after one: the target
+    /// needed retries.
+    pub fn retried(&self) -> bool {
+        self.attempts > 1
+    }
 }
 
 /// The most sources a [`CredentialWalkData`] keeps, in chain order; the rest
@@ -257,6 +339,7 @@ impl FailureRecord {
             missing_dep: None,
             family_unbound: None,
             credential_walk: None,
+            retry: None,
         }
     }
 
@@ -343,6 +426,7 @@ impl FailureRecord {
                 .credential_walk
                 .as_ref()
                 .map_or(0, CredentialWalkData::text_len)
+            + self.retry.as_ref().map_or(0, RetryData::text_len)
             + after_exit
     }
 

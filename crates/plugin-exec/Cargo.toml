@@ -29,7 +29,12 @@ minijinja = { version = "3", features = ["serde"] }
 # renders through it, so it is part of the toolbox's identity in the def hash.
 htemplate = { package = "template", path = "../template" }
 tracing = "0.1"
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "io-util", "io-std", "process", "macros", "sync", "signal", "fs", "net"] }
+# `retry_on_log`: one `RegexSet` over the raw output bytes, lines found with
+# `memchr`; `regex-syntax` to refuse a pattern holding a literal newline.
+regex = "1.13.2"
+regex-syntax = "0.8"
+memchr = "2"
+tokio ={ version = "1.54.1", features = ["rt", "rt-multi-thread", "io-util", "io-std", "process", "macros", "sync", "signal", "fs", "net"] }
 
 [dev-dependencies]
 enclose = "1"

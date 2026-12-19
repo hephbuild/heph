@@ -627,9 +627,13 @@ pub async fn spawn_io_with_path(
     // build target's `--shell`, on the driver's own PTY.
     let tty = spec.ctty;
     prepare(runner, &mut spec, path, tty, ctoken).await?;
+    // Only after `prepare`: the runner is what made this an agent client, and
+    // the path is per spawn, so it is on no spec a runner or a hash sees.
+    let agent = AgentClient::arm(&mut spec.env);
     let spawned_as = SpawnedAs {
         program: spec.program.clone(),
         cwd: spec.cwd.clone(),
+        agent,
     };
     Ok((proc_exec::spawn(spec), spawned_as))
 }
@@ -639,6 +643,32 @@ pub async fn spawn_io_with_path(
 pub struct SpawnedAs {
     pub program: PathBuf,
     pub cwd: PathBuf,
+    /// Under an agent runner, where the agent leaves its verdict on the
+    /// target's process group ([`agent::AgentReport`]). `None` for every other
+    /// spawn, and for a foreground one.
+    pub agent: Option<AgentClient>,
+}
+
+/// A spawn the runner turned into an agent client: what will say whether the
+/// agent confirmed the target's process group empty.
+#[derive(Debug, Clone)]
+pub enum AgentClient {
+    /// The agent writes its verdict here.
+    Reported(Arc<agent::AgentReport>),
+    /// The report file could not be created, so nothing will say: the group
+    /// reads as not confirmed. Carries why, for the driver's diagnostic.
+    Unreported(String),
+}
+
+impl AgentClient {
+    /// Arm a spawn's report ([`agent::AgentReport::arm`]): `None` for a spawn
+    /// that is not an agent client.
+    fn arm(env: &mut Vec<(OsString, OsString)>) -> Option<Self> {
+        agent::AgentReport::arm(env).map(|armed| match armed {
+            Ok(report) => Self::Reported(Arc::new(report)),
+            Err(e) => Self::Unreported(e.to_string()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -934,5 +964,25 @@ mod tests {
             .await
             .expect("spawn /bin/echo");
         assert!(out.status.success());
+    }
+
+    /// An agent client whose report file cannot be created says why, so the
+    /// driver's "not confirmed" names the cause rather than only the fact.
+    #[test]
+    fn an_unreported_agent_client_carries_the_io_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut env = vec![(
+            os(agent::SOCK_ENV),
+            dir.path().join("missing").join("a.sock").into_os_string(),
+        )];
+        let Some(AgentClient::Unreported(why)) = AgentClient::arm(&mut env) else {
+            panic!("an agent client without a report");
+        };
+        let missing = std::io::Error::from_raw_os_error(libc::ENOENT).to_string();
+        assert!(why.contains(&missing), "{why}");
+        assert!(
+            AgentClient::arm(&mut vec![]).is_none(),
+            "not an agent client"
+        );
     }
 }
