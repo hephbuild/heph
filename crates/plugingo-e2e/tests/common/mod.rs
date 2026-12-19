@@ -324,6 +324,13 @@ pub fn make_workspace_hermetic(dir: TempDir) -> anyhow::Result<Workspace> {
     make_workspace_ordered(dir, false, true, &[], HERMETIC_GO)
 }
 
+/// [`make_workspace_hermetic`], linting with the tree's heph-govet (see
+/// [`make_workspace_tree_govet`]). As expensive as the hermetic workspace:
+/// only for a lint test that must prove the pinned SDK's path.
+pub fn make_workspace_hermetic_tree_govet(dir: TempDir) -> anyhow::Result<Workspace> {
+    make_workspace_ordered_runner(dir, false, true, &[], HERMETIC_GO, None, Govet::Tree)
+}
+
 /// A published heph release, the `govet` option of a workspace that never lints:
 /// a dev build has no release of its own to point the default at. Nothing in the
 /// suite downloads it, since every lint test uses the tree's heph-govet

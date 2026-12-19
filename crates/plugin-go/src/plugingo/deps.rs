@@ -99,6 +99,18 @@ impl DepGroups {
         (0..n).map(move |i| dep_origin(group, i))
     }
 
+    /// The address of the target behind `group`'s first staged dep, as the
+    /// engine reported it on the input: for a message that names where a
+    /// staged file came from. `None` when nothing of `group` was staged.
+    pub(crate) fn producer(&self, req: &ManagedRunRequest<'_, '_>, group: &str) -> Option<String> {
+        self.origins(group).find_map(|origin| {
+            req.inputs
+                .iter()
+                .find(|m| m.input.origin_id == origin)
+                .map(|m| m.input.source_addr.format())
+        })
+    }
+
     /// Every file `group`'s deps staged, in declaration order.
     ///
     /// Per origin, not per input: a dep that produces several artifacts (an fs

@@ -84,6 +84,10 @@ type parityCase struct {
 	// cgo needs a C compiler. heph-govet gets a cgo package's compiled files
 	// (cgo's output, in GOCACHE) as `go list -compiled` names them.
 	cgo bool
+	// stubFacts are unlinted packages whose facts-only run (D12) is skipped,
+	// so their importers get withVetxForEveryImport's empty stub instead: the
+	// negative control for facts that flow from unlinted dependencies.
+	stubFacts []string
 }
 
 var (
@@ -257,9 +261,10 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 	t.Helper()
 	args := []string{"list", "-e", "-export", "-deps", "-test", "-json=ImportPath,Name,Dir,Export,ForTest," +
 		"GoFiles,CgoFiles,CompiledGoFiles,Imports,ImportMap,Standard,Module,Error"}
-	if c.cgo {
-		args = append(args, "-compiled")
-	}
+	// Always -compiled: a cgo package of the standard library (net, os/user,
+	// runtime/cgo) gets its facts from cgo's output, as golangci-lint's loader
+	// type-checks it. Without a C compiler, go turns cgo off and names GoFiles.
+	args = append(args, "-compiled")
 	cmd := exec.Command("go", append(args, "./...")...)
 	cmd.Dir = root
 	cmd.Env = goEnv()
@@ -304,35 +309,13 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 	for i, p := range pkgs {
 		variant := lintUnitVariant(p, c.factsModules)
 		if variant == "" {
+			if factsOnlyUnit(p, c) {
+				vetx[p.ImportPath] = factsOnly(t, self, p, exports, vetx, filepath.Join(cfgDir, strconv.Itoa(i)))
+			}
 			continue
 		}
-		inverse := map[string]string{}
-		for src, resolved := range p.ImportMap {
-			inverse[resolved] = src
-		}
-		importMap := map[string]string{}
-		packageVetx := map[string]string{}
-		for _, resolved := range p.Imports {
-			src := resolved
-			if s, ok := inverse[resolved]; ok {
-				src = s
-			}
-			importMap[src] = resolved
-			if v, ok := vetx[resolved]; ok {
-				packageVetx[resolved] = v
-			}
-		}
-		var goFiles []string
-		files := p.GoFiles
-		if len(p.CgoFiles) > 0 {
-			files = p.CompiledGoFiles
-		}
-		for _, f := range files {
-			if !filepath.IsAbs(f) {
-				f = filepath.Join(p.Dir, f)
-			}
-			goFiles = append(goFiles, f)
-		}
+		importMap, packageVetx := listedImports(p, vetx)
+		goFiles := listedGoFiles(p)
 		path, _, _ := strings.Cut(p.ImportPath, " ")
 		ucfg := unitchecker.Config{
 			ID:          p.ImportPath,
@@ -473,10 +456,24 @@ func cmpFinding(a, b parityFinding) int {
 	return strings.Compare(a.String(), b.String())
 }
 
+// skipUnderRace skips a test that runs heph-govet over a module's whole
+// import closure, standard library included. Under -race every one of those
+// runs is the race-instrumented test binary, and T1 alone outran go test's
+// 10-minute timeout in CI. CI runs these tests in a step of their own, without
+// -race; the collectors' concurrency has its own race test
+// (TestCollectorsUnderConcurrency).
+func skipUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("lints whole import closures; CI runs it without -race")
+	}
+}
+
 func TestParityWithGolangciLint(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds golangci-lint")
 	}
+	skipUnderRace(t)
 	bin := buildOracle(t)
 	for _, c := range parityCases() {
 		t.Run(c.name, func(t *testing.T) {

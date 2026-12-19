@@ -1384,6 +1384,66 @@ fn heph_govet_ships_its_license_and_notices() {
     );
 }
 
+/// A heph-govet test that calls `skipUnderRace` never runs in the race step,
+/// so CI runs it only if the `Test parity` step's `-run` names it.
+#[test]
+fn heph_govet_race_skipped_tests_run_in_the_parity_step() {
+    let wf = parsed();
+    let govet = job(&wf, "govet").expect("a `govet` job");
+    let run = steps(govet)
+        .into_iter()
+        .find(|s| field(s, "name") == "Test parity")
+        .map(|s| field(s, "run"))
+        .expect("the govet job has a `Test parity` step");
+    let pattern = run
+        .split_once("-run '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(pattern, _)| pattern)
+        .expect("`Test parity` passes a quoted `-run` pattern");
+    let named: BTreeSet<&str> = pattern
+        .strip_prefix("^(")
+        .and_then(|p| p.strip_suffix(")$"))
+        .expect("the `-run` pattern is an anchored `^(A|B)$` alternation")
+        .split('|')
+        .collect();
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/heph-govet");
+    let mut skipped = BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).expect("read tools/heph-govet") {
+        let path = entry.expect("a tools/heph-govet entry").path();
+        if !path.to_string_lossy().ends_with("_test.go") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read a heph-govet test file");
+        let mut current: Option<&str> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("func ") {
+                current = rest
+                    .split_once("(t *testing.T)")
+                    .map(|(name, _)| name)
+                    .filter(|name| name.starts_with("Test"));
+            } else if line.trim() == "skipUnderRace(t)"
+                && let Some(name) = current
+            {
+                skipped.insert(name.to_string());
+            }
+        }
+    }
+    assert!(
+        !skipped.is_empty(),
+        "found no heph-govet test calling skipUnderRace(t); has the helper been renamed?"
+    );
+    let missing: Vec<&String> = skipped
+        .iter()
+        .filter(|name| !named.contains(name.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{missing:?} skip under -race but the `Test parity` step's -run does not name them, \
+         so CI never runs them"
+    );
+}
+
 /// Without the upload secret (a fork PR) publishing is skipped, not failed:
 /// `prerelease_create` reports `publish=false`, every upload step is
 /// conditional on it, and the token lives only in step-level env (accepted
