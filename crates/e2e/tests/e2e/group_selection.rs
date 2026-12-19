@@ -14,7 +14,12 @@ use crate::common;
 use crate::group_scoped_keys::{build, build_all, rewrite_build, runs, workspace};
 
 use common::Workspace;
+use heph::engine::{OutputMatcher, ResultOptions};
+use heph::htaddr::parse_addr;
 use heph::pluginexec;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// `:a` declares two output groups, `bin` and `data`.
 const DEP_A: &str = r#"
@@ -559,6 +564,476 @@ target(name = "S", driver = "group", deps = [":b"])
         );
         let err = build_err(&ws, addr).await?;
         assert!(err.contains(&want), "want\n  {want}\ngot\n  {err}");
+    }
+    Ok(())
+}
+
+/// Executable members: each output is a script under `bin/` printing its
+/// source, so a `tools` consumer runs it by name and the others `sh` it. The
+/// shape of `DEPS_ABC`, with `G` naming `:a` and `:b|y` `lib`, `:c` `data`.
+const TOOLS_ABC: &str = r#"
+target(name = "a", driver = "bash", out = "bin/ta", deps = [file("a.src")],
+       run = ["echo >> @RUNS@/a", "mkdir -p bin",
+              "printf '#!/bin/sh\\necho %s\\n' \"$(cat $SRC)\" > bin/ta", "chmod +x bin/ta"])
+target(name = "b", driver = "bash", out = {"x": "bin/tbx", "y": "bin/tby"},
+       deps = {"x": [file("bx.src")], "y": [file("by.src")]},
+       run = ["echo >> @RUNS@/b", "mkdir -p bin",
+              "printf '#!/bin/sh\\necho %s\\n' \"$(cat $SRC_X)\" > bin/tbx",
+              "printf '#!/bin/sh\\necho %s\\n' \"$(cat $SRC_Y)\" > bin/tby",
+              "chmod +x bin/tbx bin/tby"])
+target(name = "c", driver = "bash", out = "bin/tc", deps = [file("c.src")],
+       run = ["echo >> @RUNS@/c", "mkdir -p bin",
+              "printf '#!/bin/sh\\necho %s\\n' \"$(cat $SRC)\" > bin/tc", "chmod +x bin/tc"])
+target(name = "G", driver = "group", deps = {"lib": [":a", ":b|y"], "data": [":c"]})
+"#;
+
+/// `script=output` for each staged script in `$<var>`, sorted, no trailing
+/// newline; quoted for a BUILD string.
+fn list_staged(var: &str) -> String {
+    format!(
+        r#"s=$(for f in ${var}; do echo $(basename $f)=$(sh $f); done | sort); printf %s \"$s\" > $OUT"#
+    )
+}
+
+/// `:G|lib` selects `:a` and `:b|y` whatever kind of input names it: deps
+/// and runtime deps stage them, tools put them (and nothing of `:c`) on the
+/// `PATH`, and a dep's `transitive` merges them. Every keyed kind keeps its
+/// key on an edit to `data`'s `:c` and moves it on an edit to `lib`'s `:a`;
+/// the runtime dep keys nothing (the K1 carve-out) and reruns on neither.
+#[tokio::test]
+async fn group_selection_every_input_kind() -> anyhow::Result<()> {
+    let srcs = list_staged("SRC");
+    let ws = workspace(
+        "p",
+        &format!(
+            r#"{TOOLS_ABC}
+target(name = "dk", driver = "bash", out = "dk.txt", deps = [":G|lib"],
+       run = ["echo >> @RUNS@/dk", "{srcs}"])
+target(name = "rk", driver = "bash", out = "rk.txt", runtime_deps = [":G|lib"],
+       run = ["echo >> @RUNS@/rk", "{srcs}"])
+target(name = "tk", driver = "bash", out = "tk.txt", tools = [":G|lib"],
+       run = ["echo >> @RUNS@/tk",
+              "s=$(for t in ta tbx tby tc; do if command -v $t >/dev/null; then echo $t=$($t); fi; done); printf %s \"$s\" > $OUT"])
+target(name = "hk", driver = "bash", out = "hk.txt", hash_deps = [":G|lib"],
+       run = ["echo >> @RUNS@/hk", "echo h > $OUT"])
+target(name = "tr", driver = "bash", out = "tr.txt", run = "echo tr > $OUT",
+       transitive = {{"deps": {{"g": [":G|lib"]}}}})
+target(name = "xk", driver = "bash", out = "xk.txt", deps = {{"l": [":tr"]}},
+       run = ["echo >> @RUNS@/xk", "{}"])
+"#,
+            list_staged("SRC_G"),
+        ),
+    );
+    for (src, content) in [("a", "a1"), ("bx", "bx1"), ("by", "by1"), ("c", "c1")] {
+        ws.write_file(&format!("p/{src}.src"), content);
+    }
+    let kinds = ["dk", "rk", "tk", "hk", "xk"];
+    let addrs = kinds.map(|k| format!("//p:{k}"));
+    let addrs: Vec<&str> = addrs.iter().map(String::as_str).collect();
+    let first = build_all(&ws, &addrs).await?;
+    let outs: Vec<&str> = first.iter().map(|b| b.out.as_str()).collect();
+    let lib = "ta=a1\ntby=by1";
+    assert_eq!(outs, [lib, lib, lib, "h\n", lib], "{kinds:?}");
+    assert_eq!(runs(&ws, "c"), 0, "no kind builds data's dep");
+
+    ws.write_file("p/c.src", "c2");
+    let mut with_c = addrs.clone();
+    with_c.push("//p:c");
+    let second = build_all(&ws, &with_c).await?;
+    assert_eq!(runs(&ws, "c"), 1, "the edit to c is real");
+    for (i, kind) in kinds.iter().enumerate() {
+        assert_eq!(
+            second[i].hashin, first[i].hashin,
+            "{kind}: data's dep is not lib's key"
+        );
+        assert_eq!(runs(&ws, kind), 1, "{kind} stays cached");
+    }
+
+    ws.write_file("p/a.src", "a2");
+    let third = build_all(&ws, &addrs).await?;
+    for (i, kind) in kinds.iter().enumerate() {
+        if *kind == "rk" {
+            assert_eq!(third[i].hashin, first[i].hashin, "a runtime dep is unkeyed");
+            assert_eq!(runs(&ws, kind), 1);
+            continue;
+        }
+        assert_ne!(third[i].hashin, first[i].hashin, "{kind}: lib's dep keys");
+        assert_eq!(runs(&ws, kind), 2, "{kind} reruns");
+    }
+    assert_eq!(third[0].out, "ta=a2\ntby=by1");
+    Ok(())
+}
+
+/// Two consumers of `:G|lib` and `:G|data` on one request of a multi-thread
+/// runtime, whichever expands `G` first: each is keyed on its own members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_named_group_selections() -> anyhow::Result<()> {
+    let ws = abc_workspace(&format!(
+        "{NAMED_G}{}{}",
+        consumer("kl", ":G|lib"),
+        consumer("kd", ":G|data"),
+    ));
+    let addrs = ["//p:kl", "//p:kd"];
+    let first = build_all(&ws, &addrs).await?;
+    assert_eq!(
+        (first[0].out.as_str(), first[1].out.as_str()),
+        ("a.txt=a1\nby.txt=by1", "c.txt=c1")
+    );
+
+    ws.write_file("p/c.src", "c2");
+    let second = build_all(&ws, &addrs).await?;
+    assert_eq!(second[0].hashin, first[0].hashin, "kl does not key data");
+    assert_ne!(second[1].hashin, first[1].hashin, "kd keys data");
+    assert_eq!((runs(&ws, "kl"), runs(&ws, "kd")), (1, 2));
+
+    ws.write_file("p/a.src", "a2");
+    let third = build_all(&ws, &addrs).await?;
+    assert_ne!(third[0].hashin, second[0].hashin, "kl keys lib");
+    assert_eq!(third[1].hashin, second[1].hashin, "kd does not key lib");
+    assert_eq!((runs(&ws, "kl"), runs(&ws, "kd")), (2, 2));
+    Ok(())
+}
+
+/// `heph run <addr> --output …` with a terminal, in process: the options
+/// `heph run` builds (a terminal wrapper counting the targets it is handed)
+/// and the output selection as the matcher.
+async fn run_with_terminal(
+    ws: &Workspace,
+    addr: &str,
+    outputs: &[&str],
+    shell: bool,
+) -> anyhow::Result<(anyhow::Result<Vec<String>>, usize)> {
+    let handed = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&handed);
+    let wrapper: heph::engine::InteractiveWrapper =
+        Arc::new(move |inner: heph::engine::InteractiveInner| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let (mut out, mut err) = (tokio::io::sink(), tokio::io::sink());
+                inner(None, Some(&mut out), Some(&mut err), None).await?;
+                Ok(heph::engine::TerminalUse { streamed: true })
+            })
+        });
+    let opts = ResultOptions {
+        shell,
+        interactive: Some(wrapper),
+        ..ResultOptions::default()
+    };
+    let matcher = if outputs.is_empty() {
+        OutputMatcher::All
+    } else {
+        OutputMatcher::Exact(outputs.iter().map(|o| (*o).to_owned()).collect())
+    };
+    let engine = ws.reopen()?;
+    let rs = engine.new_state();
+    let res = Arc::clone(&engine)
+        .result_addr(Arc::clone(&rs), &parse_addr(addr)?, matcher, &opts)
+        .await
+        .map(|r| {
+            common::artifact_paths(&r)
+                .iter()
+                .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
+                .collect()
+        });
+    common::drain(rs).await;
+    Ok((res, handed.load(Ordering::SeqCst)))
+}
+
+/// The terminal and `--shell` count the members a selection takes, not the
+/// group's: `--output lib` naming one member keeps the terminal (a group of
+/// one is a name), the whole group of two drops it; `--shell` on a two-member
+/// selection names those two and not the unselected `:n`; and
+/// `--output x --output x` on a single-dep group stages `:d|x` once, as one
+/// member that keeps the terminal. In process: the CLI's flags are the
+/// output matcher and the `ResultOptions` they become.
+#[tokio::test]
+async fn merge_counts_the_selection() -> anyhow::Result<()> {
+    let ws = workspace(
+        "p",
+        r#"
+target(name = "m", driver = "bash", out = "m.txt", cache = False, run = "echo m > $OUT")
+target(name = "n", driver = "bash", out = "n.txt", cache = False, run = "echo n > $OUT")
+target(name = "d", driver = "bash", out = {"x": "dx.txt", "y": "dy.txt"}, cache = False,
+       run = "echo x > $OUT_X; echo y > $OUT_Y")
+target(name = "G", driver = "group", deps = {"lib": [":m"], "two": [":m", ":d|x"], "data": [":n"]})
+target(name = "S", driver = "group", deps = [":d"])
+"#,
+    );
+
+    let (paths, handed) = run_with_terminal(&ws, "//p:G", &["lib"], false).await?;
+    assert_eq!(
+        (paths?, handed),
+        (vec!["m.txt".to_owned()], 1),
+        "one member"
+    );
+
+    let (paths, handed) = run_with_terminal(&ws, "//p:G", &[], false).await?;
+    assert_eq!(paths?.len(), 4, "every member, :m under two names");
+    assert_eq!(handed, 0, "a group of several is the run's dependencies");
+
+    let (res, handed) = run_with_terminal(&ws, "//p:G", &["two"], true).await?;
+    let err = format!(
+        "{:#}",
+        res.err()
+            .ok_or_else(|| anyhow::anyhow!("--shell on two members ran"))?
+    );
+    assert!(
+        err.contains("//p:G is a group with 2 members") && err.contains("members: //p:m, //p:d"),
+        "{err}"
+    );
+    assert!(!err.contains("//p:n"), "{err}");
+    assert_eq!(handed, 0);
+
+    let (paths, handed) = run_with_terminal(&ws, "//p:S", &["x", "x"], false).await?;
+    assert_eq!(
+        (paths?, handed),
+        (vec!["dx.txt".to_owned()], 1),
+        ":d|x once, keeping the terminal"
+    );
+    Ok(())
+}
+
+/// A member with a `transitive`, `:t` under `data`, and the transitive's
+/// source `tx.src`.
+const TRANSITIVE_T: &str = r#"
+target(name = "tdep", driver = "bash", out = "tx.txt", deps = [file("tx.src")],
+       run = "echo >> @RUNS@/tdep; cat $SRC > $OUT")
+target(name = "t", driver = "bash", out = "t.txt", deps = [file("t.src")],
+       run = "echo >> @RUNS@/t; cat $SRC > $OUT", transitive = {"deps": {"tx": [":tdep"]}})
+"#;
+
+/// A workspace over `DEPS_ABC`, `TRANSITIVE_T` and `build`, every source at
+/// its first content.
+fn transitive_workspace(build: &str) -> Workspace {
+    let ws = abc_workspace(&format!("{TRANSITIVE_T}{build}"));
+    ws.write_file("p/t.src", "t1");
+    ws.write_file("p/tx.src", "tx1");
+    ws
+}
+
+/// Accepted exemption E-T: `:G|lib` inherits the `transitive` of every member
+/// of `G`, `data`'s `:t` included, so an edit to what `:t`'s transitive
+/// carries reruns the consumer, and stages the new content. An edit to `:t`'s
+/// own output does not: `:t` is not selected.
+#[tokio::test]
+async fn named_group_transitive_inherited_across_names() -> anyhow::Result<()> {
+    // TODO(D8): `--inputs` tags the inherited entry `transitive_all_names`.
+    let ws = transitive_workspace(
+        r#"
+target(name = "G", driver = "group", deps = {"lib": [":a"], "data": [":t"]})
+target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"]},
+       run = "echo >> @RUNS@/k; printf '%s %s' \"$(cat $SRC_LIB)\" \"$(cat $SRC_TX)\" > $OUT")
+"#,
+    );
+    let first = build(&ws, "//p:k").await?;
+    assert_eq!(first.out, "a1 tx1", "data's transitive is staged");
+    build(&ws, "//p:t").await?;
+
+    ws.write_file("p/t.src", "t2");
+    let second = build_all(&ws, &["//p:k", "//p:t"]).await?;
+    assert_eq!(runs(&ws, "t"), 2, "the edit to t reran :t");
+    assert_eq!(second[0].hashin, first.hashin, ":t itself is not selected");
+    assert_eq!(runs(&ws, "k"), 1);
+
+    ws.write_file("p/tx.src", "tx2");
+    let third = build(&ws, "//p:k").await?;
+    assert_ne!(third.hashin, first.hashin, "data's transitive is keyed");
+    assert_eq!((runs(&ws, "k"), third.out.as_str()), (2, "a1 tx2"));
+    Ok(())
+}
+
+/// Accepted exemption E-N, frozen: a merged transitive's origin id nests its
+/// member's index among `G`'s members (names sorted, each name's deps as
+/// listed), and reaches the consumer's def hash. Moving `:c` from `data`
+/// ahead of `:t` to `lib` moves `:t` from index 1 to 0, so a `:G` consumer
+/// misses with the same three members. A move that keeps every member at its
+/// index (`:a` from `lib` to the end of `data`) keeps it cached, and still
+/// moves the `:G|lib` consumer's key.
+#[tokio::test]
+async fn moving_dep_between_names_shifts_transitive_ids() -> anyhow::Result<()> {
+    let build_file = |lib: &str, data: &str| {
+        format!(
+            r#"{DEPS_ABC}{TRANSITIVE_T}
+target(name = "G", driver = "group", deps = {{"lib": [{lib}], "data": [{data}]}})
+{}{}"#,
+            consumer("kl", ":G|lib"),
+            consumer("kall", ":G"),
+        )
+    };
+    let ws = transitive_workspace("");
+    rewrite_build(&ws, "p", &build_file(r#"":a""#, r#"":c", ":t""#));
+    let addrs = ["//p:kl", "//p:kall"];
+    let first = build_all(&ws, &addrs).await?;
+    let all = "a.txt=a1\nc.txt=c1\nt.txt=t1";
+    assert_eq!(first[1].out, all);
+
+    // data [:t], lib [:a, :c]: `:t` at 0.
+    rewrite_build(&ws, "p", &build_file(r#"":a", ":c""#, r#"":t""#));
+    let second = build_all(&ws, &addrs).await?;
+    assert_ne!(
+        second[1].hashin, first[1].hashin,
+        ":t's transitive id moved"
+    );
+    assert_eq!((runs(&ws, "kall"), second[1].out.as_str()), (2, all));
+
+    // data [:t, :a], lib [:c]: every member keeps its index.
+    rewrite_build(&ws, "p", &build_file(r#"":c""#, r#"":t", ":a""#));
+    let third = build_all(&ws, &addrs).await?;
+    assert_eq!(third[1].hashin, second[1].hashin, "no member moved");
+    assert_eq!(runs(&ws, "kall"), 2);
+    assert_ne!(third[0].hashin, second[0].hashin, "lib lost :a");
+    assert_eq!(third[0].out, "c.txt=c1");
+    Ok(())
+}
+
+/// `${read://p:G|lib}` reads what `lib` lists, one file; and the merge
+/// selects through a single-dep group as expansion does, so
+/// `${read://p:S|x}` reads `:b|x`. Each reader stays cached on an edit to
+/// what it did not read (`data`'s `:c`, `b|y`) and reruns on what it did.
+#[tokio::test]
+async fn deferred_read_group_selection() -> anyhow::Result<()> {
+    // A read takes one file, so `lib` here is `:a` alone.
+    let ws = abc_workspace(
+        r#"
+target(name = "G", driver = "group", deps = {"lib": [":a"], "data": [":c"]})
+target(name = "S", driver = "group", deps = [":b"])
+target(name = "rl", driver = "bash", out = "rl.txt",
+       run = "echo >> @RUNS@/rl; printf '%s' '${read://p:G|lib}' > $OUT")
+target(name = "rs", driver = "bash", out = "rs.txt",
+       run = "echo >> @RUNS@/rs; printf '%s' '${read://p:S|x}' > $OUT")
+"#,
+    );
+    let addrs = ["//p:rl", "//p:rs"];
+    let first = build_all(&ws, &addrs).await?;
+    assert_eq!(
+        (first[0].out.as_str(), first[1].out.as_str()),
+        ("a1", "bx1")
+    );
+    // Built here whatever the reads did: today the read memoizes its value
+    // on `G`'s own `hashin` (`read_deferred_value_cached`), and computing it
+    // builds every member of `G`, `data`'s included. Over-building only: the
+    // reader's key holds `lib` alone, as the asserts below show.
+    build(&ws, "//p:c").await?;
+    let before = (runs(&ws, "c"), runs(&ws, "b"));
+
+    ws.write_file("p/c.src", "c2");
+    ws.write_file("p/by.src", "by2");
+    let second = build_all(&ws, &["//p:rl", "//p:rs", "//p:c", "//p:b"]).await?;
+    assert_eq!(
+        (runs(&ws, "c"), runs(&ws, "b")),
+        (before.0 + 1, before.1 + 1),
+        "both edits are real"
+    );
+    assert_eq!(second[0].hashin, first[0].hashin, "data is not read");
+    assert_eq!(second[1].hashin, first[1].hashin, "b|y is not read");
+    assert_eq!((runs(&ws, "rl"), runs(&ws, "rs")), (1, 1));
+
+    ws.write_file("p/a.src", "a2");
+    ws.write_file("p/bx.src", "bx2");
+    let third = build_all(&ws, &addrs).await?;
+    assert_ne!(third[0].hashin, first[0].hashin);
+    assert_ne!(third[1].hashin, first[1].hashin);
+    assert_eq!(
+        (third[0].out.as_str(), third[1].out.as_str()),
+        ("a2", "bx2")
+    );
+    assert_eq!((runs(&ws, "rl"), runs(&ws, "rs")), (2, 2));
+    Ok(())
+}
+
+/// The fields of each `warn!` event, as recorded.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+/// One event's fields: strings as they are, anything else by its `Debug`
+/// (a `%display` field's `Debug` is its `Display`).
+struct Fields(BTreeMap<String, String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut fields = Fields(BTreeMap::new());
+        event.record(&mut fields);
+        if let Ok(mut warnings) = self.0.lock() {
+            warnings.push(fields.0);
+        }
+    }
+}
+
+/// `:S|x` on `group([":b"])` used to stage all of `:b`; it now stages `b|x`,
+/// and says so for one release: a warning naming the consumer, the input,
+/// `S`, `:b` and the groups no longer staged. `:S` with no selection and
+/// `:b|x` directly narrow nothing, and warn nothing.
+#[tokio::test]
+async fn group_selection_narrowing_warns() -> anyhow::Result<()> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let ws = abc_workspace(&format!(
+        r#"target(name = "S", driver = "group", deps = [":b"])
+{}{}{}"#,
+        consumer("k", ":S|x"),
+        consumer("kall", ":S"),
+        consumer("kd", ":b|x"),
+    ));
+    let warnings = Warnings::default();
+    let built = {
+        // A second live dispatcher, as `resources::clamp_is_logged_once_per_addr_per_request`
+        // explains: callsite interest then comes from every live dispatcher.
+        let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+        let _guard = hcore::blocking::set_default(
+            &tracing_subscriber::registry().with(warnings.clone()).into(),
+        );
+        build_all(&ws, &["//p:k", "//p:kall", "//p:kd"]).await
+    }?;
+    assert_eq!(built[0].out, "bx.txt=bx1");
+    assert_eq!(built[1].out, "bx.txt=bx1\nby.txt=by1");
+
+    let warnings = warnings
+        .0
+        .lock()
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .clone();
+    let narrowed: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.contains_key("no_longer_staged"))
+        .collect();
+    assert!(!narrowed.is_empty(), "no narrowing warning: {warnings:?}");
+    for w in &narrowed {
+        let field = |name: &str| w.get(name).map(String::as_str);
+        assert_eq!(
+            (
+                field("consumer"),
+                field("input"),
+                field("group"),
+                field("dep"),
+                field("selected"),
+                field("no_longer_staged"),
+            ),
+            (
+                Some("//p:k"),
+                Some("//p:S|x"),
+                Some("//p:S"),
+                Some("//p:b"),
+                Some("x"),
+                Some(r#"["y"]"#),
+            ),
+            "{w:?}"
+        );
     }
     Ok(())
 }

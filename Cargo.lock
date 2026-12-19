@@ -1811,6 +1811,7 @@ dependencies = [
  "tempfile",
  "testkit",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "xattr",
  "zip",
