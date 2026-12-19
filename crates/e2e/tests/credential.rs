@@ -3193,6 +3193,52 @@ target(name = "deep", driver = "auth.credential",
     Ok(())
 }
 
+/// A producer that names no credential itself, but depends on an uncached
+/// target that uses one and writes a token the producer embeds, is derived
+/// from that credential: forgetting it mints the producer's credential again.
+#[tokio::test]
+async fn a_producer_is_derived_from_the_credentials_its_deps_use() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let gcp_runs = ws.dir.path().join("gcp-runs");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "gcp", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{g}'; printf '{{\"token\":\"g%s\"}}' \"$(($(wc -l < '{g}')))\""],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"GCP": "${{token}}"}}}})
+target(name = "tok", driver = "bash", cache = False, credentials = ["//auth:gcp"],
+       out = "tok.txt", run = ["printf '%s' \"$GCP\" > tok.txt"])
+target(name = "mint", driver = "bash", cache = False, deps = {{"tok": ["//auth:tok"]}},
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$(cat $SRC_TOK)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            g = gcp_runs.display(),
+        ),
+    );
+    let first = acquire_on(&ws.engine, "//auth:kc").await?;
+    assert_eq!(field_of(&first, "token"), "kc-g1");
+    assert!(
+        first.derived_from.iter().any(|a| a == "//auth:gcp"),
+        "derived from what its dep used: {:?}",
+        first.derived_from
+    );
+
+    let next = ws.reopen()?;
+    next.forget_credential(&heph::htaddr::parse_addr("//auth:gcp")?)?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-g2",
+        "forgetting what the dep used mints the producer's credential again"
+    );
+    Ok(())
+}
+
 /// A producer's non-`credential` output groups are material too, so the
 /// no-expiry-at-rest rule covers them.
 #[tokio::test]

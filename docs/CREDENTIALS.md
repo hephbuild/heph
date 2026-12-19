@@ -1531,20 +1531,20 @@ was fetched once more after that upgrade.
 
 `heph auth login --force` also forgets material *derived* under the
 credential, in both tiers: a credential whose source named this one in its
-`credentials`, delegated to it (`sources = ["//auth:this"]`), or is a
-producer target that named it (`credentials = [...]` on the target), and
-anything derived under those, transitively. A derived credential's key is
-computed from configuration, not from the parent's material, so without this
-a kubeconfig minted with the old token would be served until it expired. Each
-store entry records `derived_from`, the addresses of every credential its
-material was derived under (transitively, so one pass over the store finds
-them), and each process-tier cell holds the same list. A producer's own
-credentials are read from the cells its run left (the consumer chain's): the
-credentials its deps used are not followed, since a dep is an ordinary
-target. An entry written before the store recorded `derived_from` (store
-format 1) is never served: what it was derived under is unknown. The first
-acquisition after the upgrade replaces it under the same key; the key itself
-did not move.
+`credentials`, delegated to it (`sources = ["//auth:this"]`), or is
+produced by a target whose dependency closure used it (`credentials = [...]`
+on the producer, or on any target it reaches through its deps,
+transitively), and anything derived under those, transitively. A derived
+credential's key folds its parents' keys, which are computed from
+configuration, not from the parents' material, so without this a kubeconfig
+minted with the old token would be served until it expired. Each store entry
+records `derived_from`, the addresses of every credential its material was
+derived under (transitively, so one pass over the store finds them), and each
+process-tier cell holds the same list. A producer's credentials, its own and
+its deps', are acquired before its key is computed (see above), so the list
+names each of them, a dep's included. An entry written before the store
+recorded `derived_from` (store format 1) is never served: what it was derived
+under is unknown. The first acquisition after the upgrade replaces it.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so two different tokens behind one declaration would share a
