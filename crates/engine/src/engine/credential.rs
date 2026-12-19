@@ -6765,6 +6765,8 @@ enum JoinOrPermit {
 /// creation wake-up only ends the wait early; a permit's wait is
 /// [`refresh_permit`]'s. A wake-up for another key's flight re-checks this
 /// key and waits again: at most one loop per flight created in the cell.
+/// The permit wait is one future across those loops, so a waiter keeps its
+/// place in the semaphore's queue; only the join check is redone.
 async fn join_or_permit(
     cell: &CredentialCell,
     key: &str,
@@ -6773,6 +6775,8 @@ async fn join_or_permit(
     bound: WaitBound,
     addr: &Addr,
 ) -> anyhow::Result<JoinOrPermit> {
+    let permit = refresh_permit(permits, token, bound, addr);
+    tokio::pin!(permit);
     loop {
         // Registered before the check, so a flight created between the
         // check and the wait still wakes this one.
@@ -6784,9 +6788,7 @@ async fn join_or_permit(
         }
         tokio::select! {
             biased;
-            permit = refresh_permit(Arc::clone(&permits), token, bound, addr) => {
-                return permit.map(JoinOrPermit::Permit);
-            }
+            permit = &mut permit => return permit.map(JoinOrPermit::Permit),
             () = &mut created => {}
         }
     }
