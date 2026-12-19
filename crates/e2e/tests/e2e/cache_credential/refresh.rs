@@ -499,6 +499,62 @@ async fn a_cache_refresh_that_leaves_at_its_bound_detaches_and_the_flight_publis
     Ok(())
 }
 
+/// T15, D-W5: a cache operation that finds the credential's command already
+/// running in this process (here a helper refresh's, 3s) waits for it at
+/// most `W` (1s) over its whole refresh, then skips as `credential_busy`.
+/// The cache stays enabled, and the command runs once. (The refresh with
+/// nothing to run again is `a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock`:
+/// a typed `lapsed_under_lock`, no hang.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cache_refresh_skips_busy_after_its_bound_behind_an_in_process_command()
+-> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    ws.engine
+        .set_lapse_lock_wait_for_test(Duration::from_secs(1));
+    // Usable for 1.5-2s.
+    let ran = write_expiring_credential(&ws, 4, "");
+    write_sleeping_targets(&ws, &[("t0", 0), ("t1", 0)]);
+
+    run(&ws.engine, "//pkg:t0").await?;
+    assert_eq!(state(&ws.engine), Some(CacheCredentialState::Enabled));
+    assert_eq!(lines(&ran), 1, "the first fetch");
+    std::fs::write(ws.dir.path().join("slow"), "")?;
+    // The material lapses on the wall clock (the module's docs).
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+
+    let addr = heph::htaddr::parse_addr(CREDENTIAL)?;
+    let helper = tokio::spawn({
+        let engine = Arc::clone(&ws.engine);
+        async move {
+            engine
+                .refresh_credential_source(&engine.new_state(), &addr, 0, &Chain::root())
+                .await
+        }
+    });
+    let deadline = Instant::now() + BOUND;
+    while lines(&ran) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the helper's command never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    run(&ws.engine, "//pkg:t1").await?;
+    assert!(
+        skips(&ws.engine, CacheSkipReason::CredentialBusy) >= 1,
+        "the operation left at W"
+    );
+    tokio::time::timeout(BOUND, helper)
+        .await
+        .context("the helper's refresh hung")???;
+    assert_eq!(lines(&ran), 2, "the command ran once");
+    assert_eq!(state(&ws.engine), Some(CacheCredentialState::Enabled));
+    assert!(unauthorized(&server.seen()).is_empty());
+    Ok(())
+}
+
 /// D30: a requester cancelled during a slow first fetch leaves the cell as
 /// it found it, with nothing remembered: the next request fetches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
