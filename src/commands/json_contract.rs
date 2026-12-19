@@ -534,6 +534,15 @@ mod tests {
             "ExplainRow" => Derived(crate::engine::file_view::ExplainRow::__OUTPUT_SHAPE),
             "ExplainCode" => Derived(crate::engine::file_view::ExplainCode::__OUTPUT_SHAPE),
             "PatternRow" => Derived(crate::engine::file_view::PatternRow::__OUTPUT_SHAPE),
+            "KeyRecord" => Derived(crate::engine::key_record::KeyRecord::__OUTPUT_SHAPE),
+            "KeyMode" => Derived(crate::engine::key_record::KeyMode::__OUTPUT_SHAPE),
+            "KeyVia" => Derived(crate::engine::key_record::KeyVia::__OUTPUT_SHAPE),
+            "ViaReason" => Derived(crate::engine::key_record::ViaReason::__OUTPUT_SHAPE),
+            "KeyedEntry" => Derived(crate::engine::key_record::KeyedEntry::__OUTPUT_SHAPE),
+            "KeyKind" => Derived(crate::engine::key_record::KeyKind::__OUTPUT_SHAPE),
+            "KeyedReason" => Derived(crate::engine::key_record::KeyedReason::__OUTPUT_SHAPE),
+            "SkippedGroup" => Derived(crate::engine::key_record::SkippedGroup::__OUTPUT_SHAPE),
+            "KeySkipReason" => Derived(crate::engine::key_record::KeySkipReason::__OUTPUT_SHAPE),
             // `hcore::events`', which cannot derive `output::Shape` either:
             // its `serde` names.
             "NotWrittenCause" => Hand(&[

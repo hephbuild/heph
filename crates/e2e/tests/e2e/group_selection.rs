@@ -817,7 +817,6 @@ fn transitive_workspace(build: &str) -> Workspace {
 /// own output does not: `:t` is not selected.
 #[tokio::test]
 async fn named_group_transitive_inherited_across_names() -> anyhow::Result<()> {
-    // TODO(D8): `--inputs` tags the inherited entry `transitive_all_names`.
     let ws = transitive_workspace(
         r#"
 target(name = "G", driver = "group", deps = {"lib": [":a"], "data": [":t"]})
@@ -827,6 +826,18 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"]},
     );
     let first = build(&ws, "//p:k").await?;
     assert_eq!(first.out, "a1 tx1", "data's transitive is staged");
+    // D8: `--inputs` says the inherited entry came through `data`, which the
+    // consumer did not select.
+    let records = key_records(&ws, "//p:k").await?;
+    let tdep: Vec<&serde_json::Value> =
+        records.iter().filter(|r| r["addr"] == "//p:tdep").collect();
+    assert_eq!(
+        tdep.iter().map(|r| &r["via"]).collect::<Vec<_>>(),
+        [&serde_json::json!({
+            "group": "//p:G", "name": "data", "reason": "transitive_all_names"
+        })],
+        "{records:#?}"
+    );
     build(&ws, "//p:t").await?;
 
     ws.write_file("p/t.src", "t2");
@@ -1035,5 +1046,88 @@ async fn group_selection_narrowing_warns() -> anyhow::Result<()> {
             "{w:?}"
         );
     }
+    Ok(())
+}
+
+/// The `inputs` of `heph inspect hashin --inputs --json` for `addr`, on a
+/// fresh engine, checked to describe the very key `inspect hashin` prints.
+async fn key_records(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+    let engine = ws.reopen()?;
+    let rs = engine.new_state();
+    let addr = parse_addr(addr)?;
+    let report = Arc::clone(&engine).key_report(rs.clone(), &addr).await?;
+    let meta = Arc::clone(&engine).meta(rs, &addr).await?;
+    assert_eq!(report.hashin, meta.hashin, "the records' key is the key");
+    let serde_json::Value::Array(inputs) = serde_json::to_value(&report.inputs)? else {
+        anyhow::bail!("inputs serialize as a list");
+    };
+    Ok(inputs)
+}
+
+/// D8: `--inputs` lists, per hashed input, where it came from (`via` the
+/// outermost selection: `G{lib: [:H]}`, `H[:a, :b|y]` puts `:a` via
+/// `//p:G|lib`), its selection, each entry keyed with its reason and each
+/// output group skipped. Without `--inputs` the record is unchanged (unit
+/// test `without_inputs_the_record_is_unchanged` of the command).
+#[tokio::test]
+async fn inspect_hashin_json_lists_key_records() -> anyhow::Result<()> {
+    let ws = abc_workspace(
+        r#"
+target(name = "H", driver = "group", deps = [":a", ":b|y"])
+target(name = "G", driver = "group", deps = {"lib": [":H"], "data": [":c"]})
+target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"], "own": [":b"]},
+       run = "echo >> @RUNS@/k; cat $SRC_LIB > $OUT")
+"#,
+    );
+    let records = key_records(&ws, "//p:k").await?;
+    // The hashouts are content: each is present, then left out of the shape.
+    let shape: Vec<serde_json::Value> = records
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            for e in r["keyed"].as_array_mut().into_iter().flatten() {
+                assert!(e["hashout"].as_str().is_some_and(|h| !h.is_empty()), "{e}");
+                e.as_object_mut().map(|e| e.remove("hashout"));
+            }
+            r
+        })
+        .collect();
+    let via_lib = serde_json::json!({"group": "//p:G", "name": "lib", "reason": "selected"});
+    let input = |addr: &str,
+                 via: &serde_json::Value,
+                 selection: &str,
+                 keyed: &[(&str, &str)],
+                 skipped: &[&str]| {
+        serde_json::json!({
+            "addr": addr,
+            "mode": "standard",
+            "via": via,
+            "selection": selection,
+            "filters": [],
+            "filters_ignored_by_content": false,
+            "keyed": keyed.iter().map(|(group, reason)| serde_json::json!({
+                "group": group, "kind": "output", "reason": reason,
+            })).collect::<Vec<_>>(),
+            "skipped": skipped.iter().map(|group| serde_json::json!({
+                "group": group, "reason": "not_selected",
+            })).collect::<Vec<_>>(),
+        })
+    };
+    let mut want = vec![
+        input("//p:a", &via_lib, "all", &[("", "all_groups")], &[]),
+        input("//p:b", &via_lib, "y", &[("y", "selected_group")], &["x"]),
+        input(
+            "//p:b",
+            &serde_json::Value::Null,
+            "all",
+            &[("x", "all_groups"), ("y", "all_groups")],
+            &[],
+        ),
+    ];
+    let key = |v: &serde_json::Value| v.to_string();
+    let mut got = shape;
+    got.sort_by_key(key);
+    want.sort_by_key(key);
+    assert_eq!(got, want, "{records:#?}");
     Ok(())
 }
