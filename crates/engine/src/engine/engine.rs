@@ -410,6 +410,14 @@ pub struct Engine {
     ///
     /// [`LAPSE_LOCK_WAIT`]: crate::engine::cache_credential::LAPSE_LOCK_WAIT
     pub(crate) lapse_lock_wait: std::sync::atomic::AtomicU64,
+    /// Test-only: the permits this engine's top-level refreshes take in
+    /// place of the process's [`REFRESH_CLI_MAX`], once a test set them.
+    /// Per engine, so a paused-clock test never waits on a permit another
+    /// test's runtime holds.
+    ///
+    /// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) refresh_permits: std::sync::OnceLock<&'static tokio::sync::Semaphore>,
     /// Test-only: how many credential walks (phase B) ran.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) credential_walks: std::sync::atomic::AtomicUsize,
@@ -1170,6 +1178,8 @@ impl Engine {
                 u64::try_from(crate::engine::cache_credential::LAPSE_LOCK_WAIT.as_millis())
                     .unwrap_or(u64::MAX),
             ),
+            #[cfg(any(test, feature = "test-support"))]
+            refresh_permits: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "test-support"))]
             credential_walks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

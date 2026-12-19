@@ -5364,9 +5364,13 @@ target(name = "c", driver = "auth.credential",
 
 /// T22. C's first fetch holds N, which lapses while C's flight waits for
 /// C's cross-process lock (held here by a second lock on the same
-/// directory until N is seen lapsed). Under the lock the flight finds N
+/// directory until N has lapsed). Under the lock the flight finds N
 /// lapsed and ends `InputsLapsed`; the fetch goes round, fetches N again,
 /// and C's command runs once, with the fresh N.
+///
+/// N lapses on the engine's wall clock, which credential code reads: the
+/// test moves it past N's ttl while the flight waits, so no real time
+/// passes and the fresh N cannot lapse again before C's command reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_credential_that_lapses_while_the_flight_waits_is_fetched_again()
 -> anyhow::Result<()> {
@@ -5374,7 +5378,7 @@ async fn a_nested_credential_that_lapses_while_the_flight_waits_is_fetched_again
     use heph::engine::credential_flight::Phase;
     let ws = sandbox_pool_ws(8)?;
     let (n_runs, c_runs) = (ws.dir.path().join("n"), ws.dir.path().join("c"));
-    ws.write_build_file("auth", &nested_counting(&n_runs, &c_runs, "2s"));
+    ws.write_build_file("auth", &nested_counting(&n_runs, &c_runs, "10m"));
     let (c, n) = (addr("//auth:c"), addr("//auth:n"));
     deadline(&ws, async {
         // N under the root chain is the N C's source holds.
@@ -5395,7 +5399,8 @@ async fn a_nested_credential_that_lapses_while_the_flight_waits_is_fetched_again
             acquisitions(&n_runs) == 1,
             "C's flight holds the first N while it waits"
         );
-        until_lapsed(&inner).await;
+        ws.engine
+            .advance_wall_clock(std::time::Duration::from_secs(11 * 60));
         drop(held);
 
         let got = fetch.await??;

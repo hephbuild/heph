@@ -54,20 +54,20 @@ pub const REFRESH_CLI_MAX: usize = 4;
 /// The permits of [`REFRESH_CLI_MAX`]. Never closed.
 static REFRESH_CLI: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REFRESH_CLI_MAX);
 
-/// A permit of [`REFRESH_CLI_MAX`] for a command flight a top-level refresh
-/// is about to create ([`PermitClass::TopLevel`]). Taken before the flight
-/// exists, while the waiter holds nothing (no flight, no lock, no other
-/// permit), and moved into the flight it creates; a flight that appeared
-/// meanwhile is joined and the permit given back unused. The flight holds
-/// it until its command exits, through any detach, or gives it back when
-/// it finds another process holding the credential lock
-/// (`AwaitingOtherProcess`, D-W11). So nothing waits on a permit while
-/// holding one, and every holder's wait is bounded without one. `None`
-/// never happens: the semaphore is never closed.
+/// The process's permits of [`REFRESH_CLI_MAX`], one for each command
+/// flight a top-level refresh is about to create
+/// ([`PermitClass::TopLevel`]). A permit is taken before the flight exists,
+/// while the waiter holds nothing (no flight, no lock, no other permit),
+/// and moved into the flight it creates; a flight that appeared meanwhile
+/// is joined and the permit given back unused. The flight holds it until
+/// its command exits, through any detach, or gives it back when it finds
+/// another process holding the credential lock (`AwaitingOtherProcess`,
+/// D-W11). So nothing waits on a permit while holding one, and every
+/// holder's wait is bounded without one. Never closed.
 ///
 /// [`PermitClass::TopLevel`]: crate::engine::credential::PermitClass::TopLevel
-pub(crate) async fn refresh_cli_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
-    REFRESH_CLI.acquire().await.ok()
+pub(crate) fn refresh_cli() -> &'static tokio::sync::Semaphore {
+    &REFRESH_CLI
 }
 
 /// Material the cache client signs with, and when it lapses.
