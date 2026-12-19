@@ -318,6 +318,11 @@ func TestMirroredSourceIsPinned(t *testing.T) {
 		"pkg/goformatters/internal/commons.go": "cdfe984d2b2631663b009037971df2cb74bb9122c98a91430846120747108d41", // FormatterLogger (golangci_log.go)
 		"pkg/config/config.go":                 "cea486118e931282286d05e7684d42b7dbc4a0fe308a71917ad1ad75b3a2dbef", // parseGoVersion (golangci_config.go)
 		"pkg/logutils/stderr_log.go":           "939d606b70714270b740b37445f0641d0cd117278fe4f8eb0fb8901c61b26be3", // StderrLog.logger, which the hooks reach
+		// Suppression records (suppress.go): nolintDirective's fields and match,
+		// exclusionRule's order, pathPattern's match.
+		"pkg/result/processors/nolint_filter.go":   "2911b4e8ff2790444c455c1e29fe2be9b8620200ebcb21b2244a18acbec0a7e9",
+		"pkg/result/processors/exclusion_rules.go": "a46e40499edbd2d1171c8f90cf063e6574574ffed7759aa2f46f216706b7f97b",
+		"pkg/result/processors/exclusion_paths.go": "02ca3a5d7f0e4a9564fbc3cde3c5eed7842f4ba760ba4f5c1f25637a38680c52",
 	} {
 		data, err := os.ReadFile(filepath.Join(dir, file))
 		if err != nil {

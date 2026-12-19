@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"go/token"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -338,7 +339,7 @@ func TestReportMetaAndPaths(t *testing.T) {
 	})
 	rep := r.mustReport(t)
 	want := reportMeta{Report: reportVersion, Variant: "plain", RunTests: true, MaxIssuesPerLinter: 50, MaxSameIssues: 3}
-	if len(rep.packages) != 0 || rep.meta != want {
+	if len(rep.packages) != 0 || !reflect.DeepEqual(rep.meta, want) {
 		t.Fatalf("clean package: meta %+v packages %v; want meta %+v and no package", rep.meta, rep.packages, want)
 	}
 
