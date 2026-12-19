@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -477,5 +478,78 @@ func TestTrimpathBuildHasNoHostPath(t *testing.T) {
 		if strings.Contains(string(data), p) {
 			t.Errorf("the -trimpath binary contains the host path %s", p)
 		}
+	}
+}
+
+// loggingGoroot is the test's GOROOT with a bin/go that appends its argv to
+// the returned log, then runs the real go.
+func loggingGoroot(t *testing.T) (goroot, log string) {
+	t.Helper()
+	real, err := testGoroot()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	goroot, log = t.TempDir(), filepath.Join(t.TempDir(), "go.log")
+	entries, err := os.ReadDir(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "bin" {
+			if err := os.Symlink(filepath.Join(real, e.Name()), filepath.Join(goroot, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\nexec '" + filepath.Join(real, "bin", "go") + "' \"$@\"\n"
+	if err := os.MkdirAll(filepath.Join(goroot, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goroot, "bin", "go"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return goroot, log
+}
+
+// D57: no analyze unit runs `go list -export`. revive type-checks the package
+// with go/importer's gc importer, and ruleguard falls back to it; since Go
+// 1.20 that importer asks `go list -export` for a std package's export data,
+// which compiled the package into the unit's empty GOCACHE on every run
+// (about 30 calls, seconds each, for x/net/http2). heph-govet answers it from
+// the cfg's PackageFile instead (stdexport.go). revive's time-naming needs
+// time.Duration's type, so its finding shows the importer still answers.
+func TestAnalyzeUnitRunsNoGoListExport(t *testing.T) {
+	goroot, log := loggingGoroot(t)
+	root := t.TempDir()
+	u := ruleguardUnit("rules/*.go", map[string]string{"rules/rules.go": "//go:build ruleguard\n\npackage gorules\n\n" +
+		"import \"github.com/quasilyte/go-ruleguard/dsl\"\n\n" +
+		"func closer(m dsl.Matcher) {\n\tm.Match(`$x.Close()`).Where(m[\"x\"].Type.Implements(`io.Closer`)).Report(`closer`)\n}\n"})
+	u.config = linterConfig(strings.Replace(ruleguardConfig, "%s", "rules/*.go", 1), "gocritic", "revive")
+	u.files["p.go"] = "package p\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"strings\"\n\t\"time\"\n)\n\n" +
+		"var timeoutSecs time.Duration\n\n" +
+		"func f(c io.Closer, s string) error {\n\t_ = c.Close()\n\tif strings.HasPrefix(s, \"x\") {\n\t\treturn errors.New(s)\n\t}\n\treturn fmt.Errorf(\"%s: %v\", s, timeoutSecs)\n}\n"
+	u.args = []string{"-heph-goroot=" + goroot, "-heph-gomod=" + filepath.Join(root, "go.mod"), "-heph-gotmp=" + t.TempDir()}
+	r := lintUnitIn(t, root, u)
+	var got []string
+	for _, f := range r.mustReport(t).all() {
+		got = append(got, f.Linter+": "+f.Message)
+	}
+	for _, want := range []string{"gocritic: ruleguard: closer", "revive: time-naming: var timeoutSecs is of type time.Duration"} {
+		if !slices.ContainsFunc(got, func(g string) bool { return strings.HasPrefix(g, want) }) {
+			t.Errorf("findings %q have none starting %q\nstderr:\n%s", got, want, r.stderr)
+		}
+	}
+	data, err := os.ReadFile(log)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	var exports []string
+	for line := range strings.Lines(string(data)) {
+		if strings.HasPrefix(line, "list ") && strings.Contains(line, " -export ") {
+			exports = append(exports, strings.TrimSpace(line))
+		}
+	}
+	if len(exports) != 0 {
+		t.Fatalf("the analyze unit ran `go list -export` %d time(s):\n%s", len(exports), strings.Join(exports, "\n"))
 	}
 }
