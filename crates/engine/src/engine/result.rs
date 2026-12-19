@@ -17673,8 +17673,12 @@ mod tests {
     /// to the selected `x` moves the key: the fixpoint is refused and run 2
     /// executes.
     ///
-    /// Not covered here: a write-back that edits a member's selection is
-    /// refused. That needs named groups (D13), a later unit.
+    /// And through a named group (D13): `fmt` depends on `//pkg:G|lib`, and an
+    /// edit after the write-back rewrites `G`. Moving `lib`'s member from
+    /// `dep|x` to `dep|y` changes the inputs `fmt` expands, though not its def
+    /// hash (which holds `G|lib` as written): the fixpoint is refused. Adding
+    /// `dep|y` under another name leaves `lib`'s selection as it ran: the
+    /// fixpoint holds.
     #[tokio::test]
     async fn fixpoint_uses_keyed_records() -> anyhow::Result<()> {
         /// Run `//pkg:fmt` twice, editing `edited` (`x` or `y`) after run 1's
@@ -17736,7 +17740,148 @@ mod tests {
             1,
             "a selected group's change moves the key, so the fixpoint is refused"
         );
+
+        assert_eq!(
+            run_2_executions_regrouped(&[("lib", &["//pkg:dep|y"])]).await?,
+            1,
+            "lib's member selection moved, so the fixpoint is refused"
+        );
+        assert_eq!(
+            run_2_executions_regrouped(&[("lib", &["//pkg:dep|x"]), ("data", &["//pkg:dep|y"])])
+                .await?,
+            0,
+            "lib still selects what ran, so the fixpoint holds"
+        );
         Ok(())
+    }
+
+    /// Serves `//pkg:G` and nothing else, from a provider the test swaps.
+    struct SwappedGroup(SArc<std::sync::Mutex<SArc<pluginstatictarget::Provider>>>);
+
+    impl SwappedGroup {
+        /// `G` with `deps` (each name's refs).
+        fn group(deps: &[(&str, &[&str])]) -> anyhow::Result<SArc<pluginstatictarget::Provider>> {
+            Ok(SArc::new(pluginstatictarget::Provider::new(vec![
+                pluginstatictarget::Target {
+                    addr: "//pkg:G".to_string(),
+                    driver: "group".to_string(),
+                    deps: deps
+                        .iter()
+                        .map(|(name, refs)| {
+                            (
+                                (*name).to_string(),
+                                refs.iter().map(|r| (*r).to_string()).collect(),
+                            )
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            ])?))
+        }
+    }
+
+    impl crate::engine::provider::Provider for SwappedGroup {
+        fn config(&self, _req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+            Ok(ConfigResponse {
+                name: "swapped_group".to_string(),
+            })
+        }
+        fn list<'a>(
+            &'a self,
+            _req: ListRequest,
+            _ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>,
+        > {
+            Box::pin(async {
+                Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>)
+            })
+        }
+        fn list_packages<'a>(
+            &'a self,
+            _req: ListPackagesRequest,
+            _ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListPackageResponse>> + Send>>,
+        > {
+            Box::pin(async {
+                Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>)
+            })
+        }
+        fn get<'a>(
+            &'a self,
+            req: GetRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
+            let current = self
+                .0
+                .lock()
+                .map(|p| SArc::clone(&p))
+                .map_err(|e| GetError::Other(anyhow::anyhow!("swapped group: {e}")));
+            Box::pin(async move {
+                let current = current?;
+                crate::engine::provider::Provider::get(&*current, req, ctoken).await
+            })
+        }
+        fn probe<'a>(
+            &'a self,
+            _req: ProbeRequest,
+            _ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
+            Box::pin(async { Ok(ProbeResponse { states: vec![] }) })
+        }
+    }
+
+    /// [`fixpoint_uses_keyed_records`] through `//pkg:G`, named
+    /// `{"lib": ["//pkg:dep|x"]}`: `//pkg:fmt` depends on `//pkg:G|lib`, and
+    /// after run 1's write-back `G` becomes `after`. The number of times run 2
+    /// executed `fmt`.
+    async fn run_2_executions_regrouped(after: &[(&str, &[&str])]) -> anyhow::Result<usize> {
+        let dep = pluginstatictarget::Target {
+            addr: "//pkg:dep".to_string(),
+            driver: "bash".to_string(),
+            run: Some("echo x > x.out && echo y > y.out".to_string()),
+            out: HashMap::from([
+                ("x".to_string(), vec!["x.out".to_string()]),
+                ("y".to_string(), vec!["y.out".to_string()]),
+            ]),
+            ..Default::default()
+        };
+        let fmt = codegen_run_target_with_deps(
+            "//pkg:fmt",
+            "in_place",
+            &["in.txt"],
+            "printf '%s\\n' \"$(tr a-z A-Z < in.txt)\" > in.txt.tmp && mv in.txt.tmp in.txt",
+            &["//pkg:G|lib"],
+        );
+        let slot = SArc::new(std::sync::Mutex::new(SwappedGroup::group(&[(
+            "lib",
+            &["//pkg:dep|x"],
+        )])?));
+        let after = SwappedGroup::group(after)?;
+        let (engine, root) = engine_with_home_fs_with(vec![dep, fmt], |engine, _| {
+            let provider = SwappedGroup(SArc::clone(&slot));
+            engine
+                .register_provider(move |_| Box::new(provider))
+                .expect("register the swapped group");
+            engine.set_codegen_written_hook(once_after_write_back(move || {
+                *slot.lock().expect("swap G") = SArc::clone(&after);
+            }));
+        })?;
+        let pkg_dir = root.path().join("pkg");
+        std::fs::create_dir_all(&pkg_dir)?;
+        std::fs::write(pkg_dir.join("in.txt"), b"hello")?;
+
+        let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
+        let (first, ev1) = resolve_collecting_events(&engine, &addr).await;
+        first?;
+        assert_eq!(executions(&ev1, "//pkg:fmt"), 1, "{ev1:?}");
+        assert_eq!(std::fs::read(pkg_dir.join("in.txt"))?, b"HELLO\n");
+        let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
+        second?;
+        Ok(executions(&ev2, "//pkg:fmt"))
     }
 
     /// The transform of [`fixpoint_hit`] over every `*.txt` in the package:
