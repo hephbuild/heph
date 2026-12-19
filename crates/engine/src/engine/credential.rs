@@ -457,6 +457,12 @@ pub struct Acquired {
     /// refresh re-runs this source, under these nested credentials, and walks
     /// nothing. `None` only for material built outside a fetch (a test's).
     pub(crate) kept: Option<Arc<Resolution>>,
+    /// The addresses of every credential this material was derived under,
+    /// transitively, sorted and without duplicates: those its source named,
+    /// the one it delegated to, those its producer target's dependency
+    /// closure used, and theirs. Forgetting any of them forgets this too, in
+    /// both tiers.
+    pub derived_from: Vec<String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -474,6 +480,7 @@ impl Acquired {
             from_disk: false,
             env_derived: false,
             kept: None,
+            derived_from: Vec::new(),
         }
     }
 }
@@ -1389,6 +1396,15 @@ pub(crate) struct CredentialCell {
     pub(crate) live: crate::engine::live_credential::CellLive,
 }
 
+/// `a` and `b` as one [`Acquired::derived_from`]: sorted, without
+/// duplicates, so an entry re-put with the same parents is the same entry.
+fn settled(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
+    a.extend(b);
+    a.sort_unstable();
+    a.dedup();
+    a
+}
+
 /// Whether material expiring at `new` expires later than material expiring
 /// at `old`. No expiry counts as the latest (R-D6).
 pub(crate) fn expires_later(new: Option<u64>, old: Option<u64>) -> bool {
@@ -1622,11 +1638,18 @@ impl CredentialCache {
             .collect()
     }
 
-    /// Drop the cells for `addr` under every parent identity.
+    /// Drop the cells for `addr` under every parent identity, and every cell
+    /// whose material was derived under it.
     fn forget(&self, addr: &str) {
-        self.cells.lock().retain(|key, _| {
-            key.strip_prefix(addr)
-                .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('\u{1f}'))
+        self.cells.lock().retain(|key, cell| {
+            let own = key
+                .strip_prefix(addr)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\u{1f}'));
+            !own && !cell
+                .current
+                .read()
+                .as_ref()
+                .is_some_and(|a| a.derived_from.iter().any(|p| p == addr))
         });
     }
 }
@@ -2210,6 +2233,10 @@ impl Engine {
         // arms the recursion guard for everything below.
         let mut inner = chain.descend(addr);
         let mut nested = Vec::with_capacity(source.credentials.len());
+        // What forgetting forgets this with: each credential this source
+        // named and what that one was derived under; a target source adds its
+        // own below.
+        let mut derived_from = Vec::new();
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let got = self
@@ -2240,6 +2267,8 @@ impl Engine {
             } else {
                 BTreeMap::new()
             };
+            derived_from.push(cred_addr.format());
+            derived_from.extend(got.derived_from.iter().cloned());
             nested.push(NestedDecl {
                 addr: cred_addr,
                 under: inner.clone(),
@@ -2264,7 +2293,7 @@ impl Engine {
             None => {
                 let target = source.target().unwrap_or_default();
                 let target_addr = self.parse_credential_addr(target, addr)?;
-                self.resolve_target_source(rs, &target_addr, &inner)
+                self.resolve_target_source(rs, &target_addr, &inner, &mut derived_from)
                     .await
                     .map_err(|e| acquire_failed(e, addr, source))?
             }
@@ -2315,6 +2344,7 @@ impl Engine {
             nested,
             runners,
             run,
+            derived_from: settled(derived_from, Vec::new()),
         })
     }
 
@@ -2406,7 +2436,14 @@ impl Engine {
         }
         if persist {
             store
-                .put(&key, &addr.format(), label, &material, acquired_at)
+                .put(
+                    &key,
+                    &addr.format(),
+                    label,
+                    &res.derived_from,
+                    &material,
+                    acquired_at,
+                )
                 .with_context(|| format!("cache credential {addr}"))?;
         }
 
@@ -2420,6 +2457,7 @@ impl Engine {
             from_disk: false,
             env_derived,
             kept: Some(Arc::clone(res)),
+            derived_from: res.derived_from.clone(),
         })
     }
 
@@ -3574,11 +3612,16 @@ impl Engine {
     ///
     /// The driver of the referenced target decides which, so this needs no syntax
     /// of its own.
+    ///
+    /// Adds to `derived_from` the credential delegated to, or each credential
+    /// the producer's dependency closure uses, with what each was derived
+    /// under.
     async fn resolve_target_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &Addr,
         chain: &Chain,
+        derived_from: &mut Vec<String>,
     ) -> anyhow::Result<SourceRun> {
         // A delegation back into the chain is a loop, and `acquire_credential`
         // says so before anything is resolved. Resolving the spec first would
@@ -3595,13 +3638,19 @@ impl Engine {
             // to job 1's environment-derived token must not key as job 2's),
             // and C takes it again from its cell.
             let got = self.acquire_credential(rs, target, chain).await?;
+            derived_from.push(target.format());
+            derived_from.extend(got.derived_from.iter().cloned());
             return Ok(SourceRun::Delegated {
                 target: target.clone(),
                 chain: chain.clone(),
                 delegate: got.key,
             });
         }
-        self.resolve_producer(rs, target, chain).await
+        let run = self.resolve_producer(rs, target, chain).await?;
+        if let SourceRun::Producer { closure, .. } = &run {
+            derived_from.extend(closure.derived_from.iter().cloned());
+        }
+        Ok(run)
     }
 
     /// Each credential `producer`'s dependency closure uses, acquired under
@@ -3619,6 +3668,7 @@ impl Engine {
         let mut closure = ProducerClosure {
             parents: Vec::with_capacity(creds.len()),
             env_derived: false,
+            derived_from: Vec::new(),
         };
         if creds.is_empty() {
             return Ok(closure);
@@ -3639,6 +3689,10 @@ impl Engine {
             closure
                 .parents
                 .push(producer_credential_parent(&cred, &got.key));
+            closure.derived_from.push(cred.format());
+            closure
+                .derived_from
+                .extend(got.derived_from.iter().cloned());
         }
         Ok(closure)
     }
@@ -4642,9 +4696,14 @@ impl Engine {
         self.credential_cache.clear();
     }
 
-    /// Drop everything held for one credential, in this process and on disk.
-    /// `heph auth login --force`.
-    pub fn forget_credential(&self, addr: &Addr) -> anyhow::Result<()> {
+    /// Drop everything held for one credential, and everything derived under
+    /// it, in this process and on disk. `heph auth login --force`. Returns
+    /// what the disk tier held: a fresh `heph` holds nothing in its process
+    /// tier.
+    pub fn forget_credential(
+        &self,
+        addr: &Addr,
+    ) -> anyhow::Result<crate::engine::credential_store::Forgotten> {
         let addr = addr.format();
         self.credential_cache.forget(&addr);
         self.credential_store()
@@ -6566,6 +6625,9 @@ pub(crate) struct Resolution {
     nested: Vec<NestedDecl>,
     runners: Arc<WalkRunners>,
     run: SourceRun,
+    /// What the material is derived under ([`Acquired::derived_from`]),
+    /// settled: walked in B with the parents the key folds.
+    derived_from: Vec<String>,
 }
 
 impl std::fmt::Debug for Resolution {
@@ -6640,6 +6702,9 @@ struct ProducerClosure {
     /// Whether any of them is env-derived (D22): the producer's material is
     /// then env-derived too, and never written.
     env_derived: bool,
+    /// Each of them and what each was derived under: forgetting any of them
+    /// forgets the producer's material.
+    derived_from: Vec<String>,
 }
 
 /// The parent a producer's key folds for credential `cred`, acquired under
@@ -7303,6 +7368,14 @@ fn stored(
         flight_key: key.to_owned(),
         from_disk: true,
         env_derived: false,
+        // What the entry recorded, and what this walk found: an entry
+        // re-read after a parent joined still names it.
+        derived_from: settled(
+            kept.as_ref()
+                .map(|r| r.derived_from.clone())
+                .unwrap_or_default(),
+            hit.derived_from,
+        ),
         kept,
     }
 }
@@ -7741,6 +7814,7 @@ mod tests {
             from_disk: false,
             env_derived: false,
             kept: None,
+            derived_from: Vec::new(),
         };
         let held = |cell: &CredentialCell| {
             cell.current
@@ -8062,6 +8136,42 @@ mod tests {
         let mut left: Vec<String> = cache.cells.lock().keys().cloned().collect();
         left.sort();
         assert_eq!(left, ["//auth:ab", "//auth:ab\u{1f}p"]);
+    }
+
+    /// The process tier drops what was derived under a forgotten credential,
+    /// directly or through another, whatever its own parent keys; a cell
+    /// derived under another credential, or under a near-miss address, and a
+    /// cell still fetching (nothing derived yet), are kept.
+    #[test]
+    fn forgetting_a_credential_drops_the_cells_derived_under_it() {
+        let cache = CredentialCache::default();
+        let holding = |addr: &str, parents: &[String], derived_from: &[&str]| {
+            cache.cell(addr, parents).store(Acquired {
+                material: Material::default(),
+                source: "exec(x)".to_string(),
+                source_index: 0,
+                acquired_at: SystemTime::UNIX_EPOCH,
+                key: format!("{addr}-key"),
+                flight_key: format!("{addr}-key"),
+                from_disk: false,
+                env_derived: false,
+                kept: None,
+                derived_from: derived_from.iter().map(|s| (*s).to_string()).collect(),
+            });
+        };
+        let gcp_key = ["gcp-key".to_string()];
+        holding("//auth:gcp", &[], &[]);
+        holding("//auth:kc", &[], &["//auth:gcp"]);
+        holding("//auth:deep", &gcp_key, &["//auth:gcp", "//auth:kc"]);
+        holding("//auth:other", &[], &["//auth:aws"]);
+        holding("//auth:near", &[], &["//auth:gcp2"]);
+        drop(cache.cell("//auth:fetching", &[]));
+
+        cache.forget("//auth:gcp");
+
+        let mut left: Vec<String> = cache.cells.lock().keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["//auth:fetching", "//auth:near", "//auth:other"]);
     }
 
     #[test]

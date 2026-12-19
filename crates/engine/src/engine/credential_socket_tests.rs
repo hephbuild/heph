@@ -151,6 +151,7 @@ fn acquired(material: Material) -> Acquired {
         from_disk: false,
         env_derived: false,
         kept: None,
+        derived_from: Vec::new(),
     }
 }
 
@@ -647,6 +648,7 @@ fn sign_in(home: &Path) {
             "k",
             "//auth:cred",
             "exec(test)",
+            &[],
             &lapsed("signed-in"),
             SystemTime::now() - Duration::from_secs(7200),
         )

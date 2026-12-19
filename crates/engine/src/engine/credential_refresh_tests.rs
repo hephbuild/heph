@@ -93,6 +93,7 @@ fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acqu
         from_disk: false,
         env_derived: false,
         kept: None,
+        derived_from: Vec::new(),
     }
 }
 

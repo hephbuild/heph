@@ -3119,6 +3119,80 @@ target(name = "t", driver = "auth.credential",
     Ok(())
 }
 
+/// Forgetting a credential (`heph auth logout <addr>`, `login --force`)
+/// drops what was derived under it too, in both tiers: a kubeconfig a
+/// producer target minted with `gcp`'s token, and a credential whose source
+/// consumed that kubeconfig, are acquired again on their next use, from the
+/// new `gcp` token. A credential derived from nothing forgotten is kept.
+#[tokio::test]
+async fn forgetting_a_credential_drops_what_was_derived_under_it() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let runs = |name: &str| ws.dir.path().join(format!("{name}-runs"));
+    let (gcp_runs, deep_runs, other_runs) = (runs("gcp"), runs("deep"), runs("other"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{other}
+target(name = "gcp", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{g}'; printf '{{\"token\":\"g%s\"}}' \"$(($(wc -l < '{g}')))\""],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"GCP": "${{token}}"}}}})
+target(name = "kubeconfig-fetch", driver = "bash", cache = False, credentials = ["//auth:gcp"],
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$GCP\" > cred.json"])
+target(name = "kubeconfig", driver = "auth.credential", sources = ["//auth:kubeconfig-fetch"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+target(name = "deep", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{d}'; printf '{{\"token\":\"deep-%s\"}}' \"$KC\""],
+           fields = {{"token": "token"}}, credentials = ["//auth:kubeconfig"])],
+       ttl = "10m",
+       present = {{"env": {{"DEEP": "${{token}}"}}}})
+"#,
+            other = counting_credential("other", &other_runs, "o", "OTHER"),
+            g = gcp_runs.display(),
+            d = deep_runs.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:deep", "//auth:other"],
+       run = ["printf '%s %s' \"$DEEP\" \"$OTHER\" > o.txt"])"#,
+    );
+    let gcp = heph::htaddr::parse_addr("//auth:gcp")?;
+    let counts = || [&gcp_runs, &deep_runs, &other_runs].map(|p| acquisitions(p.as_path()));
+
+    assert_eq!(
+        common::run_drain(&ws.engine, "//app:x").await,
+        "deep-kc-g1 o"
+    );
+    assert_eq!(counts(), [1, 1, 1]);
+
+    // The disk tier: a fresh process, whose process tier is empty, forgets
+    // gcp. Every entry derived under it goes with it; `other`'s stays.
+    let next = ws.reopen()?;
+    next.forget_credential(&gcp)?;
+    assert_eq!(
+        common::run_drain(&next, "//app:x").await,
+        "deep-kc-g2 o",
+        "the kubeconfig and what consumed it are minted again from the new gcp token"
+    );
+    assert_eq!(counts(), [2, 2, 1], "gcp, deep re-acquired; other served");
+
+    // The process tier: this engine still holds g1's derivations in memory.
+    ws.engine.forget_credential(&gcp)?;
+    assert_eq!(
+        common::run_drain(&ws.engine, "//app:x").await,
+        "deep-kc-g3 o",
+        "the cells derived under gcp are dropped with it"
+    );
+    assert_eq!(counts(), [3, 3, 1]);
+    Ok(())
+}
+
 /// A producer's non-`credential` output groups are material too, so the
 /// no-expiry-at-rest rule covers them.
 #[tokio::test]

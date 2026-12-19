@@ -2253,6 +2253,7 @@ mod tests {
         /// `{token}` under `key`, expiring at `expires_at`.
         fn acquired(token: &str, key: &str, expires_at: u64) -> Acquired {
             Acquired {
+                derived_from: Vec::new(),
                 material: Material {
                     expires_at: Some(expires_at),
                     ..material(&[("token", token)])
@@ -2430,6 +2431,7 @@ mod tests {
                     "another-key",
                     "//auth:other",
                     "env(Y)",
+                    &[],
                     &entry,
                     SystemTime::now(),
                 )
@@ -2439,7 +2441,7 @@ mod tests {
                 "another credential's write does not re-arm it"
             );
             store
-                .put(key, "//auth:c", "env(X)", &entry, SystemTime::now())
+                .put(key, "//auth:c", "env(X)", &[], &entry, SystemTime::now())
                 .expect("put");
             assert!(
                 cache.claim("r2", home.path()).is_some(),
@@ -2469,6 +2471,7 @@ mod tests {
             from_disk: true,
             env_derived: false,
             kept: None,
+            derived_from: Vec::new(),
         };
         cell.claim("r1", home.path())
             .expect("claim")
@@ -2596,6 +2599,7 @@ mod tests {
                 from_disk: false,
                 kept: None,
                 env_derived: false,
+                derived_from: Vec::new(),
             };
             cell.claim("r1", home.path())
                 .expect("claim")

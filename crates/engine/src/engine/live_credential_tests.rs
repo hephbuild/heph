@@ -48,6 +48,7 @@ fn acquired(material: Material, key: &str) -> Acquired {
         from_disk: false,
         env_derived: false,
         kept: None,
+        derived_from: Vec::new(),
     }
 }
 
@@ -609,7 +610,14 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     };
     let store = CredentialStore::new(home.path());
     store
-        .put(key, "//auth:c", "env(X)", &signed_in, SystemTime::now())
+        .put(
+            key,
+            "//auth:c",
+            "env(X)",
+            &[],
+            &signed_in,
+            SystemTime::now(),
+        )
         .expect("put");
     let rearmed = live.refresh().await;
     assert!(
@@ -647,6 +655,7 @@ async fn a_failure_recorded_since_a_refresh_began_is_its_answer(entry: bool) {
                 key,
                 "//auth:c",
                 "env(X)",
+                &[],
                 &lapsed,
                 SystemTime::now() - Duration::from_secs(7200),
             )
@@ -718,6 +727,7 @@ async fn an_unrelated_credential_write_does_not_rearm_a_failed_refresh() {
             "another-key",
             "//auth:other",
             "env(Y)",
+            &[],
             &token("y", 3600),
             SystemTime::now(),
         )
@@ -979,6 +989,7 @@ async fn a_fresher_store_entry_is_adopted_without_a_source_run() {
             key,
             "//auth:c",
             "env(X)",
+            &[],
             &token("store-hit-new", 7200),
             SystemTime::now(),
         )

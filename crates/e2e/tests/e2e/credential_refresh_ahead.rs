@@ -1442,7 +1442,7 @@ async fn a_store_write_lifts_the_memory_for_late_consumers() -> anyhow::Result<(
             expires_at: Some(expires_at),
             ..Default::default()
         };
-        store.put(&key, CRED, source, &fresh, now)?;
+        store.put(&key, CRED, source, &[], &fresh, now)?;
         anyhow::Ok(())
     };
     let (run, signed_in) = tokio::join!(run_storm(&ws.engine), sign_in);
