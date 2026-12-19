@@ -239,6 +239,19 @@ fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
     }
 }
 
+/// A consumer's acquisition error, typed as a stop when its request was
+/// stopped. A stop while a source ran reaches the consumer as that source's
+/// own error (a spawn's "cancelled", a command killed): the request's token
+/// decides, and the error says so by type, as an execute's does, so nothing
+/// records it as the consumer's failure.
+fn stop_reads_as_one(rs: &RequestState, e: anyhow::Error) -> anyhow::Error {
+    if !hplugin::error::is_cancelled(&e) && hcore::hasync::Cancellable::is_cancelled(rs.ctoken()) {
+        e.context(hplugin::error::CancelledError)
+    } else {
+        e
+    }
+}
+
 /// Scrub `material`'s secrets out of every line a plugin logs from now on
 /// (D14): a cdylib's tracing reaches the host unredacted. Called wherever
 /// material comes into this process, before any plugin is handed it: read
@@ -2659,23 +2672,54 @@ impl Engine {
             let acquired = self
                 .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
                 .await
-                .map_err(|e| {
-                    // A stop while a source ran reaches here as that source's
-                    // own error (a spawn's "cancelled", a command killed): the
-                    // request's token decides, and the error says so by type,
-                    // as an execute's does, so nothing records it as this
-                    // consumer's failure.
-                    if !hplugin::error::is_cancelled(&e)
-                        && hcore::hasync::Cancellable::is_cancelled(rs.ctoken())
-                    {
-                        e.context(hplugin::error::CancelledError)
-                    } else {
-                        e
-                    }
-                })?;
+                .map_err(|e| stop_reads_as_one(rs, e))?;
             held.push((rc, acquired));
         }
         Ok(HeldCredentials { held })
+    }
+
+    /// Refresh, in place, every credential in `held` whose material is no
+    /// longer usable: the in-slot refresh of a consumer that lapsed while it
+    /// held its scratch slots, its execute lock and its admission (D-W17).
+    ///
+    /// Each one re-runs from the resolution that produced it
+    /// ([`refresh_from`](Self::refresh_from)): it walks nothing, builds
+    /// nothing and takes no permit, so it waits on nothing that waits for
+    /// what the consumer holds. A credential with no kept resolution, or
+    /// whose source cannot re-run in place, fails with [`RefreshCannot`],
+    /// which the caller answers by handing everything back and acquiring
+    /// again. Any other error is the run's: the source failed.
+    ///
+    /// Material replaced here is scrubbed from the consumer's failure as
+    /// [`acquire_credentials`](Self::acquire_credentials) scrubs it.
+    pub(crate) async fn refresh_lapsed(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        held: &mut HeldCredentials,
+    ) -> anyhow::Result<()> {
+        let chain = Chain::for_consumer(consumer);
+        let now = SystemTime::now();
+        for (rc, acquired) in &mut held.held {
+            if acquired.material.usable_at(now, acquired.acquired_at) {
+                continue;
+            }
+            let Some(res) = acquired.kept.clone() else {
+                return Err(RefreshCannot {
+                    credential: rc.addr.clone(),
+                    why: CannotRefresh::NotHeld,
+                }
+                .into());
+            };
+            let cell = self.credential_cache.cell(&rc.addr.format(), chain.keys());
+            let fresh = self
+                .refresh_from(&rc.addr, &cell, &res, rs.ctoken())
+                .await
+                .map_err(|e| stop_reads_as_one(rs, e))?;
+            scrub_for_consumer(rs, &chain, &fresh);
+            *acquired = fresh;
+        }
+        Ok(())
     }
 
     /// Present material [`acquire_credentials`](Self::acquire_credentials)
