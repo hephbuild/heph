@@ -869,6 +869,16 @@ pub(crate) enum StoreHit {
 }
 
 impl StoreHit {
+    /// Whether usable material in the cell expiring at `expires_at` is an
+    /// answer: any, for a fetch; for a refresh, only material expiring later
+    /// than what it replaces, which a refresh ahead finds still usable.
+    pub(crate) fn accepts(self, expires_at: Option<u64>) -> bool {
+        match self {
+            Self::Usable => true,
+            Self::FresherThan(held) => expires_later(expires_at, held),
+        }
+    }
+
     /// The entry under `key` this hit takes, read at `now`.
     pub(crate) fn get(
         self,
@@ -1393,6 +1403,13 @@ impl CredentialCell {
     /// re-check may answer with.
     fn usable_under(&self, now: SystemTime, flight_key: &str) -> Option<Acquired> {
         self.usable(now).filter(|a| a.flight_key == flight_key)
+    }
+
+    /// [`usable_under`](Self::usable_under), when `want` accepts it: what a
+    /// refresh (`want` = [`StoreHit::FresherThan`]) may answer with.
+    fn answer_under(&self, now: SystemTime, flight_key: &str, want: StoreHit) -> Option<Acquired> {
+        self.usable_under(now, flight_key)
+            .filter(|a| want.accepts(a.material.expires_at))
     }
 
     /// The resolution that produced the current material, usable or not,
@@ -2330,6 +2347,7 @@ impl Engine {
                 scrub,
                 PermitClass::TopLevel,
                 self.refresh_bound(),
+                StoreHit::Usable,
             )
             .await?;
         scrub.scrub(&fresh);
@@ -2431,6 +2449,7 @@ impl Engine {
         cell: &Arc<CredentialCell>,
         res: &Arc<Resolution>,
         waiter: RefreshWaiter,
+        want: StoreHit,
     ) -> anyhow::Result<Rerun> {
         // No request: nothing cancels this wait but its bound, or its drop.
         let token = hcore::hasync::StdCancellationToken::new();
@@ -2453,6 +2472,7 @@ impl Engine {
                 RefreshScrub::LogsOnly,
                 class,
                 bound,
+                want,
             )
             .await,
         )
@@ -3109,6 +3129,7 @@ impl Engine {
                     class,
                     crs.ctoken(),
                     WaitBound::None,
+                    StoreHit::Usable,
                 )
                 .await
             }
@@ -3127,8 +3148,8 @@ impl Engine {
     #[expect(
         clippy::too_many_arguments,
         reason = "a flight's identity (cell, addr, res), what it is seeded \
-                  with (nested, origin, class) and how this waiter waits \
-                  (token, bound)"
+                  with (nested, origin, class, want) and how this waiter \
+                  waits (token, bound)"
     )]
     async fn command_flight(
         self: &Arc<Self>,
@@ -3140,6 +3161,7 @@ impl Engine {
         class: PermitClass,
         token: &hcore::hasync::StdCancellationToken,
         bound: WaitBound,
+        want: StoreHit,
     ) -> anyhow::Result<Acquired> {
         // D33: at most the source's own `timeout` too, so a short source
         // gives up on another process's sign-in sooner.
@@ -3176,6 +3198,7 @@ impl Engine {
                         answers: Arc::default(),
                         origin,
                         permit: parking_lot::Mutex::new(permit),
+                        want,
                         seed,
                     };
                     let handle = tokio::spawn(flight.run());
@@ -3204,8 +3227,8 @@ impl Engine {
     #[async_recursion::async_recursion]
     #[expect(
         clippy::too_many_arguments,
-        reason = "what is refreshed (addr, cell, res) and how this waiter \
-                  waits (token, scrub, class, bound)"
+        reason = "what is refreshed (addr, cell, res), how this waiter \
+                  waits (token, scrub, class, bound) and what answers it (want)"
     )]
     pub(crate) async fn refresh_from<'a>(
         self: &'a Arc<Self>,
@@ -3216,6 +3239,7 @@ impl Engine {
         scrub: RefreshScrub<'a>,
         class: PermitClass,
         bound: WaitBound,
+        want: StoreHit,
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
         refreshable(addr, source)?;
@@ -3246,7 +3270,9 @@ impl Engine {
         }
         let mut lapses = 0usize;
         loop {
-            if let Some(a) = cell.usable_under(SystemTime::now(), &res.key) {
+            // Not the material this refresh replaces (`want`): a refresh
+            // ahead runs while it is still usable (R-D5).
+            if let Some(a) = cell.answer_under(SystemTime::now(), &res.key, want) {
                 return Ok(a);
             }
             // Going round again past the cache client's deadline: start no
@@ -3271,7 +3297,7 @@ impl Engine {
                 nested.push(got);
             }
             self.sweep_credential_store_once();
-            if let Some(hit) = self.credential_store().get(&res.key, SystemTime::now()) {
+            if let Some(hit) = want.get(&self.credential_store(), &res.key, SystemTime::now()) {
                 let a = from_store(hit, res);
                 cell.publish(a.clone());
                 return Ok(a);
@@ -3286,6 +3312,7 @@ impl Engine {
                     class,
                     token,
                     bound,
+                    want,
                 )
                 .await
             {
@@ -3353,8 +3380,19 @@ impl Engine {
             }
             .into());
         };
-        self.refresh_from(&n.addr, &cell, &res, token, scrub, class, bound)
-            .await
+        // A nested credential's own material is not what the outer refresh
+        // replaces: any usable material answers it.
+        self.refresh_from(
+            &n.addr,
+            &cell,
+            &res,
+            token,
+            scrub,
+            class,
+            bound,
+            StoreHit::Usable,
+        )
+        .await
     }
 
     /// Resolve an address written in a credential declaration.
@@ -3857,6 +3895,7 @@ impl Engine {
                     RefreshScrub::Consumer(rs, &chain),
                     PermitClass::TopLevel,
                     self.refresh_bound(),
+                    StoreHit::Usable,
                 )
                 .await
                 .map_err(|e| stop_reads_as_one(rs, e))?;
@@ -6158,6 +6197,10 @@ struct CommandFlight {
     /// (D-W11, A6). Taking one while holding the lock would make a permit
     /// holder wait on a permit.
     permit: parking_lot::Mutex<Option<tokio::sync::SemaphorePermit<'static>>>,
+    /// What its re-check under the lock may answer with: any usable
+    /// material for a fetch, only material fresher than what it replaces
+    /// for a top-level refresh.
+    want: StoreHit,
     seed: Seed,
 }
 
@@ -6211,11 +6254,13 @@ impl CommandFlight {
             }
         };
         // Re-check under the lock: the process we waited for may have just
-        // written the entry.
-        if let Some(a) = self.cell.usable_under(SystemTime::now(), key) {
+        // written the entry. A refresh's flight is not answered by the
+        // material it replaces, which a refresh ahead finds still usable.
+        let now = SystemTime::now();
+        if let Some(a) = self.cell.answer_under(now, key, self.want) {
             return Ok(a);
         }
-        if let Some(hit) = self.fe.store().get(key, SystemTime::now()) {
+        if let Some(hit) = self.want.get(&self.fe.store(), key, now) {
             let a = from_store(hit, &self.res);
             self.publish(&a);
             return Ok(a);

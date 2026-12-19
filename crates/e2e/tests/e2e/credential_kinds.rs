@@ -246,7 +246,11 @@ async fn a_helper_refresh_of_a_target_source_cannot_refresh() -> anyhow::Result<
     };
     let msg = format!("{e:#}");
     assert!(msg.contains(CRED), "names the credential: {msg}");
-    assert!(msg.contains("resolves a target"), "says why: {msg}");
+    assert!(
+        hcore::hmemoizer::find::<heph::engine::credential::RefreshCannot>(&e)
+            .is_some_and(|c| { c.why == heph::engine::credential::CannotRefresh::TargetSource }),
+        "says why, typed: {msg}"
+    );
     assert!(
         hcore::hmemoizer::find::<KindMismatch>(&e).is_none(),
         "never re-run, so never kind-checked: {msg}"

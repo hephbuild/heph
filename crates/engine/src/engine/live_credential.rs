@@ -208,7 +208,9 @@ impl Refresher {
     /// flight on the kept resolution's key, which every holder of the
     /// credential and a first fetch share (R-I13). `waiter` decides its
     /// bound and whether a flight it creates takes a permit of
-    /// [`REFRESH_CLI_MAX`] ([`RefreshWaiter`]).
+    /// [`REFRESH_CLI_MAX`] ([`RefreshWaiter`]). `want` is what answers it
+    /// without a source run: only material fresher than the held, which a
+    /// refresh ahead finds still usable in `cell` (R-D5).
     async fn run(
         &self,
         addr: &Addr,
@@ -224,6 +226,7 @@ impl Refresher {
         )]
         store: &Arc<CredentialStore>,
         waiter: RefreshWaiter,
+        want: StoreHit,
     ) -> Fetched {
         if let Err(cannot) = self.path() {
             return Fetched::Cannot(cannot);
@@ -256,7 +259,9 @@ impl Refresher {
         let Some(kept) = &self.kept else {
             return Fetched::Cannot(CannotRefresh::NotHeld);
         };
-        let rerun = engine.rerun_without_engine(addr, cell, kept, waiter).await;
+        let rerun = engine
+            .rerun_without_engine(addr, cell, kept, waiter, want)
+            .await;
         Fetched::of(addr, rerun)
     }
 }
@@ -1229,7 +1234,16 @@ async fn fetch(
         cell.publish(a.clone());
         return Fetched::Acquired(a);
     }
-    let fetched = refresher.run(addr, cell, key, store, waiter).await;
+    let fetched = refresher
+        .run(
+            addr,
+            cell,
+            key,
+            store,
+            waiter,
+            StoreHit::FresherThan(baseline),
+        )
+        .await;
     if let Fetched::Acquired(a) = &fetched {
         cell.publish(a.clone());
     }

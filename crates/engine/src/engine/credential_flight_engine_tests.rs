@@ -386,6 +386,7 @@ async fn refresh_waits_past_20s_for_an_in_process_command() {
             RefreshScrub::LogsOnly,
             PermitClass::Exempt,
             WaitBound::None,
+            StoreHit::Usable,
         )
         .await
         .expect("the refresh gets the running command's material");
@@ -439,6 +440,7 @@ async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
                 RefreshScrub::LogsOnly,
                 PermitClass::Exempt,
                 WaitBound::None,
+                StoreHit::Usable,
             ),
         )
         .await
@@ -561,6 +563,7 @@ async fn a_flight_killed_before_it_starts_runs_no_command() {
         answers: Arc::default(),
         origin: Origin::Fetch,
         permit: parking_lot::Mutex::new(None),
+        want: StoreHit::Usable,
         seed,
     };
     let err = tokio::time::timeout(NO_WAIT, flight.run())
@@ -614,6 +617,7 @@ async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
             RefreshScrub::Consumer(&rs, &chain),
             PermitClass::Exempt,
             WaitBound::None,
+            StoreHit::Usable,
         ),
     )
     .await
@@ -766,6 +770,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
         answers,
         origin: Origin::Refresh,
         permit: parking_lot::Mutex::new(None),
+        want: StoreHit::Usable,
         seed: Seed {
             id: u64::MAX,
             token: hcore::hasync::StdCancellationToken::new(),
@@ -801,6 +806,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
             RefreshScrub::LogsOnly,
             PermitClass::Exempt,
             WaitBound::None,
+            StoreHit::Usable,
         ),
     )
     .await
@@ -1016,6 +1022,7 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
             RefreshScrub::LogsOnly,
             PermitClass::Exempt,
             WaitBound::None,
+            StoreHit::Usable,
         ),
     )
     .await
@@ -1051,6 +1058,7 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
             RefreshScrub::LogsOnly,
             PermitClass::Exempt,
             WaitBound::None,
+            StoreHit::Usable,
         ),
     )
     .await
@@ -1077,6 +1085,7 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
         answers: Arc::default(),
         origin: Origin::Refresh,
         permit: parking_lot::Mutex::new(None),
+        want: StoreHit::Usable,
         seed: Seed {
             id: u64::MAX,
             token: flight_token.clone(),
@@ -1152,6 +1161,7 @@ async fn a_nested_answer_that_is_not_material_is_not_remembered() {
         answers,
         origin: Origin::Refresh,
         permit: parking_lot::Mutex::new(None),
+        want: StoreHit::Usable,
         seed: Seed {
             id: u64::MAX,
             token: hcore::hasync::StdCancellationToken::new(),
@@ -1187,6 +1197,7 @@ async fn a_nested_answer_that_is_not_material_is_not_remembered() {
             RefreshScrub::LogsOnly,
             PermitClass::Exempt,
             WaitBound::None,
+            StoreHit::Usable,
         ),
     )
     .await
