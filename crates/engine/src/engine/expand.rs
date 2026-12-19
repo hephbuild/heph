@@ -606,6 +606,23 @@ impl Engine {
             {
                 return Err(Box::pin(credential_as_input(rs, declarer, merged, input)).await);
             }
+            // A selection names a group the dep declares (K3), whatever the
+            // input's kind: a typo'd `|group` on a hash-only input would key
+            // nothing and stage nothing, silently. A transparent def declares
+            // no outputs; its selection is its own to check.
+            if let Some(group) = &input.r#ref.output
+                && !def.target_def.transparent
+                && !declares_group(&def.target_def, group)
+            {
+                return Err(Box::pin(undeclared_group(
+                    rs,
+                    declarer,
+                    merged,
+                    input,
+                    &def.target_def,
+                ))
+                .await);
+            }
             Ok((input, def))
         }
     }
@@ -619,22 +636,207 @@ async fn credential_as_input(
     merged: &MergedTransitives,
     input: &Input,
 ) -> anyhow::Error {
-    let decl = merged.get(input);
-    let declarer = decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
-    let declared = decl.map_or(DeclaredIn::Own(input.origin), |decl| {
-        DeclaredIn::Transitive(decl.option)
-    });
-    let option = match declared {
-        DeclaredIn::Own(origin) => origin.field(),
-        DeclaredIn::Transitive(option) => Some(option.name()),
-    };
+    let at = InputDeclAt::of(rs, declarer, merged, input).await;
     crate::engine::credential::CredentialAsInput {
-        consumer: declarer.clone(),
+        consumer: at.declarer,
         credential: input.r#ref.r#ref.clone(),
-        option,
-        at: rs.decl_field_loc(declarer, declared.field()).await,
+        option: at.option,
+        at: at.at,
     }
     .into()
+}
+
+/// The refusal of `input`, whose `|group` its dep `def` does not declare (K3).
+async fn undeclared_group(
+    rs: &RequestState,
+    declarer: &Addr,
+    merged: &MergedTransitives,
+    input: &Input,
+    def: &TargetDef,
+) -> anyhow::Error {
+    let at = InputDeclAt::of(rs, declarer, merged, input).await;
+    let mut declared = def.output_names();
+    declared.sort_unstable();
+    UndeclaredOutputGroup {
+        consumer: at.declarer,
+        input: input.r#ref.clone(),
+        option: at.label,
+        declared,
+        at: at.at,
+    }
+    .into()
+}
+
+/// Whether `def` declares an output group named `group`.
+pub(crate) fn declares_group(def: &TargetDef, group: &str) -> bool {
+    def.outputs.iter().any(|o| o.group == group)
+}
+
+/// Where a refused input was declared: by whom (the dep whose `transitive`
+/// merged it, else `declarer`), under which of its options as the call spells
+/// it, and that option located when the declarer's provider reports a source.
+struct InputDeclAt {
+    declarer: Addr,
+    /// The option, `None` for a reference in a config field (`${read://}`).
+    option: Option<&'static str>,
+    /// How the declaration reads to its author: the option, or the kind of
+    /// reference (`${read://}`).
+    label: Option<&'static str>,
+    at: Option<hplugin::provider::DeclAt>,
+}
+
+impl InputDeclAt {
+    async fn of(
+        rs: &RequestState,
+        declarer: &Addr,
+        merged: &MergedTransitives,
+        input: &Input,
+    ) -> Self {
+        let decl = merged.get(input);
+        let declarer = decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
+        let declared = decl.map_or(DeclaredIn::Own(input.origin), |decl| {
+            DeclaredIn::Transitive(decl.option)
+        });
+        let (option, label) = match declared {
+            DeclaredIn::Own(origin) => (origin.field(), origin.label()),
+            DeclaredIn::Transitive(option) => (Some(option.name()), Some(option.name())),
+        };
+        Self {
+            declarer: declarer.clone(),
+            option,
+            label,
+            at: rs.decl_field_loc(declarer, declared.field()).await,
+        }
+    }
+}
+
+/// An input selecting an output group its dep does not declare (K3):
+/// `//p:app: input "//p:a|tpyo" in `hash_deps`: //p:a declares no output
+/// group "tpyo" (it declares "x", "y"); did you mean "x"?`.
+///
+/// Refused at expansion for every input kind. Accepted, the selection would
+/// key and stage nothing of the dep, and say nothing.
+#[derive(Debug)]
+pub(crate) struct UndeclaredOutputGroup {
+    /// The target (or group, or dep whose `transitive` merged it) whose
+    /// declaration lists the input.
+    pub(crate) consumer: Addr,
+    /// The input as written: the dep, its `|group` and its filters.
+    pub(crate) input: TargetAddr,
+    /// The option that lists it, as the consumer's call spells it, or the
+    /// kind of reference (`${read://}`); `None` when its builder did not say.
+    pub(crate) option: Option<&'static str>,
+    /// The dep's declared output groups, sorted and deduplicated.
+    pub(crate) declared: Vec<String>,
+    /// That option located, when the consumer's provider reports a source.
+    pub(crate) at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for UndeclaredOutputGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            consumer,
+            input,
+            option,
+            declared,
+            ..
+        } = self;
+        let group = input.output.as_deref().unwrap_or_default();
+        write!(f, "{consumer}: input \"{input}\"")?;
+        if let Some(option) = option {
+            write!(f, " in `{option}`")?;
+        }
+        write!(f, ": {} declares no output group {group:?} (", input.r#ref)?;
+        // The unnamed group (`out = "f"`) cannot be selected by name; said in
+        // words rather than as `""`.
+        let unnamed = declared.iter().any(String::is_empty);
+        let mut named = declared.iter().filter(|g| !g.is_empty()).peekable();
+        match (named.peek().is_some(), unnamed) {
+            (false, false) => f.write_str("it declares no outputs)")?,
+            (false, true) => f.write_str("it declares only an unnamed output)")?,
+            (true, _) => {
+                f.write_str("it declares ")?;
+                for (i, g) in named.enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{g:?}")?;
+                }
+                if unnamed {
+                    f.write_str(" and an unnamed output")?;
+                }
+                f.write_str(")")?;
+            }
+        }
+        let near = hcore::suggest::suggest(
+            group,
+            declared
+                .iter()
+                .filter(|g| !g.is_empty())
+                .map(String::as_str),
+        );
+        if let Some((last, rest)) = near.split_last() {
+            f.write_str("; did you mean ")?;
+            for (i, g) in rest.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{g:?}")?;
+            }
+            if !rest.is_empty() {
+                f.write_str(" or ")?;
+            }
+            write!(f, "{last:?}?")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UndeclaredOutputGroup {}
+
+#[cfg(test)]
+mod undeclared_group_tests {
+    use super::UndeclaredOutputGroup;
+    use crate::engine::driver::TargetAddr;
+    use hmodel::htaddr::parse_addr;
+    use hmodel::htpkg::PkgBuf;
+
+    fn text(input: &str, option: Option<&'static str>, declared: &[&str]) -> String {
+        UndeclaredOutputGroup {
+            consumer: parse_addr("//p:app").expect("addr"),
+            input: TargetAddr::parse(input, &PkgBuf::from("")).expect("ref"),
+            option,
+            declared: declared.iter().map(ToString::to_string).collect(),
+            at: None,
+        }
+        .to_string()
+    }
+
+    /// The refusal's text, pinned: agents match on it. The unnamed group is
+    /// said in words, never as `""`, and is never suggested.
+    #[test]
+    fn undeclared_group_texts() {
+        assert_eq!(
+            text("//p:a|tpyo", Some("hash_deps"), &["x", "y"]),
+            r#"//p:app: input "//p:a|tpyo" in `hash_deps`: //p:a declares no output group "tpyo" (it declares "x", "y")"#
+        );
+        assert_eq!(
+            text("//p:a|lbi[f.txt]", Some("deps"), &["", "lib"]),
+            r#"//p:app: input "//p:a|lbi[f.txt]" in `deps`: //p:a declares no output group "lbi" (it declares "lib" and an unnamed output); did you mean "lib"?"#
+        );
+        assert_eq!(
+            text("//p:a|x", None, &[""]),
+            r#"//p:app: input "//p:a|x": //p:a declares no output group "x" (it declares only an unnamed output)"#
+        );
+        assert_eq!(
+            text("//p:a|x", Some("tools"), &[]),
+            r#"//p:app: input "//p:a|x" in `tools`: //p:a declares no output group "x" (it declares no outputs)"#
+        );
+        assert_eq!(
+            text("//p:a|bins", Some("deps"), &["bin", "bins_x", "data"]),
+            r#"//p:app: input "//p:a|bins" in `deps`: //p:a declares no output group "bins" (it declares "bin", "bins_x", "data"); did you mean "bin"?"#
+        );
+    }
 }
 
 #[cfg(test)]
