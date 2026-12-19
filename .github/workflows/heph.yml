@@ -1579,10 +1579,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # `--partition slice:k/N`, not `count:`: `count:` splits per binary, so every
-  # one-test binary lands on shard 1; `slice:` deals tests out round-robin
-  # across all binaries. N is tuned from the shards' timings; the matrix list
-  # and the `/N` below must agree, which `tests/root/ci_gate.rs` checks.
+  # Each shard runs whole test binaries, chosen by test time: nextest's
+  # partitions weigh every test the same, and one test here takes 15 minutes
+  # while most take one or two. `slice:k/3` dealt the tests round-robin, so the
+  # shards ran 76, 79 and 102 CPU-minutes (run 50488472820), and the last ran
+  # 26 of its 30 minutes. By binary, from the same run: lint 86, build plus
+  # toolchain 84, the rest 88. The last shard runs every binary the others do
+  # not name, so a new binary always runs somewhere, and `go_e2e_count` checks
+  # the shards between them ran the whole archive. Retune from the shards' test
+  # times (each `PASS [ Ns]` line) when one nears the timeout. The matrix list,
+  # the filters and the `/N` must agree, which `tests/root/ci_gate.rs` checks.
   #
   # Each shard enters the same devenv as the build job: the archived test
   # binaries' ELF interpreter is a nix store path, and the tests need its Go.
@@ -1595,6 +1601,13 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3]
+        include:
+          - shard: 1
+            filter: "binary_id(plugingo-e2e::lint)"
+          - shard: 2
+            filter: "binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain)"
+          - shard: 3
+            filter: "not (binary_id(plugingo-e2e::lint) | binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain))"
     steps:
       - name: Download repo
         uses: actions/download-artifact@v8
@@ -1616,14 +1629,15 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
           SHARD: ${{ matrix.shard }}
+          FILTER: ${{ matrix.filter }}
         run: |
           set -euo pipefail
           # Built by `go_e2e_build`; an artifact keeps no file mode.
           chmod +x go-e2e-govet
           export HEPH_E2E_TREE_GOVET="$PWD/go-e2e-govet"
-          echo "plugingo-e2e, partition slice:$SHARD/3"
+          echo "plugingo-e2e shard $SHARD/3: $FILTER"
           cargo nextest run --archive-file go-e2e.tar.zst --workspace-remap . \
-            --partition "slice:$SHARD/3" --no-fail-fast --no-tests=fail --color never 2>&1 | tee nextest.log
+            -E "$FILTER" --no-fail-fast --no-tests=fail --color never 2>&1 | tee nextest.log
           # nextest's summary line: `N tests run: N passed, M skipped`.
           ran=$(grep -oE '[0-9]+ tests? run:' nextest.log | tail -n 1 | grep -oE '^[0-9]+' || true)
           if [ -z "$ran" ]; then
@@ -1638,8 +1652,9 @@ jobs:
         if: failure()
         env:
           SHARD: ${{ matrix.shard }}
+          FILTER: ${{ matrix.filter }}
         run: |
-          echo "::error title=go_e2e shard $SHARD::Rerun this shard locally with: cargo nextest run -p plugingo-e2e --partition slice:$SHARD/3 (or pass the failing test's name as a filter: cargo nextest run -p plugingo-e2e <name>)"
+          echo "::error title=go_e2e shard $SHARD::Rerun this shard locally with: cargo nextest run -p plugingo-e2e -E '$FILTER' (or pass the failing test's name as a filter: cargo nextest run -p plugingo-e2e <name>)"
 
       - name: Upload count
         uses: actions/upload-artifact@v7
