@@ -1666,7 +1666,7 @@ impl Engine {
         loop {
             // A: the cell, with nothing allocated (the credential's state
             // and the def's copy wait for a miss) and nothing held.
-            if let Some(a) = cell.usable(SystemTime::now()) {
+            if let Some(a) = cell.usable(self.wall_clock.now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
             }
@@ -2028,7 +2028,7 @@ impl Engine {
         }
         let stored = || {
             self.credential_store()
-                .get(&res.key, SystemTime::now())
+                .get(&res.key, self.wall_clock.now())
                 .inspect(|hit| redact_plugin_logs(&res.key, &hit.material))
                 .is_some()
         };
@@ -2316,7 +2316,7 @@ impl Engine {
         // The cell the socket read before asking: the material's address
         // under the chain it was acquired under.
         let cell = self.credential_cache.cell(&addr.format(), chain.keys());
-        if let Some(a) = cell.usable_from(SystemTime::now(), source_index) {
+        if let Some(a) = cell.usable_from(self.wall_clock.now(), source_index) {
             return Ok(a.material);
         }
         let res = match cell.kept_from(source_index) {
@@ -3089,7 +3089,7 @@ impl Engine {
         // exactly the entries that have been sitting longest, so a one-hour token
         // read with seventy seconds left would be handed out with a 35-second
         // margin instead of the sixty it was written to have.
-        if let Some(hit) = StoreHit::Usable.get(&store, &res.key, SystemTime::now()) {
+        if let Some(hit) = StoreHit::Usable.get(&store, &res.key, self.wall_clock.now()) {
             return Ok(from_store(hit, res));
         }
 
@@ -3097,7 +3097,7 @@ impl Engine {
             SourceRun::Delegated { target, chain } => {
                 // The delegated credential's own flight is the single flight;
                 // this one only stores under its own key.
-                let acquired_at = SystemTime::now();
+                let acquired_at = self.wall_clock.now();
                 let material = self
                     .acquire_credential(crs, target, chain)
                     .await
@@ -3272,7 +3272,7 @@ impl Engine {
         loop {
             // Not the material this refresh replaces (`want`): a refresh
             // ahead runs while it is still usable (R-D5).
-            if let Some(a) = cell.answer_under(SystemTime::now(), &res.key, want) {
+            if let Some(a) = cell.answer_under(self.wall_clock.now(), &res.key, want) {
                 return Ok(a);
             }
             // Going round again past the cache client's deadline: start no
@@ -3297,7 +3297,7 @@ impl Engine {
                 nested.push(got);
             }
             self.sweep_credential_store_once();
-            if let Some(hit) = want.get(&self.credential_store(), &res.key, SystemTime::now()) {
+            if let Some(hit) = want.get(&self.credential_store(), &res.key, self.wall_clock.now()) {
                 let a = from_store(hit, res);
                 cell.publish(a.clone());
                 return Ok(a);
@@ -3351,11 +3351,11 @@ impl Engine {
         bound: WaitBound,
     ) -> anyhow::Result<Acquired> {
         let cell = self.credential_cache.cell(&n.addr.format(), n.under.keys());
-        if let Some(a) = cell.usable_under(SystemTime::now(), &n.flight_key) {
+        if let Some(a) = cell.usable_under(self.wall_clock.now(), &n.flight_key) {
             return Ok(a);
         }
         let kept = cell.kept_under(&n.key).or_else(|| n.kept.clone());
-        if let Some(hit) = self.credential_store().get(&n.key, SystemTime::now()) {
+        if let Some(hit) = self.credential_store().get(&n.key, self.wall_clock.now()) {
             let a = stored(hit, n.index, &n.key, kept);
             cell.publish(a.clone());
             return Ok(a);
@@ -3873,7 +3873,7 @@ impl Engine {
         held: &mut HeldCredentials,
     ) -> anyhow::Result<()> {
         let chain = Chain::for_consumer(consumer);
-        let now = SystemTime::now();
+        let now = self.wall_clock.now();
         for (rc, acquired) in &mut held.held {
             if acquired.material.usable_at(now, acquired.acquired_at) {
                 continue;
@@ -6151,6 +6151,9 @@ struct FlightEngine {
     /// Every registered material kind (G3), for the source's
     /// [`SourceContext::kinds`]: copied, as the engine is held weakly.
     kinds: Arc<[hplugin::credential::source::MaterialKindDecl]>,
+    /// The engine's wall clock: material ages on it, not on the system's,
+    /// so a test that advances it lapses what a flight reads.
+    wall_clock: Arc<crate::engine::wall_clock::WallClock>,
 }
 
 impl FlightEngine {
@@ -6162,6 +6165,7 @@ impl FlightEngine {
             home: engine.home.to_path_buf(),
             root: engine.cfg.root.clone(),
             kinds: engine.presenters.kinds().into(),
+            wall_clock: Arc::clone(&engine.wall_clock),
         }
     }
 
@@ -6256,7 +6260,7 @@ impl CommandFlight {
         // Re-check under the lock: the process we waited for may have just
         // written the entry. A refresh's flight is not answered by the
         // material it replaces, which a refresh ahead finds still usable.
-        let now = SystemTime::now();
+        let now = self.fe.wall_clock.now();
         if let Some(a) = self.cell.answer_under(now, key, self.want) {
             return Ok(a);
         }
@@ -6277,7 +6281,7 @@ impl CommandFlight {
         {
             return Err(e);
         }
-        let now = SystemTime::now();
+        let now = self.fe.wall_clock.now();
         for (n, got) in self.res.nested.iter().zip(&self.nested) {
             if !got.material.usable_at(now, got.acquired_at) {
                 return Err(InputsLapsed {
@@ -6294,7 +6298,7 @@ impl CommandFlight {
             return Err(FlightCancelled.into());
         }
         self.seed.phase.set(Phase::Running);
-        let acquired_at = SystemTime::now();
+        let acquired_at = self.fe.wall_clock.now();
         let ctx = FlightSourceCtx {
             flight: self,
             source,
@@ -6665,10 +6669,10 @@ impl Engine {
             .credential_lock_guard(key)
             .await
             .with_context(|| format!("lock credential {addr}"))?;
-        if let Some(hit) = self.credential_store().get(key, SystemTime::now()) {
+        if let Some(hit) = self.credential_store().get(key, self.wall_clock.now()) {
             return Ok(from_store(hit, res));
         }
-        let acquired_at = SystemTime::now();
+        let acquired_at = self.wall_clock.now();
         let material = self
             .run_producer(crs, addr, res, stop)
             .await
