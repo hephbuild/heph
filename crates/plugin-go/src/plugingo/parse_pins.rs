@@ -117,6 +117,7 @@ async fn compile() {
             ("goarch", s("amd64")),
             ("go_version", s("1.26.4")),
             ("go_module", s("example.com/app")),
+            ("module_go_version", s("1.21.3")),
             ("go_variant", s("v")),
             ("import_paths", list(&["fmt", "example.com/app/dep"])),
             ("s_files", list(&["a.s"])),
@@ -140,14 +141,15 @@ async fn compile() {
     // tool `go` (D4). `inputs` moved again when the toolchain input gained its
     // tool hint (D19), which is off every hash: `hash` did not. All but
     // `outputs` moved when the pin stopped taking the SDK's platform from the
-    // machine running it (`HOST`); no production hash did.
+    // machine running it (`HOST`); no production hash did. `hash` and
+    // `raw_def` moved with 6, when `-lang` joined the def.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "a1ca490c05df63ef",
+            "b39ae274ea4c521f",
             13766703830203519830,
             10521890657529364954,
-            18129361438480219581
+            9109511035229562739
         )
     );
 }
@@ -187,11 +189,11 @@ async fn golist() {
     // in no def hash (D35). `inputs` moved when the toolchain input gained its
     // tool hint (D19), which is off every hash. `hash` and `inputs` moved when
     // the pin stopped taking the SDK's platform from the machine running it
-    // (`HOST`); no production hash did.
+    // (`HOST`); no production hash did. `hash` moved with 21 (`GoVersion`).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "1b202e3d2dc3c805",
+            "4e69625215da074d",
             2414018511364007198,
             14850982951679174278,
             10067372677690474052
@@ -208,6 +210,7 @@ async fn lint() {
             ("goos", s("linux")),
             ("goarch", s("amd64")),
             ("go_version", s("1.26.4")),
+            ("module_go_version", s("1.21.3")),
             ("import_paths", list(&["fmt"])),
             (
                 "deps",
@@ -221,13 +224,15 @@ async fn lint() {
         ],
     );
     let driver = GoLintDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    // `hash` and `raw_def` moved with `GO_LINT_FORMAT_VERSION` 2, when the cfg
+    // `GoVersion` became the module's language (`lang`).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "896b67281d8a29fa",
+            "c5c2b353c9af472e",
             17711523505509082636,
             1760905735178133697,
-            6533136794774042437
+            4777116845439400977
         )
     );
 }

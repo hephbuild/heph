@@ -144,6 +144,11 @@ struct GoCompileSpec {
     goexperiment: Vec<String>,
     /// Extra flags passed verbatim to `go tool compile` (the variant's gcflags).
     gcflags: Vec<String>,
+    /// The package's module `go` line, as `go list` reported it. Absent when
+    /// the package has no module; empty when its `go.mod` has no `go` line.
+    /// `parse` reduces it to the `-lang` language form ([`lang_flag`]).
+    #[spec(ty = hcore::htvalue::signature::ParamType::String)]
+    module_go_version: Option<String>,
     /// Variant buildmode (`exe`/`pie`); empty → `exe`. Decides whether the
     /// compile/asm steps get `-shared`, which must agree with the link's
     /// `-buildmode=` (see `BuildMode::needs_shared`).
@@ -201,6 +206,10 @@ struct GoCompileDef {
     go_variant: String,
     goexperiment: Vec<String>,
     gcflags: Vec<String>,
+    /// `-lang`'s value (`go1.21`), the language form of the module's `go`
+    /// line; `None` for a package with no module. Hashed: it changes what the
+    /// compiler accepts and how it compiles (loop variables, `string(int)`).
+    lang: Option<String>,
     buildmode: BuildMode,
     /// See [`GoCompileSpec::race`].
     race: bool,
@@ -222,7 +231,8 @@ struct GoCompileDef {
 
 /// Bump to invalidate every cached `go_compile` archive whenever the compile
 /// command shape or embed resolution semantics change.
-const GO_COMPILE_FORMAT_VERSION: u32 = 5;
+/// v6: `-lang` from the module's `go` line.
+const GO_COMPILE_FORMAT_VERSION: u32 = 6;
 
 impl Hash for GoCompileDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -243,6 +253,9 @@ impl Hash for GoCompileDef {
         // `gcflags` order is semantically meaningful, so hash as-is.
         self.goexperiment.hash(state);
         self.gcflags.hash(state);
+        // The language form only, so a patch bump of the `go` line (1.21.3 →
+        // 1.21.5) rebuilds nothing.
+        self.lang.hash(state);
         // `-shared` presence hangs off this, and a `-shared` archive is not
         // interchangeable with a plain one.
         self.buildmode.hash(state);
@@ -320,6 +333,7 @@ impl ManagedDriver for GoCompileDriver {
         // Absent (or empty) is the default `exe`; an unknown spelling already
         // failed the decode.
         let buildmode = spec.buildmode;
+        let lang = lang_flag(spec.module_go_version.as_deref())?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
@@ -341,6 +355,7 @@ impl ManagedDriver for GoCompileDriver {
             go_variant: spec.go_variant,
             goexperiment: spec.goexperiment,
             gcflags: spec.gcflags,
+            lang,
             buildmode,
             race: spec.race,
             import_paths: spec.import_paths,
@@ -451,6 +466,120 @@ fn asm_base_args(
     ];
     args.extend(shared.map(str::to_string));
     args
+}
+
+/// cmd/go's `gover.DefaultGoModVersion`: the language of a module whose
+/// `go.mod` has no `go` line.
+const DEFAULT_GO_MOD_VERSION: &str = "1.16";
+
+/// `-lang`'s value for a package whose module's `go` line is
+/// `module_go_version` (D1): `None` (no module: std, GOPATH) gives no flag, an
+/// empty line gives [`DEFAULT_GO_MOD_VERSION`], and anything else its language
+/// form, so `1.21.3` and `1.21rc1` both give `go1.21`.
+///
+/// Not clamped to the toolchain (I2): a `go` line above the toolchain reaches
+/// the compiler, which refuses it, and a failure is never cached. A line that
+/// is not a Go version fails the parse rather than compiling without `-lang`.
+pub(crate) fn lang_flag(module_go_version: Option<&str>) -> anyhow::Result<Option<String>> {
+    let Some(line) = module_go_version else {
+        return Ok(None);
+    };
+    let line = if line.is_empty() {
+        DEFAULT_GO_MOD_VERSION
+    } else {
+        line
+    };
+    let lang = language_form(line).with_context(|| {
+        format!("the module's `go` line {line:?} is not a Go version (want e.g. 1.21 or 1.21.3)")
+    })?;
+    Ok(Some(format!("go{lang}")))
+}
+
+/// `gover.Lang` over a version `gover.IsValid` accepts: `major.minor`, then
+/// optionally `.patch` or an `rcN`/`betaN` pre-release. `None` when `v` is not
+/// one.
+fn language_form(v: &str) -> Option<String> {
+    // A version number: digits, no leading zero.
+    let num = |s: &str| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+    };
+    let (major, rest) = v.split_once('.')?;
+    if !num(major) || major == "0" {
+        return None;
+    }
+    let minor_len = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let (minor, tail) = rest.split_at_checked(minor_len)?;
+    if !num(minor) {
+        return None;
+    }
+    let tail_ok = tail.is_empty()
+        || tail.strip_prefix('.').is_some_and(num)
+        || tail
+            .strip_prefix("rc")
+            .or_else(|| tail.strip_prefix("beta"))
+            .is_some_and(num);
+    tail_ok.then(|| format!("{major}.{minor}"))
+}
+
+/// Which optional parts a compile's argv carries.
+#[derive(Debug, Clone, Copy)]
+struct CompileSteps<'a> {
+    /// `.s` sources: `-symabis`/`-asmhdr`.
+    asm: bool,
+    /// An embedcfg was written: `-embedcfg`.
+    embed: bool,
+    /// `-shared`, iff the link is PIE.
+    shared: Option<&'a str>,
+}
+
+/// The `go tool compile` argv, after `go`.
+fn compile_args(
+    def: &GoCompileDef,
+    trimpath: &str,
+    importcfg: &str,
+    steps: CompileSteps<'_>,
+    rsp: &str,
+) -> Vec<String> {
+    let mut cargs = vec![
+        "tool".to_string(),
+        "compile".to_string(),
+        "-p".to_string(),
+        def.p_flag.clone(),
+        trimpath.to_string(),
+        "-pack".to_string(),
+        "-importcfg".to_string(),
+        importcfg.to_string(),
+    ];
+    // Before the variant gcflags, so a variant's own `-lang=` wins (the
+    // compiler's flags take the last value), as with cmd/go's `-gcflags`.
+    cargs.extend(def.lang.as_ref().map(|l| format!("-lang={l}")));
+    // Race instrumentation. Before the variant gcflags so a variant can still
+    // override it if it ever needs to, and so the flag order matches what
+    // `go build -race` itself emits.
+    if def.race {
+        cargs.push("-race".to_string());
+    }
+    // Variant gcflags — raw `go tool compile` flags (what `-gcflags` forwards),
+    // in declared order, before the source responses.
+    cargs.extend(def.gcflags.iter().cloned());
+    if steps.asm {
+        cargs.push("-symabis".to_string());
+        cargs.push("symabis".to_string());
+        cargs.push("-asmhdr".to_string());
+        cargs.push("go_asm.h".to_string());
+    }
+    if steps.embed {
+        cargs.push("-embedcfg".to_string());
+        cargs.push("embedcfg".to_string());
+    }
+    cargs.extend(steps.shared.map(str::to_string));
+    cargs.push("-o".to_string());
+    cargs.push(def.out_file.clone());
+    cargs.push(format!("@{rsp}"));
+    cargs
 }
 
 impl GoCompileDriver {
@@ -574,39 +703,17 @@ impl GoCompileDriver {
         }
 
         // 5. compile.
-        let mut cargs = vec![
-            "tool".to_string(),
-            "compile".to_string(),
-            "-p".to_string(),
-            def.p_flag.clone(),
-            trimpath.clone(),
-            "-pack".to_string(),
-            "-importcfg".to_string(),
-            importcfg_path.to_string_lossy().into_owned(),
-        ];
-        // Race instrumentation. Before the variant gcflags so a variant can still
-        // override it if it ever needs to, and so the flag order matches what
-        // `go build -race` itself emits.
-        if def.race {
-            cargs.push("-race".to_string());
-        }
-        // Variant gcflags — raw `go tool compile` flags (what `-gcflags` forwards),
-        // in declared order, before the source responses.
-        cargs.extend(def.gcflags.iter().cloned());
-        if has_asm {
-            cargs.push("-symabis".to_string());
-            cargs.push("symabis".to_string());
-            cargs.push("-asmhdr".to_string());
-            cargs.push("go_asm.h".to_string());
-        }
-        if has_embed {
-            cargs.push("-embedcfg".to_string());
-            cargs.push("embedcfg".to_string());
-        }
-        cargs.extend(shared.map(str::to_string));
-        cargs.push("-o".to_string());
-        cargs.push(def.out_file.clone());
-        cargs.push(format!("@{}", rsp_path.to_string_lossy()));
+        let cargs = compile_args(
+            def,
+            &trimpath,
+            &importcfg_path.to_string_lossy(),
+            CompileSteps {
+                asm: has_asm,
+                embed: has_embed,
+                shared,
+            },
+            &rsp_path.to_string_lossy(),
+        );
         self.exec_go(
             &go_bin,
             run_go(cargs),
@@ -767,6 +874,13 @@ impl GoCompileDriver {
         ctoken: &(dyn Cancellable + Send + Sync),
         step: &str,
     ) -> anyhow::Result<()> {
+        // Kept for a failure's log (D8): "-lang was set to go1.21" is what
+        // points a refused `go` line back at the go.mod it came from.
+        let command = std::iter::once(std::ffi::OsStr::new("go"))
+            .chain(args.iter().map(OsString::as_os_str))
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
         let output = run_captured(
             go_bin,
             args,
@@ -781,9 +895,10 @@ impl GoCompileDriver {
         if !output.status.success() {
             // Both streams go to the target's log, which the failure box renders
             // the tail of — `go tool` writes diagnostics to stderr, but some
-            // failures print on stdout. Not pasted into the message.
+            // failures print on stdout. Not pasted into the message. The
+            // command line goes first.
             return Err(log
-                .failed(&output)
+                .failed_running(&command, &output)
                 .await
                 .context(format!("go {step} failed")));
         }
@@ -800,6 +915,7 @@ impl GoCompileDriver {
 
 use crate::plugingo::addr_util::import_path_to_dep_group;
 use crate::plugingo::factors::Factors;
+use crate::plugingo::pkg_analysis::GoModule;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
@@ -817,6 +933,9 @@ pub struct CompileParams<'a> {
     pub go_version: &'a str,
     /// Workspace-relative `go.mod` directory selecting the module's `GOCACHE`.
     pub go_module: &'a str,
+    /// The package's module as `go list` reported it; its `go` line sets
+    /// `-lang`. `None` for a package with no module.
+    pub module: Option<&'a GoModule>,
     /// `(import_path, lib archive addr)` — importcfg entries + `lib_*` dep groups.
     pub transitive_libs: &'a [(String, Addr)],
     /// Compile sources (`.go`) → the default (`""`) dep group.
@@ -911,6 +1030,12 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
         str_list(&p.factors.goexperiment),
     );
     config.insert("gcflags".to_string(), str_list(&p.factors.gcflags));
+    if let Some(module) = p.module {
+        config.insert(
+            "module_go_version".to_string(),
+            Value::String(module.go_version.clone().unwrap_or_default()),
+        );
+    }
     config.insert(
         "buildmode".to_string(),
         Value::String(p.factors.buildmode.as_str().to_string()),
@@ -1017,7 +1142,8 @@ mod log_tests {
         let e = step(&go, dir.path(), &mut captured(&out, &err))
             .await
             .expect_err("the step fails");
-        assert_eq!(err.text(), "a.go:1: undefined: x\n");
+        // The command line first (D8), then what it printed.
+        assert_eq!(err.text(), "$ go tool compile\na.go:1: undefined: x\n");
         assert!(
             hplugin::error::failure_log(&e).is_none(),
             "no Log artifact crosses the boundary under log_capture"
@@ -1054,7 +1180,7 @@ mod log_tests {
             .expect_err("the step fails");
         assert_eq!(
             std::fs::read_to_string(&log_path).expect("log.txt"),
-            "out\nerr\n"
+            "$ go tool compile\nout\nerr\n"
         );
         assert!(
             hplugin::error::failure_log(&e).is_some(),
@@ -1153,6 +1279,7 @@ mod driver_tests {
             factors: &factors(),
             go_version: V,
             go_module: "",
+            module: None,
             transitive_libs: &[],
             src_addrs: &["//mylib:a.go".to_string()],
             s_files: &[],
@@ -1200,6 +1327,7 @@ mod driver_tests {
             factors: &factors(),
             go_version: V,
             go_module: "",
+            module: None,
             transitive_libs: &[],
             src_addrs: &["//mylib:a.go".to_string()],
             s_files: &[],
@@ -1228,6 +1356,7 @@ mod driver_tests {
             factors: &factors(),
             go_version: gotool,
             go_module: "",
+            module: None,
             transitive_libs: &[],
             src_addrs: &["//mylib:a.go".to_string()],
             s_files: &[],
@@ -1273,6 +1402,22 @@ mod driver_tests {
     }
 
     fn spec_with_buildmode(buildmode: BuildMode) -> TargetSpec {
+        spec_with(buildmode, None)
+    }
+
+    /// A spec for a package in a module whose `go` line is `go_line` (`None`:
+    /// the `go.mod` has none).
+    fn spec_with_go_line(go_line: Option<&str>) -> TargetSpec {
+        let module = GoModule {
+            path: "example.com/mylib".to_string(),
+            version: None,
+            dir: None,
+            go_version: go_line.map(str::to_string),
+        };
+        spec_with(BuildMode::Exe, Some(&module))
+    }
+
+    fn spec_with(buildmode: BuildMode, module: Option<&GoModule>) -> TargetSpec {
         build_compile_spec(CompileParams {
             addr: Addr::new(
                 PkgBuf::from("mylib"),
@@ -1287,6 +1432,7 @@ mod driver_tests {
             },
             go_version: V,
             go_module: "",
+            module,
             transitive_libs: &[],
             src_addrs: &["//mylib:a.go".to_string()],
             s_files: &[],
@@ -1297,6 +1443,108 @@ mod driver_tests {
             embed_file_addrs: &[],
             embed_src_addrs: &[],
         })
+    }
+
+    /// D1's derivation: the language form of the module's `go` line, cmd/go's
+    /// default for a `go.mod` without one, nothing without a module, and an
+    /// error (never a silent skip) for a line that is not a Go version.
+    #[test]
+    fn lang_flag_from_module_go_version() {
+        let ok = |line: Option<&str>| lang_flag(line).expect("valid go line");
+        for (line, want) in [
+            ("1.21.3", "go1.21"),
+            ("1.21.0", "go1.21"),
+            ("1.22", "go1.22"),
+            ("1.21rc1", "go1.21"),
+            ("1.22rc1", "go1.22"),
+            ("1.18beta2", "go1.18"),
+            ("1.16", "go1.16"),
+            ("1.9", "go1.9"),
+            ("", "go1.16"),
+        ] {
+            assert_eq!(ok(Some(line)).as_deref(), Some(want), "go line {line:?}");
+        }
+        assert_eq!(ok(None), None, "no module, no -lang");
+        for garbage in [
+            "1",
+            "go1.21",
+            "1.",
+            "1.x",
+            "1.21.",
+            "1.21.3.4",
+            "1.021",
+            "01.21",
+            "0.1",
+            "1.21rc",
+            "1.21.1rc1",
+            " 1.21",
+            "1.21 ",
+            "1.21\n",
+            "1.２１",
+            "v1.21",
+        ] {
+            let err = lang_flag(Some(garbage)).expect_err(garbage);
+            assert!(
+                format!("{err:#}").contains("is not a Go version"),
+                "{garbage:?}: {err:#}"
+            );
+        }
+    }
+
+    /// `-lang` precedes the variant's gcflags, so a gcflags `-lang=` comes
+    /// later on the command line and the compiler keeps it (last value wins).
+    #[test]
+    fn lang_flag_precedes_variant_gcflags() {
+        let mut def = compile_def(false);
+        def.lang = Some("go1.21".to_string());
+        def.gcflags = vec!["-lang=go1.22".to_string(), "-N".to_string()];
+        let steps = CompileSteps {
+            asm: false,
+            embed: false,
+            shared: None,
+        };
+        let args = compile_args(&def, "-trimpath=/ws", "importcfg", steps, "gofiles.rsp");
+        let pos = |a: &str| args.iter().position(|x| x == a);
+        let lang = pos("-lang=go1.21").expect("-lang from the module");
+        let variant = pos("-lang=go1.22").expect("the variant's -lang");
+        assert!(lang < variant, "{args:?}");
+        assert!(lang > pos("-importcfg").expect("importcfg"), "{args:?}");
+
+        def.lang = None;
+        def.gcflags = vec![];
+        let args = compile_args(&def, "-trimpath=/ws", "importcfg", steps, "gofiles.rsp");
+        assert!(
+            !args.iter().any(|a| a.starts_with("-lang")),
+            "no module, no -lang: {args:?}"
+        );
+    }
+
+    /// The def keeps the language form: a patch bump of the `go` line rebuilds
+    /// nothing, a language bump rebuilds the package (D1, D6).
+    #[tokio::test]
+    async fn lang_hashes_language_form_only() {
+        let hash = |line: Option<&'static str>| async move {
+            parse_def(spec_with_go_line(line)).await.hash
+        };
+        assert_eq!(hash(Some("1.21.3")).await, hash(Some("1.21.5")).await);
+        assert_eq!(hash(Some("1.21")).await, hash(Some("1.21.0")).await);
+        assert_ne!(hash(Some("1.21")).await, hash(Some("1.22")).await);
+        assert_eq!(
+            hash(None).await,
+            hash(Some("1.16")).await,
+            "no go line is go1.16"
+        );
+        assert_ne!(
+            hash(Some("1.21")).await,
+            parse_def(spec_with_buildmode(BuildMode::Exe)).await.hash,
+            "a package with no module compiles without -lang"
+        );
+        let def = parse_def(spec_with_go_line(Some("1.21.3"))).await;
+        assert_eq!(def.def::<GoCompileDef>().lang.as_deref(), Some("go1.21"));
+        let Err(err) = parse_for_test(spec_with_go_line(Some("banana"))).await else {
+            panic!("an unparsable go line fails the parse");
+        };
+        assert!(format!("{err:#}").contains("\"banana\""), "{err:#}");
     }
 
     // A `pie` archive is compiled `-shared` and an `exe` one is not; the two are
@@ -1398,6 +1646,7 @@ mod driver_tests {
             factors: &factors(),
             go_version: V,
             go_module: "",
+            module: None,
             transitive_libs: libs,
             src_addrs: &["//mylib:a.go".to_string()],
             s_files: &[],
@@ -1482,6 +1731,7 @@ mod driver_tests {
             factors: f,
             go_version: crate::plugingo::toolchain::DEFAULT_GO_VERSION,
             go_module: "",
+            module: None,
             transitive_libs: &[],
             src_addrs: &[],
             s_files: &[],
@@ -1518,9 +1768,9 @@ mod driver_tests {
         assert_eq!(def_hash(&compile_def(false)), NON_RACE_COMPILE_HASH);
     }
 
-    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 5 (the toolchain tool's version),
-    /// for a linux/amd64 SDK.
-    const NON_RACE_COMPILE_HASH: u64 = 2427300971540332469;
+    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 6 (`-lang`), for a linux/amd64
+    /// SDK.
+    const NON_RACE_COMPILE_HASH: u64 = 7187184755371460815;
 
     fn compile_def(race: bool) -> GoCompileDef {
         GoCompileDef {
@@ -1541,6 +1791,7 @@ mod driver_tests {
             .format(),
             toolchain_probe: None,
             go_module: String::new(),
+            lang: None,
             go_variant: String::new(),
             goexperiment: vec![],
             gcflags: vec![],
@@ -1567,6 +1818,7 @@ mod driver_tests {
             toolchain: String::new(),
             toolchain_probe: None,
             go_module: String::new(),
+            lang: None,
             go_variant: String::new(),
             goexperiment: vec![],
             gcflags: vec![],
