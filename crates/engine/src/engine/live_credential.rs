@@ -216,6 +216,13 @@ impl Refresher {
         // The fake's flight key; a real refresh joins the kept resolution's.
         #[cfg_attr(not(test), expect(unused_variables, reason = "the fake's flight key"))]
         key: &str,
+        // The store the fake's flight remembers a failure against; a real
+        // flight reads its engine's.
+        #[cfg_attr(
+            not(test),
+            expect(unused_variables, reason = "the fake flight's store")
+        )]
+        store: &Arc<CredentialStore>,
         waiter: RefreshWaiter,
     ) -> Fetched {
         if let Err(cannot) = self.path() {
@@ -227,6 +234,7 @@ impl Refresher {
                 cell,
                 key,
                 addr,
+                store,
                 self.permits.clone(),
                 Arc::clone(fake),
             )
@@ -589,32 +597,48 @@ impl CellLive {
 
     /// A refresh of `addr` under `key` ended with `fetched`, the entry's
     /// stamp now `stamp` (read for a remembered failure only): remember a
-    /// failure the flight marked (I-W6), forget one on success. Every waiter
-    /// of the flight finishes with the same end, so a failure is recorded
-    /// once per waiter, each replacing the last.
+    /// failure the flight marked (I-W6), forget one on success. The flight
+    /// recorded its failure already, before it left the map
+    /// ([`remember`](Self::remember)); every waiter records it again, each
+    /// replacing the last.
     fn finish(&self, addr: &Addr, key: &str, fetched: &Fetched, stamp: Option<SystemTime>) {
-        let remembered = fetched.remembered(addr);
-        let mut st = self.state.lock();
         match fetched {
-            Fetched::Acquired(_) => st.failures.retain(|f| f.key != key),
-            Fetched::Failed { message, error, .. } if remembered => {
-                st.recorded += 1;
-                let failure = Failure {
-                    key: key.to_string(),
-                    remembered: Remembered {
-                        request: None,
-                        store: stamp,
-                    },
-                    message: message.clone(),
-                    error: error.clone(),
-                    at: st.recorded,
-                };
-                match st.failures.iter_mut().find(|f| f.key == key) {
-                    Some(f) => *f = failure,
-                    None => st.failures.push(failure),
-                }
+            Fetched::Acquired(_) => self.state.lock().failures.retain(|f| f.key != key),
+            Fetched::Failed { message, error, .. } if fetched.remembered(addr) => {
+                self.remember(key, message.clone(), error.clone(), stamp);
             }
             Fetched::Failed { .. } | Fetched::Busy | Fetched::Cannot(_) => {}
+        }
+    }
+
+    /// Remember a refresh's failure under `key` against `stamp`, the stamp
+    /// of `key`'s entry read after the failure (R-I7), replacing the one
+    /// remembered before. What a command flight a refresh started calls on
+    /// a failure it marked (I-W6), before its map entry goes: a refresh
+    /// arriving after the flight finds either the flight or this, never
+    /// neither.
+    pub(crate) fn remember(
+        &self,
+        key: &str,
+        message: String,
+        error: Option<Arc<anyhow::Error>>,
+        stamp: Option<SystemTime>,
+    ) {
+        let mut st = self.state.lock();
+        st.recorded += 1;
+        let failure = Failure {
+            key: key.to_string(),
+            remembered: Remembered {
+                request: None,
+                store: stamp,
+            },
+            message,
+            error,
+            at: st.recorded,
+        };
+        match st.failures.iter_mut().find(|f| f.key == key) {
+            Some(f) => *f = failure,
+            None => st.failures.push(failure),
         }
     }
 }
@@ -1058,9 +1082,10 @@ impl LiveCredential {
 /// R-I13). The flight owns nothing of the holder that started it, so a
 /// holder that stops waiting does not stop another's wait (R-I12).
 ///
-/// A flight that fails is out of the map before its waiters record the
-/// failure here, so a refresh arriving in between runs the source once
-/// more rather than reading the memory.
+/// A flight that fails records its failure here before it leaves the map,
+/// and a refresh's flight checks the memory before it runs the source: a
+/// refresh that misses the flight still never runs the source again while
+/// the failure is remembered.
 #[expect(
     clippy::too_many_arguments,
     reason = "who refreshes (cell, refresher, store, clock), what (key, addr, \
@@ -1204,7 +1229,7 @@ async fn fetch(
         cell.publish(a.clone());
         return Fetched::Acquired(a);
     }
-    let fetched = refresher.run(addr, cell, key, waiter).await;
+    let fetched = refresher.run(addr, cell, key, store, waiter).await;
     if let Fetched::Acquired(a) = &fetched {
         cell.publish(a.clone());
     }
