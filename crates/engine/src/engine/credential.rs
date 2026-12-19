@@ -255,13 +255,9 @@ impl Chain {
     /// the store entry and the cell the first fetch did. The visited path
     /// and the consumer belong to the walk that acquired it, not to a
     /// refresh.
-    /// `own_from` is kept as `with_key` keeps it; the refresh's
-    /// `acquire_source` descends before reading it, so its value is never
-    /// what a re-run keys under.
     pub(crate) fn keys_only(&self) -> Self {
         Self {
             keys: self.keys.clone(),
-            own_from: self.own_from,
             ..Self::default()
         }
     }
@@ -305,7 +301,7 @@ impl RefreshScrub<'_> {
     fn scrub(self, acquired: &Acquired) {
         match self {
             Self::Consumer(rs, chain) => scrub_for_consumer(rs, chain, acquired),
-            Self::LogsOnly => redact_plugin_logs(&acquired.material),
+            Self::LogsOnly => redact_plugin_logs(&acquired.key, &acquired.material),
         }
     }
 }
@@ -402,6 +398,23 @@ pub struct Acquired {
     pub(crate) kept: Option<Arc<Resolution>>,
 }
 
+#[cfg(feature = "test-support")]
+impl Acquired {
+    /// `material` from source 0 under `key`, built outside a fetch: nothing
+    /// kept, so a refresh of it has no resolution to re-run.
+    pub fn outside_fetch(material: Material, source: &str, key: String) -> Self {
+        Self {
+            material,
+            source: source.to_owned(),
+            source_index: 0,
+            acquired_at: SystemTime::UNIX_EPOCH,
+            key,
+            from_disk: false,
+            kept: None,
+        }
+    }
+}
+
 /// Why material cannot be refreshed in place, without a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CannotRefresh {
@@ -418,6 +431,9 @@ pub enum CannotRefresh {
     /// a helper presents the material; stored material presented any other
     /// way builds nothing, so its refresh walks again.
     NoKeptSandbox,
+    /// The declaration has no source at the position the first fetch
+    /// chose: a run's refresh speaks for that source only.
+    NoSource,
 }
 
 impl std::fmt::Display for CannotRefresh {
@@ -432,6 +448,7 @@ impl std::fmt::Display for CannotRefresh {
                 "this engine kept no fetch sandbox for its source's tools, and a refresh never \
                  builds one"
             }
+            Self::NoSource => "the source the host chose is no longer declared",
         })
     }
 }
@@ -449,8 +466,9 @@ pub struct RefreshCannot {
 #[derive(Debug)]
 pub(crate) enum Rerun {
     Acquired(Acquired),
-    /// The source cannot re-run from what is kept ([`RefreshCannot`]).
-    Cannot,
+    /// The source cannot re-run from what is kept ([`RefreshCannot`]), and
+    /// why.
+    Cannot(CannotRefresh),
     /// Its bound passed before the refresh had material: it detached, and the
     /// flight runs on and publishes (D-W12).
     Busy,
@@ -796,6 +814,10 @@ impl std::error::Error for CredentialLockBusy {}
 /// Which credential-store entry a source acquisition takes instead of
 /// running the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    dead_code,
+    reason = "cred/4 step 2: B's store peek decides the permit (D-W20)"
+)]
 pub(crate) enum StoreHit {
     /// Any entry still usable: a first fetch, and a cache client whose
     /// material lapsed.
@@ -810,6 +832,10 @@ pub(crate) enum StoreHit {
 }
 
 impl StoreHit {
+    #[expect(
+        dead_code,
+        reason = "cred/4 step 2: B's store peek decides the permit (D-W20)"
+    )]
     fn get(
         self,
         store: &CredentialStore,
@@ -1244,6 +1270,10 @@ impl CredentialCell {
     }
 
     /// The resolution key of the current material, usable or not.
+    #[expect(
+        dead_code,
+        reason = "cred/4 step 2: failure memory follows I-W6 (known item 4)"
+    )]
     fn current_key(&self) -> Option<String> {
         self.current.read().as_ref().map(|a| a.key.clone())
     }
@@ -1253,6 +1283,10 @@ impl CredentialCell {
     /// is as the failure left it. A consumer's first fetch takes it as its
     /// answer, typed and worded as a fetch of its own would fail, rather
     /// than running the source again. Costs no stat when none is remembered.
+    #[expect(
+        dead_code,
+        reason = "cred/4 step 2: failure memory follows I-W6 (known item 4)"
+    )]
     async fn remembered_source_failure(
         &self,
         addr: &Addr,
@@ -1293,6 +1327,12 @@ impl CredentialCell {
             .cloned()
     }
 
+    /// The current material when it is usable at `now` and came from the
+    /// source at `index`: what a refresh of that source may answer with.
+    pub(crate) fn usable_from(&self, now: SystemTime, index: usize) -> Option<Acquired> {
+        self.usable(now).filter(|a| a.source_index == index)
+    }
+
     /// Publish `acquired`, only if it expires later than what the cell holds
     /// (R-D6). No expiry counts as the latest. A publish that loses changes
     /// nothing, so a consumer starting after a refresh presents the token that
@@ -1307,15 +1347,6 @@ impl CredentialCell {
             *current = Some(acquired);
         }
         later
-    }
-
-    /// The fetch lock a chain walk holds, for a refresh: waited on for at
-    /// most `bound`, `None` past it.
-    pub(crate) async fn lock_fetch_within(
-        &self,
-        bound: std::time::Duration,
-    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        tokio::time::timeout(bound, self.fetch.lock()).await.ok()
     }
 
     /// The current material when it is usable at `now` and is what resolution
@@ -1530,29 +1561,12 @@ impl Engine {
     /// the disk tier. `parents` carries the store keys of the credentials that
     /// *led* here, so a derived credential minted under one root identity is never
     /// served to a run holding another; it is also the recursion guard.
-    pub async fn acquire_credential(
-        self: &Arc<Self>,
-        rs: &Arc<RequestState>,
-        addr: &Addr,
-        chain: &Chain,
-    ) -> anyhow::Result<Acquired> {
-        self.acquire_credential_within(rs, addr, chain, None).await
-    }
-
-    /// [`acquire_credential`](Self::acquire_credential), each wait on
-    /// another holder bounded by `lock_wait`: the cell's fetch lock and the
-    /// cross-process lock, this credential's and its sources' own
-    /// credentials'. Past it, a typed [`CredentialLockBusy`]. `None` waits
-    /// as long as it takes (a first fetch); a nested refresh passes its
-    /// bound, so a sign-in holding a credential it needs ends the refresh
-    /// as `busy`, never remembered (R-I5, R-I6).
     #[async_recursion::async_recursion]
-    async fn acquire_credential_within<'a>(
+    pub async fn acquire_credential<'a>(
         self: &'a Arc<Self>,
         rs: &'a Arc<RequestState>,
         addr: &'a Addr,
         chain: &'a Chain,
-        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Acquired> {
         // Before anything takes a lock. A credential that names itself would
         // otherwise park on its own cell forever — a one-line BUILD typo turning
@@ -1574,19 +1588,15 @@ impl Engine {
         // A nested or delegated credential, or a sign-in, reaches here without
         // a consumer's `resolve_credentials`: the same check, before any lock.
         self.check_declared_kinds(addr, &def)?;
-        self.acquire_declared(rs, addr, &def, chain, lock_wait)
-            .await
+        self.acquire_declared(rs, addr, &def, chain).await
     }
 
-    /// `lock_wait` as in
-    /// [`acquire_credential_within`](Self::acquire_credential_within).
     async fn acquire_declared(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         def: &CredentialDef,
         chain: &Chain,
-        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Acquired> {
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
@@ -1953,7 +1963,7 @@ impl Engine {
         let stored = || {
             self.credential_store()
                 .get(&res.key, SystemTime::now())
-                .inspect(|hit| redact_plugin_logs(&hit.material))
+                .inspect(|hit| redact_plugin_logs(&res.key, &hit.material))
                 .is_some()
         };
         if has_tools(source) && !stored() {
@@ -2036,7 +2046,7 @@ impl Engine {
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let got = self
-                .acquire_credential_within(rs, &cred_addr, &inner, lock_wait)
+                .acquire_credential(rs, &cred_addr, &inner)
                 .await
                 .map_err(|e| {
                     // A loop is the closing credential's failure, and its
@@ -2333,9 +2343,15 @@ impl Engine {
             .await
         {
             Ok(acquired) => Ok(Rerun::Acquired(acquired)),
-            Err(e) if hcore::hmemoizer::find::<RefreshCannot>(&e).is_some() => Ok(Rerun::Cannot),
-            Err(e) if hcore::hmemoizer::find::<CredentialLockBusy>(&e).is_some() => Ok(Rerun::Busy),
-            Err(e) => Err(e),
+            Err(e) => {
+                if let Some(cannot) = hcore::hmemoizer::find::<RefreshCannot>(&e) {
+                    Ok(Rerun::Cannot(cannot.why))
+                } else if hcore::hmemoizer::find::<CredentialLockBusy>(&e).is_some() {
+                    Ok(Rerun::Busy)
+                } else {
+                    Err(e)
+                }
+            }
         }
     }
 
@@ -3112,7 +3128,7 @@ impl Engine {
             self.sweep_credential_store_once();
             if let Some(hit) = self.credential_store().get(&res.key, SystemTime::now()) {
                 let a = from_store(hit, res);
-                cell.set_refreshed(a.clone());
+                cell.publish(a.clone());
                 return Ok(a);
             }
             match self
@@ -3120,7 +3136,7 @@ impl Engine {
                 .await
             {
                 Ok(a) => {
-                    cell.set_refreshed(a.clone());
+                    cell.publish(a.clone());
                     return Ok(a);
                 }
                 // As a fetch does, and never back to a walk: a flight its
@@ -3159,7 +3175,7 @@ impl Engine {
         let kept = cell.kept_under(&n.key).or_else(|| n.kept.clone());
         if let Some(hit) = self.credential_store().get(&n.key, SystemTime::now()) {
             let a = stored(hit, n.index, &n.key, kept);
-            cell.set_refreshed(a.clone());
+            cell.publish(a.clone());
             return Ok(a);
         }
         if let Some((id, done)) = cell.flights.join(&n.key, FlightKind::Command) {
@@ -3634,7 +3650,7 @@ impl Engine {
             // U20). No context naming either: the failure is the consumer's,
             // which its record names, and the error names the credential.
             let acquired = self
-                .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer), None)
+                .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
                 .await
                 .map_err(|e| stop_reads_as_one(rs, e))?;
             held.push((rc, acquired));
@@ -5786,6 +5802,10 @@ impl SourceContext for EngineSourceCtx<'_> {
         host_env(name)
     }
 
+    fn kinds(&self) -> &[hplugin::credential::source::MaterialKindDecl] {
+        self.engine.presenters.kinds()
+    }
+
     /// With `tools` on the declaration, `program` is looked up only in the
     /// staged tools, at the fetch: the probe asks whether every tool's def
     /// resolves and builds none of them (I8). The host's PATH (or a runner's)
@@ -6112,9 +6132,14 @@ impl CommandFlight {
 
     /// Publish to the cell, whether or not a waiter is left (D-W12).
     fn publish(&self, acquired: &Acquired) {
+        // Either way only a later expiry replaces the cell's material (R-D6).
         match self.origin {
-            Origin::Fetch => self.cell.set(acquired.clone()),
-            Origin::Refresh => self.cell.set_refreshed(acquired.clone()),
+            Origin::Fetch => {
+                self.cell.set(acquired.clone());
+            }
+            Origin::Refresh => {
+                self.cell.publish(acquired.clone());
+            }
         }
     }
 }
@@ -6399,7 +6424,7 @@ fn stored(
     key: &str,
     kept: Option<Arc<Resolution>>,
 ) -> Acquired {
-    redact_plugin_logs(&hit.material);
+    redact_plugin_logs(key, &hit.material);
     Acquired {
         material: hit.material,
         source: hit.source,
@@ -6445,6 +6470,7 @@ fn source_failed(
 /// credential's own, so a nested credential's failure is not the outer
 /// one's. A cancel, a `Busy`, a first fetch, `InputsLapsed`,
 /// `NestedNotMaterial` and `RunnerNotResolved` carry no marker.
+#[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
 pub(crate) fn remembered_failure(e: &anyhow::Error, credential: &Addr) -> bool {
     hcore::hmemoizer::find::<AcquireFailed>(e).is_some_and(|f| f.remember && f.addr == *credential)
         || hcore::hmemoizer::find::<AuthRequiredError>(e)
@@ -6708,6 +6734,7 @@ mod tests {
             acquired_at: SystemTime::UNIX_EPOCH,
             key: "k".to_string(),
             from_disk: false,
+            kept: None,
         };
         let held = |cell: &CredentialCell| {
             cell.current
@@ -6834,6 +6861,7 @@ mod tests {
         fn yields(
             &self,
             _config: &serde_json::Value,
+            _kinds: &[hplugin::credential::source::MaterialKindDecl],
         ) -> anyhow::Result<hplugin::credential::source::Yield> {
             Ok(hplugin::credential::source::Yield::Deferred)
         }

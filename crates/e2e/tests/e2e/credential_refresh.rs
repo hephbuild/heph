@@ -26,17 +26,14 @@ const CRED: &str = "//auth:c";
 /// acquire's material from the cell or the store under its own key (the
 /// source's re-run still keys what it brings as the first acquire did).
 pub(crate) fn never_acquired() -> Acquired {
-    Acquired {
-        material: hplugin::credential::Material {
+    Acquired::outside_fetch(
+        hplugin::credential::Material {
             expires_at: Some(1),
             ..Default::default()
         },
-        source: "never".to_string(),
-        source_index: 0,
-        acquired_at: UNIX_EPOCH,
-        key: "never-acquired".to_string(),
-        from_disk: false,
-    }
+        "never",
+        "never-acquired".to_string(),
+    )
 }
 
 /// The refresh a helper call makes over `held` on `engine`, bounded: a hang
@@ -261,10 +258,8 @@ target(name = "c", driver = "auth.credential",
         while lines(&counter) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let held = Acquired {
-            key: first.key.clone(),
-            ..never_acquired()
-        };
+        let mut held = never_acquired();
+        held.key = first.key.clone();
         let refreshed = refresh_held(&ws.engine, CRED, held).await?;
         let walked = walk.await??;
         assert_eq!(
@@ -322,10 +317,8 @@ target(name = "c", driver = "auth.credential",
         ws.engine.forget_credentials();
         let refresh = tokio::spawn({
             let engine = ws.engine.clone();
-            let held = Acquired {
-                key: first.key.clone(),
-                ..never_acquired()
-            };
+            let mut held = never_acquired();
+            held.key = first.key.clone();
             async move { refresh_held(&engine, CRED, held).await }
         });
         // The refresh's source has started: it is in flight.

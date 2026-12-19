@@ -1483,6 +1483,9 @@ pub enum CannotRefreshReason {
     NoSandbox,
     /// The source the host chose is no longer declared.
     NoSource,
+    /// Nothing held records how the material was acquired: no kept
+    /// resolution to re-run.
+    NotHeld,
     /// A reason this build does not know, from a newer host.
     #[default]
     #[serde(other)]

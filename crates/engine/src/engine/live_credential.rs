@@ -18,10 +18,11 @@
 
 use crate::engine::Engine;
 use crate::engine::cache_credential::LAPSE_LOCK_WAIT;
+pub use crate::engine::credential::CannotRefresh;
 use crate::engine::credential::{
     AcquireFailed, Acquired, AuthRequiredError, Chain, CommandExit, CommandFailedError,
-    CredentialCell, CredentialLockBusy, DeclarationChanged, FilesWritten, Material, RenderFailed,
-    Rerun, Resolution, RunFiles, RunRedaction, StoreHit, expires_later, redact_adopted,
+    CredentialCell, CredentialLockBusy, DeclarationChanged, FilesWritten, Material, RefreshCannot,
+    RenderFailed, Rerun, Resolution, RunFiles, RunRedaction, expires_later, redact_adopted,
 };
 use crate::engine::credential_refresh::Clock;
 use crate::engine::credential_store::CredentialStore;
@@ -34,18 +35,17 @@ use hbuiltins::plugincredential::{CredentialDef, SourceDecl};
 use hmodel::htaddr::Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// At most this many refresh source runs at once in the process, across
 /// credentials (R-I13).
 pub const REFRESH_CLI_MAX: usize = 4;
 
-/// The bound on a whole refresh through a source with credentials of its own
-/// (R-I5): each lock wait and the source are bounded too, but the nested
-/// acquire around them is not.
-pub const R_MAX: Duration = Duration::from_secs(120);
-
 /// The permits of [`REFRESH_CLI_MAX`]. Never closed.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "cred/4 step 2: permit into the flight")
+)]
 static REFRESH_CLI: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REFRESH_CLI_MAX);
 
 /// A permit of [`REFRESH_CLI_MAX`] for one refresh's source command
@@ -54,6 +54,10 @@ static REFRESH_CLI: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(R
 /// hit, not a wait on the lock (up to `LAPSE_LOCK_WAIT`), not a nested
 /// refresh resolving its declaration and its own credentials. `None` never
 /// happens: the semaphore is never closed.
+#[expect(
+    dead_code,
+    reason = "cred/4 step 2: the permit moves into the command flight"
+)]
 pub(crate) async fn refresh_cli_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
     REFRESH_CLI.acquire().await.ok()
 }
@@ -110,6 +114,10 @@ pub(crate) struct Refresher {
     /// credential a target or a cache named.
     // r5: the kept resolution's key already carries the chain keys; the
     // re-run's cell should follow it (cred/4 step 2).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "cred/4 step 2: chain keys (item 5)")
+    )]
     pub(crate) chain: Chain,
     /// Replaces the engine's re-run, after the path and the permit.
     #[cfg(test)]
@@ -125,8 +133,7 @@ enum RefreshPath {
     /// No target, no runner, no credentials of its own: the kept def, no
     /// engine call.
     Simple,
-    /// Credentials of its own: resolve and acquire them, bounded by
-    /// [`R_MAX`].
+    /// Credentials of its own: refreshed from their kept resolutions too.
     Nested,
 }
 
@@ -212,33 +219,17 @@ impl Refresher {
     /// stands in for the run only when it expires later (R-D5), and the
     /// source's command runs under a permit of [`REFRESH_CLI_MAX`]
     /// ([`refresh_cli_permit`]).
-    async fn run(&self, addr: &Addr, held: Option<u64>) -> Fetched {
-        let path = match self.path() {
-            Ok(path) => path,
-            Err(cannot) => return Fetched::Cannot(cannot),
-        };
-        let rerun = self.rerun(addr, path, held);
-        match path {
-            RefreshPath::Simple => rerun.await,
-            // Each lock wait inside is bounded (the nested credentials' too)
-            // and so is the source; the bound is on the rest: resolving the
-            // declaration, the nested credentials' own sources.
-            RefreshPath::Nested => match tokio::time::timeout(R_MAX, rerun).await {
-                Ok(fetched) => fetched,
-                Err(_) => Fetched::Failed {
-                    reason: FailReason::RefreshTimedOut,
-                    message: format!(
-                        "credential {addr}: the refresh did not finish within {}",
-                        hcore::units::format_duration(R_MAX)
-                    ),
-                    error: None,
-                },
-            },
+    async fn run(&self, addr: &Addr) -> Fetched {
+        if let Err(cannot) = self.path() {
+            return Fetched::Cannot(cannot);
         }
+        self.rerun(addr).await
     }
 
-    /// [`run`](Self::run)'s re-run of the source along `path`, unbounded.
-    async fn rerun(&self, addr: &Addr, path: RefreshPath, held: Option<u64>) -> Fetched {
+    /// [`run`](Self::run)'s re-run of the kept resolution. Every wait in it
+    /// is bounded on its own (the lock waits by `W`, the source by its
+    /// timeout), so the whole is not bounded again.
+    async fn rerun(&self, addr: &Addr) -> Fetched {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
             // The fake stands in for the command: it runs under the permit
@@ -256,9 +247,8 @@ impl Refresher {
                 error: None,
             };
         };
-        // r5: both paths re-run from the kept resolution (the lower layers'
-        // refresh mode, D-W18); `R_MAX` and the nested walk go (cred/4 step 2).
-        let (RefreshPath::Simple | RefreshPath::Nested) = path;
+        // Both paths re-run from the kept resolution (refresh mode, D-W18):
+        // a nested source's credentials are refreshed from theirs.
         let Some(kept) = &self.kept else {
             return Fetched::Cannot(CannotRefresh::NotHeld);
         };
@@ -291,10 +281,6 @@ pub enum FailReason {
     LoginRequired { command: String },
     /// The source ran past its own bound.
     TimedOut,
-    /// The whole nested refresh ran past [`R_MAX`] (R-I5). Never
-    /// remembered: what it waited on may have been another holder, not the
-    /// source, so it is retried after the floor. Reported as `timed_out`.
-    RefreshTimedOut,
     /// A failure is remembered and the entry has not changed since (R-I7):
     /// no source ran.
     StoreStampUnchanged,
@@ -323,40 +309,8 @@ impl FailReason {
     fn remembered(&self) -> bool {
         !matches!(
             self,
-            Self::Cancelled | Self::RefreshTimedOut | Self::RenderFailed | Self::WriteFailed
+            Self::Cancelled | Self::RenderFailed | Self::WriteFailed
         )
-    }
-}
-
-/// Why a credential's material cannot be refreshed mid-run at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CannotRefresh {
-    /// A target or runner-target source: re-running it would resolve a
-    /// target under the run's result lock (R-I5).
-    TargetSource,
-    /// A source with tools whose sandbox this engine did not keep: a
-    /// refresh never builds one (D29).
-    NoSandbox,
-    /// The declaration has no source at the chosen position.
-    NoSource,
-    /// No resolution was kept for the material: it was built outside a
-    /// fetch, and a refresh re-runs only what a fetch kept.
-    NotHeld,
-}
-
-impl std::fmt::Display for CannotRefresh {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::TargetSource => {
-                "its source resolves a target, which a refresh under the run's lock never does"
-            }
-            Self::NoSandbox => {
-                "this engine kept no fetch sandbox for its source's tools, and a refresh never \
-                 builds one"
-            }
-            Self::NoSource => "the source the host chose is no longer declared",
-            Self::NotHeld => "nothing held records how it was acquired",
-        })
     }
 }
 
@@ -437,9 +391,7 @@ impl Fetched {
     fn of(addr: &Addr, rerun: anyhow::Result<Rerun>) -> Self {
         match rerun {
             Ok(Rerun::Acquired(a)) => Self::Acquired(a),
-            // r5: the lower layers' typed `RefreshCannot` says why; past
-            // `path`, only a tools source with no kept sandbox is left.
-            Ok(Rerun::Cannot) => Self::Cannot(CannotRefresh::NoSandbox),
+            Ok(Rerun::Cannot(why)) => Self::Cannot(why),
             Ok(Rerun::Busy) => Self::Busy,
             Err(e) if hcore::hmemoizer::find::<CredentialLockBusy>(&e).is_some() => Self::Busy,
             Err(e) => Self::Failed {
@@ -454,6 +406,7 @@ impl Fetched {
 /// Whether `e` is `addr`'s own source failing: its outermost
 /// [`AcquireFailed`] names `addr`. Not a credential the source needed, not
 /// the declaration or the material's kind.
+#[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
 fn source_failed(addr: &Addr, e: &anyhow::Error) -> bool {
     hcore::hmemoizer::find::<AcquireFailed>(e).is_some_and(|a| a.addr == *addr)
 }
@@ -517,6 +470,7 @@ struct Failure {
     remembered: Remembered,
     message: String,
     /// The error as it was raised ([`Fetched::Failed`]'s).
+    #[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
     error: Option<Arc<anyhow::Error>>,
     /// The value of `recorded` that counts this failure.
     at: u64,
@@ -610,6 +564,7 @@ impl CellLive {
     /// failure of `addr`'s own source for `key`: what a consumer's first
     /// fetch checks before reading the entry's stamp, so a cell that
     /// remembers none costs no stat.
+    #[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
     pub(crate) fn seen_source_failure(&self, addr: &Addr, key: &str) -> Option<Seen> {
         let st = self.state.lock();
         st.failures
@@ -621,6 +576,7 @@ impl CellLive {
     /// The failure of `addr`'s own source remembered for `key`
     /// ([`remembered_in`](Self::remembered_in)): a consumer's first fetch
     /// takes it as its answer, until the entry's stamp moves (D37).
+    #[cfg_attr(not(test), expect(dead_code, reason = "cred/4 step 2: I-W6 (item 4)"))]
     pub(crate) fn source_failure(
         &self,
         addr: &Addr,
@@ -675,6 +631,10 @@ impl CellLive {
     /// source beside it (one fetch per credential in the process). Resolves
     /// when the refresh ends, whatever it came to; the walk reads the cell
     /// after.
+    #[expect(
+        dead_code,
+        reason = "cred/4 step 2: `inflight` merges into cred/1's flight map"
+    )]
     pub(crate) fn flight(
         &self,
         key: Option<&str>,
@@ -822,7 +782,15 @@ impl LiveCredential {
         let cell = engine.credential_cache.cell(&addr.format(), chain.keys());
         let source_index = acquired.source_index;
         let refresher = cell.live.refresher(
-            || Refresher::new(engine, def.clone(), source_index, chain, acquired.kept.clone()),
+            || {
+                Refresher::new(
+                    engine,
+                    def.clone(),
+                    source_index,
+                    chain,
+                    acquired.kept.clone(),
+                )
+            },
             source_index,
         );
         Self::with_parts(
@@ -1107,25 +1075,22 @@ impl LiveCredential {
                  store changes: run `heph auth login {addr}`)"
             ),
             Outcome::Failed { message, .. } => anyhow::anyhow!(message),
+            // The bound the refresh's flight wait used: the engine's `W`.
             Outcome::Busy => CredentialLockBusy {
                 addr: addr.clone(),
-                waited: LAPSE_LOCK_WAIT,
+                waited: self
+                    .refresher
+                    .engine
+                    .upgrade()
+                    .map_or(LAPSE_LOCK_WAIT, |e| e.lapse_lock_wait()),
             }
             .into(),
             // Typed, as the refusal a run's helper reports.
-            Outcome::CannotRefresh(CannotRefresh::NoSandbox) => {
-                crate::engine::credential::RefreshWithoutSandbox {
-                    addr: addr.clone(),
-                    source_label: self
-                        .refresher
-                        .def
-                        .sources
-                        .get(self.refresher.source_index)
-                        .map(SourceDecl::label)
-                        .unwrap_or_default(),
-                }
-                .into()
+            Outcome::CannotRefresh(why @ CannotRefresh::NoKeptSandbox) => RefreshCannot {
+                credential: addr.clone(),
+                why,
             }
+            .into(),
             Outcome::CannotRefresh(why) => {
                 anyhow::anyhow!("credential {addr} expired while a target used it, and {why}")
             }
@@ -1264,20 +1229,6 @@ async fn fetch(
     if let Some(a) = published() {
         return Fetched::Acquired(a);
     }
-    // A chain walk holds the cell's fetch lock while it runs a source; a
-    // refresh that arrives then waits for it and takes what it published
-    // rather than run the source beside it. Bounded like the wait for the
-    // cross-process lock under a target's lock (D33): past it the refresh
-    // is busy, which is never remembered. Released before the source runs:
-    // holders under another key share the cell, not its refresh, and must
-    // not queue behind this one.
-    let Some(fetch) = cell.lock_fetch_within(LAPSE_LOCK_WAIT).await else {
-        return Fetched::Busy;
-    };
-    if let Some(a) = published() {
-        return Fetched::Acquired(a);
-    }
-    drop(fetch);
     // A file read: on the blocking pool, not a runtime worker.
     let fresher = {
         let (store, key, now) = (Arc::clone(store), key.to_string(), clock.wall());
@@ -1291,11 +1242,14 @@ async fn fetch(
             acquired_at: hit.acquired_at,
             key: key.to_string(),
             from_disk: true,
+            // The entry is what the kept resolution writes: a later refresh
+            // re-runs that.
+            kept: refresher.kept.clone(),
         };
         cell.publish(a.clone());
         return Fetched::Acquired(a);
     }
-    let fetched = refresher.run(addr, baseline).await;
+    let fetched = refresher.run(addr).await;
     if let Fetched::Acquired(a) = &fetched {
         cell.publish(a.clone());
     }

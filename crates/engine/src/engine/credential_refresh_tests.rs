@@ -90,6 +90,7 @@ fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acqu
         acquired_at: clock.wall() - ago,
         key: key.to_string(),
         from_disk: false,
+        kept: None,
     }
 }
 
@@ -354,7 +355,6 @@ async fn each_outcome_emits_its_typed_event() {
             (FailReason::Cancelled, RefreshFailReason::Cancelled),
             (FailReason::RenderFailed, RefreshFailReason::RenderFailed),
             (FailReason::WriteFailed, RefreshFailReason::WriteFailed),
-            (FailReason::RefreshTimedOut, RefreshFailReason::TimedOut),
             (
                 FailReason::DeclarationChanged,
                 RefreshFailReason::DeclarationChanged,
@@ -378,8 +378,9 @@ async fn each_outcome_emits_its_typed_event() {
                 CannotRefresh::TargetSource,
                 CannotRefreshReason::TargetSource,
             ),
-            (CannotRefresh::NoSandbox, CannotRefreshReason::NoSandbox),
+            (CannotRefresh::NoKeptSandbox, CannotRefreshReason::NoSandbox),
             (CannotRefresh::NoSource, CannotRefreshReason::NoSource),
+            (CannotRefresh::NotHeld, CannotRefreshReason::NotHeld),
         ]
         .into_iter()
         .map(|(c, want)| {
@@ -1129,17 +1130,13 @@ async fn nothing_is_counted_or_emitted_after_teardown() {
     );
 }
 
-/// A write of the run's files that failed, and a nested refresh past
-/// `R_MAX`, are not the source's answer: neither is remembered against the
-/// entry, and the next attempt is planned at the floor, not left to the
-/// entry's stamp.
+/// A write of the run's files that failed is not the source's answer: it is
+/// not remembered against the entry, and the next attempt is planned at the
+/// floor, not left to the entry's stamp.
 #[tokio::test]
-async fn a_write_failure_or_a_nested_timeout_is_retried_after_the_floor() {
+async fn a_write_failure_is_retried_after_the_floor() {
     let mut h = harness();
-    for (i, reason) in [FailReason::WriteFailed, FailReason::RefreshTimedOut]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, reason) in [FailReason::WriteFailed].into_iter().enumerate() {
         let name = format!("c{i}");
         let live = h.live(
             &name,
@@ -1254,12 +1251,6 @@ async fn a_failure_hint_gives_each_reason_its_own_next_action() {
             FailReason::WriteFailed,
             false,
             &["(write_failed)", "Check the file system"],
-        ),
-        (
-            true,
-            FailReason::RefreshTimedOut,
-            false,
-            &["(timed_out)", "without input"],
         ),
         (true, FailReason::Other, false, &["(other)", "Read the log"]),
     ];
