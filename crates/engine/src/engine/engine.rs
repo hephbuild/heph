@@ -450,9 +450,10 @@ impl EngineFuse {
     /// `cfg.enabled == Some(true)` and the mount cannot be brought up.
     pub fn new(cfg: FuseConfig, home: &Path) -> anyhow::Result<Self> {
         let pid = std::process::id();
-        let root = home.join(format!("sandboxfuse{pid}"));
-        let lower = root.join("lower");
-        let upper = root.join("upper");
+        use hcore::sandbox_layout::{SANDBOXFUSE_LOWER, SANDBOXFUSE_PREFIX, SANDBOXFUSE_UPPER};
+        let root = home.join(format!("{SANDBOXFUSE_PREFIX}{pid}"));
+        let lower = root.join(SANDBOXFUSE_LOWER);
+        let upper = root.join(SANDBOXFUSE_UPPER);
 
         if cfg.is_off() {
             return Ok(Self {
@@ -707,7 +708,7 @@ fn sweep_stale_sandboxfuse_dirs(home: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(pid_str) = name.strip_prefix("sandboxfuse") else {
+        let Some(pid_str) = name.strip_prefix(hcore::sandbox_layout::SANDBOXFUSE_PREFIX) else {
             continue;
         };
         if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
