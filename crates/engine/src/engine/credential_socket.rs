@@ -43,13 +43,14 @@
 //!
 //! [`CredentialTeardown`]: crate::engine::credential::CredentialTeardown
 
-use crate::engine::credential::{Acquired, Chain, CredentialCell, Resolution};
+use crate::engine::credential_flight::NestedAnswers;
+use crate::engine::live_credential::LiveCredential;
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
-use hplugin::credential::{HELPER_STDIN_MAX, Material, RespondRequest};
+use hplugin::credential::{HELPER_STDIN_MAX, RespondRequest};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// The helper's first frame: which credential (by token), through which
@@ -83,25 +84,11 @@ const FAILED: u8 = b'E';
 
 /// What the socket needs from the engine. A trait so the socket can be driven
 /// in a unit test without one.
-#[async_trait::async_trait]
 pub(crate) trait HelperHost: Send + Sync + 'static {
     /// Whether the presenter reads a request body.
     fn reads_request(&self, component: &str) -> anyhow::Result<bool>;
     /// Render the answer, through the presenter registered as `component`.
     fn respond(&self, component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>>;
-    /// Re-acquire from the one source the host chose, under the chain the
-    /// presented material was acquired under, starting from `kept`: the
-    /// resolution that produced it.
-    async fn refresh(
-        &self,
-        credential: &Addr,
-        source_index: usize,
-        chain: &Chain,
-        kept: Option<Arc<Resolution>>,
-    ) -> anyhow::Result<Material>;
-    /// The material store's stamp, which a remembered failed refresh is held
-    /// against: a change (a sign-in) re-arms the refresh (D37).
-    fn store_stamp(&self) -> Option<SystemTime>;
 }
 
 /// One credential this socket answers for.
@@ -112,29 +99,13 @@ pub(crate) struct HelperEntry {
     component: String,
     /// Its slice of the declaration, which it matches requests against.
     config: serde_json::Value,
-    /// The source the host chose. A refresh uses it and no other.
-    source_index: usize,
-    cell: Arc<CredentialCell>,
-    /// The chain the material was acquired under, which a refresh keys by.
-    chain: Chain,
-    /// The resolution that produced what was presented, which a refresh
-    /// starts from.
-    kept: Option<Arc<Resolution>>,
-    /// What was presented, or last refreshed here.
-    held: parking_lot::Mutex<(Material, SystemTime)>,
-    /// One refresh at a time for this credential.
-    refresh: tokio::sync::Mutex<()>,
-    /// The last refresh's failure, replayed until the store changes (D37).
-    failed: parking_lot::Mutex<Option<Failed>>,
-}
-
-/// A failed refresh, remembered (D37): during one expiry, every helper call
-/// would otherwise re-run the source, a vendor CLI with a lapsed session.
-struct Failed {
-    /// The failure, as the helper was told it.
-    message: String,
-    /// The material store as it stood after the failure.
-    store: Option<SystemTime>,
+    /// The run's hold on the material (R-D2): what was presented, or
+    /// adopted since; a refresh re-runs the source the host chose and no
+    /// other, and its failure is remembered on the cell (D37, R-I7).
+    live: Arc<LiveCredential>,
+    /// A command flight's record of the refreshes its own command asked
+    /// for (A4); `None` for a consumer's run.
+    nested: Option<Arc<NestedAnswers>>,
 }
 
 /// What a helper presentation registers on its consumer's socket.
@@ -142,10 +113,10 @@ pub(crate) struct NewEntry {
     pub(crate) addr: Addr,
     pub(crate) component: String,
     pub(crate) config: serde_json::Value,
-    pub(crate) cell: Arc<CredentialCell>,
-    /// The chain `acquired` was acquired under.
-    pub(crate) chain: Chain,
-    pub(crate) acquired: Acquired,
+    pub(crate) live: Arc<LiveCredential>,
+    /// Set when the socket is a command flight's: each answer is recorded
+    /// on the flight, so its failure can be put down to a nested refresh.
+    pub(crate) nested: Option<Arc<NestedAnswers>>,
 }
 
 /// One consumer's helper socket. Dropping it aborts the accept task and every
@@ -207,21 +178,22 @@ impl HelperSocket {
             addr: new.addr,
             component: new.component,
             config: new.config,
-            source_index: new.acquired.source_index,
-            cell: new.cell,
-            chain: new.chain,
-            kept: new.acquired.kept,
-            held: parking_lot::Mutex::new((new.acquired.material, new.acquired.acquired_at)),
-            refresh: tokio::sync::Mutex::new(()),
-            failed: parking_lot::Mutex::new(None),
+            live: new.live,
+            nested: new.nested,
         }));
         token
     }
 }
 
 impl Drop for HelperSocket {
+    /// Closes each entry's live hold too: a helper-only run keeps no files,
+    /// so nothing else tells a refresh still in flight that the run is gone
+    /// (R-I16).
     fn drop(&mut self) {
         self.task.abort();
+        for entry in self.entries.read().iter() {
+            entry.live.close();
+        }
         drop(std::fs::remove_file(&self.path));
     }
 }
@@ -371,7 +343,14 @@ async fn answer(
     } else {
         String::new()
     };
-    let material = current_material(&entry, host).await?;
+    // A flight's command: the answer is recorded, and a wait dropped with
+    // the socket stays pending.
+    let ask = entry.nested.as_ref().map(|n| n.begin(entry.addr.clone()));
+    let material = entry.live.current().await;
+    if let Some(ask) = ask {
+        ask.answer(&material);
+    }
+    let material = material?;
     host.respond(
         &entry.component,
         &RespondRequest {
@@ -404,89 +383,6 @@ async fn read_frame(stream: &mut tokio::net::UnixStream, max: u32) -> anyhow::Re
     let mut buf = vec![0; len as usize];
     stream.read_exact(&mut buf).await?;
     Ok(buf)
-}
-
-/// The material to answer with: the cell's, when it is usable and from the
-/// source the host chose; else what this socket holds; else the last
-/// refresh's failure, while the store is unchanged; else a refresh, one at a
-/// time. Reading never waits on a fetch. The refresh holds `entry.refresh`
-/// while it waits on the command flight of this entry's credential, which
-/// waits only on the flights of the credentials *its* source needs: the
-/// waits follow the resolution DAG down, and a loop is refused before any
-/// resolution exists, so they cannot close a cycle.
-///
-/// A failed refresh is remembered (D37) only when the command flight marked
-/// it as this credential's own source failing in a flight a refresh started
-/// (I-W6, [`remembered_failure`]). A cancel (D30), a refresh that left at
-/// D33's bound (`Busy`: a sign-in that finishes writes the store anyway), a
-/// first fetch it joined, a nested credential's failure, `InputsLapsed`,
-/// `NestedNotMaterial` and `RunnerNotResolved` do not say the source fails.
-///
-/// [`remembered_failure`]: crate::engine::credential::remembered_failure
-async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow::Result<Material> {
-    let usable = || {
-        let now = SystemTime::now();
-        if let Some(a) = entry.cell.usable_from(now, entry.source_index) {
-            return Some(a.material);
-        }
-        let held = entry.held.lock();
-        held.0.usable_at(now, held.1).then(|| held.0.clone())
-    };
-    if let Some(m) = usable() {
-        return Ok(m);
-    }
-    replay_failure(entry, host)?;
-    let _one = entry.refresh.lock().await;
-    if let Some(m) = usable() {
-        return Ok(m);
-    }
-    replay_failure(entry, host)?;
-    let at = SystemTime::now();
-    match host
-        .refresh(
-            &entry.addr,
-            entry.source_index,
-            &entry.chain,
-            entry.kept.clone(),
-        )
-        .await
-    {
-        Ok(fresh) => {
-            *entry.held.lock() = (fresh.clone(), at);
-            Ok(fresh)
-        }
-        Err(e) => {
-            if crate::engine::credential::remembered_failure(&e, &entry.addr) {
-                // The stamp after the failure: the failed refresh itself may
-                // have removed the lapsed entry.
-                let store = host.store_stamp();
-                *entry.failed.lock() = Some(Failed {
-                    message: format!("{e:#}"),
-                    store,
-                });
-            }
-            Err(e)
-        }
-    }
-}
-
-/// Fail with the remembered refresh failure while the store is as it was
-/// after it; forget it once the store changed.
-fn replay_failure(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow::Result<()> {
-    let mut failed = entry.failed.lock();
-    let Some(f) = failed.as_ref() else {
-        return Ok(());
-    };
-    if f.store != host.store_stamp() {
-        *failed = None;
-        return Ok(());
-    }
-    anyhow::bail!(
-        "{} (a refresh failed here before, and is not re-run until the credential store \
-         changes: run `heph auth login {}`)",
-        f.message,
-        entry.addr
-    )
 }
 
 /// The helper's side: ask the socket and return the calling tool's stdout.

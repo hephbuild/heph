@@ -46,6 +46,7 @@ use crate::engine::credential_presenter::{
 };
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
+use crate::engine::live_credential::{LiveCredential, LiveRun};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use futures::FutureExt as _;
@@ -217,7 +218,7 @@ impl Chain {
         }
     }
 
-    fn with_key(&self, key: String) -> Self {
+    pub(crate) fn with_key(&self, key: String) -> Self {
         let mut keys = self.keys.clone();
         keys.push(key);
         Self {
@@ -227,8 +228,24 @@ impl Chain {
         }
     }
 
-    fn keys(&self) -> &[String] {
+    pub(crate) fn keys(&self) -> &[String] {
         &self.keys
+    }
+
+    /// Only the keys: what a refresh re-runs under, so it reads and writes
+    /// the store entry and the cell the first fetch did. The visited path
+    /// and the consumer belong to the walk that acquired it, not to a
+    /// refresh.
+    pub(crate) fn keys_only(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The target the chain is acquired for, when there is one.
+    pub(crate) fn consumer(&self) -> Option<&Addr> {
+        self.consumer.as_ref()
     }
 }
 
@@ -2134,6 +2151,32 @@ impl Engine {
         Ok(fresh.material)
     }
 
+    // r5: cred/4 retired `refresh_credential_source` for `live_credential`;
+    // the lower layers' tests still call it (port them in cred/4 step 2).
+
+    /// A live hold on `addr`'s material `held`, as a helper would have it
+    /// (no run): what tests drive the refresh path through. Resolves the
+    /// declaration now; `held` names the chosen source and the key.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn live_credential(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        held: Acquired,
+    ) -> anyhow::Result<Arc<crate::engine::live_credential::LiveCredential>> {
+        let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
+        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        Ok(crate::engine::live_credential::LiveCredential::new(
+            self,
+            addr,
+            &def,
+            held,
+            &Chain::root(),
+            crate::engine::credential_refresh::Clock::new(self.wall_clock.clone()),
+            crate::engine::live_credential::LiveRun::detached(),
+        ))
+    }
+
     /// Re-run the source a cache credential's first fetch chose, for a cache
     /// client whose material lapsed mid-operation (D11, D29, D33).
     ///
@@ -3288,6 +3331,8 @@ impl Engine {
                 owner: HelperOwner::Flight(Arc::clone(&flight.answers)),
                 teardown: &mut presented,
                 chain: &n.under,
+                def: &n.def,
+                log: None,
                 rewritable: false,
             };
             source_mounts.push(
@@ -3521,13 +3566,15 @@ impl Engine {
     ///
     /// Returns the mounts the driver applies, plus a teardown that deletes the
     /// presented files. Acquires nothing: whatever builds happened before the
-    /// run took its pools.
+    /// run took its pools. `log` is the run's live log, which refreshed
+    /// material is scrubbed from (`None` without log capture, R-E6).
     pub(crate) async fn present_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         consumer: &Addr,
         sandbox_dir: &Path,
         credentials: &HeldCredentials,
+        log: Option<&Arc<crate::engine::run_log::RunLog>>,
     ) -> anyhow::Result<(Vec<CredentialMount>, CredentialTeardown)> {
         if credentials.held.is_empty() {
             return Ok((Vec::new(), CredentialTeardown::none()));
@@ -3557,6 +3604,8 @@ impl Engine {
                 owner: HelperOwner::Consumer(Arc::clone(rs)),
                 teardown: &mut teardown,
                 chain: &chain,
+                def: &rc.def,
+                log,
                 rewritable: true,
             };
             match self.present_material(&rc.addr, present, acquired, &dir, &values, slot) {
@@ -3603,6 +3652,7 @@ impl Engine {
                 merge_dir: finished.merge_dir,
             })
             .map(Arc::new);
+            teardown.attach_files();
         }
         Ok((finished.mounts, teardown))
     }
@@ -3656,14 +3706,36 @@ impl Engine {
         });
         let helper = match (&present.helper, responder) {
             (Some(_), Some(call)) => {
-                let socket = slot.teardown.helper_socket(self, slot.owner)?;
+                // A consumer's run scrubs refreshed material from its log; a
+                // command flight's own command holds no request (I-W1), and
+                // its refreshes are recorded on the flight instead (A4).
+                let (run, nested) = match &slot.owner {
+                    HelperOwner::Consumer(rs) => (
+                        LiveRun::new(rs, slot.chain.consumer(), slot.log, None),
+                        None,
+                    ),
+                    HelperOwner::Flight(answers) => {
+                        (LiveRun::detached(), Some(Arc::clone(answers)))
+                    }
+                };
+                let live = slot.teardown.live_credential(addr, || {
+                    LiveCredential::new(
+                        self,
+                        addr,
+                        slot.def,
+                        acquired.clone(),
+                        slot.chain,
+                        crate::engine::credential_refresh::Clock::new(self.wall_clock.clone()),
+                        run,
+                    )
+                });
+                let socket = slot.teardown.helper_socket(self)?;
                 let token = socket.add(crate::engine::credential_socket::NewEntry {
                     addr: addr.clone(),
                     component: call.component.to_string(),
                     config: call.config.clone(),
-                    cell: self.credential_cache.cell(&credential, slot.chain.keys()),
-                    chain: slot.chain.clone(),
-                    acquired: acquired.clone(),
+                    live,
+                    nested,
                 });
                 Some(HelperCall {
                     command: helper_command()?,
@@ -3997,6 +4069,13 @@ pub(crate) struct HelperSlot<'a> {
     pub(crate) teardown: &'a mut CredentialTeardown,
     /// The chain the material was acquired under, which names its cache cell.
     pub(crate) chain: &'a Chain,
+    /// The declaration the material was acquired from: a refresh re-runs
+    /// the chosen source as it declared it (R-I5).
+    pub(crate) def: &'a CredentialDef,
+    /// The consumer's live log, which refreshed material is scrubbed from
+    /// (`None` without log capture, or for a credential command, whose
+    /// output is material).
+    pub(crate) log: Option<&'a Arc<crate::engine::run_log::RunLog>>,
     /// Whether the presentation is a target's run, whose files are
     /// rewritten before expiry when they qualify (R-I2). A credential
     /// command's presentation lives only as long as the command: it keeps
@@ -4021,7 +4100,6 @@ pub(crate) enum HelperOwner {
 /// engine alive (§10 A2).
 struct EngineHelperHost {
     engine: std::sync::Weak<Engine>,
-    owner: HelperOwner,
 }
 
 impl EngineHelperHost {
@@ -4032,7 +4110,6 @@ impl EngineHelperHost {
     }
 }
 
-#[async_trait::async_trait]
 impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
     fn reads_request(&self, component: &str) -> anyhow::Result<bool> {
         Ok(self
@@ -4048,89 +4125,6 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
         req: &hplugin::credential::RespondRequest,
     ) -> anyhow::Result<Vec<u8>> {
         self.engine()?.presenter(component)?.respond(req)
-    }
-
-    async fn refresh(
-        &self,
-        credential: &Addr,
-        source_index: usize,
-        chain: &Chain,
-        kept: Option<Arc<Resolution>>,
-    ) -> anyhow::Result<Material> {
-        let engine = self.engine()?;
-        // Refresh mode needs no request: a consumer's cancel ends the wait,
-        // and a flight's socket ends it by dropping it.
-        match &self.owner {
-            // The consumer's command reads what this returns: scrubbed from
-            // its failure, nested credentials refreshed with it included,
-            // as the first fetch scrubbed them (U20).
-            HelperOwner::Consumer(rs) => {
-                engine
-                    .refresh_held(
-                        credential,
-                        source_index,
-                        chain,
-                        kept,
-                        rs.ctoken(),
-                        RefreshScrub::Consumer(rs, chain),
-                    )
-                    .await
-            }
-            HelperOwner::Flight(answers) => {
-                let ask = answers.begin(credential.clone());
-                let never = hcore::hasync::StdCancellationToken::new();
-                let got = engine
-                    .refresh_held(
-                        credential,
-                        source_index,
-                        chain,
-                        kept,
-                        &never,
-                        RefreshScrub::LogsOnly,
-                    )
-                    .await;
-                ask.answer(&got);
-                got
-            }
-        }
-    }
-
-    fn store_stamp(&self) -> Option<SystemTime> {
-        let engine = self.engine.upgrade()?;
-        crate::engine::credential_store::store_stamp(&engine.home)
-    }
-}
-
-impl Engine {
-    /// Refresh material a helper presented, from the resolution that
-    /// produced it (`kept`), or the cell's current one from the same source.
-    async fn refresh_held(
-        self: &Arc<Self>,
-        credential: &Addr,
-        source_index: usize,
-        chain: &Chain,
-        kept: Option<Arc<Resolution>>,
-        token: &hcore::hasync::StdCancellationToken,
-        scrub: RefreshScrub<'_>,
-    ) -> anyhow::Result<Material> {
-        let cell = self
-            .credential_cache
-            .cell(&credential.format(), chain.keys());
-        let Some(res) = kept
-            .filter(|r| r.index == source_index)
-            .or_else(|| cell.kept_from(source_index))
-        else {
-            return Err(RefreshCannot {
-                credential: credential.clone(),
-                why: CannotRefresh::NotHeld,
-            }
-            .into());
-        };
-        let fresh = self
-            .refresh_from(credential, &cell, &res, token, scrub, self.refresh_bound())
-            .await?;
-        scrub.scrub(&fresh);
-        Ok(fresh.material)
     }
 }
 
@@ -4159,6 +4153,10 @@ pub struct CredentialTeardown {
     dirs: Vec<PathBuf>,
     socket: Option<crate::engine::credential_socket::HelperSocket>,
     files: Option<Arc<RunFiles>>,
+    /// The run's live holds, one per credential (R-D2), built on first use:
+    /// empty, and so unallocated, for a run that needs none (R-I14).
+    /// Closed at teardown, after the socket.
+    live: Vec<Arc<LiveCredential>>,
 }
 
 impl CredentialTeardown {
@@ -4168,6 +4166,7 @@ impl CredentialTeardown {
             dirs: Vec::new(),
             socket: None,
             files: None,
+            live: Vec::new(),
         }
     }
 
@@ -4176,6 +4175,38 @@ impl CredentialTeardown {
             dirs: vec![dir],
             socket: None,
             files: None,
+            live: Vec::new(),
+        }
+    }
+
+    /// The run's live hold on `addr`, built from `make` on first use: the
+    /// socket and the run's timer share one per credential.
+    fn live_credential(
+        &mut self,
+        addr: &Addr,
+        make: impl FnOnce() -> Arc<LiveCredential>,
+    ) -> Arc<LiveCredential> {
+        if let Some(live) = self.live.iter().find(|l| l.addr() == addr) {
+            return Arc::clone(live);
+        }
+        let live = make();
+        self.live.push(Arc::clone(&live));
+        live
+    }
+
+    /// Hand each live hold whose credential kept rewritable files its index
+    /// in them, once the run's files are kept.
+    fn attach_files(&self) {
+        let Some(files) = &self.files else {
+            return;
+        };
+        if self.live.is_empty() {
+            return;
+        }
+        for (index, credential) in files.rewritable() {
+            if let Some(live) = self.live.iter().find(|l| l.addr().format() == credential) {
+                live.attach_files(Arc::clone(files), index);
+            }
         }
     }
 
@@ -4196,12 +4227,10 @@ impl CredentialTeardown {
     fn helper_socket(
         &mut self,
         engine: &Arc<Engine>,
-        owner: HelperOwner,
     ) -> anyhow::Result<&crate::engine::credential_socket::HelperSocket> {
         if self.socket.is_none() {
             let host = Arc::new(EngineHelperHost {
                 engine: Arc::downgrade(engine),
-                owner,
             });
             self.socket = Some(crate::engine::credential_socket::HelperSocket::bind(
                 Path::new(hexecrunner::session::SOCKET_ROOT),
@@ -4237,6 +4266,11 @@ impl Drop for CredentialTeardown {
     fn drop(&mut self) {
         // The socket first: no request is answered once teardown begins.
         drop(self.socket.take());
+        // Then the live holds: a refresh still in flight holds and scrubs
+        // plugin logs only (R-I16).
+        for live in &self.live {
+            live.close();
+        }
         // Then the files' mutex, held until the directories are gone: a
         // rewrite holding it finishes first, and one that comes after sees
         // `closed` and writes nothing (R-I4). The rewrite never creates a

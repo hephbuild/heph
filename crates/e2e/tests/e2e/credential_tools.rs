@@ -161,23 +161,16 @@ async fn run_on(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Resul
 }
 
 /// Re-run `//auth:t`'s first source as a helper callback's host side does
-/// once the material lapsed. The in-process material is dropped first, as a
-/// real lapse has it: a refresh answers with the cell's material while that
-/// is still usable from the same source, and runs nothing.
+/// once the material lapsed: over held material under a key no cell or
+/// store entry has, so the refresh answers with nothing it already holds and
+/// runs the source.
 async fn refresh(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
-    engine.forget_credentials();
-    let addr = heph::htaddr::parse_addr("//auth:t")?;
-    let m = tokio::time::timeout(
-        BOUND,
-        engine.refresh_credential_source(
-            &engine.new_state(),
-            &addr,
-            0,
-            &heph::engine::credential::Chain::root(),
-        ),
+    let m = crate::credential_refresh::refresh_held(
+        engine,
+        "//auth:t",
+        crate::credential_refresh::never_acquired(),
     )
-    .await
-    .context("the refresh hung")??;
+    .await?;
     m.fields.get("t").cloned().context("no `t` field")
 }
 

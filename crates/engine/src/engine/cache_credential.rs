@@ -1564,10 +1564,12 @@ impl Engine {
     /// built outside a fetch) leaves a lapse to skip the operation.
     fn refresher(self: &Arc<Self>, acquired: &Acquired) -> Option<Refresher> {
         let kept = acquired.kept.clone()?;
+        // A cache credential is acquired under the root chain (above).
         Some(Refresher::new(
             self,
             kept.def().clone(),
             kept.index(),
+            &Chain::root(),
             Some(kept),
         ))
     }
