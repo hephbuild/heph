@@ -961,10 +961,6 @@ impl Engine {
             .resolve_scratch(rs, addr, &target.inputs)
             .await
             .stage(Boundary::ResolveScratch, addr)?;
-        let (scratch, _scratch_guards) = self
-            .acquire_scratch(rs, addr, &resolved_scratch, false)
-            .await
-            .stage(Boundary::AcquireScratch, addr)?;
         let credentials = self
             .resolve_credentials(rs, addr, &target.inputs)
             .await
@@ -973,10 +969,18 @@ impl Engine {
         // inside it by `run_in_sandbox`. An invocation takes no admission (no
         // cpu, no `sandbox` slot), so there is no queue for the material to
         // lapse in.
+        //
+        // Before the scratch slots, as a build's are: a credential's producer
+        // may need the very slot this invocation declares, and acquiring it
+        // while holding the slot would wait on itself.
         let credentials = self
             .acquire_credentials(rs, addr, credentials)
             .await
             .stage(Boundary::Credentials, addr)?;
+        let (scratch, _scratch_guards) = self
+            .acquire_scratch(rs, addr, &resolved_scratch, false)
+            .await
+            .stage(Boundary::AcquireScratch, addr)?;
 
         // The invocation's own sandbox, created exclusively (under its ID's
         // name when the client gave one); then any sibling a crashed heph

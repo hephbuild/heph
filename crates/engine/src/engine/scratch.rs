@@ -439,12 +439,15 @@ impl Engine {
     ///
     /// # Where this sits in `execute`
     ///
-    /// **After dependency resolution and before the worker permit.** Both halves
-    /// matter, and both mirror rules `execute` already follows:
+    /// **After dependency resolution and credential acquisition, and before
+    /// the worker permit.** Each part matters, and each mirrors a rule
+    /// `execute` already follows:
     ///
     /// * After deps, because holding a slot across dep resolution has the same
     ///   shape as the diamond deadlock the worker permit is already ordered to
     ///   avoid — a dep needing the same slot could never get it.
+    /// * After credentials, for the same reason: a credential's producer is a
+    ///   build of its own, and it may declare the same slot.
     /// * Before the permit, like the approval gate, so a target queued on a
     ///   contended slot holds no worker. Since the lock is always taken first, no
     ///   permit holder is ever blocked on a slot, so a slot holder always
