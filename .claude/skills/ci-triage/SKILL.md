@@ -70,7 +70,7 @@ which reads as a pass.
    - `Diff in <file>` in Lint: rustfmt. The branch was pushed without a passing `lint`.
    - `Test darwin/arm64` or `Test linux/arm64` red: open the job's step summary first. Those legs run the tests and then the Go smoke tests, and the summary table says which failed. Lint is its own check per platform (`Lint <os>/<arch>`).
    - `TIMEOUT` in a nextest summary: a test hit the ci profile's kill (5 × 120s, `.config/nextest.toml`). That is a hang, not a slow runner; a rerun hides it.
-   - `Go E2E count` red with every `Go E2E k/3` shard green: the shards between them ran fewer (or more) tests than the archive lists. A partition or a summary-format problem, not a flake.
+   - `Go E2E count` red with every `Go E2E k/3` shard green: the shards between them ran fewer (or more) tests than the archive lists. A problem with the shards' filters (`matrix.include` in `go_e2e`) or with nextest's summary format, not a flake.
    - Lint red in CI but green locally after a `devenv.nix` edit: the local shell's `lint` is stale. Start a new `devenv shell`.
    - `libunwind: malformed DW_CFA_def_cfa_register DWARF unwind, reg too big` and a test binary dying with SIGSEGV on `Test darwin/arm64`, the same binary on every rerun: a binary linked by the old ld64, which truncates unwind offsets past 16 MiB of `__eh_frame`. `tests/root/darwin_linker.rs` should be red too. See the linker note in `.cargo/config.toml`. A rerun never fixes it.
    - An unrelated test breaking after a dependency was added: check `git diff master -- Cargo.lock | grep -c '^-version'`. A re-resolved lockfile moves existing pins.

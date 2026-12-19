@@ -123,13 +123,13 @@ async fn lint_exclusion_paths_are_relative_to_the_config() -> anyhow::Result<()>
 
     let analyze = ws.run("//lib:_lint-analyze@v=host").await?;
     let report = lint_report(&analyze);
-    // The report is keyed by analyzer name.
+    // Report v2 is keyed by golangci linter name.
     assert!(
-        !report.contains("\"printf\""),
+        !report.contains("\"govet\""),
         "the config-relative rule excludes govet's finding: {report}"
     );
     assert!(
-        report.contains("\"SA5009\""),
+        report.contains("\"staticcheck\"") && report.contains("SA5009: "),
         "the rule is scoped to govet, so staticcheck's finding stays: {report}"
     );
     Ok(())
@@ -167,8 +167,13 @@ async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
         panic!("the gate fails on the report's finding");
     };
     let msg = format!("{err:#}");
-    // govet's printf and staticcheck's SA5009, as golangci's `standard` reports.
-    assert!(msg.contains("lint found 2 issue(s)"), "{msg}");
+    // govet's printf and staticcheck's SA5009 share a line, and golangci's
+    // `uniq-by-line` keeps the first issue of a line: govet's, as golangci reports.
+    assert!(msg.contains("lint found 1 issue(s)"), "{msg}");
+    assert!(
+        msg.contains("lib/lib.go:6:29: printf: ") && msg.contains("(govet)"),
+        "{msg}"
+    );
 
     ws.write_file(
         "lib/lib.go",
@@ -180,6 +185,516 @@ async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
     ws.run("//lib:lint-check")
         .await
         .expect("a clean report passes the gate");
+    Ok(())
+}
+
+/// The bug report's reproducer (spec T10): a struct field holding a credential
+/// path and a `fmt.Println`, which golangci-lint reports under `default: all`.
+const T10_MAIN: &str = "package main\n\nimport \"fmt\"\n\ntype dialer struct {\n\
+     \tTokenPath string\n}\n\nfunc main() {\n\td := dialer{\n\
+     \t\tTokenPath: \"/var/run/secrets/token\", // gosec G101\n\t}\n\n\
+     \tfmt.Println(d.TokenPath) // forbidigo\n}\n";
+
+/// T10: under `default: all`, `lint-check` fails with gosec's G101 and
+/// forbidigo, as `golangci-lint run` does on the same module.
+#[tokio::test]
+async fn lint_default_all_reports_gosec_and_forbidigo() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file("cmd/main.go", T10_MAIN);
+    // `all`, minus the linters heph-govet cannot run yet. Each fails the
+    // analyze outright rather than changing the findings:
+    // - contextcheck is refused until its findings are known to match
+    //   golangci's, which analyzes every loaded package at once (O18);
+    // - depguard (its default `$gostd` rule) and gocritic (its embedded
+    //   ruleguard rules type-check against `fmt`) read GOROOT, which the
+    //   sandbox does not give a `-trimpath` heph-govet (layer 3, D15);
+    // - gomodguard and gomodguard_v2 read `go.mod`, which is not staged, and
+    //   gomoddirectives runs `go list -m` (layer 3, D15).
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n\
+         \x20   - depguard\n    - gocritic\n    - gomodguard\n    - gomodguard_v2\n\
+         \x20   - gomoddirectives\n",
+    );
+
+    let Err(err) = ws.run("//cmd:lint-check").await else {
+        panic!("the gate fails on gosec's and forbidigo's findings");
+    };
+    let msg = format!("{err:#}");
+    // What `golangci-lint run` reports on the reproducer, in heph's sort order.
+    let expected = "lint found 3 issue(s):\n\
+         cmd/main.go:1:1: package-comments: should have a package comment (revive)\n\
+         cmd/main.go:10:7: G101: Potential hardcoded credentials (gosec)\n\
+         cmd/main.go:14:2: use of `fmt.Println` forbidden by pattern \
+         `^(fmt\\.Print(|f|ln)|print|println)$` (forbidigo)";
+    assert!(msg.ends_with(expected), "{msg}");
+    Ok(())
+}
+
+/// `pkg`'s `lint-check` error message, or `None` when the gate passes.
+async fn gate_message(ws: &htestkit::Workspace, pkg: &str) -> Option<String> {
+    ws.run(&format!("//{pkg}:lint-check"))
+        .await
+        .err()
+        .map(|err| format!("{err:#}"))
+}
+
+/// A `.golangci.yml` enabling exactly `linters`, with `run.tests` set.
+fn only_linters(linters: &str, tests: bool) -> String {
+    format!(
+        "version: \"2\"\nrun:\n  tests: {tests}\nlinters:\n  default: none\n  enable: [{linters}]\n"
+    )
+}
+
+/// A3: an unexported helper used only from a `_test.go` file is not `unused`,
+/// because golangci-lint lints the package's test variant in place of its
+/// plain one. With `run.tests: false` only the plain variant is linted, as
+/// heph linted every package before A3, and the helper is `unused`.
+#[tokio::test]
+async fn lint_helper_used_only_by_tests_is_not_unused() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/helper.go",
+        "package lib\n\nfunc helper() int { return 1 }\n",
+    );
+    ws.write_file(
+        "lib/lib_test.go",
+        "package lib\n\nimport \"testing\"\n\nfunc TestHelper(t *testing.T) {\n\
+         \tif helper() != 1 {\n\t\tt.Fatal(\"helper\")\n\t}\n}\n",
+    );
+
+    ws.write_file(".golangci.yml", &only_linters("unused", true));
+    let msg = gate_message(&ws, "lib").await;
+    assert_eq!(msg, None, "the test variant uses the helper");
+
+    ws.write_file(".golangci.yml", &only_linters("unused", false));
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with("lint found 1 issue(s):\nlib/helper.go:3:6: func helper is unused (unused)"),
+        "without tests only the plain variant is linted: {msg}"
+    );
+    Ok(())
+}
+
+/// A3: a `//nolint` directive in a `_test.go` file is seen by the test
+/// variant that lints that file, so nolintlint finds it used; one that
+/// suppresses nothing is still reported.
+#[tokio::test]
+async fn lint_nolint_directive_in_a_test_file_is_used() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/fail.go",
+        "package lib\n\nfunc fail() error { return nil }\n",
+    );
+    let test_file = |directive: &str| {
+        format!(
+            "package lib\n\nimport \"testing\"\n\nfunc TestFail(t *testing.T) {{\n\
+             \tfail(){directive}\n\t_ = t\n}}\n"
+        )
+    };
+    ws.write_file(".golangci.yml", &only_linters("errcheck, nolintlint", true));
+
+    // No directive: the test file is linted, so errcheck reports the call.
+    ws.write_file("lib/lib_test.go", &test_file(""));
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.contains("lib/lib_test.go:6:6: Error return value is not checked (errcheck)"),
+        "{msg}"
+    );
+
+    // The directive suppresses it, and nolintlint finds it used.
+    ws.write_file(
+        "lib/lib_test.go",
+        &test_file(" //nolint:errcheck // the test ignores it"),
+    );
+    let msg = gate_message(&ws, "lib").await;
+    assert_eq!(msg, None, "the directive is used in the test variant");
+
+    // A directive on a line errcheck has nothing to say about is unused.
+    ws.write_file(
+        "lib/lib_test.go",
+        &test_file("\n\t_ = 1 //nolint:errcheck // nothing to suppress"),
+    );
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.contains("directive `//nolint:errcheck // nothing to suppress` is unused for linter \"errcheck\" (nolintlint)"),
+        "{msg}"
+    );
+    Ok(())
+}
+
+/// A3: an external test package (`package lib_test`) is linted as its own
+/// package, and its findings fail the gate; `run.tests: false` drops it.
+#[tokio::test]
+async fn lint_reports_an_external_test_package() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("xtest")?)?;
+    // `printf`: a `%d` verb fed a string.
+    ws.write_file(
+        "lib/lib_ext_test.go",
+        "package lib_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/xtest/lib\"\n)\n\n\
+         func TestDouble(t *testing.T) {\n\tt.Logf(\"%d\", \"two\")\n\t_ = lib.Double(2)\n}\n",
+    );
+
+    ws.write_file(".golangci.yml", &only_linters("govet", true));
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.contains("lint found 1 issue(s):\nlib/lib_ext_test.go:10:10: printf: ")
+            && msg.ends_with("(govet)"),
+        "{msg}"
+    );
+
+    ws.write_file(".golangci.yml", &only_linters("govet", false));
+    assert_eq!(gate_message(&ws, "lib").await, None);
+    Ok(())
+}
+
+/// An external test package type-checks against the package's test variant
+/// (`lib [lib.test]`), as `go vet` and golangci-lint do: it sees what an
+/// `export_test.go` exports. It also imports a package that imports `lib`,
+/// whose facts and types come from its plain unit.
+#[tokio::test]
+async fn lint_external_test_package_sees_export_test() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("xtest")?)?;
+    ws.write_file(
+        "lib/triple.go",
+        "package lib\n\nfunc triple(n int) int { return n * 3 }\n",
+    );
+    ws.write_file(
+        "lib/export_test.go",
+        "package lib\n\n// Triple is triple, for the external tests.\nvar Triple = triple\n",
+    );
+    ws.write_file(
+        "libtest/libtest.go",
+        "// Package libtest helps lib's tests.\npackage libtest\n\n\
+         import \"example.com/xtest/lib\"\n\n// Six is six.\nfunc Six() int { return lib.Double(3) }\n",
+    );
+    // `printf`: a `%d` verb fed a string, so the unit is seen to analyze.
+    ws.write_file(
+        "lib/lib_ext_test.go",
+        "package lib_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/xtest/lib\"\n\
+         \t\"example.com/xtest/libtest\"\n)\n\n\
+         func TestTriple(t *testing.T) {\n\tt.Logf(\"%d\", \"two\")\n\
+         \tif lib.Triple(2) != libtest.Six() {\n\t\tt.Fatal(\"Triple(2) != 6\")\n\t}\n}\n",
+    );
+    ws.write_file(".golangci.yml", &only_linters("govet", true));
+
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.contains("lint found 1 issue(s):\nlib/lib_ext_test.go:11:10: printf: ")
+            && msg.ends_with("(govet)"),
+        "{msg}"
+    );
+    Ok(())
+}
+
+/// A10: a config naming no linters runs golangci-lint's `standard` set, so
+/// errcheck, ineffassign and unused report beside govet and staticcheck.
+#[tokio::test]
+async fn lint_empty_config_runs_standard() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/std.go",
+        "package lib\n\nimport \"os\"\n\nfunc helper() {}\n\n// Remove removes p.\n\
+         func Remove(p string) int {\n\tos.Remove(p)\n\tn := 1\n\tn = 2\n\treturn n\n}\n",
+    );
+    ws.write_file(".golangci.yml", "version: \"2\"\n");
+
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    for want in [
+        "lib/std.go:5:6: func helper is unused (unused)",
+        "lib/std.go:9:11: Error return value of `os.Remove` is not checked (errcheck)",
+        "lib/std.go:10:2: ineffectual assignment to n (ineffassign)",
+    ] {
+        assert!(msg.contains(want), "missing {want:?}: {msg}");
+    }
+    Ok(())
+}
+
+/// D13: the gate applies golangci-lint's issue caps to its message only, after
+/// a deterministic sort, and says how many each cap hid. Pass/fail and the
+/// issue count never depend on them.
+#[tokio::test]
+async fn lint_gate_caps_shorten_the_message_only() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    // Five errcheck findings with the same text.
+    ws.write_file(
+        "lib/rm.go",
+        "package lib\n\nimport \"os\"\n\n// Remove removes p.\nfunc Remove(p string) {\n\
+         \tos.Remove(p)\n\tos.Remove(p)\n\tos.Remove(p)\n\tos.Remove(p)\n\tos.Remove(p)\n}\n",
+    );
+    let line = |n: u32| {
+        format!("\nlib/rm.go:{n}:11: Error return value of `os.Remove` is not checked (errcheck)")
+    };
+    let config = |issues: &str| format!("{}issues:\n{issues}", only_linters("errcheck", true));
+
+    // golangci's defaults: max-same-issues 3, max-issues-per-linter 50.
+    ws.write_file(".golangci.yml", &only_linters("errcheck", true));
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with(&format!(
+            "lint found 5 issue(s):{}{}{}\n2 more hidden by max-same-issues: 3",
+            line(7),
+            line(8),
+            line(9)
+        )),
+        "{msg}"
+    );
+
+    ws.write_file(
+        ".golangci.yml",
+        &config("  max-same-issues: 0\n  max-issues-per-linter: 2\n"),
+    );
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with(&format!(
+            "lint found 5 issue(s):{}{}\n3 more hidden by max-issues-per-linter: 2",
+            line(7),
+            line(8)
+        )),
+        "{msg}"
+    );
+
+    // No caps: every finding is shown, and the gate fails as it did capped.
+    ws.write_file(
+        ".golangci.yml",
+        &config("  max-same-issues: 0\n  max-issues-per-linter: 0\n"),
+    );
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    let all: String = (7..=11).map(line).collect();
+    assert!(
+        msg.ends_with(&format!("lint found 5 issue(s):{all}")),
+        "{msg}"
+    );
+    Ok(())
+}
+
+/// A test that usetesting reports (`t.Chdir`, on by default) once the module's
+/// Go version is 1.24 or later, or whatever it is when
+/// `USETESTING_SKIP_GO_VERSION_CHECK` is set.
+const A13_TEST: &str = "package lib\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n\
+     func TestDir(t *testing.T) {\n\t_ = os.Chdir(\".\")\n\t_ = t\n}\n";
+
+/// `with_dep` linting with usetesting, plus a printf finding, under `go`.
+fn a13_workspace(go: &str, runner: Option<&str>) -> anyhow::Result<htestkit::Workspace> {
+    let dir = common::fixture("with_dep")?;
+    let ws = match runner {
+        Some(r) => common::make_workspace_tree_govet_under_runner(dir, r)?,
+        None => common::make_workspace_tree_govet(dir)?,
+    };
+    ws.write_file(
+        "go.mod",
+        &format!("module example.com/with_dep\n\ngo {go}\n"),
+    );
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"fmt\"\n\nfunc Greet(name string) string {\n\
+         \treturn fmt.Sprintf(\"hello, %d\", name)\n}\n",
+    );
+    ws.write_file("lib/lib_test.go", A13_TEST);
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: standard\n  enable: [usetesting]\n",
+    );
+    Ok(ws)
+}
+
+/// The test variant's report and the gate's message.
+async fn a13_findings(ws: &htestkit::Workspace) -> anyhow::Result<(String, Option<String>)> {
+    let report = lint_report(&*ws.run("//lib:_lint-analyze-test@v=host").await?);
+    Ok((report, gate_message(ws, "lib").await))
+}
+
+/// A13: heph-govet runs in an environment it resets, so a runner's `PATH`
+/// (a `go` on it) and golangci-lint's environment knobs change no finding.
+/// [`lint_usetesting_reports_at_go_1_24`] shows the knob would: usetesting's
+/// `t.Chdir` check, which `USETESTING_SKIP_GO_VERSION_CHECK` turns on below
+/// Go 1.24.
+#[tokio::test]
+async fn lint_runner_environment_changes_no_finding() -> anyhow::Result<()> {
+    require_go!();
+    let go_dir = which::which("go")?
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let runner_json = serde_json::json!({
+        "version": 1,
+        "fingerprint": "a13",
+        "runner": "wrap",
+        "config": {"env": {
+            "PATH": format!("{go_dir}:/usr/bin:/bin"),
+            "GOLANGCI_LINT_CACHE": "/nonexistent",
+            "GL_DEBUG": "env,linters_output",
+            "USETESTING_SKIP_GO_VERSION_CHECK": "1",
+            "EXPTOSTD_SKIP_GO_VERSION_CHECK": "1",
+            "GOFUMPT_SPLIT_LONG_LINES": "on",
+        }},
+    });
+
+    let host = a13_workspace("1.21", None)?;
+    let (host_report, host_msg) = a13_findings(&host).await?;
+    assert!(host_report.contains("printf"), "{host_report}");
+    assert!(!host_report.contains("usetesting"), "{host_report}");
+
+    let under = a13_workspace("1.21", Some("//rt:runner"))?;
+    under.write_build_file(
+        "rt",
+        &format!(
+            "target(\n    name = \"runner\",\n    driver = \"bash\",\n\
+             \x20   run = \"\"\"cat > $OUT <<'JSON'\n{runner_json}\nJSON\"\"\",\n\
+             \x20   out = \"runner.json\",\n)\n"
+        ),
+    );
+    // heph-govet runs through the runner: its target names it as an input.
+    let analyze = heph::htaddr::parse_addr("//lib:_lint-analyze-test@v=host")?;
+    let def = under
+        .engine
+        .clone()
+        .get_def(under.engine.new_state(), &analyze)
+        .await?;
+    let runner = heph::htaddr::parse_addr("//rt:runner")?;
+    assert!(
+        def.target_def
+            .inputs
+            .iter()
+            .any(|i| i.r#ref.r#ref == runner),
+        "the analyze does not run through the runner"
+    );
+    let (under_report, under_msg) = a13_findings(&under).await?;
+    assert_eq!(under_report, host_report, "the runner moved the report");
+    assert_eq!(under_msg, host_msg, "the runner moved the gate");
+    Ok(())
+}
+
+/// A13's control, apart from [`lint_runner_environment_changes_no_finding`]:
+/// the check the knob turns on below Go 1.24 does report at Go 1.24. A test
+/// of its own because every workspace compiles std, and a third workspace in
+/// that test put it over CI's 10-minute limit.
+#[tokio::test]
+async fn lint_usetesting_reports_at_go_1_24() -> anyhow::Result<()> {
+    require_go!();
+    let control = a13_workspace("1.24", None)?;
+    let (control_report, _) = a13_findings(&control).await?;
+    assert!(
+        control_report.contains("\"usetesting\""),
+        "the knob's check reports at Go 1.24: {control_report}"
+    );
+    Ok(())
+}
+
+/// A9: musttag checks only the main module's structs, and takes the module
+/// from the analysis pass. Without the module path heph writes into the
+/// unitchecker cfg it falls back to `go list -m`, which the sandbox cannot run.
+#[tokio::test]
+async fn lint_musttag_gets_the_module_path() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/point.go",
+        "package lib\n\nimport \"encoding/json\"\n\n// Point has no json tags.\n\
+         type Point struct {\n\tX int\n}\n\n// Encode marshals p.\n\
+         func Encode(p Point) ([]byte, error) {\n\treturn json.Marshal(p)\n}\n",
+    );
+    ws.write_file(".golangci.yml", &only_linters("musttag", true));
+
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with(
+            "lint found 1 issue(s):\nlib/point.go:12:22: the given struct should be \
+             annotated with the `json` tag (musttag)"
+        ),
+        "{msg}"
+    );
+    Ok(())
+}
+
+/// A9: gci's `localmodule` section is the module heph writes into the
+/// unitchecker cfg. gci would ask `go env GOMOD`, which the sandbox cannot run,
+/// and without a module a `localmodule` section fails the analysis.
+#[tokio::test]
+async fn lint_gci_localmodule_gets_the_module_path() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "util/util.go",
+        "// Package util helps.\npackage util\n\n// Name is a name.\nconst Name = \"x\"\n",
+    );
+    // The module's own import shares the standard library's group.
+    ws.write_file(
+        "lib/use.go",
+        "package lib\n\nimport (\n\t\"fmt\"\n\t\"example.com/with_dep/util\"\n)\n\n\
+         // Use prints util's name.\nfunc Use() { fmt.Println(util.Name) }\n",
+    );
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: none\nformatters:\n  enable: [gci]\n  \
+         settings:\n    gci:\n      sections: [standard, default, localmodule]\n",
+    );
+
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.ends_with(
+            "lint found 1 issue(s):\nlib/use.go:4:1: File is not properly formatted (gci)"
+        ),
+        "{msg}"
+    );
+
+    // Split into its own section, the import is what gci wants.
+    ws.write_file(
+        "lib/use.go",
+        "package lib\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/with_dep/util\"\n)\n\n\
+         // Use prints util's name.\nfunc Use() { fmt.Println(util.Name) }\n",
+    );
+    ws.run("//lib:lint-check").await?;
+    Ok(())
+}
+
+/// A9: each declared variant lints with its own GOOS, so a `//go:build darwin`
+/// file is linted in the darwin variant and not in the linux one, whatever the
+/// host is.
+#[tokio::test]
+async fn lint_build_constrained_file_is_linted_in_its_variant_only() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_build_file(
+        "lib",
+        r#"
+provider_state(
+    provider = "go",
+    variants = {
+        "lnx": {"goos": "linux", "goarch": "amd64"},
+        "drw": {"goos": "darwin", "goarch": "arm64"},
+    },
+)
+"#,
+    );
+    // `printf`: a `%d` verb fed a string.
+    ws.write_file(
+        "lib/only_darwin.go",
+        "//go:build darwin\n\npackage lib\n\nimport \"fmt\"\n\n\
+         // DarwinGreet greets on darwin.\n\
+         func DarwinGreet(name string) string { return fmt.Sprintf(\"%d\", name) }\n",
+    );
+    ws.write_file(".golangci.yml", &only_linters("govet", true));
+
+    let linux = lint_report(&*ws.run("//lib:_lint-analyze@v=lnx").await?);
+    assert!(!linux.contains("only_darwin.go"), "{linux}");
+    let darwin = lint_report(&*ws.run("//lib:_lint-analyze@v=drw").await?);
+    assert!(darwin.contains("\"lib/only_darwin.go:8:60\""), "{darwin}");
+
+    // The gate unions every variant's report: one finding, whichever variants
+    // (the host's among them) compile the file.
+    let msg = gate_message(&ws, "lib").await.unwrap_or_default();
+    assert!(
+        msg.contains("lint found 1 issue(s):\nlib/only_darwin.go:8:60: printf: "),
+        "{msg}"
+    );
     Ok(())
 }
 

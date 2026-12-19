@@ -18,10 +18,13 @@ const reexecEnv = "HEPH_GOVET_TEST_REEXEC"
 
 func TestMain(m *testing.M) {
 	if os.Getenv(reexecEnv) != "" {
+		contextcheckAllowed = os.Getenv(contextcheckEnv) != ""
 		main()
 		return
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupOracle()
+	os.Exit(code)
 }
 
 // stdExports maps each package in the closure of pkgs to its compiled export data,

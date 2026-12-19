@@ -1032,15 +1032,20 @@ fn go_smoke_runs_inside_tst() {
     }
 }
 
-/// The shard list, the partition's denominator and the count check agree.
+/// The shard list, the shards' filters, the name's denominator and the count
+/// check agree. The filters are complete by construction: the last shard runs
+/// everything the others name (`not (A | B | …)`), so a new test binary runs
+/// somewhere without a workflow edit.
 #[test]
 fn go_e2e_shards_agree_on_their_count() {
     let wf = parsed();
     let shards = job(&wf, "go_e2e").expect("a `go_e2e` job");
-    let list = shards
+    let matrix = shards
         .get("strategy")
         .and_then(|s| s.get("matrix"))
-        .and_then(|m| m.get("shard"))
+        .expect("go_e2e has a matrix");
+    let list = matrix
+        .get("shard")
         .and_then(Value::as_sequence)
         .expect("go_e2e has a `matrix.shard` list");
     let n = list.len();
@@ -1048,14 +1053,52 @@ fn go_e2e_shards_agree_on_their_count() {
     let got: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
     assert_eq!(got, expected, "shards are numbered 1..=N");
 
+    let include = matrix
+        .get("include")
+        .and_then(Value::as_sequence)
+        .expect("go_e2e's `matrix.include` gives each shard its filter");
+    let filters: Vec<&str> = expected
+        .iter()
+        .map(|k| {
+            let mut of_k = include
+                .iter()
+                .filter(|e| e.get("shard").and_then(Value::as_u64) == Some(*k));
+            let entry = of_k
+                .next()
+                .unwrap_or_else(|| panic!("shard {k} has no filter"));
+            assert!(of_k.next().is_none(), "shard {k} has two filters");
+            field(entry, "filter")
+        })
+        .collect();
+    let (last, named) = filters.split_last().expect("at least one shard");
+    assert_eq!(
+        *last,
+        format!("not ({})", named.join(" | ")),
+        "the last shard runs everything the others do not name"
+    );
+    let mut binaries: Vec<&str> = named.iter().flat_map(|f| f.split(" | ")).collect();
+    assert!(
+        binaries
+            .iter()
+            .all(|b| b.starts_with("binary_id(plugingo-e2e::") && b.ends_with(')')),
+        "a named shard is a union of whole binaries, so no test is in two shards: {named:?}"
+    );
+    let before = binaries.len();
+    binaries.sort_unstable();
+    binaries.dedup();
+    assert_eq!(
+        binaries.len(),
+        before,
+        "no binary is named by two shards: {named:?}"
+    );
+
     let run = field(
-        step_running(shards, "--partition").expect("go_e2e partitions the archive"),
+        step_running(shards, "--archive-file").expect("go_e2e runs the archive"),
         "run",
     );
     assert!(
-        run.contains(&format!("\"slice:$SHARD/{n}\"")),
-        "go_e2e partitions with `slice:$SHARD/{n}` (not `count:`, which puts \
-         every one-test binary on shard 1): {run}"
+        run.contains("-E \"$FILTER\"") && !run.contains("--partition"),
+        "go_e2e runs its shard's filter, not a partition: {run}"
     );
     assert!(
         run.contains("--no-tests=fail"),
@@ -1277,6 +1320,67 @@ fn every_release_asset_has_an_uploader() {
     assert!(
         missing.is_empty(),
         "no `gh release upload` publishes {missing:?}"
+    );
+}
+
+/// Linking golangci-lint makes heph-govet GPL-3.0-only: its license, the
+/// notices of the modules it links, a deterministic tarball of the source it
+/// was built from and the note pointing at it are staged in `dist/` before the
+/// artifact upload, under names the `dist/heph-govet_*` globs that upload and
+/// publish the binaries also match. The tarball is the always-reachable source:
+/// a pull request's merge commit may not stay on GitHub.
+#[test]
+fn heph_govet_ships_its_license_and_notices() {
+    let wf = parsed();
+    let govet = job(&wf, "govet").expect("a `govet` job");
+    let steps = steps(govet);
+    let stage = steps
+        .iter()
+        .position(|s| field(s, "run").contains("dist/heph-govet_LICENSE"))
+        .expect("a step stages heph-govet's license");
+    let upload = steps
+        .iter()
+        .position(|s| field(s, "uses").starts_with("actions/upload-artifact@"))
+        .expect("the govet job uploads its artifact");
+    assert!(stage < upload, "the license is staged after the upload");
+    let run = field(steps[stage], "run");
+    for staged in [
+        "cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE",
+        "cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES",
+        "> dist/heph-govet_SOURCE",
+        "> dist/heph-govet_source.tar.gz",
+    ] {
+        assert!(run.contains(staged), "the staging step lacks `{staged}`");
+    }
+    // The same tree gives the same bytes: git's archive of the tree with a
+    // fixed mtime (git writes root ownership and tree order itself), and a
+    // gzip with no name or timestamp.
+    let archive = run
+        .lines()
+        .find(|l| l.contains("git archive"))
+        .expect("the source tarball is a `git archive`");
+    assert!(
+        archive.contains("--mtime=") && archive.contains("HEAD:tools/heph-govet"),
+        "the source archive is of tools/heph-govet's tree with a fixed mtime: {archive}"
+    );
+    assert!(
+        run.contains("gzip -9n"),
+        "the source tarball's gzip must not stamp a name or a time"
+    );
+    let source = run
+        .split_once("> dist/heph-govet_source.tar.gz")
+        .map_or("", |(_, rest)| rest);
+    assert!(
+        source.contains("heph-govet_source.tar.gz") && source.contains("> dist/heph-govet_SOURCE"),
+        "heph-govet_SOURCE must point at the source tarball"
+    );
+    let path = steps[upload]
+        .get("with")
+        .map(|w| field(w, "path"))
+        .unwrap_or("");
+    assert!(
+        path.lines().any(|l| l.trim() == "dist/heph-govet_*"),
+        "the govet artifact no longer uploads `dist/heph-govet_*`: {path}"
     );
 }
 

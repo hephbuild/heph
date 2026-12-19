@@ -358,6 +358,31 @@ pub fn is_stdlib_import_path(import_path: &str) -> bool {
     !first.contains('.')
 }
 
+/// Parse the `go` directive (`go 1.21`, `go 1.21.0`) from a go.mod file content:
+/// the module's language version, without the `go` prefix.
+pub fn parse_go_mod_go_version(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        let mut words = line.split("//").next()?.split_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some("go"), Some(version), None) => Some(version.to_string()),
+            _ => None,
+        }
+    })
+}
+
+/// Parse the `toolchain` directive's name from go.mod content, as written
+/// (`go1.22.5`): golangci-lint's `run.go` when there is one, ahead of the `go`
+/// directive (heph-govet's `-heph-run-go`).
+pub fn parse_go_mod_toolchain(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        let mut words = line.split("//").next()?.split_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some("toolchain"), Some(name), None) => Some(name.to_string()),
+            _ => None,
+        }
+    })
+}
+
 /// Parse the `module` directive from a go.mod file content.
 pub fn parse_go_mod_module_path(content: &str) -> Option<String> {
     for line in content.lines() {
@@ -637,6 +662,55 @@ pub(crate) async fn go_list_stdout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_mod_go_version_is_the_go_directive() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("module m\n\ngo 1.21\n", Some("1.21")),
+            (
+                "module m\ngo 1.22.3 // pinned\ntoolchain go1.23.0\n",
+                Some("1.22.3"),
+            ),
+            ("module m\n\ttoolchain go1.23.0\n", None),
+            ("module m\n// go 1.20\n", None),
+            ("module m\ngodebug default=go1.21\n", None),
+            ("module m\nrequire (\n\tgo.example/x v1.0.0\n)\n", None),
+            ("", None),
+        ];
+        for (content, want) in cases {
+            assert_eq!(
+                parse_go_mod_go_version(content).as_deref(),
+                *want,
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_mod_toolchain_is_the_toolchain_directive_as_written() {
+        let cases: &[(&str, Option<&str>)] = &[
+            (
+                "module m\n\ngo 1.21\ntoolchain go1.22.5\n",
+                Some("go1.22.5"),
+            ),
+            (
+                "module m\ngo 1.22\n\ttoolchain go1.24rc1 // rc\n",
+                Some("go1.24rc1"),
+            ),
+            ("module m\ngo 1.21\n", None),
+            ("module m\n// toolchain go1.23.0\n", None),
+            ("module m\ntoolchain\n", None),
+            ("module m\nrequire toolchain v1.0.0\n", None),
+            ("", None),
+        ];
+        for (content, want) in cases {
+            assert_eq!(
+                parse_go_mod_toolchain(content).as_deref(),
+                *want,
+                "{content:?}"
+            );
+        }
+    }
 
     fn pkg_with_one_go_file(name: &str) -> GoPackage {
         GoPackage {

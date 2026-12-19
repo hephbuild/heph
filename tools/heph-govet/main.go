@@ -1,125 +1,271 @@
-// Command heph-govet is a per-package go/analysis driver, built on
-// golang.org/x/tools/go/analysis/unitchecker, with golangci-lint-style linter
-// selection from a `.golangci.yml`.
+// Command heph-govet runs golangci-lint v2.14.0's linters over one Go package,
+// as a go/analysis unitchecker: the per-package "unit" checker heph runs for
+// the `lint` target.
 //
-// It is the per-package "unit" checker heph runs for the `lint` target. Unlike
-// golangci-lint (which loads the whole package graph in one process and keeps
-// analysis facts only in memory), unitchecker analyzes exactly ONE package per
-// invocation:
+// unitchecker analyzes exactly ONE package per invocation (the nogo / `go vet`
+// model): dependency types come from compiled export data (the cfg's
+// PackageFile), dependency facts from each dependency's facts file (the cfg's
+// PackageVetx), and this package's facts go to cfg.VetxOutput for its
+// dependents. That gives heph per-package caching with interprocedural
+// fidelity.
 //
-//   - dependency type info comes from compiled export data (.a archives), wired
-//     in via the cfg's PackageFile map — never by re-loading dep sources;
-//   - dependency analysis FACTS come from each dep's serialized facts file, wired
-//     in via the cfg's PackageVetx map;
-//   - this package's own facts are written to cfg.VetxOutput, to be consumed by
-//     dependents.
-//
-// That is the nogo / `go vet` model. It gives heph tight per-package caching and
-// full interprocedural fidelity (e.g. printf wrapper detection across package
-// boundaries), which export-data-only linting loses.
-//
-// # Linters
-//
-// golangci-lint does not own its analyzers — it curates upstream go/analysis
-// packages. This binary imports those same upstream analyzers directly (see
-// registry.go) and selects among them from a `.golangci.yml` (linters
-// enable/disable/default). The config path is passed via the
-// HEPH_GOVET_GOLANGCI_CONFIG environment variable by the heph go_lint driver.
-//
-// `//nolint` directives and the full `linters.exclusions` block ARE honored —
-// `generated`, `presets`, `rules` (linter/path/path-except/text/source scoping),
-// `paths`, and `paths-except`, with paths relative to the config file as
-// golangci's default `run.relative-path-mode: cfg` has them: each analyzer's
-// emission is wrapped with a suppressor (see filter.go), so the report this
-// binary writes is already filtered.
-//
-// Not supported in this per-package model (by design):
-//   - formatters (gofmt, gofumpt, goimports) — not go/analysis analyzers; they
-//     run through `-format` instead (see format.go);
-//   - `unused` — needs whole-program analysis, incompatible with per-unit facts.
+// Which linters run, their settings, exclusions, `//nolint` and generated-file
+// handling are golangci-lint's own code (golangci.go, golangci_config.go); the
+// findings are what `golangci-lint run` reports for this package's files.
 //
 // # Invocation (by the heph go_lint driver)
 //
-//	HEPH_GOVET_GOLANGCI_CONFIG=/path/.golangci.yml heph-govet -json <cfg.cfg>
+//	HEPH_GOVET_GOLANGCI_CONFIG=/ws/m/.golangci.yml heph-govet \
+//	    [-heph-root=/ws] [-heph-variant=plain|test|xtest] \
+//	    [-heph-goos=linux] [-heph-goarch=amd64] [-heph-cgo-enabled=0|1] \
+//	    [-heph-goexperiment=…] [-heph-run-go=go1.24.3] [-json] <unitchecker.cfg>
 //
-// unitchecker requires the cfg argument to end in ".cfg". With -json it writes
-// facts to cfg.VetxOutput and prints diagnostics as JSON to stdout, exiting 0
-// even when findings exist; the heph gate target decides pass/fail.
+// It writes facts to cfg.VetxOutput and the lint report (report.go) to stdout,
+// exiting 0 whether or not there are findings: the heph gate decides
+// pass/fail. Exit 2 is a refused config or linter, or a heph-govet bug; exit 1
+// is a failed analysis (a type error, an analyzer error, or a linter that
+// logged an error), and then no report is written.
+//
+// The module path comes from the cfg's ModulePath (or Module.Path).
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"go/build"
 	"os"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/tools/go/analysis/unitchecker"
+
+	"github.com/golangci/golangci-lint/v2/pkg/result"
 )
+
+// redirectStdout points file descriptor 1 at stderr and returns the original
+// stdout, so nothing a linter prints can reach the report (spec I7).
+func redirectStdout() (*os.File, error) {
+	saved, err := unix.Dup(1)
+	if err != nil {
+		return nil, fmt.Errorf("duplicate stdout: %w", err)
+	}
+	if err := unix.Dup2(2, 1); err != nil {
+		return nil, fmt.Errorf("point stdout at stderr: %w", err)
+	}
+	unix.CloseOnExec(saved)
+	return os.NewFile(uintptr(saved), "report"), nil
+}
 
 // configEnvVar names the environment variable carrying the `.golangci.yml` path.
 const configEnvVar = "HEPH_GOVET_GOLANGCI_CONFIG"
+
+// hephOptions are heph-govet's own flags, taken out of the arguments before
+// unitchecker parses them.
+type hephOptions struct {
+	root         string // -heph-root: report paths are relative to it
+	variant      string // -heph-variant: plain | test | xtest
+	goos         string // -heph-goos
+	goarch       string // -heph-goarch
+	cgoEnabled   string // -heph-cgo-enabled: 0 | 1
+	goexperiment string // -heph-goexperiment
+	runGo        string // -heph-run-go: go.mod's `toolchain` (e.g. go1.24.3); `run.go` over the cfg's GoVersion
+}
+
+// parseHephArgs splits heph-govet's own `-heph-<name>=<value>` flags (and
+// unitchecker's `-json`, which heph-govet's report replaces) from the rest.
+func parseHephArgs(args []string) (hephOptions, []string, error) {
+	opts := hephOptions{variant: "plain"}
+	var rest []string
+	for _, a := range args {
+		if a == "-json" || a == "--json" {
+			continue
+		}
+		name, value, ok := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-"), "=")
+		if !strings.HasPrefix(name, "heph-") {
+			rest = append(rest, a)
+			continue
+		}
+		if !ok {
+			return opts, nil, fmt.Errorf("flag -%s needs a value (-%s=<value>)", name, name)
+		}
+		switch name {
+		case "heph-root":
+			opts.root = value
+		case "heph-variant":
+			switch value {
+			case "plain", "test", "xtest":
+			default:
+				return opts, nil, fmt.Errorf("-heph-variant=%q: want plain, test or xtest", value)
+			}
+			opts.variant = value
+		case "heph-goos":
+			opts.goos = value
+		case "heph-goarch":
+			opts.goarch = value
+		case "heph-cgo-enabled":
+			if value != "0" && value != "1" {
+				return opts, nil, fmt.Errorf("-heph-cgo-enabled=%q: want 0 or 1", value)
+			}
+			opts.cgoEnabled = value
+		case "heph-goexperiment":
+			opts.goexperiment = value
+		case "heph-run-go":
+			if value == "" {
+				return opts, nil, fmt.Errorf("-heph-run-go is empty: give go.mod's toolchain (go1.24.3) or leave the flag out")
+			}
+			opts.runGo = value
+		default:
+			return opts, nil, fmt.Errorf("unknown flag -%s", name)
+		}
+	}
+	return opts, rest, nil
+}
+
+// keptEnv are the variables resetEnv keeps from the environment heph-govet was
+// started with; it unsets every other one (spec A13). Each is heph-govet's
+// own, never a linter's:
+//   - HEPH_GOVET_GOLANGCI_CONFIG is the config's path, read after the reset.
+//   - TMPDIR is where os.MkdirTemp makes the directory of the go.mod that
+//     golangci-lint's linters are built in (inModuleDir); it shapes no finding.
+var keptEnv = []string{configEnvVar, "TMPDIR"}
+
+// resetEnv makes a runner's environment unable to reach the lint (spec A13).
+// It clears the environment but for keptEnv, so a variable a linter reads
+// (golangci-lint's GL_DEBUG, gofumpt's GO_VERSION_TEST, a runner's GOFLAGS or
+// HOME) cannot get through whether or not anyone listed it. PATH is set empty,
+// so no subprocess can find a tool, not even one that falls back to a default
+// PATH when the variable is unset. The target's GOOS/GOARCH/CGO_ENABLED/
+// GOEXPERIMENT come from the flags heph passes from the def. go/build read
+// these before main, so build.Default is updated too. A runner's GOCACHE goes
+// with the rest: golangci-lint's cgo processor drops issues under it (it asks
+// `go env`, heph-govet's goutil.Env only the environment), and it must not
+// shape findings (I5); compiled files outside -heph-root stand in for it
+// (newPlan).
+func resetEnv(opts hephOptions) {
+	kept := make(map[string]string, len(keptEnv))
+	for _, k := range keptEnv {
+		if v, ok := os.LookupEnv(k); ok {
+			kept[k] = v
+		}
+	}
+	os.Clearenv()
+	for k, v := range kept {
+		_ = os.Setenv(k, v)
+	}
+	_ = os.Setenv("PATH", "")
+	set := func(k, v string) {
+		if v != "" {
+			_ = os.Setenv(k, v)
+		}
+	}
+	set("GOOS", opts.goos)
+	set("GOARCH", opts.goarch)
+	set("CGO_ENABLED", opts.cgoEnabled)
+	set("GOEXPERIMENT", opts.goexperiment)
+	if opts.goos != "" {
+		build.Default.GOOS = opts.goos
+	}
+	if opts.goarch != "" {
+		build.Default.GOARCH = opts.goarch
+	}
+	if opts.cgoEnabled != "" {
+		build.Default.CgoEnabled = opts.cgoEnabled == "1"
+	}
+}
 
 func main() {
 	// Formatter subcommand: rewrites files, not go/analysis. Intercept before
 	// unitchecker (which would reject `-format`). See format.go.
 	if len(os.Args) > 1 && os.Args[1] == "-format" {
+		resetEnv(hephOptions{})
 		runFormat(os.Args[2:])
 		return
 	}
+	// gosec resolves a name shared by two imports in map order: refuse to
+	// run if the hook that gives each import its own name did not take
+	// (D59, gosec_imports.go).
+	if err := checkGosecImportNames(); err != nil {
+		fatal(err.Error())
+	}
 
-	cfg, err := loadConfig(os.Getenv(configEnvVar))
+	opts, rest, err := parseHephArgs(os.Args[1:])
 	if err != nil {
 		fatal(err.Error())
 	}
-	r, err := registry(cfg)
-	if err != nil {
-		fatal(err.Error())
-	}
-	analyzers, linterOf, unknown, err := selectAnalyzers(cfg, r)
-	if err != nil {
-		fatal(err.Error())
-	}
-	// Per-linter settings: govet flags (printf.funcs, shadow.strict, …) and
-	// honnef initialisms/whitelists. Check selection already happened in the
-	// registry (filterChecks) and analyzer resolution (resolveGovet).
-	if err := applyGovetFlags(analyzers, cfg.Linters.Settings.Govet); err != nil {
-		fatal(err.Error())
-	}
-	applyHonnefConfig(cfg.Linters.Settings)
-	// Fail loudly on linters we can't run rather than silently dropping them.
-	if len(unknown) > 0 {
-		fatal(fmt.Sprintf(
-			"unsupported linters in %s: %v\n(formatters and whole-program linters "+
-				"like `unused` are not available in the per-package model; see heph-govet docs)",
-			configEnvVar, unknown,
-		))
-	}
-	if len(analyzers) == 0 {
-		fatal("no analyzers enabled (check linters.default / linters.enable)")
-	}
-	if os.Getenv("HEPH_GOVET_DEBUG") != "" {
-		for _, a := range analyzers {
-			fmt.Fprintf(os.Stderr, "heph-govet: enabled analyzer %s\n", a.Name)
+	resetEnv(opts)
+	if opts.root != "" {
+		// Before anything in golangci-lint reads the working directory.
+		if err := primeGolangciWd(opts.root); err != nil {
+			fatal(err.Error())
 		}
 	}
 
-	// Apply `//nolint` + exclusion filtering by wrapping each analyzer's emission.
-	sup, err := newSuppressor(cfg)
+	// Only the report reaches stdout (spec I7): stdout now points at stderr,
+	// and only the report is written to the saved descriptor.
+	out, err := redirectStdout()
 	if err != nil {
 		fatal(err.Error())
 	}
-	analyzers = wrapAnalyzers(analyzers, linterOf, sup)
+
+	if len(rest) == 0 || !strings.HasSuffix(rest[len(rest)-1], ".cfg") {
+		fatal("usage: heph-govet [-heph-<flag>=<value>…] <unitchecker.cfg>")
+	}
+	cfgPath := rest[len(rest)-1]
+	unit, err := readUnitConfig(cfgPath)
+	if err != nil {
+		fatal(err.Error())
+	}
+
+	cfgLog := newRecLog("golangci-lint config")
+	// golangci-lint's `run.go` is go.mod's `toolchain` line when there is one,
+	// else its `go` directive (config.detectGoVersionFromGoMod). The cfg's
+	// GoVersion stays the type checker's language version, as in `go vet`.
+	// A cfg with no GoVersion gets golangci-lint's own default (go1.22, as
+	// the provider gives a go.mod with no `go` directive): left empty, the
+	// loader would run `go env` for it, and read the staged toolchain's
+	// go.mod only when a toolchain linter staged one. `run.go` is also what
+	// the loader sets GOSECGOVERSION to, the version gosec's version-gated
+	// rules read instead of running `go list -m` or taking heph-govet's own
+	// Go version.
+	runGo := cmpOr(opts.runGo, cmpOr(unit.GoVersion, formatGoVersion))
+	lc, err := loadLintConfig(os.Getenv(configEnvVar), runGo, cfgLog)
+	if err != nil {
+		fatal(err.Error())
+	}
+	// The loader logs deprecated keys as warnings: print them, as golangci-lint does.
+	if err := cfgLog.check(false); err != nil {
+		fatal(err.Error())
+	}
+	p, err := newPlan(lc, unit, opts)
+	if err != nil {
+		fatal(err.Error())
+	}
+	p.report = func(issues []*result.Issue) error { return p.writeReport(out, issues) }
+	emit := p.emitAnalyzer()
 
 	// unitchecker reads every direct import's types from its vetx file; give the
 	// imports heph has no facts for (stdlib, unlinted modules) one. See vetx.go.
-	if last := len(os.Args) - 1; last > 0 && strings.HasSuffix(os.Args[last], ".cfg") {
-		cfgPath, err := withVetxForEveryImport(os.Args[last])
-		if err != nil {
-			fatal(err.Error())
-		}
-		os.Args[last] = cfgPath
+	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath); err != nil {
+		fatal(err.Error())
 	}
+	os.Args = append([]string{os.Args[0]}, rest...)
+	unitchecker.Main(emit)
+}
 
-	unitchecker.Main(analyzers...)
+// readUnitConfig decodes the unitchecker cfg heph wrote.
+func readUnitConfig(path string) (*unitchecker.Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read unitchecker cfg: %w", err)
+	}
+	var cfg unitchecker.Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("decode unitchecker cfg %s: %w", path, err)
+	}
+	if cfg.ModulePath == "" && cfg.Module != nil {
+		cfg.ModulePath = cfg.Module.Path
+	}
+	return &cfg, nil
 }
 
 func fatal(msg string) {
