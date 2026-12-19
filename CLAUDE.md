@@ -304,6 +304,14 @@ Read `docs/TEMPLATE.md` before touching it. The one thing to know going in:
 `vars` is hashed from a `BTreeMap` because it arrives as a `HashMap`, and
 hashing it in iteration order would move the def hash on every run.
 
+### Group-scoped dep keys
+
+`docs/CACHE_KEYS.md` (what a key holds about deps) and `docs/GROUP.md`
+(`:G|x` on a `group`). The one thing to know going in: a dep's unselected
+output groups don't reach a consumer's key, so every reader of a dep goes
+through `Engine::result_for` (a gate test holds it) — and `runtime_deps` are
+staged into the build sandbox unkeyed. `heph inspect hashin --inputs` says why.
+
 ### Archives
 
 The builtin `archive` plugin (`crates/plugin-archive`, over `crates/archive`)
