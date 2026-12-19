@@ -8,8 +8,8 @@
 //!
 //! Nothing here is a lock a waiter holds across an engine edge (I-W1). A
 //! command flight is its own task, holding no request state; a producer flight
-//! runs on its owner's state, polled by whichever waiter polls it, and ends
-//! `Cancelled` when its owner leaves (I-W5).
+//! is its own task too, running on its owner's state, and ends `Cancelled`
+//! when its owner leaves (I-W5). A waiter only awaits a flight task's handle.
 //!
 //! **Leaving.** A waiter that is dropped before its flight settled *cancels*
 //! its wait. The last attached waiter of a command flight that was never
@@ -275,9 +275,12 @@ impl Drop for RemoveOnExit {
 }
 
 /// A flight's own cancellation, seen by a waiter whose request was not
-/// cancelled: it starts again from phase A (§10 A5).
+/// cancelled: it starts again from phase A (§10 A5). A flight is cancelled
+/// by its last waiter leaving (a command flight), by its owner leaving (a
+/// producer flight), by the engine's drop, or by the runtime dropping its
+/// task before it ran.
 #[derive(Debug, thiserror::Error)]
-#[error("the credential's flight was cancelled by its last waiter")]
+#[error("the credential's flight was cancelled before it finished")]
 pub struct FlightCancelled;
 
 /// The flight panicked; every waiter gets this (I-W1).
@@ -293,6 +296,27 @@ pub struct FlightPanicked {
 #[error("credential {credential}, which this source needs, lapsed before the source ran")]
 pub struct InputsLapsed {
     pub credential: hmodel::htaddr::Addr,
+}
+
+/// A nested credential came, at phase C, from another source than the one
+/// the request's walk resolved it from: another request published another
+/// source's material to its cell in between. Terminal for the request: its
+/// walk is memoized on the request, so going round again resolves the same
+/// key and meets the same material. The next `heph` invocation walks afresh.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "credential {credential} came from another source while {consumer} was being fetched; \
+     run again"
+)]
+pub struct NestedSourceChanged {
+    /// The nested credential.
+    pub credential: hmodel::htaddr::Addr,
+    /// The credential whose source needs it.
+    pub consumer: hmodel::htaddr::Addr,
+    /// The key the walk resolved it under.
+    pub expected: String,
+    /// The key the material it got carries.
+    pub got: String,
 }
 
 /// A source run that heph stopped at its bound (D-W13).
@@ -405,8 +429,8 @@ impl NestedAsk {
 #[cfg(debug_assertions)]
 tokio::task_local! {
     /// `Some(P)` while a producer flight for `P` is polled (I-W1). Scoped
-    /// *inside* the flight's shared future, so it holds whichever waiter's
-    /// task polls it; `execute(P)` runs with it set to `None`.
+    /// inside the flight's own task, around its run; `execute(P)` runs with
+    /// it set to `None`.
     static IN_PRODUCER_FLIGHT: Option<hmodel::htaddr::Addr>;
 }
 
