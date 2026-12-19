@@ -400,6 +400,13 @@ pub struct Engine {
     /// the engine drops: a flight no waiter is attached to (D-W12) still ends
     /// with the engine, and its command with it (§10 A2).
     pub(crate) credential_flights: hcore::hasync::StdCancellationToken,
+    /// `W`, in milliseconds: how long a refresh waits on a flight that waits
+    /// for another process's credential lock (D33), and the remote cache
+    /// client's whole refresh wait (D-W5). [`LAPSE_LOCK_WAIT`] unless a test
+    /// set it (D-W19); per engine, so parallel tests do not share it.
+    ///
+    /// [`LAPSE_LOCK_WAIT`]: crate::engine::cache_credential::LAPSE_LOCK_WAIT
+    pub(crate) lapse_lock_wait: std::sync::atomic::AtomicU64,
     /// Test-only: how many credential walks (phase B) ran.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) credential_walks: std::sync::atomic::AtomicUsize,
@@ -1144,6 +1151,10 @@ impl Engine {
             scratch_lock,
             credential_cache: Default::default(),
             credential_flights: hcore::hasync::StdCancellationToken::new(),
+            lapse_lock_wait: std::sync::atomic::AtomicU64::new(
+                u64::try_from(crate::engine::cache_credential::LAPSE_LOCK_WAIT.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
             #[cfg(any(test, feature = "test-support"))]
             credential_walks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

@@ -485,7 +485,7 @@ impl CacheCredentialCell {
             return Err(self.skip(CacheSkipReason::LapsedUnderLock));
         };
         let rerun = engine
-            .rerun_without_engine(&self.credential, &refresher.kept, LAPSE_LOCK_WAIT)
+            .rerun_without_engine(&self.credential, &refresher.kept, engine.lapse_lock_wait())
             .await;
         match rerun {
             Ok(Rerun::Acquired(acquired)) => {

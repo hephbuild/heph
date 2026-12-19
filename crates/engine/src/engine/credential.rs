@@ -3547,6 +3547,25 @@ impl Engine {
             .sum()
     }
 
+    /// `W` (D-W19): what a refresh waits on another process's credential
+    /// lock (D33), and the remote cache client's whole refresh wait.
+    pub(crate) fn lapse_lock_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.lapse_lock_wait
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Test-only: set this engine's `W` (D-W19), so a test shrinks the bound
+    /// rather than sleeping through 20s.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_lapse_lock_wait_for_test(&self, w: std::time::Duration) {
+        self.lapse_lock_wait.store(
+            u64::try_from(w.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// Test-only: the furthest phase of `addr`'s flights, if any is in the air.
     #[cfg(any(test, feature = "test-support"))]
     pub fn credential_phase_for_test(
