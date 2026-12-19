@@ -93,6 +93,7 @@ fn cred(name: &str, present: Presentation) -> ResolvedCredential {
             }],
             present: Some(present),
             ttl: None,
+            persist: true,
         },
         deferred: vec![],
     }
@@ -159,6 +160,7 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
                 (
                     rc,
                     Acquired {
+                        memory_only: false,
                         material,
                         source: "env(X)".to_string(),
                         source_index: 0,

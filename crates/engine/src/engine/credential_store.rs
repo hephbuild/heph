@@ -204,6 +204,7 @@ impl CredentialStore {
     /// Called only once the material is known to carry an expiry — which is the
     /// point at which it is allowed to outlive this process.
     pub fn promote_staged(&self, key: &str) -> anyhow::Result<PathBuf> {
+        self.ensure_root()?;
         let from = self.staged_files_dir(key);
         let to = self.files_dir(key);
         drop(std::fs::remove_dir_all(&to));
@@ -221,8 +222,28 @@ impl CredentialStore {
     /// Tightening rather than trusting: a directory created by an older heph, or
     /// by a `mkdir -p` in someone's setup script, would otherwise be world-readable
     /// and nothing would ever say so.
+    ///
+    /// On macOS it is also marked so Time Machine skips it
+    /// ([`exclude_from_backup`]), on every call: a root an older heph made is
+    /// marked the first time this one writes to it.
     pub fn ensure_root(&self) -> anyhow::Result<()> {
-        ensure_private_dir(&self.root)
+        ensure_private_dir(&self.root)?;
+        #[cfg(target_os = "macos")]
+        match rustix::fs::open(
+            &self.root,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => exclude_from_backup(&fd, &self.root),
+            Err(e) => tracing::warn!(
+                dir = %self.root.display(),
+                error = %e,
+                "could not open the credential store to exclude it from backups"
+            ),
+        }
+        Ok(())
     }
 
     /// Read a cached entry, if one exists and is still usable.
@@ -548,6 +569,55 @@ pub(crate) fn unix_secs(t: SystemTime) -> u64 {
         .unwrap_or(Duration::ZERO)
         .as_secs()
 }
+
+/// The extended attribute Time Machine reads to skip an item, and survives a
+/// move or a restore with: what `tmutil addexclusion` (without `-p`) sets.
+#[cfg(target_os = "macos")]
+const BACKUP_EXCLUDE_XATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+
+/// Its value: the binary property list of the string `com.apple.backupd`,
+/// byte for byte what `tmutil addexclusion` writes (`xattr -px` of a directory
+/// it marked). Header `bplist00`; one ASCII string object of 17 bytes
+/// (`0x5f 0x10 0x11`); the offset table, one entry (8); the 32-byte trailer:
+/// 1-byte offsets and refs, one object, top object 0, table at 28.
+#[cfg(target_os = "macos")]
+const BACKUP_EXCLUDE_VALUE: &[u8] = b"bplist00\x5f\x10\x11com.apple.backupd\x08\
+    \0\0\0\0\0\0\x01\x01\
+    \0\0\0\0\0\0\0\x01\
+    \0\0\0\0\0\0\0\0\
+    \0\0\0\0\0\0\0\x1c";
+
+/// Mark the directory open at `dir` (shown as `path`) so Time Machine leaves
+/// it out of backups, unless it already is: credential material, and the
+/// vendor sign-in files beside it, must not be copied to a backup disk that
+/// outlives their expiry. Best-effort: a filesystem without extended
+/// attributes, or a refusal, is a warning, never a failure.
+#[cfg(target_os = "macos")]
+pub fn exclude_from_backup(dir: &impl std::os::fd::AsFd, path: &Path) {
+    let mut held = [0u8; 64];
+    if let Ok(n) = rustix::fs::fgetxattr(dir, BACKUP_EXCLUDE_XATTR, &mut held[..])
+        && held.get(..n) == Some(BACKUP_EXCLUDE_VALUE)
+    {
+        return;
+    }
+    if let Err(e) = rustix::fs::fsetxattr(
+        dir,
+        BACKUP_EXCLUDE_XATTR,
+        BACKUP_EXCLUDE_VALUE,
+        rustix::fs::XattrFlags::empty(),
+    ) {
+        tracing::warn!(
+            dir = %path.display(),
+            error = %e,
+            "could not exclude a credential directory from Time Machine backups"
+        );
+    }
+}
+
+/// Linux has no standard marker every backup tool honours, so nothing is
+/// set; see "What is on disk" in `docs/CREDENTIALS.md`.
+#[cfg(not(target_os = "macos"))]
+pub fn exclude_from_backup(_dir: &impl std::os::fd::AsFd, _path: &Path) {}
 
 /// Create (or tighten) a directory to `0700`.
 pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
@@ -1059,6 +1129,25 @@ mod tests {
         write_old();
         assert_eq!(store.forget("//auth:kc").expect("forget").entries, 1);
         assert!(!store.entry_path("k").exists());
+    }
+
+    /// The store root carries Time Machine's exclusion, `tmutil addexclusion`'s
+    /// bytes exactly, whether heph made it or an older heph (or a `mkdir`) did.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_store_root_is_excluded_from_time_machine() {
+        let made = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(made.path());
+        store.ensure_root().expect("root");
+        let read = |root: &Path| xattr::get(root, BACKUP_EXCLUDE_XATTR).expect("getxattr");
+        assert_eq!(read(store.root()).as_deref(), Some(BACKUP_EXCLUDE_VALUE));
+
+        let older = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(older.path());
+        std::fs::create_dir_all(store.root()).expect("mkdir");
+        xattr::set(store.root(), BACKUP_EXCLUDE_XATTR, b"other").expect("setxattr");
+        store.ensure_root().expect("root");
+        assert_eq!(read(store.root()).as_deref(), Some(BACKUP_EXCLUDE_VALUE));
     }
 
     #[cfg(unix)]

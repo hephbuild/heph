@@ -39,6 +39,7 @@ fn token(value: &str, life: u64) -> Material {
 
 fn acquired(material: Material, key: &str) -> Acquired {
     Acquired {
+        memory_only: false,
         material,
         source: "env(X)".to_string(),
         source_index: 0,
@@ -63,6 +64,7 @@ fn def_of(kind: SourceKind, present: Option<Presentation>) -> CredentialDef {
         }],
         present,
         ttl: None,
+        persist: true,
     }
 }
 

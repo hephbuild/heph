@@ -488,6 +488,12 @@ pub struct Acquired {
     /// both tiers. Shared: every run holding this material, and every
     /// credential derived from it, reads the same list.
     pub derived_from: Arc<[String]>,
+    /// Whether the material is kept in this process's memory only: its
+    /// credential declares `persist = False`, or one it was derived from is
+    /// kept so (a credential its source names, the one it delegates to, one a
+    /// producer's closure uses). Such material is never written to disk and
+    /// never served from it. A store hit is never memory-only.
+    pub memory_only: bool,
 }
 
 #[cfg(feature = "test-support")]
@@ -506,6 +512,7 @@ impl Acquired {
             env_derived: false,
             kept: None,
             derived_from: Arc::from([]),
+            memory_only: false,
         }
     }
 }
@@ -2317,6 +2324,9 @@ impl Engine {
         // named and what that one was derived under; a target source adds its
         // own below.
         let mut derived_from = Vec::new();
+        // `persist = False` on this credential, or on any it is derived from:
+        // the disk tier is neither read nor written for it.
+        let mut memory_only = !def.persist;
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let got = self
@@ -2359,6 +2369,7 @@ impl Engine {
                 def: cred_def,
                 deferred,
             });
+            memory_only |= got.memory_only;
             inner = inner.with_key(got.key);
         }
 
@@ -2384,6 +2395,13 @@ impl Engine {
                     .await
                     .map_err(|e| acquire_failed(e, addr, source))?
             }
+        };
+        // `persist = False` up what a target source was derived from: the
+        // credential it delegates to, or one its producer's closure uses.
+        memory_only |= match &run {
+            SourceRun::Delegated { memory_only, .. } => *memory_only,
+            SourceRun::Producer { closure, .. } => closure.memory_only,
+            SourceRun::Component { .. } => false,
         };
         // A producer's definition is part of what decides its material, as an
         // `exec` source's command is; the def is in hand from `resolve_producer`.
@@ -2443,6 +2461,7 @@ impl Engine {
             runners,
             run,
             derived_from: settled(derived_from),
+            memory_only,
         })
     }
 
@@ -2533,8 +2552,12 @@ impl Engine {
         // its credentials than the key names (one forgotten and acquired
         // again under another source or sign-in meanwhile): that key would
         // serve it to a later run holding the identity the key does name.
-        // This run still holds it, as its own process's cell does.
-        let persist = !env_derived && !matches!(derived, Derived::Diverged);
+        // This run still holds it, as its own process's cell does. Nor, last,
+        // is memory-only material (`persist = False` here or up what it was
+        // derived from): a producer's files stay staged under this pid, which
+        // the next `heph` sweeps once this one has exited.
+        let memory_only = res.memory_only;
+        let persist = !env_derived && !matches!(derived, Derived::Diverged) && !memory_only;
         if persist && material.expires_at.is_some() && staged {
             let durable = store
                 .promote_staged(&key)
@@ -2569,6 +2592,7 @@ impl Engine {
             env_derived,
             kept: Some(Arc::clone(res)),
             derived_from,
+            memory_only,
         })
     }
 
@@ -3380,7 +3404,12 @@ impl Engine {
         // exactly the entries that have been sitting longest, so a one-hour token
         // read with seventy seconds left would be handed out with a 35-second
         // margin instead of the sixty it was written to have.
-        if let Some(hit) = StoreHit::Usable.get(&store, &res.key, self.wall_clock.now()) {
+        // Memory-only material is not served from the disk tier either: an
+        // entry written before `persist = False` was declared (the option is
+        // not in the key) must not outlive that declaration.
+        if !res.memory_only
+            && let Some(hit) = StoreHit::Usable.get(&store, &res.key, self.wall_clock.now())
+        {
             return Ok(from_store(hit, res));
         }
 
@@ -3389,6 +3418,7 @@ impl Engine {
                 target,
                 chain,
                 delegate,
+                ..
             } => {
                 // The delegated credential's own flight is the single flight;
                 // this one only stores under its own key.
@@ -3619,7 +3649,10 @@ impl Engine {
                 nested.push(got);
             }
             self.sweep_credential_store_once();
-            if let Some(hit) = want.get(&self.credential_store(), &res.key, self.wall_clock.now()) {
+            if !res.memory_only
+                && let Some(hit) =
+                    want.get(&self.credential_store(), &res.key, self.wall_clock.now())
+            {
                 let a = from_store(hit, res);
                 cell.publish(a.clone());
                 return Ok(a);
@@ -3763,6 +3796,7 @@ impl Engine {
                 target: target.clone(),
                 chain: chain.clone(),
                 delegate: got.key,
+                memory_only: got.memory_only,
             });
         }
         let run = self.resolve_producer(rs, target, chain).await?;
@@ -3787,6 +3821,7 @@ impl Engine {
         let mut closure = ProducerClosure {
             parents: Vec::with_capacity(creds.len()),
             env_derived: false,
+            memory_only: false,
             derived_from: Vec::new(),
             keyed: BTreeMap::new(),
         };
@@ -3806,6 +3841,7 @@ impl Engine {
                     }
                 })?;
             closure.env_derived |= got.env_derived;
+            closure.memory_only |= got.memory_only;
             closure
                 .parents
                 .push(producer_credential_parent(&cred, &got.key));
@@ -4212,6 +4248,11 @@ impl Engine {
         // `env` over both: what the author wrote is what the command gets,
         // `HOME` included if they chose to set it.
         let mut env = layer_env(acquire_base_env(), sandbox.as_deref(), &own_env);
+        // What is presented to the command is written under the store's root:
+        // made private, and kept out of backups, before anything is.
+        fe.store()
+            .ensure_root()
+            .context("prepare the credential store")?;
         let mut presented = CredentialTeardown::none();
         let mut source_mounts = Vec::with_capacity(source.credentials.len());
         let store_root = fe.store().root().to_path_buf();
@@ -6940,6 +6981,9 @@ pub(crate) struct Resolution {
     /// What the material is derived under ([`Acquired::derived_from`]),
     /// settled: walked in B with the parents the key folds.
     derived_from: Arc<[String]>,
+    /// `persist = False` on the credential or up what it is derived from
+    /// ([`Acquired::memory_only`]): the store is neither read nor written.
+    memory_only: bool,
 }
 
 impl std::fmt::Debug for Resolution {
@@ -7018,6 +7062,9 @@ struct ProducerClosure {
     /// Whether any of them is env-derived (D22): the producer's material is
     /// then env-derived too, and never written.
     env_derived: bool,
+    /// Whether any of them is memory-only ([`Acquired::memory_only`]): the
+    /// producer's material is then memory-only too.
+    memory_only: bool,
     /// Each of them and what each was derived under: forgetting any of them
     /// forgets the producer's material.
     derived_from: Vec<String>,
@@ -7046,6 +7093,8 @@ enum SourceRun {
         target: Addr,
         chain: Chain,
         delegate: String,
+        /// The delegate's material is memory-only ([`Acquired::memory_only`]).
+        memory_only: bool,
     },
     /// A producer target's outputs: a producer flight. `closure` is what
     /// its dependency closure used, and `inputs` the `producer-inputs:<digest>`
@@ -7187,7 +7236,15 @@ impl CommandFlight {
         if let Some(a) = self.cell.answer_under(now, key, self.want) {
             return Ok(a);
         }
-        if let Some(hit) = self.want.get(&self.fe.store(), key, now) {
+        // Memory-only material is never served from the store: an entry
+        // written before `persist = False` was declared (the option is not in
+        // the key) must not outlive that declaration.
+        let hit = if self.res.memory_only {
+            None
+        } else {
+            self.want.get(&self.fe.store(), key, now)
+        };
+        if let Some(hit) = hit {
             let a = from_store(hit, &self.res);
             self.publish(&a);
             return Ok(a);
@@ -7732,6 +7789,8 @@ fn stored(
         flight_key: key.to_owned(),
         from_disk: true,
         env_derived: false,
+        // A store hit is never memory-only.
+        memory_only: false,
         // What the entry recorded, and what this walk found: an entry
         // re-read after a parent joined still names it.
         derived_from: settled(
@@ -7994,6 +8053,9 @@ fn read_producer_outputs(
     // known until the material's expiry is, which is only after every group has
     // been read.
     store.sweep_dead_staged();
+    store
+        .ensure_root()
+        .context("prepare the credential store")?;
     let dir = store.staged_files_dir(key);
     drop(std::fs::remove_dir_all(&dir));
     let mut fields = BTreeMap::new();
@@ -8165,6 +8227,7 @@ mod tests {
     #[test]
     fn cell_set_is_monotonic() {
         let acquired = |token: &str, expires_at: Option<u64>| Acquired {
+            memory_only: false,
             material: Material {
                 fields: [("token".to_string(), token.to_string())].into(),
                 expires_at,
@@ -8511,6 +8574,7 @@ mod tests {
         let cache = CredentialCache::default();
         let holding = |addr: &str, parents: &[String], derived_from: &[&str]| {
             cache.cell(addr, parents).store(Acquired {
+                memory_only: false,
                 material: Material::default(),
                 source: "exec(x)".to_string(),
                 source_index: 0,
@@ -8606,6 +8670,7 @@ mod tests {
                     ..Presentation::default()
                 }),
                 ttl: None,
+                persist: true,
             },
             deferred: vec![],
         };
@@ -8638,6 +8703,7 @@ mod tests {
                     ..Presentation::default()
                 }),
                 ttl: None,
+                persist: true,
             },
             deferred: vec![],
         }

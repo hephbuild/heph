@@ -371,6 +371,7 @@ impl Harness {
     /// on `key`, with no nested credentials.
     fn resolution(&self, key: &str, run: SourceRun) -> Arc<Resolution> {
         Arc::new(Resolution {
+            memory_only: false,
             derived_from: Vec::new().into(),
             def: Arc::clone(&self.def),
             index: 0,
@@ -523,6 +524,7 @@ async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
             "delegated",
             &plain,
             SourceRun::Delegated {
+                memory_only: false,
                 target: crate::engine::cache_test_support::addr("d"),
                 chain: Chain::root(),
                 delegate: "d".to_owned(),
@@ -593,6 +595,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
     // A command flight in the air on the key: joined.
     let h = Harness::new(Then::Material, &[]);
     let joined = Acquired {
+        memory_only: false,
         derived_from: Vec::new().into(),
         material: fake_material(),
         source: "exec(acme)".to_owned(),
@@ -706,6 +709,7 @@ async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
     // The parent's source needs `h.addr`, which it refreshes from its kept
     // resolution: nothing of it is in a cell, the store or the air.
     let parent = Arc::new(Resolution {
+        memory_only: false,
         derived_from: Vec::new().into(),
         def: Arc::clone(&h.def),
         index: 0,
@@ -789,6 +793,7 @@ impl CredentialSource for AsksThenFails {
         // material lapsed, and records the answer on the flight.
         let engine = self.engine.upgrade().context("the engine is gone")?;
         let lapsed = Acquired {
+            memory_only: false,
             derived_from: Vec::new().into(),
             material: Material {
                 expires_at: Some(1),
@@ -858,6 +863,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
         .credential_cache
         .cell(&parent_addr.format(), chain.keys());
     let parent = Arc::new(Resolution {
+        memory_only: false,
         derived_from: Vec::new().into(),
         def: Arc::clone(&h.def),
         index: 0,
@@ -1326,6 +1332,7 @@ async fn a_nested_answer_that_is_not_material_is_not_remembered() {
         .credential_cache
         .cell(&parent_addr.format(), chain.keys());
     let parent = Arc::new(Resolution {
+        memory_only: false,
         derived_from: Vec::new().into(),
         def: Arc::clone(&h.def),
         index: 0,
@@ -1414,6 +1421,7 @@ async fn a_nested_answer_that_is_not_material_is_not_remembered() {
 /// Material `res` produced, lapsed: what a hold of it refreshes.
 fn lapsed(res: &Arc<Resolution>) -> Acquired {
     Acquired {
+        memory_only: false,
         derived_from: Vec::new().into(),
         material: Material {
             expires_at: Some(1),
@@ -1495,6 +1503,7 @@ async fn nested_under_every_permit(n: usize, depth2: bool) {
     h.open();
     let permits = h.engine.set_refresh_permits_for_test(n);
     let n_res = Arc::new(Resolution {
+        memory_only: false,
         derived_from: Vec::new().into(),
         def: Arc::clone(&h.def),
         index: 0,
@@ -1526,6 +1535,7 @@ async fn nested_under_every_permit(n: usize, depth2: bool) {
     let outers: Vec<_> = (0..n)
         .map(|i| {
             let res = Arc::new(Resolution {
+                memory_only: false,
                 derived_from: Vec::new().into(),
                 def: Arc::clone(&h.def),
                 index: 0,
@@ -2356,6 +2366,7 @@ async fn a_credential_commands_helper_refreshes_its_nested_credential_without_a_
     });
     let n_def = Arc::new(n_def);
     let n_res = Arc::new(Resolution {
+        memory_only: false,
         derived_from: Vec::new().into(),
         def: Arc::clone(&n_def),
         index: 0,
@@ -2371,6 +2382,7 @@ async fn a_credential_commands_helper_refreshes_its_nested_credential_without_a_
         .credential_cache
         .cell(&c.format(), Chain::for_consumer(&h.consumer).keys());
     let c_res = Arc::new(Resolution {
+        memory_only: false,
         derived_from: Vec::new().into(),
         def: Arc::clone(&h.def),
         index: 0,
@@ -2527,7 +2539,7 @@ async fn a_refresher_with_no_resolution_gives_way_to_one_that_has_it() {
     h.engine.set_refresh_permits_for_test(1);
     h.open();
     let bare = h.cell().live.refresher(
-        || Refresher::new(&h.engine, (*h.def).clone(), 0, None),
+        || Refresher::new(&h.engine, (*h.def).clone(), 0, None, false),
         0,
         "kb",
     );

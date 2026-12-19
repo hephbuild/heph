@@ -119,6 +119,7 @@ fn env_def() -> CredentialDef {
         }],
         present: None,
         ttl: None,
+        persist: true,
     }
 }
 
@@ -142,6 +143,7 @@ fn lapsed(token: &str) -> Material {
 
 fn acquired(material: Material) -> Acquired {
     Acquired {
+        memory_only: false,
         material,
         source: "exec(test)".to_string(),
         source_index: 0,

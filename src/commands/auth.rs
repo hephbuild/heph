@@ -402,7 +402,7 @@ async fn row_for(
             expires_at: def
                 .sources
                 .get(step.index)
-                .and_then(|s| cached_expiry(engine, addr, s)),
+                .and_then(|s| cached_expiry(engine, addr, def, s)),
             login: Vec::new(),
             needs_plugin: None,
         },
@@ -437,19 +437,29 @@ async fn row_for(
 }
 
 /// The expiry of a cached entry for this credential + source, when one exists.
-fn cached_expiry(engine: &Engine, addr: &Addr, source: &SourceDecl) -> Option<String> {
-    rfc3339(cached_hit(engine, addr, source)?.material.expires_at?)
+fn cached_expiry(
+    engine: &Engine,
+    addr: &Addr,
+    def: &CredentialDef,
+    source: &SourceDecl,
+) -> Option<String> {
+    rfc3339(cached_hit(engine, addr, def, source)?.material.expires_at?)
 }
 
 /// The store entry a run acquiring `addr` through `source` would be handed,
 /// when one exists ([`Engine::stored_hit`]). Best-effort: a key known only
 /// by acquiring, or one that cannot be computed, holds nothing as far as
-/// status and explain can tell.
+/// status and explain can tell. A `persist = False` credential holds nothing
+/// there: a run neither writes nor reads its entry.
 fn cached_hit(
     engine: &Engine,
     addr: &Addr,
+    def: &CredentialDef,
     source: &SourceDecl,
 ) -> Option<crate::engine::credential_store::Hit> {
+    if !def.persist {
+        return None;
+    }
     match engine.stored_hit(addr, source) {
         Ok(hit) => hit,
         Err(err) => {
@@ -704,7 +714,7 @@ fn explain_refresh(
             .find(|s| s.chosen)
             .and_then(|s| Some((s.index, def.sources.get(s.index)?)))
             .and_then(|(index, source)| {
-                let hit = cached_hit(engine, addr, source)?;
+                let hit = cached_hit(engine, addr, def, source)?;
                 Some((hit.material, hit.acquired_at, index, HeldIn::Store))
             }),
     };
