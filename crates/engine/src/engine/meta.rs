@@ -207,20 +207,35 @@ impl Engine {
         // the link/execute path, but must not alter the cache key.
         let futures = inputs.iter().filter(|input| input.hashed).map(|input| {
             enclose!((self => engine, rc) async move {
-                engine
-                    .clone()
-                    .result_addr(
-                        rc,
-                        &input.r#ref.r#ref,
-                        OutputMatcher::None,
-                        &ResultOptions::default(),
-                    )
-                    .await
+                engine.key_result(rc, &input.r#ref.r#ref).await
             })
         });
 
         let results = crate::engine::fanout::join_all_failable(futures, fail_fast).await?;
         Ok((inputs, results))
+    }
+
+    /// The result of `dep` a consumer's key reads: no artifacts, only the
+    /// `artifacts_meta` its records key ([`keyed_entries`]). Memoized per
+    /// request, so staging's D7 check ([`check_staged_within_key`]) reads the
+    /// very entries the key did.
+    pub(crate) async fn key_result(
+        self: Arc<Self>,
+        rc: Arc<RequestState>,
+        dep: &Addr,
+    ) -> anyhow::Result<Arc<EResult>> {
+        self.result_addr(rc, dep, OutputMatcher::None, &ResultOptions::default())
+            .await
+    }
+}
+
+/// The [`OutputMatcher`] a consumer reads a dep referenced as `r` with (D2):
+/// the one group it names, or every group when it names none. The read side
+/// of [`selects`]: what it matches is what the key record holds.
+pub(crate) fn matcher_for(r: &TargetAddr) -> OutputMatcher {
+    match &r.output {
+        Some(g) => OutputMatcher::Exact(vec![g.clone()]),
+        None => OutputMatcher::All,
     }
 }
 
@@ -1014,5 +1029,13 @@ mod tests {
         assert!(selects(&any, "x") && selects(&any, ""));
         assert!(selects(&x, "x"));
         assert!(!selects(&x, "xx") && !selects(&x, ""));
+    }
+
+    #[test]
+    fn matcher_for_reads_what_selects_keys() {
+        let any = TargetAddr::parse("//dep:a", &PkgBuf::from("")).expect("addr");
+        let x = TargetAddr::parse("//dep:a|x", &PkgBuf::from("")).expect("addr");
+        assert!(matches!(matcher_for(&any), OutputMatcher::All));
+        assert!(matches!(matcher_for(&x), OutputMatcher::Exact(g) if g == ["x"]));
     }
 }

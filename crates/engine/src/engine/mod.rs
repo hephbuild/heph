@@ -70,6 +70,7 @@ pub mod fault_provider;
 mod result;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sign_in_fixture;
+mod transparent_merge;
 pub use credential::{Acquired, CredentialTeardown, ResolvedCredential, WalkStep};
 pub use credential_store::{CredentialStore, Material};
 pub use cwd::get_cwp;

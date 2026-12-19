@@ -23,7 +23,7 @@ use crate::engine::local_cache::{
 };
 use crate::engine::provider::TargetSpec;
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{OutputMatcher, PassthroughContent, ResultOptions};
+use crate::engine::result::{PassthroughContent, ResultOptions};
 use anyhow::Context;
 use async_trait::async_trait;
 use hcore::approval_notice::{NOTICE_READ_CAP, NoticeOrigin, NoticeRoots, NoticeSource};
@@ -201,12 +201,7 @@ impl Engine {
             let addr = &input.target.addr;
             let res = self
                 .clone()
-                .result_addr(
-                    rs.clone(),
-                    addr,
-                    OutputMatcher::Exact(input.output_names.clone()),
-                    &ResultOptions::default(),
-                )
+                .result_for(rs.clone(), &input.r#ref, &ResultOptions::default())
                 .await
                 .with_context(|| format!("resolving notice input {}", addr.format()))?;
             for artifact in &res.artifacts {

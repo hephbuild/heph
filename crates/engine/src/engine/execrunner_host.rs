@@ -148,7 +148,7 @@ impl EngineRunnerHost {
     /// in-flight target at once, and any attempt to re-execute it would block
     /// on the write lock — a hang whose only symptom is an ENOENT on a lock
     /// file, with nothing pointing at locks.
-    async fn resolve(&self, request_id: &str, addr: &Addr) -> anyhow::Result<RunnerConfig> {
+    async fn resolve(&self, request_id: &str, addr: &TargetAddr) -> anyhow::Result<RunnerConfig> {
         let (engine, rs) = self.request(request_id)?;
         // A spawn's runner failure is reported as text, as it always was:
         // only `prepare_runner`'s callers read its causes.
@@ -161,24 +161,24 @@ impl EngineRunnerHost {
 /// Resolve the runner target at `addr` on `rs` and return its parsed,
 /// validated config.
 ///
-/// The resolution is `result_addr` on `rs`, so it is an edge from `rs`'s
+/// The resolution is `result_for` on `rs`, so it is an edge from `rs`'s
 /// parent in that request's graph. `parsed`, when given, caches the parse by
 /// hashout (see [`EngineRunnerHost::parsed`]); the resolution itself is never
 /// cached.
 async fn resolve_config(
     engine: &Arc<Engine>,
     rs: Arc<RequestState>,
-    addr: &Addr,
+    addr: &TargetAddr,
     registry: &RunnerRegistry,
     parsed: Option<&Mutex<HashMap<String, RunnerConfig>>>,
 ) -> anyhow::Result<RunnerConfig> {
-    let formatted = addr.format();
+    let formatted = addr.r#ref.format();
 
-    // Always resolved, never memoized here — see `parsed`.
+    // Always resolved, never memoized here — see `parsed`. `addr` selects
+    // no group (refused in `prepare`, and a prepared runner is built from a
+    // bare address), so this reads every group: the config *is* the output.
     let res = Arc::clone(engine)
-        // `All`, not `None`: the config *is* the output, so a matcher that
-        // returns no artifacts leaves nothing to read.
-        .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
+        .result_for(rs, addr, &ResultOptions::default())
         .await
         // Typed causes kept: a credential walk tells a cycle from a skip by
         // its `CycleError`.
@@ -229,7 +229,14 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<hexecrunner::PreparedRunner> {
-        let cfg = resolve_config(self, rs, addr, &self.exec_runners, None).await?;
+        let cfg = resolve_config(
+            self,
+            rs,
+            &TargetAddr::from(addr.clone()),
+            &self.exec_runners,
+            None,
+        )
+        .await?;
         Ok(hexecrunner::PreparedRunner::new(
             addr.clone(),
             cfg,
@@ -373,10 +380,9 @@ impl RunnerHost for EngineRunnerHost {
             }
             .into());
         }
-        let addr = &addr.r#ref;
         let cfg = self.resolve(request_id, addr).await?;
         self.registry
-            .prepare(&addr.format(), &cfg, rewrite, tty, ctoken)
+            .prepare(&addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
             .await
     }
 }
