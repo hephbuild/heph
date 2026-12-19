@@ -2,6 +2,7 @@
 //! answers with, and that it is gone when its run is.
 
 use super::*;
+use crate::engine::credential_flight::{FlightKind, FlightOutcome, Phase};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Answers `answer:<token field>`; a refresh mints `fresh`, optionally waiting
@@ -364,6 +365,11 @@ async fn valid_material_is_served_while_a_fetch_runs() {
     let stored_cell = Arc::new(CredentialCell::default());
     stored_cell.store(acquired(material("stored", None)));
     let stored = socket.add(entry("git", Arc::clone(&stored_cell), lapsed("old")));
+    // A fetch is running on each cell, and never ends.
+    for c in [&cell, &stored_cell] {
+        seed_running(c, "k");
+        assert_eq!(c.flights.phase(), Some(Phase::Running));
+    }
 
     let answers = tokio::time::timeout(Duration::from_secs(5), async {
         (
@@ -376,6 +382,20 @@ async fn valid_material_is_served_while_a_fetch_runs() {
     assert_eq!(answers.0.expect("presented"), "answer:presented:");
     assert_eq!(answers.1.expect("stored"), "answer:stored:");
     assert_eq!(host.refreshes.load(Ordering::SeqCst), 0);
+    for c in [&cell, &stored_cell] {
+        assert_eq!(c.flights.len(), 1, "the fetch is still in the air");
+    }
+}
+
+/// A command flight on `key` in `cell`, at its source and never ending.
+fn seed_running(cell: &CredentialCell, key: &str) {
+    use futures::FutureExt as _;
+    let _ = cell
+        .flights
+        .join_or_create(key, FlightKind::Command, |seed| {
+            seed.phase.set(Phase::Running);
+            futures::future::pending::<FlightOutcome>().boxed().shared()
+        });
 }
 
 /// The presenter that reads a request gets the calling tool's stdin.
