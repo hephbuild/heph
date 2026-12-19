@@ -1639,7 +1639,7 @@ fn an_old_cdylib_is_refused_by_the_minimum() {
         &String::from_utf8_lossy(&out.stderr),
         &[
             "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.24.0)",
+            ", which loads ^0.25.0)",
         ],
     );
 }

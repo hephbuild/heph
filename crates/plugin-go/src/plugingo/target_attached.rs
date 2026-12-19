@@ -44,10 +44,6 @@ pub(crate) const TEST_PARAM: &str = "test";
 /// The one param of the bench families: the benchmark's name.
 pub(crate) const BENCH_PARAM: &str = "bench";
 
-/// The address args every Go run target is listed with: its variant, and the
-/// package that declares it (`VariantRef::to_args`).
-const LISTED_ARGS: &[&str] = &["v", "vp"];
-
 /// The family names, in the order `list` pushes them.
 pub(crate) const FAMILY_NAMES: &[&str] = &[
     "test_run",
@@ -351,7 +347,7 @@ pub(crate) fn runner_meta(
             params: Vec::new(),
             attach,
             endpoints: Vec::new(),
-            listed_args: listed_args(),
+            address_args: None,
         },
         pkg,
         binary.runner_name(),
@@ -433,7 +429,8 @@ pub(crate) fn entrypoint_meta(
             params,
             attach,
             endpoints,
-            listed_args: listed_args(),
+            // The provider's: the variant args (`v`, `vp`) it is listed with.
+            address_args: None,
         },
         pkg,
         family_name(binary, use_case),
@@ -467,10 +464,6 @@ fn attach_entry(files: &[String], bind: Option<(UseCase, &str)>) -> Option<Attac
             bind: BTreeMap::from([(use_case.param().to_string(), template.to_string())]),
         },
     })
-}
-
-fn listed_args() -> Vec<String> {
-    LISTED_ARGS.iter().map(|a| (*a).to_string()).collect()
 }
 
 /// `decl` through the one check every provider's meta goes through (I11).
@@ -920,9 +913,14 @@ mod tests {
                 unbound.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
                 [param]
             );
-            assert_eq!(
-                meta.listed_args.iter().map(|a| &**a).collect::<Vec<_>>(),
-                ["v", "vp"]
+            // It takes the provider's address args, the variant's `v` and
+            // `vp` among them, none of which a param may shadow.
+            assert_eq!(meta.address_args, None);
+            assert!(
+                params
+                    .iter()
+                    .all(|p| !crate::plugingo::provider::VARIANT_ARGS.contains(p)),
+                "{params:?}"
             );
             let doc = meta.doc.as_ref().expect("doc");
             assert_eq!(&**doc.title(), title);

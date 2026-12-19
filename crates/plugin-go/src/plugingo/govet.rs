@@ -36,9 +36,9 @@
 use anyhow::Context;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
-use hplugin::provider::{MetaDecl, TargetMeta, TargetSpec};
+use hplugin::provider::{MetaDecl, MetaError, TargetMeta, TargetSpec};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 // Only the test-only `govet_addr` builds an addr from scratch; production resolves
 // it from the `govet` option instead (see `ProviderInner::govet_tool_addr`).
@@ -120,17 +120,21 @@ pub fn url_template(tag: &str) -> String {
 /// The download target's meta: `goos` and `goarch`, both required. Required,
 /// not defaulted to the host: the provider binds them in every address it
 /// makes, and a default would give the bare address a URL the go plugin never
-/// asks for.
+/// asks for. It takes no address arg besides them. Built once: a `get`
+/// shares the `Arc`.
 pub fn meta() -> anyhow::Result<Option<Arc<TargetMeta>>> {
-    let decl = MetaDecl {
-        params: vec![
-            (GOOS_PARAM.to_string(), None),
-            (GOARCH_PARAM.to_string(), None),
-        ],
-        ..Default::default()
-    };
-    let checked = TargetMeta::check(&decl).context("go provider: the meta of heph-govet")?;
-    Ok(checked.meta.map(Arc::new))
+    static META: LazyLock<Result<Option<Arc<TargetMeta>>, MetaError>> = LazyLock::new(|| {
+        let decl = MetaDecl {
+            params: vec![
+                (GOOS_PARAM.to_string(), None),
+                (GOARCH_PARAM.to_string(), None),
+            ],
+            address_args: Some(Vec::new()),
+            ..Default::default()
+        };
+        TargetMeta::check(&decl).map(|c| c.meta.map(Arc::new))
+    });
+    META.clone().context("go provider: the meta of heph-govet")
 }
 
 /// Lookup key for a `heph-govet` binary SHA-256 in the provider's `checksums`

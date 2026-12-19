@@ -78,9 +78,11 @@ pub struct MetaDecl {
     pub attach: Vec<AttachDecl>,
     /// In declaration order. Empty is none declared, as for `params`.
     pub endpoints: Vec<EndpointDecl>,
-    /// The address args the provider lists the target with (plugin-go's `v`).
-    /// A param may not share a name with one (I3).
-    pub listed_args: Vec<String>,
+    /// The address args the target takes, in place of its provider's
+    /// (`Provider::address_args`): `Some(vec![])` takes none, `None` keeps
+    /// the provider's. A provider sets it; a BUILD file cannot. A param may
+    /// not share a name with one, nor a bind set one (I3).
+    pub address_args: Option<Vec<String>>,
 }
 
 /// A target's checked metadata.
@@ -91,9 +93,13 @@ pub struct TargetMeta {
     pub attach: Vec<AttachEntry>,
     /// Sorted by name, names and default ports distinct.
     pub endpoints: Vec<EndpointSpec>,
-    /// The address args the provider lists the target with, disjoint from
-    /// `params`.
-    pub listed_args: BTreeSet<Arc<str>>,
+    /// The address args the target takes, in place of its provider's
+    /// (`Provider::address_args`): `Some` of an empty set takes none, `None`
+    /// keeps the provider's. Disjoint from `params`, and no bind sets one
+    /// (`None` has no list here to check them against). Like the rest of the
+    /// meta it reaches no hash: it only decides which args the engine
+    /// accepts on the address.
+    pub address_args: Option<BTreeSet<Arc<str>>>,
 }
 
 /// Why a declaration is refused.
@@ -114,8 +120,12 @@ pub enum MetaError {
     DuplicateParam(String),
     #[error("{0} params declared; at most {MAX_PARAMS} are allowed")]
     TooManyParams(usize),
-    #[error("param `{0}` has the name of an arg the target is listed with; pick another name")]
-    ParamIsListedArg(String),
+    #[error("param `{0}` has the name of an address arg of the target; pick another name")]
+    ParamIsAddressArg(String),
+    #[error("address args: an arg name is empty")]
+    EmptyAddressArg,
+    #[error("address arg `{0}` is named twice")]
+    DuplicateAddressArg(String),
     #[error("{0} attach entries declared; at most {MAX_ATTACH_ENTRIES} are allowed")]
     TooManyEntries(usize),
     #[error("attach: {0}")]
@@ -125,8 +135,8 @@ pub enum MetaError {
          `params = {{\"{key}\": heph.core.param()}}`"
     )]
     BindUndeclared { key: String },
-    #[error("attach: bind `{key}` is an arg the target is listed with, which a bind cannot set")]
-    BindListedArg { key: String },
+    #[error("attach: bind `{key}` is an address arg of the target, which a bind cannot set")]
+    BindAddressArg { key: String },
     #[error("endpoints: {0}")]
     EndpointName(InvalidEndpointName),
     #[error("{0} endpoints declared; at most {MAX_ENDPOINTS} are allowed")]
@@ -210,11 +220,25 @@ fn check_endpoint(decl: &EndpointDecl) -> Result<EndpointSpec, MetaError> {
     })
 }
 
+/// Declared address args as a set, refusing one named twice. An empty name
+/// is refused by [`TargetMeta::validate`].
+fn address_arg_set(args: &[String]) -> Result<BTreeSet<Arc<str>>, MetaError> {
+    let mut set = BTreeSet::new();
+    for a in args {
+        if !set.insert(Arc::<str>::from(a.as_str())) {
+            return Err(MetaError::DuplicateAddressArg(a.clone()));
+        }
+    }
+    Ok(set)
+}
+
 /// A checked declaration and what normalizing its doc changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Checked {
     /// `None` when nothing is declared: no doc, no params, no attach, no
-    /// endpoints. The common target carries no metadata and costs one `None`.
+    /// endpoints, no address args (`None`; `Some(vec![])` declares that the
+    /// target takes none). The common target carries no metadata and costs
+    /// one `None`.
     pub meta: Option<TargetMeta>,
     pub warnings: Vec<DocWarning>,
 }
@@ -233,6 +257,7 @@ impl TargetMeta {
             && decl.params.is_empty()
             && decl.attach.is_empty()
             && decl.endpoints.is_empty()
+            && decl.address_args.is_none()
         {
             return Ok(Checked {
                 meta: None,
@@ -274,12 +299,17 @@ impl TargetMeta {
             .map(check_endpoint)
             .collect::<Result<Vec<_>, _>>()?;
         endpoints.sort_by(|a, b| a.name.cmp(&b.name));
+        let address_args = decl
+            .address_args
+            .as_deref()
+            .map(address_arg_set)
+            .transpose()?;
         let meta = TargetMeta {
             doc,
             params,
             attach,
             endpoints,
-            listed_args: decl.listed_args.iter().map(|a| a.as_str().into()).collect(),
+            address_args,
         };
         meta.validate()?;
         Ok(Checked {
@@ -288,8 +318,28 @@ impl TargetMeta {
         })
     }
 
-    /// The checks across fields: params disjoint from the listed args, every
-    /// bind key a declared param, endpoint names and default ports distinct.
+    /// A meta that declares nothing but the address args its target takes:
+    /// what a provider returns for a target with no doc, params or attach
+    /// that reads its own args rather than its provider's. Empty takes none.
+    /// Checked as any meta is; build it once and share the `Arc` rather than
+    /// building one per `get`.
+    pub fn with_address_args<I, S>(args: I) -> Result<Arc<Self>, MetaError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let args: Vec<String> = args.into_iter().map(Into::into).collect();
+        let meta = Self {
+            address_args: Some(address_arg_set(&args)?),
+            ..Self::default()
+        };
+        meta.validate()?;
+        Ok(Arc::new(meta))
+    }
+
+    /// The checks across fields: params disjoint from the address args, no
+    /// empty address arg, every bind key a declared param and none an
+    /// address arg, endpoint names and default ports distinct.
     pub fn validate(&self) -> Result<(), MetaError> {
         if self.params.len() > MAX_PARAMS {
             return Err(MetaError::TooManyParams(self.params.len()));
@@ -297,16 +347,17 @@ impl TargetMeta {
         if self.attach.len() > MAX_ATTACH_ENTRIES {
             return Err(MetaError::TooManyEntries(self.attach.len()));
         }
-        if let Some(p) = self
-            .params
-            .keys()
-            .find(|p| self.listed_args.contains(p.as_str()))
-        {
-            return Err(MetaError::ParamIsListedArg(p.as_str().to_owned()));
+        if let Some(args) = &self.address_args {
+            if args.iter().any(|a| a.is_empty()) {
+                return Err(MetaError::EmptyAddressArg);
+            }
+            if let Some(p) = self.params.keys().find(|p| args.contains(p.as_str())) {
+                return Err(MetaError::ParamIsAddressArg(p.as_str().to_owned()));
+            }
         }
         for (key, _) in self.attach.iter().flat_map(AttachEntry::bind) {
-            if self.listed_args.contains(key) {
-                return Err(MetaError::BindListedArg {
+            if self.address_args.as_ref().is_some_and(|a| a.contains(key)) {
+                return Err(MetaError::BindAddressArg {
                     key: key.to_string(),
                 });
             }
@@ -387,7 +438,10 @@ impl TargetMeta {
                 .collect(),
             attach: self.attach.iter().map(AttachEntry::to_decl).collect(),
             endpoints: self.endpoints.iter().map(EndpointSpec::to_decl).collect(),
-            listed_args: self.listed_args.iter().map(|a| a.to_string()).collect(),
+            address_args: self
+                .address_args
+                .as_ref()
+                .map(|args| args.iter().map(|a| a.to_string()).collect()),
         }
     }
 }
@@ -599,7 +653,7 @@ mod tests {
     }
 
     /// The validation half of `bind_templates` that needs the target: a key
-    /// that is not a declared param, a key equal to a listed arg.
+    /// that is not a declared param, a key equal to an address arg.
     #[test]
     fn bind_keys_are_declared_params() {
         let entry = |key: &str| AttachDecl {
@@ -611,7 +665,7 @@ mod tests {
         let decl = |key: &str| MetaDecl {
             params: params(&[("test", None)]),
             attach: vec![entry(key)],
-            listed_args: vec!["v".into()],
+            address_args: Some(vec!["v".into()]),
             ..MetaDecl::default()
         };
         meta(decl("test")).expect("a declared param");
@@ -621,16 +675,16 @@ mod tests {
         );
         assert_eq!(
             meta(decl("v")),
-            Err(MetaError::BindListedArg { key: "v".into() })
+            Err(MetaError::BindAddressArg { key: "v".into() })
         );
-        // A param may not share a listed arg's name (plugin-go's `v`).
+        // With the provider's args (`None`) there is no list to check a bind
+        // against: an undeclared key is still refused as one.
         assert_eq!(
             meta(MetaDecl {
-                params: params(&[("v", None)]),
-                listed_args: vec!["v".into()],
-                ..MetaDecl::default()
+                address_args: None,
+                ..decl("v")
             }),
-            Err(MetaError::ParamIsListedArg("v".into()))
+            Err(MetaError::BindUndeclared { key: "v".into() })
         );
     }
 
@@ -702,7 +756,6 @@ mod tests {
     fn nothing_declared_is_none() {
         let c = TargetMeta::check(&MetaDecl {
             doc: Some("  \n ".into()),
-            listed_args: vec!["v".into()],
             ..MetaDecl::default()
         })
         .expect("ok");
@@ -774,9 +827,80 @@ mod tests {
                 },
                 endpoint("inspect", "v8-inspector", 9229),
             ],
-            listed_args: vec!["v".into()],
+            address_args: Some(vec!["tool".into(), "runner".into()]),
         })
         .expect("ok");
         assert_eq!(TargetMeta::check(&m.to_decl()).expect("ok").meta, Some(m));
+    }
+
+    /// `Some(vec![])` (takes no address arg) and `None` (takes its
+    /// provider's) stay distinct through the check: a decl naming only its
+    /// address args, even none, is a meta, not "declares nothing".
+    #[test]
+    fn address_args_keep_none_and_empty_distinct() {
+        let checked = |args: Option<Vec<String>>| {
+            TargetMeta::check(&MetaDecl {
+                address_args: args,
+                ..MetaDecl::default()
+            })
+            .expect("ok")
+            .meta
+        };
+        assert_eq!(checked(None), None);
+        let none = checked(Some(vec![])).expect("a meta");
+        assert_eq!(none.address_args, Some(BTreeSet::new()));
+        let own = checked(Some(vec!["tool".into(), "runner".into()])).expect("a meta");
+        let want: BTreeSet<Arc<str>> = ["runner".into(), "tool".into()].into();
+        assert_eq!(own.address_args.as_ref(), Some(&want));
+        assert_eq!(
+            TargetMeta::check(&own.to_decl()).expect("ok").meta,
+            Some(own)
+        );
+
+        let built = TargetMeta::with_address_args(Vec::<String>::new()).expect("ok");
+        assert_eq!(*built, none);
+        let built = TargetMeta::with_address_args(["tool", "runner"]).expect("ok");
+        assert_eq!(built.address_args, Some(want));
+    }
+
+    #[test]
+    fn address_args_checked() {
+        // A param may not share an address arg's name.
+        assert_eq!(
+            meta(MetaDecl {
+                params: params(&[("tool", None)]),
+                address_args: Some(vec!["tool".into()]),
+                ..MetaDecl::default()
+            }),
+            Err(MetaError::ParamIsAddressArg("tool".into()))
+        );
+        assert_eq!(
+            meta(MetaDecl {
+                address_args: Some(vec!["os".into(), "arch".into(), "os".into()]),
+                ..MetaDecl::default()
+            }),
+            Err(MetaError::DuplicateAddressArg("os".into()))
+        );
+        assert_eq!(
+            meta(MetaDecl {
+                address_args: Some(vec!["os".into(), String::new()]),
+                ..MetaDecl::default()
+            }),
+            Err(MetaError::EmptyAddressArg)
+        );
+        assert_eq!(
+            TargetMeta::with_address_args(["os", "os"]),
+            Err(MetaError::DuplicateAddressArg("os".into()))
+        );
+        assert_eq!(
+            TargetMeta::with_address_args([""]),
+            Err(MetaError::EmptyAddressArg)
+        );
+        // With `None` there is no list here to check a param against.
+        meta(MetaDecl {
+            params: params(&[("tool", None)]),
+            ..MetaDecl::default()
+        })
+        .expect("ok");
     }
 }

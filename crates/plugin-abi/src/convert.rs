@@ -996,7 +996,13 @@ pub fn target_meta_to_pb(m: &TargetMeta) -> pb::TargetMeta {
         params: meta_params_to_pb(&decl.params),
         attach: decl.attach.iter().map(attach_decl_to_pb).collect(),
         endpoints: decl.endpoints.iter().map(endpoint_decl_to_pb).collect(),
-        listed_args: decl.listed_args,
+        address_args: decl
+            .address_args
+            .map(|values| pb::StringSet {
+                values,
+                ..Default::default()
+            })
+            .into(),
         ..Default::default()
     }
 }
@@ -1020,7 +1026,7 @@ pub fn target_meta_from_pb(
             params: meta_params_from_pb(m.params)?,
             attach: m.attach.into_iter().map(attach_decl_from_pb).collect(),
             endpoints: endpoint_decls_from_pb(m.endpoints)?,
-            listed_args: m.listed_args,
+            address_args: m.address_args.into_option().map(|s| s.values),
         })
     })()
     .with_context(|| format!("decoding the metadata of {addr}"))?;
@@ -2744,11 +2750,53 @@ pub fn get_not_found_pb() -> pb::GetError {
     }
 }
 
+/// The wire `GetError` of a `get` whose target does not take one of the
+/// address's args.
+pub fn get_arg_refused_pb(r: &hplugin::provider::ArgRefused) -> pb::GetError {
+    pb::GetError {
+        outcome: Some(pb::get_error::Outcome::ArgRefused(Box::new(
+            pb::get_error::ArgRefused {
+                arg: Some(r.arg.clone()),
+                address_args: r.address_args.clone(),
+                params: r.params.iter().map(|p| p.as_str().to_owned()).collect(),
+                required: r.required.iter().map(|p| p.as_str().to_owned()).collect(),
+                ..Default::default()
+            },
+        ))),
+        ..Default::default()
+    }
+}
+
+/// [`get_arg_refused_pb`], read back. A param name that is not one is an
+/// error: the plugin answered with something no target can declare.
+fn arg_refused_from_pb(
+    r: pb::get_error::ArgRefused,
+) -> anyhow::Result<hplugin::provider::ArgRefused> {
+    fn names(names: &[String], field: &str) -> anyhow::Result<Vec<hmodel::htaddr::ParamName>> {
+        names
+            .iter()
+            .map(|p| {
+                hmodel::htaddr::ParamName::new(p).with_context(|| {
+                    format!("GetError.arg_refused.{field}: `{}`", p.escape_debug())
+                })
+            })
+            .collect()
+    }
+    let params = names(&r.params, "params")?;
+    let required_params = names(&r.required, "required")?;
+    Ok(hplugin::provider::ArgRefused {
+        arg: required(r.arg, "GetError.arg_refused.arg")?,
+        address_args: r.address_args,
+        params,
+        required: required_params,
+    })
+}
+
 /// The host's error for a plugin's `GetError` reply to a `get` of `addr`: a
-/// not-found, or the plugin's error ([`error_from_pb_of`] at the spec stage,
-/// for `plugin`), where a cycle that names no path is one known only to pass
-/// through `addr`. A missing outcome is an error, never a not-found, which
-/// would read as "no such target".
+/// not-found, an arg its target refuses, or the plugin's error
+/// ([`error_from_pb_of`] at the spec stage, for `plugin`), where a cycle that
+/// names no path is one known only to pass through `addr`. A missing outcome
+/// is an error, never a not-found, which would read as "no such target".
 pub fn get_error_from_pb(
     ge: pb::GetError,
     addr: &Addr,
@@ -2757,6 +2805,10 @@ pub fn get_error_from_pb(
     use hplugin::provider::GetError;
     match required(ge.outcome, "GetError.outcome") {
         Ok(pb::get_error::Outcome::NotFound(_)) => GetError::NotFound,
+        Ok(pb::get_error::Outcome::ArgRefused(r)) => match arg_refused_from_pb(*r) {
+            Ok(r) => GetError::ArgRefused(r),
+            Err(e) => GetError::Other(e.context(format!("decoding the refusal of `{addr}`"))),
+        },
         Ok(pb::get_error::Outcome::Error(e)) => GetError::Other(error_from_pb_with(
             *e,
             Stage::Spec,
@@ -4503,7 +4555,7 @@ mod tests {
                 },
             ],
             endpoints: rich_endpoints(),
-            listed_args: vec!["v".into()],
+            address_args: Some(vec!["v".into()]),
         };
         TargetMeta::check(&decl)
             .expect("valid")
@@ -4530,6 +4582,116 @@ mod tests {
         // A declaration of nothing is none, like a BUILD file's.
         let empty = target_meta_from_pb(Some(pb::TargetMeta::default()), &addr).expect("ok");
         assert_eq!(empty, None);
+    }
+
+    /// A target's own address args cross in its meta with their presence:
+    /// absent is the provider's, present and empty is none, which must not
+    /// read as absent (nor as a meta that declares nothing).
+    #[test]
+    fn meta_address_args_cross_with_presence() {
+        let addr = hmodel::htaddr::parse_addr("//p:t").expect("addr");
+        for args in [
+            None,
+            Some(vec![]),
+            Some(vec!["tool".to_owned(), "runner".to_owned()]),
+        ] {
+            // Beside a param, so the meta exists in every case.
+            let meta = TargetMeta::check(&MetaDecl {
+                params: vec![("test".into(), None)],
+                address_args: args.clone(),
+                ..MetaDecl::default()
+            })
+            .expect("valid")
+            .meta
+            .expect("declares something");
+            let wire = pb::GetResponse {
+                meta: Some(target_meta_to_pb(&meta)).into(),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let gr = pb::GetResponse::decode_from_slice(&wire).expect("decode");
+            let back = target_meta_from_pb(gr.meta.into_option(), &addr)
+                .expect("valid")
+                .expect("a meta");
+            assert_eq!(*back, meta, "{args:?}");
+            let mut sorted = args.clone();
+            if let Some(a) = sorted.as_mut() {
+                a.sort();
+            }
+            assert_eq!(back.to_decl().address_args, sorted);
+        }
+        // Only address args, and none of them: still a meta.
+        let none = TargetMeta::with_address_args(Vec::<String>::new()).expect("valid");
+        let back = target_meta_from_pb(Some(target_meta_to_pb(&none)), &addr)
+            .expect("valid")
+            .expect("a meta");
+        assert_eq!(back.address_args, Some(Default::default()));
+        // A param named like an address arg is refused at decode, typed.
+        let bad = pb::TargetMeta {
+            params: meta_params_to_pb(&[("tool".into(), None)]),
+            address_args: Some(pb::StringSet {
+                values: vec!["tool".into()],
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        let err = target_meta_from_pb(Some(bad), &addr).expect_err("refused");
+        assert_eq!(
+            err.chain()
+                .find_map(|c| c.downcast_ref::<hplugin::provider::MetaError>())
+                .cloned(),
+            Some(hplugin::provider::MetaError::ParamIsAddressArg(
+                "tool".into()
+            ))
+        );
+    }
+
+    /// A refused arg crosses as itself, never as a not-found or an error;
+    /// a param name no target could declare fails the decode, naming it.
+    #[test]
+    fn arg_refused_crosses_as_itself() {
+        use hplugin::provider::{ArgRefused, GetError};
+        let asked = hmodel::htaddr::parse_addr("//p:t@tool=x").expect("addr");
+        let name = |n: &str| hmodel::htaddr::ParamName::new(n).expect("name");
+        let sent = ArgRefused {
+            arg: "tool".to_owned(),
+            address_args: vec!["v".to_owned(), "vp".to_owned()],
+            params: vec![name("test"), name("count")],
+            required: vec![name("test")],
+        };
+        // Nothing taken at all, and something with a required param: both
+        // cross as themselves, each list kept apart from the others.
+        let empty = ArgRefused {
+            arg: "tool".to_owned(),
+            address_args: vec![],
+            params: vec![],
+            required: vec![],
+        };
+        for sent in [&sent, &empty] {
+            match get_error_from_pb(via_bytes(&get_arg_refused_pb(sent)), &asked, Some("p")) {
+                GetError::ArgRefused(back) => assert_eq!(&back, sent),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+        }
+
+        for field in ["params", "required"] {
+            let mut bad = get_arg_refused_pb(&sent);
+            if let Some(pb::get_error::Outcome::ArgRefused(r)) = bad.outcome.as_mut() {
+                match field {
+                    "params" => r.params.push("Not A Name".to_owned()),
+                    _ => r.required.push("Not A Name".to_owned()),
+                }
+            }
+            match get_error_from_pb(via_bytes(&bad), &asked, Some("p")) {
+                GetError::Other(e) => {
+                    let msg = format!("{e:#}");
+                    assert!(msg.contains("Not A Name"), "{msg}");
+                    assert!(msg.contains(&format!("arg_refused.{field}")), "{msg}");
+                }
+                other => panic!("expected an error, got {other:?}"),
+            }
+        }
     }
 
     /// `abi_invalid_meta_refused` (I11): a plugin's meta goes through the
@@ -6572,7 +6734,7 @@ nested: { a: 1, b: [x, y] }
         let asked = hmodel::htaddr::parse_addr("//p:t").expect("addr");
         match get_error_from_pb(via_bytes(&get_error_to_pb(&err)), &asked, None) {
             hplugin::provider::GetError::Other(back) => check(&back),
-            hplugin::provider::GetError::NotFound => panic!("not found"),
+            other => panic!("expected an error, got {other:?}"),
         }
 
         // RunFailure: with an exit, the exit rides above the diagnostic.
@@ -6626,7 +6788,7 @@ nested: { a: 1, b: [x, y] }
             hplugin::provider::GetError::Other(back) => {
                 plain(&back, &["getting //p:t", "plain failure"]);
             }
-            hplugin::provider::GetError::NotFound => panic!("not found"),
+            other => panic!("expected an error, got {other:?}"),
         }
 
         // RunFailure: the exit is still a remote process's.
@@ -7293,7 +7455,7 @@ nested: { a: 1, b: [x, y] }
         };
         match get_error_from_pb(via_bytes(&ge), asked, None) {
             hplugin::provider::GetError::Other(e) => e,
-            hplugin::provider::GetError::NotFound => panic!("not found"),
+            other => panic!("expected an error, got {other:?}"),
         }
     }
 
@@ -7480,7 +7642,7 @@ nested: { a: 1, b: [x, y] }
                 crate::decode(&get_error_to_pb(&err).encode_to_vec()).expect("bytes");
             match get_error_from_pb(ge, &asked, Some("p")) {
                 hplugin::provider::GetError::Other(e) => e,
-                hplugin::provider::GetError::NotFound => panic!("not found"),
+                other => panic!("expected an error, got {other:?}"),
             }
         };
         let back = get(with_diag());
@@ -7742,7 +7904,7 @@ nested: { a: 1, b: [x, y] }
                     assert_eq!(chain_texts(&back), chain_texts(sent), "{sent:#}");
                     back
                 }
-                hplugin::provider::GetError::NotFound => panic!("not found"),
+                other => panic!("expected an error, got {other:?}"),
             }
         };
         let d = Diagnostic::new(Stage::Spec, "bad option").with_plugin("p");

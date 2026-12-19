@@ -908,14 +908,15 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         params: params_a,
         attach: attach_a,
         endpoints: endpoints_a,
-        listed_args: _,
+        // A declaration cannot set it: `None` on both sides.
+        address_args: _,
     } = meta_a.as_deref().unwrap_or(&empty);
     let TargetMeta {
         doc: doc_b,
         params: params_b,
         attach: attach_b,
         endpoints: endpoints_b,
-        listed_args: _,
+        address_args: _,
     } = meta_b.as_deref().unwrap_or(&empty);
     if doc_a != doc_b {
         out.push("doc".to_string());
@@ -7130,6 +7131,9 @@ target(name = "t", driver = "d", entrypoint = True,
         }
         assert!(t.config.contains_key("entrypoint"));
         let meta = t.meta.as_deref().expect("meta");
+        // A BUILD target cannot name its own address args: it takes its
+        // provider's.
+        assert_eq!(meta.address_args, None);
         let doc = meta.doc.as_ref().expect("doc");
         // Normalized with a warning, never refused (D21).
         assert_eq!(doc.title().as_ref(), "Run test");

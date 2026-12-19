@@ -574,6 +574,85 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// #772: an arg of another go target (the probe's `tool`) on a package
+/// target is refused, typed, naming the target and what it takes (its
+/// variant args and its params), rather than failing as "not found"; and
+/// the probe, which names its own args, refuses a package target's `v`.
+#[tokio::test]
+async fn plugin_go_refuses_another_targets_arg_typed() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("attached")?)?;
+    let refusal = |err: &anyhow::Error| match downcast_chain_ref::<ParamError>(err) {
+        Some(ParamError::UndeclaredArg {
+            arg,
+            declared,
+            provider,
+            provider_args,
+            required,
+            ..
+        }) => Some((
+            arg.clone(),
+            declared.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            provider.to_string(),
+            provider_args.clone(),
+            required.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+        )),
+        _ => None,
+    };
+
+    let stray = addr("two", "test_run", &[("v", "host"), ("tool", "x")]);
+    let err = ws
+        .engine
+        .clone()
+        .get_spec(ws.engine.new_state(), &stray)
+        .await
+        .err()
+        .with_context(|| format!("{stray} resolved"))?;
+    assert_eq!(
+        refusal(&err),
+        Some((
+            "tool".to_owned(),
+            vec!["test".to_owned()],
+            "go".to_owned(),
+            ["debug", "race", "v", "vp"].map(str::to_owned).to_vec(),
+            // The family's required param, which the address leaves unbound.
+            vec!["test".to_owned()],
+        )),
+        "{err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("`tool` is not an arg of this target"),
+        "{err:#}"
+    );
+    assert!(
+        resolve(&ws, &stray).await?.is_none(),
+        "a selection skips it"
+    );
+
+    let probe = addr(
+        "@heph/go/probe",
+        "goroot",
+        &[
+            ("tool", "//@heph/go/toolchain/host:go"),
+            ("runner", "local"),
+            ("v", "host"),
+        ],
+    );
+    let err = ws
+        .engine
+        .clone()
+        .get_spec(ws.engine.new_state(), &probe)
+        .await
+        .err()
+        .with_context(|| format!("{probe} resolved"))?;
+    assert_eq!(
+        refusal(&err).map(|(arg, _, _, args, _)| (arg, args)),
+        Some(("v".to_owned(), vec!["runner".to_owned(), "tool".to_owned()])),
+        "{err:#}"
+    );
+    Ok(())
+}
+
 // `test_run` runs the one test its address names, anchored (TestA, not
 // TestAB); `test_file` runs the alternation. Under `pre_run` the value
 // reaches the binary from the environment, one argv element whatever it
