@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/golangci/gofmt v0.0.0-20260820135601-e84e05053792
 	github.com/golangci/golangci-lint/v2 v2.14.0
+	github.com/securego/gosec/v2 v2.29.0
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/pflag v1.0.10
 	github.com/spf13/viper v1.12.0
@@ -173,7 +174,6 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 	github.com/sashamelentyev/interfacebloat v1.1.0 // indirect
 	github.com/sashamelentyev/usestdlibvars v1.29.0 // indirect
-	github.com/securego/gosec/v2 v2.29.0 // indirect
 	github.com/sivchari/containedctx v1.0.3 // indirect
 	github.com/sonatard/noctx v0.5.1 // indirect
 	github.com/sourcegraph/go-diff v0.9.0 // indirect

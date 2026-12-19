@@ -181,6 +181,12 @@ func main() {
 		runFormat(os.Args[2:])
 		return
 	}
+	// gosec resolves a name shared by two imports in map order: refuse to
+	// run if the hook that gives each import its own name did not take
+	// (D59, gosec_imports.go).
+	if err := checkGosecImportNames(); err != nil {
+		fatal(err.Error())
+	}
 
 	opts, rest, err := parseHephArgs(os.Args[1:])
 	if err != nil {
