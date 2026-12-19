@@ -1162,7 +1162,10 @@ impl Engine {
         let runner_addr = match &source.kind {
             SourceKind::Exec { runner, .. } => runner
                 .as_deref()
-                .map(|r| self.parse_credential_addr(r, addr))
+                .map(|r| {
+                    self.parse_credential_addr(r, addr)
+                        .map(crate::engine::driver::TargetAddr::from)
+                })
                 .transpose()?,
             _ => None,
         };
@@ -1337,7 +1340,8 @@ impl Engine {
                 .is_err()
                 .then(|| format!("`{program}` not found on PATH")));
         };
-        let runner_addr = self.parse_credential_addr(runner, addr)?;
+        let runner_addr =
+            crate::engine::driver::TargetAddr::from(self.parse_credential_addr(runner, addr)?);
         // `command -v` through a POSIX shell is the portable "does this resolve
         // here" question, and it is the only one that can be asked *inside*
         // another environment without running the tool itself.
@@ -1672,7 +1676,10 @@ impl Engine {
         }
 
         let runner_addr = runner
-            .map(|r| self.parse_credential_addr(r, addr))
+            .map(|r| {
+                self.parse_credential_addr(r, addr)
+                    .map(crate::engine::driver::TargetAddr::from)
+            })
             .transpose()?;
         // The probe answered with `which::which` against *this* PATH, so the
         // spawn has to ask the same question or the two disagree: a bare program

@@ -426,8 +426,7 @@ impl<'io> RunLog<'io> {
         // a named runner says what it actually executed, as `output` does.
         let handle = spawned.map_err(|e| match runner.addr {
             Some(addr) => anyhow::Error::new(e).context(format!(
-                "exec runner {} spawned {:?}",
-                addr.format(),
+                "exec runner {addr} spawned {:?}",
                 spawned_as.program
             )),
             None => anyhow::Error::new(e),

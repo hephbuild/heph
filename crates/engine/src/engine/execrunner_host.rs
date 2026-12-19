@@ -8,13 +8,14 @@
 //! construction, the same way `hproc`'s supervisor sink is.
 
 use crate::engine::Engine;
+use crate::engine::driver::TargetAddr;
+use crate::engine::expand::RunnerGroupSelection;
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{OutputMatcher, ResultOptions};
+use crate::engine::result::ResultOptions;
 use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::registry::RunnerRegistry;
 use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
-use hmodel::htaddr::Addr;
 use hplugin::eresult::EResult;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -144,15 +145,15 @@ impl EngineRunnerHost {
     /// in-flight target at once, and any attempt to re-execute it would block
     /// on the write lock — a hang whose only symptom is an ENOENT on a lock
     /// file, with nothing pointing at locks.
-    async fn resolve(&self, request_id: &str, addr: &Addr) -> anyhow::Result<RunnerConfig> {
-        let formatted = addr.format();
+    async fn resolve(&self, request_id: &str, addr: &TargetAddr) -> anyhow::Result<RunnerConfig> {
+        let formatted = addr.r#ref.format();
         let (engine, rs) = self.request(request_id)?;
 
-        // Always resolved, never memoized here — see `parsed`.
+        // Always resolved, never memoized here — see `parsed`. `addr` selects
+        // no group (refused in `prepare`), so this reads every group: the
+        // config *is* the output.
         let res = engine
-            // `All`, not `None`: the config *is* the output, so a matcher that
-            // returns no artifacts leaves nothing to read.
-            .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
+            .result_for(rs, addr, &ResultOptions::default())
             .await
             .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
 
@@ -201,14 +202,57 @@ impl RunnerHost for EngineRunnerHost {
     async fn prepare(
         &self,
         request_id: &str,
-        addr: &Addr,
+        addr: &TargetAddr,
         rewrite: SpecRewrite,
         tty: bool,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<PrepareOutcome> {
+        // The config is the whole output, read with `All`: a `|group` would
+        // key one group of what is read here (D3). Refused whatever the
+        // driver labelled the input, before anything is resolved.
+        if addr.output.is_some() {
+            return Err(RunnerGroupSelection {
+                consumer: None,
+                runner: addr.clone(),
+                at: None,
+            }
+            .into());
+        }
         let cfg = self.resolve(request_id, addr).await?;
         self.registry
-            .prepare(&addr.format(), &cfg, rewrite, tty, ctoken)
+            .prepare(&addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hcore::hasync::StdCancellationToken;
+    use hmodel::htpkg::PkgBuf;
+    use std::path::PathBuf;
+
+    /// The host refuses a runner ref that selects a group, whatever the
+    /// driver labelled the input (D3): before it resolves anything, so the
+    /// refusal holds with no engine behind it.
+    #[tokio::test]
+    async fn runner_host_refuses_group_ref() {
+        let host = EngineRunnerHost::new(Weak::new(), Arc::new(RunnerRegistry::with_builtins()));
+        let rewrite = SpecRewrite {
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: PathBuf::from("/"),
+        };
+        let runner = TargetAddr::parse("//t:r|g", &PkgBuf::from("")).expect("ref");
+        let ctoken = StdCancellationToken::new();
+        let err = match host.prepare("req", &runner, rewrite, false, &ctoken).await {
+            Ok(_) => panic!("a runner ref with a |group was prepared"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            format!("{err:#}"),
+            r#"runner "//t:r|g" selects output group "g": a runner is read whole, so it takes no |group; name it "//t:r""#
+        );
     }
 }

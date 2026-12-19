@@ -554,9 +554,9 @@ async fn test_indirect_cyclic_dep_detected() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `link` checks every runtime input's named output. Under keep-going it
-/// reports each one that does not exist; under fail-fast, the first in input
-/// order.
+/// Every input's named output is checked before `link`, at expansion (K3).
+/// Under keep-going each one that does not exist is reported; under
+/// fail-fast, the first in input order.
 #[tokio::test]
 async fn link_reports_each_missing_named_output() -> anyhow::Result<()> {
     let ws = Workspace::with_static(vec![
@@ -587,21 +587,27 @@ async fn link_reports_each_missing_named_output() -> anyhow::Result<()> {
                 .map(|_linked| ())
         }
     };
-    let missing_a = "Output 'nope_a' not found in target '//link:a'";
-    let missing_b = "Output 'nope_b' not found in target '//link:b'";
+    let missing_a = r#"//link:consumer: input "//link:a|nope_a" in `deps`: //link:a declares no output group "nope_a" (it declares only an unnamed output)"#;
+    let missing_b = r#"//link:consumer: input "//link:b|nope_b" in `deps`: //link:b declares no output group "nope_b" (it declares only an unnamed output)"#;
 
     let err = link(false)
         .await
         .err()
         .context("keep-going link must fail")?;
-    let multi = err
-        .downcast_ref::<heph::engine::error::MultiError>()
-        .with_context(|| format!("want a MultiError, got: {err:#}"))?;
-    let msgs: Vec<String> = multi.0.iter().map(|e| format!("{e:#}")).collect();
-    assert_eq!(msgs, [missing_a, missing_b]);
+    let msg = format!("{err:#}");
+    let (a, b) = (msg.find(missing_a), msg.find(missing_b));
+    assert!(
+        matches!((a, b), (Some(a), Some(b)) if a < b),
+        "want both refusals, in input order; got: {msg}"
+    );
 
     let err = link(true).await.err().context("fail-fast link must fail")?;
-    assert_eq!(format!("{err:#}"), missing_a);
+    let msg = format!("{err:#}");
+    assert!(msg.contains(missing_a), "{msg}");
+    assert!(
+        !msg.contains(missing_b),
+        "fail-fast stops at the first: {msg}"
+    );
     Ok(())
 }
 

@@ -24,7 +24,7 @@ use hcore::hasync::Cancellable;
 use hexecrunner::registry::ExecRunner as RunnerImpl;
 use hexecrunner::wire::{PrepareReply, PrepareRequest, RunnerReply, RunnerRequest};
 use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
-use hmodel::htaddr::Addr;
+use hplugin::driver::TargetAddr;
 use hplugin_stabby::abi::{DynRunnerHost, StableRunnerHostDyn};
 use stabby::future::DynFutureUnsync as DynFuture;
 use stabby::vec::Vec as SVec;
@@ -60,7 +60,7 @@ impl RunnerHost for HostForwarder {
     async fn prepare(
         &self,
         request_id: &str,
-        addr: &Addr,
+        addr: &TargetAddr,
         rewrite: SpecRewrite,
         tty: bool,
         _ctoken: &(dyn Cancellable + Send + Sync),
@@ -70,7 +70,8 @@ impl RunnerHost for HostForwarder {
         // second cancellation path would be a second thing to keep in sync.
         let req = PrepareRequest {
             request_id: request_id.to_string(),
-            addr: addr.format(),
+            // `|group` included: the host refuses one (D3, ABI 0.24.1).
+            addr: addr.to_string(),
             rewrite,
             tty,
         };

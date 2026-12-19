@@ -53,6 +53,9 @@ plugins:
 Precedence is target field → driver option → local. `runner = "local"` is the
 explicit opt-out, for a package that must escape a workspace-wide default.
 
+A runner is named whole: its config is its whole output, so `//t:r|g` is
+refused (at expansion, naming the target, and again by the runner host).
+
 > **A runner target must not inherit the workspace default.** The natural way to
 > write one is a `bash` target, which would otherwise become its own runner and
 > cycle on the first build. The exec driver excludes the *implicit* default for

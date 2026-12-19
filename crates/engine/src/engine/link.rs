@@ -1,4 +1,5 @@
 use crate::engine::Engine;
+use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{
     Input, InputMode, TOOL_HINT_ANNOTATION, TargetDef, path::Content,
 };
@@ -14,7 +15,13 @@ pub struct LinkedTargetDefInput {
     pub target: Arc<TargetDef>,
     pub output_names: Vec<String>,
     pub origin_id: String,
-    pub filters: Vec<String>,
+    /// The input's reference as written: the dep, its selection and its
+    /// filters, which staging hands the run and its key record holds.
+    pub r#ref: TargetAddr,
+    /// Whether the input reaches the consumer's key. Staging holds a hashed
+    /// input's artifacts to its key record (D7); an unhashed one is visible
+    /// and never keyed, by design (K7).
+    pub hashed: bool,
     pub annotations: std::collections::BTreeMap<String, String>,
     /// The outputs of a tool whose declaration cannot say how many files
     /// they hold (a glob or a directory, and no file): linking cannot hold
@@ -64,11 +71,10 @@ impl Engine {
 /// for a tool, checked to be one file each.
 fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<LinkedTargetDefInput> {
     let output_names = if let Some(ref output_name) = input.r#ref.output {
-        if !input_def
-            .outputs
-            .iter()
-            .any(|output| &output.group == output_name)
-        {
+        // Expansion already refused this for every input kind
+        // (`UndeclaredOutputGroup`, K3); kept as a backstop on the same
+        // predicate.
+        if !crate::engine::expand::declares_group(input_def, output_name) {
             anyhow::bail!(
                 "Output '{output_name}' not found in target '{}'",
                 input.r#ref.r#ref
@@ -129,7 +135,8 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
         target: Arc::clone(input_def),
         output_names,
         origin_id: input.origin_id.clone(),
-        filters: input.r#ref.filters.clone(),
+        r#ref: input.r#ref.clone(),
+        hashed: input.hashed,
         annotations: input.annotations.clone(),
         tool_outputs_counted_at_run,
     })
@@ -239,6 +246,7 @@ mod tests {
 
     fn tool_input() -> Input {
         Input {
+            dep_name: String::new(),
             r#ref: TargetAddr::parse("//p:t", &hmodel::htpkg::PkgBuf::from("p")).expect("addr"),
             mode: InputMode::Tool,
             origin_id: "tool:0".to_string(),

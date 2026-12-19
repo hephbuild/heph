@@ -1687,7 +1687,7 @@ impl FixpointRefusal {
 /// [`guard_eresult`] attaches the read lock per caller (see [`GuardSlot`]).
 fn build_eresult(
     produced: Vec<ResultArtifact>,
-    artifacts_meta: Vec<ArtifactMeta>,
+    artifacts_meta: Arc<[ArtifactMeta]>,
     outputs: &[String],
 ) -> EResult {
     // Support files are gated by the same rule the cached read path uses, so a
@@ -1778,7 +1778,7 @@ fn guard_eresult(eresult: &EResult, read: &Arc<ResultReadGuard>) -> EResult {
     EResult {
         artifacts: eresult.artifacts.iter().map(wrap).collect(),
         support_artifacts: eresult.support_artifacts.iter().map(wrap).collect(),
-        artifacts_meta: eresult.artifacts_meta.clone(),
+        artifacts_meta: Arc::clone(&eresult.artifacts_meta),
     }
 }
 
@@ -1914,6 +1914,9 @@ pub(crate) enum Probe {
 /// (`StaleOutputChanged`). Its dependents rebuild; a nix re-run of a pinned
 /// ref is expected to come back unchanged, while one of an unlocked ref may
 /// resolve it again and differ.
+///
+/// The log names each output group and kind whose entries moved (D8): what
+/// a dependent's key reads, so what makes it rebuild.
 fn report_stale_rebuild(
     rs: &RequestState,
     addr: String,
@@ -1921,17 +1924,23 @@ fn report_stale_rebuild(
     old: &Manifest,
     new: &[ArtifactMeta],
 ) {
-    let was = manifest_hashouts(old);
-    let mut now: Vec<&str> = new.iter().map(|m| m.hashout.as_str()).collect();
-    now.sort_unstable();
-    if was == now {
+    let was: Vec<ArtifactMeta> = old
+        .artifacts
+        .iter()
+        .filter_map(|a| a.r#type.meta(a.hashout.clone(), a.group.clone()))
+        .collect();
+    let changed = crate::engine::key_record::changed_groups(&was, new);
+    if changed.is_empty() {
         return;
     }
+    let changed: Vec<String> = changed
+        .iter()
+        .map(|(group, kind)| format!("{}|{group}", kind.name()))
+        .collect();
     tracing::info!(
         addr = %addr,
         path,
-        was = ?was,
-        now = ?now,
+        changed = %changed.join(", "),
         "rebuilt a stale cache entry and its output changed: its dependents rebuild too"
     );
     rs.emit(crate::engine::event::BuildEventKind::StaleOutputChanged { addr });
@@ -1963,6 +1972,11 @@ pub(crate) struct LockedResolution {
     /// backend. `Some` exactly when `executed` is `None` (a pre-existing hit);
     /// `None` on the execute / force / shell paths (no pre-existing manifest).
     manifest: Option<Arc<Manifest>>,
+    /// `manifest`'s [`Manifest::artifacts_meta`], built once with it: the
+    /// revision's contribution to its dependents' keys, shared by every caller
+    /// rather than rebuilt per `(outputs, is_top)` cell. `Some` exactly when
+    /// `manifest` is.
+    manifest_meta: Option<Arc<[ArtifactMeta]>>,
     /// The remote revision this hit's blobs can be pulled from — resolved
     /// **lazily**, by the first caller that finds a blob it needs is not local.
     ///
@@ -2328,39 +2342,12 @@ async fn pull_one_remote_blob(
 #[derive(Clone)]
 pub(crate) struct ExecutedArtifacts {
     cached: Vec<ResultArtifact>,
-    meta: Vec<ArtifactMeta>,
+    /// Every Output and SupportFile of the run, built once for the revision.
+    meta: Arc<[ArtifactMeta]>,
     /// The run wrote some of its output to the user's terminal (D6.1). A
     /// failure after the memoized execute, the codegen write-back, records it
     /// from here, as the cache store records it inside. Reaches no hash (E9).
     streamed: bool,
-}
-
-/// Whether a transparent target's inputs name exactly one distinct member addr.
-///
-/// The unit is the *executing target*, not the input entry: a group may list one
-/// member twice under different output filters, and both entries resolve to the
-/// same addr-keyed `mem_locked_result` / `mem_execute_cache` cell, so only one
-/// execute — and therefore only one terminal wrapper — ever runs. Allocation-free
-/// on the hot path; the deduplicated list is materialized only for diagnostics.
-fn has_single_member(inputs: &[Input]) -> bool {
-    let mut members = inputs.iter().map(|input| &input.r#ref.r#ref);
-    match members.next() {
-        Some(first) => members.all(|member| member == first),
-        None => false,
-    }
-}
-
-/// The distinct member addrs of a transparent target, in declaration order.
-/// Diagnostics only — quadratic in the member count, which is why the hot-path
-/// check is [`has_single_member`].
-fn distinct_members(inputs: &[Input]) -> Vec<Addr> {
-    let mut out: Vec<Addr> = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        if !out.contains(&input.r#ref.r#ref) {
-            out.push(input.r#ref.r#ref.clone());
-        }
-    }
-    out
 }
 
 /// The refusal for `--shell=ADDR` asked for when the client has no terminal.
@@ -2522,6 +2509,18 @@ fn culprit_location(
         && &c.consumer == culprit
     {
         return c.at.clone();
+    }
+    // An input selecting a group its dep does not declare: at that option.
+    if let Some(u) = hcore::hmemoizer::find::<crate::engine::expand::UndeclaredOutputGroup>(e)
+        && &u.consumer == culprit
+    {
+        return u.at.clone();
+    }
+    // A runner named with a `|group`: at its `runner` option.
+    if let Some(r) = hcore::hmemoizer::find::<crate::engine::expand::RunnerGroupSelection>(e)
+        && r.consumer.as_ref() == Some(culprit)
+    {
+        return r.at.clone();
     }
     let no_driver = downcast_chain_ref::<hplugin::error::DriverNotFound>(e).is_some();
     if stage != hcore::diagnostic::Stage::Parse && !no_driver {
@@ -3668,7 +3667,7 @@ fn the_cycle(e: &anyhow::Error) -> &anyhow::Error {
 /// root cause rather than "dependency failed". The CLI renders from the registry
 /// instead, so this is purely about the value returned to direct callers. No-op
 /// for inner frames and for non-marker errors (cancellation, cycles, …).
-fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> anyhow::Error {
+pub(crate) fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> anyhow::Error {
     // A cycle in an aggregate is propagated as itself (see `failure_fate`),
     // so it is not a marker to swap for a recorded failure either.
     if !is_top || hcore::hmemoizer::find::<CycleError>(&e).is_some() {
@@ -3713,6 +3712,21 @@ impl Engine {
         self.result_addr_impl(rs, addr, outputs, opts)
     }
 
+    /// A dep's result as a consumer referencing it as `r` reads it (D2): the
+    /// group `r` selects, or every group when it names none
+    /// ([`crate::engine::meta::matcher_for`]). The one entry point for every
+    /// consumer-side read (staging, approval, `${read://}`, the runner host,
+    /// the transparent merge), so what a consumer can take from a dep is what
+    /// its key record holds (K1). `r`'s filters are the caller's to apply.
+    pub(crate) fn result_for<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        r: &'a crate::engine::driver::TargetAddr,
+        opts: &'a ResultOptions,
+    ) -> BoxedResultFuture<'a> {
+        self.result_addr_impl(rs, &r.r#ref, crate::engine::meta::matcher_for(r), opts)
+    }
+
     /// [`classify_failure`] for a failure `result_addr` meets outside the
     /// result scope `inner_result_addr` opens: the def that never resolved,
     /// a transparent group's own failure. Without a scope nothing announced
@@ -3727,7 +3741,7 @@ impl Engine {
     /// pair too, with the skipped end its scope would have had: every
     /// requested target ends (D5). Only the top frame announces it, so a
     /// dependency reached by many callers is not announced once per caller.
-    async fn fail_unscoped(
+    pub(crate) async fn fail_unscoped(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
@@ -3863,118 +3877,9 @@ impl Engine {
             }
         };
         if def.target_def.transparent {
-            let mut opts = opts.clone();
-            // `--shell=<this group>`. A transparent target never executes, so it
-            // has no sandbox to enter — and unlike bare `--shell`, which reaches
-            // the member by simply riding the inlining, an address matches one
-            // addr and this is not one that can ever run. Refuse it here, where
-            // the members are in hand, rather than letting the run finish and
-            // report the addr as "not part of this run": naming them is what
-            // makes the message actionable.
-            if rs.shell_target().is_some_and(|target| target.addr == *addr) {
-                return Err(ShellNeedsSingleTarget::Group {
-                    addr: addr.clone(),
-                    members: distinct_members(&def.target_def.inputs),
-                }
-                .into());
-            }
-            // Dependencies are never interactive. The terminal goes to the
-            // single target the user named — never to something the engine
-            // pulled in on its behalf.
-            //
-            // A transparent group with two or more members is exactly that
-            // case: inlining is an implementation detail, and what the members
-            // *are* is the run's dependencies. So this gate and the
-            // `ResultOptions::default()` that dependency resolution already uses
-            // are one principle enforced at two points, not two rules that
-            // happen to agree — which is why `deps_never_inherit_the_terminal`
-            // guards the general form of what this line is an instance of.
-            // (Dependency resolution is doubly safe: deps are built by `meta`
-            // while computing the parent's `hashin`, and `meta` is memoized per
-            // addr with no `opts` in scope at all, so it *cannot* propagate a
-            // wrapper; `inputs_result_exec` then re-fetches them with
-            // `ResultOptions::default()`.)
-            //
-            // A group of one is a *name*, not a fan-out — there is nothing to
-            // call a dependency — so inlining hands the terminal straight
-            // through and `heph run //:dev` behaves like running its one member.
-            //
-            // The third enforcement point is `Engine::result`, which clears
-            // `interactive` for any non-`Addr` matcher: a selection names no
-            // single target to give the terminal to. Together the three
-            // guarantee at most one live terminal wrapper per request, at any
-            // nesting depth.
-            //
-            // Sharing the terminal between siblings is not merely untidy: each
-            // member's wrapper builds its own `TtyReader`, so several readers
-            // race the same terminal input queue and a keystroke lands in
-            // whichever one the kernel picks; and the first member to finish
-            // resumes the TUI (re-enabling raw mode and clearing Ctrl-C
-            // suppression) underneath its live siblings — including the
-            // cursor-position query the resume re-anchor issues, whose reply a
-            // sibling's reader can swallow.
-            if !has_single_member(&def.target_def.inputs) {
-                if opts.shell {
-                    return Err(ShellNeedsSingleTarget::Group {
-                        addr: addr.clone(),
-                        members: distinct_members(&def.target_def.inputs),
-                    }
-                    .into());
-                }
-                // `debug!`, not `info!` or a warning: nothing surprising
-                // happened. Dependencies have never been interactive, and these
-                // members are dependencies — there is no expectation to correct,
-                // only a "why didn't I get a prompt?" to answer under `-v`.
-                let dropped_terminal = opts.interactive.take().is_some();
-                if dropped_terminal {
-                    tracing::debug!(
-                        addr = %addr.format(),
-                        members = def.target_def.inputs.len(),
-                        reason = "group_multi_member",
-                        "group members are dependencies of the run; the terminal is not \
-                         forwarded to them",
-                    );
-                }
-            }
-
-            let futures: Vec<_> = def
-                .target_def
-                .inputs
-                .iter()
-                .map(|input| {
-                    let dep_addr = input.r#ref.r#ref.clone();
-                    enclose!((self => engine, rs, opts) async move {
-                        // The one surviving GrowStack site: group inlining
-                        // recurses without a task hop (deliberately — nothing
-                        // to memoize), so a deep group chain nests one boxed
-                        // poll frame per level. See the pinned 2 MiB
-                        // deep_transparent_group test.
-                        crate::engine::grow_stack::grow_stack(
-                            engine.result_addr(rs, &dep_addr, OutputMatcher::All, &opts),
-                        )
-                        .await
-                    })
-                })
-                .collect();
-            let results =
-                match crate::engine::fanout::join_all_failable(futures, rs.fail_fast()).await {
-                    Ok(results) => results,
-                    Err(e) => {
-                        let e = self.fail_unscoped(&rs, addr, e, is_top).await;
-                        return Err(surface_top(is_top, &rs, e));
-                    }
-                };
-            let mut merged = EResult::default();
-            for r in results {
-                merged.artifacts.extend(r.artifacts.iter().cloned());
-                merged
-                    .support_artifacts
-                    .extend(r.support_artifacts.iter().cloned());
-                merged
-                    .artifacts_meta
-                    .extend(r.artifacts_meta.iter().cloned());
-            }
-            return Ok(Arc::new(merged));
+            return self
+                .transparent_result(rs, addr, &def, &outputs, opts, is_top)
+                .await;
         }
 
         // Sort Exact output names so distinct caller-side orderings of the same
@@ -5209,197 +5114,196 @@ impl Engine {
         };
         // `streamed`: whether the run this caller's artifacts came from wrote to
         // the terminal. False on a hit, which ran nothing.
-        let (cached, meta, streamed): (Vec<ResultArtifact>, Vec<ArtifactMeta>, bool) = match &locked
-            .executed
-        {
-            // This cell produced the artifacts; filter the full set to `outputs`.
-            // Already `ResultArtifact`s (cache-backed or passthrough).
-            Some(ex) => (ex.cached.clone(), ex.meta.clone(), ex.streamed),
-            // Pre-existing hit: read only this caller's outputs under the shared
-            // riding read. Silent — the shared cell already emitted the addr's
-            // hit/miss event; re-emitting per caller would double-count. Reuse the
-            // manifest the probe already parsed (shared across all callers of this
-            // single-flight cell) instead of re-reading + re-deserializing it;
-            // fall back to a fresh read only if it is somehow absent. A cache hit
-            // is always cache-backed (a passthrough never wrote a manifest), so
-            // every artifact maps through `from_cache`.
-            None => {
-                // Destructured once for the whole arm: the same manifest that
-                // decides the read below is the one the rebuild is reconciled
-                // against, so the two can never disagree about which revision was
-                // announced.
-                let manifest = locked.manifest.as_deref();
-                let res = match manifest {
-                    Some(manifest) => {
-                        // Lazy materialization: probe just the blobs THIS caller
-                        // reads, and pull only those it doesn't already have.
-                        // A hashout-only caller needs none, so it neither probes
-                        // nor touches the network.
-                        //
-                        // An unservable blob answers `false` instead of failing —
-                        // the entry was confirmed, then the bytes went away. Both
-                        // that and a local blob that vanished fall through to
-                        // `unavailable` below.
-                        // The residency token is the only way to get
-                        // `Established`, and it means: every blob this caller
-                        // reads was just confirmed present or pulled, over exactly
-                        // the set the read below walks (`needed_artifacts` defines
-                        // both). So the read skips its own probe — which would have
-                        // nothing to learn, and on freshly pulled keys would park a
-                        // worker on the sqlite writer's next batch commit.
-                        match self
-                            .materialize_blobs(
-                                &rs,
-                                manifest,
-                                &locked.remote,
-                                def,
-                                opts.hashin.as_str(),
-                                &outputs,
-                            )
-                            .await?
-                        {
-                            Some(residency) => {
-                                self.artifacts_from_manifest(
+        let (cached, meta, streamed): (Vec<ResultArtifact>, Arc<[ArtifactMeta]>, bool) =
+            match &locked.executed {
+                // This cell produced the artifacts; filter the full set to `outputs`.
+                // Already `ResultArtifact`s (cache-backed or passthrough).
+                Some(ex) => (ex.cached.clone(), ex.meta.clone(), ex.streamed),
+                // Pre-existing hit: read only this caller's outputs under the shared
+                // riding read. Silent — the shared cell already emitted the addr's
+                // hit/miss event; re-emitting per caller would double-count. Reuse the
+                // manifest the probe already parsed (shared across all callers of this
+                // single-flight cell) instead of re-reading + re-deserializing it;
+                // fall back to a fresh read only if it is somehow absent. A cache hit
+                // is always cache-backed (a passthrough never wrote a manifest), so
+                // every artifact maps through `from_cache`.
+                None => {
+                    // Destructured once for the whole arm: the same manifest that
+                    // decides the read below is the one the rebuild is reconciled
+                    // against, so the two can never disagree about which revision was
+                    // announced.
+                    let manifest = locked.manifest.as_deref();
+                    let res = match (manifest, &locked.manifest_meta) {
+                        (Some(manifest), Some(meta)) => {
+                            // Lazy materialization: probe just the blobs THIS caller
+                            // reads, and pull only those it doesn't already have.
+                            // A hashout-only caller needs none, so it neither probes
+                            // nor touches the network.
+                            //
+                            // An unservable blob answers `false` instead of failing —
+                            // the entry was confirmed, then the bytes went away. Both
+                            // that and a local blob that vanished fall through to
+                            // `unavailable` below.
+                            // The residency token is the only way to get
+                            // `Established`, and it means: every blob this caller
+                            // reads was just confirmed present or pulled, over exactly
+                            // the set the read below walks (`needed_artifacts` defines
+                            // both). So the read skips its own probe — which would have
+                            // nothing to learn, and on freshly pulled keys would park a
+                            // worker on the sqlite writer's next batch commit.
+                            match self
+                                .materialize_blobs(
+                                    &rs,
+                                    manifest,
+                                    &locked.remote,
+                                    def,
+                                    opts.hashin.as_str(),
+                                    &outputs,
+                                )
+                                .await?
+                            {
+                                Some(residency) => self
+                                    .artifacts_from_manifest(
+                                        rs.ctoken(),
+                                        &def.target.addr,
+                                        opts.hashin.as_str(),
+                                        manifest,
+                                        &outputs,
+                                        residency,
+                                    )
+                                    .await?
+                                    .map(|arts| (arts, Arc::clone(meta))),
+                                None => None,
+                            }
+                        }
+                        _ => {
+                            self.clone()
+                                .artifacts_from_local_cache(
                                     rs.ctoken(),
+                                    def,
+                                    opts.hashin.as_str(),
+                                    outputs.clone(),
+                                )
+                                .await?
+                        }
+                    };
+                    match res {
+                        Some((cache_arts, meta)) => (
+                            cache_arts
+                                .into_iter()
+                                .map(ResultArtifact::from_cache)
+                                .collect(),
+                            meta,
+                            false,
+                        ),
+                        // The entry was confirmed but its bytes are unavailable: a
+                        // remote object expired before the read, a transfer failed, or
+                        // a local blob went missing. Build the target instead of
+                        // failing the run — the same outcome a plain cache miss would
+                        // have had, just decided later. Debug, not warn: a shared cache
+                        // reclaiming an old revision mid-build is ordinary, and the
+                        // rebuild is the correct response.
+                        //
+                        // This executes under the riding *read* lock of the revision
+                        // rather than the gateway + write lock the miss path holds.
+                        // The *run* itself is still exclusive per addr: `execute`
+                        // takes the target's execute lock, so it cannot share the
+                        // per-addr sandbox with any other build of this target. What
+                        // remains open is the cache entry, a real, accepted exemption
+                        // rather than a proof of safety:
+                        //
+                        // - In-process, the execute memoizer collapses concurrent
+                        //   callers to one run, and `reconcile_rebuilt_hashouts` below
+                        //   catches a rebuild that disagrees with the manifest.
+                        // - Across *processes* it is not closed. Reads do not exclude
+                        //   reads, so process B can be holding its own riding read of
+                        //   this revision while A rebuilds. Blobs are keyed by
+                        //   `(addr, hashin, name)` — by inputs, NOT by content — so A's
+                        //   write lands on the same key B is reading, and
+                        //   `CacheArtifact::hashout()` reports the *manifest's* recorded
+                        //   hashout, which nothing re-verifies against the bytes. If the
+                        //   target is not reproducible, B can read A's new bytes under
+                        //   the old hashout.
+                        //
+                        // Closing that would mean taking the write lock here — and this
+                        // branch runs while THIS request holds a riding read on the
+                        // same addr, which the write acquire would block on forever
+                        // (the lock is not reentrant and a read cannot upgrade). It
+                        // would take restructuring, not a line, and that restructuring
+                        // is the per-addr write-lock cost this path exists to avoid.
+                        //
+                        // Note the frequency changed with the lazy remote lookup: the
+                        // trigger used to be "an eviction raced a concurrent build",
+                        // and is now "a needed blob is not local and cannot be
+                        // fetched" — which is every interior node of a
+                        // remote-mirrored cache during a remote outage. So two
+                        // processes concurrently rebuilding the same target is no
+                        // longer exotic. For a hermetic target that is wasted work,
+                        // not a wrong answer; the exposure is a target that is not
+                        // reproducible, which is a model violation the reconcile
+                        // below catches in-process. Accepted deliberately.
+                        None => {
+                            // A hash-only request may hash, probe and read, but must
+                            // never build: the caller it is nested inside (the in_place
+                            // write-back guard, the fixpoint recompute) is holding
+                            // guards it cannot release until this returns. Building
+                            // here would also write a revision, spawn a remote upload
+                            // and enqueue a GC on its behalf. The miss path guards this
+                            // at the lock acquire; this branch reaches
+                            // `execute_and_cache_inner` without one, so it needs its
+                            // own. Answer "unknown" and let the caller decide.
+                            if rs.hash_only() {
+                                return Err(HashUnknownError {
+                                    addr: def.target.addr.clone(),
+                                }
+                                .into());
+                            }
+                            tracing::debug!(
+                                addr = %def.target.addr,
+                                hashin = opts.hashin.as_str(),
+                                "cache entry confirmed but its artifacts are unavailable; rebuilding",
+                            );
+                            // This addr was already announced as a cache hit; take it
+                            // back, once per addr however many callers land here.
+                            // Every consumer (TUI, GHA, telemetry) moves one count
+                            // from `was` to misses.
+                            if let Some(was) = locked.take_rebuilt() {
+                                rs.emit(crate::engine::event::BuildEventKind::CacheHitRebuilt {
+                                    addr: def.target.addr.format(),
+                                    was,
+                                });
+                            }
+                            let ExecutedArtifacts {
+                                cached,
+                                meta,
+                                streamed,
+                            } = self
+                                .clone()
+                                .execute_and_cache_inner(rs.clone(), opts)
+                                .await?;
+                            // The revision was already accepted as a hit before this
+                            // rebuild, so a dependent may already have folded the
+                            // manifest's `hashout`s into its own `hashin`. If the
+                            // rebuild produced different ones, that dependent's key
+                            // now describes bytes that never existed — a silent wrong
+                            // build. Reconcile, and fail loudly if they diverge.
+                            // `Some` on every path that announced a hit. The
+                            // `artifacts_from_local_cache` fallback above is the only
+                            // way to arrive without one, and it cannot be reached for
+                            // a pre-existing hit (which always carries its manifest).
+                            if let Some(manifest) = manifest {
+                                reconcile_rebuilt_hashouts(
                                     &def.target.addr,
                                     opts.hashin.as_str(),
                                     manifest,
-                                    &outputs,
-                                    residency,
-                                )
-                                .await?
+                                    &cached,
+                                )?;
                             }
-                            None => None,
+                            (cached, meta, streamed)
                         }
-                    }
-                    None => {
-                        self.clone()
-                            .artifacts_from_local_cache(
-                                rs.ctoken(),
-                                def,
-                                opts.hashin.as_str(),
-                                outputs.clone(),
-                            )
-                            .await?
-                    }
-                };
-                match res {
-                    Some((cache_arts, meta)) => (
-                        cache_arts
-                            .into_iter()
-                            .map(ResultArtifact::from_cache)
-                            .collect(),
-                        meta,
-                        false,
-                    ),
-                    // The entry was confirmed but its bytes are unavailable: a
-                    // remote object expired before the read, a transfer failed, or
-                    // a local blob went missing. Build the target instead of
-                    // failing the run — the same outcome a plain cache miss would
-                    // have had, just decided later. Debug, not warn: a shared cache
-                    // reclaiming an old revision mid-build is ordinary, and the
-                    // rebuild is the correct response.
-                    //
-                    // This executes under the riding *read* lock of the revision
-                    // rather than the gateway + write lock the miss path holds.
-                    // The *run* itself is still exclusive per addr: `execute`
-                    // takes the target's execute lock, so it cannot share the
-                    // per-addr sandbox with any other build of this target. What
-                    // remains open is the cache entry, a real, accepted exemption
-                    // rather than a proof of safety:
-                    //
-                    // - In-process, the execute memoizer collapses concurrent
-                    //   callers to one run, and `reconcile_rebuilt_hashouts` below
-                    //   catches a rebuild that disagrees with the manifest.
-                    // - Across *processes* it is not closed. Reads do not exclude
-                    //   reads, so process B can be holding its own riding read of
-                    //   this revision while A rebuilds. Blobs are keyed by
-                    //   `(addr, hashin, name)` — by inputs, NOT by content — so A's
-                    //   write lands on the same key B is reading, and
-                    //   `CacheArtifact::hashout()` reports the *manifest's* recorded
-                    //   hashout, which nothing re-verifies against the bytes. If the
-                    //   target is not reproducible, B can read A's new bytes under
-                    //   the old hashout.
-                    //
-                    // Closing that would mean taking the write lock here — and this
-                    // branch runs while THIS request holds a riding read on the
-                    // same addr, which the write acquire would block on forever
-                    // (the lock is not reentrant and a read cannot upgrade). It
-                    // would take restructuring, not a line, and that restructuring
-                    // is the per-addr write-lock cost this path exists to avoid.
-                    //
-                    // Note the frequency changed with the lazy remote lookup: the
-                    // trigger used to be "an eviction raced a concurrent build",
-                    // and is now "a needed blob is not local and cannot be
-                    // fetched" — which is every interior node of a
-                    // remote-mirrored cache during a remote outage. So two
-                    // processes concurrently rebuilding the same target is no
-                    // longer exotic. For a hermetic target that is wasted work,
-                    // not a wrong answer; the exposure is a target that is not
-                    // reproducible, which is a model violation the reconcile
-                    // below catches in-process. Accepted deliberately.
-                    None => {
-                        // A hash-only request may hash, probe and read, but must
-                        // never build: the caller it is nested inside (the in_place
-                        // write-back guard, the fixpoint recompute) is holding
-                        // guards it cannot release until this returns. Building
-                        // here would also write a revision, spawn a remote upload
-                        // and enqueue a GC on its behalf. The miss path guards this
-                        // at the lock acquire; this branch reaches
-                        // `execute_and_cache_inner` without one, so it needs its
-                        // own. Answer "unknown" and let the caller decide.
-                        if rs.hash_only() {
-                            return Err(HashUnknownError {
-                                addr: def.target.addr.clone(),
-                            }
-                            .into());
-                        }
-                        tracing::debug!(
-                            addr = %def.target.addr,
-                            hashin = opts.hashin.as_str(),
-                            "cache entry confirmed but its artifacts are unavailable; rebuilding",
-                        );
-                        // This addr was already announced as a cache hit; take it
-                        // back, once per addr however many callers land here.
-                        // Every consumer (TUI, GHA, telemetry) moves one count
-                        // from `was` to misses.
-                        if let Some(was) = locked.take_rebuilt() {
-                            rs.emit(crate::engine::event::BuildEventKind::CacheHitRebuilt {
-                                addr: def.target.addr.format(),
-                                was,
-                            });
-                        }
-                        let ExecutedArtifacts {
-                            cached,
-                            meta,
-                            streamed,
-                        } = self
-                            .clone()
-                            .execute_and_cache_inner(rs.clone(), opts)
-                            .await?;
-                        // The revision was already accepted as a hit before this
-                        // rebuild, so a dependent may already have folded the
-                        // manifest's `hashout`s into its own `hashin`. If the
-                        // rebuild produced different ones, that dependent's key
-                        // now describes bytes that never existed — a silent wrong
-                        // build. Reconcile, and fail loudly if they diverge.
-                        // `Some` on every path that announced a hit. The
-                        // `artifacts_from_local_cache` fallback above is the only
-                        // way to arrive without one, and it cannot be reached for
-                        // a pre-existing hit (which always carries its manifest).
-                        if let Some(manifest) = manifest {
-                            reconcile_rebuilt_hashouts(
-                                &def.target.addr,
-                                opts.hashin.as_str(),
-                                manifest,
-                                &cached,
-                            )?;
-                        }
-                        (cached, meta, streamed)
                     }
                 }
-            }
-        };
+            };
 
         // Codegen tree reconcile: not is_top-gated — what a codegen target says
         // the tree should hold does not depend on how the run reached it. Runs on
@@ -5699,6 +5603,7 @@ impl Engine {
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed: None,
+                manifest_meta: Some(manifest.artifacts_meta()),
                 manifest: Some(manifest),
                 remote: RemoteCell::new(),
                 // Announced only outside a hash-only request (see
@@ -5839,6 +5744,7 @@ impl Engine {
                     guard,
                     executed: Some(executed),
                     manifest: None,
+                    manifest_meta: None,
                     remote: known_remote(None),
                     hit: None,
                     rebuilt: Default::default(),
@@ -6128,6 +6034,7 @@ impl Engine {
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed,
+                manifest_meta: manifest.as_deref().map(Manifest::artifacts_meta),
                 manifest,
                 remote,
                 hit,
@@ -6639,7 +6546,7 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let Some((arts, _meta)) = self
+        let Some(arts) = self
             .artifacts_from_manifest(
                 rs.ctoken(),
                 &def.target.addr,
@@ -7005,8 +6912,16 @@ impl Engine {
                     let checked = match artifacts
                         .iter()
                         .filter(|a| ManifestArtifactType::from(&a.r#type).reaches_dependents())
-                        .map(|a| Ok(ArtifactMeta { hashout: a.hashout()? }))
-                        .collect::<anyhow::Result<Vec<_>>>()
+                        .filter_map(|a| {
+                            let hashout = match a.hashout() {
+                                Ok(hashout) => hashout,
+                                Err(e) => return Some(Err(e)),
+                            };
+                            ManifestArtifactType::from(&a.r#type)
+                                .meta(hashout, a.group.clone())
+                                .map(Ok)
+                        })
+                        .collect::<anyhow::Result<Arc<[_]>>>()
                         .with_context(|| format!("read artifact metas for {addr}"))
                     {
                         // A run that writes no durable entry (caching off, a
@@ -7345,6 +7260,37 @@ impl Engine {
         Ok(hashouts.join(","))
     }
 
+    /// What `input`'s key record holds of its dep as this request resolves it:
+    /// its [`keyed_entries`](crate::engine::meta::keyed_entries), sorted as
+    /// the record writes them. Cloned: only the fixpoint check, a cold path,
+    /// reads it.
+    async fn keyed_input_entries(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        input: &Input,
+    ) -> anyhow::Result<Vec<ArtifactMeta>> {
+        let res = self
+            .result_addr(
+                rs,
+                &input.r#ref.r#ref,
+                OutputMatcher::None,
+                &ResultOptions::default(),
+            )
+            .await?;
+        let mut keyed: Vec<ArtifactMeta> =
+            crate::engine::meta::keyed_entries(&input.r#ref, &res.artifacts_meta)?
+                .cloned()
+                .collect();
+        keyed.sort_unstable_by(|a, b| {
+            (a.hashout.as_str(), a.group.as_str(), a.kind).cmp(&(
+                b.hashout.as_str(),
+                b.group.as_str(),
+                b.kind,
+            ))
+        });
+        Ok(keyed)
+    }
+
     /// The files of an `@heph/fs` input as this request sees them: each one's
     /// root-relative path and the hashout bound to it.
     ///
@@ -7427,40 +7373,51 @@ impl Engine {
             .expanded_inputs_for(fresh.clone(), addr)
             .await
             .with_context(|| format!("re-listing the inputs of {addr} for its fixpoint"))?;
-        // `hashin` folds the hashed inputs of the request it ran on, so the
-        // recompute must have expanded the same ones — as a multiset, since a
-        // duplicated input folds its hashout twice.
-        let hashed_addrs = |inputs: &[Input]| {
-            let mut addrs: Vec<String> = inputs
+        // `hashin` folds one record per hashed input of the request it ran on,
+        // so the recompute must have expanded the same ones. Both expanded the
+        // same def (its hash is equal above), so they pair index by index; each
+        // pair must agree on the whole ref (selection and filters) and mode,
+        // which the record binds.
+        fn hashed(inputs: &[Input]) -> Vec<&Input> {
+            inputs.iter().filter(|i| i.hashed).collect()
+        }
+        let (ran_inputs, fresh_hashed) = (hashed(&inputs), hashed(&fresh_inputs));
+        if ran_inputs.len() != fresh_hashed.len()
+            || ran_inputs
                 .iter()
-                .filter(|i| i.hashed)
-                .map(|i| i.r#ref.r#ref.format())
-                .collect();
-            addrs.sort_unstable();
-            addrs
-        };
-        if hashed_addrs(&inputs[..]) != hashed_addrs(&fresh_inputs[..]) {
+                .zip(&fresh_hashed)
+                .any(|(a, b)| a.r#ref != b.r#ref || a.mode != b.mode)
+        {
             return Ok(Some(FixpointRefusal::target(K::InputSetChanged)));
         }
 
-        for input in inputs.iter().filter(|i| i.hashed) {
+        for input in &ran_inputs {
             let input_addr = &input.r#ref.r#ref;
-            let before_hashout = Arc::clone(&self)
-                .input_hashout(rs.clone(), input_addr)
+            let before_keyed = Arc::clone(&self)
+                .keyed_input_entries(rs.clone(), input)
                 .await
                 .with_context(|| format!("reading the hash {input_addr} had when {addr} ran"))?;
-            let after_hashout = Arc::clone(&self)
-                .input_hashout(fresh.clone(), input_addr)
+            let after_keyed = Arc::clone(&self)
+                .keyed_input_entries(fresh.clone(), input)
                 .await
                 .with_context(|| {
                     format!("re-reading the hash of {input_addr} for the fixpoint of {addr}")
                 })?;
             if !hbuiltins::pluginfs::is_fs_addr(input_addr) {
-                if before_hashout != after_hashout {
+                if before_keyed != after_keyed {
                     return Ok(Some(FixpointRefusal::input(K::Changed, input_addr)));
                 }
                 continue;
             }
+            // An `@heph/fs` input is compared path by path below, so only its
+            // keyed hashouts are set against its files.
+            let joined_hashouts = |keyed: &[ArtifactMeta]| {
+                let mut hashouts: Vec<&str> = keyed.iter().map(|m| m.hashout.as_str()).collect();
+                hashouts.sort_unstable();
+                hashouts.join(",")
+            };
+            let before_hashout = joined_hashouts(&before_keyed);
+            let after_hashout = joined_hashouts(&after_keyed);
             let before = Arc::clone(&self)
                 .fs_input_entries(rs.clone(), input_addr)
                 .await
@@ -7846,7 +7803,12 @@ impl Engine {
                 });
             }
         };
-        let mut def = rewrite_query_inputs(res.target_def, addr, &spec.provider);
+        // On the driver's inputs alone, before the engine appends its own
+        // (deferred and credential edges carry no name and would read as
+        // mixed). Defs are memoized: one scan per def.
+        let parsed_def = res.target_def;
+        check_dep_names(&parsed_def, &driver.name)?;
+        let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
         // Expand the engine-baked `//@heph/introspect:outputs` magic input into
         // one `@heph/fs` input per declared output path of this target. Done
         // here (the single seam where `def.inputs` is finalized) so transitive
@@ -8382,6 +8344,120 @@ impl Engine {
             return Err(e);
         }
         Err(TargetNotFoundError { addr: addr.clone() }.into())
+    }
+}
+
+/// D13: refuses a parsed def whose dep names group expansion could not read
+/// one way. Only a transparent def may name its deps ([`Input::dep_name`]),
+/// and then every dep, so `|x` on it has one meaning; its names are its
+/// inputs' distinct names ([`dep_names`](crate::engine::group_select::dep_names)).
+/// Enforced here rather than left to the group driver, since any driver can
+/// return a transparent def.
+///
+/// Runs on the driver's inputs alone: the engine appends deferred and
+/// credential edges, unnamed, after it.
+fn check_dep_names(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
+    let Some(named) = def.inputs.iter().find(|i| !i.dep_name.is_empty()) else {
+        return Ok(());
+    };
+    let addr = &def.addr;
+    if !def.transparent {
+        anyhow::bail!(
+            "{addr}: driver {driver} named the dep {} \"{}\", but only a transparent def may \
+             name its deps",
+            named.r#ref,
+            named.dep_name,
+        );
+    }
+    if let Some(unnamed) = def.inputs.iter().find(|i| i.dep_name.is_empty()) {
+        anyhow::bail!(
+            "{addr}: driver {driver} returned a transparent def that mixes named and unnamed deps \
+             ({} is unnamed, the def declares [{}]); name every dep or none",
+            unnamed.r#ref,
+            crate::engine::group_select::dep_names(def).join(", "),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod dep_name_check_tests {
+    use super::check_dep_names;
+    use crate::engine::driver::TargetAddr;
+    use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
+    use hmodel::htpkg::PkgBuf;
+
+    fn dep(addr: &str, name: &str) -> Input {
+        let mut i = Input::standard(
+            TargetAddr::parse(addr, &PkgBuf::from("")).expect("addr"),
+            InputMode::Standard,
+            String::new(),
+            Default::default(),
+        );
+        i.dep_name = name.to_owned();
+        i
+    }
+
+    fn def(transparent: bool, inputs: Vec<Input>) -> TargetDef {
+        TargetDef {
+            addr: hmodel::htaddr::parse_addr("//p:G").expect("addr"),
+            transparent,
+            inputs,
+            ..Default::default()
+        }
+    }
+
+    fn refusal(d: &TargetDef, driver: &str) -> String {
+        check_dep_names(d, driver).expect_err("refused").to_string()
+    }
+
+    /// A transparent def names every dep or none; the mixed refusal lists
+    /// the names its deps carry, sorted, each once.
+    #[test]
+    fn transparent_mixed_dep_names_refused() {
+        let err = refusal(
+            &def(
+                true,
+                vec![
+                    dep("//p:a", "lib"),
+                    dep("//p:b", ""),
+                    dep("//p:c", "data"),
+                    dep("//p:d", "lib"),
+                ],
+            ),
+            "group",
+        );
+        assert!(err.contains("//p:G"), "{err}");
+        assert!(err.contains("mixes named and unnamed"), "{err}");
+        assert!(
+            err.contains("//p:b") && err.contains("[data, lib]"),
+            "{err}"
+        );
+
+        let all_named = def(true, vec![dep("//p:b", "lib"), dep("//p:a", "data")]);
+        check_dep_names(&all_named, "group").expect("all named");
+        let none_named = def(true, vec![dep("//p:a", ""), dep("//p:b", "")]);
+        check_dep_names(&none_named, "group").expect("none named");
+        check_dep_names(&def(true, vec![]), "group").expect("no deps");
+    }
+
+    /// A name is refused on any def that is not transparent. The check sees
+    /// the driver's inputs only: the engine appends its unnamed deferred and
+    /// credential edges after it (`get_def_inner`), so a named transparent
+    /// def plus those is not taken for mixed.
+    #[test]
+    fn dep_name_only_on_transparent_defs() {
+        let err = refusal(&def(false, vec![dep("//p:a", "lib")]), "exec");
+        assert!(err.contains("only a transparent def"), "{err}");
+        assert!(err.contains("exec") && err.contains("\"lib\""), "{err}");
+        check_dep_names(&def(false, vec![dep("//p:a", "")]), "exec").expect("unnamed is fine");
+
+        // What the engine appends after the check: an unnamed edge would read
+        // as mixed, which is why the check runs before it.
+        let mut parsed = def(true, vec![dep("//p:a", "lib")]);
+        check_dep_names(&parsed, "group").expect("named transparent def");
+        parsed.inputs.push(dep("//p:read", ""));
+        assert!(check_dep_names(&parsed, "group").is_err());
     }
 }
 
@@ -14825,6 +14901,7 @@ mod tests {
             guard: None,
             executed: None,
             manifest: None,
+            manifest_meta: None,
             remote: RemoteCell::new(),
             hit,
             rebuilt: Default::default(),
@@ -17451,6 +17528,229 @@ mod tests {
         Ok(())
     }
 
+    /// D6: the fixpoint compares each input's keyed record, as the key does.
+    ///
+    /// `//pkg:fmt` (in_place, over `@heph/fs` input `in.txt`) depends on
+    /// `//pkg:dep|x`, a cache-off dep whose groups `x` and `y` copy two files
+    /// from outside the workspace, so the fixpoint's fresh request re-runs it
+    /// and sees an edit landing after the write-back. An edit to the
+    /// unselected `y` moves no key, so the fixpoint still describes the run:
+    /// it is stored, and run 2 hits it, its `@heph/fs` input included (the
+    /// transform changed `in.txt`, so only the fixpoint can be hit). An edit
+    /// to the selected `x` moves the key: the fixpoint is refused and run 2
+    /// executes.
+    ///
+    /// And through a named group (D13): `fmt` depends on `//pkg:G|lib`, and an
+    /// edit after the write-back rewrites `G`. Moving `lib`'s member from
+    /// `dep|x` to `dep|y` changes the inputs `fmt` expands, though not its def
+    /// hash (which holds `G|lib` as written): the fixpoint is refused. Adding
+    /// `dep|y` under another name leaves `lib`'s selection as it ran: the
+    /// fixpoint holds.
+    #[tokio::test]
+    async fn fixpoint_uses_keyed_records() -> anyhow::Result<()> {
+        /// Run `//pkg:fmt` twice, editing `edited` (`x` or `y`) after run 1's
+        /// write-back; the number of times run 2 executed `fmt`.
+        async fn run_2_executions(edited: &str) -> anyhow::Result<usize> {
+            let state = tempfile::tempdir()?;
+            let (x, y) = (state.path().join("x"), state.path().join("y"));
+            std::fs::write(&x, b"x1")?;
+            std::fs::write(&y, b"y1")?;
+            let dep = pluginstatictarget::Target {
+                addr: "//pkg:dep".to_string(),
+                driver: "bash".to_string(),
+                run: Some(format!(
+                    "cat '{}' > x.out && cat '{}' > y.out",
+                    x.display(),
+                    y.display()
+                )),
+                out: HashMap::from([
+                    ("x".to_string(), vec!["x.out".to_string()]),
+                    ("y".to_string(), vec!["y.out".to_string()]),
+                ]),
+                cache: Some(hcore::htvalue::Value::Bool(false)),
+                ..Default::default()
+            };
+            let fmt = codegen_run_target_with_deps(
+                "//pkg:fmt",
+                "in_place",
+                &["in.txt"],
+                "printf '%s\\n' \"$(tr a-z A-Z < in.txt)\" > in.txt.tmp && mv in.txt.tmp in.txt",
+                &["//pkg:dep|x"],
+            );
+            let edit = state.path().join(edited);
+            let (engine, root) = engine_with_home_fs_with(vec![dep, fmt], |engine, _| {
+                engine.set_codegen_written_hook(once_after_write_back(move || {
+                    std::fs::write(&edit, b"changed").expect("edit the dep's source");
+                }));
+            })?;
+            let pkg_dir = root.path().join("pkg");
+            std::fs::create_dir_all(&pkg_dir)?;
+            std::fs::write(pkg_dir.join("in.txt"), b"hello")?;
+
+            let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
+            let (first, ev1) = resolve_collecting_events(&engine, &addr).await;
+            first?;
+            assert_eq!(executions(&ev1, "//pkg:fmt"), 1, "{ev1:?}");
+            assert_eq!(std::fs::read(pkg_dir.join("in.txt"))?, b"HELLO\n");
+            let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
+            second?;
+            Ok(executions(&ev2, "//pkg:fmt"))
+        }
+
+        assert_eq!(
+            run_2_executions("y").await?,
+            0,
+            "an unselected group's change moves no key, so the fixpoint holds"
+        );
+        assert_eq!(
+            run_2_executions("x").await?,
+            1,
+            "a selected group's change moves the key, so the fixpoint is refused"
+        );
+
+        assert_eq!(
+            run_2_executions_regrouped(&[("lib", &["//pkg:dep|y"])]).await?,
+            1,
+            "lib's member selection moved, so the fixpoint is refused"
+        );
+        assert_eq!(
+            run_2_executions_regrouped(&[("lib", &["//pkg:dep|x"]), ("data", &["//pkg:dep|y"])])
+                .await?,
+            0,
+            "lib still selects what ran, so the fixpoint holds"
+        );
+        Ok(())
+    }
+
+    /// Serves `//pkg:G` and nothing else, from a provider the test swaps.
+    struct SwappedGroup(SArc<std::sync::Mutex<SArc<pluginstatictarget::Provider>>>);
+
+    impl SwappedGroup {
+        /// `G` with `deps` (each name's refs).
+        fn group(deps: &[(&str, &[&str])]) -> anyhow::Result<SArc<pluginstatictarget::Provider>> {
+            Ok(SArc::new(pluginstatictarget::Provider::new(vec![
+                pluginstatictarget::Target {
+                    addr: "//pkg:G".to_string(),
+                    driver: "group".to_string(),
+                    deps: deps
+                        .iter()
+                        .map(|(name, refs)| {
+                            (
+                                (*name).to_string(),
+                                refs.iter().map(|r| (*r).to_string()).collect(),
+                            )
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            ])?))
+        }
+    }
+
+    impl crate::engine::provider::Provider for SwappedGroup {
+        fn config(&self, _req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+            Ok(ConfigResponse {
+                name: "swapped_group".to_string(),
+            })
+        }
+        fn list<'a>(
+            &'a self,
+            _req: ListRequest,
+            _ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>,
+        > {
+            Box::pin(async {
+                Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>)
+            })
+        }
+        fn list_packages<'a>(
+            &'a self,
+            _req: ListPackagesRequest,
+            _ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListPackageResponse>> + Send>>,
+        > {
+            Box::pin(async {
+                Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>)
+            })
+        }
+        fn get<'a>(
+            &'a self,
+            req: GetRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
+            let current = self
+                .0
+                .lock()
+                .map(|p| SArc::clone(&p))
+                .map_err(|e| GetError::Other(anyhow::anyhow!("swapped group: {e}")));
+            Box::pin(async move {
+                let current = current?;
+                crate::engine::provider::Provider::get(&*current, req, ctoken).await
+            })
+        }
+        fn probe<'a>(
+            &'a self,
+            _req: ProbeRequest,
+            _ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
+            Box::pin(async { Ok(ProbeResponse { states: vec![] }) })
+        }
+    }
+
+    /// [`fixpoint_uses_keyed_records`] through `//pkg:G`, named
+    /// `{"lib": ["//pkg:dep|x"]}`: `//pkg:fmt` depends on `//pkg:G|lib`, and
+    /// after run 1's write-back `G` becomes `after`. The number of times run 2
+    /// executed `fmt`.
+    async fn run_2_executions_regrouped(after: &[(&str, &[&str])]) -> anyhow::Result<usize> {
+        let dep = pluginstatictarget::Target {
+            addr: "//pkg:dep".to_string(),
+            driver: "bash".to_string(),
+            run: Some("echo x > x.out && echo y > y.out".to_string()),
+            out: HashMap::from([
+                ("x".to_string(), vec!["x.out".to_string()]),
+                ("y".to_string(), vec!["y.out".to_string()]),
+            ]),
+            ..Default::default()
+        };
+        let fmt = codegen_run_target_with_deps(
+            "//pkg:fmt",
+            "in_place",
+            &["in.txt"],
+            "printf '%s\\n' \"$(tr a-z A-Z < in.txt)\" > in.txt.tmp && mv in.txt.tmp in.txt",
+            &["//pkg:G|lib"],
+        );
+        let slot = SArc::new(std::sync::Mutex::new(SwappedGroup::group(&[(
+            "lib",
+            &["//pkg:dep|x"],
+        )])?));
+        let after = SwappedGroup::group(after)?;
+        let (engine, root) = engine_with_home_fs_with(vec![dep, fmt], |engine, _| {
+            let provider = SwappedGroup(SArc::clone(&slot));
+            engine
+                .register_provider(move |_| Box::new(provider))
+                .expect("register the swapped group");
+            engine.set_codegen_written_hook(once_after_write_back(move || {
+                *slot.lock().expect("swap G") = SArc::clone(&after);
+            }));
+        })?;
+        let pkg_dir = root.path().join("pkg");
+        std::fs::create_dir_all(&pkg_dir)?;
+        std::fs::write(pkg_dir.join("in.txt"), b"hello")?;
+
+        let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
+        let (first, ev1) = resolve_collecting_events(&engine, &addr).await;
+        first?;
+        assert_eq!(executions(&ev1, "//pkg:fmt"), 1, "{ev1:?}");
+        assert_eq!(std::fs::read(pkg_dir.join("in.txt"))?, b"HELLO\n");
+        let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
+        second?;
+        Ok(executions(&ev2, "//pkg:fmt"))
+    }
+
     /// The transform of [`fixpoint_hit`] over every `*.txt` in the package:
     /// uppercase, exactly one trailing newline, idempotent.
     const UPPERCASE_TXT: &str = "for f in *.txt; do \
@@ -18314,6 +18614,7 @@ mod tests {
             ],
         }];
         let input = |addr: Addr, hashed| Input {
+            dep_name: String::new(),
             r#ref: crate::engine::driver::TargetAddr {
                 r#ref: addr,
                 output: None,
@@ -18371,6 +18672,7 @@ mod tests {
         }];
         let read = glob_addr(r"app/\[slug\]/*.txt", &[]);
         let inputs = vec![Input {
+            dep_name: String::new(),
             r#ref: crate::engine::driver::TargetAddr {
                 r#ref: read.clone(),
                 output: None,
@@ -19004,6 +19306,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, r#ref)| Input {
+                    dep_name: String::new(),
                     r#ref,
                     mode: crate::engine::driver::targetdef::InputMode::Standard,
                     origin_id: format!("group:{i}"),
@@ -19983,6 +20286,7 @@ mod tests {
             guard: None,
             executed: None,
             manifest: None,
+            manifest_meta: None,
             remote: RemoteCell::new(),
             hit: None,
             rebuilt: Default::default(),

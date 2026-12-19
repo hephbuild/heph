@@ -1325,6 +1325,9 @@ fn input_to_pb(i: &Input) -> pb::Input {
             InputOrigin::Unspecified => None,
             o => Some(input_origin_to_pb(o).into()),
         },
+        // Absent when unnamed, so an unnamed input's bytes are what they
+        // were before 0.24.1.
+        dep_name: (!i.dep_name.is_empty()).then(|| i.dep_name.clone()),
         ..Default::default()
     }
 }
@@ -1376,7 +1379,8 @@ fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> InputOrigin {
 
 /// `hashed` and `runtime` are required: either decoding a dropped flag as
 /// `false` would silently change what the cache key covers. `origin` is
-/// optional and never fails the decode: it is display only.
+/// optional and never fails the decode: it is display only. An absent
+/// `dep_name` (a peer before 0.24.1) reads as unnamed, the only meaning it had.
 fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
     Ok(Input {
         r#ref: target_addr_field(i.r#ref, "Input.ref")?,
@@ -1386,6 +1390,7 @@ fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
         hashed: required(i.hashed, "Input.hashed")?,
         runtime: required(i.runtime, "Input.runtime")?,
         origin: input_origin_from_pb(i.origin),
+        dep_name: i.dep_name.unwrap_or_default(),
     })
 }
 
@@ -4889,6 +4894,7 @@ nested: { a: 1, b: [x, y] }
             hashed,
             runtime,
             origin: InputOrigin::Unspecified,
+            dep_name: String::new(),
         }
     }
 
@@ -4986,7 +4992,10 @@ nested: { a: 1, b: [x, y] }
             labels: vec!["a".to_string(), "b".to_string()],
             raw_def: Arc::new(serde_json::json!({"cmd": "echo"})) as Arc<dyn RawDef>,
             inputs: vec![
-                input(InputMode::Standard, true, true),
+                Input {
+                    dep_name: "lib".to_string(),
+                    ..input(InputMode::Standard, true, true)
+                },
                 input(InputMode::Link, false, true),
                 input(InputMode::Tool, true, false),
             ],
@@ -5118,6 +5127,22 @@ nested: { a: 1, b: [x, y] }
         );
         assert_eq!(back.hash, vec![0xde, 0xad, 0, 1]);
         assert!(!back.inputs[1].hashed && !back.inputs[2].runtime);
+        assert_eq!(back.inputs[0].dep_name, "lib", "a dep name crosses");
+        assert!(wire.inputs[1].dep_name.is_none(), "unnamed is absent");
+        assert!(back.inputs[1].dep_name.is_empty());
+    }
+
+    /// `Input.dep_name` (field 8, since 0.24.1): an input from a peer that
+    /// predates it carries no field 8 and decodes as unnamed, the only
+    /// meaning it had. The other direction, an old peer dropping a name it
+    /// does not know, only over-stages: `|name` then selects nothing.
+    #[test]
+    fn input_without_dep_name_decodes_unnamed() {
+        let mut old = full_target_def_pb();
+        assert!(old.inputs[0].dep_name.is_some());
+        old.inputs[0].dep_name = None;
+        let back = target_def_from_pb(via_bytes(&old)).expect("decode");
+        assert!(back.inputs.iter().all(|i| i.dep_name.is_empty()));
     }
 
     /// D7: `failure_outputs` (field 14) crosses both ways, every path kind and

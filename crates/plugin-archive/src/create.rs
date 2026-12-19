@@ -269,6 +269,7 @@ impl ManagedDriver for Driver {
                 inputs: deps
                     .into_values()
                     .map(|r#ref| Input {
+                        dep_name: String::new(),
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Deps,

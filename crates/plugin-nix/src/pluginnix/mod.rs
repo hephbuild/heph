@@ -317,6 +317,7 @@ impl ManagedDriver for Driver {
         programs.sort();
 
         let nix_tool = Input {
+            dep_name: String::new(),
             r#ref: TargetAddr::parse(NIX_TOOL_ADDR, &PkgBuf::from(""))
                 .with_context(|| format!("parse {NIX_TOOL_ADDR}"))?,
             mode: InputMode::Tool,
