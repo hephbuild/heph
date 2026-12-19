@@ -208,6 +208,7 @@ async fn lint() {
         &[
             ("import_path", s("example.com/app/lib")),
             ("module_path", s("example.com/app")),
+            ("module_dir", s("app")),
             ("variant", s("test")),
             ("cgo_enabled", Value::Bool(true)),
             ("goos", s("linux")),
@@ -228,13 +229,14 @@ async fn lint() {
         ],
     );
     let driver = GoLintDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    // Moved with `GO_LINT_FORMAT_VERSION` 4 (`module_dir`, -heph-module-dir).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "eeaa3108c027bb40",
+            "ae8ff0170ccbb370",
             16675999465236129799,
             1760905735178133697,
-            9700396259677426338
+            14109543815631489114
         )
     );
 }

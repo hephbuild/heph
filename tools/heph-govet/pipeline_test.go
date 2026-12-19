@@ -15,12 +15,9 @@ import (
 	"testing"
 )
 
-// allConfig is `default: all` minus what layer 1 cannot run: contextcheck is
-// refused until its parity is measured (O18); the go.mod linters, and depguard
-// whose default rule expands `$gostd` from $GOROOT/src, need the staged Go
-// toolchain and go.mod (D15), which arrive with the provider's staging.
-const allConfig = "version: \"2\"\nlinters:\n  default: all\n  disable:\n" +
-	"    - contextcheck\n    - gomodguard\n    - gomodguard_v2\n    - gomoddirectives\n    - depguard\n"
+// allConfig is `default: all` minus contextcheck, which is refused (D24). The
+// D15 toolchain linters run on the Go the harness stages.
+const allConfig = "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n"
 
 // glDebugAll turns on every golangci-lint debug trace (GL_DEBUG, read when the
 // process starts).
@@ -185,8 +182,8 @@ func failingTool(t *testing.T, path, marker string) {
 // GOROOT a `go`) that record being run.
 //
 // Two linters that read the Go toolchain are left out, as D15 stages it for
-// them: revive's importer runs $GOROOT/bin/go for std imports (exemption E7,
-// spec A20), and gocritic type-checks its embedded ruleguard rules against
+// them: revive's importer finds std imports under $GOROOT/src (their export
+// data comes from the cfg, D57; a non-std one is exemption E7, spec A20), and gocritic type-checks its embedded ruleguard rules against
 // `fmt` from $GOROOT/src.
 func TestNoSubprocessNoEnv(t *testing.T) {
 	root := t.TempDir()
@@ -250,6 +247,8 @@ func TestNoSubprocessNoEnv(t *testing.T) {
 // GOSECGOVERSION a runner sets. G601, implicit memory aliasing in a range
 // loop, applies below Go 1.22 only. A cfg with no GoVersion gets
 // golangci-lint's default, go1.22, and not go.mod's `go 1.21` through `go env`.
+// Each case runs with and without the staged toolchain (D15), which a config
+// naming a toolchain linter gets, and which would let `go env` read go.mod.
 func TestGosecReadsTheDeclaredGoVersion(t *testing.T) {
 	src := "package p\n\nfunc F(xs []int) []*int {\n\tvar out []*int\n\tfor _, x := range xs {\n" +
 		"\t\tout = append(out, &x)\n\t}\n\treturn out\n}\n"
@@ -264,24 +263,30 @@ func TestGosecReadsTheDeclaredGoVersion(t *testing.T) {
 		{"none", noGoVersion, "1.21", "", false},
 		{"none under a runner's go1.20", noGoVersion, "1.21", "go1.20", false},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			env := os.Environ()
-			if c.planted != "" {
-				env = append(env, "GOSECGOVERSION="+c.planted)
+		for _, staged := range []bool{false, true} {
+			name := "bare/" + c.name
+			if staged {
+				name = "staged/" + c.name
 			}
-			r := lintUnit(t, unit{
-				importPath: "example.com/p", module: "example.com/p", goVersion: c.goVersion,
-				files:  map[string]string{"p.go": src},
-				extra:  map[string]string{"go.mod": "module example.com/p\n\ngo " + c.goMod + "\n"},
-				config: linterConfig("", "gosec"), env: env,
+			t.Run(name, func(t *testing.T) {
+				env := os.Environ()
+				if c.planted != "" {
+					env = append(env, "GOSECGOVERSION="+c.planted)
+				}
+				r := lintUnit(t, unit{
+					importPath: "example.com/p", module: "example.com/p", goVersion: c.goVersion,
+					files:  map[string]string{"p.go": src},
+					extra:  map[string]string{"go.mod": "module example.com/p\n\ngo " + c.goMod + "\n"},
+					config: linterConfig("", "gosec"), env: env, bare: !staged,
+				})
+				var g601 bool
+				for _, f := range r.mustReport(t).all() {
+					g601 = g601 || strings.HasPrefix(f.Message, "G601")
+				}
+				if g601 != c.want {
+					t.Errorf("G601 reported: %v, want %v\nstdout:\n%s", g601, c.want, r.stdout)
+				}
 			})
-			var g601 bool
-			for _, f := range r.mustReport(t).all() {
-				g601 = g601 || strings.HasPrefix(f.Message, "G601")
-			}
-			if g601 != c.want {
-				t.Errorf("G601 reported: %v, want %v\nstdout:\n%s", g601, c.want, r.stdout)
-			}
-		})
+		}
 	}
 }

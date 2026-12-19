@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/tools/go/analysis/unitchecker"
@@ -40,7 +41,48 @@ type unit struct {
 	packages   map[string]string // import path -> export data, besides the std closure of the imports
 	nonGo      []string          // the cfg's NonGoFiles, relative to the package's directory
 	compiled   []string          // absolute; when set, the cfg's GoFiles (cgo's output) instead of files
-	wd         string            // heph-govet's working directory; "" is the workspace root
+	wd         string            // heph-govet's working directory; "" is the package's directory
+	bare       bool              // no staged toolchain: run without -heph-goroot/-heph-gomod/-heph-gotmp (D15)
+}
+
+// testGoroot is the GOROOT of the `go` on the test's PATH: the toolchain the
+// harness stages for D15's linters, as heph stages the workspace's.
+var testGoroot = sync.OnceValues(func() (string, error) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	return strings.TrimSpace(string(out)), err
+})
+
+// stagedArgs are the D15 flags heph passes when the module's config names a
+// toolchain linter: the test's Go, root's go.mod (written when the unit has
+// none) and a scratch directory for the toolchain's caches.
+func stagedArgs(t *testing.T, root, module string) []string {
+	t.Helper()
+	goroot, err := testGoroot()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	gomod := filepath.Join(root, "go.mod")
+	if _, err := os.Stat(gomod); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(gomod, []byte("module "+cmpOr(module, "example.com/p")+"\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return []string{"-heph-goroot=" + goroot, "-heph-gomod=" + gomod, "-heph-gotmp=" + t.TempDir()}
+}
+
+// stagedOpts is stagedArgs for an in-process newPlan whose cwd is the module
+// root (inProcessUnit): the guard's inputs, without the pinned environment.
+func stagedOpts(t *testing.T) hephOptions {
+	t.Helper()
+	goroot, err := testGoroot()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hephOptions{variant: "plain", goroot: goroot, gomod: filepath.Join(wd, "go.mod")}
 }
 
 // unitResult is one heph-govet run.
@@ -203,9 +245,18 @@ func lintUnitIn(t *testing.T, root string, u unit) unitResult {
 		t.Fatal(err)
 	}
 	args := append([]string{"-heph-root=" + root}, u.args...)
+	// The module root, which the go.lint driver passes to every analyze target.
+	if !slices.ContainsFunc(u.args, func(a string) bool { return strings.HasPrefix(a, "-heph-module-dir=") }) {
+		args = append(args, "-heph-module-dir="+root)
+	}
+	if !u.bare && !slices.ContainsFunc(u.args, func(a string) bool { return strings.HasPrefix(a, "-heph-goroot=") }) {
+		args = append(args, stagedArgs(t, root, u.module)...)
+	}
 	cmd := exec.Command(self, append(args, cfgPath)...)
 	cmd.Env = env
-	cmd.Dir = cmpOr(u.wd, root)
+	// The package's directory, as the go.lint driver runs heph-govet
+	// (sandbox_pkg_dir), not the module root golangci-lint runs in.
+	cmd.Dir = cmpOr(u.wd, filepath.Join(root, u.importPath))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	res := unitResult{cfgPath: cfgPath, root: root, vetxOut: filepath.Join(root, u.importPath, "lint.facts")}
