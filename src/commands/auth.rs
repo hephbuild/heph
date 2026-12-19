@@ -410,7 +410,9 @@ async fn row_for(
             let repairable = walk
                 .iter()
                 .filter_map(|s| def.sources.get(s.index).map(|src| (s, src)))
-                .find(|(_, src)| !source_login(src).is_empty());
+                .find(|(s, src)| {
+                    s.sign_in_repairs && engine.has_sign_in(src) || !source_login(src).is_empty()
+                });
             match repairable {
                 Some((step, src)) => Row {
                     addr: addr.format(),
@@ -1313,7 +1315,7 @@ async fn login_body(
             && def
                 .sources
                 .get(step.index)
-                .is_some_and(|src| !source_login(src).is_empty())
+                .is_some_and(|src| engine.has_sign_in(src))
         {
             if force {
                 engine.forget_credential(addr)?;

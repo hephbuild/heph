@@ -75,7 +75,7 @@ pub struct CredentialLapsed {
     /// From the acquisition returning to the check that found it lapsed.
     pub waited: Duration,
     pub cause: LapseCause,
-    /// The winning source has a sign-in (`login` commands): `heph auth
+    /// The winning source has a sign-in (`Engine::has_sign_in`): `heph auth
     /// login <credential>` renews the session it serves from, so
     /// [`sign_in_hint`](Self::sign_in_hint) offers it.
     pub sign_in: bool,
@@ -473,7 +473,8 @@ impl Engine {
     }
 
     /// `e`, with whether its source has a sign-in: a fact of the source
-    /// `def` declares.
+    /// `def` declares, which only the engine can answer (a component source
+    /// is asked through its plugin).
     fn with_sign_in(
         &self,
         mut e: Box<CredentialLapsed>,
@@ -481,7 +482,7 @@ impl Engine {
     ) -> Box<CredentialLapsed> {
         e.sign_in = def
             .and_then(|d| d.sources.get(e.source_index))
-            .is_some_and(|src| !super::source_login(src).is_empty());
+            .is_some_and(|src| self.has_sign_in(src));
         e
     }
 }

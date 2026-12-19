@@ -71,6 +71,10 @@ use std::time::SystemTime;
 
 pub use crate::engine::credential_store::{CredentialStore, Material};
 
+#[path = "credential_sign_in.rs"]
+mod sign_in;
+pub use sign_in::{SignInGenerations, SourceLogin, SourceSignIn};
+
 #[path = "credential_lapse.rs"]
 mod lapse;
 pub use lapse::{CredentialLapsed, LapseCause};
@@ -536,6 +540,10 @@ pub enum CannotRefresh {
     /// The declaration has no source at the position the first fetch
     /// chose: a run's refresh speaks for that source only.
     NoSource,
+    /// The hold is a sign-in's own command's (`heph auth login`), which runs
+    /// under its state's lock: it is served what was acquired before the
+    /// lock was taken, and never waits on a refresh under it.
+    DuringSignIn,
 }
 
 impl std::fmt::Display for CannotRefresh {
@@ -551,6 +559,10 @@ impl std::fmt::Display for CannotRefresh {
                  builds one"
             }
             Self::NoSource => "the source the host chose is no longer declared",
+            Self::DuringSignIn => {
+                "a sign-in's command is served only what was acquired before it took its \
+                 state's lock"
+            }
         })
     }
 }
@@ -2198,22 +2210,29 @@ impl Engine {
             // instruction. Only a skip a sign-in repairs counts: a source whose
             // program is not installed declares a `login` too, and running it
             // would fail the same way.
-            let repairable: Vec<&WalkStep> = walk.iter().filter(|s| s.sign_in_repairs).collect();
+            // A source that signs in itself has no command to show: its
+            // hint is `heph auth login <addr>`, and its skip says why.
+            let repairable: Vec<(&WalkStep, &SourceDecl)> = walk
+                .iter()
+                .filter(|s| s.sign_in_repairs)
+                .filter_map(|s| def.sources.get(s.index).map(|src| (s, src)))
+                .filter(|(_, src)| self.has_sign_in(src))
+                .collect();
             let login: Vec<Vec<String>> = repairable
                 .iter()
-                .filter_map(|s| def.sources.get(s.index))
-                .flat_map(source_login)
+                .flat_map(|(_, src)| source_login(src))
                 .cloned()
                 .collect();
-            if let Some(first) = repairable.first()
-                && !login.is_empty()
-            {
+            if let Some((first, first_src)) = repairable.first() {
                 return Err(AuthRequiredError {
                     addr: addr.clone(),
                     source: first.label.clone(),
                     login,
                     remember: false,
-                    reason: None,
+                    reason: source_login(first_src)
+                        .is_empty()
+                        .then(|| first.skipped.clone())
+                        .flatten(),
                 }
                 .context(NoApplicableSourceError {
                     addr: addr.clone(),
@@ -2334,6 +2353,29 @@ impl Engine {
         chain: &Chain,
         runners: Arc<WalkRunners>,
     ) -> anyhow::Result<Resolution> {
+        self.resolve_source_keyed(rs, addr, def, index, chain, runners, GenerationKey::Read)
+            .await
+    }
+
+    /// [`resolve_source`](Self::resolve_source), with `generation` saying
+    /// whether a source that signs in itself reads its state's generation
+    /// into the key (and fails signed out). Only a sign-in's own commands
+    /// resolve with [`GenerationKey::NotRead`]: they sign the state in, and
+    /// their resolution keys nothing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resolve_source's arguments and how it keys a sign-in"
+    )]
+    async fn resolve_source_keyed(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &Arc<CredentialDef>,
+        index: usize,
+        chain: &Chain,
+        runners: Arc<WalkRunners>,
+        generation: GenerationKey,
+    ) -> anyhow::Result<Resolution> {
         let source = def.sources.get(index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
         })?;
@@ -2402,10 +2444,25 @@ impl Engine {
         let config = source_config_key(source, &self.cfg.root)
             .with_context(|| format!("credential {addr} via {label}"))?;
 
+        // A source that signs in itself keys its material under the
+        // generation this run read, beside the parents (I-S7): a re-login
+        // re-keys it and everything derived from it. Read before the store,
+        // the choice and the command; signed out fails here. Every other
+        // source's key is what it always was.
+        let sign_in = self.source_sign_in(source)?;
+        let generation = match generation {
+            GenerationKey::Read => {
+                self.signed_in_generation(rs, addr, source, sign_in.as_ref())
+                    .await?
+            }
+            GenerationKey::NotRead => None,
+        };
+
         let run = match self.source_component(source)? {
             Some((_, kind)) => SourceRun::Component {
                 kind: Arc::clone(kind),
                 config: source.config()?,
+                sign_in: sign_in.map(Arc::new),
             },
             None => {
                 // No component is a target; one that is neither is a
@@ -2471,9 +2528,10 @@ impl Engine {
                 parents.extend(inputs.iter().cloned());
                 crate::engine::credential_store::resolution_key(&addr.format(), &config, &parents)
             }
-            SourceRun::Component { .. } | SourceRun::Producer { .. } => {
-                chain_key(addr, &config, inner.keys())
-            }
+            // The parents' keys, then the generation of a source that signs
+            // in itself: a source without one keys exactly as it always has.
+            SourceRun::Component { .. } => chain_key(addr, &config, inner.keys(), generation),
+            SourceRun::Producer { .. } => chain_key(addr, &config, inner.keys(), None),
         };
         Ok(Resolution {
             def: Arc::clone(def),
@@ -2887,21 +2945,15 @@ impl Engine {
             setsid: false,
             ctty: false,
         };
-        let runner_ref = match &runner_addr {
-            Some(a) => hexecrunner::RunnerRef::target(rs.request_id(), a),
-            None => hexecrunner::RunnerRef::local(),
-        };
-        let handle = hexecrunner::spawn(runner_ref, spec, rs.ctoken())
-            .await
-            .with_context(|| format!("run {program}"))?;
-        // `spawn_wait` rather than a bare await: waiting parks its worker for the
-        // child's whole lifetime, which for a browser sign-in is however long the
-        // human takes.
-        handle
-            .spawn_wait(Arc::new(hcore::hasync::StdCancellationToken::new()))
-            .await
-            .context("the sign-in task panicked")?
-            .with_context(|| format!("wait for {program}"))
+        // Never stopped by heph: the user's Ctrl-C is for the command.
+        self.spawn_login(
+            rs,
+            program,
+            spec,
+            runner_addr.as_ref(),
+            Arc::new(hcore::hasync::StdCancellationToken::new()),
+        )
+        .await
     }
 
     /// Probe every source in order, recording why each was skipped.
@@ -3034,12 +3086,19 @@ impl Engine {
             return Ok(None);
         };
         let config = source.config()?;
+        // A source that signs in itself and finds no generation is signed
+        // out, whatever its state holds (I-S8): `heph auth login` repairs it.
+        let sign_in = self.source_sign_in(source)?;
+        if let Some(skip) = self.signed_out_skip(rs, sign_in.as_ref()).await? {
+            return Ok(Some(skip));
+        }
         let ctx = EngineSourceCtx {
             engine: self,
             rs,
             addr,
             source,
             runners,
+            sign_in: sign_in.as_ref(),
         };
         let probe = kind.probe(&ctx, &config);
         Ok(
@@ -3095,6 +3154,10 @@ impl Engine {
             };
             let yields = kind
                 .yields(&entry.config()?, self.presenters.kinds())
+                .with_context(|| format!("credential {addr}: source `{component}`"))?;
+            // A sign-in its declaration gets wrong fails here, before any
+            // run, not at the first acquire or login.
+            self.sign_in_decl(entry)
                 .with_context(|| format!("credential {addr}: source `{component}`"))?;
             self.check_source_kind(addr, def, index, entry, &yields)?;
         }
@@ -3376,20 +3439,15 @@ async fn probe_under(
 }
 
 impl Engine {
-    /// Phase C: run what B resolved, or take what the store holds.
-    ///
-    /// The source's own credentials are taken again first, through their own
-    /// A (normally a hit): fresh, so the flight's re-check of them sees
-    /// what is current. Then the store, then the flight on the resolution
-    /// key: joined, or created.
-    async fn run_resolution(
+    /// `res`'s own credentials, taken again through their own A (normally a
+    /// hit), in order; one that now comes from another source than B saw is
+    /// [`NestedSourceChanged`].
+    async fn take_nested(
         self: &Arc<Self>,
         crs: &Arc<RequestState>,
-        cell: &Arc<CredentialCell>,
         addr: &Addr,
-        res: &Arc<Resolution>,
-        origin: Origin,
-    ) -> anyhow::Result<Acquired> {
+        res: &Resolution,
+    ) -> anyhow::Result<Vec<Acquired>> {
         let source = res.source(addr)?;
         let mut nested = Vec::with_capacity(res.nested.len());
         for n in &res.nested {
@@ -3408,6 +3466,25 @@ impl Engine {
             }
             nested.push(got);
         }
+        Ok(nested)
+    }
+
+    /// Phase C: run what B resolved, or take what the store holds.
+    ///
+    /// The source's own credentials are taken again first, through their own
+    /// A (normally a hit): fresh, so the flight's re-check of them sees
+    /// what is current. Then the store, then the flight on the resolution
+    /// key: joined, or created.
+    async fn run_resolution(
+        self: &Arc<Self>,
+        crs: &Arc<RequestState>,
+        cell: &Arc<CredentialCell>,
+        addr: &Addr,
+        res: &Arc<Resolution>,
+        origin: Origin,
+    ) -> anyhow::Result<Acquired> {
+        let source = res.source(addr)?;
+        let nested = self.take_nested(crs, addr, res).await?;
 
         let store = self.credential_store();
         // D-W20: material for this key that lapsed (in the cell, or an entry
@@ -4235,14 +4312,15 @@ impl Engine {
     /// It runs inside a command flight, which holds no request state and no
     /// engine (I-W1): the source's credentials are the ones B resolved and C
     /// took again, its runner one B prepared, and the engine is borrowed only
-    /// for the synchronous presentation.
+    /// for the synchronous presentation. A sign-in's command runs through
+    /// here too ([`CommandRun`]), with what it resolved before its lock.
     async fn run_flight_command(
-        flight: &CommandFlight,
+        run: CommandRun<'_>,
         source: &SourceDecl,
         req: CommandRequest,
     ) -> anyhow::Result<Vec<u8>> {
-        let addr = &flight.addr;
-        let fe = &flight.fe;
+        let addr = run.addr;
+        let fe = run.fe;
         let CommandRequest {
             argv,
             env: own_env,
@@ -4304,7 +4382,7 @@ impl Engine {
         let store_root = fe.store().root().to_path_buf();
         // What C took again: the fetch B made, presented under the chain it
         // was acquired under, so a refresh through the helper finds its cell.
-        for (n, acquired) in flight.res.nested.iter().zip(&flight.nested) {
+        for (n, acquired) in run.res.nested.iter().zip(run.nested) {
             let cred_addr = &n.addr;
             let present = match n.def.sources.get(acquired.source_index) {
                 Some(sd) => n.def.presentation_for(sd)?,
@@ -4316,7 +4394,7 @@ impl Engine {
             // files while its subprocess is still reading them.
             let dir = presented.add_under(&store_root)?;
             let slot = HelperSlot {
-                owner: HelperOwner::Flight(Arc::clone(&flight.answers)),
+                owner: run.helper_owner(),
                 teardown: &mut presented,
                 chain: &n.under,
                 def: &n.def,
@@ -4363,7 +4441,7 @@ impl Engine {
         let prepared = runner
             .map(|r| {
                 let runner_addr = parse_credential_addr(r, addr)?;
-                flight.res.runners.get(&runner_addr).ok_or_else(|| {
+                run.res.runners.get(&runner_addr).ok_or_else(|| {
                     anyhow::Error::new(RunnerNotResolved {
                         credential: addr.clone(),
                         source: source.label(),
@@ -4413,7 +4491,7 @@ impl Engine {
         // build: the walk resolved the runner already).
         let deadline = hcore::hasync::StdCancellationToken::new();
         let _watchdog = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(enclose::enclose!(
-            (flight.seed.token => parent, deadline => token) async move {
+            (run.token => parent, deadline => token) async move {
                 tokio::select! {
                     biased;
                     () = hcore::hasync::Cancellable::cancelled(&parent) => token.cancel(),
@@ -4444,8 +4522,7 @@ impl Engine {
             // consumer's failure record scrubs its own request's values too.
             let mut handed = crate::engine::failure_record::Scrub::default();
             handed.extend(
-                flight
-                    .nested
+                run.nested
                     .iter()
                     .flat_map(|n| n.material.secrets().map(str::to_owned)),
             );
@@ -4802,6 +4879,7 @@ impl Engine {
                     LiveRun::new(rs, slot.chain.consumer(), slot.log, None)
                 }
                 HelperOwner::Flight(_) => LiveRun::nested(),
+                HelperOwner::SignIn(_) => LiveRun::sign_in(),
             };
             LiveCredential::new(
                 self,
@@ -4822,7 +4900,9 @@ impl Engine {
                 // A flight's refreshes are recorded on the flight (A4).
                 let nested = match &slot.owner {
                     HelperOwner::Consumer(_) => None,
-                    HelperOwner::Flight(answers) => Some(Arc::clone(answers)),
+                    HelperOwner::Flight(answers) | HelperOwner::SignIn(answers) => {
+                        Some(Arc::clone(answers))
+                    }
                 };
                 let live = slot.teardown.live_credential(addr, make_live);
                 let socket = slot.teardown.helper_socket(self)?;
@@ -5343,6 +5423,10 @@ pub(crate) enum HelperOwner {
     /// refresh is recorded on the flight (A4) and stops only when its wait
     /// is dropped, with the socket.
     Flight(Arc<crate::engine::credential_flight::NestedAnswers>),
+    /// A sign-in's own command (`heph auth login`), run under its state's
+    /// lock: recorded as a flight's is, and never refreshed
+    /// ([`CannotRefresh::DuringSignIn`]).
+    SignIn(Arc<crate::engine::credential_flight::NestedAnswers>),
 }
 
 /// The engine, as the helper socket sees it.
@@ -6776,11 +6860,24 @@ pub fn source_config_key_for_tests(source: &SourceDecl, root: &Path) -> anyhow::
 /// whose closure uses no credential and that has no hashed input: the
 /// address, the source's configuration ([`source_config_key`]) and the keys
 /// of the chain it was acquired under, those of the credentials the source
-/// names last, in the order they were acquired. What acquisition files it
+/// names last, in the order they were acquired, then the sign-in
+/// `generation` of a source that signs in itself (`None` for every other
+/// source, whose key is then what it always was). What acquisition files it
 /// under and what [`Engine::store_key_prediction`] computes, so the two
 /// cannot drift.
-fn chain_key(addr: &Addr, config: &str, chain_keys: &[String]) -> String {
-    crate::engine::credential_store::resolution_key(&addr.format(), config, chain_keys)
+fn chain_key(
+    addr: &Addr,
+    config: &str,
+    chain_keys: &[String],
+    generation: Option<String>,
+) -> String {
+    let Some(generation) = generation else {
+        return crate::engine::credential_store::resolution_key(&addr.format(), config, chain_keys);
+    };
+    let mut parents = Vec::with_capacity(chain_keys.len().saturating_add(1));
+    parents.extend_from_slice(chain_keys);
+    parents.push(generation);
+    crate::engine::credential_store::resolution_key(&addr.format(), config, &parents)
 }
 
 /// What [`Engine::store_key_prediction`] can tell, with nothing acquired,
@@ -6852,11 +6949,15 @@ impl Engine {
     /// names is keyed as acquiring it keys it: its declaration read, its
     /// chain walked (probes only, as `status` and `explain` walk the
     /// credential itself) and the chosen source's key computed the same way,
-    /// under the keys of those named before it. Nothing is acquired.
+    /// under the keys of those named before it. A source that signs in
+    /// itself, at any level, folds in its state's generation as a run reads
+    /// it. Nothing is acquired.
     ///
     /// Material a source derived from host environment values (D22) is never
     /// stored, so this key finds nothing for it, as a run's store lookup
-    /// does not.
+    /// does not. The source itself signing in itself and signed out is the
+    /// run's [`AuthRequiredError`]; a credential it names that is is
+    /// [`StoreKeyPrediction::Unknown`].
     pub async fn store_key_prediction(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6919,8 +7020,16 @@ impl Engine {
         }
         let config = source_config_key(source, &self.cfg.root)
             .with_context(|| format!("credential {addr} via {}", source.label()))?;
+        // A source that signs in itself keys under the generation a run reads
+        // (I-S7). Signed out is an `AuthRequiredError`: the caller's for the
+        // source it asked about, `Unknown` for a credential that one names
+        // (the loop above).
+        let sign_in = self.source_sign_in(source)?;
+        let generation = self
+            .signed_in_generation(rs, addr, source, sign_in.as_ref())
+            .await?;
         Ok(StoreKeyPrediction::Known {
-            key: chain_key(addr, &config, &keys),
+            key: chain_key(addr, &config, &keys, generation),
             parents,
         })
     }
@@ -7117,6 +7226,67 @@ struct EngineSourceCtx<'a> {
     /// The runners the walk resolved: `resolves` adds the one it names, and
     /// `run_command` runs only under one of them.
     runners: &'a WalkRunners,
+    /// The source's sign-in, for a source that signs in itself: its state.
+    /// `None` keeps no state.
+    sign_in: Option<&'a SourceSignIn>,
+}
+
+/// A source context's state calls, over the source's sign-in: the probe's
+/// context and a flight's answer them alike.
+struct SourceStateAccess<'a> {
+    source: &'a SourceDecl,
+    sign_in: Option<&'a SourceSignIn>,
+}
+
+impl SourceStateAccess<'_> {
+    /// The state a state call names, or why there is none.
+    fn state(&self, what: &str) -> anyhow::Result<crate::engine::credential_state::SignInState> {
+        self.sign_in.map(|s| s.state.clone()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{what}: credential source {} keeps no state (it declares no sign-in)",
+                self.source.label()
+            )
+        })
+    }
+
+    async fn read(&self, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let state = self.state("state_read")?;
+        let rel = rel.to_owned();
+        hcore::blocking::run(move || state.read(&rel)).await
+    }
+
+    async fn write(&self, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let state = self.state("state_write")?;
+        let (rel, bytes) = (rel.to_owned(), bytes.to_vec());
+        hcore::blocking::run(move || state.write(&rel, &bytes)).await
+    }
+
+    async fn remove(&self, rel: &str) -> anyhow::Result<()> {
+        let state = self.state("state_remove")?;
+        let rel = rel.to_owned();
+        hcore::blocking::run(move || state.remove(&rel)).await
+    }
+
+    /// The stored answer only: a variable is read by `heph auth login`
+    /// alone (I-S5).
+    async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
+        let state = self.state("choice")?;
+        let (id, scope) = (id.to_owned(), scope.to_owned());
+        Ok(
+            hcore::blocking::run(move || state.stored_choice(&id, &scope))
+                .await?
+                .map(|c| c.value),
+        )
+    }
+}
+
+impl EngineSourceCtx<'_> {
+    fn state(&self) -> SourceStateAccess<'_> {
+        SourceStateAccess {
+            source: self.source,
+            sign_in: self.sign_in,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -7160,6 +7330,26 @@ impl SourceContext for EngineSourceCtx<'_> {
             self.addr,
             self.source.label()
         )
+    }
+
+    fn state_dir(&self) -> Option<&Path> {
+        self.sign_in.map(|s| s.state.dir())
+    }
+
+    async fn state_read(&self, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.state().read(rel).await
+    }
+
+    async fn state_write(&self, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.state().write(rel, bytes).await
+    }
+
+    async fn state_remove(&self, rel: &str) -> anyhow::Result<()> {
+        self.state().remove(rel).await
+    }
+
+    async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
+        self.state().choice(id, scope).await
     }
 }
 
@@ -7314,6 +7504,9 @@ enum SourceRun {
     Component {
         kind: Arc<dyn CredentialSource>,
         config: serde_json::Value,
+        /// The source's sign-in, for a source that signs in itself: the
+        /// state its context reads and writes, and what it passes through.
+        sign_in: Option<Arc<SourceSignIn>>,
     },
     /// Another credential's material. `delegate` is the key its material
     /// carried when the walk resolved it, which the delegating credential's
@@ -7385,6 +7578,16 @@ impl FlightEngine {
     }
 }
 
+/// Whether phase B keys a source that signs in itself under its state's
+/// generation ([`Engine::resolve_source_keyed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationKey {
+    /// Read it (once per request, I-S7) and fold it in; signed out fails.
+    Read,
+    /// A sign-in's own commands: not read, not keyed.
+    NotRead,
+}
+
 /// A command flight: its own task, on its own token (§10 A2).
 struct CommandFlight {
     fe: FlightEngine,
@@ -7410,7 +7613,75 @@ struct CommandFlight {
     seed: Seed,
 }
 
+/// What one source command runs with ([`Engine::run_flight_command`]): a
+/// command flight's, or a sign-in's, which runs under its state's lock with
+/// what it resolved and took before that lock, no flight-map entry and no
+/// permit (a sign-in is the person's, serialised by that lock).
+#[derive(Clone, Copy)]
+struct CommandRun<'a> {
+    fe: &'a FlightEngine,
+    addr: &'a Addr,
+    res: &'a Resolution,
+    /// The source's own credentials, in `res.nested`'s order.
+    nested: &'a [Acquired],
+    /// The refreshes of them its command asks for through its helper socket.
+    answers: &'a Arc<crate::engine::credential_flight::NestedAnswers>,
+    /// The command is a sign-in's: its helper socket refreshes nothing
+    /// ([`CannotRefresh::DuringSignIn`]).
+    sign_in: bool,
+    /// Stops the command.
+    token: &'a hcore::hasync::StdCancellationToken,
+}
+
+impl CommandRun<'_> {
+    /// Whether `program` resolves for `source`'s command: on the host, or
+    /// under a runner B prepared (never one prepared here, which would be a
+    /// build inside a command).
+    async fn resolves(
+        &self,
+        source: &SourceDecl,
+        program: &str,
+        runner: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(runner) = runner else {
+            return Ok(probe_local(&self.fe.root, program));
+        };
+        let runner_addr = parse_credential_addr(runner, self.addr)?;
+        let prepared = self.res.runners.get(&runner_addr).ok_or_else(|| {
+            anyhow::Error::new(RunnerNotResolved {
+                credential: self.addr.clone(),
+                source: source.label(),
+                runner: runner_addr.clone(),
+            })
+        })?;
+        probe_under(&prepared, &self.fe.root, program, &runner_addr, self.token).await
+    }
+
+    /// Who the command's helper socket serves.
+    fn helper_owner(&self) -> HelperOwner {
+        let answers = Arc::clone(self.answers);
+        if self.sign_in {
+            HelperOwner::SignIn(answers)
+        } else {
+            HelperOwner::Flight(answers)
+        }
+    }
+}
+
 impl CommandFlight {
+    /// The flight's own command run.
+    fn command_run(&self) -> CommandRun<'_> {
+        CommandRun {
+            fe: &self.fe,
+            addr: &self.addr,
+            res: &self.res,
+            nested: &self.nested,
+            answers: &self.answers,
+            sign_in: false,
+            token: &self.seed.token,
+        }
+    }
+
     async fn run(self) -> FlightOutcome {
         let _remove = RemoveOnExit {
             cell: Arc::clone(&self.cell),
@@ -7436,7 +7707,12 @@ impl CommandFlight {
         let key = self.res.key.as_str();
         let addr = &self.addr;
         let source = self.res.source(addr)?;
-        let SourceRun::Component { kind, config } = &self.res.run else {
+        let SourceRun::Component {
+            kind,
+            config,
+            sign_in,
+        } = &self.res.run
+        else {
             anyhow::bail!("credential {addr}: a command flight for a source that runs no command");
         };
 
@@ -7513,6 +7789,8 @@ impl CommandFlight {
         let ctx = FlightSourceCtx {
             flight: self,
             source,
+            sign_in: sign_in.as_deref(),
+            command_failed: std::sync::atomic::AtomicBool::new(false),
         };
         let bound = source_bound(source);
         let acquire = kind.acquire(&ctx, config);
@@ -7558,7 +7836,14 @@ impl CommandFlight {
                 )
                 .is_none()
                 && hcore::hmemoizer::find::<RunnerNotResolved>(&e).is_none();
-            source_failed(e, addr, source, remember)
+            let seen = SourceRunSeen {
+                remember,
+                signs_in_itself: sign_in.is_some(),
+                command_ran_and_failed: ctx
+                    .command_failed
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            };
+            source_failed(e, addr, source, seen)
         })? {
             SourceAcquired::Material(m) => m,
             // Typed, never text: the same refusal a stale session gets, so
@@ -7616,6 +7901,22 @@ fn source_bound(source: &SourceDecl) -> std::time::Duration {
 struct FlightSourceCtx<'a> {
     flight: &'a CommandFlight,
     source: &'a SourceDecl,
+    /// The source's sign-in, for a source that signs in itself: its state
+    /// and what it passes through. `None` keeps no state.
+    sign_in: Option<&'a SourceSignIn>,
+    /// Set when a command of the source's own ran and failed
+    /// ([`CommandFailedError`]): what the flight reads, since the error a
+    /// source returns across the plugin seam carries no type.
+    command_failed: std::sync::atomic::AtomicBool,
+}
+
+impl FlightSourceCtx<'_> {
+    fn state(&self) -> SourceStateAccess<'_> {
+        SourceStateAccess {
+            source: self.source,
+            sign_in: self.sign_in,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -7637,30 +7938,49 @@ impl SourceContext for FlightSourceCtx<'_> {
         program: &str,
         runner: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
-        let Some(runner) = runner else {
-            return Ok(probe_local(&self.flight.fe.root, program));
-        };
-        let runner_addr = parse_credential_addr(runner, &self.flight.addr)?;
-        let prepared = self.flight.res.runners.get(&runner_addr).ok_or_else(|| {
-            anyhow::Error::new(RunnerNotResolved {
-                credential: self.flight.addr.clone(),
-                source: self.source.label(),
-                runner: runner_addr.clone(),
-            })
-        })?;
-        probe_under(
-            &prepared,
-            &self.flight.fe.root,
-            program,
-            &runner_addr,
-            &self.flight.seed.token,
-        )
-        .await
+        self.flight
+            .command_run()
+            .resolves(self.source, program, runner)
+            .await
     }
 
-    async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
-        let stdout = Engine::run_flight_command(self.flight, self.source, req).await?;
+    async fn run_command(&self, mut req: CommandRequest) -> anyhow::Result<CommandOutput> {
+        // Transport settings the declaration passes through, under the
+        // command's own `env`; in no key.
+        if let Some(sign_in) = self.sign_in {
+            sign_in::add_pass_env(&mut req.env, &sign_in.decl.pass_env, |name| {
+                std::env::var_os(name)
+            });
+        }
+        let stdout = Engine::run_flight_command(self.flight.command_run(), self.source, req)
+            .await
+            .inspect_err(|e| {
+                if e.is::<CommandFailedError>() {
+                    self.command_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })?;
         Ok(CommandOutput { stdout })
+    }
+
+    fn state_dir(&self) -> Option<&Path> {
+        self.sign_in.map(|s| s.state.dir())
+    }
+
+    async fn state_read(&self, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.state().read(rel).await
+    }
+
+    async fn state_write(&self, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.state().write(rel, bytes).await
+    }
+
+    async fn state_remove(&self, rel: &str) -> anyhow::Result<()> {
+        self.state().remove(rel).await
+    }
+
+    async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
+        self.state().choice(id, scope).await
     }
 }
 
@@ -8045,27 +8365,40 @@ fn stored(
 /// A source run's failure, naming the credential and its source, unless it
 /// is a loop, whose path names each hop already.
 fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow::Error {
-    source_failed(e, addr, source, false)
+    source_failed(e, addr, source, SourceRunSeen::default())
 }
 
-/// [`acquire_failed`], with I-W6's marker: `remember` when the command
-/// flight classified the failure as its source's own, in a refresh.
+/// What a command flight saw of its source's run, beside the error.
+#[derive(Debug, Clone, Copy, Default)]
+struct SourceRunSeen {
+    /// I-W6's marker: the flight classified the failure as its source's
+    /// own, in a refresh.
+    remember: bool,
+    /// The source signs in itself: `heph auth login` repairs it.
+    signs_in_itself: bool,
+    /// A command of the source's own ran and failed. Across the plugin seam
+    /// the source's error carries no type, so the chain alone would miss it.
+    command_ran_and_failed: bool,
+}
+
+/// [`acquire_failed`], with what the command flight saw of the run.
 fn source_failed(
     e: anyhow::Error,
     addr: &Addr,
     source: &SourceDecl,
-    remember: bool,
+    seen: SourceRunSeen,
 ) -> anyhow::Error {
     if hcore::hmemoizer::find::<CredentialLoop>(&e).is_some() {
         return e;
     }
-    let sign_in = !source_login(source).is_empty()
-        && hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
+    let ran_and_failed = seen.command_ran_and_failed
+        || hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
+    let sign_in = ran_and_failed && (seen.signs_in_itself || !source_login(source).is_empty());
     e.context(AcquireFailed {
         addr: addr.clone(),
         source: source.label(),
         sign_in,
-        remember,
+        remember: seen.remember,
     })
 }
 

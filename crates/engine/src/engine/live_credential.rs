@@ -703,6 +703,10 @@ pub struct LiveRun {
     /// its command flight handed it: that flight holds a permit already, so
     /// this hold's refreshes take none (D-W10, A1).
     nested: bool,
+    /// The hold is a sign-in's own command's, under its state's lock: it
+    /// never refreshes ([`CannotRefresh::DuringSignIn`]), so nothing under
+    /// that lock waits on a flight or a permit.
+    sign_in: bool,
 }
 
 impl LiveRun {
@@ -716,6 +720,15 @@ impl LiveRun {
     pub(crate) fn nested() -> Self {
         Self {
             nested: true,
+            ..Self::default()
+        }
+    }
+
+    /// A sign-in's own command's hold (`heph auth login`): detached, and
+    /// served only the material it was handed.
+    pub(crate) fn sign_in() -> Self {
+        Self {
+            sign_in: true,
             ..Self::default()
         }
     }
@@ -743,6 +756,7 @@ impl LiveRun {
             log: log.map(Arc::downgrade),
             files: files.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
             nested: false,
+            sign_in: false,
         }
     }
 }
@@ -866,13 +880,19 @@ impl LiveCredential {
         &self.clock
     }
 
-    /// The source a refresh re-runs declares a `login`: a failure of its
-    /// command is what a lapsed sign-in looks like, and `heph auth login`
-    /// may repair it.
+    /// The source a refresh re-runs has a sign-in (a `login`, or one it
+    /// drives itself): a failure of its command is what a lapsed sign-in
+    /// looks like, and `heph auth login` may repair it.
     pub fn source_signs_in(&self) -> bool {
-        self.refresher
-            .source()
-            .is_some_and(|s| !s.login().is_empty())
+        let Some(source) = self.refresher.source() else {
+            return false;
+        };
+        !source.login().is_empty()
+            || self
+                .refresher
+                .engine
+                .upgrade()
+                .is_some_and(|engine| engine.has_sign_in(source))
     }
 
     /// The stamp of the store entry a refresh reads and writes: what re-arms
@@ -1014,6 +1034,12 @@ impl LiveCredential {
     /// Dropping this future stops waiting; the source's run stops only when
     /// nothing else waits on it (R-I1).
     pub async fn refresh(&self) -> Outcome {
+        // Before anything that could wait: a sign-in's command runs under
+        // its state's lock, which no flight join and no permit wait may sit
+        // under.
+        if self.run.sign_in {
+            return Outcome::CannotRefresh(CannotRefresh::DuringSignIn);
+        }
         if let Some(a) = self.fresher_in_cell() {
             return self.adopted(a).await;
         }

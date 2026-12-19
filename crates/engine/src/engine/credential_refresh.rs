@@ -841,6 +841,9 @@ fn cannot_reason(c: CannotRefresh) -> CannotRefreshReason {
         CannotRefresh::NoKeptSandbox => CannotRefreshReason::NoSandbox,
         CannotRefresh::NoSource => CannotRefreshReason::NoSource,
         CannotRefresh::NotHeld => CannotRefreshReason::NotHeld,
+        // A sign-in's hold belongs to no run, so no run's timer reports it;
+        // the reasons a run reports are unchanged.
+        CannotRefresh::DuringSignIn => CannotRefreshReason::Unknown,
     }
 }
 
