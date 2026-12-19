@@ -116,6 +116,34 @@ func TestStagedToolchainReadsNoProxyNorGoEnvFile(t *testing.T) {
 	})
 }
 
+// D15: the staged go that gomoddirectives runs writes nothing under the
+// runner's home. The go command keeps telemetry counters under
+// os.UserConfigDir (HOME's Library/Application Support on macOS,
+// XDG_CONFIG_HOME on Linux); heph-govet gives it a home under -heph-gotmp.
+func TestStagedToolchainWritesNothingUnderTheRunnersHome(t *testing.T) {
+	home, xdg := t.TempDir(), t.TempDir()
+	u := stagingUnit(linterConfig("", "gomoddirectives"), "package p\n")
+	u.extra["go.mod"] = stagingGoMod + "\nrequire example.com/x v0.0.0\n\nreplace example.com/x => ./x\n"
+	u.extra["x/go.mod"] = "module example.com/x\n\ngo 1.24\n"
+	u.env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+xdg)
+	r := lintUnit(t, u)
+	// The staged go ran: gomoddirectives read `go list -m`.
+	if got := r.mustReport(t).all(); len(got) != 1 || got[0].Linter != "gomoddirectives" {
+		t.Fatalf("want gomoddirectives' local replace, got %+v\nstderr:\n%s", got, r.stderr)
+	}
+	for _, dir := range []string{home, xdg} {
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && p != dir {
+				t.Errorf("the staged go wrote %s", p)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // D15: gomodguard runs `go env -json` with GOPROXY=off and reads the staged
 // go.mod: an import of a blocked module is reported.
 func TestGomodguardRunsOffline(t *testing.T) {
