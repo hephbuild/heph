@@ -1405,6 +1405,18 @@ delegate's values change, so a delegation to an `oidc` token hands the next
 job on a shared runner home its own token. Every stored delegation entry is fetched once more after the
 upgrade, since its key moved.
 
+A **producer** whose dependency closure uses credentials (its own
+`credentials`, and those of every target it reaches through its inputs,
+transitively) folds each one's key after the chain's, as
+`producer-credential:<addr>:<key>` by address. Those credentials are acquired
+first to learn their keys, from the cell the producer's run and its deps'
+runs read, so the key names the identity those runs hold, its digest
+included. A producer whose closure used env-derived material is env-derived
+itself: never written to disk, and keyed apart when those values change, so a
+kubeconfig minted from job 1's `oidc` token is not handed to job 2. A
+producer whose closure uses no credential keeps its key; every other stored
+producer entry is fetched once more after the upgrade.
+
 That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,
 `<home>/auth.key`: 32 random bytes at mode `0600`, created on the first acquire
 that needs it. The key reaches the disk entries of credentials acquired through

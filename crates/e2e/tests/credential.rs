@@ -5982,3 +5982,94 @@ target(name = "alias", driver = "auth.credential", sources = ["//auth:job"],
     }
     Ok(())
 }
+
+/// D22 through a producer: `mint` (cache = False) names a credential read
+/// from the job's environment and mints its material from it. Its key folds
+/// that credential's digest-folded key (`producer-credential:<addr>:<key>`),
+/// and its material is env-derived with it, so never written: the next job
+/// on a reused machine runs the producer again with its own identity, and is
+/// not handed what the last job's minted.
+#[tokio::test]
+async fn a_producer_of_environment_material_follows_the_next_jobs_identity() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "job", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_R5_PRODUCER"])], ttl = "10m",
+       present = {"env": {"JOB": "${heph_e2e_r5_producer}"}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:job"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$JOB\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    let first = {
+        let _job = EnvVar::set("HEPH_E2E_R5_PRODUCER", "r5-producer-job-1");
+        let got = acquire_on(&ws.engine, "//auth:kc").await?;
+        assert_eq!(field_of(&got, "token"), "kc-r5-producer-job-1");
+        got
+    };
+    let _job = EnvVar::set("HEPH_E2E_R5_PRODUCER", "r5-producer-job-2");
+    let next = ws.reopen()?;
+    let got = acquire_on(&next, "//auth:kc").await?;
+    assert_eq!(
+        field_of(&got, "token"),
+        "kc-r5-producer-job-2",
+        "the producer runs again under the second job's identity"
+    );
+    assert!(
+        first.env_derived && got.env_derived,
+        "a producer that used env material is env-derived"
+    );
+    assert_ne!(got.key, first.key, "each job's identity keys apart");
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(
+            !body.contains("kc-r5-producer-job-1") && !body.contains("kc-r5-producer-job-2"),
+            "a job's minted material is at rest in {}",
+            f.display()
+        );
+    }
+    Ok(())
+}
+
+/// The same through the producer's dependency closure: `mint` names no
+/// credential, but embeds what its uncached dep `tok` wrote with one read
+/// from the job's environment. That credential keys `mint`'s material too.
+#[tokio::test]
+async fn a_producer_whose_dep_used_environment_material_follows_the_next_jobs_identity()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "job", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_R5_PRODUCER_DEP"])], ttl = "10m",
+       present = {"env": {"JOB": "${heph_e2e_r5_producer_dep}"}})
+target(name = "tok", driver = "bash", cache = False, credentials = ["//auth:job"],
+       out = "tok.txt", run = ["printf '%s' \"$JOB\" > tok.txt"])
+target(name = "mint", driver = "bash", cache = False, deps = {"tok": ["//auth:tok"]},
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"kc-%s\",\"expires_in\":3600}' \"$(cat $SRC_TOK)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {"env": {"KC": "${token}"}})
+"#,
+    );
+    let first = {
+        let _job = EnvVar::set("HEPH_E2E_R5_PRODUCER_DEP", "r5-dep-job-1");
+        let got = acquire_on(&ws.engine, "//auth:kc").await?;
+        assert_eq!(field_of(&got, "token"), "kc-r5-dep-job-1");
+        got
+    };
+    let _job = EnvVar::set("HEPH_E2E_R5_PRODUCER_DEP", "r5-dep-job-2");
+    let next = ws.reopen()?;
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-r5-dep-job-2",
+        "the producer runs again under the second job's identity"
+    );
+    assert!(first.env_derived, "what its dep used was env material");
+    Ok(())
+}

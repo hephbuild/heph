@@ -251,6 +251,22 @@ impl Chain {
         &self.keys
     }
 
+    /// The chain a producer target's dependency closure acquires its
+    /// credentials under before the producer's key is computed. No keys: the
+    /// cell the producer's run, and each of its deps' runs, acquire them from
+    /// as consumers, so what keys the material is what those runs are
+    /// handed. The visited path is kept, so a producer whose closure uses the
+    /// credential it produces is a [`CredentialLoop`] rather than a wait on
+    /// that credential's own cell; the consumer is kept, so its failure is
+    /// scrubbed of these too.
+    pub(crate) fn for_producer(&self) -> Self {
+        Self {
+            visited: self.visited.clone(),
+            keys: Vec::new(),
+            consumer: self.consumer.clone(),
+        }
+    }
+
     /// The target the chain is acquired for, when there is one.
     pub(crate) fn consumer(&self) -> Option<&Addr> {
         self.consumer.as_ref()
@@ -2182,6 +2198,18 @@ impl Engine {
                 parents.push(format!("delegate:{delegate}"));
                 crate::engine::credential_store::resolution_key(&addr.format(), &config, &parents)
             }
+            // A producer's material is minted with the credentials its run
+            // and its deps' runs hold: their keys, digest-folded for env
+            // material, key it apart (D22), as a delegate's key does a
+            // delegation's. A producer whose closure uses none keys as the
+            // chain alone.
+            SourceRun::Producer { closure, .. } if !closure.parents.is_empty() => {
+                let mut parents =
+                    Vec::with_capacity(inner.keys().len().saturating_add(closure.parents.len()));
+                parents.extend_from_slice(inner.keys());
+                parents.extend_from_slice(&closure.parents);
+                crate::engine::credential_store::resolution_key(&addr.format(), &config, &parents)
+            }
             SourceRun::Component { .. } | SourceRun::Producer { .. } => {
                 crate::engine::credential_store::resolution_key(
                     &addr.format(),
@@ -2270,9 +2298,10 @@ impl Engine {
                 .files
                 .values()
                 .any(|p| p.starts_with(store.staged_files_dir(&key)));
-        // A delegation to env-derived material is env-derived itself (D22):
-        // its key already moves with the delegate's, through
-        // `delegate:<key>`, and it is not written either.
+        // A delegation to env-derived material, or a producer whose closure
+        // used some, is env-derived itself (D22): its key already moves with
+        // that material's, through `delegate:<key>` or
+        // `producer-credential:<addr>:<key>`, and it is not written either.
         let env_derived = env_digest.is_some() || matches!(derived, Derived::Env);
         let persist = !env_derived;
         if persist && material.expires_at.is_some() && staged {
@@ -3482,7 +3511,76 @@ impl Engine {
                 delegate: got.key,
             });
         }
-        self.resolve_producer(rs, target).await
+        self.resolve_producer(rs, target, chain).await
+    }
+
+    /// Each credential `producer`'s dependency closure uses, acquired under
+    /// [`Chain::for_producer`] — the cell their runs read — before the
+    /// producer's key is computed, as a delegate is: their keys are part of
+    /// the producer's (a kubeconfig minted from job 1's environment-derived
+    /// token must not key as job 2's).
+    async fn producer_closure(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        producer: &Addr,
+        chain: &Chain,
+    ) -> anyhow::Result<ProducerClosure> {
+        let creds = self.closure_credentials(rs, producer).await?;
+        let mut closure = ProducerClosure {
+            parents: Vec::with_capacity(creds.len()),
+            env_derived: false,
+        };
+        if creds.is_empty() {
+            return Ok(closure);
+        }
+        let producer_chain = chain.for_producer();
+        for cred in creds {
+            let got = self
+                .acquire_credential(rs, &cred, &producer_chain)
+                .await
+                .map_err(|e| {
+                    if hcore::hmemoizer::find::<CredentialLoop>(&e).is_some() {
+                        e
+                    } else {
+                        e.context(format!("{producer} uses {cred}"))
+                    }
+                })?;
+            closure.env_derived |= got.env_derived;
+            closure
+                .parents
+                .push(producer_credential_parent(&cred, &got.key));
+        }
+        Ok(closure)
+    }
+
+    /// Every credential `producer`'s dependency closure uses — its own and
+    /// those of each target it reaches through its inputs, transitively —
+    /// sorted by address, without duplicates. Credentials are not walked
+    /// into: what one was derived from is folded into its own key.
+    async fn closure_credentials(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        producer: &Addr,
+    ) -> anyhow::Result<Vec<Addr>> {
+        let mut found: BTreeMap<String, Addr> = BTreeMap::new();
+        let mut visited: rustc_hash::FxHashSet<Addr> = rustc_hash::FxHashSet::default();
+        visited.insert(producer.clone());
+        let mut queue = std::collections::VecDeque::from([producer.clone()]);
+        while let Some(node) = queue.pop_front() {
+            let inputs = Arc::clone(self)
+                .expanded_inputs_for(rs.with_parent(node.clone()), &node)
+                .await
+                .with_context(|| format!("resolve the inputs of {node}"))?;
+            for (input, def) in inputs.with_defs() {
+                if is_credential_input(input) {
+                    let cred = &input.r#ref.r#ref;
+                    found.entry(cred.format()).or_insert_with(|| cred.clone());
+                } else if visited.insert(def.target_def.addr.clone()) {
+                    queue.push_back(def.target_def.addr.clone());
+                }
+            }
+        }
+        Ok(found.into_values().collect())
     }
 
     /// Run a producer target and take its outputs into the credential store.
@@ -3510,6 +3608,7 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &Addr,
+        chain: &Chain,
     ) -> anyhow::Result<SourceRun> {
         let spec = Arc::clone(self).get_spec(rs.clone(), target).await?;
         let def = Arc::clone(self).get_def(rs.clone(), target).await?;
@@ -3520,6 +3619,9 @@ impl Engine {
                  cache and pushed to the shared remote automatically"
             );
         }
+        // Before P's closure is built: a closure that uses the credential P
+        // produces is a `CredentialLoop` here, not a wait on its own cell.
+        let closure = self.producer_closure(rs, target, chain).await?;
         let linked = Arc::clone(self)
             .link(rs.clone(), Arc::clone(&def.target_def))
             .await
@@ -3532,6 +3634,7 @@ impl Engine {
             spec,
             linked: Arc::new(linked),
             hashin: meta.hashin,
+            closure,
         })
     }
 
@@ -3554,6 +3657,7 @@ impl Engine {
             spec,
             linked,
             hashin,
+            ..
         } = &res.run
         else {
             anyhow::bail!("credential {addr}: a producer flight for a source with no producer");
@@ -6199,14 +6303,34 @@ struct NestedDecl {
     deferred: BTreeMap<String, String>,
 }
 
-/// Where a delegation's material came from, for [`Acquired::env_derived`].
+/// Where a delegation's or a producer's material came from, for
+/// [`Acquired::env_derived`].
 #[derive(Debug, Clone, Copy)]
 enum Derived {
     /// From its source alone: env-derived only through its own
     /// `env_digest`.
     Own,
-    /// From a delegate whose material is env-derived.
+    /// From a delegate whose material is env-derived, or a producer whose
+    /// dependency closure used env-derived material.
     Env,
+}
+
+/// The credentials a producer's dependency closure uses, as the walk
+/// acquired them ([`Engine::producer_closure`]).
+#[derive(Debug, Default)]
+struct ProducerClosure {
+    /// A `producer-credential:<addr>:<key>` for each, by address: beside the
+    /// chain's keys in the producer's resolution key.
+    parents: Vec<String>,
+    /// Whether any of them is env-derived (D22): the producer's material is
+    /// then env-derived too, and never written.
+    env_derived: bool,
+}
+
+/// The parent a producer's key folds for credential `cred`, acquired under
+/// `key`, which its dependency closure uses.
+fn producer_credential_parent(cred: &Addr, key: &str) -> String {
+    format!("producer-credential:{}:{key}", cred.format())
 }
 
 /// What phase C runs.
@@ -6224,12 +6348,14 @@ enum SourceRun {
         chain: Chain,
         delegate: String,
     },
-    /// A producer target's outputs: a producer flight.
+    /// A producer target's outputs: a producer flight. `closure` is what
+    /// its dependency closure used, which its key folds.
     Producer {
         target: Addr,
         spec: Arc<crate::engine::spec::EngineTargetSpec>,
         linked: Arc<crate::engine::link::LinkedTargetDef>,
         hashin: String,
+        closure: ProducerClosure,
     },
 }
 
@@ -6729,7 +6855,9 @@ impl Engine {
     ///
     /// Its material is keyed (`res.key`) by the declaration naming P and P's
     /// definition hash ([`producer_config_key`]), as an `exec` source's by
-    /// its command: edit P's definition and a new process fetches again. P's
+    /// its command: edit P's definition and a new process fetches again. It
+    /// also folds the key of each credential P's dependency closure uses
+    /// ([`Engine::producer_closure`]), so another identity there keys apart. P's
     /// input hash is deliberately not in the key: a file P reads changing
     /// keeps the stored material, and the identity it carries, until it
     /// expires or `heph auth login --force` forgets it — the accepted
@@ -6825,7 +6953,13 @@ impl Engine {
             .run_producer(crs, addr, res, stop)
             .await
             .map_err(|e| acquire_failed(e, addr, source))?;
-        self.finish_acquired(addr, res, source, material, acquired_at, Derived::Own)
+        // Minted from env-derived material, it is env-derived too (D22): its
+        // key already moves with that material's, and it is not written.
+        let derived = match &res.run {
+            SourceRun::Producer { closure, .. } if closure.env_derived => Derived::Env,
+            _ => Derived::Own,
+        };
+        self.finish_acquired(addr, res, source, material, acquired_at, derived)
     }
 }
 

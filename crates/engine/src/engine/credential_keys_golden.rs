@@ -235,6 +235,42 @@ fn golden_key_for_a_producer_source() {
 // Captured when the producer's definition joined its key.
 const GOLDEN_PRODUCER: &str = "637d8e2f1fb54ced";
 
+/// A producer whose dependency closure uses credentials folds each one's key
+/// after the chain's, as `producer-credential:<addr>:<key>` by address. It
+/// moved once, on purpose, from [`GOLDEN_PRODUCER`]'s shape (the chain's keys
+/// alone), when those credentials joined the key (D22). A producer whose
+/// closure uses none keeps [`GOLDEN_PRODUCER`].
+#[test]
+fn golden_key_for_a_producer_whose_closure_uses_credentials() {
+    let config = producer_config_key(config_of(&s("//auth:minted")), "bash", &[0xde, 0xad]);
+    let cred = hmodel::htaddr::parse_addr("//auth:g").expect("addr");
+    let key_under = |g_key: &str| {
+        crate::engine::credential_store::resolution_key(
+            "//auth:cred",
+            &config,
+            &[super::producer_credential_parent(&cred, g_key)],
+        )
+    };
+    let key = key_under("0123456789abcdef");
+    assert_eq!(
+        super::producer_credential_parent(&cred, "0123456789abcdef"),
+        "producer-credential://auth:g:0123456789abcdef"
+    );
+    assert_eq!(
+        key, GOLDEN_PRODUCER_WITH_CREDENTIAL,
+        "a producer's resolution key moved"
+    );
+    assert_ne!(
+        key,
+        crate::engine::credential_store::resolution_key("//auth:cred", &config, &[]),
+        "the closure's credentials are keyed"
+    );
+    assert_ne!(key, key_under("fedcba9876543210"), "another identity there");
+}
+
+// Captured when a producer's closure credentials joined its key.
+const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "ad9ba7f9dbfac655";
+
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
 /// bytes, and so does every kind of literal presentation. The vendor
 /// plugins' presets are pinned beside them, in
