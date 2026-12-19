@@ -412,10 +412,10 @@ async fn format() {
     assert_eq!(
         pin(&driver, format_spec("go_format")).await,
         golden(
-            "d1dd927ed529f768",
+            "6f840dba3c8960a2",
             7132676117301867560,
             9887955642903338788,
-            3122745946226892598
+            9852110652163183987
         )
     );
 }
@@ -426,10 +426,10 @@ async fn format_check() {
     assert_eq!(
         pin(&driver, format_spec("go_format_check")).await,
         golden(
-            "8cd045b8efcef9bd",
+            "b826610abe9904c0",
             7132676117301867560,
             9444422325801888874,
-            17547657357643910355
+            14868607915334334841
         )
     );
 }

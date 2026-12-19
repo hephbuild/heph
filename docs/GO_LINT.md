@@ -135,6 +135,35 @@ every enabled linter. A formatter linter (gofmt, gofumpt, gci, …) has every
 hunk of a file fixed in one run, as `golangci-lint run --fix` does, while
 `lint-check` reports the first one only.
 
+**`format` runs the config's `formatters:`.** `format` and `format-check`
+now run golangci-lint's formatters as `golangci-lint fmt` builds them from
+the `formatters:` block: gofmt, gofumpt, goimports, swaggo, gci and golines,
+in that order, with their `settings` and `exclusions`. gci, golines and
+swaggo now take effect. gci's
+`localmodule` section is the package's module path, and gofumpt's language
+version is go.mod's `toolchain` (else its `go` line), both from the target
+rather than the `go` command, which a format target does not stage. With no
+formatter enabled, `format` is plain gofmt without simplify, as
+`golangci-lint fmt` is; heph used `gofmt -s` before, so enable `gofmt` (whose
+`simplify` defaults to true) to keep it. A formatter that fails on a file
+fails `format` and `format-check` (exit 2), where `golangci-lint fmt` warns
+and exits 0. The message names the formatter and the file, and says to fix
+the file (one that does not parse fails every formatter) or to remove that
+formatter from `formatters.enable`.
+
+**goimports never adds, removes or names an import.** Enabled under
+`formatters:`, it sorts and groups imports in `format` and reports the same
+in `lint-check`, with no Go toolchain. golangci-lint's goimports also asks
+the `go` command about the module's packages: it adds a missing import,
+drops an unused one, and names an import whose package name differs from
+its path (`other "example.com/m/weird"`). heph does none of these; the
+compiler already rejects a missing or unused import. This holds in every
+mode of heph-govet, `lint` and `lint-check` included: the goimports linter
+never reports an import it would add, remove or name, so its findings are
+exactly what `format` rewrites. swaggo, which runs goimports over the file
+after formatting its comments, is held to the same rule. heph-govet checks at startup that its
+goimports is format-only and refuses to run (exit 2) if it is not.
+
 **Report v2.** The `_lint-analyze` output is report v2: findings grouped by
 package and golangci-lint linter, every path workspace-relative, under a
 `heph:meta` record. `lint-check` and `lint` refuse any other version, so a

@@ -452,6 +452,42 @@ func Me() (*user.User, error) { return user.Current() }
 // toolchainModule's `toolchain` line is golangci-lint's `run.go` (1.22.5), its
 // `go` directive the type checker's (1.21): revive skips range-val-address
 // from Go 1.22, so the finding is absent only if run.go is the toolchain's.
+// goimportsNameModule imports a package whose name ("other") is not the one
+// goimports guesses from its path ("weird"), so goimports cannot match the
+// reference other.X to the import without asking for the package's name,
+// which golangci-lint's goimports does through the go command: it names the
+// import, a finding on u/u.go. heph-govet's goimports is format-only (E6) and
+// has no finding there; one would mean it ran the import fixer (and, with no
+// go on PATH, the lint fails instead). v/v.go is unformatted, so the case has
+// a finding from both tools.
+var goimportsNameModule = map[string]string{
+	"go.mod": "module " + parityModulePath + "\n\ngo 1.24\n",
+	"weird/weird.go": `// Package other lives in a directory named weird.
+package other
+
+// X is used by u.
+const X = 1
+`,
+	"u/u.go": `// Package u uses other.X.
+package u
+
+import (
+	"fmt"
+
+	"example.com/m/weird"
+)
+
+// F prints X.
+func F() { fmt.Println(other.X) }
+`,
+	"v/v.go": `// Package v is unformatted.
+package v
+
+// G does nothing.
+func G() {   }
+`,
+}
+
 var toolchainModule = map[string]string{
 	"go.mod": "module " + parityModulePath + "\n\ngo 1.21\n\ntoolchain go1.22.5\n",
 	"v/v.go": `// Package v takes the address of a range value.
@@ -609,9 +645,8 @@ linters:
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n  enable: [exhaustive]\n")},
 		{name: "facts from cgo std packages", module: cgoStdModule, minFindings: 1, cgo: true,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n")},
-		// goimports is left out: as a linter it runs imports.Process without
-		// FormatOnly, which asks the go command for package names and fails the
-		// run in heph-govet (no subprocess, T6). Layer 5 (D7/D19) owns it.
+		// goimports has its own cases below, unstaged as a heph lint run is
+		// when no trigger linter asks for Go (D15).
 		{name: "formatters", module: corpusModule, minFindings: 2,
 			config: cfgBody(`version: "2"
 linters:
@@ -621,6 +656,22 @@ formatters:
   settings:
     gci:
       sections: [standard, default, localmodule]
+`)},
+		{name: "goimports linter", module: corpusModule, minFindings: 1, unstaged: true,
+			config: cfgBody(`version: "2"
+linters:
+  default: none
+formatters:
+  enable: [goimports]
+`)},
+		{name: "goimports linter package name", module: goimportsNameModule, minFindings: 1, unstaged: true,
+			exempt: []exemption{{only: "golangci", linter: "goimports", file: "u/u.go",
+				reason: "E6/D19: goimports is format-only in heph-govet, so it never names an import (other \"example.com/m/weird\")"}},
+			config: cfgBody(`version: "2"
+linters:
+  default: none
+formatters:
+  enable: [goimports]
 `)},
 	}
 }
