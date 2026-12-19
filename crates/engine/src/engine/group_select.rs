@@ -13,8 +13,9 @@
 //! - Anything else fails, and says how to name the deps.
 //!
 //! [`select`] reads `G`'s def alone (K4), never what a member produced, and
-//! every caller goes through it: expansion (what a consumer's records key)
-//! and the transparent merge (what `${read://p:G|x}` reads), so the two agree.
+//! every caller goes through it: expansion (what a consumer's records key),
+//! the transparent merge (what `${read://p:G|x}` reads) and that read's memo
+//! key (what it builds), so they agree.
 //! A pass-through to a transparent `d` is applied again by the caller, which
 //! has `d`'s def; [`select`] is pure.
 
