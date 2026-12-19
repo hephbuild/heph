@@ -46,8 +46,8 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::{Spec, TargetSpecCache};
 use oci_client::manifest::ImageIndexEntry;
@@ -135,21 +135,43 @@ struct OciImageSpec {
     platforms: Vec<String>,
     /// The image's entrypoint (`ENTRYPOINT`). Setting it clears any `cmd`
     /// inherited from the base, as a Dockerfile's `ENTRYPOINT` does.
-    entrypoint: Vec<String>,
+    ///
+    /// Deferrable, each entry: `${read://pkg:name}` is the contents of that
+    /// target's single output. Not `${runtime_read://…}`: the entrypoint is
+    /// what the image runs, and a cached image would keep running the old one.
+    entrypoint: Vec<Deferred<String>>,
     /// The image's default arguments (`CMD`).
-    cmd: Vec<String>,
+    ///
+    /// Deferrable, each entry, as `entrypoint`: `${read://…}` only.
+    cmd: Vec<Deferred<String>>,
     /// Environment variables, merged over the base's by name.
-    env: HashMap<String, String>,
+    ///
+    /// Deferrable, each value (never a name): `${read://pkg:name}`, or
+    /// `${runtime_read://pkg:name}` for a label such as a version string —
+    /// kept out of the cache key, so a cached image keeps the value it was
+    /// built with.
+    env: HashMap<String, Deferred<String>>,
     /// The user to run as (`USER`), e.g. `"65532:65532"`.
+    ///
+    /// Deferrable: `${read://…}` only.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
-    user: Option<String>,
+    user: Option<Deferred<String>>,
     /// The working directory (`WORKDIR`).
+    ///
+    /// Deferrable: `${read://…}` only.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
-    workdir: Option<String>,
+    workdir: Option<Deferred<String>>,
     /// Image labels, merged over the base's.
-    labels: HashMap<String, String>,
+    ///
+    /// Deferrable, each value (never a key): `${read://pkg:name}`, or
+    /// `${runtime_read://pkg:name}` for a stamp such as
+    /// `org.opencontainers.image.revision` — kept out of the cache key, so a
+    /// cached image keeps the value it was built with.
+    labels: HashMap<String, Deferred<String>>,
     /// Ports the image declares (`EXPOSE`), e.g. `["8080/tcp"]`.
-    exposed_ports: Vec<String>,
+    ///
+    /// Deferrable, each entry: `${read://…}` only.
+    exposed_ports: Vec<Deferred<String>>,
     /// Archive format: `oci` (default) or `docker`.
     format: ImageFormat,
     /// Write an OCI **layout directory** instead of a single archive file. This
@@ -198,14 +220,77 @@ struct OciImageDef {
     layers_by_platform: Vec<(String, Vec<String>)>,
     /// Platforms, in order: the manifest list's entry order is its bytes.
     platforms: Vec<String>,
+    /// The config attributes, unresolved: `Deferred` hashes and serializes as
+    /// the text the BUILD file wrote, so a literal keeps the def hash it had
+    /// as a `String`, and a reference's producer reaches the key through the
+    /// edge the host appends.
+    entrypoint: Vec<Deferred<String>>,
+    cmd: Vec<Deferred<String>>,
+    /// Sorted for a stable hash and a canonical config.
+    env: BTreeMap<String, Deferred<String>>,
+    user: Option<Deferred<String>>,
+    workdir: Option<Deferred<String>>,
+    labels: BTreeMap<String, Deferred<String>>,
+    exposed_ports: Vec<Deferred<String>>,
+}
+
+/// The image config attributes, resolved at run: what [`merge_config`]
+/// writes into the image.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ImageConfig {
     entrypoint: Vec<String>,
     cmd: Vec<String>,
-    /// Sorted for a stable hash and a canonical config.
     env: BTreeMap<String, String>,
     user: Option<String>,
     workdir: Option<String>,
     labels: BTreeMap<String, String>,
     exposed_ports: Vec<String>,
+}
+
+impl ImageConfig {
+    /// Resolve `def`'s attributes against the run's deferred values.
+    fn resolve(
+        def: &OciImageDef,
+        req: &hplugin::driver::RunRequest<'_, '_>,
+    ) -> anyhow::Result<Self> {
+        use super::{resolve_list, resolve_map, resolve_opt};
+        Ok(ImageConfig {
+            entrypoint: resolve_list(req, "entrypoint", &def.entrypoint)?,
+            cmd: resolve_list(req, "cmd", &def.cmd)?,
+            env: resolve_map(req, "env", &def.env)?,
+            user: resolve_opt(req, "user", def.user.as_ref())?,
+            workdir: resolve_opt(req, "workdir", def.workdir.as_ref())?,
+            labels: resolve_map(req, "labels", &def.labels)?,
+            exposed_ports: resolve_list(req, "exposed_ports", &def.exposed_ports)?,
+        })
+    }
+}
+
+/// What an image config attribute other than an env value or a label takes:
+/// `${runtime_read://…}` is refused there, since the attribute decides what
+/// the image runs.
+const RUNS_KINDS: hcore::template::FieldPolicy<'static> = super::selector_kinds(
+    "the field decides what the image runs, so a cached image would keep the value it was \
+     built with",
+);
+
+/// Refuse, at parse, a reference kind an image config attribute does not
+/// take. Env values and labels are labels; the rest decide what the image
+/// runs.
+fn check_config_kinds(spec: &OciImageSpec) -> anyhow::Result<()> {
+    use super::{LABEL_KINDS, check_list, check_map};
+    use hcore::template::check_field_kinds;
+    check_list("entrypoint", &spec.entrypoint, &RUNS_KINDS)?;
+    check_list("cmd", &spec.cmd, &RUNS_KINDS)?;
+    check_list("exposed_ports", &spec.exposed_ports, &RUNS_KINDS)?;
+    if let Some(user) = &spec.user {
+        check_field_kinds(&"user", user.raw(), &RUNS_KINDS)?;
+    }
+    if let Some(workdir) = &spec.workdir {
+        check_field_kinds(&"workdir", workdir.raw(), &RUNS_KINDS)?;
+    }
+    check_map("env", &spec.env, &LABEL_KINDS)?;
+    check_map("labels", &spec.labels, &LABEL_KINDS)
 }
 
 /// Bump to invalidate cached images when the emitted bytes change shape.
@@ -260,7 +345,7 @@ struct BaseFor {
 /// scalars are replaced only when set here, and setting `Entrypoint` clears an
 /// inherited `Cmd` — otherwise the base's arguments would be silently passed to
 /// a completely different program.
-fn merge_config(base: &Map<String, Value>, def: &OciImageDef) -> Map<String, Value> {
+fn merge_config(base: &Map<String, Value>, def: &ImageConfig) -> Map<String, Value> {
     let mut cfg = base.clone();
 
     // Sorted by name, not kept in the base's order: `Env` is a map spelled as a
@@ -351,7 +436,7 @@ fn merge_config(base: &Map<String, Value>, def: &OciImageDef) -> Map<String, Val
 fn build_config(
     platform: &str,
     base: &BaseFor,
-    def: &OciImageDef,
+    def: &ImageConfig,
     diff_ids: &[Value],
 ) -> anyhow::Result<Vec<u8>> {
     let (os, arch) = split_platform(platform)?;
@@ -481,6 +566,7 @@ impl ManagedDriver for Driver {
         let addr = &req.target_spec.addr;
         let pkg = addr.package.to_owned();
         let spec = OciImageSpec::from(&req.target_spec.config).context("parse oci_image config")?;
+        check_config_kinds(&spec).with_context(|| addr.format())?;
 
         anyhow::ensure!(
             !spec.platforms.is_empty(),
@@ -681,6 +767,7 @@ impl ManagedDriver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<OciImageDef>().clone();
+        let config = ImageConfig::resolve(&def, &req.request)?;
         let out_path = req.sandbox_pkg_dir.join(super::basename(&def.out)?);
 
         let base_image = match &def.base {
@@ -753,7 +840,7 @@ impl ManagedDriver for Driver {
                 blobs.entry(digest).or_insert_with(|| Blob::File(path));
             }
 
-            let config_bytes = build_config(platform, &base, &def, &diff_ids)?;
+            let config_bytes = build_config(platform, &base, &config, &diff_ids)?;
             let config_digest = archive::sha256_digest(&config_bytes);
             let config_size = config_bytes.len();
             blobs.insert(config_digest.clone(), Blob::Bytes(config_bytes));
@@ -1099,18 +1186,18 @@ mod tests {
     fn config_attributes_reach_the_key_but_map_order_does_not() {
         let a = def();
         for mutate in [
-            (|d: &mut OciImageDef| d.entrypoint = vec!["/bin/x".to_string()]) as fn(&mut _),
-            |d| d.cmd = vec!["--flag".to_string()],
-            |d| d.user = Some("65532".to_string()),
-            |d| d.workdir = Some("/srv".to_string()),
-            |d| d.exposed_ports = vec!["80/tcp".to_string()],
+            (|d: &mut OciImageDef| d.entrypoint = vec![Deferred::new("/bin/x")]) as fn(&mut _),
+            |d| d.cmd = vec![Deferred::new("--flag")],
+            |d| d.user = Some(Deferred::new("65532")),
+            |d| d.workdir = Some(Deferred::new("/srv")),
+            |d| d.exposed_ports = vec![Deferred::new("80/tcp")],
             |d| {
-                d.env.insert("PORT".to_string(), "8080".to_string());
+                d.env.insert("PORT".to_string(), Deferred::new("8080"));
             },
             |d| {
                 d.labels.insert(
                     "org.opencontainers.image.source".to_string(),
-                    "x".to_string(),
+                    Deferred::new("x"),
                 );
             },
             |d| d.platforms = vec!["linux/arm64".to_string()],
@@ -1124,11 +1211,11 @@ mod tests {
 
         // `env` and `labels` are BTreeMaps, so insertion order cannot leak.
         let mut one = def();
-        one.env.insert("A".into(), "1".into());
-        one.env.insert("B".into(), "2".into());
+        one.env.insert("A".into(), Deferred::new("1"));
+        one.env.insert("B".into(), Deferred::new("2"));
         let mut other = def();
-        other.env.insert("B".into(), "2".into());
-        other.env.insert("A".into(), "1".into());
+        other.env.insert("B".into(), Deferred::new("2"));
+        other.env.insert("A".into(), Deferred::new("1"));
         assert_eq!(hash_of(&one), hash_of(&other));
     }
 
@@ -1150,7 +1237,7 @@ mod tests {
         // Nothing set: everything is inherited. `Env` comes back sorted — it is
         // a map spelled as a list, and a stable order is what makes two
         // encodings of one image the same bytes.
-        let inherited = merge_config(&base, &def());
+        let inherited = merge_config(&base, &ImageConfig::default());
         assert_eq!(
             inherited.get("Env").expect("Env"),
             &json!(["LANG=C", "PATH=/usr/bin"])
@@ -1168,12 +1255,14 @@ mod tests {
         let odd: Map<String, Value> =
             serde_json::from_value(json!({"Env": ["BARE", "A=1"]})).expect("odd");
         assert_eq!(
-            merge_config(&odd, &def()).get("Env").expect("Env"),
+            merge_config(&odd, &ImageConfig::default())
+                .get("Env")
+                .expect("Env"),
             &json!(["A=1", "BARE"])
         );
 
         // Env merges by key, ours winning; the base's other vars survive.
-        let mut d = def();
+        let mut d = ImageConfig::default();
         d.env.insert("PATH".into(), "/opt/bin".into());
         d.env.insert("PORT".into(), "8080".into());
         let merged = merge_config(&base, &d);
@@ -1184,8 +1273,10 @@ mod tests {
 
         // Setting entrypoint clears the base's Cmd: those arguments were meant
         // for a different program.
-        let mut d = def();
-        d.entrypoint = vec!["/usr/bin/server".to_string()];
+        let d = ImageConfig {
+            entrypoint: vec!["/usr/bin/server".to_string()],
+            ..Default::default()
+        };
         let merged = merge_config(&base, &d);
         assert_eq!(
             merged.get("Entrypoint").expect("ep"),
@@ -1197,19 +1288,23 @@ mod tests {
         );
 
         // …unless a cmd is given too.
-        let mut d = def();
-        d.entrypoint = vec!["/usr/bin/server".to_string()];
-        d.cmd = vec!["--serve".to_string()];
+        let d = ImageConfig {
+            entrypoint: vec!["/usr/bin/server".to_string()],
+            cmd: vec!["--serve".to_string()],
+            ..Default::default()
+        };
         assert_eq!(
             merge_config(&base, &d).get("Cmd").expect("cmd"),
             &json!(["--serve"])
         );
 
         // Scalars replace, labels merge.
-        let mut d = def();
-        d.user = Some("65532:65532".to_string());
-        d.workdir = Some("/srv".to_string());
-        d.labels.insert("app".into(), "server".into());
+        let d = ImageConfig {
+            user: Some("65532:65532".to_string()),
+            workdir: Some("/srv".to_string()),
+            labels: BTreeMap::from([("app".into(), "server".into())]),
+            ..Default::default()
+        };
         let merged = merge_config(&base, &d);
         assert_eq!(merged.get("User").expect("user"), &json!("65532:65532"));
         assert_eq!(merged.get("WorkingDir").expect("wd"), &json!("/srv"));
@@ -1223,7 +1318,7 @@ mod tests {
     /// must be identical — and must carry no timestamp.
     #[test]
     fn the_config_is_canonical_and_has_no_timestamp() {
-        let mut d = def();
+        let mut d = ImageConfig::default();
         for (k, v) in [("Z", "1"), ("A", "2"), ("M", "3")] {
             d.env.insert(k.to_string(), v.to_string());
         }
@@ -1693,5 +1788,254 @@ mod tests {
             err.contains("\"linux/amd64\" and \"linux/x86_64\" name the same platform"),
             "names both spellings: {err}"
         );
+    }
+
+    /// The config attributes, every one written as a literal (a `$$` and a
+    /// `${HOME}` heph does not own among them), for the pinned def hash.
+    fn literal_config() -> Vec<(&'static str, hcore::htvalue::Value)> {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let map = |kv: &[(&str, &str)]| {
+            Value::Map(
+                kv.iter()
+                    .map(|(k, v)| ((*k).to_string(), s(v)))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        vec![
+            ("platforms", Value::List(vec![s("linux/amd64")])),
+            ("layers", s(":layer")),
+            ("entrypoint", Value::List(vec![s("/usr/bin/server")])),
+            ("cmd", Value::List(vec![s("--port"), s("8080")])),
+            ("env", map(&[("PATH", "${HOME}/bin"), ("COST", "$$5")])),
+            ("user", s("65532:65532")),
+            ("workdir", s("/srv")),
+            (
+                "labels",
+                map(&[("org.opencontainers.image.version", "1.2")]),
+            ),
+            ("exposed_ports", Value::List(vec![s("8080/tcp")])),
+        ]
+    }
+
+    /// Every config attribute takes a deferred value, and a literal one
+    /// hashes as it did when each was a plain string: pinned at the commit
+    /// before they became deferrable, so an upgrade moves no image's key.
+    #[test]
+    fn literal_config_keeps_its_def_hash() {
+        let parsed = parse_image(&literal_config()).expect("parses");
+        assert_eq!(
+            String::from_utf8(parsed.target_def.hash).expect("utf-8 hash"),
+            LITERAL_CONFIG_DEF_HASH
+        );
+    }
+
+    /// Computed at 5e7708d51, before the config attributes were deferrable.
+    const LITERAL_CONFIG_DEF_HASH: &str = "2f46c3355718ea4d";
+
+    /// `literal_config` with `key` set to `value`.
+    fn with(
+        key: &'static str,
+        value: hcore::htvalue::Value,
+    ) -> Vec<(&'static str, hcore::htvalue::Value)> {
+        let mut pairs: Vec<_> = literal_config()
+            .into_iter()
+            .filter(|(k, _)| *k != key)
+            .collect();
+        pairs.push((key, value));
+        pairs
+    }
+
+    /// The value shape of each config attribute, holding `text`.
+    fn shaped(key: &str, text: &str) -> hcore::htvalue::Value {
+        use hcore::htvalue::Value;
+        let s = Value::String(text.to_string());
+        match key {
+            "user" | "workdir" => s,
+            "env" | "labels" => Value::Map(HashMap::from([("K".to_string(), s)])),
+            _ => Value::List(vec![s]),
+        }
+    }
+
+    const CONFIG_KEYS: [&str; 7] = [
+        "entrypoint",
+        "cmd",
+        "env",
+        "user",
+        "workdir",
+        "labels",
+        "exposed_ports",
+    ];
+
+    /// Every config attribute takes `${read://…}`, beside text, and its text
+    /// moves the def hash; `${src:}` and `${resource:}` are refused in each,
+    /// naming it.
+    #[test]
+    fn config_attributes_take_reads_and_refuse_sandbox_and_allotment() {
+        for key in CONFIG_KEYS {
+            let a = parse_image(&with(key, shaped(key, "v${read://app:version}")))
+                .unwrap_or_else(|e| panic!("{key}: {e:#}"));
+            let b = parse_image(&with(key, shaped(key, "v${read://app:other}"))).expect("b");
+            assert_ne!(a.target_def.hash, b.target_def.hash, "{key}");
+
+            for (bad, says) in [
+                ("${src://app:bin}", "sandbox"),
+                ("${resource:cpu}", "allotment"),
+            ] {
+                let err = format!(
+                    "{:#}",
+                    parse_image(&with(key, shaped(key, bad)))
+                        .err()
+                        .unwrap_or_else(|| panic!("{key}: {bad} accepted"))
+                );
+                assert!(
+                    err.contains(&format!("`{key}")) && err.contains(bad) && err.contains(says),
+                    "{key} {bad}: {err}"
+                );
+            }
+        }
+    }
+
+    /// `${runtime_read:}` is a label: taken in an env value and a label,
+    /// refused, named, in what decides what the image runs.
+    #[test]
+    fn runtime_read_is_taken_only_by_env_values_and_labels() {
+        for key in CONFIG_KEYS {
+            let res = parse_image(&with(key, shaped(key, "${runtime_read://app:sha}")));
+            if matches!(key, "env" | "labels") {
+                res.unwrap_or_else(|e| panic!("{key}: {e:#}"));
+            } else {
+                let err = format!("{:#}", res.err().expect("refused"));
+                assert!(
+                    err.contains(&format!("`{key}")) && err.contains("decides what the image runs"),
+                    "{key}: {err}"
+                );
+            }
+        }
+    }
+
+    /// At run each attribute is its resolved value, a literal its own text
+    /// (`$$` and `${HOME}` byte for byte), and that is what reaches the
+    /// image config.
+    #[test]
+    fn config_attributes_resolve_at_run() {
+        let mut d = def();
+        d.entrypoint = vec![Deferred::new("${read://app:bin}")];
+        d.cmd = vec![Deferred::new("--v=${read://app:v}"), Deferred::new("$$x")];
+        d.env
+            .insert("V".to_string(), Deferred::new("${runtime_read://app:sha}"));
+        d.env.insert("P".to_string(), Deferred::new("${HOME}/bin"));
+        d.user = Some(Deferred::new("${read://app:uid}"));
+        d.workdir = Some(Deferred::new("/srv"));
+        d.labels.insert(
+            "rev".to_string(),
+            Deferred::new("${runtime_read://app:sha}"),
+        );
+        d.exposed_ports = vec![Deferred::new("${read://app:port}/tcp")];
+
+        let (id, target) = (
+            "r".to_string(),
+            hplugin::driver::targetdef::TargetDef::default(),
+        );
+        let mut req = hplugin::driver::RunRequest::new(&id, &target, PathBuf::new());
+        req.deferred = [
+            ("${read://app:bin}", "/usr/bin/server"),
+            ("--v=${read://app:v}", "--v=1.2"),
+            ("${runtime_read://app:sha}", "abc123"),
+            ("${read://app:uid}", "65532"),
+            ("${read://app:port}/tcp", "8080/tcp"),
+        ]
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                hplugin::driver::DeferredValue::Ready(v.to_string()),
+            )
+        })
+        .collect();
+
+        let config = ImageConfig::resolve(&d, &req).expect("resolve");
+        assert_eq!(
+            config,
+            ImageConfig {
+                entrypoint: vec!["/usr/bin/server".to_string()],
+                cmd: vec!["--v=1.2".to_string(), "$$x".to_string()],
+                env: BTreeMap::from([
+                    ("P".to_string(), "${HOME}/bin".to_string()),
+                    ("V".to_string(), "abc123".to_string()),
+                ]),
+                user: Some("65532".to_string()),
+                workdir: Some("/srv".to_string()),
+                labels: BTreeMap::from([("rev".to_string(), "abc123".to_string())]),
+                exposed_ports: vec!["8080/tcp".to_string()],
+            }
+        );
+        let merged = merge_config(&Map::new(), &config);
+        assert_eq!(merged.get("User"), Some(&json!("65532")));
+        assert_eq!(merged.get("Labels"), Some(&json!({"rev": "abc123"})));
+
+        // A reference the host did not resolve is never used as the value.
+        let mut unresolved = def();
+        unresolved.user = Some(Deferred::new("${read://app:missing}"));
+        let err = format!(
+            "{:#}",
+            ImageConfig::resolve(&unresolved, &req).expect_err("unresolved")
+        );
+        assert!(err.contains("resolve `user`"), "{err}");
+    }
+
+    /// A field mixing a read with text heph does not own parses, and only
+    /// the read is replaced: `${HOME}` and `$$` reach the config as written.
+    #[test]
+    fn a_mixed_field_keeps_its_text_around_the_read() {
+        use hcore::htvalue::Value;
+        const MIXED: [&str; 2] = ["${HOME}/${read://x:y}", "a$$b${read://x:y}"];
+        let parsed = parse_image(&with(
+            "env",
+            Value::Map(HashMap::from([
+                ("H".to_string(), Value::String(MIXED[0].to_string())),
+                ("E".to_string(), Value::String(MIXED[1].to_string())),
+            ])),
+        ))
+        .expect("parses");
+        let target = parsed.target_def;
+        let d = target.def_de::<OciImageDef>();
+        let id = "r".to_string();
+        let mut req = hplugin::driver::RunRequest::new(&id, &target, PathBuf::new());
+        // Each raw text as the host renders it.
+        req.deferred = MIXED
+            .into_iter()
+            .map(|raw| {
+                let v = hcore::template::substitute(raw, hcore::template::DEFERRED_KINDS, |_| {
+                    Ok("V".to_string())
+                })
+                .expect("substitute");
+                (raw.to_string(), hplugin::driver::DeferredValue::Ready(v))
+            })
+            .collect();
+        let config = ImageConfig::resolve(d, &req).expect("resolve");
+        assert_eq!(config.env["H"], "${HOME}/V");
+        assert_eq!(config.env["E"], "a$$bV");
+    }
+
+    /// An env or label key takes no reference: the shared decoder refuses one.
+    #[test]
+    fn a_reference_in_an_env_or_label_key_is_refused() {
+        use hcore::htvalue::Value;
+        for key in ["env", "labels"] {
+            let err = format!(
+                "{:#}",
+                parse_image(&with(
+                    key,
+                    Value::Map(HashMap::from([(
+                        "${read://x:y}".to_string(),
+                        Value::String("v".to_string()),
+                    )])),
+                ))
+                .err()
+                .unwrap_or_else(|| panic!("{key}: a reference in a key accepted"))
+            );
+            assert!(err.contains("deferred value reference"), "{key}: {err}");
+        }
     }
 }

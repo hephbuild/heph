@@ -394,6 +394,43 @@ async fn a_template_re_renders_when_the_value_moves() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `textfile`'s `text` takes a reference directly, with no `template` in
+/// between: the written file follows the producer's value, the def holds the
+/// reference, and the key follows what the producer made of its inputs.
+#[tokio::test]
+async fn a_textfile_writes_the_producers_value_and_follows_it() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_file("infra/registry", "reg-a\n");
+    ws.write_build_file("infra", &producer("registry", "registry"));
+    ws.write_build_file(
+        "app",
+        r#"target(name = "conf", driver = "textfile",
+       text = "registry=${read://infra:registry-value}\n")"#,
+    );
+    let before_def = def_hash(&ws.engine, "//app:conf").await?;
+    let before = hashin(&ws.engine, "//app:conf").await?;
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:conf").await?),
+        "registry=reg-a"
+    );
+
+    ws.write_file("infra/registry", "reg-b\n");
+    let engine = ws.reopen()?;
+    assert_eq!(def_hash(&engine, "//app:conf").await?, before_def);
+    assert_ne!(hashin(&engine, "//app:conf").await?, before);
+    let addr = heph::htaddr::parse_addr("//app:conf")?;
+    let res = Arc::clone(&engine)
+        .result_addr(
+            engine.new_state(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &Default::default(),
+        )
+        .await?;
+    assert_eq!(common::artifact_string(&res), "registry=reg-b");
+    Ok(())
+}
+
 /// The edge is `(hashed, not staged)`.
 ///
 /// `runtime: true` would do two unwanted things: merge the *producer's*

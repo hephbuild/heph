@@ -196,12 +196,12 @@ impl ManagedDriver for Driver {
         let spec =
             HttpFetchSpec::from(&req.target_spec.config).context("parse http_fetch config")?;
 
-        let deferred = hcore::template::has_deferred_ref(spec.url.raw());
+        let deferred = hcore::template::check_field_kinds(&"url", spec.url.raw(), &URL_KINDS)
+            .with_context(|| addr.format())?;
         let (url, out_rel) = if deferred {
             // Held unresolved: the host substitutes the producer's bytes at
             // run, and its content reaches `hashin` through the edge it
             // appends. Nothing to render and nothing to name the file after.
-            check_deferred_url(spec.url.raw()).with_context(|| addr.format())?;
             let out = spec.out.with_context(|| {
                 format!(
                     "{}: the url {:?} is computed at run, so there is no URL to name the file \
@@ -213,7 +213,8 @@ impl ManagedDriver for Driver {
             (spec.url, out)
         } else {
             // Held as written: the host has already substituted any
-            // `${param:…}`, and a brace left in it is text.
+            // `${param:…}`, and a brace left in it is text (a `${` is refused
+            // above: nothing would substitute it).
             let out = match spec.out {
                 Some(out) => out,
                 None => file_name_of(spec.url.raw()).with_context(|| {
@@ -662,45 +663,15 @@ fn file_name_of(url: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// A url holding a deferred reference: only `${read://…}` references and text
-/// (a brace in the text is text, as in a literal url).
-///
-/// - `${src:}` is a sandbox path, which no URL names.
-/// - `${runtime_read:}` is kept out of the cache key, and a url selects what
-///   is fetched: a key that does not move with it would serve one url's
-///   download for another (a label, never a selector).
-/// - `${resource:}` is this run's allotment, and an output must not depend on
-///   it (`docs/RESOURCES.md`).
-fn check_deferred_url(raw: &str) -> anyhow::Result<()> {
-    use hcore::template::{Piece, READ_KIND, RESOURCE_KIND, RUNTIME_READ_KIND, SRC_KIND, claims};
-    for piece in hcore::template::parse(raw).context("parse url")? {
-        match piece {
-            Piece::Ref(r) if claims(r.kind, r.arg, &[READ_KIND]) => {}
-            Piece::Ref(r) if claims(r.kind, r.arg, &[RUNTIME_READ_KIND]) => anyhow::bail!(
-                "`{}` in `url`: `${{runtime_read://…}}` is kept out of the cache key, and a url \
-                 selects what is fetched, so a cached download would be served for another url. \
-                 A runtime read is a label, never a selector: use `${{read://…}}`",
-                r.raw
-            ),
-            Piece::Ref(r) if claims(r.kind, r.arg, &[SRC_KIND]) => anyhow::bail!(
-                "`{}` in `url`: a url names no sandbox path; use `${{read://…}}` for a \
-                 producer's contents",
-                r.raw
-            ),
-            Piece::Ref(r) if claims(r.kind, r.arg, &[RESOURCE_KIND]) => anyhow::bail!(
-                "`{}` in `url`: what is fetched must not depend on the run's allotment",
-                r.raw
-            ),
-            Piece::Ref(r) => anyhow::bail!(
-                "`{}` in `url`, beside a `${{read://…}}` reference: only `${{read://…}}` is \
-                 accepted in a computed url; compute the whole url in the producer",
-                r.raw
-            ),
-            Piece::Text(_) | Piece::Escape => {}
-        }
-    }
-    Ok(())
-}
+/// What `url` takes: `${read://…}` and text. A runtime read is refused (a url
+/// selects what is fetched, and a key that does not move with it would serve
+/// one url's download for another), and so is any `${…}` nothing substitutes.
+const URL_KINDS: hcore::template::FieldPolicy<'static> = hcore::template::FieldPolicy {
+    runtime_read: hcore::template::RuntimeRead::Refuse(
+        "a url selects what is fetched, so a cached download would be served for another url",
+    ),
+    foreign: hcore::template::Foreign::Refuse { own: &[] },
+};
 
 /// A url a deferred reference resolved to: what a literal url is held to,
 /// checked once it exists. An absolute `http`/`https` URL, without whitespace
@@ -1896,12 +1867,10 @@ mod tests {
     #[tokio::test]
     async fn a_deferred_url_refuses_other_kinds() {
         for (url, wants) in [
-            (format!("{REF}${{FOO}}"), "only `${read://…}` is accepted"),
-            (
-                format!("{REF}/${{src://dl:other}}"),
-                "names no sandbox path",
-            ),
-            ("${src://dl:other}".to_string(), "names no sandbox path"),
+            (format!("{REF}${{FOO}}"), "which nothing substitutes"),
+            ("https://x/${FOO}".to_string(), "which nothing substitutes"),
+            (format!("{REF}/${{src://dl:other}}"), "sandbox"),
+            ("${src://dl:other}".to_string(), "sandbox"),
             ("${resource:cpu}".to_string(), "allotment"),
             (
                 "${runtime_read://dl:other}".to_string(),

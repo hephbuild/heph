@@ -91,8 +91,8 @@ use hexecrunner::RunnerRef;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::{Spec, TargetSpecCache};
 use hproc::proc_exec;
@@ -226,12 +226,22 @@ struct DockerBuildSpec {
     /// `--build-arg` values passed to the build. Hashed (they change the image).
     /// A key may not contain `=` — docker would re-split it and silently take a
     /// different name/value pair than the one written here.
-    build_args: HashMap<String, String>,
+    ///
+    /// Deferrable, each value (never a key): `${read://pkg:name}` is the
+    /// contents of that target's single output. `${runtime_read://pkg:name}`
+    /// is refused: a Dockerfile can use an arg to select what is built
+    /// (`ARG D` then `FROM alpine@sha256:${D}`, `COPY --from=${X}`,
+    /// `BUILDKIT_SYNTAX`), and a key that does not move with it would serve a
+    /// stale base on a hit. Other text, `$$` and `${HOME}` included, is passed
+    /// as written.
+    build_args: HashMap<String, Deferred<String>>,
     /// Build a specific stage (`--target`) of a multi-stage Dockerfile, i.e. the
     /// name in `FROM … AS <stage>`. Named `stage` rather than buildx's `target`
     /// because a heph *target* is a different thing entirely.
+    ///
+    /// Deferrable: `${read://…}` only, since it chooses what is built.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
-    stage: Option<String>,
+    stage: Option<Deferred<String>>,
     /// Output archive filename, relative to the target's package. Must be a bare
     /// filename. Default `<target name>.tar`, so two image targets in one package
     /// do not declare the same output path.
@@ -297,11 +307,20 @@ struct DockerBuildSpec {
     /// BuildKit `--cache-from` refs (registry or inline), e.g.
     /// `["type=registry,ref=reg/img:cache"]`. A build *optimization* — excluded
     /// from the input hash, so changing it never busts the heph cache.
-    cache_from: Vec<String>,
+    ///
+    /// Deferrable, each entry. `${runtime_read://pkg:name}` inherits the
+    /// field's existing exemption: the text is off the def hash, and so is
+    /// the producer. `${read://pkg:name}` is taken too, and adds a hashed edge:
+    /// a rebuild whenever the producer changes, so extra misses, never a
+    /// wrong build.
+    cache_from: Vec<Deferred<String>>,
     /// BuildKit `--cache-to` refs, e.g.
     /// `["type=registry,ref=reg/img:cache,mode=max"]` or `["type=inline"]`.
-    /// A build optimization — excluded from the input hash.
-    cache_to: Vec<String>,
+    /// A build optimization — excluded from the input hash, although
+    /// `type=inline` writes cache metadata into the image config.
+    ///
+    /// Deferrable, each entry, as `cache_from`.
+    cache_to: Vec<Deferred<String>>,
     /// Caching for the built archive. Defaults to on for both the local and
     /// remote cache. `cache = False` disables both; the dict form
     /// `{enabled, remote, history}` toggles them independently.
@@ -429,9 +448,11 @@ struct DockerBuildDef {
     /// Workspace-relative digest output path.
     digest_out: String,
     format: ImageFormat,
-    /// Sorted for a stable hash.
-    build_args: BTreeMap<String, String>,
-    stage: Option<String>,
+    /// Sorted for a stable hash. Unresolved, as `stage`, `cache_from` and
+    /// `cache_to` are: `Deferred` hashes and serializes as the text the BUILD
+    /// file wrote, so a literal keeps the def hash it had as a `String`.
+    build_args: BTreeMap<String, Deferred<String>>,
+    stage: Option<Deferred<String>>,
     /// Platforms as written by the user. Empty means "whatever the builder
     /// defaults to", which arrives at run time from the [`platform`] probe dep —
     /// and reaches the cache key as that dep's content hash.
@@ -471,9 +492,74 @@ struct DockerBuildDef {
     /// between their names changes which image each `FROM` resolves to.
     bases: Vec<(String, String)>,
     /// Layer-cache sources — NOT hashed (build optimization only).
-    cache_from: Vec<String>,
+    cache_from: Vec<Deferred<String>>,
     /// Layer-cache destinations — NOT hashed.
+    cache_to: Vec<Deferred<String>>,
+}
+
+/// The deferrable fields of a [`DockerBuildDef`], resolved at run: what
+/// [`build_argv`] passes to buildx.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BuildValues {
+    build_args: BTreeMap<String, String>,
+    stage: Option<String>,
+    cache_from: Vec<String>,
     cache_to: Vec<String>,
+}
+
+impl BuildValues {
+    /// Resolve `def`'s deferrable fields against the run's deferred values.
+    fn resolve(
+        def: &DockerBuildDef,
+        req: &hplugin::driver::RunRequest<'_, '_>,
+    ) -> anyhow::Result<Self> {
+        use super::{resolve_list, resolve_map, resolve_opt};
+        Ok(BuildValues {
+            build_args: resolve_map(req, "build_args", &def.build_args)?,
+            stage: resolve_opt(req, "stage", def.stage.as_ref())?,
+            cache_from: resolve_list(req, "cache_from", &def.cache_from)?,
+            cache_to: resolve_list(req, "cache_to", &def.cache_to)?,
+        })
+    }
+
+    /// `def`'s fields as written, for a test whose def holds no reference.
+    #[cfg(test)]
+    fn literal(def: &DockerBuildDef) -> Self {
+        let raw = |v: &Deferred<String>| v.raw().to_string();
+        BuildValues {
+            build_args: def
+                .build_args
+                .iter()
+                .map(|(k, v)| (k.clone(), raw(v)))
+                .collect(),
+            stage: def.stage.as_ref().map(raw),
+            cache_from: def.cache_from.iter().map(raw).collect(),
+            cache_to: def.cache_to.iter().map(raw).collect(),
+        }
+    }
+}
+
+/// Refuse, at parse, a reference kind a deferrable field does not take.
+///
+/// `build_args` and `stage` refuse `${runtime_read:}`: each can decide what
+/// is built, and a runtime read is kept out of the key. The cache refs take
+/// it: they are off the def hash already (see the field docs).
+fn check_build_kinds(spec: &DockerBuildSpec) -> anyhow::Result<()> {
+    use super::{LABEL_KINDS, check_list, check_map, selector_kinds};
+    const BUILD_ARGS: hcore::template::FieldPolicy<'static> = selector_kinds(
+        "a Dockerfile can use a build arg to select what is built (`FROM \
+         alpine@sha256:${D}`, `COPY --from=${X}`, `BUILDKIT_SYNTAX`), so a hit would serve an \
+         image built from another base",
+    );
+    const STAGE: hcore::template::FieldPolicy<'static> = selector_kinds(
+        "`stage` chooses which stage is built, so a hit would serve an image built for another",
+    );
+    check_map("build_args", &spec.build_args, &BUILD_ARGS)?;
+    if let Some(stage) = &spec.stage {
+        hcore::template::check_field_kinds(&"stage", stage.raw(), &STAGE)?;
+    }
+    check_list("cache_from", &spec.cache_from, &LABEL_KINDS)?;
+    check_list("cache_to", &spec.cache_to, &LABEL_KINDS)
 }
 
 /// Bump to invalidate cached builds when the output layout / arg recipe changes.
@@ -524,9 +610,12 @@ impl Hash for DockerBuildDef {
         self.platform_contexts.hash(state);
         // `cache_from` / `cache_to` are deliberately excluded: they select where
         // BuildKit may reuse layers from, which changes how long a build takes
-        // and can change the exported layer digests, but never what the image
-        // does. Changing them must not bust an otherwise-valid heph entry — and
-        // on a heph cache hit no build runs, so they have no effect at all.
+        // and can change the exported layer digests (and `type=inline` writes
+        // cache metadata into the image config), but never what the image
+        // does. Editing their text does not bust an otherwise-valid heph entry,
+        // and on a heph cache hit no build runs, so they have no effect at all.
+        // A `${read://…}` in one is the exception: the host appends a hashed
+        // edge to its producer, so a new value is a miss, never a wrong build.
     }
 }
 
@@ -569,6 +658,7 @@ fn src_arg_name(group: &str) -> String {
 fn build_argv(
     docker_bin: &str,
     def: &DockerBuildDef,
+    values: &BuildValues,
     context_dir: &Path,
     dockerfile_full: &Path,
     out_tar: &Path,
@@ -599,7 +689,7 @@ fn build_argv(
         argv.push("--builder".to_string());
         argv.push(builder.clone());
     }
-    if let Some(stage) = &def.stage {
+    if let Some(stage) = &values.stage {
         argv.push("--target".to_string());
         argv.push(stage.clone());
     }
@@ -624,7 +714,7 @@ fn build_argv(
         argv.push("--build-arg".to_string());
         argv.push(format!("{k}={v}"));
     }
-    for (k, v) in &def.build_args {
+    for (k, v) in &values.build_args {
         argv.push("--build-arg".to_string());
         argv.push(format!("{k}={v}"));
     }
@@ -636,11 +726,11 @@ fn build_argv(
         argv.push("--ssh".to_string());
         argv.push(ssh.clone());
     }
-    for from in &def.cache_from {
+    for from in &values.cache_from {
         argv.push("--cache-from".to_string());
         argv.push(from.clone());
     }
-    for to in &def.cache_to {
+    for to in &values.cache_to {
         argv.push("--cache-to".to_string());
         argv.push(to.clone());
     }
@@ -745,6 +835,7 @@ impl ManagedDriver for Driver {
         let addr = &req.target_spec.addr;
         let spec =
             DockerBuildSpec::from(&req.target_spec.config).context("parse docker_build config")?;
+        check_build_kinds(&spec).with_context(|| addr.format())?;
         let pkg = addr.package.clone();
         let pkg_str = addr.package.as_str();
 
@@ -1112,9 +1203,11 @@ impl ManagedDriver for Driver {
 
         let named_contexts = resolve_named_contexts(&req, &def)?;
         let src_args = resolve_src_args(&req, &def, &context_dir)?;
+        let values = BuildValues::resolve(&def, &req.request)?;
         let argv = build_argv(
             &self.docker_bin,
             &def,
+            &values,
             &context_dir,
             &dockerfile_full,
             &build_tar,
@@ -1861,10 +1954,10 @@ exit 0
             digest_out: "app/img.digest".to_string(),
             format: ImageFormat::Oci,
             build_args: BTreeMap::from([
-                ("B".to_string(), "2".to_string()),
-                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), Deferred::new("2")),
+                ("A".to_string(), Deferred::new("1")),
             ]),
-            stage: Some("runtime".to_string()),
+            stage: Some(Deferred::new("runtime")),
             platforms: vec!["linux/amd64".to_string(), "linux/arm64".to_string()],
             builder: None,
             secrets: vec!["id=token,env=TOKEN".to_string()],
@@ -1872,12 +1965,13 @@ exit 0
             bases: vec![],
             context: vec![],
             platform_contexts: vec![],
-            cache_from: vec!["type=registry,ref=reg/app:cache".to_string()],
-            cache_to: vec!["type=inline".to_string()],
+            cache_from: vec![Deferred::new("type=registry,ref=reg/app:cache")],
+            cache_to: vec![Deferred::new("type=inline")],
         };
         let argv = build_argv(
             "docker",
             &def,
+            &BuildValues::literal(&def),
             Path::new("/sbx/ws"),
             Path::new("/sbx/ws/app/Dockerfile"),
             Path::new("/sbx/ws/app/img.tar"),
@@ -1929,6 +2023,7 @@ exit 0
         let argv = build_argv(
             "docker",
             &def,
+            &BuildValues::literal(&def),
             Path::new("/c"),
             Path::new("/c/Dockerfile"),
             Path::new("/c/img.tar"),
@@ -1967,6 +2062,7 @@ exit 0
         let argv = build_argv(
             "docker",
             &def,
+            &BuildValues::literal(&def),
             Path::new("/sbx/ws"),
             Path::new("/sbx/ws/Dockerfile"),
             Path::new("/sbx/ws/img.tar"),
@@ -2008,6 +2104,7 @@ exit 0
         let argv = build_argv(
             "docker",
             &def,
+            &BuildValues::literal(&def),
             Path::new("/c"),
             Path::new("/c/Dockerfile"),
             Path::new("/c/img.tar"),
@@ -2223,6 +2320,7 @@ exit 0
         let argv = build_argv(
             "docker",
             &def,
+            &BuildValues::literal(&def),
             Path::new("/c"),
             Path::new("/c/Dockerfile"),
             Path::new("/c/img.tar"),
@@ -3363,5 +3461,257 @@ exit 0
             "BUILDX_BUILDER=<unset>",
             "an unlisted host variable must not reach the build"
         );
+    }
+
+    /// `build_args`, `stage`, `cache_from` and `cache_to`, every one written
+    /// as a literal (a `$$` and a `${HOME}` heph does not own among them).
+    fn literal_deferrables() -> Vec<(&'static str, Value)> {
+        let s = |v: &str| Value::String(v.to_string());
+        vec![
+            ctx(),
+            ("platforms", Value::List(vec![s("linux/amd64")])),
+            (
+                "build_args",
+                Value::Map(HashMap::from([
+                    ("VERSION".to_string(), s("1.2")),
+                    ("PREFIX".to_string(), s("${HOME}/$$x")),
+                ])),
+            ),
+            ("stage", s("runtime")),
+            (
+                "cache_from",
+                Value::List(vec![s("type=registry,ref=reg.io/app:cache")]),
+            ),
+            ("cache_to", Value::List(vec![s("type=inline")])),
+        ]
+    }
+
+    /// A literal in each deferrable field hashes as it did when each was a
+    /// plain string: pinned at the commit before they became deferrable, so
+    /// an upgrade moves no image's key.
+    #[tokio::test]
+    async fn literal_deferrables_keep_their_def_hash() {
+        let sbx = Sandbox::new("app");
+        let parsed = parse_in(&sbx, "//app:img", cfg(&literal_deferrables())).await;
+        assert_eq!(
+            String::from_utf8(parsed.target_def.hash).expect("utf-8 hash"),
+            LITERAL_DEFERRABLES_DEF_HASH
+        );
+    }
+
+    /// Computed at 5e7708d51, before these fields were deferrable.
+    const LITERAL_DEFERRABLES_DEF_HASH: &str = "e6ff480424106454";
+
+    /// `literal_deferrables` with `key` set to `value`.
+    fn with(key: &'static str, value: Value) -> HashMap<String, Value> {
+        let mut pairs: Vec<_> = literal_deferrables()
+            .into_iter()
+            .filter(|(k, _)| *k != key)
+            .collect();
+        pairs.push((key, value));
+        cfg(&pairs)
+    }
+
+    /// The value shape of each deferrable field, holding `text`.
+    fn shaped(key: &str, text: &str) -> Value {
+        let s = Value::String(text.to_string());
+        match key {
+            "stage" => s,
+            "build_args" => Value::Map(HashMap::from([("K".to_string(), s)])),
+            _ => Value::List(vec![s]),
+        }
+    }
+
+    const DEFERRABLE_KEYS: [&str; 4] = ["build_args", "stage", "cache_from", "cache_to"];
+
+    /// Each deferrable field takes `${read://…}` beside text; `${src:}` and
+    /// `${resource:}` are refused in each, naming it. A build arg's text
+    /// moves the def hash; a cache ref's does not (the producer still
+    /// reaches the key through the edge the host appends).
+    #[tokio::test]
+    async fn deferrables_take_reads_and_refuse_sandbox_and_allotment() {
+        let sbx = Sandbox::new("app");
+        for key in DEFERRABLE_KEYS {
+            let a = parse_in(
+                &sbx,
+                "//app:img",
+                with(key, shaped(key, "v${read://app:a}")),
+            )
+            .await;
+            let b = parse_in(
+                &sbx,
+                "//app:img",
+                with(key, shaped(key, "v${read://app:b}")),
+            )
+            .await;
+            assert_eq!(
+                a.target_def.hash == b.target_def.hash,
+                key.starts_with("cache_"),
+                "{key}"
+            );
+            for (bad, says) in [
+                ("${src://app:bin}", "sandbox"),
+                ("${resource:cpu}", "allotment"),
+            ] {
+                let err = parse_err(&sbx, "//app:img", with(key, shaped(key, bad))).await;
+                assert!(
+                    err.contains(&format!("`{key}")) && err.contains(bad) && err.contains(says),
+                    "{key} {bad}: {err}"
+                );
+            }
+        }
+    }
+
+    /// `${runtime_read:}` is taken by the cache refs (off the def hash
+    /// already), and refused, named, in `stage` and the build args, either of
+    /// which can choose what is built.
+    #[tokio::test]
+    async fn runtime_read_is_refused_where_it_could_select() {
+        let sbx = Sandbox::new("app");
+        for key in DEFERRABLE_KEYS {
+            let config = with(key, shaped(key, "${runtime_read://app:v}"));
+            match key {
+                "stage" => {
+                    let err = parse_err(&sbx, "//app:img", config).await;
+                    assert!(
+                        err.contains("`stage` holds `${runtime_read://app:v}`")
+                            && err.contains("chooses which stage is built")
+                            && err.contains("//app:img"),
+                        "{err}"
+                    );
+                }
+                "build_args" => {
+                    let err = parse_err(&sbx, "//app:img", config).await;
+                    assert!(
+                        err.contains("`build_args.K` holds `${runtime_read://app:v}`")
+                            && err.contains("`FROM alpine@sha256:${D}`")
+                            && err.contains("//app:img"),
+                        "{err}"
+                    );
+                }
+                _ => {
+                    parse_in(&sbx, "//app:img", config).await;
+                }
+            }
+        }
+    }
+
+    /// A build arg's key takes no reference: the shared decoder refuses one.
+    #[tokio::test]
+    async fn a_reference_in_a_build_arg_key_is_refused() {
+        let sbx = Sandbox::new("app");
+        let config = with(
+            "build_args",
+            Value::Map(HashMap::from([(
+                "${read://app:k}".to_string(),
+                Value::String("v".to_string()),
+            )])),
+        );
+        let err = parse_err(&sbx, "//app:img", config).await;
+        assert!(err.contains("deferred value reference"), "{err}");
+    }
+
+    /// At run each deferrable field is its resolved value, and that is what
+    /// reaches the buildx argv; a literal stays its own text.
+    #[tokio::test]
+    async fn deferrables_resolve_into_the_argv() {
+        let sbx = Sandbox::new("app");
+        let parsed = parse_in(
+            &sbx,
+            "//app:img",
+            cfg(&[
+                ctx(),
+                (
+                    "platforms",
+                    Value::List(vec![Value::String("linux/amd64".to_string())]),
+                ),
+                (
+                    "build_args",
+                    Value::Map(HashMap::from([
+                        (
+                            "VERSION".to_string(),
+                            Value::String("${read://app:v}".to_string()),
+                        ),
+                        ("LIT".to_string(), Value::String("$$x".to_string())),
+                        // Mixed: only the read is replaced.
+                        (
+                            "HOMED".to_string(),
+                            Value::String("${HOME}/${read://x:y}".to_string()),
+                        ),
+                        (
+                            "ESCAPED".to_string(),
+                            Value::String("a$$b${read://x:y}".to_string()),
+                        ),
+                    ])),
+                ),
+                ("stage", Value::String("${read://app:stage}".to_string())),
+                (
+                    "cache_from",
+                    Value::List(vec![Value::String(
+                        "type=registry,ref=${read://infra:reg}/app:cache".to_string(),
+                    )]),
+                ),
+            ]),
+        )
+        .await;
+        let target = parsed.target_def;
+        let def = target.def_de::<DockerBuildDef>();
+        let id = "r".to_string();
+        let mut req = hplugin::driver::RunRequest::new(&id, &target, PathBuf::new());
+        // Each raw text as the host renders it: its references substituted,
+        // everything else byte for byte.
+        let host = |raw: &str| {
+            hcore::template::substitute(raw, hcore::template::DEFERRED_KINDS, |r| {
+                Ok(match r.raw {
+                    "${read://app:v}" => "1.2.3",
+                    "${read://app:stage}" => "runtime",
+                    "${read://infra:reg}" => "reg.io",
+                    "${read://x:y}" => "V",
+                    other => panic!("unexpected {other}"),
+                }
+                .to_string())
+            })
+            .expect("substitute")
+        };
+        req.deferred = [
+            "${read://app:v}",
+            "${read://app:stage}",
+            "type=registry,ref=${read://infra:reg}/app:cache",
+            "${HOME}/${read://x:y}",
+            "a$$b${read://x:y}",
+        ]
+        .into_iter()
+        .map(|k| {
+            (
+                k.to_string(),
+                hplugin::driver::DeferredValue::Ready(host(k)),
+            )
+        })
+        .collect();
+        let values = BuildValues::resolve(def, &req).expect("resolve");
+        let argv = build_argv(
+            "docker",
+            def,
+            &values,
+            Path::new("/c"),
+            Path::new("/c/Dockerfile"),
+            Path::new("/o.tar"),
+            Path::new("/m.json"),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+        )
+        .join(" ");
+        for want in [
+            "--target runtime",
+            "--build-arg LIT=$$x",
+            "--build-arg VERSION=1.2.3",
+            "--build-arg HOMED=${HOME}/V",
+            "--build-arg ESCAPED=a$$bV",
+            "--cache-from type=registry,ref=reg.io/app:cache",
+        ] {
+            assert!(argv.contains(want), "{want}: {argv}");
+        }
+        assert!(!argv.contains("${read"), "an unresolved reference: {argv}");
     }
 }

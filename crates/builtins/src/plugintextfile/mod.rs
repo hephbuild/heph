@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use hcore::hasync::Cancellable;
 use hcore::htvalue::signature::ParamType;
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, RunRequest, RunResponse,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse, RunRequest, RunResponse,
     targetdef::{
         Output, TargetDef,
         path::{CodegenMode, Content, Path},
@@ -22,8 +22,14 @@ pub const DRIVER_NAME: &str = "textfile";
 #[derive(Spec)]
 struct TextFileSpec {
     /// File contents to write (required, trimmed).
+    ///
+    /// Deferrable: `${read://pkg:name}` is the contents of that target's single
+    /// output, so `text = "version=${read://:version}"` composes a file from a
+    /// value without a `template`. `${runtime_read://…}` stamps a label kept
+    /// out of the key, as in `template`'s `vars`. `${src://…}` is refused: the
+    /// file is written without a sandbox, so there is no path for it to name.
     #[spec(required)]
-    text: String,
+    text: Deferred<String>,
     /// Output filename; defaults to the target name.
     #[spec(ty = ParamType::String)]
     out: Option<String>,
@@ -36,7 +42,9 @@ struct TextFileSpec {
 
 #[derive(serde::Serialize)]
 struct TextFileDef {
-    text: String,
+    /// As written, untrimmed: the host keys a resolved value by the raw text,
+    /// so the trim happens at run, on the resolved value.
+    text: Deferred<String>,
     out: String,
     executable: bool,
 }
@@ -61,7 +69,19 @@ impl hplugin::driver::Driver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ParseResponse> {
         let spec = TextFileSpec::from(&req.target_spec.config).context("parse textfile config")?;
-        let text = spec.text.trim().to_string();
+        // `${src:}` is completed only in the managed-driver layer, which this
+        // in-process driver does not go through: refused where it was written,
+        // instead of failing at run with a message blaming heph.
+        if let Some(r) =
+            hcore::template::first_ref_of(spec.text.raw(), &[hcore::template::SRC_KIND])
+        {
+            anyhow::bail!(
+                "`{}` in `text`: the textfile driver writes without a sandbox, so there is no \
+                 path for `${{src://…}}` to name. Use `${{read://…}}` for a producer's contents",
+                r.raw
+            );
+        }
+        let text = spec.text;
         let out_rel = spec
             .out
             .unwrap_or_else(|| req.target_spec.addr.name.clone());
@@ -73,7 +93,9 @@ impl hplugin::driver::Driver for Driver {
         h.update(req.target_spec.addr.format().as_bytes());
         h.update(out.as_bytes());
         h.update(&[executable as u8]);
-        h.update(text.as_bytes());
+        // The trimmed raw text, as before the field took references: a literal
+        // keeps its def hash, and a reference's text reaches it unresolved.
+        h.update(text.raw().trim().as_bytes());
         let hash = format!("{:016x}", h.digest()).into_bytes();
 
         Ok(ParseResponse {
@@ -116,8 +138,9 @@ impl hplugin::driver::Driver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse> {
         let def = req.target.def::<TextFileDef>();
+        let text = req.resolve(&def.text).context("resolve textfile `text`")?;
         Ok(raw_file_response(
-            def.text.as_bytes().to_vec(),
+            text.trim().as_bytes().to_vec(),
             &def.out,
             def.executable,
         ))
@@ -237,7 +260,7 @@ mod tests {
             other => panic!("expected FilePath, got {other}"),
         }
         let def = res.target_def.def::<TextFileDef>();
-        assert_eq!(def.text, "hello");
+        assert_eq!(def.text.raw(), "hello");
         assert_eq!(def.out, "pkg/bin/wrap");
         assert!(!def.executable);
     }
@@ -352,6 +375,115 @@ mod tests {
     }
 
     /// The def hash and the artifact's hashout, as literals: both reach cache
+    async fn parse_text(text: &str) -> anyhow::Result<ParseResponse> {
+        Driver
+            .parse(
+                make_parse_req("//pkg:t", basic_config(text, "f")),
+                &ctoken(),
+            )
+            .await
+    }
+
+    fn raw_data(res: &RunResponse) -> &[u8] {
+        match &res.artifacts[0].content {
+            outputartifact::Content::Raw(raw) => &raw.data,
+            _ => panic!("expected Raw content"),
+        }
+    }
+
+    #[test]
+    fn the_schema_accepts_deferred_values() {
+        // Without it the host refuses every reference in `text` at parse.
+        assert!(Driver.schema().accepts_deferred);
+    }
+
+    /// A reference is held unresolved at parse: its text reaches the def hash
+    /// (the producer's content reaches `hashin` through the host's edge), and
+    /// two references hash apart.
+    #[tokio::test]
+    async fn a_reference_in_text_is_held_unresolved() {
+        for text in [
+            "version=${read://pkg:ver}",
+            "version=${runtime_read://pkg:ver}",
+        ] {
+            let parsed = parse_text(text).await.expect(text);
+            let def = parsed.target_def.def::<TextFileDef>();
+            assert_eq!(def.text.raw(), text);
+        }
+        let a = parse_text("${read://pkg:a}").await.expect("a");
+        let b = parse_text("${read://pkg:b}").await.expect("b");
+        assert_ne!(a.target_def.hash, b.target_def.hash);
+    }
+
+    /// `${src:}` is only ever completed in a sandbox, and this driver has none.
+    /// A shell construct that is not heph's passes through as text.
+    #[tokio::test]
+    async fn a_src_reference_in_text_is_refused_at_parse() {
+        let err = match parse_text("bin=${src://tools:cli}").await {
+            Ok(_) => panic!("a `${{src:}}` in text must not parse"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("`text`") && msg.contains("${src://tools:cli}"),
+            "{msg}"
+        );
+
+        for text in ["${src:0:3}", "${HOME}/x", "pid $$"] {
+            let parsed = parse_text(text).await.expect(text);
+            let def = parsed.target_def.def::<TextFileDef>();
+            assert_eq!(def.text.raw(), text);
+        }
+    }
+
+    /// The host fills `RunRequest.deferred`, keyed by the raw text as written
+    /// (untrimmed), with the whole field substituted; the driver writes that,
+    /// trimmed as a literal is.
+    #[tokio::test]
+    async fn a_reference_is_substituted_and_trimmed_at_run() {
+        let raw = "  version=${read://pkg:ver}\n";
+        let parsed = parse_text(raw).await.expect("parse");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let request_id = "test".to_string();
+        let hashin = String::new();
+        let mut req = make_run_request(&parsed.target_def, &request_id, tmp.path(), &hashin);
+        req.deferred = std::collections::BTreeMap::from([(
+            raw.to_string(),
+            hplugin::driver::DeferredValue::Ready("  version=1.4.2\n".to_string()),
+        )]);
+        let res = Driver.run(req, &ctoken()).await.expect("run");
+        assert_eq!(raw_data(&res), b"version=1.4.2");
+
+        // Unresolved is a host bug, and says so rather than writing the
+        // reference text as the file.
+        let req = make_run_request(&parsed.target_def, &request_id, tmp.path(), &hashin);
+        let err = Driver.run(req, &ctoken()).await.err().expect("unresolved");
+        assert!(format!("{err:#}").contains("did not resolve"), "{err:#}");
+    }
+
+    /// `text` became a `Deferred<String>` whose raw text is kept untrimmed; the
+    /// hash is still fed the trimmed text, so padding a literal keeps both the
+    /// key and the bytes it had (pinned below for `"hello"`).
+    #[tokio::test]
+    async fn a_padded_literal_hashes_and_writes_as_before() {
+        let mut cfg = basic_config(" \nhello\n ", "bin/f");
+        cfg.insert("executable".to_string(), Value::Bool(true));
+        let parsed = Driver
+            .parse(make_parse_req("//pkg:t", cfg), &ctoken())
+            .await
+            .unwrap();
+        assert_eq!(parsed.target_def.hash, b"49e7360c376e0eed");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let request_id = "test".to_string();
+        let hashin = String::new();
+        let req = make_run_request(&parsed.target_def, &request_id, tmp.path(), &hashin);
+        let res = Driver.run(req, &ctoken()).await.unwrap();
+        assert_eq!(raw_data(&res), b"hello");
+        assert_eq!(res.artifacts[0].hashout, "f468b8f530a4b89e");
+    }
+
     /// keys, so a change to how either is fed (the package join, the byte
     /// order of the hashout's stream) must show up here.
     #[tokio::test]

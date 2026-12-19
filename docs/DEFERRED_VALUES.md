@@ -212,6 +212,21 @@ document heph itself writes and therefore owns the escape for; see
 one piece, and both are right — a field whose meaning changed depending on whether
 a reference happened to be elsewhere in it is the bug that split them.
 
+**Reference-shaped fields refuse a `${…}` that is not theirs.** Every driver
+checks a field's references with one predicate, `hcore::template::check_field_kinds`,
+and a field gets one of two policies:
+- **A value field** (`exec` `env`, `oci.image` `env`/`labels`/`cmd`, `build_args`,
+  …) keeps a `${…}` that is not heph's as text. `${HOME}` in a command is the
+  shell's.
+- **A reference-shaped field** (a URL, an image ref or tag, a flake ref, an
+  archive prefix) refuses one at parse, whether or not a reference is next to
+  it. No URL, image reference or path the field names has a `${` in it, so one
+  there is a typo (`${hashout}`, `${read:/x}`). A driver-local variable, such as
+  `oci.push`'s `${image_hashout}`, is named in the policy.
+
+In both, `$$` is text, and `${src:}`, `${resource:}` and `${endpoint:}` are
+refused where a field has no use for them.
+
 **A substituted value is not quoted, and in bash that is a code boundary.** In an
 exec-mode `run` a reference fills one argv element, and argv needs no quoting. In
 a bash `run` — and in `sh -c "…"` written from exec mode — the bytes are *spliced
@@ -383,7 +398,15 @@ accepted:
 
 - `exec`/`bash` `run`, and `env`/`runtime_env` values;
 - the `go.link` driver's link flags (`-X main.version=${runtime_read://…}`);
-- the `template` driver's `vars`.
+- the `template` driver's `vars` and the `textfile` driver's `text`;
+- `oci.image`'s `env` and `labels` values: data written into the image
+  config, which choose nothing heph builds or fetches;
+- `docker_build`'s `cache_from` and `cache_to`. These were already off the def
+  hash, an existing exemption: what the builder's cache holds can change under
+  a fixed key (`cache_to = ["type=inline"]` writes cache metadata into the
+  image config). A `${runtime_read:}` adds no divergence that a literal ref did
+  not already have. A `${read:}` there does add a hashed edge, so the producer
+  moving costs a miss, never a wrong build.
 
 **One accepted exception that selects content: the Go GOROOT.** The managed Go
 drivers (`go.golist`, `go.compile`, `go.link`, `go.download`) read a launcher
@@ -399,8 +422,16 @@ See [Your own toolchain target](GO_MODULES.md#your-own-toolchain-target).
 
 Where it is refused at parse, with a message that names it:
 
-- `http_fetch`'s `url`, `oci.push`'s `ref`, and `oci.tag`/`oci.exists`'s `ref`
-  and `tags` — each selects content;
+- `http_fetch`'s `url`, `oci.push`'s `ref`, `oci.tag`/`oci.exists`'s `ref`
+  and `tags`, `oci.pull`'s `ref`, `oci.load`'s `tag`, `docker_build`'s `stage`,
+  `oci.image`'s `entrypoint`, `cmd`, `user`, `workdir` and `exposed_ports`,
+  `archive.create`'s `prefix` and `nix`'s `nixpkgs` — each selects content or
+  decides what the output does;
+- `docker_build`'s `build_args` values. A build arg reads as a value where it
+  is written, but the Dockerfile, a separate file, decides what it does, and
+  can make it a selector (`ARG D` + `FROM alpine@sha256:${D}`, `COPY
+  --from=${X}`, `BUILDKIT_SYNTAX`). An unhashed selector serves the old base on
+  a hit. Stamp a version with `${read:}`, or with an `oci.image` label;
 - a credential declaration or presentation — what an identity is cannot be a
   label;
 - every field that takes no reference at all: `out`, `deps`, `runner`, names, and
@@ -463,15 +494,23 @@ FUSE the sandbox root is redirected after the host has set it). Consumers: the
 credential driver's presentation templates, the `exec` driver's `run`, `env`
 and `runtime_env` values in **both exec and bash mode**, `oci.push`'s `ref`, and the `template` driver's
 `vars` (`${read:}` only — it renders without a sandbox, so `${src:}` is refused at
-parse; see [TEMPLATE.md](TEMPLATE.md)), and `http_fetch`'s `url`.
+parse; see [TEMPLATE.md](TEMPLATE.md)), the `textfile` driver's `text` (likewise
+no sandbox and no `${src:}`: `text = "version=${read://:ver}"` needs no
+template), and `http_fetch`'s `url`; in the OCI
+family, `oci.image`'s `env` and `labels` values, `entrypoint`, `cmd`, `user`,
+`workdir` and `exposed_ports`, `docker_build`'s `build_args` values, `stage`,
+`cache_from` and `cache_to`, `oci.pull`'s `ref` and `oci.load`'s `tag`;
+`archive.create`'s `prefix` (checked at run as a literal is at parse, see
+[ARCHIVE.md](ARCHIVE.md)); and `nix`'s `nixpkgs`
+(`github:NixOS/nixpkgs/${read://nix:rev}`).
 `${runtime_read://…}` ships with the same resolution and a narrower set of
 consumers: the label fields listed under
 [Config, label or credential](#config-label-or-credential).
 
 `http_fetch`'s `url` takes `${read:}` only: `${src:}` names no URL and
 `${resource:}` would make what is fetched depend on the allotment, so both are
-refused at parse, as is any other `${…}` beside the reference (text around it,
-braces included, is text). It needs `out`, since there is no URL to name the
+refused at parse, as is any other `${…}` (see "Reference-shaped fields" below).
+It needs `out`, since there is no URL to name the
 file after at parse; and the resolved value gets at run the checks a literal url
 gets at parse (an absolute `http`/`https` URL, and with `credentials` the https
 and no-userinfo rules). A url with no reference hashes exactly as before. `heph.gh.release_asset` uses it to fetch a private
@@ -531,10 +570,26 @@ there — `${read:}`, `${src:}` or `${resource:}` — is refused at
 
 **Does not ship yet:** `heph.core.read()` as a Starlark function, which is
 discoverability rather than capability; `inspect deps` "via" lines and
-`inspect def --resolved`; and the rest of the OCI family — `build_args`, `labels`,
-`cache_from` — which is where the largest number of genuinely deferrable fields
-live, and is the cheapest to add because none of them sits in a `Hash` impl
-shared with a hot path.
+`inspect def --resolved`; and `${hashout://pkg:name}`, a producer's content hash
+without its bytes (what `oci.push`'s `${image_hashout}` is, for any field).
+
+**Refused on purpose.** A field that takes no reference is not an oversight; the
+ones a reader is most likely to ask about:
+
+| Field | Why not |
+|---|---|
+| `http_fetch` `headers` | where API tokens travel; a `${read:}` producer's output is cached, locally and remotely. Use `credentials` |
+| `http_fetch` `sha256` | a pin is a reviewed literal, and parse reads it for the unpinned and credentialed checks |
+| `gh.asset_url` `api` | the allowlist the credentials are sent under; it must be static and reviewable |
+| `heph.gh.release_asset(...)` args | used at load: percent-encoded into URLs and turned into names and `out` |
+| `oci.layer` `prefix`, `mode` | normalized or parsed at parse and hashed in that form |
+| `oci.image`/`docker_build`/`oci.pull` `platforms`, `oci.load` `platform`, `docker_build` `builder` | shape the deps, the probe and the per-platform contexts at parse |
+| `docker_build` `secrets`, `ssh` | their hermeticity check runs at parse |
+| `go.compile` `gcflags`, `build_tags`, `goexperiment` | must agree across a link's archives, or decide which files are inputs; stamping belongs on `go.link` `flags` |
+| `go.download` `module`/`version`, `go.toolchain` `version`/`sha256` | choose what is fetched and name the target, or make what is verified a build output |
+| `nix` `packages`, `programs`, `system` | `programs` become the output groups at parse, and `packages` must agree with them |
+| every runner spec (`devenv`, `oci` runner) | a runner's fingerprint keys every consumer |
+| booleans, integers, enums | by type: only strings take a reference |
 
 ## ABI
 
