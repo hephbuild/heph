@@ -15,6 +15,10 @@ heph-govet runs golangci-lint v2.14.0's own linters, config loader and result
 processors, one package per process, so a package's findings are the ones
 `golangci-lint run` reports for it.
 
+A race build (`race=1`, what `test_race` and `xtest_race` build) has no lint:
+golangci-lint lints only the ordinary build, so a lint target addressed with
+`race=1` is not found.
+
 Because it links golangci-lint, which is GPL-3.0, heph-govet is licensed
 GPL-3.0-only (`tools/heph-govet/LICENSE` and `README.md`); the rest of heph is
 not, and runs it as a separate program. Each release publishes
