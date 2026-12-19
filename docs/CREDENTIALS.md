@@ -847,7 +847,7 @@ old and new expiry, the attempt and the next one planned. Its `outcome.kind` is 
 | `still_current` | The source gave material expiring no later than what the run holds; nothing rewritten. |
 | `failed` | The refresh failed; `reason.kind` is `source_exit` (with `code`), `store_stamp_unchanged`, `cancelled`, `login_required` (with `command`), `timed_out`, `render_failed`, `write_failed` (the files were rendered but could not be written: a full disk, a permission), `file_pinned`, `declaration_changed` (no longer produced, read in older recordings) or `other` (a failure with no kind of its own, such as the store refusing the write or the material failing its kind check; the log's message says which). |
 | `busy` | Another process held the credential's lock past its bound; retried after the floor. |
-| `cannot_refresh` | The source cannot be re-run mid-run (`target_source`: a target or runner-target source; `no_sandbox`; `no_source`). The task stops for this credential. |
+| `cannot_refresh` | The source cannot be re-run mid-run (`target_source`: a target or runner-target source; `no_sandbox`; `no_source`; `not_held`: nothing held records how the material was acquired, so there is no resolution to re-run). The task stops for this credential. |
 | `short_lifetime` | The material lives under 60 s: refreshes are paced by the floor. |
 | `snapshot_only` | Material that cannot be refreshed in place; `reason` says which: |
 | ↳ `reason: file_pinned` | A presented file the runner bind-mounted (see "A runner that pins the file" below): rewriting it failed with `EBUSY`. Reported once; the file is not rewritten again. |

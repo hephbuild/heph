@@ -599,6 +599,7 @@ mod tests {
                 ("", "\"target_source\""),
                 ("", "\"no_sandbox\""),
                 ("", "\"no_source\""),
+                ("", "\"not_held\""),
                 ("", "\"unknown\""),
             ]),
             "SnapshotOnlyReason" => Hand(&[
@@ -1031,6 +1032,35 @@ mod tests {
             .collect();
         let Some(Nested::Hand(hand)) = nested("NotWrittenCause") else {
             panic!("NotWrittenCause is hand-written");
+        };
+        let hand: Vec<String> = hand.iter().map(|(_, k)| (*k).to_owned()).collect();
+        assert_eq!(hand, serde);
+    }
+
+    /// `CannotRefreshReason`'s hand-written shape is what `serde` writes for
+    /// each variant: the match is exhaustive, so a new reason fails to
+    /// compile here until it is listed.
+    #[test]
+    fn cannot_refresh_reason_shape_is_serdes() {
+        use hcore::events::CannotRefreshReason as R;
+        let all = [
+            R::TargetSource,
+            R::NoSandbox,
+            R::NoSource,
+            R::NotHeld,
+            R::Unknown,
+        ];
+        for r in all {
+            match r {
+                R::TargetSource | R::NoSandbox | R::NoSource | R::NotHeld | R::Unknown => {}
+            }
+        }
+        let serde: Vec<String> = all
+            .iter()
+            .map(|r| serde_json::to_string(r).expect("serialize"))
+            .collect();
+        let Some(Nested::Hand(hand)) = nested("CannotRefreshReason") else {
+            panic!("CannotRefreshReason is hand-written");
         };
         let hand: Vec<String> = hand.iter().map(|(_, k)| (*k).to_owned()).collect();
         assert_eq!(hand, serde);
