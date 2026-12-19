@@ -345,9 +345,10 @@ async fn socket_fds_are_bounded_by_credentialed_consumers() {
     assert_eq!(answered, "answer:m2:");
 }
 
-/// A frame fetching the credential holds its fetch lock for as long as the
-/// walk takes; a running target's helper is still answered from what is valid,
-/// without waiting on it and without a refresh.
+/// A running target's helper is answered from what is valid, the cell's
+/// current material included, without a refresh. Nothing a fetch holds can
+/// make it wait: a fetch holds no lock on the cell (phase C's flights are
+/// keyed apart from `current`).
 #[tokio::test]
 async fn valid_material_is_served_while_a_fetch_runs() {
     let root = short_root();
@@ -362,8 +363,6 @@ async fn valid_material_is_served_while_a_fetch_runs() {
     stored_cell.store(acquired(material("stored", None)));
     let stored = socket.add(entry("git", Arc::clone(&stored_cell), lapsed("old")));
 
-    let _fetching = cell.lock_fetch().await;
-    let _fetching_too = stored_cell.lock_fetch().await;
     let answers = tokio::time::timeout(Duration::from_secs(5), async {
         (
             ask_off_thread(socket.path(), &presented, "git").await,

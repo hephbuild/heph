@@ -1,0 +1,376 @@
+//! Phase C of a credential fetch: one flight per resolution key in the
+//! process.
+//!
+//! A fetch is three phases (`credential.rs`): A checks the cell, B resolves
+//! the source on the request's own edges, C runs it. C is a *flight*: the
+//! first waiter on a resolution key creates it, and every waiter that arrives
+//! while it is in the air joins it, so one source run serves the process.
+//!
+//! Nothing here is a lock a waiter holds across an engine edge (I-W1). A
+//! command flight is its own task, holding no request state; a producer flight
+//! runs on its owner's state, polled by whichever waiter polls it, and ends
+//! `Cancelled` when its owner leaves (I-W5).
+//!
+//! **Leaving.** A waiter that is dropped before its flight settled *cancels*
+//! its wait. The last attached waiter of a command flight that was never
+//! detached cancelling kills the flight; any other waiter's cancel ends only
+//! its own wait (D-W12). The leave, the kill and the removal of the map entry
+//! happen in one critical section, so a joiner never finds a cancelled flight
+//! (§10 A5).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use futures::future::{BoxFuture, Shared};
+use hcore::hasync::StdCancellationToken;
+
+use crate::engine::credential::{Acquired, CredentialCell};
+
+/// What every waiter of a flight gets.
+pub(crate) type FlightOutcome = Result<Acquired, Arc<anyhow::Error>>;
+/// The shared end of a flight.
+pub(crate) type FlightFuture = Shared<BoxFuture<'static, FlightOutcome>>;
+
+/// What a flight runs (I-W3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlightKind {
+    /// A source component's `acquire` (an inline command, say): its own task,
+    /// on its own token, with no request state.
+    Command,
+    /// A producer target's run, on its owner's state.
+    Producer,
+}
+
+/// Where a flight is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Phase {
+    /// Created, not yet at the cross-process lock.
+    Starting = 0,
+    /// Waiting for another process's hold of the cross-process lock.
+    AwaitingOtherProcess = 1,
+    /// Running the source.
+    Running = 2,
+}
+
+/// A flight's phase, shared by the flight and the map.
+#[derive(Debug, Default)]
+pub(crate) struct PhaseCell(AtomicU8);
+
+impl PhaseCell {
+    pub(crate) fn set(&self, phase: Phase) {
+        self.0.store(phase as u8, Ordering::Release);
+    }
+
+    pub(crate) fn get(&self) -> Phase {
+        match self.0.load(Ordering::Acquire) {
+            1 => Phase::AwaitingOtherProcess,
+            2 => Phase::Running,
+            _ => Phase::Starting,
+        }
+    }
+}
+
+/// What a flight is created with.
+pub(crate) struct Seed {
+    pub(crate) id: u64,
+    pub(crate) token: StdCancellationToken,
+    pub(crate) phase: Arc<PhaseCell>,
+}
+
+struct Flight {
+    id: u64,
+    kind: FlightKind,
+    phase: Arc<PhaseCell>,
+    /// Waiters attached and not yet left.
+    waiters: usize,
+    /// A waiter left on its own time bound: the flight then runs to its
+    /// source's bound and publishes, whoever cancels later (D-W12).
+    detached: bool,
+    token: StdCancellationToken,
+    done: FlightFuture,
+}
+
+/// One cell's flights, keyed by resolution key.
+#[derive(Default)]
+pub(crate) struct FlightMap(parking_lot::Mutex<HashMap<String, Flight>>);
+
+/// How a waiter leaves its flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    /// The flight settled and the waiter took its outcome.
+    Settled,
+    /// The waiter's own request was cancelled, or its wait dropped.
+    Cancelled,
+    /// The waiter left on its own time bound.
+    Detached,
+}
+
+impl FlightMap {
+    /// Join the flight on `key`, or create one with `create`, in one critical
+    /// section with every leave.
+    ///
+    /// `owner` is true for the waiter that created the flight.
+    pub(crate) fn join_or_create(
+        &self,
+        key: &str,
+        kind: FlightKind,
+        create: impl FnOnce(Seed) -> FlightFuture,
+    ) -> (u64, bool, FlightFuture) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut map = self.0.lock();
+        if let Some(f) = map.get_mut(key) {
+            f.waiters += 1;
+            return (f.id, false, f.done.clone());
+        }
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let token = StdCancellationToken::new();
+        let phase = Arc::new(PhaseCell::default());
+        let done = create(Seed {
+            id,
+            token: token.clone(),
+            phase: Arc::clone(&phase),
+        });
+        map.insert(
+            key.to_owned(),
+            Flight {
+                id,
+                kind,
+                phase,
+                waiters: 1,
+                detached: false,
+                token,
+                done: done.clone(),
+            },
+        );
+        (id, true, done)
+    }
+
+    /// Remove the flight `id` on `key`, if it is still the one there: what a
+    /// flight does on every exit.
+    pub(crate) fn remove(&self, key: &str, id: u64) {
+        let mut map = self.0.lock();
+        if map.get(key).is_some_and(|f| f.id == id) {
+            map.remove(key);
+        }
+    }
+
+    fn leave(&self, key: &str, id: u64, owner: bool, how: Leave) {
+        let mut map = self.0.lock();
+        let Some(f) = map.get_mut(key).filter(|f| f.id == id) else {
+            return;
+        };
+        f.waiters = f.waiters.saturating_sub(1);
+        if how == Leave::Detached {
+            f.detached = true;
+        }
+        let kill = how == Leave::Cancelled
+            && match f.kind {
+                FlightKind::Command => f.waiters == 0 && !f.detached,
+                // The producer flight runs on its owner's state: it cannot
+                // outlive the owner's wait (OwnerGuard, D-W16).
+                FlightKind::Producer => owner,
+            };
+        if kill {
+            f.token.cancel();
+            map.remove(key);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    pub(crate) fn waiters(&self) -> usize {
+        self.0.lock().values().map(|f| f.waiters).sum()
+    }
+
+    pub(crate) fn phase(&self) -> Option<Phase> {
+        self.0
+            .lock()
+            .values()
+            .map(|f| f.phase.get())
+            .max_by_key(|p| *p as u8)
+    }
+}
+
+/// A waiter's attachment to a flight. Dropped before [`settle`](Self::settle)
+/// or [`detach`](Self::detach), it leaves as a cancel.
+pub(crate) struct Attached {
+    cell: Arc<CredentialCell>,
+    key: String,
+    id: u64,
+    owner: bool,
+    left: bool,
+}
+
+impl Attached {
+    pub(crate) fn new(cell: Arc<CredentialCell>, key: String, id: u64, owner: bool) -> Self {
+        Self {
+            cell,
+            key,
+            id,
+            owner,
+            left: false,
+        }
+    }
+
+    /// The flight settled and this waiter took its outcome.
+    pub(crate) fn settle(mut self) {
+        self.left = true;
+        self.cell
+            .flights
+            .leave(&self.key, self.id, self.owner, Leave::Settled);
+    }
+
+    /// Leave on this waiter's own time bound: the flight runs on and
+    /// publishes (D-W12). No waiter on cred/1 has one; the cache client's and
+    /// the in-slot refresh's arrive on later layers.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the cache client's and D33's `W` detach, from cred/3 on"
+        )
+    )]
+    pub(crate) fn detach(mut self) {
+        self.left = true;
+        self.cell
+            .flights
+            .leave(&self.key, self.id, self.owner, Leave::Detached);
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        if !self.left {
+            self.cell
+                .flights
+                .leave(&self.key, self.id, self.owner, Leave::Cancelled);
+        }
+    }
+}
+
+/// Removes a flight's map entry on every exit of the flight, a panic included.
+pub(crate) struct RemoveOnExit {
+    pub(crate) cell: Arc<CredentialCell>,
+    pub(crate) key: String,
+    pub(crate) id: u64,
+}
+
+impl Drop for RemoveOnExit {
+    fn drop(&mut self) {
+        self.cell.flights.remove(&self.key, self.id);
+    }
+}
+
+/// A flight's own cancellation, seen by a waiter whose request was not
+/// cancelled: it starts again from phase A (§10 A5).
+#[derive(Debug, thiserror::Error)]
+#[error("the credential's flight was cancelled by its last waiter")]
+pub struct FlightCancelled;
+
+/// The flight panicked; every waiter gets this (I-W1).
+#[derive(Debug, thiserror::Error)]
+#[error("a credential fetch panicked: {message}")]
+pub struct FlightPanicked {
+    pub message: String,
+}
+
+/// A nested credential lapsed between B and the flight's run: never
+/// remembered, and the waiter goes round again (§2 C step 3).
+#[derive(Debug, thiserror::Error)]
+#[error("credential {credential}, which this source needs, lapsed before the source ran")]
+pub struct InputsLapsed {
+    pub credential: hmodel::htaddr::Addr,
+}
+
+/// A source run that heph stopped at its bound (D-W13).
+#[derive(Debug, thiserror::Error)]
+#[error("credential {credential} source {label} did not finish within {after:?}")]
+pub struct SourceTimedOut {
+    pub credential: hmodel::htaddr::Addr,
+    /// The source's label, e.g. `exec(aws)`.
+    pub label: String,
+    pub after: std::time::Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt as _;
+
+    fn pending_flight(
+        cell: &Arc<CredentialCell>,
+        kind: FlightKind,
+    ) -> (Attached, StdCancellationToken) {
+        let mut token = None;
+        let (id, owner, _done) = cell.flights.join_or_create("k", kind, |seed| {
+            token = Some(seed.token.clone());
+            futures::future::pending::<FlightOutcome>().boxed().shared()
+        });
+        let token = token.expect("created");
+        (
+            Attached::new(Arc::clone(cell), "k".into(), id, owner),
+            token,
+        )
+    }
+
+    fn join(cell: &Arc<CredentialCell>, kind: FlightKind) -> Attached {
+        let (id, owner, _done) = cell
+            .flights
+            .join_or_create("k", kind, |_| unreachable!("the flight is in the air"));
+        Attached::new(Arc::clone(cell), "k".into(), id, owner)
+    }
+
+    /// D-W12 / I-W5: the last attached waiter cancelling kills a command
+    /// flight and removes its entry in the same critical section (A5); any
+    /// earlier cancel ends only that wait.
+    #[test]
+    fn only_the_last_cancelled_waiter_kills_a_command_flight() {
+        let cell = Arc::new(CredentialCell::default());
+        let (creator, token) = pending_flight(&cell, FlightKind::Command);
+        let joiner = join(&cell, FlightKind::Command);
+        drop(creator);
+        assert!(
+            !token.is_cancelled(),
+            "C1: the creator's cancel leaves it running"
+        );
+        assert_eq!(cell.flights.len(), 1);
+        drop(joiner);
+        assert!(
+            token.is_cancelled(),
+            "C2: the sole waiter's cancel kills it"
+        );
+        assert_eq!(cell.flights.len(), 0, "and no joiner can find it");
+    }
+
+    /// C2b: a detached flight is not killed by a later cancel.
+    #[test]
+    fn a_detached_flight_is_not_killed_by_a_later_cancel() {
+        let cell = Arc::new(CredentialCell::default());
+        let (first, token) = pending_flight(&cell, FlightKind::Command);
+        let second = join(&cell, FlightKind::Command);
+        first.detach();
+        drop(second);
+        assert!(!token.is_cancelled());
+        assert_eq!(cell.flights.len(), 1, "it runs on to publish");
+    }
+
+    /// I-W5: a producer flight ends with its owner, whoever else waits.
+    #[test]
+    fn a_producer_flight_ends_with_its_owner() {
+        let cell = Arc::new(CredentialCell::default());
+        let (owner, token) = pending_flight(&cell, FlightKind::Producer);
+        let joiner = join(&cell, FlightKind::Producer);
+        drop(joiner);
+        assert!(
+            !token.is_cancelled(),
+            "a joiner's cancel ends only its wait"
+        );
+        drop(owner);
+        assert!(token.is_cancelled());
+        assert_eq!(cell.flights.len(), 0);
+    }
+}
