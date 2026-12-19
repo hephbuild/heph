@@ -41,7 +41,8 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// refuses the `|group` for it), and an older host would fail to parse a
 /// `|group` a newer cdylib sends, which is a refusal too.
 /// The same patch adds `Input.dep_name` (8): the name a transparent group
-/// gave a dep, absent when unnamed. Skew either way is safe: an older cdylib
+/// gave a dep, absent when unnamed, and `TargetDef.dep_names` (15): the names
+/// the def declares, one with no deps included. Skew either way is safe: an older cdylib
 /// sends no name, which reads as unnamed, the only meaning it had; a newer
 /// cdylib on an older host has its names dropped, so `:G|x` stages the whole
 /// group as before (over-staging, never a wrong build).

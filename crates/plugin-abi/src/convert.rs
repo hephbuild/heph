@@ -1705,6 +1705,7 @@ pub fn target_def_to_pb(td: &TargetDef) -> anyhow::Result<pb::TargetDef> {
         pty: Some(td.pty),
         hash: Some(td.hash.clone()),
         transparent: Some(td.transparent),
+        dep_names: td.dep_names.clone(),
         entrypoint: td.entrypoint.as_ref().map(entrypoint_to_pb).into(),
         resources: resources_to_pb(&td.resources),
         timeout_ms: td.timeout.map(Timeout::as_millis),
@@ -3035,6 +3036,8 @@ pub fn target_def_from_pb(td: pb::TargetDef) -> anyhow::Result<TargetDef> {
             pty: td.pty.unwrap_or_default(),
             hash: required(td.hash, "TargetDef.hash")?,
             transparent: td.transparent.unwrap_or_default(),
+            // Absent — what every plugin before 0.24.1 sends — names none.
+            dep_names: td.dep_names,
             // Absent — what every plugin before 0.17.1 sends — is not one.
             entrypoint: td
                 .entrypoint
@@ -5059,6 +5062,7 @@ nested: { a: 1, b: [x, y] }
             pty: true,
             hash: vec![0xde, 0xad, 0, 1],
             transparent: true,
+            dep_names: vec!["empty".to_string(), "lib".to_string()],
             ..Default::default()
         }
     }
@@ -5128,6 +5132,7 @@ nested: { a: 1, b: [x, y] }
         assert_eq!(back.hash, vec![0xde, 0xad, 0, 1]);
         assert!(!back.inputs[1].hashed && !back.inputs[2].runtime);
         assert_eq!(back.inputs[0].dep_name, "lib", "a dep name crosses");
+        assert_eq!(back.dep_names, ["empty", "lib"], "declared names cross");
         assert!(wire.inputs[1].dep_name.is_none(), "unnamed is absent");
         assert!(back.inputs[1].dep_name.is_empty());
     }
@@ -5141,9 +5146,11 @@ nested: { a: 1, b: [x, y] }
         let mut old = full_target_def_pb();
         assert!(old.inputs[0].dep_name.is_some());
         old.inputs[0].dep_name = None;
+        old.dep_names.clear();
         let back = target_def_from_pb(via_bytes(&old)).expect("decode");
         assert!(back.inputs[0].dep_name.is_empty());
         assert!(back.inputs.iter().all(|i| i.dep_name.is_empty()));
+        assert!(back.dep_names.is_empty(), "a def from before names none");
     }
 
     /// D7: `failure_outputs` (field 14) crosses both ways, every path kind and

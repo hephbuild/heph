@@ -941,6 +941,20 @@ pub mod targetdef {
         #[serde(serialize_with = "serialize_hash")]
         pub hash: Vec<u8>,
         pub transparent: bool,
+        /// The dep names a transparent def declares, each name once,
+        /// including a name with no deps (`{"x": []}`), which no input
+        /// carries. Empty for a def that names no dep. Every input of a def
+        /// that declares names carries one of them as its
+        /// [`Input::dep_name`]; the engine checks that, and that only a
+        /// transparent def declares any, right after `parse`, and sorts the
+        /// list. Group expansion (`|x` on the def) reads the names from here.
+        ///
+        /// Not hashed by the engine: a driver folds them into its own def
+        /// hash. Crosses the plugin ABI as `pb::TargetDef.dep_names` (since
+        /// 0.24.1); a def from an older plugin decodes none. Skipped when
+        /// empty, so `inspect def --json` of every other target is unchanged.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub dep_names: Vec<String>,
         /// What the target declares it reserves from the engine's pools while
         /// it runs, as written: only the pools it declared.
         ///
@@ -993,6 +1007,7 @@ pub mod targetdef {
                 pty: false,
                 hash: Vec::new(),
                 transparent: false,
+                dep_names: Vec::new(),
                 resources: super::Resources::default(),
                 demand: super::Demand::default(),
                 timeout: None,
