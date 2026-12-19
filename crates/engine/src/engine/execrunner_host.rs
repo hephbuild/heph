@@ -145,43 +145,86 @@ impl EngineRunnerHost {
     /// on the write lock — a hang whose only symptom is an ENOENT on a lock
     /// file, with nothing pointing at locks.
     async fn resolve(&self, request_id: &str, addr: &Addr) -> anyhow::Result<RunnerConfig> {
-        let formatted = addr.format();
         let (engine, rs) = self.request(request_id)?;
+        resolve_config(&engine, rs, addr, &self.registry, Some(&self.parsed)).await
+    }
+}
 
-        // Always resolved, never memoized here — see `parsed`.
-        let res = engine
-            // `All`, not `None`: the config *is* the output, so a matcher that
-            // returns no artifacts leaves nothing to read.
-            .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
-            .await
-            .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+/// Resolve the runner target at `addr` on `rs` and return its parsed,
+/// validated config.
+///
+/// The resolution is `result_addr` on `rs`, so it is an edge from `rs`'s
+/// parent in that request's graph. `parsed`, when given, caches the parse by
+/// hashout (see [`EngineRunnerHost::parsed`]); the resolution itself is never
+/// cached.
+async fn resolve_config(
+    engine: &Arc<Engine>,
+    rs: Arc<RequestState>,
+    addr: &Addr,
+    registry: &RunnerRegistry,
+    parsed: Option<&Mutex<HashMap<String, RunnerConfig>>>,
+) -> anyhow::Result<RunnerConfig> {
+    let formatted = addr.format();
 
-        let hashout = res
-            .artifacts_meta
-            .first()
-            .map(|m| m.hashout.clone())
-            .unwrap_or_default();
+    // Always resolved, never memoized here — see `parsed`.
+    let res = Arc::clone(engine)
+        // `All`, not `None`: the config *is* the output, so a matcher that
+        // returns no artifacts leaves nothing to read.
+        .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
+        .await
+        .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
 
-        if !hashout.is_empty()
-            && let Ok(cache) = self.parsed.lock()
-            && let Some(hit) = cache.get(&hashout)
-        {
-            return Ok(hit.clone());
-        }
+    let hashout = res
+        .artifacts_meta
+        .first()
+        .map(|m| m.hashout.clone())
+        .unwrap_or_default();
 
-        let bytes = Self::read_config(&res, &formatted)?;
-        // Drop the read guard before anything slow (a session start) runs.
-        drop(res);
+    if !hashout.is_empty()
+        && let Some(parsed) = parsed
+        && let Ok(cache) = parsed.lock()
+        && let Some(hit) = cache.get(&hashout)
+    {
+        return Ok(hit.clone());
+    }
 
-        let cfg = RunnerConfig::parse(&bytes, &formatted)?;
-        self.registry.validate(&formatted, &cfg)?;
+    let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
+    // Drop the read guard before anything slow (a session start) runs.
+    drop(res);
 
-        if !hashout.is_empty()
-            && let Ok(mut cache) = self.parsed.lock()
-        {
-            cache.insert(hashout, cfg.clone());
-        }
-        Ok(cfg)
+    let cfg = RunnerConfig::parse(&bytes, &formatted)?;
+    registry.validate(&formatted, &cfg)?;
+
+    if !hashout.is_empty()
+        && let Some(parsed) = parsed
+        && let Ok(mut cache) = parsed.lock()
+    {
+        cache.insert(hashout, cfg.clone());
+    }
+    Ok(cfg)
+}
+
+impl Engine {
+    /// Resolve the runner target at `addr` on `rs` and hold its parsed config,
+    /// to spawn under with [`hexecrunner::RunnerRef::prepared`].
+    ///
+    /// For a caller whose resolution must be an edge from `rs`'s parent (a
+    /// credential's walk resolves its runners on the credential's state, so a
+    /// runner that depends on the credential's consumer is a `CycleError`),
+    /// and whose spawns must not look the request up again. The runner's
+    /// result is dropped before this returns (see `resolve`): what is held is
+    /// the config and this engine's registry, which pin nothing.
+    pub async fn prepare_runner(
+        self: &Arc<Self>,
+        rs: Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<hexecrunner::PreparedRunner> {
+        let cfg = resolve_config(self, rs, addr, &self.exec_runners, None).await?;
+        Ok(hexecrunner::PreparedRunner::new(
+            addr.clone(),
+            cfg,
+            Arc::clone(&self.exec_runners),
+        ))
     }
 }
 
