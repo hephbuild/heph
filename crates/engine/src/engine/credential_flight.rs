@@ -537,4 +537,73 @@ mod tests {
         assert!(token.is_cancelled());
         assert_eq!(cell.flights.len(), 0);
     }
+
+    /// `FlightMap::join` creates nothing and joins only a flight of its own
+    /// kind; a joined waiter counts like any other.
+    #[test]
+    fn join_joins_only_a_flight_of_its_kind() {
+        let cell = Arc::new(CredentialCell::default());
+        assert!(cell.flights.join("k", FlightKind::Command).is_none());
+        assert_eq!(cell.flights.len(), 0, "a join creates nothing");
+
+        let (producer, _token) = pending_flight(&cell, FlightKind::Producer);
+        assert!(
+            cell.flights.join("k", FlightKind::Command).is_none(),
+            "a producer flight is not joined for a command"
+        );
+        assert_eq!(cell.flights.waiters(), 1, "and no waiter was added");
+        drop(producer);
+
+        let (creator, token) = pending_flight(&cell, FlightKind::Command);
+        let (id, _done) = cell
+            .flights
+            .join("k", FlightKind::Command)
+            .expect("the command flight is joined");
+        assert_eq!(cell.flights.waiters(), 2);
+        let joiner = Attached::new(Arc::clone(&cell), "k".into(), id, false);
+        drop(creator);
+        assert!(!token.is_cancelled(), "the joiner still waits");
+        drop(joiner);
+        assert!(token.is_cancelled(), "the joiner was the last waiter");
+    }
+
+    fn cannot() -> anyhow::Result<()> {
+        Err(crate::engine::credential::RefreshCannot {
+            credential: hmodel::htaddr::parse_addr("//auth:n").expect("addr"),
+            why: crate::engine::credential::CannotRefresh::NotHeld,
+        }
+        .into())
+    }
+
+    /// A4's record: an ask is pending until answered (a dropped one stays
+    /// pending), material or a failure not the refresh's own clears it, and
+    /// a `RefreshCannot` (through context) is `Cannot`, which `unmet`
+    /// prefers to an earlier pending ask.
+    #[test]
+    fn a_nested_ask_is_pending_until_answered_and_cannot_wins() {
+        let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
+        let answers = Arc::new(NestedAnswers::default());
+        assert_eq!(answers.unmet(), None);
+
+        answers.begin(addr("//auth:ok")).answer(&anyhow::Ok(()));
+        answers
+            .begin(addr("//auth:failed"))
+            .answer(&Err::<(), _>(anyhow::anyhow!("the command failed")));
+        assert_eq!(answers.unmet(), None, "answered asks are cleared");
+
+        drop(answers.begin(addr("//auth:dropped")));
+        assert_eq!(
+            answers.unmet(),
+            Some((addr("//auth:dropped"), NestedAnswer::Pending))
+        );
+
+        answers
+            .begin(addr("//auth:n"))
+            .answer(&anyhow::Context::context(cannot(), "refresh //auth:n"));
+        assert_eq!(
+            answers.unmet(),
+            Some((addr("//auth:n"), NestedAnswer::Cannot)),
+            "Cannot is preferred to an earlier pending ask"
+        );
+    }
 }
