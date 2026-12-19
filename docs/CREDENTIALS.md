@@ -1201,7 +1201,29 @@ the fetch sandbox this process kept for its tools, under the credential lock,
 and the new material goes to the store. The refresh resolves nothing: no
 BUILD evaluation, no tool build, no other target's lock, because it can run
 while a target holds its write lock. One refresh runs at a time; an
-operation that finds one running waits for it and takes its material.
+operation that finds one running waits for it and takes its material, for
+at most the cache client's bound (below).
+
+**How long a refresh waits.** Call the bound `W`: 20 seconds. It bounds two
+waits, and nothing else:
+
+- **Another process's credential lock.** A refresh (a target's, a helper
+  socket's, a nested one) whose flight is waiting for another process's
+  lock, such as a `heph auth login` waiting on a browser, waits at most `W`,
+  or the source's `timeout` when that is shorter. A flight that is running
+  its source in this process is waited for with no clock: the source's own
+  `timeout` bounds it. A first fetch is never bounded by `W`: it waits for
+  the other process as long as that takes.
+- **The cache client's whole refresh.** A cache operation waits at most `W`
+  for the refresh, however that time is spent, well under the client's
+  60-second timeout.
+
+A waiter that reaches its bound detaches: it answers busy (a helper call
+fails naming the credential, a cache operation skips as `credential_busy`),
+and the flight goes on for everyone else. The source runs to its end (or to
+its own `timeout`), and its material goes to the store, where the next
+operation finds it without running the source again. Only a cancel of every
+waiter still attached to it stops a flight.
 
 **When it cannot refresh, the operation skips the cache.** The cache sits out
 that one operation (a lookup finds nothing, an upload is dropped) and the
@@ -1210,7 +1232,7 @@ target goes on without it. There are three reasons:
 | Reason | When | Then |
 |---|---|---|
 | `lapsed_under_lock` | The material came from the store, so this process kept no sandbox for the source's tools; or the source would have to resolve something to run again (a `target` source, a source naming credentials of its own, a runner). | The cache goes back to not fetched. The next target that misses locally fetches the credential again, before it takes its lock. |
-| `credential_busy` | Another process holds the credential lock (a `heph auth login` waiting on a browser) past the bound: 20 seconds, or the source's `timeout` when shorter. That is well under the cache client's 60-second timeout. | The cache stays enabled; the next operation tries again. |
+| `credential_busy` | The refresh had no material within `W` (20 seconds): another process held the credential lock (a `heph auth login` waiting on a browser), or the source is slow. | The cache stays enabled. The refresh goes on without the operation, and the next operation finds its material or tries again. |
 | `disabled` | The cache is disabled: its fetch or a refresh failed, or the material does not fit it. | Skipped for the rest of the run. |
 
 A skip is not a cache error: it never counts toward the breaker that turns a
@@ -1219,9 +1241,24 @@ three, and the closure set's `closure` (the target is in the set),
 `closure_pending` (the walk was running) and `closure_failed` (the closure has
 a cycle or could not be resolved).
 
-**A failure is remembered.** A refresh that fails disables the cache like a
-failed fetch, with the same single warning, and the source does not run again
-for each operation that finds the material lapsed. In a process that serves
+**A source's own failure is remembered.** When a source's command, run
+again by a refresh, fails, the cache is disabled like a failed fetch, with
+the same single warning, and the source does not run again for each
+operation that finds the material lapsed. The helper socket keeps the same
+memory for its calls. Only that failure is remembered, and nothing else
+that ends a refresh:
+
+- not a first fetch's failure (the cache client keeps its own record of a
+  failed fetch, above);
+- not a producer target's failure, nor a cycle, nor an approval refused;
+- not a cancel, when another request is the one that sees it;
+- not busy (the bound above), nor a runner the source names that its walk
+  did not prepare;
+- not the end of a command whose own request for another credential got no
+  material: the failure is that credential's, and the next refresh runs the
+  command again.
+
+In a process that serves
 several requests, the failure outlives the request: the credential is fetched
 again only once the material store has changed, which is what `heph auth
 login` does, and never in the request whose first fetch failed.
