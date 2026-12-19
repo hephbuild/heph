@@ -765,19 +765,10 @@ impl Engine {
     ) -> anyhow::Result<String> {
         use hcore::hartifactcontent::WalkEntryKind;
 
+        // `|group` narrows a multi-output producer exactly as it does on a dep,
+        // so a value can be read from a target that also emits something else.
         let res = Arc::clone(self)
-            .result_addr(
-                rs.clone(),
-                &addr.r#ref,
-                // `|group` narrows a multi-output producer exactly as it does on
-                // a dep, so a value can be read from a target that also emits
-                // something else.
-                match &addr.output {
-                    Some(g) => crate::engine::OutputMatcher::Exact(vec![g.clone()]),
-                    None => crate::engine::OutputMatcher::All,
-                },
-                &crate::engine::ResultOptions::default(),
-            )
+            .result_for(rs.clone(), addr, &crate::engine::ResultOptions::default())
             .await?;
 
         // Counted before anything is read. A reference pointed at an ordinary

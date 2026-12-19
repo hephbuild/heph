@@ -11,12 +11,11 @@ use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
 use crate::engine::expand::RunnerGroupSelection;
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{OutputMatcher, ResultOptions};
+use crate::engine::result::ResultOptions;
 use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::registry::RunnerRegistry;
 use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
-use hmodel::htaddr::Addr;
 use hplugin::eresult::EResult;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -146,15 +145,15 @@ impl EngineRunnerHost {
     /// in-flight target at once, and any attempt to re-execute it would block
     /// on the write lock — a hang whose only symptom is an ENOENT on a lock
     /// file, with nothing pointing at locks.
-    async fn resolve(&self, request_id: &str, addr: &Addr) -> anyhow::Result<RunnerConfig> {
-        let formatted = addr.format();
+    async fn resolve(&self, request_id: &str, addr: &TargetAddr) -> anyhow::Result<RunnerConfig> {
+        let formatted = addr.r#ref.format();
         let (engine, rs) = self.request(request_id)?;
 
-        // Always resolved, never memoized here — see `parsed`.
+        // Always resolved, never memoized here — see `parsed`. `addr` selects
+        // no group (refused in `prepare`), so this reads every group: the
+        // config *is* the output.
         let res = engine
-            // `All`, not `None`: the config *is* the output, so a matcher that
-            // returns no artifacts leaves nothing to read.
-            .result_addr(rs, addr, OutputMatcher::All, &ResultOptions::default())
+            .result_for(rs, addr, &ResultOptions::default())
             .await
             .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
 
@@ -219,10 +218,9 @@ impl RunnerHost for EngineRunnerHost {
             }
             .into());
         }
-        let addr = &addr.r#ref;
         let cfg = self.resolve(request_id, addr).await?;
         self.registry
-            .prepare(&addr.format(), &cfg, rewrite, tty, ctoken)
+            .prepare(&addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
             .await
     }
 }

@@ -999,11 +999,11 @@ impl Engine {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
-                let res = engine.clone().result_addr(rc.clone(), &input.target.addr, OutputMatcher::Exact(input.output_names.clone()), &ResultOptions::default()).await?;
+                let res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
                 if input.hashed {
-                    // The record's entries, from the dep's `None` result: the
-                    // one the key read, so memoized by now.
-                    let full = engine.clone().result_addr(rc.clone(), &input.target.addr, OutputMatcher::None, &ResultOptions::default()).await?;
+                    // The record's entries, from the result the key read:
+                    // memoized by now.
+                    let full = engine.clone().key_result(rc.clone(), &input.target.addr).await?;
                     let hashouts = |arts: &[Arc<dyn hcore::hartifactcontent::Content>]| {
                         arts.iter()
                             .map(|a| a.hashout().with_context(|| format!("hashout of a staged artifact of {}", input.target.addr)))
