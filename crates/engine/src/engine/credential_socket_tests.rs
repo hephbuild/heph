@@ -70,8 +70,15 @@ impl HelperHost for FakeHost {
         let fail = *self.fail.lock();
         match fail {
             None => Ok(material("fresh", None)),
+            // Marked as the command flight marks its source's own failure
+            // in a refresh (I-W6): what the memory keeps.
             Some(Failure::Source) => Err(anyhow::anyhow!("the CLI exited 1: session expired")
-                .context(format!("refresh credential {credential} via exec(cli)"))),
+                .context(crate::engine::credential::AcquireFailed {
+                    addr: credential.clone(),
+                    source: "exec(cli)".to_owned(),
+                    sign_in: false,
+                    remember: true,
+                })),
             Some(Failure::Cancelled) => Err(hplugin::error::CancelledError.into()),
             Some(Failure::Busy) => Err(anyhow::Error::new(
                 crate::engine::credential::CredentialLockBusy {

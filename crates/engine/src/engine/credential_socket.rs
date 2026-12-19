@@ -415,9 +415,14 @@ async fn read_frame(stream: &mut tokio::net::UnixStream, max: u32) -> anyhow::Re
 /// waits follow the resolution DAG down, and a loop is refused before any
 /// resolution exists, so they cannot close a cycle.
 ///
-/// A failed refresh is remembered (D37), except a cancel (D30) and a sign-in
-/// holding the credential lock past D33's bound: neither says the source
-/// fails, and a sign-in that finishes writes the store anyway.
+/// A failed refresh is remembered (D37) only when the command flight marked
+/// it as this credential's own source failing in a flight a refresh started
+/// (I-W6, [`remembered_failure`]). A cancel (D30), a refresh that left at
+/// D33's bound (`Busy`: a sign-in that finishes writes the store anyway), a
+/// first fetch it joined, a nested credential's failure, `InputsLapsed`,
+/// `NestedNotMaterial` and `RunnerNotResolved` do not say the source fails.
+///
+/// [`remembered_failure`]: crate::engine::credential::remembered_failure
 async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow::Result<Material> {
     let usable = || {
         let now = SystemTime::now();
@@ -451,9 +456,7 @@ async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow:
             Ok(fresh)
         }
         Err(e) => {
-            if !hplugin::error::is_cancelled(&e)
-                && !e.is::<crate::engine::credential::CredentialLockBusy>()
-            {
+            if crate::engine::credential::remembered_failure(&e, &entry.addr) {
                 // The stamp after the failure: the failed refresh itself may
                 // have removed the lapsed entry.
                 let store = host.store_stamp();
