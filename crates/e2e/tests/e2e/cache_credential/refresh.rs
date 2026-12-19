@@ -381,15 +381,17 @@ async fn a_login_clears_the_remembered_failure() -> anyhow::Result<()> {
 }
 
 /// D33: a sign-in holds the credential lock; a lapse under a target's lock
-/// waits for it at most the source's `timeout` (here 2s, under D25's 20s),
-/// then skips with `credential_busy`: no command runs, the cache stays
-/// enabled. (The helper half is
+/// waits for it at most `W` (shrunk here to 2s through the engine's knob,
+/// D-W19), then detaches and skips with `credential_busy`: no command runs
+/// under the held lock, the cache stays enabled. (The helper half is
 /// `credential_refresh::a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_lock()
 -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
     let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    ws.engine
+        .set_lapse_lock_wait_for_test(Duration::from_secs(2));
     // Usable for 1.5-2s.
     let ran = write_expiring_credential(&ws, 4, r#", timeout = "2s""#);
     write_sleeping_targets(&ws, &[("t0", 0), ("slow", 3)]);
@@ -416,14 +418,82 @@ async fn a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_
         .await
         .context("the refresh waited on the sign-in")??;
     let took = started.elapsed();
+    // Counted under the lock: the refresh detached (D-W12), so its flight
+    // runs the source once the sign-in lets go.
+    let ran_under_lock = lines(&ran);
     drop(held);
 
     assert!(skips(&ws.engine, CacheSkipReason::CredentialBusy) >= 1);
     assert!(
         took < Duration::from_secs(20),
-        "bounded by the source's timeout, well under the metadata timeout: {took:?}"
+        "bounded by W, well under the metadata timeout: {took:?}"
     );
-    assert_eq!(lines(&ran), before, "no command ran under the held lock");
+    assert_eq!(ran_under_lock, before, "no command ran under the held lock");
+    assert_eq!(state(&ws.engine), Some(CacheCredentialState::Enabled));
+    assert!(unauthorized(&server.seen()).is_empty());
+    Ok(())
+}
+
+/// T30, D-W12: the cache client is a refresh flight's only waiter, and its
+/// source runs longer than `W`. The client detaches at `W` and skips that
+/// operation as `credential_busy`; the flight is not killed with it, runs its
+/// source to the end and publishes, and the next operation finds the
+/// material with no new run. (A timeout around the client's wait dropped its
+/// attachment as a cancel, which killed the flight: nothing was published,
+/// and every later operation ran the source again.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cache_refresh_that_leaves_at_its_bound_detaches_and_the_flight_publishes()
+-> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    ws.engine
+        .set_lapse_lock_wait_for_test(Duration::from_secs(1));
+    let root = ws.dir.path();
+    let ran = root.join("cred-ran");
+    let slow = root.join("slow");
+    // Usable for 1.5-2s; once `slow` exists, a 3s run whose material lives
+    // ten minutes.
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "cache", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo x >> {ran}; if [ -e {slow} ]; then sleep 3; printf '{{\"token\":\"{TOKEN}\",\"exp\":600}}'; else printf '{{\"token\":\"{TOKEN}\",\"exp\":4}}'; fi"],
+                                 fields = {{"token": "token"}}, expires = "exp")],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            ran = ran.display(),
+            slow = slow.display(),
+        ),
+    );
+    write_sleeping_targets(&ws, &[("t0", 0), ("slow", 3), ("t1", 0)]);
+
+    run(&ws.engine, "//pkg:t0").await?;
+    assert_eq!(state(&ws.engine), Some(CacheCredentialState::Enabled));
+    assert_eq!(lines(&ran), 1, "the first fetch");
+    std::fs::write(&slow, "")?;
+
+    // The material lapses while the target sleeps; its upload refreshes.
+    run(&ws.engine, "//pkg:slow").await?;
+    assert!(
+        skips(&ws.engine, CacheSkipReason::CredentialBusy) >= 1,
+        "the client left at W"
+    );
+
+    let deadline = Instant::now() + BOUND;
+    while ws.engine.credential_flights_for_test() > 0 {
+        assert!(Instant::now() < deadline, "the detached flight never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(lines(&ran), 2, "the detached flight ran its source once");
+
+    let busy = skips(&ws.engine, CacheSkipReason::CredentialBusy);
+    run(&ws.engine, "//pkg:t1").await?;
+    assert_eq!(
+        lines(&ran),
+        2,
+        "the next operation found the published material: no new run"
+    );
+    assert_eq!(skips(&ws.engine, CacheSkipReason::CredentialBusy), busy);
     assert_eq!(state(&ws.engine), Some(CacheCredentialState::Enabled));
     assert!(unauthorized(&server.seen()).is_empty());
     Ok(())

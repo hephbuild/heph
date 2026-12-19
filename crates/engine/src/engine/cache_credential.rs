@@ -188,12 +188,14 @@ pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
     e.chain().any(link)
 }
 
-/// The bound on a refresh's wait for the cross-process credential lock under
-/// a target's lock: well under the cache's 60s metadata timeout, so a sign-in
-/// waiting on a browser in another terminal costs one skipped operation, not
-/// a timed-out one (D33). A source's shorter `timeout` bounds it further.
-/// The helper socket's refresh (`Engine::refresh_credential_source`) waits
-/// under the same bound, for the same reason: a target holds its lock.
+/// `W`'s default (the engine's `lapse_lock_wait`, D-W19). The remote cache
+/// client's whole refresh wait is bounded by it: well under the cache's 60s
+/// metadata timeout, so a slow source or a sign-in waiting on a browser in
+/// another terminal costs one skipped operation, not a timed-out one (D-W5).
+/// Every other refresh (a target's, a helper socket's, a nested one) waits at
+/// most `W`, and at most its source's `timeout`, while its flight waits on
+/// another process's hold of the credential lock (D33). Either way the waiter
+/// detaches: the flight runs on and publishes (D-W12).
 pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
 
 /// Material the client signs with, and when it lapses.
@@ -457,7 +459,8 @@ impl CacheCredentialCell {
     /// result lock (D11, D29). The operation skips the cache instead, never
     /// failing on it, when there is nothing to re-run in (`lapsed_under_lock`,
     /// and the next pre-lock point makes a first fetch), when another process
-    /// holds the credential lock past [`LAPSE_LOCK_WAIT`] (`credential_busy`),
+    /// the refresh has no material within `W` (`credential_busy`; it detaches
+    /// and the flight publishes for a later operation),
     /// or when the refresh failed: that disables the cache, remembered until
     /// the material store changes (D37).
     pub(super) async fn material_for_op(&self) -> object_store::Result<Arc<ClientMaterial>> {
@@ -506,7 +509,7 @@ impl CacheCredentialCell {
                     }
                 }
             }
-            Ok(Rerun::NoSandbox) => {
+            Ok(Rerun::Cannot) => {
                 self.unfetch();
                 Err(self.skip(CacheSkipReason::LapsedUnderLock))
             }

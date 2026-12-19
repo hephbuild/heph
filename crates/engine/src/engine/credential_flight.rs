@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::future::{BoxFuture, Shared};
 use hcore::hasync::StdCancellationToken;
@@ -54,21 +54,29 @@ pub enum Phase {
     Running = 2,
 }
 
-/// A flight's phase, shared by the flight and the map.
-#[derive(Debug, Default)]
-pub(crate) struct PhaseCell(AtomicU8);
+/// A flight's phase, shared by the flight, the map and its waiters. A waiter
+/// with a bound on another process's lock (D33) watches it change.
+#[derive(Debug)]
+pub(crate) struct PhaseCell(tokio::sync::watch::Sender<Phase>);
+
+impl Default for PhaseCell {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(Phase::Starting))
+    }
+}
 
 impl PhaseCell {
     pub(crate) fn set(&self, phase: Phase) {
-        self.0.store(phase as u8, Ordering::Release);
+        self.0.send_replace(phase);
     }
 
     pub(crate) fn get(&self) -> Phase {
-        match self.0.load(Ordering::Acquire) {
-            1 => Phase::AwaitingOtherProcess,
-            2 => Phase::Running,
-            _ => Phase::Starting,
-        }
+        *self.0.borrow()
+    }
+
+    /// A receiver that sees every later [`set`](Self::set).
+    pub(crate) fn watch(&self) -> tokio::sync::watch::Receiver<Phase> {
+        self.0.subscribe()
     }
 }
 
@@ -195,6 +203,15 @@ impl FlightMap {
         self.0.lock().values().map(|f| f.waiters).sum()
     }
 
+    /// The phase of the flight `id` on `key`, while it is the one there.
+    fn phase_of(&self, key: &str, id: u64) -> Option<Arc<PhaseCell>> {
+        self.0
+            .lock()
+            .get(key)
+            .filter(|f| f.id == id)
+            .map(|f| Arc::clone(&f.phase))
+    }
+
     pub(crate) fn phase(&self) -> Option<Phase> {
         self.0
             .lock()
@@ -233,16 +250,17 @@ impl Attached {
             .leave(&self.key, self.id, self.owner, Leave::Settled);
     }
 
+    /// The phase of the flight this waiter is attached to, while it is in
+    /// the map.
+    pub(crate) fn phase(&self) -> Option<Arc<PhaseCell>> {
+        self.cell.flights.phase_of(&self.key, self.id)
+    }
+
     /// Leave on this waiter's own time bound: the flight runs on and
-    /// publishes (D-W12). No waiter on cred/1 has one; the cache client's and
-    /// the in-slot refresh's arrive on later layers.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the cache client's and D33's `W` detach, from cred/3 on"
-        )
-    )]
+    /// publishes (D-W12). The cache client's `W` and D33's `W` leave this
+    /// way. Decided in the map's one critical section with every cancel
+    /// (A5): a flight a waiter detached from is never killed by a later
+    /// cancel.
     pub(crate) fn detach(mut self) {
         self.left = true;
         self.cell

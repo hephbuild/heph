@@ -373,6 +373,7 @@ async fn refresh_waits_past_20s_for_an_in_process_command() {
             &res,
             &hcore::hasync::StdCancellationToken::new(),
             RefreshScrub::LogsOnly,
+            WaitBound::None,
         )
         .await
         .expect("the refresh gets the running command's material");
@@ -418,8 +419,14 @@ async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
         let token = hcore::hasync::StdCancellationToken::new();
         let err = tokio::time::timeout(
             NO_WAIT,
-            h.engine
-                .refresh_from(&h.addr, &cell, &res, &token, RefreshScrub::LogsOnly),
+            h.engine.refresh_from(
+                &h.addr,
+                &cell,
+                &res,
+                &token,
+                RefreshScrub::LogsOnly,
+                WaitBound::None,
+            ),
         )
         .await
         .unwrap_or_else(|_| panic!("{row}: the refresh waited on the flight"))
@@ -447,8 +454,12 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         }
         let err = tokio::time::timeout(
             NO_WAIT,
-            h.engine
-                .refresh_nested(&h.nested("k", None), &token, RefreshScrub::LogsOnly),
+            h.engine.refresh_nested(
+                &h.nested("k", None),
+                &token,
+                RefreshScrub::LogsOnly,
+                WaitBound::None,
+            ),
         )
         .await
         .unwrap_or_else(|_| panic!("{seeded:?}: the nested refresh waited"))
@@ -478,8 +489,12 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         });
     let got = tokio::time::timeout(
         NO_WAIT,
-        h.engine
-            .refresh_nested(&h.nested("k", None), &token, RefreshScrub::LogsOnly),
+        h.engine.refresh_nested(
+            &h.nested("k", None),
+            &token,
+            RefreshScrub::LogsOnly,
+            WaitBound::None,
+        ),
     )
     .await
     .expect("a settled flight answers at once")
@@ -493,8 +508,12 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
     let res = h.resolution("k2", h.component());
     let got = tokio::time::timeout(
         NO_WAIT,
-        h.engine
-            .refresh_nested(&h.nested("k2", Some(res)), &token, RefreshScrub::LogsOnly),
+        h.engine.refresh_nested(
+            &h.nested("k2", Some(res)),
+            &token,
+            RefreshScrub::LogsOnly,
+            WaitBound::None,
+        ),
     )
     .await
     .expect("the refresh ends")
@@ -575,6 +594,7 @@ async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
             &parent,
             rs.ctoken(),
             RefreshScrub::Consumer(&rs, &chain),
+            WaitBound::None,
         ),
     )
     .await
@@ -727,6 +747,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
             &parent,
             &token,
             RefreshScrub::LogsOnly,
+            WaitBound::None,
         ),
     )
     .await
