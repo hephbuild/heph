@@ -19,6 +19,17 @@ enum Then {
     Panic,
     /// Never answer: only heph's bound ends it.
     Hang,
+    /// Answer with material after an hour (on a paused clock).
+    Slow,
+}
+
+/// The material [`Then::Material`] and [`Then::Slow`] answer with.
+fn fake_material() -> Material {
+    Material {
+        fields: [("token".to_owned(), "v".to_owned())].into(),
+        files: Default::default(),
+        expires_at: None,
+    }
 }
 
 /// A component in place of `auth.exec`: it applies, and its acquire waits
@@ -53,14 +64,14 @@ impl CredentialSource for Fake {
         let mut gate = self.gate.clone();
         let _ = gate.wait_for(|open| *open).await;
         match self.then {
-            Then::Material => Ok(SourceAcquired::Material(Material {
-                fields: [("token".to_owned(), "v".to_owned())].into(),
-                files: Default::default(),
-                expires_at: None,
-            })),
+            Then::Material => Ok(SourceAcquired::Material(fake_material())),
             Then::Fail => anyhow::bail!("the fake source failed"),
             Then::Panic => panic!("the fake source panicked"),
             Then::Hang => std::future::pending().await,
+            Then::Slow => {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                Ok(SourceAcquired::Material(fake_material()))
+            }
         }
     }
 }
@@ -269,4 +280,209 @@ async fn a_component_acquire_is_bounded_by_its_timeout() {
         assert!(t0.elapsed() >= bound, "{:?} < {bound:?}", t0.elapsed());
         assert_eq!(h.engine.credential_flights_for_test(), 0);
     }
+}
+
+impl Harness {
+    /// The cell a consumer's fetch publishes to.
+    fn cell(&self) -> Arc<CredentialCell> {
+        self.engine.credential_cache.cell(
+            &self.addr.format(),
+            Chain::for_consumer(&self.consumer).keys(),
+        )
+    }
+
+    /// A resolution of this credential's only source, built by hand: `run`
+    /// on `key`, with no nested credentials.
+    fn resolution(&self, key: &str, run: SourceRun) -> Arc<Resolution> {
+        Arc::new(Resolution {
+            def: Arc::clone(&self.def),
+            index: 0,
+            key: key.to_owned(),
+            nested: Vec::new(),
+            runners: Arc::default(),
+            run,
+        })
+    }
+
+    fn component(&self) -> SourceRun {
+        SourceRun::Component {
+            kind: Arc::clone(&self.fake) as _,
+            config: serde_json::Value::Null,
+        }
+    }
+
+    /// `self.addr` as another credential's nested credential on `key`.
+    fn nested(&self, key: &str, kept: Option<Arc<Resolution>>) -> NestedDecl {
+        NestedDecl {
+            addr: self.addr.clone(),
+            under: Chain::for_consumer(&self.consumer),
+            key: key.to_owned(),
+            index: 0,
+            kept,
+            def: Arc::clone(&self.def),
+            deferred: BTreeMap::new(),
+        }
+    }
+}
+
+/// A command flight on `key` in `cell` that never ends, left in the air.
+fn seed_pending(cell: &CredentialCell, key: &str, kind: FlightKind) {
+    let _ = cell.flights.join_or_create(key, kind, |_| {
+        futures::future::pending::<FlightOutcome>().boxed().shared()
+    });
+}
+
+/// How long a call that must not wait is given before the test calls it a
+/// wait. Real time: these tests run on the real clock.
+const NO_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// T12: a refresh joins the command flight already running on its key and
+/// waits for it however long its command takes (no 20s bound on cred/1),
+/// rather than starting a second run. On a paused clock: the fake's hour
+/// passes as soon as everything is idle.
+#[tokio::test(start_paused = true)]
+async fn refresh_waits_past_20s_for_an_in_process_command() {
+    let h = Harness::new(Then::Slow, &[("timeout", s("2h"))]);
+    h.open();
+    let first = h.fetch();
+    while h.runs() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let rs = h.engine.new_state();
+    let res = Arc::new(
+        h.engine
+            .walk_and_resolve(&rs, &h.addr, &h.def, &Chain::for_consumer(&h.consumer))
+            .await
+            .expect("the walk resolves the source"),
+    );
+    let t0 = tokio::time::Instant::now();
+    let got = h
+        .engine
+        .refresh_from(
+            &h.addr,
+            &h.cell(),
+            &res,
+            &hcore::hasync::StdCancellationToken::new(),
+        )
+        .await
+        .expect("the refresh gets the running command's material");
+    assert!(
+        t0.elapsed() >= std::time::Duration::from_secs(20),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        got.material.fields.get("token").map(String::as_str),
+        Some("v")
+    );
+    first
+        .await
+        .expect("the first fetch's task")
+        .expect("the first fetch gets the same material");
+    assert_eq!(h.runs(), 1, "the refresh joined the running command");
+    assert_eq!(h.engine.credential_flights_for_test(), 0);
+}
+
+/// T18: a refresh of a source that cannot re-run in place (an exec under a
+/// runner, a delegation, a producer) is `RefreshCannot` before it waits on
+/// anything, even with a flight in the air on its own key, and runs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
+    let runner = Harness::new(Then::Material, &[("runner", s("//r:r"))]);
+    let plain = Harness::new(Then::Material, &[]);
+    let rows = [
+        ("runner", &runner, runner.component()),
+        (
+            "delegated",
+            &plain,
+            SourceRun::Delegated {
+                target: crate::engine::cache_test_support::addr("d"),
+                chain: Chain::root(),
+            },
+        ),
+    ];
+    for (row, h, run) in rows {
+        let cell = h.cell();
+        seed_pending(&cell, "k", FlightKind::Command);
+        let res = h.resolution("k", run);
+        let token = hcore::hasync::StdCancellationToken::new();
+        let err =
+            tokio::time::timeout(NO_WAIT, h.engine.refresh_from(&h.addr, &cell, &res, &token))
+                .await
+                .unwrap_or_else(|_| panic!("{row}: the refresh waited on the flight"))
+                .expect_err("a refresh that cannot run in place fails");
+        let cannot = hcore::hmemoizer::find::<RefreshCannot>(&err)
+            .unwrap_or_else(|| panic!("{row}: a RefreshCannot, got: {err:#}"));
+        assert_eq!(cannot.why, CannotRefresh::TargetSource, "{row}");
+        assert_eq!(cannot.credential, h.addr, "{row}");
+        assert_eq!(h.runs(), 0, "{row}: nothing ran");
+    }
+}
+
+/// `refresh_nested`: with nothing usable, nothing stored and nothing kept it
+/// is `RefreshCannot { NotHeld }` at once. A producer flight on the key is
+/// never joined (it runs on its owner's request state), and a command flight
+/// on the key is: its material is the answer, and nothing runs here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_refresh_joins_only_a_command_flight() {
+    let token = hcore::hasync::StdCancellationToken::new();
+
+    for seeded in [None, Some(FlightKind::Producer)] {
+        let h = Harness::new(Then::Material, &[]);
+        if let Some(kind) = seeded {
+            seed_pending(&h.cell(), "k", kind);
+        }
+        let err = tokio::time::timeout(
+            NO_WAIT,
+            h.engine.refresh_nested(&h.nested("k", None), &token),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{seeded:?}: the nested refresh waited"))
+        .expect_err("nothing held answers it");
+        let cannot = hcore::hmemoizer::find::<RefreshCannot>(&err)
+            .unwrap_or_else(|| panic!("{seeded:?}: a RefreshCannot, got: {err:#}"));
+        assert_eq!(cannot.why, CannotRefresh::NotHeld, "{seeded:?}");
+        assert_eq!(h.runs(), 0, "{seeded:?}");
+    }
+
+    // A command flight in the air on the key: joined.
+    let h = Harness::new(Then::Material, &[]);
+    let joined = Acquired {
+        material: fake_material(),
+        source: "exec(acme)".to_owned(),
+        source_index: 0,
+        acquired_at: SystemTime::now(),
+        key: "k".to_owned(),
+        from_disk: false,
+        kept: None,
+    };
+    let _ = h
+        .cell()
+        .flights
+        .join_or_create("k", FlightKind::Command, |_| {
+            futures::future::ready(Ok(joined)).boxed().shared()
+        });
+    let got = tokio::time::timeout(
+        NO_WAIT,
+        h.engine.refresh_nested(&h.nested("k", None), &token),
+    )
+    .await
+    .expect("a settled flight answers at once")
+    .expect("the command flight's material");
+    assert_eq!(got.key, "k");
+    assert_eq!(h.runs(), 0, "joined, not run");
+
+    // Nothing in the air, but a kept resolution: refreshed from it, one run.
+    let h = Harness::new(Then::Material, &[]);
+    h.open();
+    let res = h.resolution("k2", h.component());
+    let got = tokio::time::timeout(
+        NO_WAIT,
+        h.engine.refresh_nested(&h.nested("k2", Some(res)), &token),
+    )
+    .await
+    .expect("the refresh ends")
+    .expect("refreshed from the kept resolution");
+    assert_eq!(got.key, "k2");
+    assert_eq!(h.runs(), 1);
 }
