@@ -61,6 +61,9 @@ pub struct RunnerRef<'a> {
     pub request_id: &'a str,
     /// `None` is the builtin `local` runner: spawn directly on this host.
     pub addr: Option<&'a Addr>,
+    /// A runner its caller already resolved: dispatched through the
+    /// registry it carries, with no host lookup and no request.
+    prepared: Option<&'a PreparedRunner>,
 }
 
 impl RunnerRef<'static> {
@@ -76,6 +79,7 @@ impl RunnerRef<'static> {
         Self {
             request_id: "",
             addr: None,
+            prepared: None,
         }
     }
 }
@@ -86,12 +90,65 @@ impl<'a> RunnerRef<'a> {
         Self {
             request_id,
             addr: Some(addr),
+            prepared: None,
+        }
+    }
+
+    /// A runner its caller has already resolved (see [`PreparedRunner`]).
+    pub fn prepared(runner: &'a PreparedRunner) -> Self {
+        Self {
+            request_id: "",
+            addr: Some(&runner.addr),
+            prepared: Some(runner),
         }
     }
 
     /// Whether this is the builtin `local` runner (no resolution, no rewrite).
     pub fn is_local(&self) -> bool {
         self.addr.is_none()
+    }
+}
+
+/// A runner resolved ahead of its spawns: its address, its parsed config and
+/// the registry of the engine that resolved it.
+///
+/// For a caller that must resolve the runner on a request state of its own
+/// choosing (so the resolution is an edge in that request's graph) and then
+/// spawn where no request lookup is wanted. Spawning through it dispatches
+/// straight to `registry`, never through [`host_for`]. Holds the parsed
+/// config, never the runner target's result, so it pins nothing.
+#[derive(Clone)]
+pub struct PreparedRunner {
+    addr: Addr,
+    config: config::RunnerConfig,
+    registry: Arc<registry::RunnerRegistry>,
+}
+
+impl PreparedRunner {
+    pub fn new(
+        addr: Addr,
+        config: config::RunnerConfig,
+        registry: Arc<registry::RunnerRegistry>,
+    ) -> Self {
+        Self {
+            addr,
+            config,
+            registry,
+        }
+    }
+
+    /// The runner target's address.
+    pub fn addr(&self) -> &Addr {
+        &self.addr
+    }
+}
+
+impl std::fmt::Debug for PreparedRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedRunner")
+            .field("addr", &self.addr)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
     }
 }
 
@@ -389,27 +446,6 @@ async fn prepare(
         return Ok(());
     };
 
-    let host = host_for(runner.request_id).ok_or_else(|| {
-        if host_installed() {
-            anyhow::anyhow!(
-                "target requests exec runner {} but no installed runner host owns request '{}'. \
-                 The runner is resolved while the target that named it is executing, so this \
-                 means the request was dropped mid-execution.",
-                addr.format(),
-                runner.request_id,
-            )
-        } else {
-            anyhow::anyhow!(
-                "target requests exec runner {} but no runner host is installed in this \
-                 component. A plugin cdylib links its own copy of the exec-runner crate, so it is \
-                 handed a handle to the host's at load time via `heph_plugin_set_runner_host`; a \
-                 plugin built against an SDK older than that symbol does not export it and cannot \
-                 run targets anywhere but locally. Rebuild the plugin against this heph's SDK.",
-                addr.format(),
-            )
-        }
-    })?;
-
     // Captured before the runner touches it, so what the *target* declared can
     // still be told apart from what the runner provides afterwards. Without the
     // distinction there is no order to compose: a `PATH` in the env on the far
@@ -433,15 +469,68 @@ async fn prepare(
         set_path(&mut spec.env, carried);
     }
 
-    let outcome = host
-        .prepare(
-            runner.request_id,
-            addr,
-            SpecRewrite::split(spec),
-            tty,
-            ctoken,
-        )
-        .await?;
+    let outcome = match runner.prepared {
+        // Resolved by the caller: its own registry, no host and no request.
+        Some(prepared) => {
+            prepared
+                .registry
+                .prepare(
+                    &addr.format(),
+                    &prepared.config,
+                    SpecRewrite::split(spec),
+                    tty,
+                    ctoken,
+                )
+                .await?
+        }
+        None => {
+            resolve_host(runner.request_id, addr)?
+                .prepare(
+                    runner.request_id,
+                    addr,
+                    SpecRewrite::split(spec),
+                    tty,
+                    ctoken,
+                )
+                .await?
+        }
+    };
+    finish_prepare(spec, path, declared, outcome);
+    Ok(())
+}
+
+/// The installed host that owns `request_id`, or the error that says why
+/// none does.
+fn resolve_host(request_id: &str, addr: &Addr) -> anyhow::Result<Arc<dyn RunnerHost>> {
+    host_for(request_id).ok_or_else(|| {
+        if host_installed() {
+            anyhow::anyhow!(
+                "target requests exec runner {} but no installed runner host owns request '{}'. \
+                 The runner is resolved while the target that named it is executing, so this \
+                 means the request was dropped mid-execution.",
+                addr.format(),
+                request_id,
+            )
+        } else {
+            anyhow::anyhow!(
+                "target requests exec runner {} but no runner host is installed in this \
+                 component. A plugin cdylib links its own copy of the exec-runner crate, so it is \
+                 handed a handle to the host's at load time via `heph_plugin_set_runner_host`; a \
+                 plugin built against an SDK older than that symbol does not export it and cannot \
+                 run targets anywhere but locally. Rebuild the plugin against this heph's SDK.",
+                addr.format(),
+            )
+        }
+    })
+}
+
+/// Apply a runner's rewrite to `spec` and compose its `PATH` around it.
+fn finish_prepare(
+    spec: &mut proc_exec::Spec,
+    path: &PathPolicy,
+    declared: Option<OsString>,
+    outcome: PrepareOutcome,
+) {
     let supplies_environment = outcome.supplies_environment;
     outcome.rewrite.apply(spec);
 
@@ -462,7 +551,6 @@ async fn prepare(
         append_path(&mut spec.env, std::iter::once(provided));
     }
     finish_suffix(&mut spec.env, path, supplies_environment);
-    Ok(())
 }
 
 /// Put [`PathPolicy::suffix`] last, behind the environment the target runs in.
@@ -923,6 +1011,33 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("no runner host is installed"), "{msg}");
         assert!(msg.contains("//tools:runner"), "{msg}");
+    }
+
+    /// A prepared runner dispatches through the registry it carries: it
+    /// needs no installed host (none is, in this suite) and no request, and
+    /// its rewrite reaches the child.
+    #[tokio::test]
+    async fn a_prepared_runner_dispatches_through_its_registry() {
+        let cfg = config::RunnerConfig::parse(
+            br#"{"version": 1, "fingerprint": "fp", "runner": "wrap",
+                 "config": {"env": {"PREPARED_MARK": "yes"}}}"#,
+            "//tools:runner",
+        )
+        .expect("parse runner.json");
+        let prepared = PreparedRunner::new(
+            addr(),
+            cfg,
+            Arc::new(registry::RunnerRegistry::with_builtins()),
+        );
+        let mut probe = spec("/bin/sh");
+        probe.args = vec![os("-c"), os("printf '%s' \"$PREPARED_MARK\"")];
+        probe.stdout = proc_exec::StdioSpec::Piped;
+        let ctoken = StdCancellationToken::new();
+        let out = output(RunnerRef::prepared(&prepared), probe, &ctoken)
+            .await
+            .expect("spawn under the prepared runner");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"yes");
     }
 
     /// The local path must not require a host, must not consult one, and must
