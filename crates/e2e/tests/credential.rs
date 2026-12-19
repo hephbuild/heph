@@ -3594,11 +3594,22 @@ JSON""")
 /// C5 (cancelled) and T36 (dropped): the owner of a producer flight leaves
 /// while a joiner waits. The flight ends `Cancelled`, the joiner starts again
 /// from phase A as the new owner, and P runs again: nothing of the first run
-/// is remembered (I-W5).
+/// is remembered (I-W5), and the first run's process is gone, not left
+/// running on the owner's state.
+///
+/// P's run holds its worker thread while its process lives (exec's output
+/// park on macOS is a `block_in_place`). Before the fix the dropped owner's
+/// abort never landed, nothing stopped P's process, and the test hung; the
+/// cancelled owner's run handed its own cancellation to the joiner.
 async fn a_producer_flights_owner_leaves(abort: bool) -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
     let g = Gates::new()?;
-    producer_cred(&ws, &g.script("true"), "");
+    let pids = g.path("pids");
+    producer_cred(
+        &ws,
+        &format!("echo $$ >> '{}'; {}", pids.display(), g.script("true")),
+        "",
+    );
     let c = addr("//auth:c");
     deadline(&ws, async {
         let rs1 = ws.engine.new_state();
@@ -3615,6 +3626,23 @@ async fn a_producer_flights_owner_leaves(abort: bool) -> anyhow::Result<()> {
             anyhow::ensure!(is_cancelled(&e), "{e:#}");
         }
         until(|| g.runs() == 2).await;
+        // No execute(P) is left on the owner's state: its process is gone
+        // before the gate the new owner's run waits on opens.
+        let first = std::fs::read_to_string(&pids)?
+            .lines()
+            .next()
+            .context("P's first run recorded its pid")?
+            .parse::<u32>()
+            .context("P's first run's pid")?
+            .to_string();
+        until(|| {
+            !std::process::Command::new("kill")
+                .args(["-0", &first])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .await;
         g.open()?;
         r2.await??;
         anyhow::ensure!(
@@ -3629,13 +3657,11 @@ async fn a_producer_flights_owner_leaves(abort: bool) -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "RED, part B bug: the joiner ends with the owner's cancellation instead of FlightCancelled, so it never takes over"]
 async fn a_producer_flights_cancelled_owner_hands_over() -> anyhow::Result<()> {
     a_producer_flights_owner_leaves(false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "RED, part B bug: HANGS past its own deadline; execute(P) blocks a worker in block_in_place after the owner's task is aborted"]
 async fn a_producer_flights_dropped_owner_hands_over() -> anyhow::Result<()> {
     a_producer_flights_owner_leaves(true).await
 }

@@ -6998,6 +6998,7 @@ impl Engine {
                                 shell,
                                 no_scratch,
                                 outputs_are_material: false,
+                                stop: None,
                             },
                         )
                         .await

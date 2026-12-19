@@ -211,10 +211,18 @@ impl Drop for AbortOnDrop {
 ///
 /// Outside a memoized body there is nothing to be abandoned by, and the pair
 /// is the request's token alone.
+///
+/// A caller that is not a memo cell but can be left the same way passes its
+/// own token as `caller` ([`ExecuteFlags::stop`]): a credential producer
+/// flight, whose run on its owner's state stops when the owner leaves. It is
+/// heard exactly as the abandonment is, for the same reason.
+///
+/// [`ExecuteFlags::stop`]: crate::engine::execute::ExecuteFlags::stop
 #[derive(Clone)]
 pub(crate) struct RunStop {
     request: StdCancellationToken,
     abandoned: Option<StdCancellationToken>,
+    caller: Option<StdCancellationToken>,
 }
 
 impl RunStop {
@@ -229,17 +237,23 @@ impl RunStop {
     /// (`lease.prepare()`'s job finishing before its handle is polled).
     ///
     /// [`abandoned_token`]: hcore::hmemoizer::abandoned_token
-    pub(crate) async fn new(request: &StdCancellationToken) -> Self {
+    pub(crate) async fn new(
+        request: &StdCancellationToken,
+        caller: Option<&StdCancellationToken>,
+    ) -> Self {
         Self {
             request: request.clone(),
             abandoned: hcore::hmemoizer::abandoned_token().await,
+            caller: caller.cloned(),
         }
     }
 }
 
 impl Cancellable for RunStop {
     fn is_cancelled(&self) -> bool {
-        self.request.is_cancelled() || self.abandoned.as_ref().is_some_and(|a| a.is_cancelled())
+        self.request.is_cancelled()
+            || self.abandoned.as_ref().is_some_and(|a| a.is_cancelled())
+            || self.caller.as_ref().is_some_and(|c| c.is_cancelled())
     }
 
     /// A stop is never a timeout: `enforce` times a run out on a token of
@@ -250,10 +264,15 @@ impl Cancellable for RunStop {
     }
 
     fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        match &self.abandoned {
-            None => self.request.cancelled(),
-            Some(abandoned) => Box::pin(async move {
-                futures::future::select(self.request.cancelled(), abandoned.cancelled()).await;
+        match (&self.abandoned, &self.caller) {
+            (None, None) => self.request.cancelled(),
+            (Some(other), None) | (None, Some(other)) => Box::pin(async move {
+                futures::future::select(self.request.cancelled(), other.cancelled()).await;
+            }),
+            (Some(abandoned), Some(caller)) => Box::pin(async move {
+                let either =
+                    futures::future::select(self.request.cancelled(), abandoned.cancelled());
+                futures::future::select(either, caller.cancelled()).await;
             }),
         }
     }
@@ -264,10 +283,15 @@ impl Cancellable for RunStop {
 }
 
 /// Whether the run in progress on this task was told to stop rather than
-/// left to finish: the request was cancelled, or the execute it runs in was
-/// abandoned (see [`RunStop`]).
-pub(crate) fn stop_requested(request: &StdCancellationToken) -> bool {
-    request.is_cancelled() || hcore::hmemoizer::is_abandoned()
+/// left to finish: the request was cancelled, the execute it runs in was
+/// abandoned, or its caller left (see [`RunStop`]).
+pub(crate) fn stop_requested(
+    request: &StdCancellationToken,
+    caller: Option<&StdCancellationToken>,
+) -> bool {
+    request.is_cancelled()
+        || hcore::hmemoizer::is_abandoned()
+        || caller.is_some_and(StdCancellationToken::is_cancelled)
 }
 
 /// Await `run`, which was started with `run_token`, holding it to `timeout`.
@@ -929,13 +953,33 @@ mod tests {
     #[tokio::test]
     async fn outside_a_memoized_body_the_stop_is_the_requests_token() {
         let request = StdCancellationToken::new();
-        let stop = RunStop::new(&request).await;
+        let stop = RunStop::new(&request, None).await;
         assert!(stop.abandoned.is_none());
         let held = stop.clone_arc();
-        assert!(!stop.is_cancelled() && !stop_requested(&request));
+        assert!(!stop.is_cancelled() && !stop_requested(&request, None));
         request.cancel();
-        assert!(stop.is_cancelled() && held.is_cancelled() && stop_requested(&request));
+        assert!(stop.is_cancelled() && held.is_cancelled() && stop_requested(&request, None));
         assert!(!stop.timed_out());
+    }
+
+    /// A caller's own stop (a credential producer flight's token, which its
+    /// owner leaving cancels) is heard by a clone the driver handed away,
+    /// with the request's token untouched, as an abandonment is: a run that
+    /// holds its thread is stopped without its future being polled again.
+    #[tokio::test]
+    async fn a_callers_stop_reaches_a_clone_its_driver_handed_away() {
+        let request = StdCancellationToken::new();
+        let caller = StdCancellationToken::new();
+        let stop = RunStop::new(&request, Some(&caller)).await;
+        let held = stop.clone_arc();
+        assert!(!held.is_cancelled() && !stop_requested(&request, Some(&caller)));
+        caller.cancel();
+        tokio::time::timeout(Duration::from_secs(5), held.cancelled())
+            .await
+            .expect("the handed-away token never heard the caller leave");
+        assert!(held.is_cancelled() && stop_requested(&request, Some(&caller)));
+        assert!(!held.timed_out());
+        assert!(!request.is_cancelled(), "only this run stops");
     }
 
     /// The race the stop is built for: fail-fast drops the last caller of an
@@ -953,7 +997,7 @@ mod tests {
         let caller = tokio::spawn(enclose::enclose!((request) async move {
             memo.once("k".to_string(), move || async move {
                 tokio::task::yield_now().await;
-                let stop = RunStop::new(&request).await;
+                let stop = RunStop::new(&request, None).await;
                 let _sent = tx.send(stop.clone_arc());
                 futures::future::pending::<()>().await;
                 Ok(())
@@ -988,13 +1032,13 @@ mod tests {
         let caller = tokio::spawn(enclose::enclose!((request) async move {
             memo.once("k".to_string(), move || async move {
                 tokio::task::yield_now().await;
-                let stop = RunStop::new(&request).await;
+                let stop = RunStop::new(&request, None).await;
                 let _sent = started_tx.send(());
                 let start = std::time::Instant::now();
                 while !stop.is_cancelled() && start.elapsed() < Duration::from_secs(10) {
                     std::thread::yield_now();
                 }
-                let _sent = seen_tx.send(stop_requested(&request));
+                let _sent = seen_tx.send(stop_requested(&request, None));
                 futures::future::pending::<()>().await;
                 Ok(())
             })
@@ -1023,6 +1067,7 @@ mod tests {
         let stop = RunStop {
             request: StdCancellationToken::new(),
             abandoned: Some(abandoned.clone()),
+            caller: None,
         };
         let token = StdCancellationToken::new();
         std::thread::spawn(move || {
