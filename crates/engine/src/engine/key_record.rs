@@ -417,4 +417,49 @@ mod tests {
         );
         assert!(changed_groups(&was, &was).is_empty());
     }
+
+    /// K5: a dep's support files are keyed whatever the selection, those of
+    /// an unselected group included, and the record says why.
+    #[test]
+    fn support_files_keyed_with_their_reason() -> anyhow::Result<()> {
+        use crate::engine::driver::TargetAddr;
+        use hmodel::htpkg::PkgBuf;
+
+        let input = Input::standard(
+            TargetAddr::parse("//dep:a|lib", &PkgBuf::from(""))?,
+            InputMode::Standard,
+            "dep0".to_owned(),
+            BTreeMap::new(),
+        );
+        let meta = [
+            out("1", "bin"),
+            sup("2", "bin"),
+            out("3", "lib"),
+            sup("4", "lib"),
+        ];
+        let record = KeyRecord::of(&input, &meta, None)?;
+        let entry = |group: &str, kind, hashout: &str, reason| KeyedEntry {
+            group: group.to_owned(),
+            kind,
+            hashout: hashout.to_owned(),
+            reason,
+        };
+        assert_eq!(
+            record.keyed,
+            [
+                entry("bin", KeyKind::Support, "2", KeyedReason::SupportAlwaysKeyed),
+                entry("lib", KeyKind::Output, "3", KeyedReason::SelectedGroup),
+                entry("lib", KeyKind::Support, "4", KeyedReason::SupportAlwaysKeyed),
+            ]
+        );
+        assert_eq!(
+            record.skipped,
+            [SkippedGroup {
+                group: "bin".to_owned(),
+                reason: KeySkipReason::NotSelected,
+            }]
+        );
+        assert_eq!(KeyedReason::SupportAlwaysKeyed.name(), "support_always_keyed");
+        Ok(())
+    }
 }
