@@ -2315,7 +2315,14 @@ impl Engine {
                 config: source.config()?,
             },
             None => {
-                let target = source.target().unwrap_or_default();
+                // No component is a target; one that is neither is a
+                // declaration the parser let through, never an empty address.
+                let Some(target) = source.target() else {
+                    anyhow::bail!(
+                        "credential {addr}: source {} names neither a source kind nor a target",
+                        source.label()
+                    );
+                };
                 let target_addr = self.parse_credential_addr(target, addr)?;
                 self.resolve_target_source(rs, &target_addr, &inner, &mut derived_from)
                     .await
@@ -3709,7 +3716,7 @@ impl Engine {
         producer: &Addr,
         chain: &Chain,
     ) -> anyhow::Result<ProducerClosure> {
-        let creds = self.closure_credentials(rs, producer).await?;
+        let creds = self.producer_closure_credentials(rs, producer).await?;
         let mut closure = ProducerClosure {
             parents: Vec::with_capacity(creds.len()),
             env_derived: false,
@@ -3746,29 +3753,68 @@ impl Engine {
     }
 
     /// Every credential `producer`'s dependency closure uses — its own and
-    /// those of each target it reaches through its inputs, transitively —
-    /// sorted by address, without duplicates. Credentials are not walked
-    /// into: what one was derived from is folded into its own key.
-    async fn closure_credentials(
+    /// those of each target it reaches through its inputs (deps, tools and
+    /// runners alike), transitively — sorted by address, without
+    /// duplicates. Credentials are not walked into: what one was derived
+    /// from is folded into its own key.
+    ///
+    /// What a producer-sourced credential's key folds, and what
+    /// `heph auth`'s walk from a producer reaches. Walked once per producer
+    /// per request, however many consumers acquire its credential.
+    pub async fn producer_closure_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         producer: &Addr,
     ) -> anyhow::Result<Vec<Addr>> {
+        let found = rs
+            .data
+            .mem_producer_closure
+            .once(
+                crate::engine::request_state::AddrKey(producer.clone()),
+                enclose::enclose!((self => engine, rs, producer) move || async move {
+                    engine.walk_closure_credentials(&rs, &producer).await
+                }),
+            )
+            .await
+            .map_err(hcore::hmemoizer::unwrap_arc_err)?;
+        Ok(found.to_vec())
+    }
+
+    /// [`producer_closure_credentials`](Self::producer_closure_credentials)'
+    /// walk, breadth first, each level's targets resolved concurrently. The
+    /// order the levels resolve in reaches nothing: what is found is sorted.
+    async fn walk_closure_credentials(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        producer: &Addr,
+    ) -> anyhow::Result<Arc<[Addr]>> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let concurrency = crate::engine::fanout::discovery_concurrency();
         let mut found: BTreeMap<String, Addr> = BTreeMap::new();
         let mut visited: rustc_hash::FxHashSet<Addr> = rustc_hash::FxHashSet::default();
         visited.insert(producer.clone());
-        let mut queue = std::collections::VecDeque::from([producer.clone()]);
-        while let Some(node) = queue.pop_front() {
-            let inputs = Arc::clone(self)
-                .expanded_inputs_for(rs.with_parent(node.clone()), &node)
-                .await
-                .with_context(|| format!("resolve the inputs of {node}"))?;
-            for (input, def) in inputs.with_defs() {
-                if is_credential_input(input) {
-                    let cred = &input.r#ref.r#ref;
-                    found.entry(cred.format()).or_insert_with(|| cred.clone());
-                } else if visited.insert(def.target_def.addr.clone()) {
-                    queue.push_back(def.target_def.addr.clone());
+        let mut level = vec![producer.clone()];
+        while !level.is_empty() {
+            let resolved: Vec<_> = futures::stream::iter(std::mem::take(&mut level))
+                .map(|node| {
+                    enclose::enclose!((self => engine, rs) async move {
+                        Arc::clone(&engine)
+                            .expanded_inputs_for(rs.with_parent(node.clone()), &node)
+                            .await
+                            .with_context(|| format!("resolve the inputs of {node}"))
+                    })
+                })
+                .buffer_unordered(concurrency)
+                .try_collect()
+                .await?;
+            for inputs in &resolved {
+                for (input, def) in inputs.with_defs() {
+                    if is_credential_input(input) {
+                        let cred = &input.r#ref.r#ref;
+                        found.entry(cred.format()).or_insert_with(|| cred.clone());
+                    } else if visited.insert(def.target_def.addr.clone()) {
+                        level.push(def.target_def.addr.clone());
+                    }
                 }
             }
         }
@@ -7467,6 +7513,16 @@ impl Engine {
             derived_from.extend(id.derived_from.iter().cloned());
             derived_from.push(id.addr);
         }
+        // The deps' runs held theirs out of sight, from the same cells the
+        // closure was keyed from (`Chain::for_producer`: no parents). A cell
+        // that no longer holds the key it was keyed on was forgotten or
+        // filled again under another while they ran (a chain falling back
+        // after a lapse), and a dep may have run with that other identity.
+        diverged |= closure.keyed.iter().any(|(cred, key)| {
+            self.credential_cache
+                .peek(cred, &[])
+                .is_none_or(|now| now.key != *key)
+        });
         // Minted from env-derived material, it is env-derived too (D22): its
         // key already moves with that material's, and it is not written.
         let derived = if closure.env_derived {

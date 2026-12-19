@@ -1547,7 +1547,12 @@ its run once it ends: what the run held, not what the process cache holds by
 then. One forgotten and acquired again by another request while the producer
 waited (under another source) is named with what it was derived under, and
 what the producer minted from it is not written to disk, since its key names
-the identity acquired before the run. An entry written before the store
+the identity acquired before the run. A dep's run holds its credentials out
+of the producer's sight, so heph checks the process cache instead: if any
+credential the key was computed from no longer holds the key it had when the
+run ends (forgotten, or acquired again under another source while the deps
+ran), the material is not written to disk either. It is still handed to this
+run. An entry written before the store
 recorded `derived_from` (store format 1) is never served: what it was derived
 under is unknown. The first acquisition after the upgrade replaces it.
 

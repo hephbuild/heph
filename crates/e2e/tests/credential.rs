@@ -3314,7 +3314,10 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
         // Another request acquires `j` again: j-g2, under another key, in
         // the cell the producer's run reads. (`kc`'s own request would
         // re-run the resolution its walk chose, under the same key.)
-        assert_eq!(field_of(&acquire_on(&ws.engine, "//auth:j").await?, "token"), "j-g2");
+        assert_eq!(
+            field_of(&acquire_on(&ws.engine, "//auth:j").await?, "token"),
+            "j-g2"
+        );
         std::fs::write(&dep_go, "")?;
         // The producer's run holds that `j`.
         wait_for(&mint_started).await?;
@@ -3347,6 +3350,96 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
         acquisitions(&mint_runs),
         2,
         "forgetting what the run's `j` was derived from mints `kc` again"
+    );
+    Ok(())
+}
+
+/// A dep of the producer, not the producer, holds the other identity: `kc`'s
+/// key is computed from `j` = j-g, then `j` is forgotten and another request
+/// acquires it again before the dep runs, so the dep runs with j-g2, under
+/// another key, and the producer embeds what it wrote. The producer's own run
+/// held nothing, but `j`'s cell no longer holds the key `kc` was keyed on:
+/// not written to disk, where a later run holding j-g would be served it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dep_holding_another_identity_keeps_the_producers_credential_off_disk()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let gates = tempfile::tempdir()?;
+    let (pre_started, pre_go) = (
+        gates.path().join("pre-started"),
+        gates.path().join("pre-go"),
+    );
+    let token = |name: &str, var: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{name}\"}}'"],
+           fields = {{"token": "token"}})],
+       ttl = "10m", present = {{"env": {{"{var}": "${{token}}"}}}})
+"#
+        )
+    };
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{g}{g2}
+target(name = "j", driver = "auth.credential",
+       sources = [
+           heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"j-%s\"}}' \"$G\""],
+               fields = {{"token": "token"}}, credentials = ["//auth:g"],
+               when = "env:HEPH_E2E_DEP_FIRST_SOURCE"),
+           heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"j-%s\"}}' \"$G2\""],
+               fields = {{"token": "token"}}, credentials = ["//auth:g2"]),
+       ],
+       ttl = "10m", present = {{"env": {{"J": "${{token}}"}}}})
+target(name = "pre", driver = "bash", cache = False, out = "p.txt",
+       run = ["touch '{pre_started}'; while [ ! -e '{pre_go}' ]; do sleep 0.02; done; printf p > p.txt"])
+target(name = "dep", driver = "bash", cache = False, credentials = ["//auth:j"],
+       deps = {{"p": ["//auth:pre"]}}, out = "tok.txt",
+       run = ["printf '%s' \"$J\" > tok.txt"])
+target(name = "mint", driver = "bash", cache = False, deps = {{"tok": ["//auth:dep"]}},
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$(cat $SRC_TOK)\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"KC": "${{token}}"}}}})
+"#,
+            g = token("g", "G"),
+            g2 = token("g2", "G2"),
+            pre_started = pre_started.display(),
+            pre_go = pre_go.display(),
+        ),
+    );
+    let j = heph::htaddr::parse_addr("//auth:j")?;
+    let first_source = EnvVar::set("HEPH_E2E_DEP_FIRST_SOURCE", "1");
+    let acquiring = tokio::spawn({
+        let engine = Arc::clone(&ws.engine);
+        async move { acquire_on(&engine, "//auth:kc").await }
+    });
+    let scenario = async {
+        // `kc`'s key is computed from `j` = j-g; the dep waits on `pre`.
+        wait_for(&pre_started).await?;
+        ws.engine.forget_credential(&j)?;
+        drop(first_source);
+        // Another request acquires `j` again, under its other source, in
+        // the cell the dep's run reads.
+        assert_eq!(
+            field_of(&acquire_on(&ws.engine, "//auth:j").await?, "token"),
+            "j-g2"
+        );
+        std::fs::write(&pre_go, "")?;
+        anyhow::Ok(acquiring.await??)
+    };
+    let got = tokio::time::timeout(std::time::Duration::from_secs(120), scenario)
+        .await
+        .context("the producer's acquisition hung")??;
+    assert_eq!(
+        field_of(&got, "token"),
+        "kc-j-g2",
+        "the dep ran with the other `j`"
+    );
+    assert_eq!(
+        store_keys_of(&ws, "//auth:kc")?,
+        Vec::<String>::new(),
+        "minted from another `j` than its key names: not written to disk"
     );
     Ok(())
 }
