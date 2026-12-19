@@ -13,7 +13,7 @@ use crate::common::Workspace;
 use crate::credential_errors::assert_absent_from_outputs;
 use crate::failure_slot::files_containing;
 use crate::run_json::{JsonRun, run_json};
-use heph::engine::credential::{CannotRefresh, Chain, RefreshCannot};
+use heph::engine::credential::Chain;
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use hplugin::credential::source::{KindMismatch, Yield};
@@ -223,33 +223,30 @@ async fn a_mismatching_target_source_writes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The helper socket's refresh of a target source: refresh mode re-runs
-/// only a source component's command, so the host refuses it typed
-/// ([`RefreshCannot`], `TargetSource`) before it resolves or runs anything —
-/// nothing reaches the store, the helper or the kind check. (Before refresh
-/// mode the host re-ran the producer here, and E2 refused its yield.)
+/// The helper half of `a_target_source_reports_cannot_refresh_once` (O-R8,
+/// R-I5): a helper refresh of a target source never re-runs it, since that
+/// resolves a target under the run's lock; the helper is told so, naming
+/// the credential, and nothing is acquired or stored. (A target source's
+/// kind is checked on its first acquire; no refresh re-checks it any more,
+/// since none re-runs it, and an exec source's kind is checked at parse.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_helper_refresh_of_a_target_source_cannot_run_in_place() -> anyhow::Result<()> {
+async fn a_helper_refresh_of_a_target_source_cannot_refresh() -> anyhow::Result<()> {
     let ws = target_source_workspace();
-    let res = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        ws.engine.refresh_credential_source(
-            &ws.engine.new_state(),
-            &parse_addr(CRED)?,
-            0,
-            &Chain::root(),
-        ),
+    let Err(e) = crate::credential_refresh::refresh_held(
+        &ws.engine,
+        CRED,
+        crate::credential_refresh::never_acquired(),
     )
-    .await?;
-    let Err(e) = res else {
-        panic!("a target source must not refresh in place");
+    .await
+    else {
+        panic!("a target source must not be refreshed");
     };
-    let Some(cannot) = hcore::hmemoizer::find::<RefreshCannot>(&e) else {
-        panic!("expected a typed RefreshCannot, got {e:#}");
-    };
-    assert_eq!(
-        (cannot.credential.format(), cannot.why),
-        (CRED.to_owned(), CannotRefresh::TargetSource),
+    let msg = format!("{e:#}");
+    assert!(msg.contains(CRED), "names the credential: {msg}");
+    assert!(msg.contains("resolves a target"), "says why: {msg}");
+    assert!(
+        hcore::hmemoizer::find::<KindMismatch>(&e).is_none(),
+        "never re-run, so never kind-checked: {msg}"
     );
     let store = ws.engine.home.join("auth");
     for secret in [FIELD_SECRET, FILE_SECRET] {
