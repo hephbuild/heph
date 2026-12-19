@@ -13,7 +13,7 @@ use crate::common::Workspace;
 use crate::credential_errors::assert_absent_from_outputs;
 use crate::failure_slot::files_containing;
 use crate::run_json::{JsonRun, run_json};
-use heph::engine::credential::Chain;
+use heph::engine::credential::{CannotRefresh, Chain, RefreshCannot};
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use hplugin::credential::source::{KindMismatch, Yield};
@@ -223,13 +223,13 @@ async fn a_mismatching_target_source_writes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E2 on the helper socket's refresh: the host re-acquires from the chosen
-/// source alone (`refresh_credential_source`, what the socket calls on a
-/// lapse), and that acquire is checked exactly as the chain's is — refused
-/// typed, before the helper sees anything, and the producer's staged files
-/// go with the refusal.
+/// The helper socket's refresh of a target source: refresh mode re-runs
+/// only a source component's command, so the host refuses it typed
+/// ([`RefreshCannot`], `TargetSource`) before it resolves or runs anything —
+/// nothing reaches the store, the helper or the kind check. (Before refresh
+/// mode the host re-ran the producer here, and E2 refused its yield.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_helper_refresh_checks_the_kind() -> anyhow::Result<()> {
+async fn a_helper_refresh_of_a_target_source_cannot_run_in_place() -> anyhow::Result<()> {
     let ws = target_source_workspace();
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(60),
@@ -242,12 +242,14 @@ async fn a_helper_refresh_checks_the_kind() -> anyhow::Result<()> {
     )
     .await?;
     let Err(e) = res else {
-        panic!("the refresh must be refused for its kind");
+        panic!("a target source must not refresh in place");
     };
-    let (_, kind) = typed(e)?;
+    let Some(cannot) = hcore::hmemoizer::find::<RefreshCannot>(&e) else {
+        panic!("expected a typed RefreshCannot, got {e:#}");
+    };
     assert_eq!(
-        (kind.index, kind.label.as_str(), kind.presenter.as_str()),
-        (1, "target(//auth:fetch)", "auth.template"),
+        (cannot.credential.format(), cannot.why),
+        (CRED.to_owned(), CannotRefresh::TargetSource),
     );
     let store = ws.engine.home.join("auth");
     for secret in [FIELD_SECRET, FILE_SECRET] {

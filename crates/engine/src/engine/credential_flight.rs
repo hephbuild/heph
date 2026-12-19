@@ -147,6 +147,15 @@ impl FlightMap {
         (id, true, done)
     }
 
+    /// Join the flight of `kind` on `key`, if one is in the air; create
+    /// nothing. A flight of another kind is not joined.
+    pub(crate) fn join(&self, key: &str, kind: FlightKind) -> Option<(u64, FlightFuture)> {
+        let mut map = self.0.lock();
+        let f = map.get_mut(key).filter(|f| f.kind == kind)?;
+        f.waiters += 1;
+        Some((f.id, f.done.clone()))
+    }
+
     /// Remove the flight `id` on `key`, if it is still the one there: what a
     /// flight does on every exit.
     pub(crate) fn remove(&self, key: &str, id: u64) {
@@ -294,6 +303,103 @@ pub struct SourceTimedOut {
     /// The source's label, e.g. `exec(aws)`.
     pub label: String,
     pub after: std::time::Duration,
+}
+
+/// What a nested refresh, asked for by a command flight's own command
+/// through its helper socket, answered when it gave no material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestedAnswer {
+    /// It could not run in place ([`RefreshCannot`], a runner the walk did
+    /// not resolve, or a nested refresh of its own that answered so).
+    ///
+    /// [`RefreshCannot`]: crate::engine::credential::RefreshCannot
+    Cannot,
+    /// It had not answered when the source ended.
+    Pending,
+}
+
+impl std::fmt::Display for NestedAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cannot => "it cannot be refreshed in place",
+            Self::Pending => "its refresh had not answered",
+        })
+    }
+}
+
+/// A source that failed while a credential it needs, asked for again by its
+/// command, had no material for it (A4). Never remembered: the next fetch
+/// walks again.
+#[derive(Debug, thiserror::Error)]
+#[error("credential {credential}, which this source needs, lapsed while it ran and {answer}")]
+pub struct NestedNotMaterial {
+    pub credential: hmodel::htaddr::Addr,
+    pub answer: NestedAnswer,
+    #[source]
+    pub source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+/// The nested refreshes a command flight's own command asked for, as its
+/// helper socket answered them.
+#[derive(Debug, Default)]
+pub(crate) struct NestedAnswers {
+    next: AtomicU64,
+    /// `(id, credential, answer)` of each refresh that gave no material yet.
+    open: parking_lot::Mutex<Vec<(u64, hmodel::htaddr::Addr, NestedAnswer)>>,
+}
+
+impl NestedAnswers {
+    /// A refresh of `credential` starts. It counts as pending until
+    /// [`NestedAsk::answer`]: a refresh whose wait is dropped (the socket
+    /// closing with the flight) stays pending.
+    pub(crate) fn begin(self: &Arc<Self>, credential: hmodel::htaddr::Addr) -> NestedAsk {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.open
+            .lock()
+            .push((id, credential, NestedAnswer::Pending));
+        NestedAsk {
+            answers: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// What the source's failure is put down to: a refresh that cannot run
+    /// in place first, else one still pending.
+    pub(crate) fn unmet(&self) -> Option<(hmodel::htaddr::Addr, NestedAnswer)> {
+        let open = self.open.lock();
+        open.iter()
+            .find(|(_, _, a)| *a == NestedAnswer::Cannot)
+            .or_else(|| open.first())
+            .map(|(_, c, a)| (c.clone(), *a))
+    }
+}
+
+/// One nested refresh in [`NestedAnswers`].
+pub(crate) struct NestedAsk {
+    answers: Arc<NestedAnswers>,
+    id: u64,
+}
+
+impl NestedAsk {
+    /// Record the refresh's outcome: material, or a failure that is not the
+    /// refresh's to make, clears it; a refresh that cannot run in place
+    /// stays, as `Cannot`.
+    pub(crate) fn answer<T>(self, outcome: &anyhow::Result<T>) {
+        let cannot = outcome.as_ref().err().is_some_and(|e| {
+            hcore::hmemoizer::find::<crate::engine::credential::RefreshCannot>(e).is_some()
+                || hcore::hmemoizer::find::<crate::engine::credential::RunnerNotResolved>(e)
+                    .is_some()
+                || hcore::hmemoizer::find::<NestedNotMaterial>(e).is_some()
+        });
+        let mut open = self.answers.open.lock();
+        if cannot {
+            if let Some(entry) = open.iter_mut().find(|(id, _, _)| *id == self.id) {
+                entry.2 = NestedAnswer::Cannot;
+            }
+        } else {
+            open.retain(|(id, _, _)| *id != self.id);
+        }
+    }
 }
 
 #[cfg(debug_assertions)]

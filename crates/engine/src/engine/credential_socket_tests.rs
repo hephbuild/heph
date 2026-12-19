@@ -43,6 +43,7 @@ impl HelperHost for FakeHost {
         _credential: &Addr,
         _source_index: usize,
         _chain: &Chain,
+        _kept: Option<Arc<Resolution>>,
     ) -> anyhow::Result<Material> {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
         self.refreshing.notify_one();
@@ -79,6 +80,7 @@ fn acquired(material: Material) -> Acquired {
         acquired_at: SystemTime::now() - Duration::from_secs(7200),
         key: "k".to_string(),
         from_disk: false,
+        kept: None,
     }
 }
 
