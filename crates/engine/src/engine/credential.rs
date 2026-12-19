@@ -3518,7 +3518,19 @@ impl Engine {
                 )
                 .await
             }
-            SourceRun::Producer { .. } => self.join_producer_flight(crs, cell, addr, res).await,
+            SourceRun::Producer { target, .. } => {
+                // P's `hashin` (its inputs built, its uncached deps run),
+                // only now the store has nothing: a hit never reaches here,
+                // so it runs none of them. On `crs`'s edges before the
+                // flight exists, as a command's sandbox is, so the flight
+                // resolves nothing but P's own execute (I-W1).
+                let meta = Arc::clone(self)
+                    .meta(crs.clone(), target)
+                    .await
+                    .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                self.join_producer_flight(crs, cell, addr, res, meta.hashin)
+                    .await
+            }
         }
     }
 
@@ -4097,9 +4109,12 @@ impl Engine {
             .link(rs.clone(), Arc::clone(&def.target_def))
             .await
             .with_context(|| format!("link credential source {target}"))?;
-        // P's whole closure, on the credential's edges: a producer that
-        // reaches its consumer is a cycle error here, before any wait (I-W0).
-        let meta = Arc::clone(self).meta(rs.clone(), target).await?;
+        // P's whole closure is already on the credential's edges: the
+        // closure walk resolved every node's def, so a producer that reaches
+        // its consumer is a cycle error here, before any wait (I-W0). P's
+        // `hashin`, which runs P's uncached deps, waits for a store miss
+        // (`run_resolution`).
+        //
         // After the closure's credentials, so a loop through one fails as a
         // loop before any input is built.
         let inputs = self
@@ -4110,7 +4125,6 @@ impl Engine {
             target: target.clone(),
             spec,
             linked: Arc::new(linked),
-            hashin: meta.hashin,
             closure,
             inputs: producer_inputs_part(&inputs),
         })
@@ -4135,13 +4149,13 @@ impl Engine {
         rs: &Arc<RequestState>,
         addr: &Addr,
         res: &Resolution,
+        hashin: &str,
         stop: &hcore::hasync::StdCancellationToken,
     ) -> anyhow::Result<(Material, Vec<HeldIdentity>)> {
         let SourceRun::Producer {
             target,
             spec,
             linked,
-            hashin,
             ..
         } = &res.run
         else {
@@ -7141,11 +7155,12 @@ enum SourceRun {
     /// A producer target's outputs: a producer flight. `closure` is what
     /// its dependency closure used, and `inputs` the `producer-inputs:<digest>`
     /// of what its hashed inputs hold (none without any), which its key folds.
+    /// P's `hashin` is not here: phase C computes it only when the store has
+    /// nothing under the key, so a store hit runs none of P's uncached deps.
     Producer {
         target: Addr,
         spec: Arc<crate::engine::spec::EngineTargetSpec>,
         linked: Arc<crate::engine::link::LinkedTargetDef>,
-        hashin: String,
         closure: ProducerClosure,
         inputs: Option<String>,
     },
@@ -7667,11 +7682,10 @@ impl Engine {
     /// definition hash ([`producer_config_key`]), as an `exec` source's by
     /// its command: edit P's definition and a new process fetches again. It
     /// also folds the key of each credential P's dependency closure uses
-    /// ([`Engine::producer_closure`]), so another identity there keys apart. P's
-    /// input hash is deliberately not in the key: a file P reads changing
-    /// keeps the stored material, and the identity it carries, until it
-    /// expires or `heph auth login --force` forgets it — the accepted
-    /// exemption an `exec` source's files have (`docs/CREDENTIALS.md`).
+    /// ([`Engine::producer_closure`]), so another identity there keys apart,
+    /// and what P's hashed inputs hold (`producer-inputs:`), not P's
+    /// `hashin`: `hashin`, which the run needs, is computed by the caller on
+    /// a store miss only.
     ///
     /// [`ExecuteFlags::stop`]: crate::engine::execute::ExecuteFlags::stop
     async fn join_producer_flight(
@@ -7680,6 +7694,7 @@ impl Engine {
         cell: &Arc<CredentialCell>,
         addr: &Addr,
         res: &Arc<Resolution>,
+        hashin: String,
     ) -> anyhow::Result<Acquired> {
         let (id, owner, done) = cell.flights.join_or_create(
             &res.key,
@@ -7702,7 +7717,7 @@ impl Engine {
                     let run = std::panic::AssertUnwindSafe(
                         crate::engine::credential_flight::in_producer_flight(
                             &producer,
-                            engine.producer_flight(&crs, &addr, &res, &seed.token),
+                            engine.producer_flight(&crs, &addr, &res, &hashin, &seed.token),
                         ),
                     )
                     .catch_unwind();
@@ -7747,6 +7762,7 @@ impl Engine {
         crs: &Arc<RequestState>,
         addr: &Addr,
         res: &Arc<Resolution>,
+        hashin: &str,
         stop: &hcore::hasync::StdCancellationToken,
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
@@ -7760,7 +7776,7 @@ impl Engine {
         }
         let acquired_at = self.wall_clock.now();
         let (material, held) = self
-            .run_producer(crs, addr, res, stop)
+            .run_producer(crs, addr, res, hashin, stop)
             .await
             .map_err(|e| acquire_failed(e, addr, source))?;
         let SourceRun::Producer { closure, .. } = &res.run else {

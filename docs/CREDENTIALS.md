@@ -1647,8 +1647,11 @@ producer's `hashin` resolves them, through the request's memoised results:
 each cacheable input's def, `hashin` and cache lookup (hashouts only, no
 bytes fetched), each input-less uncached one run (a source file is hashed in
 process), and on a cold cache each cacheable input built. A store hit does not
-skip them, and an input that fails to build fails the acquire. On a miss the
-producer's run finds them already resolved. Every stored producer entry with
+skip them, and an input that fails to build fails the acquire. The
+producer's own `hashin`, which runs its uncached deps that have inputs, is
+computed only on a miss, before the producer's flight, and finds these
+already resolved: a store hit runs none of the producer's uncached deps
+with inputs. Every stored producer entry with
 a hashed input is fetched once more after the upgrade, since its key moved.
 
 That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,

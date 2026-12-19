@@ -3549,14 +3549,17 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
         "kc-s1-1",
         "served from the store: the uncached dep was not run to key it"
     );
+    assert_eq!(
+        std::fs::read_to_string(&nonce_runs)?.lines().count(),
+        1,
+        "a store hit runs none of the producer's uncached deps"
+    );
     ws.write_file("auth/seed.txt", "s2");
     let next = ws.reopen()?;
-    // The dep's run count is not asserted: resolving the producer's closure
-    // (its `hashin`) runs the dep on a store hit too.
-    let token = field_of(&acquire_on(&next, "//auth:kc").await?, "token");
-    assert!(
-        token.starts_with("kc-s2-"),
-        "what the uncached dep reads keys the producer's credential: {token}"
+    assert_eq!(
+        field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
+        "kc-s2-2",
+        "what the uncached dep reads keys the producer's credential"
     );
     Ok(())
 }
