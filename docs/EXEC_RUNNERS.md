@@ -137,7 +137,7 @@ this heph does not know is taken as unreachable.
 | runner | answers |
 |---|---|
 | `local`, `wrap`, `session` (and so devenv's runner) | direct |
-| `oci` (the container runner) | the helper socket: unreachable (neither the socket nor heph's binary is in the container). A loopback listener: direct only when `run_args` give the container the host's network (`--network=host`, `--net host`, …) *and* the daemon runs on this host — `docker info`'s `Name` is this host's name and its `SecurityOptions` have no `name=rootless`; otherwise unreachable, saying which. The daemon is asked once per docker binary for the plugin's life, and only for a host-network container; a failed query is unreachable and not remembered |
+| `oci` (the container runner) | the helper socket: unreachable (neither the socket nor heph's binary is in the container). A loopback listener: direct only when `run_args` give the container the host's network (`--network=host`, `--net host`, …) *and* the daemon runs on this host — `docker info`'s `Name` is this host's name and its `SecurityOptions` have no `name=rootless`; otherwise unreachable, saying which. The daemon is asked once per docker binary for the plugin's life, and only for a host-network container; a failed query is unreachable and not remembered. The query stops with the run, and a daemon that has not answered within 10s is unreachable (`daemon did not answer within 10s`), its client killed |
 | a runner that does not answer (the trait's default, a cdylib built before 0.26.0) | unreachable |
 
 The default is unreachable because a run refused for want of a route says

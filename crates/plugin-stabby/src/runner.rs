@@ -72,7 +72,9 @@ impl ExecRunner for PluginRunner {
 
     /// Asked across the seam on every call: the answer is per run, from
     /// where the plugin's runner puts the target. An answer that cannot be
-    /// read is no route.
+    /// read is no route. The run's cancel stops the question as it stops
+    /// [`prepare`](Self::prepare): by dropping the plugin's future, and the
+    /// answer is then no route, which the engine reads as the stop.
     async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
         let req = RouteRequest {
             addr: ctx.addr.to_string(),
@@ -80,10 +82,20 @@ impl ExecRunner for PluginRunner {
             config_json: ctx.config.to_string(),
             endpoint: endpoint.clone(),
         };
-        let reply = self
+        let asked = self
             .runner
-            .route_to_client(SVec::from(req.encode().as_slice()))
-            .await;
+            .route_to_client(SVec::from(req.encode().as_slice()));
+        let reply =
+            match futures::future::select(std::pin::pin!(asked), ctx.ctoken.cancelled()).await {
+                futures::future::Either::Left((reply, _)) => reply,
+                futures::future::Either::Right(((), _)) => {
+                    return ClientRoute::unreachable(format!(
+                        "the run was cancelled while the exec runner `{}` was asked how its \
+                         target reaches this host",
+                        self.name
+                    ));
+                }
+            };
         decode_route(&reply).unwrap_or_else(|e| {
             ClientRoute::unreachable(format!(
                 "the exec runner `{}` answered in a form heph cannot read ({e:#})",
@@ -437,7 +449,47 @@ mod tests {
         extern "C" fn pins_presented_files(&self) -> bool {
             false
         }
+        extern "C" fn route_to_client<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let held = OnDrop(self.0.clone());
+            dynify(stabby::boxed::Box::new(async move {
+                let _held = held;
+                futures::future::pending::<SVec<u8>>().await
+            }))
+        }
         extern "C" fn shutdown(&self) {}
+    }
+
+    /// The run's cancel stops the route question as it stops `prepare`: the
+    /// plugin's future is dropped (a `docker info` whose daemon hangs is
+    /// killed with it) and the answer is no route, which the engine reads as
+    /// the stop because its token is cancelled.
+    #[test]
+    fn a_cancelled_run_drops_the_plugin_runners_route_question() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = PluginRunner::new(
+            "r".into(),
+            dynify(stabby::boxed::Box::new(Hangs(dropped.clone()))),
+        );
+        let config = serde_json::Value::Null;
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx {
+            addr: "//tools:runner",
+            fingerprint: "f",
+            config: &config,
+            ctoken: &ctoken,
+            tty: false,
+        };
+        let endpoint = ClientEndpoint::Loopback("127.0.0.1:4242".parse().expect("addr"));
+        let mut asked = std::pin::pin!(runner.route_to_client(&ctx, &endpoint));
+        assert!(
+            futures::executor::block_on(futures::future::poll_immediate(asked.as_mut())).is_none()
+        );
+        ctoken.cancel();
+        match futures::executor::block_on(asked) {
+            ClientRoute::Unreachable { reason } => assert!(reason.contains("`r`"), "{reason}"),
+            other => panic!("a cancelled question is no route: {other:?}"),
+        }
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// The run's cancel reaches a plugin runner as the drop of its future —

@@ -43,7 +43,7 @@
 //! would leave targets resolving paths that do not exist. That constraint is
 //! unchanged from the `session` form and is why the mounts are not configurable.
 
-use super::docker_cli::docker_output;
+use super::docker_cli::{DeadlineExceeded, docker_output, docker_output_within, human};
 use anyhow::Context as _;
 use futures::future::Either;
 use hcore::hasync::Cancellable;
@@ -160,6 +160,9 @@ pub struct OciRunner {
     /// [`ExecRunner::route_to_client`]: asked once per binary per process,
     /// and only once it answered (a failure is asked again next time).
     daemons: Mutex<HashMap<String, Daemon>>,
+    /// How long `docker info` has to answer: [`DOCKER_INFO_DEADLINE`], and
+    /// shorter in tests.
+    info_deadline: std::time::Duration,
 }
 
 /// What a daemon says of itself in `docker info`, for whether a container
@@ -225,9 +228,26 @@ fn run_args_share_host_network(run_args: &[String]) -> bool {
     host
 }
 
+/// How long `docker info` has to answer before its daemon is taken not to.
+/// It is a local query, answered at once by a live daemon; one that has not
+/// answered in this long is hung (a stuck Docker Desktop VM, a
+/// `DOCKER_HOST=ssh://` to a host that went away).
+const DOCKER_INFO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why the daemon could not say where it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonError {
+    /// `docker info` had not answered when its deadline passed.
+    Silent(std::time::Duration),
+    /// The run was cancelled while `docker info` was asked.
+    Cancelled,
+    /// `docker info` failed, or answered something unreadable.
+    Failed(String),
+}
+
 /// How a target in a container started with `run_args` reaches `endpoint`
 /// on this host, named `this_host`; `daemon` asks the daemon about itself,
-/// and is called only when the answer turns on it (a loopback listener, a
+/// and is awaited only when the answer turns on it (a loopback listener, a
 /// host-network container).
 ///
 /// - The helper socket: never. Neither the socket nor heph's binary is
@@ -235,12 +255,13 @@ fn run_args_share_host_network(run_args: &[String]) -> bool {
 /// - A loopback listener: only when the container has the host's network
 ///   and the daemon runs on this host, rootful. A daemon in a VM gives a
 ///   host-network container the VM's loopback; a rootless one, its own
-///   namespace's. A daemon that cannot be asked is taken not to.
-fn route_for(
+///   namespace's. A daemon that cannot be asked, or does not answer in
+///   time, is taken not to.
+async fn route_for(
     endpoint: &ClientEndpoint,
     run_args: &[String],
     this_host: &str,
-    daemon: impl FnOnce() -> Result<Daemon, String>,
+    daemon: impl std::future::Future<Output = Result<Daemon, DaemonError>>,
 ) -> ClientRoute {
     match endpoint {
         ClientEndpoint::Loopback(_) => {}
@@ -262,8 +283,17 @@ fn route_for(
              `run_args` do not give it `--network=host`)",
         );
     }
-    match daemon() {
-        Err(e) => ClientRoute::unreachable(format!(
+    match daemon.await {
+        Err(DaemonError::Silent(after)) => ClientRoute::unreachable(format!(
+            "the container has the host network, but its daemon did not answer within {} \
+             (`docker info`), so where it runs is unknown",
+            human(after)
+        )),
+        // The engine reads a cancelled run's answer as the stop, not as this.
+        Err(DaemonError::Cancelled) => ClientRoute::unreachable(
+            "the run was cancelled while its daemon was asked where it runs",
+        ),
+        Err(DaemonError::Failed(e)) => ClientRoute::unreachable(format!(
             "the container has the host network, but its daemon could not say where it runs: {e}"
         )),
         Ok(d) if d.name != this_host => ClientRoute::unreachable(format!(
@@ -292,6 +322,16 @@ impl OciRunner {
             live: Mutex::new(HashMap::new()),
             starting: tokio::sync::Mutex::new(()),
             daemons: Mutex::new(HashMap::new()),
+            info_deadline: DOCKER_INFO_DEADLINE,
+        }
+    }
+
+    /// A runner whose `docker info` has `deadline` to answer.
+    #[cfg(test)]
+    fn with_info_deadline(deadline: std::time::Duration) -> Self {
+        Self {
+            info_deadline: deadline,
+            ..Self::new()
         }
     }
 
@@ -305,23 +345,43 @@ impl OciRunner {
 
     /// What the daemon `docker` reaches says of itself (`docker info`),
     /// cached per binary once it answered.
-    fn daemon(&self, docker: &str) -> Result<Daemon, String> {
+    ///
+    /// Off the runtime's workers and stopped by `ctoken` (see
+    /// [`docker_output`]), and given [`Self::info_deadline`] to answer: a hung
+    /// daemon is no answer, not a hung run.
+    async fn daemon(
+        &self,
+        docker: &str,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> Result<Daemon, DaemonError> {
         if let Ok(known) = self.daemons.lock()
             && let Some(d) = known.get(docker)
         {
             return Ok(d.clone());
         }
-        let out = std::process::Command::new(docker)
-            .args(["info", "--format", "{{json .}}"])
-            .output()
-            .map_err(|e| format!("run `{docker} info`: {e}"))?;
+        let out = docker_output_within(
+            docker,
+            ["info", "--format", "{{json .}}"],
+            ctoken,
+            Some(self.info_deadline),
+        )
+        .await
+        .map_err(|e| {
+            if let Some(DeadlineExceeded(after)) = e.downcast_ref::<DeadlineExceeded>() {
+                DaemonError::Silent(*after)
+            } else if hplugin::error::is_cancelled(&e) {
+                DaemonError::Cancelled
+            } else {
+                DaemonError::Failed(format!("run `{docker} info`: {e:#}"))
+            }
+        })?;
         if !out.status.success() {
-            return Err(format!(
+            return Err(DaemonError::Failed(format!(
                 "`{docker} info` failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            )));
         }
-        let d = parse_daemon_info(&out.stdout)?;
+        let d = parse_daemon_info(&out.stdout).map_err(DaemonError::Failed)?;
         if let Ok(mut known) = self.daemons.lock() {
             known.insert(docker.to_string(), d.clone());
         }
@@ -617,7 +677,8 @@ impl ExecRunner for OciRunner {
     /// Colima), whose host network is the VM's. Never the helper socket:
     /// neither it nor heph's binary is mounted into the container. The
     /// daemon is asked only for a host-network config, once per `docker`
-    /// binary (see [`route_for`]).
+    /// binary, under the run's cancellation and a deadline (see
+    /// [`route_for`], [`DOCKER_INFO_DEADLINE`]).
     async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
         let cfg = match OciConfig::deserialize(ctx.config) {
             Ok(cfg) => cfg,
@@ -628,9 +689,13 @@ impl ExecRunner for OciRunner {
             }
         };
         let this_host = this_host_name();
-        route_for(endpoint, &cfg.run_args, &this_host, || {
-            self.daemon(&cfg.docker)
-        })
+        route_for(
+            endpoint,
+            &cfg.run_args,
+            &this_host,
+            self.daemon(&cfg.docker, ctx.ctoken),
+        )
+        .await
     }
 
     async fn prepare(
@@ -785,19 +850,25 @@ mod tests {
             }
             other => panic!("unreachable, saying {says:?}: {other:?}"),
         };
-        let never = || -> Result<Daemon, String> { panic!("the daemon is not asked") };
+        let never = || -> Result<Daemon, DaemonError> { panic!("the daemon is not asked") };
+        fn route(
+            endpoint: &ClientEndpoint,
+            run_args: &[String],
+            daemon: impl FnOnce() -> Result<Daemon, DaemonError>,
+        ) -> ClientRoute {
+            futures::executor::block_on(route_for(
+                endpoint,
+                run_args,
+                "box",
+                async move { daemon() },
+            ))
+        }
 
-        assert_eq!(
-            route_for(&listener, &host, "box", here),
-            ClientRoute::Direct
-        );
+        assert_eq!(route(&listener, &host, here), ClientRoute::Direct);
+        unreachable(route(&listener, &bridge, never), "a network of its own");
+        unreachable(route(&socket, &host, never), "helper socket");
         unreachable(
-            route_for(&listener, &bridge, "box", never),
-            "a network of its own",
-        );
-        unreachable(route_for(&socket, &host, "box", never), "helper socket");
-        unreachable(
-            route_for(&listener, &host, "box", || {
+            route(&listener, &host, || {
                 Ok(Daemon {
                     name: "docker-desktop".into(),
                     rootless: false,
@@ -806,7 +877,7 @@ mod tests {
             "runs on `docker-desktop`",
         );
         unreachable(
-            route_for(&listener, &host, "box", || {
+            route(&listener, &host, || {
                 Ok(Daemon {
                     name: "box".into(),
                     rootless: true,
@@ -815,8 +886,16 @@ mod tests {
             "rootless",
         );
         unreachable(
-            route_for(&listener, &host, "box", || Err("no daemon".into())),
+            route(&listener, &host, || {
+                Err(DaemonError::Failed("no daemon".into()))
+            }),
             "no daemon",
+        );
+        unreachable(
+            route(&listener, &host, || {
+                Err(DaemonError::Silent(std::time::Duration::from_secs(10)))
+            }),
+            "daemon did not answer within 10s",
         );
     }
 
@@ -1174,6 +1253,84 @@ mod tests {
                 .is_err_and(tokio::task::JoinError::is_cancelled),
             "{joined:?}"
         );
+        gone(&pid).await;
+    }
+
+    /// `route_to_client` on a task of its own, for a loopback listener and a
+    /// host-network container, so the daemon is asked.
+    fn spawn_route(
+        runner: &std::sync::Arc<OciRunner>,
+        docker: &FakeDocker,
+        ctoken: &std::sync::Arc<hcore::hasync::StdCancellationToken>,
+    ) -> tokio::task::JoinHandle<ClientRoute> {
+        let mut config = docker.config();
+        config["run_args"] = serde_json::json!(["--network=host"]);
+        let (runner, ctoken) = (runner.clone(), ctoken.clone());
+        tokio::spawn(async move {
+            let ctx = RunnerCtx {
+                addr: "//tools:oci",
+                fingerprint: "f",
+                config: &config,
+                ctoken: ctoken.as_ref(),
+                tty: false,
+            };
+            let endpoint =
+                ClientEndpoint::Loopback(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+            runner.route_to_client(&ctx, &endpoint).await
+        })
+    }
+
+    /// A daemon that never answers `docker info` is no route once the
+    /// deadline passes, saying so, and its client is killed: the run is
+    /// refused, not hung.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_daemon_is_no_route_once_the_deadline_passes() {
+        let docker = FakeDocker::new("info");
+        let runner = std::sync::Arc::new(OciRunner::with_info_deadline(
+            std::time::Duration::from_millis(300),
+        ));
+        let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
+        let asked = spawn_route(&runner, &docker, &ctoken);
+
+        let pid = docker.pid().await;
+        let route = tokio::time::timeout(std::time::Duration::from_secs(10), asked)
+            .await
+            .expect("the deadline did not stop `docker info`")
+            .expect("route_to_client panicked");
+        match route {
+            ClientRoute::Unreachable { reason } => assert!(
+                reason.contains("daemon did not answer within 300ms"),
+                "{reason}"
+            ),
+            other => panic!("a silent daemon is no route: {other:?}"),
+        }
+        gone(&pid).await;
+        // No answer is not remembered: the next run asks again.
+        assert!(runner.daemons.lock().expect("lock").is_empty());
+    }
+
+    /// The run's cancel stops a hung `docker info` at once, long before its
+    /// deadline, and kills the client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_stops_the_daemon_question() {
+        let docker = FakeDocker::new("info");
+        let runner = std::sync::Arc::new(OciRunner::new());
+        let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
+        let asked = spawn_route(&runner, &docker, &ctoken);
+
+        let pid = docker.pid().await;
+        ctoken.cancel();
+        // Well inside the 10s deadline: only the cancel can have ended it.
+        let route = tokio::time::timeout(std::time::Duration::from_secs(5), asked)
+            .await
+            .expect("route_to_client ignored the cancellation")
+            .expect("route_to_client panicked");
+        match route {
+            ClientRoute::Unreachable { reason } => {
+                assert!(reason.contains("cancelled"), "{reason}")
+            }
+            other => panic!("a cancelled question is no route: {other:?}"),
+        }
         gone(&pid).await;
     }
 }
