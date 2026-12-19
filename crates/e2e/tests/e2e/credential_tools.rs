@@ -528,9 +528,9 @@ async fn stored_material_builds_no_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The store lookup before the lock keys a credential as its acquire does,
-/// with the keys of its source's own credentials folded in: stored
-/// material of a source that names a credential still builds no tool.
+/// Phase B's store lookup keys a credential as its acquire does, with the
+/// keys of its source's own credentials folded in: stored material of a
+/// source that names a credential still builds no tool.
 #[tokio::test]
 async fn stored_material_under_a_nested_credential_builds_no_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -567,7 +567,7 @@ target(name = "t", driver = "auth.credential", ttl = "1h",
 
 /// D29: a helper is the presentation that refreshes mid-run, so stored
 /// material presented through one still has its tools built and its
-/// sandbox kept before the lock, and a lapse then refreshes there.
+/// sandbox kept, in the walk's phase B, and a lapse then refreshes there.
 #[tokio::test]
 async fn stored_material_presented_by_a_helper_prepares_the_kept_sandbox() -> anyhow::Result<()> {
     let ws = Workspace::new();
