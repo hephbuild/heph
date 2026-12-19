@@ -1655,3 +1655,174 @@ async fn a_refresh_joins_under_the_pre_digest_key() {
     assert_eq!(h.runs(), 2, "one command for the fetch and the refresh");
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
+
+/// Board r5 F4a: the code-quality findings' tests.
+mod r5_f4a {
+    use super::*;
+    use crate::engine::credential_flight::{FLIGHT_ANSWERS, NestedNotMaterial};
+    use crate::engine::live_credential::{LiveCredential, LiveRun};
+
+    /// A credential command that asks its helper for `nested`, lapsed, as
+    /// the helper socket does for a real command: a hold in the slot its
+    /// own flight handed it (`LiveRun::nested`), the ask recorded on that
+    /// flight. It exits 1 when the answer is not material, else answers.
+    struct AsksThrough {
+        engine: std::sync::Weak<Engine>,
+        nested: NestedDecl,
+        runs: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialSource for AsksThrough {
+        fn name(&self) -> &str {
+            "exec"
+        }
+        fn yields(
+            &self,
+            _config: &serde_json::Value,
+            _kinds: &[hplugin::credential::source::MaterialKindDecl],
+        ) -> anyhow::Result<Yield> {
+            Ok(Yield::Deferred)
+        }
+        async fn probe(
+            &self,
+            _ctx: &dyn SourceContext,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<ProbeOutcome> {
+            Ok(ProbeOutcome::Applies)
+        }
+        async fn acquire(
+            &self,
+            _ctx: &dyn SourceContext,
+            _config: &serde_json::Value,
+        ) -> anyhow::Result<SourceAcquired> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let engine = self.engine.upgrade().context("the engine is gone")?;
+            let kept = self
+                .nested
+                .kept
+                .as_ref()
+                .context("the nested kept resolution")?;
+            let live = LiveCredential::new(
+                &engine,
+                &self.nested.addr,
+                &self.nested.def,
+                lapsed(kept),
+                &self.nested.under,
+                crate::engine::credential_refresh::Clock::new(engine.wall_clock.clone()),
+                LiveRun::nested(),
+            );
+            let ask = FLIGHT_ANSWERS.with(|a| a.begin(self.nested.addr.clone()));
+            let material = live.current().await;
+            ask.answer(&material);
+            if material.is_err() {
+                anyhow::bail!("the command exited 1");
+            }
+            Ok(SourceAcquired::Material(fake_material()))
+        }
+    }
+
+    /// cq 1 (MAJOR), depth 2: C's command asks for N, whose command asks
+    /// for M while another holder has M's lock. M's refresh answers busy at
+    /// `W`, so N's flight ends `NestedNotMaterial { M, Busy }`; that error
+    /// reaches C's ask typed through N's hold (`LiveCredential::current`),
+    /// so C's refresh-started flight ends `NestedNotMaterial { N, Cannot }`
+    /// and is not remembered. Once M's lock is free, C's next refresh runs
+    /// its command again and gets material.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_depth_2_nested_answer_that_is_not_material_is_not_remembered() {
+        let h = Harness::new(Then::Material, &[]);
+        h.open();
+        h.engine
+            .set_lapse_lock_wait_for_test(std::time::Duration::from_millis(500));
+        let m = NestedDecl {
+            addr: crate::engine::cache_test_support::addr("m"),
+            ..h.nested("m", Some(h.resolution("m", h.component())))
+        };
+        let n_src = Arc::new(AsksThrough {
+            engine: Arc::downgrade(&h.engine),
+            nested: m,
+            runs: AtomicUsize::new(0),
+        });
+        let n_res = h.resolution(
+            "n",
+            SourceRun::Component {
+                kind: Arc::clone(&n_src) as _,
+                config: serde_json::Value::Null,
+            },
+        );
+        let n = NestedDecl {
+            addr: crate::engine::cache_test_support::addr("n"),
+            ..h.nested("n", Some(n_res))
+        };
+        let n_addr = n.addr.clone();
+        let c_src = Arc::new(AsksThrough {
+            engine: Arc::downgrade(&h.engine),
+            nested: n,
+            runs: AtomicUsize::new(0),
+        });
+        let parent_addr = crate::engine::cache_test_support::addr("parent");
+        let parent_cell = h.engine.credential_cache.cell(
+            &parent_addr.format(),
+            Chain::for_consumer(&h.consumer).keys(),
+        );
+        let parent = h.resolution(
+            "p",
+            SourceRun::Component {
+                kind: Arc::clone(&c_src) as _,
+                config: serde_json::Value::Null,
+            },
+        );
+        // Another holder of M's lock: a sign-in in another terminal.
+        let held = h
+            .engine
+            .credential_lock
+            .write("m")
+            .await
+            .expect("the test takes M's lock");
+        let token = hcore::hasync::StdCancellationToken::new();
+        let refresh = || {
+            h.engine.refresh_from(
+                &parent_addr,
+                &parent_cell,
+                &parent,
+                &token,
+                RefreshScrub::LogsOnly,
+                PermitClass::Exempt,
+                WaitBound::None,
+                StoreHit::Usable,
+            )
+        };
+        let err = tokio::time::timeout(NO_WAIT, refresh())
+            .await
+            .expect("C's refresh ends")
+            .expect_err("C's command exits 1");
+        let unmet = hcore::hmemoizer::find::<NestedNotMaterial>(&err)
+            .unwrap_or_else(|| panic!("a NestedNotMaterial, got: {err:#}"));
+        assert_eq!(unmet.credential, n_addr, "{err:#}");
+        assert!(
+            !remembered_failure(&err, &parent_addr),
+            "not remembered: {err:#}"
+        );
+        assert_eq!(h.runs(), 0, "M's command never ran under the held lock");
+
+        drop(held);
+        let got = tokio::time::timeout(NO_WAIT, refresh())
+            .await
+            .expect("the refresh ends")
+            .expect("C's command runs again and answers");
+        assert_eq!(got.key, "p");
+        assert_eq!(
+            c_src.runs.load(Ordering::SeqCst),
+            2,
+            "C's command ran again"
+        );
+        tokio::time::timeout(NO_WAIT, async {
+            while h.engine.credential_flights_for_test() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every flight ends");
+    }
+}

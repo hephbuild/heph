@@ -1074,7 +1074,9 @@ fn record(
             };
             data.outcome = RefreshOutcome::StillCurrent;
         }
-        Outcome::Failed { reason, message } => {
+        Outcome::Failed {
+            reason, message, ..
+        } => {
             t.memory = match reason {
                 // Never remembered (D30); the new material was held, and
                 // only a presenter failed: retried at its own point.
