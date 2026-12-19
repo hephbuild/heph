@@ -23,6 +23,11 @@ agents, what they are told, and where their answers go.
   - Never local `master`: in a worktree it is checked out elsewhere and cannot be updated, so it
     can be any number of commits stale (83, once — every reviewer first read a 21k-character
     diffstat of unrelated commits).
+  - **A stack (`review stack`) is consulted per layer and judged as one change merged at
+    once** (`gh stack merge`), as its review brief is. Every layer's brief adds a `Stack:` line
+    naming the top's head SHA and saying: "A finding on this layer that a higher layer resolves
+    (`git diff <this head>..<top head>`) is not raised, as a finding or a surface item." Drop the
+    line only for a stack whose layers will merge one at a time.
 
 Design-stage checks, each a finding if missing (CLAUDE.md, "Phases and hand-offs"):
 
@@ -73,6 +78,8 @@ One brief, shared by every agent at this stage, pasted into each prompt. An agen
 ```
 Stage: design | review
 Subject: <spec URL or path> | Base: <sha> Head: <sha> (<N> files, +A/-B)
+Stack: <top head sha>. A finding on this layer that a higher layer resolves is not raised.
+  (A layer of a stack only; see section 1.)
 The diff: <pack>/code.diff (<N> lines), cut once for every agent. <pack>/index.txt gives each
   file's first line in it: Read the slice you need, do not re-run `git diff`.
   <pack>/rest.diff holds tests, docs and lockfiles; <pack>/map.md, when present, says what each
@@ -89,7 +96,35 @@ Prior verdicts: <from the spec's board section, for round 2+>
 Your lane: <per agent — what it owns, and what belongs to another agent at this stage>
 Your question: <per agent — the specific thing this agent should judge>
 Answer with: verdict, then findings ranked by severity, each with file:line. At most ~600 words.
+  At review, then a `surface` block (below).
 ```
+
+### The surface block (review only)
+
+A review brief (`/review-brief`) shows the user the changes that need their judgment. At review,
+each agent's answer ends with a `surface` block: what the user should see that is **not** a
+defect. A defect stays a finding. Add this to every review brief:
+
+```
+Then a JSON code block headed `surface`: {"items": [...], "vouched": [...]}.
+  items: what the user should see before merging that is not a defect: a judgment call, an
+    open or overruled finding, a decision the code makes. Each {"claim": one sentence on what the
+    code does, "reason": one of cache-key, stored-format, concurrency, engine-flow, compatibility,
+    security, hermeticity, unsafe-seam, platform, decision, low-confidence, weakened-test,
+    "question": answerable with yes, no or a choice, "tier": scrutinize | glance | ai-cleared
+    (your call; the brief cannot put it lower), "status": fixed | overruled | open when it was a
+    finding, "ranges": [{"path", "start", "end"}] on the head side ("side": "old" for removed
+    lines)}. Every item has a range: a point with no code to show is not an item.
+    A test-coverage gap or a weakened test (deleted, newly ignored, fewer assertions, a spec
+    test missing) is reason weakened-test, on the code it is about. The brief decides it (the
+    test covers it, a test must be added, or none is needed) and shows the user the verdict, not
+    a question; your tier is not a floor for it.
+  vouched: [{"path", "start", "end"}] you read and are willing to vouch for.
+  Empty lists are a valid answer.
+```
+
+Only the final round on the SHA that is pushed counts: an item from an earlier round is about code
+later fixes changed.
 
 ### The pack (review only)
 
@@ -186,3 +221,14 @@ Append to the spec's `## Board` section (create it if missing), one line per age
 
 A BLOCKER, NOT HERMETIC or BREAKING is fixed or overruled with a stated reason before commit; a
 RETHINK or DON'T BUILD goes to the user. Report the verdicts to the user as a table.
+
+At review, once the round on the pushed SHA is final, write the agents' `surface` blocks to
+`~/.cache/heph-briefs/surface/pr-<PR>-<git rev-parse --short=9 <head>>.json`, the file
+`/review-brief` reads. It is `heph-review-brief-surface/1` (fields in
+`.claude/skills/review-brief/FORMAT.md`): every agent's items in one `items` list, each with
+`"id": "<agent>-<PR>-<n>"` (unique in the file: `brief surface` refuses an id used twice, and
+qualifies each with the head, so numbering from 1 each round is fine), `"agent"`, `"layer": <PR>`
+added; and each agent's vouched ranges as
+`{"agent": "<agent>", "layer": <PR>, "ranges": [...]}` in `vouched`. Write it with Write, not a
+script. A later round on a new head writes a new file; the brief ignores files whose head is not
+the pinned one.
