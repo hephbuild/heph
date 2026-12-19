@@ -249,7 +249,9 @@ skipped in silence.
   host's check (expansion still refuses the `|group`), and an older host
   fails to parse a `|group` from a newer cdylib, a refusal as well. The same
   patch adds `Input.dep_name` (8, `string`): the name a transparent group
-  gave a dep, absent when unnamed. Skew either way is safe: an older cdylib
+  gave a dep, absent when unnamed, and `TargetDef.dep_names` (15, `repeated
+  string`): the names the def declares, one with no deps included. Skew
+  either way is safe: an older cdylib
   sends no name, which reads as unnamed, the only meaning it had; a newer
   cdylib on an older host has its names dropped, so `:G|x` stages the whole
   group as before (over-staging, never a wrong build).
