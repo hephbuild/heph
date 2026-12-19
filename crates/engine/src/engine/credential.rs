@@ -520,6 +520,9 @@ pub struct AuthRequiredError {
     pub addr: Addr,
     pub source: String,
     pub login: Vec<Vec<String>>,
+    /// I-W6's marker, as on [`AcquireFailed::remember`]: `addr`'s own source
+    /// answered that it needs a sign-in, in a flight a refresh started.
+    pub remember: bool,
 }
 
 impl std::fmt::Display for AuthRequiredError {
@@ -652,6 +655,12 @@ pub struct AcquireFailed {
     /// The source declares a `login` and its command ran and failed: what
     /// a lapsed sign-in looks like from here.
     pub sign_in: bool,
+    /// I-W6's marker: this is `addr`'s own source failing, in a command
+    /// flight a refresh started, not stopped by its own token unless heph's
+    /// bound on the source stopped it. Only then does the D37 memory (the
+    /// helper socket's, the remote cache client's) keep the failure. Set by
+    /// the flight, typed; see [`remembered_failure`].
+    pub remember: bool,
 }
 
 impl std::fmt::Display for AcquireFailed {
@@ -1647,6 +1656,7 @@ impl Engine {
                     addr: addr.clone(),
                     source: first.label.clone(),
                     login,
+                    remember: false,
                 }
                 .context(NoApplicableSourceError {
                     addr: addr.clone(),
@@ -1743,6 +1753,7 @@ impl Engine {
                     addr: addr.clone(),
                     source: source.label(),
                     sign_in: false,
+                    remember: false,
                 })
             })
     }
@@ -4610,7 +4621,22 @@ impl CommandFlight {
             }
             None => e,
         });
-        let material = match got.map_err(|e| acquire_failed(e, addr, source))? {
+        // I-W6: what the D37 memory may keep is decided here, typed, where
+        // the flight still knows who started it and why it ended: only the
+        // source's own failure, in a flight a refresh started, and not a
+        // stop of the flight's own token (a waiter's cancel), unless that
+        // stop was heph's bound on the source (D-W13).
+        let own = self.origin == Origin::Refresh
+            && (!self.seed.token.is_cancelled() || self.seed.token.timed_out());
+        let material = match got.map_err(|e| {
+            let remember = own
+                && hcore::hmemoizer::find::<crate::engine::credential_flight::NestedNotMaterial>(
+                    &e,
+                )
+                .is_none()
+                && hcore::hmemoizer::find::<RunnerNotResolved>(&e).is_none();
+            source_failed(e, addr, source, remember)
+        })? {
             SourceAcquired::Material(m) => m,
             // Typed, never text: the same refusal a stale session gets, so
             // `heph auth login` is what the error offers.
@@ -4619,6 +4645,7 @@ impl CommandFlight {
                     addr: addr.clone(),
                     source: source.label(),
                     login: argv,
+                    remember: own,
                 }
                 .into());
             }
@@ -4932,6 +4959,17 @@ fn stored(
 /// A source run's failure, naming the credential and its source, unless it
 /// is a loop, whose path names each hop already.
 fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow::Error {
+    source_failed(e, addr, source, false)
+}
+
+/// [`acquire_failed`], with I-W6's marker: `remember` when the command
+/// flight classified the failure as its source's own, in a refresh.
+fn source_failed(
+    e: anyhow::Error,
+    addr: &Addr,
+    source: &SourceDecl,
+    remember: bool,
+) -> anyhow::Error {
     if hcore::hmemoizer::find::<CredentialLoop>(&e).is_some() {
         return e;
     }
@@ -4941,7 +4979,21 @@ fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow:
         addr: addr.clone(),
         source: source.label(),
         sign_in,
+        remember,
     })
+}
+
+/// Whether the D37 memory keeps `e` for `credential` (I-W6): only when the
+/// command flight marked it as `credential`'s own source failing in a
+/// flight a refresh started. Found typed through the memo wrapper, as
+/// [`hcore::hmemoizer::find`] walks it; the outermost marker is the
+/// credential's own, so a nested credential's failure is not the outer
+/// one's. A cancel, a `Busy`, a first fetch, `InputsLapsed`,
+/// `NestedNotMaterial` and `RunnerNotResolved` carry no marker.
+pub(crate) fn remembered_failure(e: &anyhow::Error, credential: &Addr) -> bool {
+    hcore::hmemoizer::find::<AcquireFailed>(e).is_some_and(|f| f.remember && f.addr == *credential)
+        || hcore::hmemoizer::find::<AuthRequiredError>(e)
+            .is_some_and(|f| f.remember && f.addr == *credential)
 }
 
 /// A flight task's handle, as the future every waiter of flight `id` on

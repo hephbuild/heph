@@ -516,7 +516,21 @@ impl CacheCredentialCell {
             Ok(Rerun::Busy) => Err(self.skip(CacheSkipReason::CredentialBusy)),
             // Its own request is never cancelled; a cancellation from below
             // is not a failure to remember (D30).
-            Err(e) if hplugin::error::is_cancelled(&e) => {
+            // Remembered only when the flight marked it as the source's own
+            // failure in a refresh (I-W6). Anything else (a first fetch it
+            // joined that failed, a nested credential that had no material,
+            // a flight that panicked) does not say the source fails: this
+            // one operation skips, and the next one refreshes again.
+            Err(e)
+                if hplugin::error::is_cancelled(&e)
+                    || !crate::engine::credential::remembered_failure(&e, &self.credential) =>
+            {
+                tracing::debug!(
+                    credential = %self.credential,
+                    error = %hcore::hmemoizer::chain_message(&e),
+                    "cache credential refresh failed with nothing to remember; skipping one \
+                     operation"
+                );
                 Err(self.skip(CacheSkipReason::CredentialBusy))
             }
             Err(e) => {
