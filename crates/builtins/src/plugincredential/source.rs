@@ -353,6 +353,15 @@ impl SourceDecl {
         }
     }
 
+    /// How long its command may run before it fails as timed out, for a
+    /// source that runs one: its own `timeout`, or [`EXEC_DEFAULT_TIMEOUT`].
+    pub fn command_timeout(&self) -> Option<std::time::Duration> {
+        match &self.kind {
+            SourceKind::Exec { timeout, .. } => Some(*timeout),
+            _ => None,
+        }
+    }
+
     /// The sign-in argvs `heph auth login` runs for it.
     pub fn login(&self) -> &[Vec<String>] {
         match &self.kind {
