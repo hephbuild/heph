@@ -6271,15 +6271,16 @@ impl CommandFlight {
             self.publish(&a);
             return Ok(a);
         }
-        // I-W6, R-I7: a refresh that found no flight may have missed one
+        // I-W6, R-I7, D37: a waiter that found no flight may have missed one
         // that just failed (its waiters had not read the memory yet when it
-        // left the map, which it did only after recording its failure):
-        // the remembered failure is the answer, no source runs again.
-        if self.origin == Origin::Refresh
-            && let Some(e) = self
-                .cell
-                .remembered_source_failure_under(addr, key.to_owned(), self.fe.store())
-                .await
+        // left the map, which it did only after recording its failure), or
+        // passed A before that failure was recorded: the remembered failure
+        // is the answer, no source runs again. A first fetch's flight too:
+        // a first fetch takes the memory, at A and here alike.
+        if let Some(e) = self
+            .cell
+            .remembered_source_failure_under(addr, key.to_owned(), self.fe.store())
+            .await
         {
             return Err(e);
         }
