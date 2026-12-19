@@ -113,6 +113,15 @@ func buildOracle(t *testing.T) string {
 	return golangciBin
 }
 
+// cleanupOracle removes buildOracle's directory when the test binary ends
+// (TestMain): a t.TempDir would go with the first test that built it, and
+// the 60 MB binary used to outlive every run.
+func cleanupOracle() {
+	if golangciBin != "" {
+		_ = os.RemoveAll(filepath.Dir(golangciBin))
+	}
+}
+
 // realTempDir is a fresh directory with symlinks resolved (macOS /var), so the
 // two sides spell paths alike.
 func realTempDir(t *testing.T) string {
