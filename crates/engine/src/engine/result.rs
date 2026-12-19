@@ -17512,6 +17512,84 @@ mod tests {
         Ok(())
     }
 
+    /// D6: the fixpoint compares each input's keyed record, as the key does.
+    ///
+    /// `//pkg:fmt` (in_place, over `@heph/fs` input `in.txt`) depends on
+    /// `//pkg:dep|x`, a cache-off dep whose groups `x` and `y` copy two files
+    /// from outside the workspace, so the fixpoint's fresh request re-runs it
+    /// and sees an edit landing after the write-back. An edit to the
+    /// unselected `y` moves no key, so the fixpoint still describes the run:
+    /// it is stored, and run 2 hits it, its `@heph/fs` input included (the
+    /// transform changed `in.txt`, so only the fixpoint can be hit). An edit
+    /// to the selected `x` moves the key: the fixpoint is refused and run 2
+    /// executes.
+    ///
+    /// Not covered here: a write-back that edits a member's selection is
+    /// refused. That needs named groups (D13), a later unit.
+    #[tokio::test]
+    async fn fixpoint_uses_keyed_records() -> anyhow::Result<()> {
+        /// Run `//pkg:fmt` twice, editing `edited` (`x` or `y`) after run 1's
+        /// write-back; the number of times run 2 executed `fmt`.
+        async fn run_2_executions(edited: &str) -> anyhow::Result<usize> {
+            let state = tempfile::tempdir()?;
+            let (x, y) = (state.path().join("x"), state.path().join("y"));
+            std::fs::write(&x, b"x1")?;
+            std::fs::write(&y, b"y1")?;
+            let dep = pluginstatictarget::Target {
+                addr: "//pkg:dep".to_string(),
+                driver: "bash".to_string(),
+                run: Some(format!(
+                    "cat '{}' > x.out && cat '{}' > y.out",
+                    x.display(),
+                    y.display()
+                )),
+                out: HashMap::from([
+                    ("x".to_string(), vec!["x.out".to_string()]),
+                    ("y".to_string(), vec!["y.out".to_string()]),
+                ]),
+                cache: Some(hcore::htvalue::Value::Bool(false)),
+                ..Default::default()
+            };
+            let fmt = codegen_run_target_with_deps(
+                "//pkg:fmt",
+                "in_place",
+                &["in.txt"],
+                "printf '%s\\n' \"$(tr a-z A-Z < in.txt)\" > in.txt.tmp && mv in.txt.tmp in.txt",
+                &["//pkg:dep|x"],
+            );
+            let edit = state.path().join(edited);
+            let (engine, root) = engine_with_home_fs_with(vec![dep, fmt], |engine, _| {
+                engine.set_codegen_written_hook(once_after_write_back(move || {
+                    std::fs::write(&edit, b"changed").expect("edit the dep's source");
+                }));
+            })?;
+            let pkg_dir = root.path().join("pkg");
+            std::fs::create_dir_all(&pkg_dir)?;
+            std::fs::write(pkg_dir.join("in.txt"), b"hello")?;
+
+            let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
+            let (first, ev1) = resolve_collecting_events(&engine, &addr).await;
+            first?;
+            assert_eq!(executions(&ev1, "//pkg:fmt"), 1, "{ev1:?}");
+            assert_eq!(std::fs::read(pkg_dir.join("in.txt"))?, b"HELLO\n");
+            let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
+            second?;
+            Ok(executions(&ev2, "//pkg:fmt"))
+        }
+
+        assert_eq!(
+            run_2_executions("y").await?,
+            0,
+            "an unselected group's change moves no key, so the fixpoint holds"
+        );
+        assert_eq!(
+            run_2_executions("x").await?,
+            1,
+            "a selected group's change moves the key, so the fixpoint is refused"
+        );
+        Ok(())
+    }
+
     /// The transform of [`fixpoint_hit`] over every `*.txt` in the package:
     /// uppercase, exactly one trailing newline, idempotent.
     const UPPERCASE_TXT: &str = "for f in *.txt; do \
