@@ -205,6 +205,134 @@ async fn hold_entry(
     )
 }
 
+/// The entry's exclusive lock, or `None` once its `.ready` witness appears
+/// while waiting for it.
+///
+/// A waiter must not wait for the lock alone. The materializer that wins takes
+/// a shared hold right after publishing, and a hold lasts as long as its owner
+/// keeps the links: a run, or a credential's kept fetch sandbox, which is the
+/// engine's whole life. A consumer that checked `.ready` just before it was
+/// written would otherwise wait on that hold until the engine exits.
+///
+/// A waiter in this process wakes when the materializer releases the lock
+/// ([`ReleaseNotifying`]); the poll, capped at [`LOCK_POLL_CAP`], is for a
+/// materializer in another process, which cannot notify.
+async fn lock_unless_ready(
+    lock: &FLock,
+    lock_path: &Path,
+    ready: &Path,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<Option<hlock::hlock::FWriteGuard>> {
+    lock_unless_ready_polling(
+        lock,
+        lock_path,
+        ready,
+        ctoken,
+        std::time::Duration::from_millis(1),
+        LOCK_POLL_CAP,
+    )
+    .await
+}
+
+/// The longest a stage lock waiter sleeps between two looks at the lock and
+/// the `.ready` witness, when nothing in this process wakes it first.
+const LOCK_POLL_CAP: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// [`lock_unless_ready`] polling every `first`, doubling up to `poll_cap`: a
+/// test makes both long to show an in-process waiter wakes on the release,
+/// not the poll.
+async fn lock_unless_ready_polling(
+    lock: &FLock,
+    lock_path: &Path,
+    ready: &Path,
+    ctoken: &(dyn Cancellable + Send + Sync),
+    first: std::time::Duration,
+    poll_cap: std::time::Duration,
+) -> anyhow::Result<Option<hlock::hlock::FWriteGuard>> {
+    let notify = release_notify(lock_path);
+    let mut backoff = first.min(poll_cap);
+    loop {
+        if ctoken.is_cancelled() {
+            return Err(anyhow::Error::new(hplugin::error::CancelledError));
+        }
+        // Registered before the look, so a release between the look and the
+        // wait wakes this round instead of being missed.
+        let released = notify.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        if let Some(guard) = lock.try_lock()? {
+            return Ok(Some(guard));
+        }
+        if ready.exists() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            () = ctoken.cancelled() => {
+                return Err(anyhow::Error::new(hplugin::error::CancelledError));
+            }
+            () = &mut released => {}
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(poll_cap);
+    }
+}
+
+/// The in-process waiters of each stage lock, by lock path. Weak, so an entry
+/// nobody waits on costs a pointer until the next prune.
+static RELEASE_NOTIFIES: std::sync::Mutex<
+    Option<std::collections::HashMap<PathBuf, std::sync::Weak<tokio::sync::Notify>>>,
+> = std::sync::Mutex::new(None);
+
+/// The `Notify` a waiter on `lock_path` registers with; shared by every
+/// waiter on it in this process while one is alive.
+fn release_notify(lock_path: &Path) -> Arc<tokio::sync::Notify> {
+    let mut guard = RELEASE_NOTIFIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(n) = map.get(lock_path).and_then(std::sync::Weak::upgrade) {
+        return n;
+    }
+    // Entries whose waiters are gone are dropped once the map has grown past
+    // a few: the map stays the size of what is contended right now.
+    if map.len() >= 64 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    let n = Arc::new(tokio::sync::Notify::new());
+    map.insert(lock_path.to_path_buf(), Arc::downgrade(&n));
+    n
+}
+
+/// Wake this process's waiters on `lock_path`, if any.
+fn notify_released(lock_path: &Path) {
+    let n = RELEASE_NOTIFIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|m| m.get(lock_path))
+        .and_then(std::sync::Weak::upgrade);
+    if let Some(n) = n {
+        n.notify_waiters();
+    }
+}
+
+/// A stage entry's exclusive guard that, once released, wakes this process's
+/// waiters on it: they find `.ready` (or, after a failure, a free lock) at
+/// once rather than at their next poll.
+struct ReleaseNotifying {
+    guard: Option<hlock::hlock::FWriteGuard>,
+    lock_path: PathBuf,
+}
+
+impl Drop for ReleaseNotifying {
+    fn drop(&mut self) {
+        // Released first: a woken waiter's `try_lock` must find it free.
+        drop(self.guard.take());
+        notify_released(&self.lock_path);
+    }
+}
+
 /// Materialize `content` as the stage entry `<group_dir>/<hashout>` unless its
 /// `.ready` witness already says it is complete.
 async fn ensure_materialized(
@@ -222,10 +350,13 @@ async fn ensure_materialized(
         std::fs::create_dir_all(group_dir)
             .with_context(|| format!("create stage group dir {:?}", group_dir))?;
         let lock = FLock::new(&lock_path);
-        let guard = lock
-            .lock(ctoken)
+        let Some(guard) = lock_unless_ready(&lock, &lock_path, &ready, ctoken)
             .await
-            .with_context(|| format!("acquire stage lock {:?}", lock_path))?;
+            .with_context(|| format!("acquire stage lock {:?}", lock_path))?
+        else {
+            // Published while we waited: go take the shared hold.
+            return Ok(());
+        };
 
         // Materialization reads the artifact's every byte out of the cache and
         // writes the whole tree to disk, and the cache read parks the calling
@@ -253,6 +384,10 @@ async fn ensure_materialized(
         // crashed materialization already takes.
         let (content, entry_owned, ready_owned) =
             (Arc::clone(content), entry.clone(), ready.clone());
+        let guard = ReleaseNotifying {
+            guard: Some(guard),
+            lock_path: lock_path.clone(),
+        };
         crate::stop::run_blocking(ctoken, move |stop| {
             let _guard = guard;
             // Re-check under the lock: another writer may have finished while we
@@ -1259,6 +1394,91 @@ pub(crate) mod tests {
 
     fn ct() -> StdCancellationToken {
         StdCancellationToken::new()
+    }
+
+    /// A consumer that saw no `.ready` and then waits for the entry's lock
+    /// stops waiting once the entry is published, though a holder keeps its
+    /// shared hold: the hold may be a credential's kept sandbox, held until the
+    /// engine exits (D29).
+    #[tokio::test]
+    async fn a_lock_waiter_takes_an_entry_published_and_held_meanwhile() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let stage = tmp.path().join("stage");
+        let c = content("cafe", &[("pkg/tool", "x", true)]);
+        let hold = stage_and_link(
+            &c,
+            &stage,
+            "//pkg:t",
+            &tmp.path().join("a"),
+            None,
+            &[],
+            true,
+            &ct(),
+        )
+        .await
+        .expect("stage")
+        .expect("hold");
+        let group = stage_group_for(&stage, "//pkg:t");
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            lock_unless_ready(
+                &FLock::new(group.join("cafe.lock")),
+                &group.join("cafe.lock"),
+                &group.join("cafe.ready"),
+                &ct(),
+            ),
+        )
+        .await
+        .expect("does not wait on the hold")
+        .expect("lock");
+        assert!(got.is_none(), "published: no exclusive lock to take");
+        drop(hold);
+    }
+
+    /// A waiter in this process wakes when the materializer releases the
+    /// lock, not at its next poll: with the poll an hour long it still takes
+    /// the published entry at once.
+    #[tokio::test]
+    async fn an_in_process_lock_waiter_wakes_on_the_release_not_the_poll() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("e.lock");
+        let ready = tmp.path().join("e.ready");
+        let held = FLock::new(&lock_path)
+            .try_lock()
+            .expect("lock")
+            .expect("free");
+        let materializer = ReleaseNotifying {
+            guard: Some(held),
+            lock_path: lock_path.clone(),
+        };
+        let waiter = tokio::spawn({
+            let (lock_path, ready) = (lock_path.clone(), ready.clone());
+            async move {
+                lock_unless_ready_polling(
+                    &FLock::new(&lock_path),
+                    &lock_path,
+                    &ready,
+                    &ct(),
+                    std::time::Duration::from_secs(3600),
+                    std::time::Duration::from_secs(3600),
+                )
+                .await
+                .map(|g| g.is_some())
+            }
+        });
+        // Let the waiter find the lock held and park on its hour-long poll.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "the lock is held: the waiter waits");
+        drop(materializer);
+        let took_lock = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("the waiter slept through the release")
+            .expect("join")
+            .expect("wait");
+        // Released with no `.ready`, as a failed materialization is: the
+        // waiter takes the lock to try again. (`ensure_materialized`
+        // re-checks `.ready` under it either way.)
+        assert!(took_lock, "the released lock was free to take");
     }
 
     #[tokio::test]
