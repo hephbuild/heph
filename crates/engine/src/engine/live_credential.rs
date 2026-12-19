@@ -45,10 +45,12 @@ use std::time::SystemTime;
 /// client's, and a first fetch that found its key's material lapsed
 /// (D-W20). A join adds no run and takes none, nor does a refresh served
 /// inside a flight that holds one (a credential command's nested
-/// credentials), nor a first fetch with nothing lapsed. The cap is never
-/// exceeded: a flight gives its permit back before it waits on another
-/// process's credential lock (D-W11) and never takes one again, so it holds
-/// fewer, never more.
+/// credentials), nor a first fetch with nothing lapsed. A flight gives its
+/// permit back before it waits on another process's credential lock
+/// (D-W11) and runs its command after that wait without taking one again,
+/// so more than this many commands can run at once then: the cap bounds the
+/// permits held, not the commands of flights that waited on another
+/// process.
 pub const REFRESH_CLI_MAX: usize = 4;
 
 /// The permits of [`REFRESH_CLI_MAX`]. Never closed.
@@ -158,6 +160,14 @@ impl Refresher {
             #[cfg(test)]
             permits: None,
         }
+    }
+
+    /// Whether a holder under `flight_key` refreshes through this one: its
+    /// kept resolution is under that key. One that kept none (material built
+    /// outside a fetch) re-runs nothing, and any holder of its source shares
+    /// it.
+    fn refreshes_under(&self, flight_key: &str) -> bool {
+        self.kept.as_ref().is_none_or(|k| k.key() == flight_key)
     }
 
     /// A refresher whose source run is `fake`, with no engine. The permits
@@ -496,19 +506,31 @@ enum Joined {
 }
 
 impl CellLive {
-    /// The cell's refresher, installed from `make` by the first holder: a
-    /// run, or a remote cache's first fetch. A holder whose source differs
-    /// from it (another key's material in the cell) keeps its own.
+    /// The cell's refresher for a holder of material from source
+    /// `source_index` under `flight_key` ([`Acquired::flight_key`]),
+    /// installed from `make` by the first holder: a run, or a remote cache's
+    /// first fetch. The installed one is shared only by a holder of its
+    /// source and its key, since a refresh re-runs its kept resolution and
+    /// joins the flight on its key. A holder of another source keeps its own.
+    /// A holder of the same source under another key (a later first fetch
+    /// resolved it again: a re-minted token, an edited declaration) replaces
+    /// it, so the refresher is the one of the latest first fetch until the
+    /// next (D-W18); earlier holders keep refreshing through theirs.
+    ///
+    /// [`Acquired::flight_key`]: crate::engine::credential::Acquired
     pub(crate) fn refresher(
         &self,
         make: impl FnOnce() -> Refresher,
         source_index: usize,
+        flight_key: &str,
     ) -> Arc<Refresher> {
         let mut st = self.state.lock();
         match &st.refresher {
-            Some(r) if r.source_index == source_index => Arc::clone(r),
-            Some(_) => Arc::new(make()),
-            None => Arc::clone(st.refresher.insert(Arc::new(make()))),
+            Some(r) if r.source_index == source_index && r.refreshes_under(flight_key) => {
+                Arc::clone(r)
+            }
+            Some(r) if r.source_index != source_index => Arc::new(make()),
+            Some(_) | None => Arc::clone(st.refresher.insert(Arc::new(make()))),
         }
     }
 
@@ -776,6 +798,7 @@ impl LiveCredential {
         let refresher = cell.live.refresher(
             || Refresher::new(engine, def.clone(), source_index, acquired.kept.clone()),
             source_index,
+            &acquired.flight_key,
         );
         Self::with_parts(
             addr,
@@ -961,8 +984,10 @@ impl LiveCredential {
     /// first, while it is usable, and nothing else is done: a write failure
     /// is retried after the floor, not at the new material's point.
     ///
-    /// The refresh in flight joined is the one of holders under this
-    /// holder's key: a holder under another key in the cell runs its own.
+    /// The refresh in flight joined is the one on this holder's refresher's
+    /// key, which is the holder's own: a holder under another key in the
+    /// cell refreshes through a refresher of its own
+    /// ([`CellLive::refresher`]) and runs its own.
     ///
     /// Dropping this future stops waiting; the source's run stops only when
     /// nothing else waits on it (R-I1).

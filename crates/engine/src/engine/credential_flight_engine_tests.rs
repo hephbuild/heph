@@ -2459,3 +2459,43 @@ async fn a_credential_commands_helper_refreshes_its_nested_credential_without_a_
     assert_eq!(permits.available_permits(), 1, "the permit back");
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
+
+/// Board r5 F4c (hermeticity 2): two holds of the same source under two
+/// keys in one cell (a later first fetch resolved it again) each refresh
+/// their own resolution: the second's refresh never runs the first's and
+/// adopts its material. The later hold's refresher replaces the installed
+/// one (D-W18: until the next first fetch); the earlier keeps its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_under_another_key_refreshes_its_own_resolution() {
+    use crate::engine::live_credential::{LiveRun, Outcome};
+    let h = Harness::new(Then::Material, &[]);
+    h.engine.set_refresh_permits_for_test(1);
+    h.open();
+    let first = h.live(
+        h.lapsed(&h.resolution("ka", h.component())),
+        LiveRun::detached(),
+    );
+    let later = h.live(
+        h.lapsed(&h.resolution("kb", h.component())),
+        LiveRun::detached(),
+    );
+    let outcome = later.refresh().await;
+    assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+    assert_eq!(later.held().key, "kb", "refreshed from its own resolution");
+    let outcome = first.refresh().await;
+    assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+    assert_eq!(first.held().key, "ka", "the first keeps its own refresher");
+    assert_eq!(h.runs(), 2, "one command per key");
+    assert_eq!(h.engine.credential_flights_for_test(), 0);
+
+    let installed = h.cell().live.refresher(
+        || unreachable!("the later hold's refresher is installed"),
+        0,
+        "kb",
+    );
+    assert_eq!(
+        installed.kept.as_ref().map(|k| k.key()),
+        Some("kb"),
+        "the later first fetch's refresher replaced the first's"
+    );
+}
