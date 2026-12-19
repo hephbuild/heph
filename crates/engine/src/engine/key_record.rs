@@ -447,9 +447,19 @@ mod tests {
         assert_eq!(
             record.keyed,
             [
-                entry("bin", KeyKind::Support, "2", KeyedReason::SupportAlwaysKeyed),
+                entry(
+                    "bin",
+                    KeyKind::Support,
+                    "2",
+                    KeyedReason::SupportAlwaysKeyed
+                ),
                 entry("lib", KeyKind::Output, "3", KeyedReason::SelectedGroup),
-                entry("lib", KeyKind::Support, "4", KeyedReason::SupportAlwaysKeyed),
+                entry(
+                    "lib",
+                    KeyKind::Support,
+                    "4",
+                    KeyedReason::SupportAlwaysKeyed
+                ),
             ]
         );
         assert_eq!(
@@ -459,7 +469,10 @@ mod tests {
                 reason: KeySkipReason::NotSelected,
             }]
         );
-        assert_eq!(KeyedReason::SupportAlwaysKeyed.name(), "support_always_keyed");
+        assert_eq!(
+            KeyedReason::SupportAlwaysKeyed.name(),
+            "support_always_keyed"
+        );
         Ok(())
     }
 }
