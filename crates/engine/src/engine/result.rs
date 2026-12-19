@@ -7792,6 +7792,10 @@ impl Engine {
                 });
             }
         };
+        // On the driver's inputs alone, before the engine appends its own
+        // (deferred and credential edges carry no name and would read as
+        // mixed). Defs are memoized: one scan per def.
+        check_dep_names(&res.target_def, &driver.name)?;
         let mut def = rewrite_query_inputs(res.target_def, addr, &spec.provider);
         // Expand the engine-baked `//@heph/introspect:outputs` magic input into
         // one `@heph/fs` input per declared output path of this target. Done
@@ -8328,6 +8332,107 @@ impl Engine {
             return Err(e);
         }
         Err(TargetNotFoundError { addr: addr.clone() }.into())
+    }
+}
+
+/// D13: refuses a parsed def whose dep names group expansion could not read
+/// one way. Only a transparent def may name its deps
+/// ([`Input::dep_name`]), and then every dep or none, so `|x` on it has one
+/// meaning. Enforced here rather than left to the group driver, since any
+/// driver can return a transparent def.
+///
+/// Runs on the driver's inputs alone: the engine appends deferred and
+/// credential edges, unnamed, after it.
+fn check_dep_names(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
+    let Some(named) = def.inputs.iter().find(|i| !i.dep_name.is_empty()) else {
+        return Ok(());
+    };
+    let addr = &def.addr;
+    if !def.transparent {
+        anyhow::bail!(
+            "{addr}: driver {driver} named the dep {} \"{}\", but only a transparent def may name \
+             its deps",
+            named.r#ref,
+            named.dep_name,
+        );
+    }
+    if let Some(unnamed) = def.inputs.iter().find(|i| i.dep_name.is_empty()) {
+        anyhow::bail!(
+            "{addr}: driver {driver} returned a transparent def that mixes named and unnamed deps \
+             ({} is named \"{}\", {} is unnamed); name every dep or none",
+            named.r#ref,
+            named.dep_name,
+            unnamed.r#ref,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod dep_name_check_tests {
+    use super::check_dep_names;
+    use crate::engine::driver::TargetAddr;
+    use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
+    use hmodel::htpkg::PkgBuf;
+
+    fn dep(addr: &str, name: &str) -> Input {
+        let mut i = Input::standard(
+            TargetAddr::parse(addr, &PkgBuf::from("")).expect("addr"),
+            InputMode::Standard,
+            String::new(),
+            Default::default(),
+        );
+        i.dep_name = name.to_owned();
+        i
+    }
+
+    fn def(transparent: bool, inputs: Vec<Input>) -> TargetDef {
+        TargetDef {
+            addr: hmodel::htaddr::parse_addr("//p:G").expect("addr"),
+            transparent,
+            inputs,
+            ..Default::default()
+        }
+    }
+
+    /// A transparent def names every dep or none.
+    #[test]
+    fn transparent_mixed_dep_names_refused() {
+        let mixed = def(true, vec![dep("//p:a", "lib"), dep("//p:b", "")]);
+        let err = check_dep_names(&mixed, "group")
+            .expect_err("mixed is refused")
+            .to_string();
+        assert!(err.contains("//p:G"), "{err}");
+        assert!(err.contains("mixes named and unnamed"), "{err}");
+        assert!(err.contains("//p:a") && err.contains("//p:b"), "{err}");
+
+        let all_named = def(true, vec![dep("//p:a", "lib"), dep("//p:b", "data")]);
+        check_dep_names(&all_named, "group").expect("all named");
+        let none_named = def(true, vec![dep("//p:a", ""), dep("//p:b", "")]);
+        check_dep_names(&none_named, "group").expect("none named");
+        check_dep_names(&def(true, vec![]), "group").expect("no deps");
+    }
+
+    /// A name is refused on any def that is not transparent. The check sees
+    /// the driver's inputs only: the engine appends its unnamed deferred and
+    /// credential edges after it (`get_def_inner`), so a named transparent
+    /// def plus those is not taken for mixed.
+    #[test]
+    fn dep_name_only_on_transparent_defs() {
+        let opaque = def(false, vec![dep("//p:a", "lib")]);
+        let err = check_dep_names(&opaque, "exec")
+            .expect_err("a name on an opaque def is refused")
+            .to_string();
+        assert!(err.contains("only a transparent def"), "{err}");
+        assert!(err.contains("exec") && err.contains("\"lib\""), "{err}");
+        check_dep_names(&def(false, vec![dep("//p:a", "")]), "exec").expect("unnamed is fine");
+
+        // What the engine appends after the check: an unnamed edge would read
+        // as mixed, which is why the check runs before it.
+        let mut parsed = def(true, vec![dep("//p:a", "lib")]);
+        check_dep_names(&parsed, "group").expect("named transparent def");
+        parsed.inputs.push(dep("//p:read", ""));
+        assert!(check_dep_names(&parsed, "group").is_err());
     }
 }
 
