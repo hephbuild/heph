@@ -121,39 +121,43 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 	return opts, rest, nil
 }
 
-// golangciEnvKnobs are environment variables golangci-lint or its linters read
-// to change behavior (spec A13). Prefixes end in `_`: exptostd reads
-// EXPTOSTD_SKIP_GO_VERSION_CHECK, so a bare `EXPTOSTD` unset nothing.
-// gofumpt reads GO_VERSION_TEST in place of runtime.Version() for the text it
-// writes into a `//gofumpt:diagnose` comment.
-var golangciEnvKnobs = []string{"GOLANGCI_", "GL_", "EXPTOSTD_", "USETESTING_SKIP_GO_VERSION_CHECK", "GOFUMPT_SPLIT_LONG_LINES",
-	"GO_VERSION_TEST"}
+// keptEnv are the variables resetEnv keeps from the environment heph-govet was
+// started with; it unsets every other one (spec A13). Each is heph-govet's
+// own, never a linter's:
+//   - HEPH_GOVET_GOLANGCI_CONFIG is the config's path, read after the reset.
+//   - TMPDIR is where os.MkdirTemp makes the directory of the go.mod that
+//     golangci-lint's linters are built in (inModuleDir); it shapes no finding.
+var keptEnv = []string{configEnvVar, "TMPDIR"}
 
-// resetEnv makes a runner's environment unable to reach the lint (spec A13):
-// PATH is emptied (no subprocess can find a tool), golangci-lint's knobs are
-// unset, and the target's GOOS/GOARCH/CGO_ENABLED/GOEXPERIMENT come from the
-// flags heph passes from the def. go/build read these before main, so
-// build.Default is updated too.
+// resetEnv makes a runner's environment unable to reach the lint (spec A13).
+// It clears the environment but for keptEnv, so a variable a linter reads
+// (golangci-lint's GL_DEBUG, gofumpt's GO_VERSION_TEST, a runner's GOFLAGS or
+// HOME) cannot get through whether or not anyone listed it. PATH is set empty,
+// so no subprocess can find a tool, not even one that falls back to a default
+// PATH when the variable is unset. The target's GOOS/GOARCH/CGO_ENABLED/
+// GOEXPERIMENT come from the flags heph passes from the def. go/build read
+// these before main, so build.Default is updated too. A runner's GOCACHE goes
+// with the rest: golangci-lint's cgo processor drops issues under it (it asks
+// `go env`, heph-govet's goutil.Env only the environment), and it must not
+// shape findings (I5); compiled files outside -heph-root stand in for it
+// (newPlan).
 func resetEnv(opts hephOptions) {
-	_ = os.Setenv("PATH", "")
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		for _, knob := range golangciEnvKnobs {
-			if k == knob || (strings.HasSuffix(knob, "_") && strings.HasPrefix(k, knob)) {
-				_ = os.Unsetenv(k)
-			}
+	kept := make(map[string]string, len(keptEnv))
+	for _, k := range keptEnv {
+		if v, ok := os.LookupEnv(k); ok {
+			kept[k] = v
 		}
 	}
+	os.Clearenv()
+	for k, v := range kept {
+		_ = os.Setenv(k, v)
+	}
+	_ = os.Setenv("PATH", "")
 	set := func(k, v string) {
 		if v != "" {
 			_ = os.Setenv(k, v)
 		}
 	}
-	// golangci-lint's cgo processor drops issues under $GOCACHE (it asks
-	// `go env`, heph-govet's goutil.Env only the environment). A runner's
-	// GOCACHE must not shape findings (I5): compiled files outside -heph-root
-	// stand in for it (newPlan).
-	_ = os.Unsetenv("GOCACHE")
 	set("GOOS", opts.goos)
 	set("GOARCH", opts.goarch)
 	set("CGO_ENABLED", opts.cgoEnabled)

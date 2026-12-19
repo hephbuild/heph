@@ -5,9 +5,12 @@ package main
 // and when it fails (A1, A4).
 
 import (
+	"go/build"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -84,27 +87,82 @@ func F(s string) error {
 func unusedHelper() {}
 `
 
-// A13: every environment variable golangci-lint or one of its linters reads
-// to change what it reports is unset, by its real name.
-func TestResetEnvUnsetsGolangcisKnobs(t *testing.T) {
-	knobs := []string{
-		"GOLANGCI_LINT_CACHE", "GL_TEST_RUN", "GL_DEBUG",
-		"EXPTOSTD_SKIP_GO_VERSION_CHECK",   // exptostd.NewAnalyzer
-		"USETESTING_SKIP_GO_VERSION_CHECK", // usetesting.NewAnalyzer
-		"GOFUMPT_SPLIT_LONG_LINES",         // gofumpt's format.File
-	}
-	t.Setenv("PATH", "/usr/bin")
-	for _, k := range knobs {
-		t.Setenv(k, "1")
-	}
-	resetEnv(hephOptions{})
-	if v := os.Getenv("PATH"); v != "" {
-		t.Errorf("PATH=%q after the reset, want empty", v)
-	}
-	for _, k := range knobs {
-		if v, ok := os.LookupEnv(k); ok {
-			t.Errorf("%s=%q survives the reset", k, v)
+// restoreEnvAfter puts the test process's environment and build.Default back
+// when t ends: resetEnv clears the one and sets the other.
+func restoreEnvAfter(t *testing.T) {
+	t.Helper()
+	env, ctx := os.Environ(), build.Default
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range env {
+			k, v, _ := strings.Cut(kv, "=")
+			_ = os.Setenv(k, v)
 		}
+		build.Default = ctx
+	})
+}
+
+// A13: resetEnv starts heph-govet from an empty environment. What survives is
+// its allowlist (keptEnv) and what it sets itself: no variable a runner sets,
+// golangci-lint's knobs and ones no list ever named alike, reaches a linter.
+func TestResetEnvKeepsOnlyItsAllowlist(t *testing.T) {
+	restoreEnvAfter(t)
+	os.Clearenv()
+	for _, kv := range []string{
+		"TMPDIR=/sandbox/tmp", configEnvVar + "=/ws/.golangci.yml", // kept
+		"PATH=/usr/bin", "HOME=/home/runner", "XDG_CONFIG_HOME=/home/runner/.config",
+		"GOROOT=/opt/go", "GOFLAGS=-tags=x", "GOCACHE=/cache", "GOOS=plan9", "GOARCH=mips",
+		"GOLANGCI_LINT_CACHE=/c", "GL_DEBUG=linters_output", "EXPTOSTD_SKIP_GO_VERSION_CHECK=1",
+		"CH_GO_LINTER_DEBUG=1", "GOSECGOVERSION=go1.10", "REVIVE_LOG_LEVEL=debug",
+	} {
+		k, v, _ := strings.Cut(kv, "=")
+		_ = os.Setenv(k, v)
+	}
+	resetEnv(hephOptions{goos: "linux", goarch: "arm64", cgoEnabled: "0", goexperiment: "aliastypeparams"})
+	got := os.Environ()
+	slices.Sort(got)
+	want := []string{
+		"CGO_ENABLED=0", "GOARCH=arm64", "GOEXPERIMENT=aliastypeparams", "GOOS=linux",
+		configEnvVar + "=/ws/.golangci.yml", "PATH=", "TMPDIR=/sandbox/tmp",
+	}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("the environment after resetEnv is\n  %q\nwant\n  %q", got, want)
+	}
+}
+
+// A13: a variable a linter reads, which no list of heph-govet's names, does not
+// reach it. clickhouselint's chbatchclose reads CH_GO_LINTER_DEBUG when
+// golangci-lint builds it, and then also reports every Batch that is closed
+// (a "[valid]" finding).
+func TestAnUnlistedLinterVariableNeverReachesIt(t *testing.T) {
+	root := t.TempDir()
+	const driverPath = "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	for name, body := range map[string]string{
+		"go.mod": "module example.com/p\n\ngo 1.24\n\nrequire github.com/ClickHouse/clickhouse-go/v2 v2.0.0\n\n" +
+			"replace github.com/ClickHouse/clickhouse-go/v2 => ./ch\n",
+		"ch/go.mod":               "module github.com/ClickHouse/clickhouse-go/v2\n\ngo 1.24\n",
+		"ch/lib/driver/driver.go": "package driver\n\ntype Batch interface{ Close() error }\n\nfunc New() (Batch, error) { return nil, nil }\n",
+	} {
+		writeGo(t, filepath.Join(root, name), body)
+	}
+	cmd := exec.Command("go", "list", "-export", "-f", "{{.Export}}", driverPath)
+	cmd.Dir = root
+	cmd.Env = goEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list -export: %v", err)
+	}
+	u := unit{
+		importPath: "example.com/p", module: "example.com/p",
+		files: map[string]string{"p.go": "package p\n\nimport \"" + driverPath + "\"\n\n" +
+			"func F() error {\n\tb, err := driver.New()\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer b.Close()\n\treturn nil\n}\n"},
+		config:   linterConfig("", "clickhouselint"),
+		packages: map[string]string{driverPath: strings.TrimSpace(string(out))},
+		env:      append(os.Environ(), "CH_GO_LINTER_DEBUG=1"),
+	}
+	if got := lintUnitIn(t, root, u).mustReport(t).all(); len(got) != 0 {
+		t.Errorf("the runner's CH_GO_LINTER_DEBUG reached clickhouselint: %+v", got)
 	}
 }
 
