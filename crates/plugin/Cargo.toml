@@ -26,6 +26,8 @@ glob = "0.3"
 tokio = { version = "1.54.1", features = ["io-util", "sync"] }
 # `credential::kit::rfc3339`: the expiry a helper protocol answers with.
 chrono = "0.4"
+# `credential::credential_shim`: a credential's tag, from its address.
+xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 
 [features]
 # `credential::kit::testing`: fixtures for a presenter's unit tests.

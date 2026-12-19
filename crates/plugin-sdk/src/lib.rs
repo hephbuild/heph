@@ -76,7 +76,8 @@ pub mod stabby {
     pub use hplugin_stabby::abi;
 
     pub use crate::credential::{
-        make_dyn_presenter, make_dyn_source, named_presenters, named_sources,
+        encode_credential_decl, make_dyn_presenter, make_dyn_source, named_presenters,
+        named_sources,
     };
     pub use crate::guest::GuestExecutor;
     pub use crate::logsink::{install_log_filter, install_log_sink};

@@ -25,7 +25,8 @@ use std::process::{Output, Stdio};
 /// What the fixture target runs, sourced by its `bash` command. It calls the
 /// git helper through the argv heph wrote into `GIT_CONFIG_VALUE_0` (as git
 /// would: `!<command>` plus the operation), the Docker helper through the
-/// `docker-credential-heph` shim on `PATH` (as Docker would), and the git
+/// `docker-credential-<helper>` shim the config's `credHelpers` entry names,
+/// found on `PATH` (as Docker would), and the git
 /// helper once more with no `HOME`, from inside a broken workspace. Before the
 /// reads, it sends each helper the protocol's writes (`store`, `erase`). Each
 /// call's stdout, stderr and exit status land in `$out`. With `$hold` set it
@@ -47,20 +48,27 @@ for op in store erase; do
         | eval "$helper $op" > "$out/git-$op.out" 2> "$out/git-$op.err"
     echo $? > "$out/git-$op.code"
 done
-if command -v docker-credential-heph > /dev/null; then
+# Docker's own resolution: the registry's `credHelpers` entry names the helper,
+# whose executable is `docker-credential-<helper>` on `PATH`.
+dshim=
+if [ -n "${DOCKER_CONFIG:-}" ] && dconf="$(cat "$DOCKER_CONFIG/config.json")"; then
+    dhelper="${dconf#*\"git.example\":\"}"
+    dshim="docker-credential-${dhelper%%\"*}"
+fi
+if [ -n "$dshim" ] && command -v "$dshim" > /dev/null; then
     printf '{"ServerURL":"git.example","Username":"intruder","Secret":"intruder"}' \
-        | docker-credential-heph store > "$out/docker-store.out" 2> "$out/docker-store.err"
+        | "$dshim" store > "$out/docker-store.out" 2> "$out/docker-store.err"
     echo $? > "$out/docker-store.code"
     printf 'git.example\n' \
-        | docker-credential-heph erase > "$out/docker-erase.out" 2> "$out/docker-erase.err"
+        | "$dshim" erase > "$out/docker-erase.out" 2> "$out/docker-erase.err"
     echo $? > "$out/docker-erase.code"
 fi
 
 printf '%s' "$git_req" | eval "$helper get" > "$out/git.out" 2> "$out/git.err"
 echo $? > "$out/git.code"
 
-if command -v docker-credential-heph > /dev/null; then
-    printf 'git.example\n' | docker-credential-heph get > "$out/docker.out" 2> "$out/docker.err"
+if [ -n "$dshim" ] && command -v "$dshim" > /dev/null; then
+    printf 'git.example\n' | "$dshim" get > "$out/docker.out" 2> "$out/docker.err"
     echo $? > "$out/docker.code"
 fi
 
@@ -94,14 +102,14 @@ target(
     name    = "cred",
     driver  = "auth.credential",
     sources = {chain},
-    present = heph.auth.git(["git.example"]),
+    present = heph.gh.git(["git.example"]),
 )
 
 target(
     name    = "dcred",
     driver  = "auth.credential",
     sources = {chain},
-    present = heph.auth.docker(["git.example"]),
+    present = {DOCKER},
 )
 
 target(
@@ -115,9 +123,17 @@ target(
 "#,
         out = out.display(),
         hold = if hold { "1" } else { "" },
+        DOCKER = DOCKER,
         script = script.display(),
     )
 }
+
+/// The Docker presentation, through the `oci` cdylib's BUILD function.
+const DOCKER: &str = r#"heph.oci.docker(["git.example"])"#;
+/// What [`DOCKER`] returns, spelled as a dict: with no `oci` plugin the
+/// function does not exist, and the dict still reaches D7's refusal.
+const DOCKER_DICT: &str =
+    r#"{"helper": {"presenter": "oci.docker", "registries": ["git.example"]}}"#;
 
 /// The source [`answers`] acquires from: an hour-long token.
 const EXPIRING: &str = r#"heph.auth.exec(
@@ -163,12 +179,16 @@ fn answers(ws: &Workspace, dist: &Dist) -> PathBuf {
 fn a_dlopened_presenter_renders_a_helper_response() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
-    // `gh` only, so the refusal is `oci`'s.
+    // `gh` only, so the refusal is `oci`'s. `heph.oci.docker` would fail as
+    // an unknown plugin at evaluation; its dict reaches the presenter check.
     configure_plugins(&ws, &dist, &["gh"]);
     let out = ws.root().join("answers");
     std::fs::create_dir_all(&out).expect("answers dir");
-    ws.write("auth/BUILD", &fixture(&ws, &out, EXPIRING, false))
-        .expect("write BUILD");
+    ws.write(
+        "auth/BUILD",
+        &fixture(&ws, &out, EXPIRING, false).replace(DOCKER, DOCKER_DICT),
+    )
+    .expect("write BUILD");
 
     let refused = ws.run(&dist, &["run", "//auth:answers"]).expect("run");
     assert_eq!(refused.status.code(), Some(1), "{}", describe(&refused));
@@ -410,7 +430,7 @@ fn a_helper_after_its_run_fails_on_stderr_and_writes_nothing_to_stdout() {
     let ws = Workspace::new().expect("workspace");
     let out = answers(&ws, &dist);
     let argv = std::fs::read_to_string(out.join("git.argv")).expect("argv");
-    // `<heph> __auth-helper git --socket <path> --token <token>`
+    // `<heph> __auth-helper gh.git --socket <path> --token <token>`
     let args: Vec<&str> = argv.lines().skip(1).collect();
     let socket = args
         .iter()
@@ -618,7 +638,7 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
         "auth/BUILD",
         r#"target(name = "t", driver = "auth.credential",
        sources = [
-           heph.auth.oidc("github_actions", audience = "x"),
+           heph.auth.oidc("auth.generic", audience = "x"),
            heph.auth.env(["HEPH_BIN_E2E_SURELY_UNSET"]),
        ],
        present = {"env": {"T": "${id_token}"}})"#,
@@ -629,10 +649,12 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
         .expect("run");
     assert!(!out.status.success(), "{}", describe(&out));
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(stdout.contains("oidc(github_actions)"), "{stdout}");
+    // `auth.generic`, not `gh.actions`: that one is the `gh` plugin's
+    // `actions_id_token` now (D7), which this workspace does not configure.
+    assert!(stdout.contains("oidc(generic)"), "{stdout}");
     assert!(stdout.contains("skipped:"), "{stdout}");
     assert!(
-        stdout.contains("id-token: write"),
+        stdout.contains("no generic OIDC endpoint is present"),
         "the fix rides on the line that failed: {stdout}"
     );
 }

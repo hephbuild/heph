@@ -30,6 +30,8 @@ pub struct PluginRunner {
     /// the seam on every exec would pay a call to learn something that cannot
     /// have changed.
     supplies_environment: bool,
+    /// Read once at registration, for the same reason.
+    pins_presented_files: bool,
 }
 
 // SAFETY: the handle is an owned `Box<dyn StableRunner + Send + Sync>` on the
@@ -43,10 +45,12 @@ impl PluginRunner {
     /// Wrap a loaded plugin's runner. `name` is what a `runner.json` selects.
     pub fn new(name: String, runner: DynRunner) -> Self {
         let supplies_environment = runner.supplies_environment();
+        let pins_presented_files = runner.pins_presented_files();
         Self {
             name,
             runner,
             supplies_environment,
+            pins_presented_files,
         }
     }
 }
@@ -59,6 +63,10 @@ impl ExecRunner for PluginRunner {
 
     fn supplies_environment(&self) -> bool {
         self.supplies_environment
+    }
+
+    fn pins_presented_files(&self) -> bool {
+        self.pins_presented_files
     }
 
     async fn prepare(
@@ -142,7 +150,37 @@ mod tests {
         extern "C" fn supplies_environment(&self) -> bool {
             false
         }
+        extern "C" fn pins_presented_files(&self) -> bool {
+            true
+        }
         extern "C" fn shutdown(&self) {}
+    }
+
+    /// A plugin runner that only says whether it pins presented files.
+    struct Pins(bool);
+
+    impl StableRunner for Pins {
+        extern "C" fn prepare<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let bytes = SVec::from(RunnerReply::Ok(rewrite()).encode().as_slice());
+            dynify(stabby::boxed::Box::new(async move { bytes }))
+        }
+        extern "C" fn supplies_environment(&self) -> bool {
+            false
+        }
+        extern "C" fn pins_presented_files(&self) -> bool {
+            self.0
+        }
+        extern "C" fn shutdown(&self) {}
+    }
+
+    /// R-E3: a cdylib runner's answer reaches the host registry as it gave
+    /// it, either way: the host never assumes one for it.
+    #[test]
+    fn a_plugin_runners_pin_answer_crosses_as_given() {
+        for pins in [false, true] {
+            let runner = PluginRunner::new("r".into(), dynify(stabby::boxed::Box::new(Pins(pins))));
+            assert_eq!(runner.pins_presented_files(), pins);
+        }
     }
 
     fn rewrite() -> SpecRewrite {

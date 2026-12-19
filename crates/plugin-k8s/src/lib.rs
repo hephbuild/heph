@@ -22,6 +22,8 @@ use hplugin::credential::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub mod functions;
+
 /// This plugin's name: its presenter is the component `k8s.kubernetes`.
 pub const PLUGIN: &str = "k8s";
 
@@ -32,6 +34,12 @@ pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
 
 /// The component name a message names.
 const COMPONENT: &str = "k8s.kubernetes";
+
+/// The one setting `config_user` reads, as the declaration types it for a
+/// BUILD file, and as `heph.k8s.exec_credential`'s return type names it.
+fn kubernetes_helper_fields() -> Vec<hplugin::credential::HelperField> {
+    helper_fields(&[(USER_KEY, HelperFieldType::String)])
+}
 
 /// The material spellings accepted, first present wins.
 const KUBERNETES_TOKEN: &[&str] = &["token", "id_token", "value"];
@@ -129,7 +137,7 @@ impl CredentialPresenter for Kubernetes {
             // The cluster's context names one user: a source presenting
             // another would reach no identity on the machine it wins on.
             uniform_claims: true,
-            helper_fields: helper_fields(&[(USER_KEY, HelperFieldType::String)]),
+            helper_fields: kubernetes_helper_fields(),
             ..PresenterDecl::default()
         }
     }

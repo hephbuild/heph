@@ -5133,6 +5133,7 @@ mod tests {
             hooks: SVec::new(),
             runners: SVec::new(),
             presenters: SVec::new(),
+            credential_decl: SVec::new(),
             sources: SVec::new(),
             meta: SVec::new(),
         };

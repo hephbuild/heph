@@ -18,14 +18,18 @@
 //! nothing and reads no environment of its own.
 
 use crate::seam_panic;
-use hplugin::credential::source::{CommandOutput, CommandRequest, CredentialSource, SourceContext};
+use anyhow::Context as _;
+use hplugin::credential::source::{
+    CommandOutput, CommandRequest, CredentialSource, MaterialKindDecl, SourceContext,
+};
 use hplugin::credential::{
-    CheckRequest, CredentialPresenter, MergeRequest, PresentRequest, RespondRequest,
+    CheckRequest, CredentialPresenter, MergeRequest, PluginCredentialDecl, PresentRequest,
+    RespondRequest,
 };
 use hplugin_stabby::abi::{
-    CONTEXT_ENV, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND, DynCredentialPresenter,
-    DynCredentialSource, DynSourceContext, NamedPresenter, NamedSource, PRESENTER_CHECK,
-    PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
+    CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND,
+    DynCredentialPresenter, DynCredentialSource, DynSourceContext, NamedPresenter, NamedSource,
+    PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
     PRESENTER_RESPOND, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS, StableCredentialPresenter,
     StableCredentialSource, StableSourceContextDyn as _,
 };
@@ -51,6 +55,17 @@ fn reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
 
 fn decode<T: DeserializeOwned>(req: &[u8], what: &str) -> anyhow::Result<T> {
     serde_json::from_slice(req).map_err(|e| anyhow::anyhow!("decoding {what}'s request: {e}"))
+}
+
+/// What the plugin declares about credentials as a whole, as
+/// `PluginComponents.credential_decl` carries it. A plugin with no presenter
+/// may declare CI detectors and identity-token providers too.
+pub fn encode_credential_decl(decl: &PluginCredentialDecl) -> anyhow::Result<SVec<u8>> {
+    if decl.is_empty() {
+        return Ok(SVec::new());
+    }
+    let bytes = serde_json::to_vec(decl).context("encoding the plugin's credential declaration")?;
+    Ok(bytes.into_iter().collect())
 }
 
 /// The plugin's presenters, each under the local name it reports.
@@ -152,6 +167,9 @@ unsafe impl Sync for HostCtx {}
 struct GuestSourceContext {
     host: HostCtx,
     root: PathBuf,
+    /// Asked for on the first [`kinds`](SourceContext::kinds): most sources
+    /// never read them, and the list crosses the seam as JSON.
+    kinds: std::sync::OnceLock<Vec<MaterialKindDecl>>,
 }
 
 fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<T> {
@@ -179,6 +197,7 @@ impl GuestSourceContext {
         Ok(Self {
             host: HostCtx(host),
             root: PathBuf::from(root),
+            kinds: std::sync::OnceLock::new(),
         })
     }
 }
@@ -195,6 +214,14 @@ impl SourceContext for GuestSourceContext {
         host_answer(&self.host.0.call(CONTEXT_ENV, encode(name)), "env")
             .ok()
             .flatten()
+    }
+
+    fn kinds(&self) -> &[MaterialKindDecl] {
+        // A host that cannot answer hands no kinds, as one with none
+        // registered does: a source looking one up then fails naming it.
+        self.kinds.get_or_init(|| {
+            host_answer(&self.host.0.call(CONTEXT_KINDS, SVec::new()), "kinds").unwrap_or_default()
+        })
     }
 
     async fn resolves(
@@ -220,9 +247,10 @@ impl StableCredentialSource for GuestSource {
     extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8> {
         let s = &self.source;
         seam_panic::catch(|| match method {
-            SOURCE_YIELDS => {
-                reply(decode::<serde_json::Value>(&req, "yields").and_then(|c| s.yields(&c)))
-            }
+            SOURCE_YIELDS => reply(
+                decode::<(serde_json::Value, Vec<MaterialKindDecl>)>(&req, "yields")
+                    .and_then(|(config, kinds)| s.yields(&config, &kinds)),
+            ),
             other => reply::<()>(Err(anyhow::anyhow!(
                 "source `{}` has no synchronous method {other}",
                 s.name()
@@ -277,10 +305,9 @@ mod tests {
     //! same call made directly. The host end's own cases (a lookup inside its
     //! poll, a context kept past its call) are tested in `hplugin_stabby`.
     use super::*;
-    use anyhow::Context as _;
     use hplugin::credential::source::{Acquired, ProbeOutcome, Yield};
     use hplugin::credential::{
-        AcceptedField, ConfigSection, EnvName, HelperCall, Material, MergePart, Merged,
+        AcceptedField, Claim, ConfigSection, EnvName, HelperCall, Material, MergePart, Merged,
         PresenterDecl, Rendered,
     };
     use hplugin_stabby::abi::{
@@ -350,6 +377,20 @@ mod tests {
                 }],
                 netrc_file: None,
             })
+        }
+
+        fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+            // One claim per template, carrying every request field.
+            Ok(req
+                .env
+                .iter()
+                .chain(&req.files)
+                .map(|(name, template)| Claim {
+                    key: format!("{} {name}", req.credential),
+                    label: template.clone(),
+                    clash: req.config.to_string(),
+                })
+                .collect())
         }
 
         fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
@@ -424,6 +465,8 @@ mod tests {
             ]),
             files: BTreeMap::from([("key".to_owned(), PathBuf::from("/store/key"))]),
             expires_at: Some(1_900_000_000),
+            env_digest: None,
+            expiry_note: None,
         }
     }
 
@@ -473,6 +516,16 @@ mod tests {
             host.requires(&config).unwrap(),
             direct.requires(&config).unwrap()
         );
+
+        let check = CheckRequest {
+            credential: "//auth:registry".to_owned(),
+            config: serde_json::json!({"profile": "dev"}),
+            env: BTreeMap::from([("ECHO_TOKEN".to_owned(), "${token}".to_owned())]),
+            files: BTreeMap::from([("echo.cfg".to_owned(), "t=${token}\n".to_owned())]),
+        };
+        let claims = host.check(&check).unwrap();
+        assert_eq!(claims.len(), 2, "{claims:?}");
+        assert_eq!(claims, direct.check(&check).unwrap());
 
         let rendered = direct.present(&req).unwrap();
         let merge = MergeRequest {
@@ -569,6 +622,10 @@ mod tests {
             (name == "TOKEN_PREFIX").then(|| "pre-".to_owned())
         }
 
+        fn kinds(&self) -> &[MaterialKindDecl] {
+            test_kinds()
+        }
+
         async fn resolves(
             &self,
             program: &str,
@@ -592,6 +649,14 @@ mod tests {
         }
     }
 
+    /// The registered kinds the host hands a source, in these tests.
+    fn test_kinds() -> &'static [MaterialKindDecl] {
+        static KINDS: std::sync::LazyLock<Vec<MaterialKindDecl>> = std::sync::LazyLock::new(|| {
+            vec![MaterialKindDecl::new("pair", &["left", "right"], &[])]
+        });
+        &KINDS
+    }
+
     /// A source that asks the context for everything it offers.
     struct CmdSource;
 
@@ -601,7 +666,18 @@ mod tests {
             "cmd"
         }
 
-        fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+        fn yields(
+            &self,
+            config: &serde_json::Value,
+            kinds: &[MaterialKindDecl],
+        ) -> anyhow::Result<Yield> {
+            if let Some(name) = config["kind"].as_str() {
+                let kind = kinds
+                    .iter()
+                    .find(|k| k.name == name)
+                    .ok_or_else(|| anyhow::anyhow!("no kind {name}"))?;
+                return Ok(Yield::Fields(kind.fields.iter().cloned().collect()));
+            }
             match config["files"].as_bool() {
                 Some(true) => Ok(Yield::Files(BTreeSet::from(["kubeconfig".to_owned()]))),
                 Some(false) => Ok(Yield::Fields(BTreeSet::from(["token".to_owned()]))),
@@ -660,9 +736,19 @@ mod tests {
                     ),
                     ("root".to_owned(), ctx.root().display().to_string()),
                     ("unset".to_owned(), format!("{unset:?}")),
+                    (
+                        "kinds".to_owned(),
+                        ctx.kinds()
+                            .iter()
+                            .map(|k| k.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ),
                 ]),
                 files: BTreeMap::new(),
                 expires_at: Some(42),
+                env_digest: None,
+                expiry_note: None,
             }))
         }
     }
@@ -684,12 +770,20 @@ mod tests {
         for config in [
             serde_json::json!({"files": true}),
             serde_json::json!({"files": false}),
+            // A kind named in the config is looked up among the kinds handed
+            // beside it.
+            serde_json::json!({"kind": "pair"}),
         ] {
             assert_eq!(
-                host.yields(&config).unwrap(),
-                CmdSource.yields(&config).unwrap()
+                host.yields(&config, test_kinds()).unwrap(),
+                CmdSource.yields(&config, test_kinds()).unwrap()
             );
         }
+        assert_eq!(
+            host.yields(&serde_json::json!({"kind": "pair"}), test_kinds())
+                .unwrap(),
+            Yield::Fields(BTreeSet::from(["left".to_owned(), "right".to_owned()]))
+        );
 
         let configs = [
             serde_json::json!({}),
@@ -718,6 +812,7 @@ mod tests {
         assert_eq!(m.fields["token"], "pre-t0k\u{fffd}");
         assert_eq!(m.fields["root"], "/ws");
         assert_eq!(m.fields["unset"], "None");
+        assert_eq!(m.fields["kinds"], "pair");
     }
 
     #[test]
@@ -728,7 +823,7 @@ mod tests {
             "cmd".to_owned(),
             make_dyn_source(Arc::new(CmdSource)),
         );
-        let err = host.yields(&serde_json::json!({})).unwrap_err();
+        let err = host.yields(&serde_json::json!({}), &[]).unwrap_err();
         assert!(
             format!("{err:#}").contains("`files` is required"),
             "{err:#}"
@@ -768,6 +863,7 @@ mod tests {
         extern "C" fn call(&self, method: u32, _: SVec<u8>) -> SVec<u8> {
             match method {
                 CONTEXT_ROOT => reply(Ok("/ws")),
+                CONTEXT_KINDS => reply(Ok(Vec::<MaterialKindDecl>::new())),
                 other => reply::<()>(Err(anyhow::anyhow!("no context call {other}"))),
             }
         }

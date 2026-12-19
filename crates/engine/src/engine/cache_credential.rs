@@ -17,14 +17,16 @@
 //! [`super::remote_cache_credential`].
 
 use crate::engine::Engine;
-use crate::engine::credential::{Acquired, Chain, Material, Rerun};
-use crate::engine::credential_store::store_stamp;
+use crate::engine::credential::{Acquired, Chain, CredentialCell};
+use crate::engine::credential_refresh::Clock;
+use crate::engine::credential_store::{CredentialStore, store_stamp};
 use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::error::CycleError;
+use crate::engine::live_credential::{Held, Refresher, Remembered, SharedRefresh, refresh_shared};
 use crate::engine::remote_cache_credential::{ClientMaterial, client_material};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
-use hbuiltins::plugincredential::{CredentialDef, DRIVER_NAME, parse_declaration};
+use hbuiltins::plugincredential::{DRIVER_NAME, parse_declaration};
 use hcore::events::BuildEventKind;
 pub use hcore::events::CacheDisablePhase;
 use hcore::hasync::StdCancellationToken;
@@ -192,54 +194,9 @@ pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
 /// a target's lock: well under the cache's 60s metadata timeout, so a sign-in
 /// waiting on a browser in another terminal costs one skipped operation, not
 /// a timed-out one (D33). A source's shorter `timeout` bounds it further.
-/// The helper socket's refresh (`Engine::refresh_credential_source`) waits
+/// A live credential's refresh (the helper socket's) waits
 /// under the same bound, for the same reason: a target holds its lock.
 pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
-
-/// Material the client signs with, and when it lapses.
-struct Held {
-    client: Arc<ClientMaterial>,
-    expires_at: Option<u64>,
-    acquired_at: SystemTime,
-}
-
-impl Held {
-    fn of(client: ClientMaterial, acquired: &Acquired) -> Self {
-        Self {
-            client: Arc::new(client),
-            expires_at: acquired.material.expires_at,
-            acquired_at: acquired.acquired_at,
-        }
-    }
-
-    fn usable_at(&self, now: SystemTime) -> bool {
-        // The store's rule, margin included: no copy of it here.
-        Material {
-            expires_at: self.expires_at,
-            ..Material::default()
-        }
-        .usable_at(now, self.acquired_at)
-    }
-}
-
-/// What re-runs the source the first fetch chose, with no engine call (D11,
-/// D29). Weak: the engine owns the cache set that owns the cell.
-struct Refresher {
-    engine: Weak<Engine>,
-    /// The declaration as the first fetch read it.
-    def: CredentialDef,
-    source_index: usize,
-}
-
-/// A failed fetch or refresh, remembered (D37).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Remembered {
-    /// The root request it failed in, when known: a refresh under a lock
-    /// belongs to none.
-    request: Option<String>,
-    /// The material store as it stood after the failure.
-    store: Option<SystemTime>,
-}
 
 /// One credentialed cache's credential: its state and its current material.
 /// Shared by the engine, which fetches, and the cache's client, which only
@@ -255,12 +212,9 @@ pub(crate) struct CacheCredentialCell {
     enabled: AtomicBool,
     material: parking_lot::RwLock<Option<Arc<Held>>>,
     /// Set by the first fetch that enabled the cache.
-    refresher: parking_lot::Mutex<Option<Arc<Refresher>>>,
-    /// Serializes refreshes: a second operation that finds the material
-    /// lapsed waits on the first one's process run, then takes its material.
-    refresh_lock: tokio::sync::Mutex<()>,
+    refresh: parking_lot::Mutex<Option<Arc<CacheRefresh>>>,
     /// Set while the cell is disabled by a failed fetch or refresh.
-    failure: parking_lot::Mutex<Option<Remembered>>,
+    failure: parking_lot::Mutex<Option<Rearm>>,
     /// How many times a lapse handed the cache back (`unfetch`): part of
     /// the request's fetch memo key, so the request fetches again.
     unfetched: AtomicU64,
@@ -268,10 +222,61 @@ pub(crate) struct CacheCredentialCell {
     skips: [AtomicU64; CacheSkipReason::ALL.len()],
 }
 
+/// What a lapse refreshes through: the credential's own cell, the one every
+/// run and helper holding the credential refreshes through too, so they share
+/// one refresh in flight and one failure memory (R-I7, R-I13).
+pub(crate) struct CacheRefresh {
+    cell: Arc<CredentialCell>,
+    /// The cell's refresher: the source the first fetch chose (D29).
+    refresher: Arc<Refresher>,
+    store: Arc<CredentialStore>,
+    clock: Clock,
+}
+
+impl CacheRefresh {
+    /// Refresh through `cell`, installing `refresher` as its refresher unless
+    /// a holder installed one for the same source first.
+    pub(crate) fn new(
+        cell: Arc<CredentialCell>,
+        refresher: Refresher,
+        store: CredentialStore,
+        clock: Clock,
+    ) -> Self {
+        let source_index = refresher.source_index;
+        let refresher = cell.live.refresher(move || refresher, source_index);
+        Self {
+            cell,
+            refresher,
+            store: Arc::new(store),
+            clock,
+        }
+    }
+}
+
+/// What lets a cell a failure disabled fetch again (D37). A kind mismatch
+/// has none: nothing does.
+#[derive(Clone)]
+enum Rearm {
+    /// The first fetch failed in a root request: another request fetches
+    /// again once the material store changed. There is no entry of its own
+    /// to watch: no source gave material.
+    Acquire(Remembered),
+    /// A refresh of the material under `key` failed. The credential's cell
+    /// remembers that failure, not this one; a first fetch is made again
+    /// once the cell forgot it: that key's own entry moved, or another
+    /// holder's refresh under it succeeded (R-I7).
+    Refresh {
+        cell: Arc<CredentialCell>,
+        store: Arc<CredentialStore>,
+        key: String,
+    },
+}
+
 /// The cell's state, and how many first fetches are running (one per
 /// request at most, D34).
 ///
-/// Lock order: `state`, then `material`, `refresher`, `failure`.
+/// Lock order: `state`, then `material`, `refresh`, `failure`; then the
+/// credential cell's own locks, never the other way.
 struct CellState {
     state: CacheCredentialState,
     fetchers: usize,
@@ -305,8 +310,7 @@ impl CacheCredentialCell {
             }),
             enabled: AtomicBool::new(false),
             material: parking_lot::RwLock::new(None),
-            refresher: parking_lot::Mutex::new(None),
-            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh: parking_lot::Mutex::new(None),
             failure: parking_lot::Mutex::new(None),
             unfetched: AtomicU64::new(0),
             skips: Default::default(),
@@ -389,14 +393,21 @@ impl CacheCredentialCell {
         }
     }
 
-    /// Whether the remembered failure lets `request` fetch again: only
-    /// another root request, and only once the material store changed (D37).
-    /// No memory (a kind mismatch) never does.
+    /// Whether the remembered failure lets `request` fetch again (D37): a
+    /// failed first fetch, only in another root request and only once the
+    /// material store changed; a failed refresh, once the credential's cell
+    /// no longer remembers it (R-I7). No memory (a kind mismatch) never does.
     fn retryable(&self, request: &str, home: &std::path::Path) -> bool {
-        self.failure
-            .lock()
-            .as_ref()
-            .is_some_and(|f| f.request.as_deref() != Some(request) && f.store != store_stamp(home))
+        // Cloned out: the checks stat a file and take the credential cell's
+        // lock, neither under this one.
+        let failure = self.failure.lock().clone();
+        match failure {
+            None => false,
+            Some(Rearm::Acquire(f)) => {
+                f.request.as_deref() != Some(request) && f.store != store_stamp(home)
+            }
+            Some(Rearm::Refresh { cell, store, key }) => !cell.live.remembers(&key, &store),
+        }
     }
 
     /// An enabled cell holding a bearer that never lapses.
@@ -409,6 +420,7 @@ impl CacheCredentialCell {
             client: Arc::new(ClientMaterial::Bearer("T".into())),
             expires_at: None,
             acquired_at: SystemTime::now(),
+            key: "k".into(),
         }));
         cell
     }
@@ -452,14 +464,18 @@ impl CacheCredentialCell {
     /// The material for one operation of the cache's client.
     ///
     /// Usable material is returned as it is. Lapsed material is refreshed in
-    /// place: the source the first fetch chose re-runs in the sandbox this
-    /// engine kept for it, resolving nothing through the engine and taking no
-    /// result lock (D11, D29). The operation skips the cache instead, never
-    /// failing on it, when there is nothing to re-run in (`lapsed_under_lock`,
-    /// and the next pre-lock point makes a first fetch), when another process
+    /// place, through the credential's own cell: the refresh every run and
+    /// helper holding the credential shares (R-I13). An operation that finds
+    /// one in flight waits for it and takes its material; a failure the cell
+    /// remembers is this operation's answer with no source run (R-I7). The
+    /// source the first fetch chose re-runs in the sandbox this engine kept
+    /// for it, resolving nothing through the engine and taking no result
+    /// lock (D11, D29). The operation skips the cache instead, never failing
+    /// on it, when there is nothing to re-run in (`lapsed_under_lock`, and
+    /// the next pre-lock point makes a first fetch), when another process
     /// holds the credential lock past [`LAPSE_LOCK_WAIT`] (`credential_busy`),
-    /// or when the refresh failed: that disables the cache, remembered until
-    /// the material store changes (D37).
+    /// or when the refresh failed: that disables the cache until the cell
+    /// forgets the failure (D37).
     pub(super) async fn material_for_op(&self) -> object_store::Result<Arc<ClientMaterial>> {
         if let Some(client) = self.usable(SystemTime::now()) {
             return Ok(client);
@@ -467,37 +483,40 @@ impl CacheCredentialCell {
         if !self.enabled() {
             return Err(self.skip(self.not_enabled()));
         }
-        let Some(refresher) = self.refresher.lock().clone() else {
+        let refresh = self.refresh.lock().clone();
+        let held = self.material.read().clone();
+        // A source that would resolve through the engine to re-run (a
+        // target, a runner, credentials of its own) is never re-run here:
+        // the operation may run while a frame holds its lock.
+        let (Some(refresh), Some(held)) =
+            (refresh.filter(|r| r.refresher.runs_without_engine()), held)
+        else {
             self.unfetch();
             return Err(self.skip(CacheSkipReason::LapsedUnderLock));
         };
-        // One refresh at a time: a second operation waits on the first one's
-        // process run, bounded by the source's timeout, then takes its result.
-        let _serial = self.refresh_lock.lock().await;
-        if let Some(client) = self.usable(SystemTime::now()) {
-            return Ok(client);
-        }
-        if !self.enabled() {
-            return Err(self.skip(self.not_enabled()));
-        }
-        let Some(engine) = refresher.engine.upgrade() else {
-            self.unfetch();
-            return Err(self.skip(CacheSkipReason::LapsedUnderLock));
-        };
-        let rerun = engine
-            .rerun_without_engine(
-                &self.credential,
-                &refresher.def,
-                refresher.source_index,
-                LAPSE_LOCK_WAIT,
-            )
-            .await;
-        match rerun {
-            Ok(Rerun::Acquired(acquired)) => {
+        let refreshed = refresh_shared(
+            &refresh.cell,
+            &refresh.refresher,
+            &refresh.store,
+            &refresh.clock,
+            &held.key,
+            &self.credential,
+            held.expires_at,
+        )
+        .await;
+        match refreshed {
+            SharedRefresh::Acquired(acquired) => {
                 match client_material(self.backend_kind, &acquired.material) {
                     Ok(client) => {
                         let held = Held::of(client, &acquired);
                         let client = Arc::clone(&held.client);
+                        // Only into a cell still enabled: one another
+                        // operation disabled or handed back stays so.
+                        let st = self.state.lock();
+                        if st.state != CacheCredentialState::Enabled {
+                            drop(st);
+                            return Err(self.skip(self.not_enabled()));
+                        }
                         *self.material.write() = Some(Arc::new(held));
                         Ok(client)
                     }
@@ -511,25 +530,34 @@ impl CacheCredentialCell {
                     }
                 }
             }
-            Ok(Rerun::NoSandbox) => {
+            SharedRefresh::CannotRefresh(why) => {
+                tracing::debug!(
+                    cache = %self.cache,
+                    credential = %self.credential,
+                    %why,
+                    "cache credential lapsed and cannot be refreshed in place"
+                );
                 self.unfetch();
                 Err(self.skip(CacheSkipReason::LapsedUnderLock))
             }
-            Ok(Rerun::Busy) => Err(self.skip(CacheSkipReason::CredentialBusy)),
-            // Its own request is never cancelled; a cancellation from below
-            // is not a failure to remember (D30).
-            Err(e) if hplugin::error::is_cancelled(&e) => {
-                Err(self.skip(CacheSkipReason::CredentialBusy))
-            }
-            Err(e) => {
-                let (line, _) =
-                    crate::engine::remote_cache::one_line(&hcore::hmemoizer::chain_message(&e));
+            SharedRefresh::Busy => Err(self.skip(CacheSkipReason::CredentialBusy)),
+            // Not the source's answer (a stop, D30): the cache stays enabled
+            // and the next operation tries again.
+            SharedRefresh::Failed {
+                remembered: false, ..
+            } => Err(self.skip(CacheSkipReason::CredentialBusy)),
+            SharedRefresh::Failed {
+                message,
+                remembered: true,
+            } => {
+                let (line, _) = crate::engine::remote_cache::one_line(&message);
                 self.disable_enabled(
                     CacheDisablePhase::Refresh,
                     format!("could not be refreshed ({line})"),
-                    Some(Remembered {
-                        request: None,
-                        store: store_stamp(&engine.home),
+                    Some(Rearm::Refresh {
+                        cell: Arc::clone(&refresh.cell),
+                        store: Arc::clone(&refresh.store),
+                        key: held.key.clone(),
                     }),
                 );
                 Err(self.skip(CacheSkipReason::Disabled))
@@ -546,20 +574,16 @@ impl CacheCredentialCell {
         }
         self.enabled.store(false, Ordering::Release);
         *self.material.write() = None;
-        *self.refresher.lock() = None;
+        *self.refresh.lock() = None;
         self.unfetched.fetch_add(1, Ordering::Relaxed);
         st.state = CacheCredentialState::NotBootstrapped;
     }
 
-    /// Disable an enabled cache whose refresh failed. A cell that is no
+    /// Disable an enabled cache whose refresh failed, or whose refreshed
+    /// material does not fit it. A cell that is no
     /// longer enabled (another operation unfetched or disabled it first) is
     /// left as it is.
-    fn disable_enabled(
-        &self,
-        phase: CacheDisablePhase,
-        reason: String,
-        failure: Option<Remembered>,
-    ) {
+    fn disable_enabled(&self, phase: CacheDisablePhase, reason: String, failure: Option<Rearm>) {
         let mut st = self.state.lock();
         if st.state == CacheCredentialState::Enabled {
             self.disable_locked(&mut st, phase, reason, failure);
@@ -568,15 +592,15 @@ impl CacheCredentialCell {
 
     /// Disable the cache for the rest of the run, with the one warning naming
     /// the sign-in command when signing in can help. `failure` is what lets a
-    /// later root request fetch again once the material store changed (D37);
-    /// `None` never does. The typed event goes out through
+    /// later root request fetch again (D37, see [`Self::retryable`]); `None`
+    /// never does. The typed event goes out through
     /// [`Self::take_disable_report`].
     fn disable_locked(
         &self,
         st: &mut CellState,
         phase: CacheDisablePhase,
         reason: String,
-        failure: Option<Remembered>,
+        failure: Option<Rearm>,
     ) {
         let sign_in = if phase.sign_in_helps() {
             format!(" To sign in again, run `{}`", self.remedy)
@@ -595,7 +619,7 @@ impl CacheCredentialCell {
         );
         self.enabled.store(false, Ordering::Release);
         *self.material.write() = None;
-        *self.refresher.lock() = None;
+        *self.refresh.lock() = None;
         *self.failure.lock() = failure;
         st.reported = false;
         st.state = CacheCredentialState::Disabled {
@@ -694,20 +718,20 @@ impl FetchClaim {
     /// Enable the cell unless another request settled it first. The
     /// material goes in before the flag: a reader that sees the cell enabled
     /// finds it.
-    fn enable(self, held: Held, refresher: Option<Arc<Refresher>>) {
+    fn enable(self, held: Held, refresh: Option<Arc<CacheRefresh>>) {
         let cell = &self.cell;
         let mut st = cell.state.lock();
         if st.state != CacheCredentialState::Fetching {
             return;
         }
         *cell.material.write() = Some(Arc::new(held));
-        *cell.refresher.lock() = refresher;
+        *cell.refresh.lock() = refresh;
         st.state = CacheCredentialState::Enabled;
         cell.enabled.store(true, Ordering::Release);
     }
 
     /// Disable the cell unless another request settled it first.
-    fn disable(self, phase: CacheDisablePhase, reason: String, failure: Option<Remembered>) {
+    fn disable(self, phase: CacheDisablePhase, reason: String, failure: Option<Rearm>) {
         let mut st = self.cell.state.lock();
         if st.state == CacheCredentialState::Fetching {
             self.cell.disable_locked(&mut st, phase, reason, failure);
@@ -1263,15 +1287,25 @@ impl Engine {
         let fetched = self
             .acquire_credential(&rs.for_cache_fetch(credential), credential, &Chain::root())
             .await;
-        // What a lapse re-runs, installed with the material (D29).
-        let refresher = match &fetched {
-            Ok(acquired) => self.refresher(rs, credential, acquired).await.map(Arc::new),
+        // What a lapse re-runs, installed with the material (D29), in the
+        // credential's own cell: the one a run or helper holding the
+        // credential refreshes through, the root chain's.
+        let refresh = match &fetched {
+            Ok(acquired) => self.refresher(rs, credential, acquired).await.map(|r| {
+                Arc::new(CacheRefresh::new(
+                    self.credential_cache
+                        .cell(&credential.format(), Chain::root().keys()),
+                    r,
+                    CredentialStore::new(&self.home),
+                    Clock::new(Arc::clone(&self.wall_clock)),
+                ))
+            }),
             Err(_) => None,
         };
         for (cell, claim) in claims {
             match &fetched {
                 Ok(acquired) => match client_material(cell.backend_kind, &acquired.material) {
-                    Ok(client) => claim.enable(Held::of(client, acquired), refresher.clone()),
+                    Ok(client) => claim.enable(Held::of(client, acquired), refresh.clone()),
                     Err(mismatch) => claim.disable(
                         CacheDisablePhase::Kind,
                         format!("does not fit the cache: {mismatch}"),
@@ -1299,10 +1333,10 @@ impl Engine {
                     claim.disable(
                         CacheDisablePhase::Acquire,
                         format!("could not be acquired ({line})"),
-                        Some(Remembered {
+                        Some(Rearm::Acquire(Remembered {
                             request: Some(request.clone()),
                             store: store_stamp(&self.home),
-                        }),
+                        })),
                     );
                 }
             }
@@ -1603,13 +1637,15 @@ impl Engine {
             .get_spec(rs.clone(), credential)
             .await
             .ok()?;
-        let def = parse_declaration(&spec).ok()?;
+        let def = crate::engine::credential::parse_for_fetch(&spec).ok()?;
         def.sources.get(acquired.source_index)?;
-        Some(Refresher {
-            engine: Arc::downgrade(self),
+        // A cache credential is acquired under the root chain (above).
+        Some(Refresher::new(
+            self,
             def,
-            source_index: acquired.source_index,
-        })
+            acquired.source_index,
+            &Chain::root(),
+        ))
     }
 }
 
@@ -1646,6 +1682,7 @@ fn emit_closure_disabled(rs: &RequestState, caches: &[&str], credential: &Addr, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::credential::Material;
     use object_store::client::{HttpError, HttpErrorKind};
 
     fn material(fields: &[(&str, &str)]) -> Material {
@@ -1976,16 +2013,17 @@ mod tests {
                 client: Arc::new(ClientMaterial::Bearer("t".into())),
                 expires_at: None,
                 acquired_at: SystemTime::now(),
+                key: "k".into(),
             },
             None,
         );
         second.disable(
             CacheDisablePhase::Acquire,
             "could not be acquired (x)".into(),
-            Some(Remembered {
+            Some(Rearm::Acquire(Remembered {
                 request: Some("r2".into()),
                 store: store_stamp(home.path()),
-            }),
+            })),
         );
         assert!(cell.enabled(), "the first to settle wins");
         assert!(
@@ -2028,10 +2066,10 @@ mod tests {
         cell.claim("r1", home.path()).expect("claim").disable(
             CacheDisablePhase::Acquire,
             "could not be acquired (x)".into(),
-            Some(Remembered {
+            Some(Rearm::Acquire(Remembered {
                 request: Some("r1".into()),
                 store: None,
-            }),
+            })),
         );
         match cell.take_disable_report() {
             Some(BuildEventKind::RemoteCacheDisabled {
@@ -2051,10 +2089,10 @@ mod tests {
         assert!(cell.take_disable_report().is_none(), "reported once");
 
         // Another request retries (the store changed) and fails again.
-        *cell.failure.lock() = Some(Remembered {
+        *cell.failure.lock() = Some(Rearm::Acquire(Remembered {
             request: Some("r1".into()),
             store: Some(SystemTime::UNIX_EPOCH),
-        });
+        }));
         let store = crate::engine::credential_store::store_root(home.path());
         std::fs::create_dir_all(&store).expect("store dir");
         cell.claim("r2", home.path()).expect("retry").disable(
@@ -2074,9 +2112,11 @@ mod tests {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
         let cell = CacheCredentialCell::new("main", &addr, "http");
         let home = hcore::fsutil::tempdir().expect("home");
-        let failed_in = |request: &str| Remembered {
-            request: Some(request.to_owned()),
-            store: store_stamp(home.path()),
+        let failed_in = |request: &str| {
+            Rearm::Acquire(Remembered {
+                request: Some(request.to_owned()),
+                store: store_stamp(home.path()),
+            })
         };
         cell.claim("r1", home.path()).expect("claim").disable(
             CacheDisablePhase::Acquire,
@@ -2108,6 +2148,222 @@ mod tests {
             CacheCredentialState::NotBootstrapped,
             "a cancelled retry is not remembered (D30)"
         );
+    }
+
+    mod shared_refresh {
+        use super::*;
+        use crate::engine::credential::Rerun;
+        use crate::engine::live_credential::{
+            FailReason, FakeRun, LiveCredential, LiveRun, Outcome,
+        };
+        use futures::FutureExt as _;
+        use hbuiltins::plugincredential::{CredentialDef, SourceDecl, SourceKind};
+        use std::sync::atomic::AtomicUsize;
+
+        fn now_secs() -> u64 {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        }
+
+        fn env_def() -> CredentialDef {
+            CredentialDef {
+                sources: vec![SourceDecl {
+                    kind: SourceKind::Env {
+                        names: vec!["X".to_string()],
+                        yields: None,
+                    },
+                    when: None,
+                    credentials: vec![],
+                    present: None,
+                    hint: None,
+                }],
+                present: None,
+                ttl: None,
+            }
+        }
+
+        /// `{token}` under `key`, expiring at `expires_at`.
+        fn acquired(token: &str, key: &str, expires_at: u64) -> Acquired {
+            Acquired {
+                material: Material {
+                    expires_at: Some(expires_at),
+                    ..material(&[("token", token)])
+                },
+                source: "env(X)".into(),
+                source_index: 0,
+                acquired_at: SystemTime::now(),
+                key: key.into(),
+                from_disk: false,
+            }
+        }
+
+        /// A cache enabled on lapsed material under `key`, refreshing
+        /// through `cell` with `run`.
+        fn lapsed_cache(
+            cell: &Arc<CredentialCell>,
+            home: &std::path::Path,
+            key: &str,
+            run: FakeRun,
+        ) -> Arc<CacheCredentialCell> {
+            let cache = CacheCredentialCell::new("main", &addr("//auth:c"), "http");
+            let lapsed = acquired("old", key, 1);
+            let client = client_material("http", &lapsed.material).expect("bearer");
+            let refresh = CacheRefresh::new(
+                Arc::clone(cell),
+                Refresher::fake(env_def(), 0, run),
+                CredentialStore::new(home),
+                Clock::fake(SystemTime::now()).0,
+            );
+            cache
+                .claim("r1", home)
+                .expect("claim")
+                .enable(Held::of(client, &lapsed), Some(Arc::new(refresh)));
+            cache
+        }
+
+        /// A run's (or helper's) hold on the same credential, lapsed, on
+        /// `cell`, with a refresher of its own running `run`.
+        fn lapsed_holder(
+            cell: &Arc<CredentialCell>,
+            home: &std::path::Path,
+            key: &str,
+            run: FakeRun,
+        ) -> Arc<LiveCredential> {
+            LiveCredential::with_parts(
+                &addr("//auth:c"),
+                acquired("old", key, 1),
+                Arc::clone(cell),
+                Arc::new(Refresher::fake(env_def(), 0, run)),
+                CredentialStore::new(home),
+                Clock::fake(SystemTime::now()).0,
+                LiveRun::detached(),
+            )
+        }
+
+        /// R-I13: a cache operation and a helper finding one credential
+        /// lapsed share one refresh: the source runs once and both take its
+        /// material.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cache_and_a_helper_share_one_refresh() {
+            let home = hcore::fsutil::tempdir().expect("home");
+            let key = "shared-key";
+            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let run: FakeRun = {
+                let (calls, gate) = (Arc::clone(&calls), Arc::clone(&gate));
+                Arc::new(move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let gate = Arc::clone(&gate);
+                    let a = acquired(&format!("new-{n}"), "shared-key", now_secs() + 7200);
+                    async move {
+                        drop(gate.acquire().await);
+                        Ok(Rerun::Acquired(a))
+                    }
+                    .boxed()
+                })
+            };
+            let cell = Arc::new(CredentialCell::default());
+            let cache = lapsed_cache(&cell, home.path(), key, Arc::clone(&run));
+            let holder = lapsed_holder(&cell, home.path(), key, run);
+
+            let op = tokio::spawn({
+                let cache = Arc::clone(&cache);
+                async move { cache.material_for_op().await }
+            });
+            let helper = tokio::spawn(async move { holder.current().await });
+            // Both wait on the gated run before it may finish.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gate.add_permits(2);
+            let (op, helper) =
+                tokio::time::timeout(Duration::from_secs(30), async { (op.await, helper.await) })
+                    .await
+                    .expect("no deadlock");
+            let client = op.expect("join").expect("the cache refreshed");
+            assert!(
+                matches!(&*client, ClientMaterial::Bearer(t) if t == "new-1"),
+                "the cache took the shared run's material"
+            );
+            let material = helper.expect("join").expect("the helper refreshed");
+            assert_eq!(
+                material.fields.get("token").map(String::as_str),
+                Some("new-1")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "one source run");
+            assert!(cache.enabled());
+        }
+
+        /// R-I7, D37: a refresh failure is one memory per credential. The
+        /// cache's failure is a helper's answer with no source run, and it
+        /// re-arms the cache when that credential's own entry is written,
+        /// never on an unrelated credential's write.
+        #[tokio::test]
+        async fn a_failure_is_shared_and_rearms_on_its_own_entry_only() {
+            let home = hcore::fsutil::tempdir().expect("home");
+            let key = "failing-key";
+            let calls = Arc::new(AtomicUsize::new(0));
+            let run: FakeRun = {
+                let calls = Arc::clone(&calls);
+                Arc::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Err(anyhow::anyhow!("the vendor CLI says no")) }.boxed()
+                })
+            };
+            let cell = Arc::new(CredentialCell::default());
+            let cache = lapsed_cache(&cell, home.path(), key, Arc::clone(&run));
+
+            let err = cache.material_for_op().await.expect_err("failed");
+            assert!(is_credential_skip(&anyhow::Error::new(err)));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            match cache.state() {
+                CacheCredentialState::Disabled { phase, reason, .. } => {
+                    assert_eq!(phase, CacheDisablePhase::Refresh);
+                    assert!(reason.contains("says no"), "{reason}");
+                }
+                other => panic!("not disabled: {other:?}"),
+            }
+
+            // A helper holding the credential takes the same failure.
+            let holder = lapsed_holder(&cell, home.path(), key, run);
+            let outcome = holder.refresh().await;
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Failed {
+                        reason: FailReason::StoreStampUnchanged,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "no second source run");
+
+            let store = CredentialStore::new(home.path());
+            let entry = Material {
+                expires_at: Some(now_secs() + 3600),
+                ..material(&[("token", "y")])
+            };
+            store
+                .put(
+                    "another-key",
+                    "//auth:other",
+                    "env(Y)",
+                    &entry,
+                    SystemTime::now(),
+                )
+                .expect("put");
+            assert!(
+                cache.claim("r2", home.path()).is_none(),
+                "another credential's write does not re-arm it"
+            );
+            store
+                .put(key, "//auth:c", "env(X)", &entry, SystemTime::now())
+                .expect("put");
+            assert!(
+                cache.claim("r2", home.path()).is_some(),
+                "its own entry's write re-arms it"
+            );
+        }
     }
 
     /// D33: lapsed material with nothing to re-run it in skips the operation

@@ -2,23 +2,30 @@
 //! protocol, `oci.docker`.
 //!
 //! A credential presents it with `helper = {"presenter": "oci.docker",
-//! "registries": [...]}` (or `heph.auth.docker(...)`); the rest of that dict is
-//! this presenter's config, which it checks itself. A workspace that does not
-//! configure the `oci` plugin is refused at parse, naming the component.
+//! "registries": [...]}` (or `heph.oci.docker(...)`, the plugin's one BUILD
+//! function); the rest of that dict is this presenter's config, which it
+//! checks itself. A workspace that does not configure the `oci` plugin is
+//! refused at parse, naming the component.
 //!
 //! A token-only source (`bearer`) needs the helper's `username`, the name the
 //! registry takes the token under: without it the kind check refuses the
 //! source at parse (the presenter's `requires`).
 
+use hcore::htvalue::Value;
+use hcore::htvalue::signature::{Param, ParamType};
+use hplugin::credential::declare::{self, presentation_ty_with};
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_fields, is_write, json_line, no_deferred, path_string,
     require, strings,
 };
 use hplugin::credential::{
-    AcceptedField, CheckRequest, Claim, CredentialPresenter, HelperFieldType, PresentRequest,
-    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
+    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, HelperField,
+    HelperFieldType, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
+    UnmatchedRequest, credential_shim, helper_dict_ty,
 };
+use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Every presenter the oci plugin provides.
@@ -26,14 +33,75 @@ pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
     vec![Arc::new(Docker)]
 }
 
-/// The executable name Docker resolves `credHelpers: {…: "heph"}` to; the host
-/// writes it as a shim that execs the helper argv.
+/// The oci plugin's BUILD functions, named `plugin` (its configured name):
+/// `heph.oci.docker`. Pure: it reads only its arguments.
+pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
+    vec![declare::pure_fn_positional(
+        plugin,
+        "docker",
+        vec![Param::required("registries", declare::strs())],
+        vec![Param::optional(
+            "username",
+            ParamType::String,
+            Value::Null(),
+        )],
+        presentation_ty_with(helper_dict_ty(COMPONENT, &docker_helper_fields())),
+        "Present the credential through the **Docker credential-helper** protocol: \
+         heph writes one `DOCKER_CONFIG` directory per target whose `credHelpers` \
+         names each registry of each of its `oci.docker` credentials, and prepends \
+         the directory holding this credential's `docker-credential-heph-<id>` shim \
+         to `PATH`. This is the only presentation that touches `PATH`, because \
+         Docker resolves a helper by executable name. `username` is the name a \
+         token-only credential is answered under, the registry's own convention \
+         (`oauth2accesstoken` for Artifact Registry, `x-access-token` for ghcr.io, \
+         `AWS` for ECR); the material's own username wins. Without it the material \
+         must hold one, and a token-only source is refused at parse.",
+        docker,
+    )]
+}
+
+/// `heph.oci.docker(registries, username = None)`: the `oci.docker` helper
+/// for `registries`. `username` is set only when passed, so a declaration
+/// without it keeps its resolution key.
+fn docker(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    let func = format!("heph.{plugin}.docker");
+    let registries = declare::positional_strings(args, &func, "`registries`")?;
+    let mut helper = HashMap::from([
+        (
+            "presenter".to_string(),
+            Value::String(COMPONENT.to_string()),
+        ),
+        (
+            "registries".to_string(),
+            Value::List(registries.into_iter().map(Value::String).collect()),
+        ),
+    ]);
+    if let Some(username) = declare::opt_string(args, &func, "username")? {
+        helper.insert("username".to_string(), Value::String(username));
+    }
+    Ok(Value::Map(HashMap::from([(
+        "helper".to_string(),
+        Value::Map(helper),
+    )])))
+}
+
+/// The helper name a credential's `credHelpers` entries take, per credential
+/// ([`credential_shim`]): `heph-<id>`.
+const DOCKER_HELPER: &str = "heph";
+
+/// The executable Docker resolves `credHelpers: {…: "heph-<id>"}` to, per
+/// credential ([`credential_shim`]): `docker-credential-heph-<id>`. The host
+/// writes it as a shim that execs that credential's helper argv.
 pub const DOCKER_SHIM: &str = "docker-credential-heph";
 
-/// The presenter's config file, under its `docker` subdirectory.
+/// The config file, merged across one consumer's `oci.docker` credentials
+/// into its `docker` subdirectory.
 const DOCKER_CONFIG_FILE: &str = "config.json";
 /// The subdirectory `DOCKER_CONFIG` names.
 const DOCKER_SUBDIR: &str = "docker";
+/// A section's entries: the registry as listed, and the helper it names.
+const REGISTRY_ENTRY: &str = "registry";
+const HELPER_ENTRY: &str = "helper";
 
 /// The material spellings accepted, first present wins.
 const DOCKER_SECRET: &[&str] = &["token", "password", "secret", "value"];
@@ -59,9 +127,18 @@ struct DockerConfig {
 
 /// The `requires` hint for material with no username: what to set instead.
 const USERNAME_HINT: &str = "A registry takes a token as the password of basic auth, under a \
-     username of its own convention: pass it as `username = \"…\"` to `heph.auth.docker` (the \
+     username of its own convention: pass it as `username = \"…\"` to `heph.oci.docker` (the \
      helper's `username`), e.g. `oauth2accesstoken` for Artifact Registry, `x-access-token` for \
      ghcr.io, `AWS` for ECR";
+
+/// [`DockerConfig`]'s fields, as the declaration types them for a BUILD
+/// file, and as `heph.oci.docker`'s return type names them.
+fn docker_helper_fields() -> Vec<HelperField> {
+    helper_fields(&[
+        ("registries", HelperFieldType::Strings),
+        ("username", HelperFieldType::String),
+    ])
+}
 
 /// The Docker credential-helper protocol, via a `docker-credential-heph` shim
 /// and a generated `DOCKER_CONFIG` directory.
@@ -80,17 +157,46 @@ fn registry_key(s: &str) -> &str {
     s.strip_suffix('/').unwrap_or(s)
 }
 
+/// What two credentials of one consumer are compared by: the registry as
+/// compared ([`registry_key`]), lowercased, since a host name is
+/// case-insensitive.
+fn registry_claim(s: &str) -> String {
+    registry_key(s).to_ascii_lowercase()
+}
+
+/// The sentence for one registry presented by two credentials, read after
+/// "… declares both A and B, and".
+fn registry_clash(registry: &str) -> String {
+    format!(
+        "both present the docker registry `{registry}` — Docker asks one helper per registry, so \
+         drop `{registry}` from one of them"
+    )
+}
+
+fn section_entry<'a>(s: &'a ConfigSection, key: &str) -> anyhow::Result<&'a str> {
+    s.entries
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("a docker config section has no `{key}`"))
+}
+
 impl CredentialPresenter for Docker {
     fn name(&self) -> &str {
         "docker"
     }
 
+    /// No per-credential file: the config is merged across the consumer's
+    /// `oci.docker` credentials, because `DOCKER_CONFIG` names one directory.
+    /// The shim is per credential, so the merged config can point each
+    /// registry at the credential that declared it.
     fn declaration(&self) -> PresenterDecl {
         PresenterDecl {
             env: exact(&["DOCKER_CONFIG"]),
-            files: strings(&[DOCKER_CONFIG_FILE]),
             subdir: Some(DOCKER_SUBDIR.to_string()),
-            shims: strings(&[DOCKER_SHIM]),
+            config_keys: strings(&[REGISTRY_ENTRY, HELPER_ENTRY]),
+            merged_files: strings(&[DOCKER_CONFIG_FILE]),
+            credential_shims: strings(&[DOCKER_SHIM]),
             accepts: vec![
                 accepts("secret", DOCKER_SECRET, true),
                 accepts("username", USERNAME, false),
@@ -98,10 +204,7 @@ impl CredentialPresenter for Docker {
             responds: true,
             reads_request: true,
             owned_names: strings(&[DOCKER_SUBDIR]),
-            helper_fields: helper_fields(&[
-                ("registries", HelperFieldType::Strings),
-                ("username", HelperFieldType::String),
-            ]),
+            helper_fields: docker_helper_fields(),
             ..PresenterDecl::default()
         }
     }
@@ -123,7 +226,9 @@ impl CredentialPresenter for Docker {
         ])
     }
 
-    /// A credHelpers map with no registry authenticates nothing.
+    /// A credHelpers map with no registry authenticates nothing. Each
+    /// registry is claimed: two credentials of one consumer presenting one
+    /// registry are refused, naming both, since Docker asks one helper.
     fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
         no_deferred(COMPONENT, &req.config, &[])?;
@@ -139,27 +244,98 @@ impl CredentialPresenter for Docker {
                  auth without one; leave it unset to use the material's own"
             );
         }
-        Ok(Vec::new())
-    }
-
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
-        let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
-        let cred_helpers: serde_json::Map<String, serde_json::Value> = cfg
+        Ok(cfg
             .registries
             .iter()
-            .map(|r| (r.clone(), serde_json::Value::String("heph".to_string())))
+            .map(|r| {
+                let key = registry_claim(r);
+                Claim {
+                    clash: registry_clash(&key),
+                    label: key.clone(),
+                    key,
+                }
+            })
+            .collect())
+    }
+
+    /// One section per registry, naming this credential's helper; the
+    /// config itself is the merge's.
+    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+        let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
+        let helper = credential_shim(DOCKER_HELPER, &req.credential);
+        let sections = cfg
+            .registries
+            .iter()
+            .map(|r| ConfigSection {
+                claims: vec![registry_claim(r)],
+                entries: vec![
+                    (REGISTRY_ENTRY.to_string(), r.clone()),
+                    (HELPER_ENTRY.to_string(), helper.clone()),
+                ],
+            })
+            .collect();
+        Ok(Rendered {
+            sections,
+            // Docker resolves a helper by executable name, so the shim has to
+            // exist under that exact name somewhere on PATH: this
+            // credential's own, which its sections name.
+            shims: vec![credential_shim(DOCKER_SHIM, &req.credential)],
+            ..Rendered::default()
+        })
+    }
+
+    /// One config per consumer, because `DOCKER_CONFIG` names one
+    /// directory: every `oci.docker` credential's registries, each pointing
+    /// at its own credential's helper, and `DOCKER_CONFIG` naming it.
+    ///
+    /// A registry two credentials present is refused, naming both: Docker
+    /// asks one helper per registry, so one identity would silently lose.
+    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+        let mut by_registry: BTreeMap<&str, (&str, &str, &str)> = BTreeMap::new();
+        for part in &req.parts {
+            for s in &part.sections {
+                let Some(claim) = s.claims.first() else {
+                    anyhow::bail!(
+                        "a docker config section of {} claims no registry",
+                        part.credential
+                    );
+                };
+                let entry = (
+                    part.credential.as_str(),
+                    section_entry(s, REGISTRY_ENTRY)?,
+                    section_entry(s, HELPER_ENTRY)?,
+                );
+                match by_registry.get(claim.as_str()) {
+                    Some((other, ..)) if *other != part.credential => {
+                        anyhow::bail!("{other} and {} {}", part.credential, registry_clash(claim))
+                    }
+                    // One credential listing a registry twice: the first
+                    // spelling.
+                    Some(_) => {}
+                    None => {
+                        by_registry.insert(claim, entry);
+                    }
+                }
+            }
+        }
+        if by_registry.is_empty() {
+            return Ok(Merged::default());
+        }
+        // In registry order: the file is a function of the declarations,
+        // whatever order the credentials came in.
+        let cred_helpers: serde_json::Map<String, serde_json::Value> = by_registry
+            .values()
+            .map(|(_, registry, helper)| {
+                (
+                    (*registry).to_string(),
+                    serde_json::Value::String((*helper).to_string()),
+                )
+            })
             .collect();
         let doc = serde_json::json!({ "credHelpers": cred_helpers });
-        Ok(Rendered {
+        Ok(Merged {
             files: BTreeMap::from([(DOCKER_CONFIG_FILE.to_string(), doc.to_string().into_bytes())]),
-            env: BTreeMap::from([(
-                "DOCKER_CONFIG".to_string(),
-                path_string(&req.dir.join(DOCKER_SUBDIR)),
-            )]),
-            // Docker resolves a helper by executable name, so the shim has to
-            // exist under that exact name somewhere on PATH.
-            shims: vec![DOCKER_SHIM.to_string()],
-            ..Rendered::default()
+            env: BTreeMap::from([("DOCKER_CONFIG".to_string(), path_string(&req.dir))]),
         })
     }
 

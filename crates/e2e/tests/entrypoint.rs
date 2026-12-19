@@ -1563,6 +1563,64 @@ target(name = "nocred", driver = "bash", entrypoint = True, credentials = ["//au
     Ok(())
 }
 
+/// Refresh ahead reaches an invocation as it does a build (R-I2): a tool
+/// holding a 20 s credential presented as a file sees the file rewritten
+/// with a fresh token while it runs, before the first one expired. The
+/// timers run with a 1 s floor and slice, so the refresh comes about 5 s in.
+#[tokio::test]
+async fn an_entrypoint_run_refreshes_its_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = Workspace::with_refresh_timing(heph::engine::credential_refresh::Timing {
+        floor: Duration::from_secs(1),
+        slice: Duration::from_secs(1),
+    });
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "c", driver = "auth.credential", ttl = "20s",
+       sources = [heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; printf '{{\"token\":\"t%s\"}}' $n"], fields = {{"token": "token"}})],
+       present = {{"files": {{"tok": "${{token}}"}}, "env": {{"TOK_FILE": "${{file:tok}}"}}}})
+"#,
+            c = counter.display()
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "ep", driver = "bash", entrypoint = True, credentials = ["//auth:c"],
+       run = ['first=$(cat "$TOK_FILE"); i=0',
+              'while [ "$(cat "$TOK_FILE")" = "$first" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done',
+              'printf "%s %s" "$first" "$(cat "$TOK_FILE")" > "$HEPH_TEST_OUT"'])
+"#,
+    );
+    let out = ws.dir.path().join("out.txt");
+    let started = std::time::Instant::now();
+    let exit = exited(invoke(&ws.engine, request("//app:ep", ws.dir.path(), &[], &out)?).await);
+    assert_eq!(exit, Exit::Code(0));
+    assert_eq!(
+        read(&out)?,
+        "t1 t2",
+        "the tool sees its presented file rewritten"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "refreshed before the 20 s token expired: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter)?.lines().count(),
+        2,
+        "the fetch, then one refresh"
+    );
+    assert!(
+        invoke_sandboxes(&ws.engine, "app", "ep").is_empty(),
+        "the sandbox, credential directory included, is gone with the run"
+    );
+    Ok(())
+}
+
 /// While the tool runs, `gc` takes neither its sandbox nor anything in it:
 /// the closure read after the sweep is whole (N3, N10).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -54,7 +54,7 @@ const MARKER_IMAGE: &str = "heph-e2e-oci-runner:marker";
 ///
 /// Deliberately not `docker info` either: it walks every configured builder, so
 /// one stale context makes it hang — the reason the sibling suite avoids it.
-fn docker_ready() -> bool {
+pub(super) fn docker_ready() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         let Ok(out) = Command::new("docker")
@@ -100,7 +100,14 @@ fn build_image(tag: &str, marker: &str) -> bool {
 
 /// Build the marker image: a real base (the runner needs a shell to hold the
 /// container open) plus a file that only exists inside it.
-fn build_marker_image() -> bool {
+pub(super) fn build_marker_image() -> bool {
+    build_marker_image_as(MARKER_IMAGE)
+}
+
+/// [`build_marker_image`] under `tag`. A test in another module builds its own
+/// tag: tests run as concurrent processes, and a build that moves a shared tag
+/// can leave another test's resolved image id gone by the time it runs it.
+pub(super) fn build_marker_image_as(tag: &str) -> bool {
     let Ok(dir) = tempfile::tempdir() else {
         return false;
     };
@@ -113,7 +120,7 @@ fn build_marker_image() -> bool {
         return false;
     }
     Command::new("docker")
-        .args(["build", "-t", MARKER_IMAGE, "."])
+        .args(["build", "-t", tag, "."])
         .current_dir(dir.path())
         .output()
         .map(|o| o.status.success())

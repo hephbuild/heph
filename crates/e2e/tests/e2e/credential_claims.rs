@@ -72,10 +72,10 @@ async fn refused(creds: &[(&str, &[&str])]) -> anyhow::Result<String> {
     }
 }
 
-const DEFAULT: &str = "heph.auth.aws_process()";
-const ECR: &str = r#"heph.auth.aws_process(profile = "ecr")"#;
-const SHARED: &str = r#"heph.auth.aws_process(profile = "shared")"#;
-const X_AND_DEFAULT: &str = r#"heph.auth.aws_process(profile = "x", default = True)"#;
+const DEFAULT: &str = "heph.aws.process()";
+const ECR: &str = r#"heph.aws.process(profile = "ecr")"#;
+const SHARED: &str = r#"heph.aws.process(profile = "shared")"#;
+const X_AND_DEFAULT: &str = r#"heph.aws.process(profile = "x", default = True)"#;
 const ENV_ROLE: &str = r#"{"env": {"AWS_ROLE_ARN": "${token}"}}"#;
 const ENV_ROLE_AND_HELPER: &str =
     r#"{"env": {"AWS_ROLE_ARN": "${token}"}, "helper": {"presenter": "aws", "profile": "ecr"}}"#;

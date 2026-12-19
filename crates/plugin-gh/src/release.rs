@@ -187,7 +187,7 @@ fn base_url(arg: &str, url: &str) -> anyhow::Result<String> {
 /// Every character but RFC 3986's unreserved set is percent-encoded in a path
 /// segment, so a tag or asset name reaches the server as written whatever it
 /// contains.
-const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+pub(crate) const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')

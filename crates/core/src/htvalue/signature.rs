@@ -731,24 +731,24 @@ mod tests {
     /// union, a struct, a map and a list, in sorted key order.
     #[test]
     fn a_container_mismatch_names_the_offending_path_and_value() {
-        let dialect = ParamType::one_of(["aws", "docker"]);
+        let presenter = ParamType::one_of(["aws", "oci.docker"]);
         let present = ParamType::strukt(vec![
             ("env", ParamType::map(ParamType::String)),
             (
                 "helper",
                 ParamType::union(vec![
-                    dialect.clone(),
-                    ParamType::strukt(vec![("dialect", dialect)]),
+                    presenter.clone(),
+                    ParamType::strukt(vec![("presenter", presenter)]),
                 ]),
             ),
         ]);
         let v = map(&[("helper", s("k8s"))]);
         assert_eq!(present.describe_mismatch(&v), r#"map (`helper`: "k8s")"#);
         // Into the union's struct member, then its literal field.
-        let v = map(&[("helper", map(&[("dialect", s("gcp"))]))]);
+        let v = map(&[("helper", map(&[("presenter", s("gcp"))]))]);
         assert_eq!(
             present.describe_mismatch(&v),
-            r#"map (`helper.dialect`: "gcp")"#
+            r#"map (`helper.presenter`: "gcp")"#
         );
         // An unknown key, and the first offender in sorted order.
         let v = map(&[("zzz", s("x")), ("env", map(&[("B", Value::Int(1))]))]);

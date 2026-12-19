@@ -52,6 +52,7 @@ target(name = "c", driver = "auth.credential",
         fields: BTreeMap::from([("token".to_string(), "old".to_string())]),
         files: BTreeMap::new(),
         expires_at: Some(acquired.duration_since(UNIX_EPOCH)?.as_secs() + 3600),
+        ..Material::default()
     };
     let orphan = "00000000000000aa";
     assert!(store.put(orphan, "//auth:gone", "exec(x)", &lapsed, acquired)?);

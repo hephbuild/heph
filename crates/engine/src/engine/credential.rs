@@ -37,9 +37,12 @@
 
 use crate::engine::Engine;
 use crate::engine::credential_claims::{PresentationClaims, check_consumer, check_uniform};
-use crate::engine::credential_presenter::{PresenterPluginMissing, PresenterRegistry};
+use crate::engine::credential_presenter::{
+    PresenterPluginMissing, PresenterRegistry, RegisteredPresenter,
+};
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
+use crate::engine::live_credential::{LiveCredential, LiveRun};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hbuiltins::plugincredential::{
@@ -52,11 +55,11 @@ use hplugin::credential::source::{
     ProbeOutcome, SourceContext, Yield, accepted_kinds, check_kind,
 };
 use hplugin::credential::{
-    ConfigSection, HelperCall, MergePart, MergeRequest, PresentRequest, TEMPLATE_PRESENTER,
-    UnknownPresentRef,
+    ConfigSection, HelperCall, MergePart, MergeRequest, PresentRequest, Reservations,
+    TEMPLATE_PRESENTER, UnknownPresentRef,
 };
 use hplugin::driver::CredentialMount;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -104,10 +107,35 @@ pub(crate) struct HeldCredentials {
 }
 
 impl HeldCredentials {
+    /// Each held credential's resolution key and the values of its
+    /// material a log scrubs: what the run is handed at spawn.
+    pub(crate) fn spawn_values(
+        &self,
+    ) -> impl Iterator<Item = (&str, impl Iterator<Item = &str> + '_)> + '_ {
+        self.held
+            .iter()
+            .map(|(_, a)| (a.key.as_str(), a.material.secrets()))
+    }
+
+    /// Hold each credential's spawn values in the plugin log set's history
+    /// (HE2): a refresh of another credential handed the same value then
+    /// leaves it scrubbed while this one still holds it.
+    pub(crate) fn seed_plugin_logs(&self) {
+        for (key, values) in self.spawn_values() {
+            hplugin_stabby::host::seed_log_redaction(key, values);
+        }
+    }
+
     /// A run with no credentials, for a test that calls `run_in_sandbox`.
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self { held: Vec::new() }
+    }
+
+    /// Credentials already acquired, for a test that presents them.
+    #[cfg(test)]
+    pub(crate) fn for_tests(held: Vec<(ResolvedCredential, Acquired)>) -> Self {
+        Self { held }
     }
 
     /// The first credential whose material is no longer usable at `now` —
@@ -208,7 +236,7 @@ impl Chain {
         }
     }
 
-    fn with_key(&self, key: String) -> Self {
+    pub(crate) fn with_key(&self, key: String) -> Self {
         let mut keys = self.keys.clone();
         keys.push(key);
         Self {
@@ -231,8 +259,28 @@ impl Chain {
         }
     }
 
-    fn keys(&self) -> &[String] {
+    pub(crate) fn keys(&self) -> &[String] {
         &self.keys
+    }
+
+    /// Only the keys: what a refresh re-runs under, so it reads and writes
+    /// the store entry and the cell the first fetch did. The visited path
+    /// and the consumer belong to the walk that acquired it, not to a
+    /// refresh.
+    /// `own_from` is kept as `with_key` keeps it; the refresh's
+    /// `acquire_source` descends before reading it, so its value is never
+    /// what a re-run keys under.
+    pub(crate) fn keys_only(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            own_from: self.own_from,
+            ..Self::default()
+        }
+    }
+
+    /// The target the chain is acquired for, when there is one.
+    pub(crate) fn consumer(&self) -> Option<&Addr> {
+        self.consumer.as_ref()
     }
 }
 
@@ -245,7 +293,7 @@ impl Chain {
 /// Also adds it to the plugins' live redaction set, which a value already in
 /// it costs a read lock.
 fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
-    redact_plugin_logs(&acquired.material);
+    redact_plugin_logs(&acquired.key, &acquired.material);
     if let Some(consumer) = &chain.consumer {
         rs.add_scrub(consumer, acquired.material.secrets().map(str::to_owned));
     }
@@ -257,8 +305,57 @@ fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
 /// from the store, freshly acquired (a chain walk's winner and a helper's
 /// refresh both), and on every hand-out (`scrub_for_consumer`). The floor
 /// (`REDACT_MIN_LEN`) applies there as it does to the run log.
-fn redact_plugin_logs(material: &Material) {
-    hplugin_stabby::host::add_log_redaction(material.secrets());
+///
+/// `key` is the credential's resolution key: the material counts as that
+/// credential's, so its values stay scrubbed until every credential that
+/// holds them has refreshed past them (R-E7), not just the first to. A
+/// fresh acquisition records it under the key it was acquired under, before
+/// any environment digest (D22) moves it; the hand-out records it under the
+/// final key too, and its values leave once both have let them go.
+fn redact_plugin_logs(key: &str, material: &Material) {
+    hplugin_stabby::host::add_log_redaction(key, material.secrets());
+}
+
+/// A run's own redaction sets, which [`redact_adopted`] adds a refreshed
+/// material to: the failure scrub of the run's consumer and its live log
+/// (`None` for a run without log capture, R-E6).
+#[derive(Debug, Clone, Copy)]
+pub struct RunRedaction<'a> {
+    pub(crate) consumer: Option<&'a Addr>,
+    pub(crate) log: Option<&'a crate::engine::run_log::RunLog>,
+}
+
+/// The redaction steps of adopting `new`, which replaces `held` as the
+/// material of the credential resolved under `key` mid-run (R-I16 steps 1 to
+/// 3, in that order), done before the material is held, served or written:
+///
+/// 1. every plugin log line, process-wide (D14);
+/// 2. the consumer's recorded failure ([`RequestState::rotate_scrub`]);
+/// 3. the run's live log, from its next byte ([`RunLog::add_needles`]).
+///
+/// `run` is `None` once the run is closed: steps 2 and 3 are skipped, as
+/// R-I16 asks. Each set keeps the credential's current material and the 4
+/// before it, `held` (the material the run started with) among them; an
+/// older value leaves every set (R-E7).
+///
+/// [`RunLog::add_needles`]: crate::engine::run_log::RunLog::add_needles
+pub fn redact_adopted(
+    rs: &RequestState,
+    key: &str,
+    held: &Material,
+    new: &Material,
+    run: Option<RunRedaction<'_>>,
+) {
+    hplugin_stabby::host::rotate_log_redaction(key, held.secrets(), new.secrets());
+    let Some(run) = run else {
+        return;
+    };
+    if let Some(consumer) = run.consumer {
+        rs.rotate_scrub(consumer, key, held.secrets(), new.secrets());
+    }
+    if let Some(log) = run.log {
+        log.add_needles(key, held.secrets(), new.secrets());
+    }
 }
 
 /// Material plus everything a human needs to know about how it got here.
@@ -567,7 +664,9 @@ impl std::error::Error for AcquireFailed {}
 
 /// A bounded re-acquire (a refresh under a target's lock, D33) gave up
 /// waiting for the cross-process credential lock: another process held it,
-/// likely a sign-in waiting on a browser.
+/// likely a sign-in waiting on a browser. A nested refresh's wait on a
+/// credential its source needs ends the same way, that credential's cell
+/// fetch lock included.
 #[derive(Debug)]
 pub struct CredentialLockBusy {
     pub addr: Addr,
@@ -586,6 +685,59 @@ impl std::fmt::Display for CredentialLockBusy {
 }
 
 impl std::error::Error for CredentialLockBusy {}
+
+/// Which credential-store entry a source acquisition takes instead of
+/// running the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreHit {
+    /// Any entry still usable: a first fetch, and a cache client whose
+    /// material lapsed.
+    Usable,
+    /// Only an entry before its own refresh point (R-I3, R-D5) that expires
+    /// later than the material a run holds, expiring at the given time (R-D6):
+    /// a usable entry is the very material the run is replacing, and so is
+    /// one still before its point, which the held entry is whenever the
+    /// run's timer fires inside its jitter. A fresher one is another
+    /// process's refresh (R-I13).
+    FresherThan(Option<u64>),
+}
+
+impl StoreHit {
+    fn get(
+        self,
+        store: &CredentialStore,
+        key: &str,
+        now: SystemTime,
+    ) -> Option<crate::engine::credential_store::Hit> {
+        match self {
+            Self::Usable => store.get(key, now),
+            Self::FresherThan(held) => store
+                .get_fresher(key, now)
+                .filter(|hit| expires_later(hit.material.expires_at, held)),
+        }
+    }
+}
+
+/// A refresh through a source with credentials of its own found the
+/// declaration no longer declaring that source as the run's first fetch read
+/// it (R-I5): the run keeps the material it has.
+#[derive(Debug)]
+pub struct DeclarationChanged {
+    pub addr: Addr,
+}
+
+impl std::fmt::Display for DeclarationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "credential {}'s declaration changed while a target used it: its source is not \
+             refreshed from a declaration other than the one the run started with",
+            self.addr
+        )
+    }
+}
+
+impl std::error::Error for DeclarationChanged {}
 
 impl AcquireFailed {
     /// What to run about it, when a sign-in may repair it.
@@ -899,13 +1051,74 @@ pub struct CredentialCache {
 /// credential in the process, and a refresh that arrives while a walk is in
 /// flight waits for it and re-checks. A fetch in flight leaves the previous
 /// material readable until it stores the new.
+///
+/// It is also the identity a refresh mid-run is single-flighted and
+/// remembered on (R-I7, R-I13): `live` holds the refresh in flight, the
+/// failure memory and the source the first fetch chose, shared by every run
+/// and helper holding this credential.
 #[derive(Default)]
 pub(crate) struct CredentialCell {
     fetch: tokio::sync::Mutex<()>,
     current: parking_lot::RwLock<Option<Acquired>>,
+    pub(crate) live: crate::engine::live_credential::CellLive,
+}
+
+/// Whether material expiring at `new` expires later than material expiring
+/// at `old`. No expiry counts as the latest (R-D6).
+pub(crate) fn expires_later(new: Option<u64>, old: Option<u64>) -> bool {
+    match (new, old) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(new), Some(old)) => new > old,
+    }
 }
 
 impl CredentialCell {
+    /// The current material, usable or not. Never waits on a fetch.
+    pub(crate) fn current(&self) -> Option<Acquired> {
+        self.current.read().clone()
+    }
+
+    /// The resolution key of the current material, usable or not.
+    fn current_key(&self) -> Option<String> {
+        self.current.read().as_ref().map(|a| a.key.clone())
+    }
+
+    /// D37: the failure of `addr`'s own source this cell remembers for its
+    /// current material's key (a refresh's), while that key's store entry
+    /// is as the failure left it. A consumer's first fetch takes it as its
+    /// answer, typed and worded as a fetch of its own would fail, rather
+    /// than running the source again. Costs no stat when none is remembered.
+    async fn remembered_source_failure(
+        &self,
+        addr: &Addr,
+        store: CredentialStore,
+    ) -> Option<anyhow::Error> {
+        let key = self.current_key()?;
+        // Noted before the stamp is read (see `Seen`).
+        let seen = self.live.seen_source_failure(addr, &key)?;
+        let (stamp, key) = hcore::blocking::run(move || (store.entry_stamp(&key), key)).await;
+        self.live
+            .source_failure(addr, &key, seen, stamp)
+            .map(hcore::hmemoizer::unwrap_arc_err)
+    }
+
+    /// Publish a refresh's `acquired` as [`set`](Self::set) does (only a
+    /// later expiry replaces the current material), and only over material
+    /// from the same source: a refresh speaks for the source the first fetch
+    /// chose, and a consumer's walk chooses for itself.
+    pub(crate) fn publish(&self, acquired: Acquired) -> bool {
+        let mut current = self.current.write();
+        let replaces = current.as_ref().is_none_or(|c| {
+            c.source_index == acquired.source_index
+                && expires_later(acquired.material.expires_at, c.material.expires_at)
+        });
+        if replaces {
+            *current = Some(acquired);
+        }
+        replaces
+    }
+
     /// The current material, when it is usable at `now`. Never waits on a
     /// fetch.
     pub(crate) fn usable(&self, now: SystemTime) -> Option<Acquired> {
@@ -916,27 +1129,29 @@ impl CredentialCell {
             .cloned()
     }
 
-    fn set(&self, acquired: Acquired) {
-        *self.current.write() = Some(acquired);
-    }
-
-    /// The current material when it is usable at `now` and came from the
-    /// source at `index`: what a refresh of that source may answer with.
-    pub(crate) fn usable_from(&self, now: SystemTime, index: usize) -> Option<Acquired> {
-        self.usable(now).filter(|a| a.source_index == index)
-    }
-
-    /// Store a refresh's material, unless the cell holds another source's: a
-    /// refresh speaks for the source the host chose, and a consumer's walk
-    /// chooses for itself.
-    fn set_refreshed(&self, acquired: Acquired) {
+    /// Publish `acquired`, only if it expires later than what the cell holds
+    /// (R-D6). No expiry counts as the latest. A publish that loses changes
+    /// nothing, so a consumer starting after a refresh presents the token that
+    /// refresh published, never an older one a slower fetch finished with.
+    /// Returns whether it replaced the current material.
+    fn set(&self, acquired: Acquired) -> bool {
         let mut current = self.current.write();
-        if current
+        let later = current
             .as_ref()
-            .is_none_or(|c| c.source_index == acquired.source_index)
-        {
+            .is_none_or(|c| expires_later(acquired.material.expires_at, c.material.expires_at));
+        if later {
             *current = Some(acquired);
         }
+        later
+    }
+
+    /// The fetch lock a chain walk holds, for a refresh: waited on for at
+    /// most `bound`, `None` past it.
+    pub(crate) async fn lock_fetch_within(
+        &self,
+        bound: std::time::Duration,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout(bound, self.fetch.lock()).await.ok()
     }
 
     /// Hold the fetch lock, as a frame walking the chain does.
@@ -993,13 +1208,26 @@ impl CredentialCache {
     /// material landed in the cell first would then serve both for the rest of
     /// the process.
     pub(crate) fn cell(&self, addr: &str, parents: &[String]) -> Arc<CredentialCell> {
+        let key = Self::cell_key(addr, parents);
+        Arc::clone(self.cells.lock().entry(key).or_default())
+    }
+
+    /// The current material of [`cell`](Self::cell)`(addr, parents)`, without
+    /// creating the cell.
+    pub(crate) fn peek(&self, addr: &str, parents: &[String]) -> Option<Acquired> {
+        let key = Self::cell_key(addr, parents);
+        let cell = self.cells.lock().get(&key).map(Arc::clone)?;
+        cell.current()
+    }
+
+    fn cell_key(addr: &str, parents: &[String]) -> String {
         let mut key = String::with_capacity(addr.len() + parents.len() * 17);
         key.push_str(addr);
         for p in parents {
             key.push('\u{1f}');
             key.push_str(p);
         }
-        Arc::clone(self.cells.lock().entry(key).or_default())
+        key
     }
 
     fn clear(&self) {
@@ -1071,7 +1299,7 @@ impl Engine {
                 .into());
             }
 
-            let def = parse_declaration(&spec)
+            let def = parse_for_fetch(&spec)
                 .with_context(|| format!("{consumer} references credential {addr}"))?;
             // I14: what each source yields against what its presentation
             // reads, before anything is acquired. A defect of the
@@ -1103,12 +1331,29 @@ impl Engine {
     /// the disk tier. `parents` carries the store keys of the credentials that
     /// *led* here, so a derived credential minted under one root identity is never
     /// served to a run holding another; it is also the recursion guard.
+    pub async fn acquire_credential(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        chain: &Chain,
+    ) -> anyhow::Result<Acquired> {
+        self.acquire_credential_within(rs, addr, chain, None).await
+    }
+
+    /// [`acquire_credential`](Self::acquire_credential), each wait on
+    /// another holder bounded by `lock_wait`: the cell's fetch lock and the
+    /// cross-process lock, this credential's and its sources' own
+    /// credentials'. Past it, a typed [`CredentialLockBusy`]. `None` waits
+    /// as long as it takes (a first fetch); a nested refresh passes its
+    /// bound, so a sign-in holding a credential it needs ends the refresh
+    /// as `busy`, never remembered (R-I5, R-I6).
     #[async_recursion::async_recursion]
-    pub async fn acquire_credential<'a>(
+    async fn acquire_credential_within<'a>(
         self: &'a Arc<Self>,
         rs: &'a Arc<RequestState>,
         addr: &'a Addr,
         chain: &'a Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Acquired> {
         // Before anything takes a lock. A credential that names itself would
         // otherwise park on its own cell forever — a one-line BUILD typo turning
@@ -1126,19 +1371,23 @@ impl Engine {
         if spec.driver != DRIVER_NAME {
             anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
         }
-        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
         // A nested or delegated credential, or a sign-in, reaches here without
         // a consumer's `resolve_credentials`: the same check, before any lock.
         self.check_declared_kinds(addr, &def)?;
-        self.acquire_declared(rs, addr, &def, chain).await
+        self.acquire_declared(rs, addr, &def, chain, lock_wait)
+            .await
     }
 
+    /// `lock_wait` as in
+    /// [`acquire_credential_within`](Self::acquire_credential_within).
     async fn acquire_declared(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         def: &CredentialDef,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Acquired> {
         /// Rounds of "prepare the sandbox, then fetch": one is enough, since
         /// an installed sandbox is never removed before engine exit; the bound
@@ -1146,23 +1395,77 @@ impl Engine {
         const MAX_SANDBOX_ROUNDS: usize = 3;
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
-        for _ in 0..MAX_SANDBOX_ROUNDS {
-            if let Some(a) = cell.usable(SystemTime::now()) {
+        // A walk joins a refresh in flight at most once: what it brings is
+        // read on the next round, and a walk that still finds nothing usable
+        // fetches for itself rather than wait on refresh after refresh.
+        let mut joined_refresh = false;
+        // One round more than the sandbox needs, for that join.
+        for _ in 0..=MAX_SANDBOX_ROUNDS {
+            // Aged on the engine's wall clock, the one a refresh's timer
+            // reads: one clock decides whether material is still good.
+            if let Some(a) = cell.usable(self.wall_clock.now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
             }
             // Single-flighted; re-checked under the fetch lock, since the fetch
-            // this waited on may have stored usable material.
-            let fetch = cell.fetch.lock().await;
-            if let Some(a) = cell.usable(SystemTime::now()) {
+            // this waited on may have stored usable material. A bounded wait
+            // on another request's fetch is a busy lock like the
+            // cross-process one.
+            let fetch = match lock_wait {
+                None => cell.fetch.lock().await,
+                Some(waited) => tokio::time::timeout(waited, cell.fetch.lock())
+                    .await
+                    .map_err(|_elapsed| CredentialLockBusy {
+                        addr: addr.clone(),
+                        waited,
+                    })?,
+            };
+            if let Some(a) = cell.usable(self.wall_clock.now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
+            }
+            // D37: a refresh of the lapsed material failed, and the store
+            // entry has not changed since: that failure is this fetch's.
+            if let Some(e) = cell
+                .remembered_source_failure(addr, self.credential_store())
+                .await
+            {
+                return Err(e);
+            }
+            // A refresh of the cell's material (a run's helper, a remote
+            // cache) is running its source: join it and take what it
+            // publishes rather than run a source beside it (one fetch per
+            // credential in the process). The refresh does not hold the
+            // fetch lock while its source runs, so holders under another key
+            // never queue behind it; the walk checks for it under the lock,
+            // which a refresh registers its flight before taking. Waited
+            // with the lock released: the refresh takes it (bounded) to
+            // re-check the cell before running its source.
+            if !joined_refresh && let Some(flight) = cell.live.flight(cell.current_key().as_deref())
+            {
+                joined_refresh = true;
+                drop(fetch);
+                match lock_wait {
+                    None => flight.await,
+                    Some(waited) => {
+                        tokio::time::timeout(waited, flight)
+                            .await
+                            .map_err(|_elapsed| CredentialLockBusy {
+                                addr: addr.clone(),
+                                waited,
+                            })?
+                    }
+                }
+                continue;
             }
 
             // No context naming `addr` here: every error `walk_and_acquire`
             // returns names it already, and a consumer's failure names the
             // credential once.
-            match self.walk_and_acquire(rs, addr, def, chain).await? {
+            match self
+                .walk_and_acquire(rs, addr, def, chain, lock_wait)
+                .await?
+            {
                 Walked::Acquired(acquired) => {
                     scrub_for_consumer(rs, chain, &acquired);
                     cell.set(acquired.clone());
@@ -1477,7 +1780,7 @@ impl Engine {
             let held = self
                 .credential_cache
                 .cell(&addr_s, chain.keys())
-                .usable(SystemTime::now());
+                .usable(self.wall_clock.now());
             let index = match &held {
                 Some(a) => a.source_index,
                 None => {
@@ -1517,7 +1820,7 @@ impl Engine {
                     continue;
                 }
                 let cred_def =
-                    parse_declaration(&spec).with_context(|| format!("credential {cred_addr}"))?;
+                    parse_for_fetch(&spec).with_context(|| format!("credential {cred_addr}"))?;
                 // After an unknown key, the chain is not the acquire's: what
                 // it finds under it says nothing, so everything prepares.
                 let got = self
@@ -1553,8 +1856,8 @@ impl Engine {
             let stored = !prepare_all
                 && key.as_deref().is_some_and(|k| {
                     self.credential_store()
-                        .get(k, SystemTime::now())
-                        .inspect(|hit| redact_plugin_logs(&hit.material))
+                        .get(k, self.wall_clock.now())
+                        .inspect(|hit| redact_plugin_logs(k, &hit.material))
                         .is_some()
                 });
             if !stored {
@@ -1589,6 +1892,7 @@ impl Engine {
         addr: &Addr,
         def: &CredentialDef,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Walked> {
         let walk = self.walk_chain(rs, addr, def).await?;
         let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
@@ -1626,8 +1930,17 @@ impl Engine {
             }
             .into());
         };
-        self.acquire_source(rs, addr, def, step.index, &step.label, chain, None)
-            .await
+        self.acquire_source(
+            rs,
+            addr,
+            def,
+            step.index,
+            &step.label,
+            chain,
+            lock_wait,
+            StoreHit::Usable,
+        )
+        .await
     }
 
     /// Acquire from the source at `index` in `def`'s chain, under `chain`.
@@ -1643,9 +1956,17 @@ impl Engine {
     /// the cross-process lock: preparing the sandbox builds targets, which the
     /// caller does outside every lock (D19), or refuses (a refresh, D29).
     ///
-    /// `lock_wait` bounds the wait for the cross-process lock; past it, a
-    /// typed [`CredentialLockBusy`]. `None` waits as long as it takes (a
-    /// first fetch, outside every result lock).
+    /// `lock_wait` bounds each wait on another holder; past it, a typed
+    /// [`CredentialLockBusy`]. This source's cross-process lock is waited
+    /// on for at most `lock_wait`, or the source's own `timeout` when
+    /// shorter (R-I6); the source's own credentials are acquired under
+    /// `lock_wait` itself, each bounded by its own source's `timeout` the
+    /// same way. `None` waits as long as it takes (a first fetch, outside
+    /// every result lock). `stand_in` says which store entry is taken
+    /// instead of running the source, before the lock and again under it.
+    ///
+    /// Material is aged, and stamped, on the engine's wall clock: the one a
+    /// refresh's timer reads.
     #[expect(
         clippy::too_many_arguments,
         reason = "one source of one chain, as walked"
@@ -1659,6 +1980,7 @@ impl Engine {
         label: &str,
         chain: &Chain,
         lock_wait: Option<std::time::Duration>,
+        stand_in: StoreHit,
     ) -> anyhow::Result<Walked> {
         let source = def.sources.get(index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
@@ -1671,7 +1993,7 @@ impl Engine {
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let got = self
-                .acquire_credential(rs, &cred_addr, &inner)
+                .acquire_credential_within(rs, &cred_addr, &inner, lock_wait)
                 .await
                 .map_err(|e| {
                     // A loop is the closing credential's failure, and its
@@ -1696,14 +2018,14 @@ impl Engine {
 
         let store = self.credential_store();
         self.sweep_credential_store_once();
-        let now = SystemTime::now();
+        let now = self.wall_clock.now();
         // The entry's own acquisition time rides back with it. Substituting `now`
         // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
         // exactly the entries that have been sitting longest, so a one-hour token
         // read with seventy seconds left would be handed out with a 35-second
         // margin instead of the sixty it was written to have.
-        if let Some(hit) = store.get(&key, now) {
-            redact_plugin_logs(&hit.material);
+        if let Some(hit) = stand_in.get(&store, &key, now) {
+            redact_plugin_logs(&key, &hit.material);
             return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
                 source: hit.source,
@@ -1736,7 +2058,7 @@ impl Engine {
         // Cross-process lock, so two concurrent `heph` invocations do not both
         // drive an interactive vendor CLI for the same credential.
         let guard = self.credential_lock_guard(&key);
-        let guard = match lock_wait {
+        let guard = match lock_wait.map(|w| source.timeout().map_or(w, |t| w.min(t))) {
             None => guard.await,
             Some(waited) => tokio::time::timeout(waited, guard)
                 .await
@@ -1748,8 +2070,8 @@ impl Engine {
         let _guard = guard.with_context(|| format!("lock credential {addr}"))?;
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
-        if let Some(hit) = store.get(&key, SystemTime::now()) {
-            redact_plugin_logs(&hit.material);
+        if let Some(hit) = stand_in.get(&store, &key, self.wall_clock.now()) {
+            redact_plugin_logs(&key, &hit.material);
             return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
                 source: hit.source,
@@ -1760,9 +2082,15 @@ impl Engine {
             }));
         }
 
-        let acquired_at = SystemTime::now();
+        // A live refresh's command counts against the process cap (R-I13);
+        // the lock wait and the store checks above held no permit.
+        let _permit = match stand_in {
+            StoreHit::FresherThan(_) => crate::engine::live_credential::refresh_cli_permit().await,
+            StoreHit::Usable => None,
+        };
+        let acquired_at = self.wall_clock.now();
         let mut material = self
-            .acquire_from(rs, addr, source, &key, &inner)
+            .acquire_from(rs, addr, source, &key, &inner, lock_wait)
             .await
             .map_err(|e| {
                 // A delegation that closes a loop: the loop's failure, as
@@ -1779,7 +2107,24 @@ impl Engine {
                 })
             })?;
         // Before anything else can log it: a presenter will be handed it.
-        redact_plugin_logs(&material);
+        redact_plugin_logs(&key, &material);
+        // D22: material derived from host environment values the declaration
+        // names is never persisted, and the key it is handed out under moves
+        // with those values, so a credential acquired through it keys apart
+        // on a machine whose next job brings another identity. Taken off
+        // here: nothing past this point (store, presenters) sees it. What the
+        // key folds in is the digest keyed with this home's secret: the key is
+        // stored and printed, and a plain digest of a secret there would let
+        // a reader confirm a guess at it.
+        let env_digest = material.env_digest.take();
+        let key = match &env_digest {
+            Some(digest) => crate::engine::credential_store::resolution_key(
+                &addr.format(),
+                &key,
+                &[self.keyed_env_digest(digest)],
+            ),
+            None => key,
+        };
         // E2: a target's or a deferred kind's yield is known only now. Checked
         // before anything is stored or presented; a producer's staged files go
         // with the refusal.
@@ -1796,6 +2141,7 @@ impl Engine {
                     .map(unix_secs)
                     .unwrap_or_default(),
             );
+            material.expiry_note = Some(hplugin::credential::ExpiryNote::Ttl);
         }
 
         // The no-expiry rule covers *files* too, and it cannot be applied inside
@@ -1811,7 +2157,8 @@ impl Engine {
                 .files
                 .values()
                 .any(|p| p.starts_with(store.staged_files_dir(&key)));
-        if material.expires_at.is_some() && staged {
+        let persist = env_digest.is_none();
+        if persist && material.expires_at.is_some() && staged {
             let durable = store
                 .promote_staged(&key)
                 .with_context(|| format!("keep credential {addr}'s files"))?;
@@ -1821,9 +2168,11 @@ impl Engine {
                 }
             }
         }
-        store
-            .put(&key, &addr.format(), label, &material, acquired_at)
-            .with_context(|| format!("cache credential {addr}"))?;
+        if persist {
+            store
+                .put(&key, &addr.format(), label, &material, acquired_at)
+                .with_context(|| format!("cache credential {addr}"))?;
+        }
 
         Ok(Walked::Acquired(Acquired {
             material,
@@ -1835,115 +2184,27 @@ impl Engine {
         }))
     }
 
-    /// Re-acquire from **one named source**, for the helper socket when the
-    /// material it presented has lapsed.
-    ///
-    /// Deliberately not a chain walk. The host already chose, and a refresh
-    /// must not choose differently, so this either acquires from that source or
-    /// fails saying why it cannot — never silently from another. It runs in the
-    /// main heph process, in the host's environment, never in the target's
-    /// sandbox.
-    ///
-    /// Otherwise it is that source's acquire, under the `chain` the presented
-    /// material was acquired under: the same key, the source's own credentials
-    /// folded in, so it reads and writes the store entry the first acquire
-    /// did; the same `ttl` for material that reports no expiry; the same
-    /// cross-process lock. A refresh runs while a target holds its result
-    /// lock, so the wait for that lock is bounded (D33): at most
-    /// [`LAPSE_LOCK_WAIT`](crate::engine::cache_credential::LAPSE_LOCK_WAIT),
-    /// or the source's own `timeout` when that is shorter. Past it, the
-    /// refresh fails with a typed [`CredentialLockBusy`] naming the
-    /// credential, rather than holding the target for a sign-in in another
-    /// terminal.
-    ///
-    /// And under the same cell fetch lock a walk takes, so one fetch runs per
-    /// credential in the process: a refresh that arrives while a walk (or
-    /// another socket's refresh) is in flight waits for it, then answers with
-    /// what it stored when that came from this source.
-    pub async fn refresh_credential_source(
+    /// A live hold on `addr`'s material `held`, as a helper would have it
+    /// (no run): what tests drive the refresh path through. Resolves the
+    /// declaration now; `held` names the chosen source and the key.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn live_credential(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
-        source_index: usize,
-        chain: &Chain,
-    ) -> anyhow::Result<Material> {
+        held: Acquired,
+    ) -> anyhow::Result<Arc<crate::engine::live_credential::LiveCredential>> {
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
-        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
-        let source = def.sources.get(source_index).ok_or_else(|| {
-            anyhow::anyhow!(
-                "credential {addr} no longer has a source at position {source_index} — the \
-                 declaration changed while a target was running"
-            )
-        })?;
-        // The cell the socket read before asking: the material's address
-        // under the chain it was acquired under.
-        let cell = self.credential_cache.cell(&addr.format(), chain.keys());
-        let _fetch = cell.fetch.lock().await;
-        if let Some(a) = cell.usable_from(SystemTime::now(), source_index) {
-            return Ok(a.material);
-        }
-        // A source with tools refreshes only in the sandbox its first fetch
-        // kept (D29): a refresh runs under a target's result lock, so
-        // resolving or building a tool here could wait on the very lock the
-        // target holds. No probe either, since the probe resolves the tools.
-        let skip = if has_tools(source) {
-            let unmet = source.when.as_ref().and_then(|w| w.unmet(&host_env));
-            if unmet.is_none()
-                && source_config_key(source, &self.cfg.root).is_ok_and(|key| {
-                    self.credential_cache
-                        .kept_sandbox(&addr.format(), &key)
-                        .is_none()
-                })
-            {
-                return Err(RefreshWithoutSandbox {
-                    addr: addr.clone(),
-                    source_label: source.label(),
-                }
-                .into());
-            }
-            unmet
-        } else {
-            match self.probe_source(rs, addr, source).await {
-                Ok(skip) => skip.map(|s| s.reason),
-                // A probe that did not answer fails the refresh as itself.
-                Err(e) if e.is::<ProbeTimedOut>() => return Err(e),
-                Err(e) => Some(format!("{e:#}")),
-            }
-        };
-        if let Some(reason) = skip {
-            anyhow::bail!(
-                "credential {addr} expired while a target used it, and the source the host \
-                 chose, {}, no longer applies: {reason}. A refresh uses that source and no other",
-                source.label()
-            );
-        }
-        // The E2 check included: a source that now yields what the presenter
-        // cannot read is refused here rather than handed to the helper.
-        let label = source.label();
-        let lock_wait = source
-            .timeout()
-            .map_or(crate::engine::cache_credential::LAPSE_LOCK_WAIT, |t| {
-                crate::engine::cache_credential::LAPSE_LOCK_WAIT.min(t)
-            });
-        match self
-            .acquire_source(rs, addr, &def, source_index, &label, chain, Some(lock_wait))
-            .await
-            .with_context(|| format!("refresh credential {addr} via {label}"))?
-        {
-            Walked::Acquired(acquired) => {
-                let material = acquired.material.clone();
-                cell.set_refreshed(acquired);
-                Ok(material)
-            }
-            // Checked above; kept sandboxes are never removed before engine
-            // exit, so this is only reachable if that ever changes. A refresh
-            // still never builds one (D29).
-            Walked::NeedsSandbox { .. } => Err(RefreshWithoutSandbox {
-                addr: addr.clone(),
-                source_label: label,
-            }
-            .into()),
-        }
+        let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
+        Ok(crate::engine::live_credential::LiveCredential::new(
+            self,
+            addr,
+            &def,
+            held,
+            &Chain::root(),
+            crate::engine::credential_refresh::Clock::new(self.wall_clock.clone()),
+            crate::engine::live_credential::LiveRun::detached(),
+        ))
     }
 
     /// Re-run the source a cache credential's first fetch chose, for a cache
@@ -1956,12 +2217,15 @@ impl Engine {
     /// whose tools have no kept sandbox here, is [`Rerun::NoSandbox`]. The
     /// cross-process credential lock is waited on for at most `lock_wait`, or
     /// the source's own `timeout` when shorter: past it, [`Rerun::Busy`].
+    /// `stand_in` says which store entry stands in for the run.
     pub(crate) async fn rerun_without_engine(
         self: &Arc<Self>,
         addr: &Addr,
         def: &CredentialDef,
         source_index: usize,
+        chain: &Chain,
         lock_wait: std::time::Duration,
+        stand_in: StoreHit,
     ) -> anyhow::Result<Rerun> {
         let source = def.sources.get(source_index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: no source at position {source_index}")
@@ -1972,12 +2236,11 @@ impl Engine {
         {
             return Ok(Rerun::NoSandbox);
         }
-        let lock_wait = source.timeout().map_or(lock_wait, |t| lock_wait.min(t));
         // A request of its own: the operation that found the lapse belongs to
         // no request this code can see, and this one resolves nothing. The
-        // first fetch's acquire, so the store key, the `ttl`, the kind check
-        // (E2) and the live log redaction (D14) are the same; the first fetch
-        // walked under the root chain too.
+        // first fetch's acquire, under the keys of the chain it walked
+        // (`chain`), so the store key, the `ttl`, the kind check (E2) and the
+        // live log redaction (D14) are the same.
         let rs = self.new_state();
         let label = source.label();
         match self
@@ -1987,8 +2250,9 @@ impl Engine {
                 def,
                 source_index,
                 &label,
-                &Chain::root(),
+                chain,
                 Some(lock_wait),
+                stand_in,
             )
             .await
         {
@@ -1997,6 +2261,61 @@ impl Engine {
             // never builds one (D29).
             Ok(Walked::NeedsSandbox { .. }) => Ok(Rerun::NoSandbox),
             Err(e) if e.is::<CredentialLockBusy>() => Ok(Rerun::Busy),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Re-run the source a live credential's first fetch chose when that
+    /// source names credentials of its own: the heavier path (R-I5). The
+    /// declaration is resolved again, in a request of its own, and must
+    /// still declare the chosen source as it was kept (`kept`), or the
+    /// refresh fails with [`DeclarationChanged`]; the source's credentials
+    /// are then acquired as a first fetch would, and the source re-run.
+    ///
+    /// Not bounded here: the caller bounds the whole of it
+    /// ([`R_MAX`](crate::engine::live_credential::R_MAX)). Each lock wait
+    /// is bounded as in [`rerun_without_engine`](Self::rerun_without_engine),
+    /// the source's credentials' too (their cell's fetch lock and their
+    /// cross-process lock): past it, [`Rerun::Busy`], which the refresh
+    /// never remembers (R-I6).
+    pub(crate) async fn rerun_nested(
+        self: &Arc<Self>,
+        addr: &Addr,
+        kept: &CredentialDef,
+        source_index: usize,
+        chain: &Chain,
+        lock_wait: std::time::Duration,
+        held: Option<u64>,
+    ) -> anyhow::Result<Rerun> {
+        let rs = self.new_state();
+        let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
+        let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
+        let source = match (
+            def.sources.get(source_index),
+            kept.sources.get(source_index),
+        ) {
+            (Some(now), Some(then)) if now == then && def.ttl == kept.ttl => now,
+            _ => {
+                return Err(DeclarationChanged { addr: addr.clone() }.into());
+            }
+        };
+        let label = source.label();
+        match self
+            .acquire_source(
+                &rs,
+                addr,
+                &def,
+                source_index,
+                &label,
+                chain,
+                Some(lock_wait),
+                StoreHit::FresherThan(held),
+            )
+            .await
+        {
+            Ok(Walked::Acquired(acquired)) => Ok(Rerun::Acquired(acquired)),
+            Ok(Walked::NeedsSandbox { .. }) => Ok(Rerun::NoSandbox),
+            Err(e) if hcore::hmemoizer::find::<CredentialLockBusy>(&e).is_some() => Ok(Rerun::Busy),
             Err(e) => Err(e),
         }
     }
@@ -2157,7 +2476,8 @@ impl Engine {
         source: &SourceDecl,
     ) -> anyhow::Result<Option<Skip>> {
         if let Some(when) = &source.when
-            && let Some(reason) = when.unmet(&host_env)
+            && let Some(reason) =
+                when.unmet(&host_env, self.presenters.reservations().ci_detectors())
         {
             return Ok(Some(Skip::because(reason)));
         }
@@ -2175,6 +2495,7 @@ impl Engine {
             addr,
             source,
             chain: None,
+            lock_wait: None,
         };
         let probe = kind.probe(&ctx, &config);
         Ok(
@@ -2217,26 +2538,32 @@ impl Engine {
     /// presenter that asks for it ([`check_uniform`]).
     pub fn check_declared_kinds(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
         self.check_presenter_plugins(addr, def)?;
-        for (index, source) in def.sources.iter().enumerate() {
-            let Some((component, kind)) = self.source_component(source)? else {
+        for (index, entry) in def.sources.iter().enumerate() {
+            if let Some(when) = &entry.when {
+                hbuiltins::plugincredential::source::check_when(
+                    when,
+                    self.presenters.reservations().ci_detectors(),
+                )
+                .with_context(|| format!("credential {addr}: source {}", index + 1))?;
+            }
+            let Some((component, kind)) = self.source_component(entry)? else {
                 continue;
             };
             let yields = kind
-                .yields(&source.config()?)
+                .yields(&entry.config()?, self.presenters.kinds())
                 .with_context(|| format!("credential {addr}: source `{component}`"))?;
-            self.check_source_kind(addr, def, index, source, &yields)?;
+            self.check_source_kind(addr, def, index, entry, &yields)?;
         }
 
         let credential = addr.format();
         let claims_of = |p: &Presentation| PresentationClaims::of(&self.presenters, &credential, p);
         let own = def.present.as_ref().map(claims_of).transpose()?;
-        let overrides = def
-            .sources
-            .iter()
+        let all = || def.sources.iter();
+        let overrides = all()
             .map(|s| s.present.as_ref().map(claims_of).transpose())
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut sources = Vec::with_capacity(def.sources.len());
-        for (source, over) in def.sources.iter().zip(&overrides) {
+        let mut sources = Vec::with_capacity(overrides.len());
+        for (source, over) in all().zip(&overrides) {
             // A source with neither is refused by `presentation_for` below.
             let Some(claims) = over.as_ref().or(own.as_ref()) else {
                 def.presentation_for(source)?;
@@ -2297,11 +2624,11 @@ impl Engine {
         source: &SourceDecl,
     ) -> anyhow::Result<SourceKinds> {
         self.check_presenter_plugins(addr, def)?;
+        let kinds = self.presenters.kinds();
         let yields = match self.source_component(source)? {
-            Some((_, kind)) => kind.yields(&source.config()?)?,
+            Some((_, kind)) => kind.yields(&source.config()?, kinds)?,
             None => Yield::Deferred,
         };
-        let kinds = self.presenters.kinds();
         let kind = yields.kind(kinds).map(str::to_string);
         let presenters = def
             .presentation_for(source)?
@@ -2473,6 +2800,7 @@ impl Engine {
         source: &SourceDecl,
         key: &str,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Material> {
         let Some((_, kind)) = self.source_component(source)? else {
             let target = source.target().unwrap_or_default();
@@ -2488,6 +2816,7 @@ impl Engine {
             addr,
             source,
             chain: Some(chain),
+            lock_wait,
         };
         match kind.acquire(&ctx, &config).await? {
             SourceAcquired::Material(m) => Ok(m),
@@ -2647,6 +2976,7 @@ impl Engine {
         source: &SourceDecl,
         req: CommandRequest,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Vec<u8>> {
         let CommandRequest {
             argv,
@@ -2703,13 +3033,15 @@ impl Engine {
         for (i, cred) in source.credentials.iter().enumerate() {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let cred_spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
-            let cred_def = parse_declaration(&cred_spec)?;
+            let cred_def = parse_for_fetch(&cred_spec)?;
             // `chain` already holds every one of the source's credential keys,
             // this one's included; acquiring under it would key this
             // credential apart from the fetch `acquire_source` just made, and
             // run its source a second time. Present the first fetch.
             let under = chain.for_source_credential(i);
-            let acquired = self.acquire_credential(rs, &cred_addr, &under).await?;
+            let acquired = self
+                .acquire_credential_within(rs, &cred_addr, &under, lock_wait)
+                .await?;
             let source_decl = cred_def.sources.get(acquired.source_index);
             let present = match source_decl {
                 Some(sd) => cred_def.presentation_for(sd)?,
@@ -2728,6 +3060,10 @@ impl Engine {
                 rs,
                 teardown: &mut presented,
                 chain: &under,
+                def: &cred_def,
+                log: None,
+                rewritable: false,
+                snapshot_by: None,
             };
             source_mounts.push(
                 self.present_material(&cred_addr, present, &acquired, &dir, &values, slot)
@@ -2812,7 +3148,7 @@ impl Engine {
             }
         )));
         let out = hexecrunner::output(runner_ref, spec, &deadline).await;
-        drop(presented);
+        presented.close().await;
         // Only a wait that was stopped: a command that exited as the clock
         // ran out is reported as it ended.
         if out.is_err() && deadline.timed_out() {
@@ -2872,7 +3208,7 @@ impl Engine {
             // U20). No context naming either: the failure is the consumer's,
             // which its record names, and the error names the credential.
             let acquired = self
-                .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
+                .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer), None)
                 .await
                 .map_err(|e| {
                     // A stop while a source ran reaches here as that source's
@@ -2894,27 +3230,50 @@ impl Engine {
     }
 
     /// Present material [`acquire_credentials`](Self::acquire_credentials)
-    /// returned into `sandbox_dir`.
+    /// returned into the sandbox `lease` holds.
     ///
     /// Returns the mounts the driver applies, plus a teardown that deletes the
     /// presented files. Acquires nothing: whatever builds happened before the
-    /// run took its pools.
+    /// run took its pools. `log` is the run's live log, which refreshed
+    /// material is scrubbed from (`None` without log capture, R-E6).
+    ///
+    /// `timeout` is the target's: an environment variable holding material
+    /// that expires within `max(SNAPSHOT_WARN, timeout)` is reported once
+    /// per credential as a snapshot (R-I9).
+    ///
+    /// `inputs` are the consumer def's: when a file qualifies for a rewrite,
+    /// its runner inputs decide whether the target ever sees one (R-E3,
+    /// [`runner_pins_files`](Self::runner_pins_files)).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one fact of the run the presentation is for; a struct would only rename them"
+    )]
     pub(crate) async fn present_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         consumer: &Addr,
-        sandbox_dir: &Path,
+        inputs: &[crate::engine::driver::targetdef::Input],
+        lease: crate::engine::execute::SandboxLease<'_>,
         credentials: &HeldCredentials,
+        log: Option<&Arc<crate::engine::run_log::RunLog>>,
+        timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<(Vec<CredentialMount>, CredentialTeardown)> {
         if credentials.held.is_empty() {
             return Ok((Vec::new(), CredentialTeardown::none()));
         }
+        let now = self.wall_clock.now();
+        let snapshot_by = Some(crate::engine::credential_refresh::snapshot_by(now, timeout));
+        let sandbox_dir = lease.dir();
         let root = credential_dir(sandbox_dir);
         // Armed before the first file is written: a presentation failing
         // half-way (the second credential's template) returns by `?`, and the
         // first credential's files must not outlive it in a failed sandbox
         // kept by `--keep-failed-sandboxes`.
         let mut teardown = CredentialTeardown::at(root.clone());
+        teardown.claim = lease.generation().map(|generation| SandboxClaim {
+            dir: sandbox_dir.to_path_buf(),
+            generation,
+        });
         let chain = Chain::for_consumer(consumer);
         let mut presented = Vec::with_capacity(credentials.held.len());
         for (rc, acquired) in &credentials.held {
@@ -2934,6 +3293,10 @@ impl Engine {
                 rs,
                 teardown: &mut teardown,
                 chain: &chain,
+                def: &rc.def,
+                log,
+                rewritable: true,
+                snapshot_by,
             };
             match self.present_material(&rc.addr, present, acquired, &dir, &values, slot) {
                 Ok(p) => presented.push(p),
@@ -2950,9 +3313,91 @@ impl Engine {
                 }
             }
         }
-        let mounts = finish_presented(&self.presenters, presented, || Ok(root.clone()))
-            .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
-        Ok((mounts, teardown))
+        // R-I9: taken out before the merge consumes the rest, and reported
+        // once it succeeded. Empty, and allocating nothing, unless an
+        // environment variable holds a snapshot.
+        let snapshots: Vec<(usize, BTreeSet<String>)> = presented
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, p)| !p.snapshot_env.is_empty())
+            .map(|(i, p)| (i, std::mem::take(&mut p.snapshot_env)))
+            .collect();
+        // Taken out before the merge consumes the rest; collected only when
+        // something qualified, so a run with nothing to rewrite allocates
+        // nothing for it (R-I14).
+        let qualifying: Option<Vec<(String, Option<Qualifying>)>> =
+            presented.iter().any(|p| p.qualifying.is_some()).then(|| {
+                presented
+                    .iter_mut()
+                    .map(|p| (p.mount.addr.format(), p.qualifying.take()))
+                    .collect()
+            });
+        let finished =
+            finish_presented_keeping(&self.presenters, presented, || Ok(root.clone()))
+                .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
+        // Once per credential, at first present.
+        crate::engine::credential_refresh::warn_env_snapshots(
+            rs,
+            consumer,
+            snapshots.iter().filter_map(|(i, vars)| {
+                let (rc, a) = credentials.held.get(*i)?;
+                Some(crate::engine::credential_refresh::EnvSnapshot {
+                    addr: &rc.addr,
+                    material: &a.material,
+                    vars,
+                })
+            }),
+            now,
+        );
+        if let Some(qualifying) = qualifying {
+            // Asked only here: a run with nothing to rewrite resolves no
+            // runner for it (R-I14).
+            let runner_pins = self.runner_pins_files(rs, inputs).await;
+            let kept = qualifying
+                .into_iter()
+                .zip(finished.sections)
+                .map(|((credential, qualifying), sections)| KeptCredential {
+                    credential,
+                    sections,
+                    qualifying,
+                })
+                .collect();
+            teardown.files = RunFiles::keep(Kept {
+                credentials: kept,
+                merged: finished.merged,
+                merge_dir: finished.merge_dir,
+                res: self.presenters.reservations().clone(),
+                runner_pins,
+            })
+            .map(Arc::new);
+            // A live hold per qualifying credential, the timer's; one a
+            // helper already made is shared (R-D2).
+            if let Some(files) = teardown.files.clone() {
+                for (_, credential) in files.rewritable() {
+                    let Some((rc, acquired)) = credentials
+                        .held
+                        .iter()
+                        .find(|(rc, _)| rc.addr.format() == credential)
+                    else {
+                        continue;
+                    };
+                    teardown.live_credential(&rc.addr, || {
+                        LiveCredential::new(
+                            self,
+                            &rc.addr,
+                            &rc.def,
+                            acquired.clone(),
+                            &chain,
+                            crate::engine::credential_refresh::Clock::new(self.wall_clock.clone()),
+                            LiveRun::new(rs, Some(consumer), log, None),
+                        )
+                    });
+                }
+            }
+            teardown.attach_files();
+            teardown.arm(rs, consumer, self.refresh_timing);
+        }
+        Ok((finished.mounts, teardown))
     }
 
     /// Turn material plus a presentation into a mount, writing any files.
@@ -2974,9 +3419,28 @@ impl Engine {
         deferred: &BTreeMap<String, String>,
         slot: HelperSlot<'_>,
     ) -> anyhow::Result<Presented> {
+        let qualify = slot.rewritable;
         let material = &acquired.material;
         let calls = present.calls()?;
         let credential = addr.format();
+        // R-I2: the expiry first. Material with none renders no dummy and
+        // keeps nothing.
+        let dummies = (qualify && material.expiry().is_some())
+            .then(|| crate::engine::credential_presenter::dummy_materials(material));
+        // R-I9: an environment variable whose value moves with material
+        // expiring before `snapshot_by` is a snapshot the run reports. Found
+        // by the same dummy renders, so a value derived from the material (a
+        // `Basic` header, an escaped JSON blob) counts as well.
+        let env_snapshot = slot
+            .snapshot_by
+            .zip(material.expiry())
+            .is_some_and(|(by, expiry)| expiry < by);
+        let mut snapshot_env: BTreeSet<String> = BTreeSet::new();
+        let mut kept: Vec<RenderCall> = Vec::new();
+        let mut first_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        // Files earlier presenters of this presentation wrote, for a kept
+        // call's `earlier`.
+        let mut presented_files: BTreeMap<String, PathBuf> = BTreeMap::new();
 
         // Registered on the consumer's helper socket before anything that
         // might name it, because every helper document's argv points at it.
@@ -2994,14 +3458,23 @@ impl Engine {
         });
         let helper = match (&present.helper, responder) {
             (Some(_), Some(call)) => {
-                let socket = slot.teardown.helper_socket(self, slot.rs)?;
+                let live = slot.teardown.live_credential(addr, || {
+                    LiveCredential::new(
+                        self,
+                        addr,
+                        slot.def,
+                        acquired.clone(),
+                        slot.chain,
+                        crate::engine::credential_refresh::Clock::new(self.wall_clock.clone()),
+                        LiveRun::new(slot.rs, slot.chain.consumer(), slot.log, None),
+                    )
+                });
+                let socket = slot.teardown.helper_socket(self)?;
                 let token = socket.add(crate::engine::credential_socket::NewEntry {
                     addr: addr.clone(),
                     component: call.component.to_string(),
                     config: call.config.clone(),
-                    cell: self.credential_cache.cell(&credential, slot.chain.keys()),
-                    chain: slot.chain.clone(),
-                    acquired: acquired.clone(),
+                    live,
                 });
                 Some(HelperCall {
                     command: helper_command()?,
@@ -3039,7 +3512,35 @@ impl Engine {
                 files: files.clone(),
                 helper: helper.clone(),
             };
-            let out = self.present_through(component, &req)?;
+            let presenter = self.presenter(component)?;
+            let res = self.presenters.reservations();
+            let rendered = presenter.render(res, &req)?;
+            if let Some(dummies) = &dummies {
+                let mut q = presenter.qualify(res, &req, &rendered, dummies, env_snapshot);
+                snapshot_env.append(&mut q.env);
+                if !q.is_empty() {
+                    let files_dir = presenter.files_dir(dir);
+                    let mut files = Vec::with_capacity(q.files.len());
+                    for name in q.files {
+                        let path = files_dir.join(&name);
+                        if let Some(body) = rendered.files.get(&name) {
+                            first_bytes.push((path.clone(), body.clone()));
+                        }
+                        files.push((name, path));
+                    }
+                    kept.push(RenderCall {
+                        presenter: Arc::clone(presenter),
+                        config: req.config.clone(),
+                        earlier: presented_files.clone(),
+                        files,
+                        sections: q.sections,
+                    });
+                }
+            }
+            let out = presenter.write_rendered(&req, rendered)?;
+            if dummies.is_some() {
+                presented_files.extend(out.files.iter().map(|(n, p)| (n.clone(), p.clone())));
+            }
             for (name, value) in out.env {
                 // Two presenters of one credential must not silently shadow
                 // each other: the same value is no conflict.
@@ -3105,7 +3606,22 @@ impl Engine {
                 .collect(),
             netrc: own_netrc,
         };
-        Ok(Presented { mount, sections })
+        let qualifying = (!kept.is_empty()).then(|| Qualifying {
+            inputs: RenderInputs {
+                package: addr.package.to_string(),
+                dir: dir.to_path_buf(),
+                deferred: deferred.clone(),
+                helper,
+                calls: kept,
+            },
+            written: first_bytes,
+        });
+        Ok(Presented {
+            mount,
+            sections,
+            qualifying,
+            snapshot_env,
+        })
     }
 
     /// Drop every credential this process has acquired. `heph auth logout`.
@@ -3142,8 +3658,9 @@ impl Engine {
         self.credential_store_swept.call_once(|| {
             let store = self.credential_store();
             let lock = Arc::clone(&self.credential_lock);
+            let now = self.wall_clock.now();
             drop(tokio::task::spawn_blocking(move || {
-                let swept = store.sweep(SystemTime::now(), |key| lock.try_write(key));
+                let swept = store.sweep(now, |key| lock.try_write(key));
                 tracing::debug!(
                     entries = swept.entries,
                     orphan_files = swept.orphan_files,
@@ -3151,6 +3668,16 @@ impl Engine {
                 );
             }));
         });
+    }
+
+    /// A source's env digest (D22), keyed with this home's secret: what a
+    /// resolution key folds in, so no key says anything about the values.
+    pub(crate) fn keyed_env_digest(&self, digest: &str) -> String {
+        use crate::engine::credential_env_key as k;
+        let key = self
+            .credential_env_key
+            .get_or_init(|| k::load_or_create(&self.home));
+        k::keyed_digest(key, digest)
     }
 
     /// The cross-process acquisition lock for one resolution key.
@@ -3213,7 +3740,7 @@ impl CredentialLock {
 /// would probe a different environment and could pick a *different source*,
 /// silently acquiring a different identity than the one the host chose. On a
 /// GitHub Actions runner that is concretely: the host wins on
-/// `oidc(github_actions)`, the callback finds no OIDC endpoint in the sandbox,
+/// an Actions identity-token source, the callback finds no OIDC endpoint in the sandbox,
 /// falls to `exec(aws)`, and the build runs against whatever ambient identity
 /// the runner happened to have. So the helper resolves nothing: it asks the
 /// host, which answers from the material it presented and refreshes only from
@@ -3223,15 +3750,28 @@ pub(crate) struct HelperSlot<'a> {
     pub(crate) teardown: &'a mut CredentialTeardown,
     /// The chain the material was acquired under, which names its cache cell.
     pub(crate) chain: &'a Chain,
+    /// The declaration the material was acquired from: a refresh re-runs
+    /// the chosen source as it declared it (R-I5).
+    pub(crate) def: &'a CredentialDef,
+    /// The consumer's live log, which refreshed material is scrubbed from
+    /// (`None` without log capture, or for a credential command, whose
+    /// output is material).
+    pub(crate) log: Option<&'a Arc<crate::engine::run_log::RunLog>>,
+    /// Whether the presentation is a target's run, whose files are
+    /// rewritten before expiry when they qualify (R-I2). A credential
+    /// command's presentation lives only as long as the command: it keeps
+    /// nothing and renders no dummy.
+    pub(crate) rewritable: bool,
+    /// A target's run only: material expiring before this is checked for
+    /// environment variables holding it (R-I9). `None` checks nothing.
+    pub(crate) snapshot_by: Option<SystemTime>,
 }
 
 /// The engine, as the helper socket sees it.
 struct EngineHelperHost {
     engine: Arc<Engine>,
-    rs: Arc<RequestState>,
 }
 
-#[async_trait::async_trait]
 impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
     fn reads_request(&self, component: &str) -> anyhow::Result<bool> {
         Ok(self
@@ -3247,21 +3787,6 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
         req: &hplugin::credential::RespondRequest,
     ) -> anyhow::Result<Vec<u8>> {
         self.engine.presenter(component)?.respond(req)
-    }
-
-    async fn refresh(
-        &self,
-        credential: &Addr,
-        source_index: usize,
-        chain: &Chain,
-    ) -> anyhow::Result<Material> {
-        self.engine
-            .refresh_credential_source(&self.rs, credential, source_index, chain)
-            .await
-    }
-
-    fn store_stamp(&self) -> Option<SystemTime> {
-        crate::engine::credential_store::store_stamp(&self.engine.home)
     }
 }
 
@@ -3281,24 +3806,283 @@ pub const AUTH_HELPER_SUBCOMMAND: &str = "__auth-helper";
 /// through a helper: the engine frame around the run holds this guard, so the
 /// socket closes and its file is unlinked when the run exits, is cancelled or
 /// is abandoned on a timeout (D26).
+///
+/// When the run's files are rewritten before expiry, it also owns the run's
+/// [`RunFiles`]: teardown takes their mutex and marks them closed, then
+/// removes the directories, so a rewrite lands wholly before the removal or
+/// not at all (R-I1, R-I4).
+///
+/// The engine [`close`](Self::close)s it at the end of a run, in this order:
+/// the refresh-ahead task stops (its `stopped` event is the run's last),
+/// the socket closes, the live holds close, and then the files are closed
+/// and removed on the blocking pool. A rewrite may hold the files' mutex
+/// while a presenter renders, so no runtime worker ever waits on it.
+/// Dropped without `close` (the run's future was abandoned), it does the
+/// same with the removal detached: it still happens, after the drop.
 pub struct CredentialTeardown {
     dirs: Vec<PathBuf>,
     socket: Option<crate::engine::credential_socket::HelperSocket>,
+    files: Option<Arc<RunFiles>>,
+    /// The run's live holds, one per credential (R-D2), built on first use:
+    /// empty, and so unallocated, for a run that needs none (R-I14).
+    /// Closed at teardown, after the socket.
+    live: Vec<Arc<LiveCredential>>,
+    /// The run's refresh-ahead task, when a credential qualified (R-I14):
+    /// stopped first at teardown, before the files are closed (R-I1).
+    refresher: Option<crate::engine::credential_refresh::RunRefresher>,
+    /// The per-address sandbox claim the run was presented under: a
+    /// removal that runs after the run (an abandoned one's) removes nothing
+    /// once a later run of the address has claimed the path. `None` for a
+    /// directory no other run reuses (an invocation's, a source command's).
+    claim: Option<SandboxClaim>,
+}
+
+/// A per-address sandbox directory and the generation a run claimed it as
+/// (`sandbox_cleaner::generation`).
+#[derive(Debug)]
+struct SandboxClaim {
+    dir: PathBuf,
+    generation: u64,
+}
+
+/// What tearing a run's credentials down leaves to the blocking pool:
+/// closing its rewritable files, then removing its directories.
+///
+/// Runs once, from [`finish`](Self::finish) or, when it is dropped unrun
+/// (a runtime shutting down drops a queued task), inline from its drop: a
+/// removal is never skipped.
+struct FilesRemoval {
+    dirs: Vec<PathBuf>,
+    files: Option<Arc<RunFiles>>,
+    claim: Option<SandboxClaim>,
+}
+
+impl FilesRemoval {
+    fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.files.is_none()
+    }
+
+    /// Blocking: may wait on the files' mutex for a rewrite in progress.
+    fn finish(mut self) {
+        self.run();
+    }
+
+    fn run(&mut self) {
+        // The files' mutex first: a rewrite holding it finishes, and one that
+        // comes after sees `closed` and writes nothing (R-I4). Released before
+        // the removal: nothing writes once `closed` is set, and the rewrite
+        // never creates a directory, so none comes back.
+        if let Some(files) = self.files.take() {
+            files.close_blocking();
+        }
+        let dirs = std::mem::take(&mut self.dirs);
+        if dirs.is_empty() {
+            return;
+        }
+        let remove = move || {
+            for dir in dirs {
+                drop(std::fs::remove_dir_all(dir));
+            }
+            Ok(())
+        };
+        // Lock order: the path's walk lock alone; the files' mutex is not
+        // held here, and no rewrite takes the walk lock.
+        let removed = match self.claim.take() {
+            Some(c) => crate::engine::sandbox_cleaner::generation::run_if_current(
+                &c.dir,
+                c.generation,
+                "credential files removal",
+                remove,
+            ),
+            None => remove(),
+        };
+        drop(removed);
+    }
+}
+
+impl Drop for FilesRemoval {
+    fn drop(&mut self) {
+        self.run();
+    }
 }
 
 impl CredentialTeardown {
-    fn none() -> Self {
+    /// A run with no credentials: allocates nothing (R-I14).
+    pub(crate) fn none() -> Self {
         Self {
             dirs: Vec::new(),
             socket: None,
+            files: None,
+            live: Vec::new(),
+            refresher: None,
+            claim: None,
         }
     }
 
-    fn at(dir: PathBuf) -> Self {
+    pub(crate) fn at(dir: PathBuf) -> Self {
         Self {
             dirs: vec![dir],
             socket: None,
+            files: None,
+            live: Vec::new(),
+            refresher: None,
+            claim: None,
         }
+    }
+
+    /// Tear the run's credentials down and wait for its files to be
+    /// removed, the removal on the blocking pool. Dropping this future
+    /// mid-way does not stop the removal.
+    pub(crate) async fn close(mut self) {
+        let removal = self.stop();
+        if removal.is_empty() {
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            // A task of its own, so the removal outlives this future.
+            Ok(handle) => {
+                let joined = handle
+                    .spawn(hcore::blocking::run(move || removal.finish()))
+                    .await;
+                if let Err(e) = joined
+                    && let Ok(panic) = e.try_into_panic()
+                {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            Err(_) => removal.finish(),
+        }
+    }
+
+    /// Every step of teardown but the removal, which is returned: the
+    /// timer, the socket, the live holds. None of them waits on anything.
+    fn stop(&mut self) -> FilesRemoval {
+        // The timer first: its `stopped` event is the run's last, and it
+        // starts no rewrite after (R-I1). A refresh in flight is the cell's;
+        // the run only stops waiting on it.
+        if let Some(r) = self.refresher.take() {
+            r.stop();
+        }
+        // Then the socket: no request is answered once teardown begins.
+        drop(self.socket.take());
+        // Then the live holds: a refresh still in flight holds and scrubs
+        // plugin logs only (R-I16).
+        for live in &self.live {
+            live.close();
+        }
+        FilesRemoval {
+            dirs: std::mem::take(&mut self.dirs),
+            files: self.files.take(),
+            claim: self.claim.take(),
+        }
+    }
+
+    /// [`Self::none`], for `tests/teardown_alloc.rs`: the one test that
+    /// counts allocations needs its own binary and global allocator.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn none_for_tests() -> Self {
+        Self::none()
+    }
+
+    /// [`Self::arm`], for `tests/teardown_alloc.rs`.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn arm_for_tests(
+        &mut self,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        timing: crate::engine::credential_refresh::Timing,
+    ) {
+        self.arm(rs, consumer, timing);
+    }
+
+    /// Whether a refresh-ahead task was armed for the run.
+    pub fn is_armed(&self) -> bool {
+        self.refresher.is_some()
+    }
+
+    /// `e`, the run's failure, with a hint per credential whose refresh
+    /// ahead failed and was not mended since (R-I8).
+    pub(crate) fn with_refresh_hints(&self, e: anyhow::Error, now: SystemTime) -> anyhow::Error {
+        let Some(r) = &self.refresher else {
+            return e;
+        };
+        let e = e.context(hplugin::diagnostic::RefreshEventsFrame(r.emitted()));
+        let hints = r.failure_hints(now);
+        if hints.is_empty() {
+            return e;
+        }
+        e.context(hplugin::diagnostic::HintFrame(hints))
+    }
+
+    /// Arm the run's refresh-ahead task over every live hold that kept
+    /// rewritable files: none, and no task, when nothing qualified (R-I14).
+    fn arm(
+        &mut self,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        timing: crate::engine::credential_refresh::Timing,
+    ) {
+        let Some(files) = &self.files else {
+            return;
+        };
+        let held: Vec<(Arc<LiveCredential>, Vec<String>)> = files
+            .rewritable()
+            .into_iter()
+            .filter_map(|(index, credential)| {
+                let live = self.live.iter().find(|l| l.addr().format() == credential)?;
+                Some((Arc::clone(live), files.file_names(index)))
+            })
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        self.refresher =
+            crate::engine::credential_refresh::RunRefresher::arm(rs, consumer, held, timing);
+    }
+
+    /// The run's live hold on `addr`, built from `make` on first use: the
+    /// socket and the run's timer share one per credential.
+    fn live_credential(
+        &mut self,
+        addr: &Addr,
+        make: impl FnOnce() -> Arc<LiveCredential>,
+    ) -> Arc<LiveCredential> {
+        if let Some(live) = self.live.iter().find(|l| l.addr() == addr) {
+            return Arc::clone(live);
+        }
+        let live = make();
+        self.live.push(Arc::clone(&live));
+        live
+    }
+
+    /// Hand each live hold whose credential kept rewritable files its index
+    /// in them, once the run's files are kept.
+    fn attach_files(&self) {
+        let Some(files) = &self.files else {
+            return;
+        };
+        if self.live.is_empty() {
+            return;
+        }
+        for (index, credential) in files.rewritable() {
+            if let Some(live) = self.live.iter().find(|l| l.addr().format() == credential) {
+                live.attach_files(Arc::clone(files), index);
+            }
+        }
+    }
+
+    /// The run's rewritable files, created on first use: a run with no
+    /// qualifying file has none (R-I14).
+    pub fn run_files(&mut self) -> &Arc<RunFiles> {
+        self.files.get_or_insert_with(Arc::default)
+    }
+
+    /// The run's rewritable files, when any of its credentials qualified
+    /// (R-I2): what a refresher is armed over. `None` arms nothing (R-I14).
+    pub fn files(&self) -> Option<&Arc<RunFiles>> {
+        self.files.as_ref()
     }
 
     /// The run's helper socket, bound on first use: a run whose credentials
@@ -3306,12 +4090,10 @@ impl CredentialTeardown {
     fn helper_socket(
         &mut self,
         engine: &Arc<Engine>,
-        rs: &Arc<RequestState>,
     ) -> anyhow::Result<&crate::engine::credential_socket::HelperSocket> {
         if self.socket.is_none() {
             let host = Arc::new(EngineHelperHost {
                 engine: Arc::clone(engine),
-                rs: Arc::clone(rs),
             });
             self.socket = Some(crate::engine::credential_socket::HelperSocket::bind(
                 Path::new(hexecrunner::session::SOCKET_ROOT),
@@ -3343,14 +4125,692 @@ impl CredentialTeardown {
     }
 }
 
+/// The teardown of a run that was not [`close`](CredentialTeardown::close)d:
+/// its future was abandoned, or a step before `close` failed. The same
+/// steps, with the removal detached onto the blocking pool when this runs
+/// on a runtime worker, and done inline anywhere else (a blocking job, no
+/// runtime).
 impl Drop for CredentialTeardown {
     fn drop(&mut self) {
-        // The socket first: no request is answered once teardown begins.
-        drop(self.socket.take());
-        for dir in self.dirs.drain(..) {
-            drop(std::fs::remove_dir_all(dir));
+        let removal = self.stop();
+        if removal.is_empty() {
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if !hcore::blocking::in_blocking_job() => {
+                drop(handle.spawn(hcore::blocking::run(move || removal.finish())));
+            }
+            _ => removal.finish(),
         }
     }
+}
+
+/// Why a presented file stays the snapshot the run started with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotReason {
+    /// The rename over it was refused with `EBUSY`: a runner bind-mounted
+    /// this one file, so its reader holds the old inode (R-E3).
+    FilePinned,
+}
+
+/// One credential's part of a run's rewritable files (R-D9).
+///
+/// A credential that qualifies (R-I2) keeps its render inputs. One that does
+/// not is here only when it shares a merged document (a netrc, an AWS
+/// config) with one that does, and then keeps only its sections of that
+/// document, which the re-merge needs: never its presentation or its
+/// deferred values.
+#[derive(Default)]
+pub struct CredentialFiles {
+    /// The credential's address, as presented.
+    pub credential: String,
+    /// The sections it contributed to the merged documents a rewrite
+    /// re-merges, by presenter component.
+    pub sections: Vec<(String, Vec<ConfigSection>)>,
+    /// What re-rendering it needs: `None` when it does not qualify.
+    pub(crate) inputs: Option<RenderInputs>,
+}
+
+/// Names only: a section's entries hold material (a netrc password).
+impl std::fmt::Debug for CredentialFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialFiles")
+            .field("credential", &self.credential)
+            .field(
+                "sections",
+                &self.sections.iter().map(|(c, _)| c).collect::<Vec<_>>(),
+            )
+            .field("inputs", &self.inputs)
+            .finish()
+    }
+}
+
+impl CredentialFiles {
+    /// Whether it keeps what re-rendering it needs: it qualified (R-I2).
+    pub fn rewritable(&self) -> bool {
+        self.inputs.is_some()
+    }
+}
+
+/// What re-rendering a qualifying credential needs (R-I2): retained only for
+/// a credential with a file whose bytes move with its material.
+pub(crate) struct RenderInputs {
+    /// The declaring package, as the presenters were handed it.
+    package: String,
+    /// The credential's presentation directory.
+    dir: PathBuf,
+    /// The deferred values its declaration names, as resolved at
+    /// presentation: a rewrite resolves nothing.
+    deferred: BTreeMap<String, String>,
+    helper: Option<HelperCall>,
+    /// Only the calls something of which qualifies, in presentation order.
+    calls: Vec<RenderCall>,
+}
+
+/// Names only: deferred values and the helper's token are not secrets, but
+/// nothing here needs them shown either.
+impl std::fmt::Debug for RenderInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderInputs")
+            .field("dir", &self.dir)
+            .field(
+                "calls",
+                &self
+                    .calls
+                    .iter()
+                    .map(|c| c.presenter.component())
+                    .collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// One presenter call of a qualifying credential, kept to re-render it.
+pub(crate) struct RenderCall {
+    presenter: Arc<RegisteredPresenter>,
+    config: serde_json::Value,
+    /// The files earlier calls of the same presentation wrote, name → path:
+    /// with the new material's own files, its `PresentRequest::files`.
+    earlier: BTreeMap<String, PathBuf>,
+    /// Its qualifying files, name → path.
+    files: Vec<(String, PathBuf)>,
+    /// Whether its sections of a merged document qualify.
+    sections: bool,
+}
+
+/// One merged document a rewrite re-merges: a presenter's merge of every
+/// contributing credential's sections, written into the consumer's
+/// directory.
+struct MergedDoc {
+    presenter: Arc<RegisteredPresenter>,
+    dir: PathBuf,
+    /// Indices into [`RunFilesState::credentials`], in the order the first
+    /// merge took them.
+    contributors: Vec<usize>,
+    /// Every file the merge wrote, name → path.
+    files: Vec<(String, PathBuf)>,
+}
+
+/// A re-render a rewrite refused to write: the presenter failed, or no
+/// longer rendered a file it rendered at first. The old files stay
+/// (R-D3, `failed{render_failed}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderFailed {
+    /// The credential's address.
+    pub credential: String,
+    /// The presenter component that failed.
+    pub presenter: String,
+    /// The file it failed for, when it is one.
+    pub file: Option<String>,
+}
+
+impl std::fmt::Display for RenderFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rewrite credential {} through `{}`",
+            self.credential, self.presenter
+        )?;
+        if let Some(file) = &self.file {
+            write!(f, ": it no longer renders `{file}`")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RenderFailed {}
+
+/// What a [`RunFiles`] write did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FilesWritten {
+    /// Teardown came first: nothing was updated or written (R-I4).
+    Closed,
+    /// The files were renamed into place, one by one in path order (R-E2).
+    Written {
+        /// The files replaced.
+        replaced: Vec<PathBuf>,
+        /// Files this write found it cannot replace. Each is reported once
+        /// and never rewritten again.
+        snapshot_only: Vec<(PathBuf, SnapshotReason)>,
+        /// The run's exec runner keeps the files the target started with
+        /// (R-E3): what was replaced never reaches it.
+        runner_pins: bool,
+    },
+}
+
+/// A run's presented files that are rewritten before their material expires,
+/// with what re-rendering them needs (R-D9).
+///
+/// One per run, shared by every qualifying credential of it, so that two
+/// credentials of one consumer refreshing together cannot lose each other's
+/// netrc or AWS-config section: the update, the merge and the write all
+/// happen under one `parking_lot` mutex, inside one blocking closure with no
+/// `.await` in it (R-I4). The run's [`CredentialTeardown`] takes the same
+/// mutex on the blocking pool to set `closed`, then removes the directories.
+#[derive(Default)]
+pub struct RunFiles {
+    /// Set by teardown, only while `state`'s mutex is held: a write under
+    /// the mutex that sees it unset lands before teardown goes on, and one
+    /// that sees it set writes nothing. Kept outside the mutex so
+    /// [`is_closed`](Self::is_closed) never waits on a rewrite in progress:
+    /// the refresh timer asks it on a runtime worker.
+    closed: std::sync::atomic::AtomicBool,
+    state: parking_lot::Mutex<RunFilesState>,
+}
+
+#[derive(Default)]
+struct RunFilesState {
+    credentials: Vec<CredentialFiles>,
+    merged: Vec<MergedDoc>,
+    /// Every rewritable file's bytes as they are on disk: a rewrite writes
+    /// only a file whose bytes it changes (R-I2), and a file whose write
+    /// failed keeps its old bytes here, so the next rewrite tries it again.
+    on_disk: BTreeMap<PathBuf, Vec<u8>>,
+    /// Files a rename was refused for: never rewritten again.
+    pinned: std::collections::BTreeSet<PathBuf>,
+    /// The run's exec runner keeps the files the target started with
+    /// (R-E3, [`Engine::runner_pins_files`]). The files are still
+    /// rewritten, and each write says so.
+    runner_pins: bool,
+    /// The registry's reservations as the run was presented: a re-render is
+    /// held to the same checks as the first render.
+    res: Reservations,
+    /// Called between a file's write and its rename.
+    #[cfg(test)]
+    before_rename: Option<BeforeRename>,
+}
+
+#[cfg(test)]
+type BeforeRename = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
+impl std::fmt::Debug for RunFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock();
+        f.debug_struct("RunFiles")
+            .field("closed", &self.is_closed())
+            .field("credentials", &state.credentials)
+            .field("files", &state.on_disk.keys().collect::<Vec<_>>())
+            .field("pinned", &state.pinned)
+            .field("runner_pins", &state.runner_pins)
+            .finish()
+    }
+}
+
+impl RunFiles {
+    /// Whether teardown has closed the files: nothing is written after.
+    /// Never waits: a rewrite may hold the mutex while a presenter renders.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Blocking: wait for a rewrite in progress to land, then close the
+    /// files, so no later write touches them (R-I4).
+    fn close_blocking(&self) {
+        let _state = self.state.lock();
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Keep a credential's part, and return its index for later writes.
+    pub fn add(&self, files: CredentialFiles) -> usize {
+        let mut state = self.state.lock();
+        state.credentials.push(files);
+        state.credentials.len() - 1
+    }
+
+    /// [`write_blocking`](Self::write_blocking) on the blocking pool.
+    ///
+    /// Dropping the future does not stop a write already started: it runs
+    /// to its end under the mutex, so teardown still sees it whole or not
+    /// at all.
+    pub async fn write<F>(self: &Arc<Self>, update: F) -> anyhow::Result<FilesWritten>
+    where
+        F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>
+            + Send
+            + 'static,
+    {
+        let this = Arc::clone(self);
+        hcore::blocking::run(move || this.write_blocking(update)).await
+    }
+
+    /// Under the run's file mutex: unless teardown has closed the files,
+    /// let `update` change the kept parts and return the files to write,
+    /// then replace each in path order (R-I4, R-E2).
+    ///
+    /// A file a rename refused with `EBUSY` is reported once as
+    /// [`SnapshotReason::FilePinned`] and skipped from then on. Any other
+    /// failure stops the write with an error: the files already renamed
+    /// stay, the rest keep their old bytes.
+    pub fn write_blocking<F>(&self, update: F) -> anyhow::Result<FilesWritten>
+    where
+        F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>,
+    {
+        let mut state = self.state.lock();
+        // Under the mutex: teardown stores `closed` only while holding it.
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(FilesWritten::Closed);
+        }
+        let files = update(&mut state.credentials)?;
+        state.replace_all(files)
+    }
+
+    /// Every credential that keeps its render inputs (R-I2), with its index
+    /// for [`rerender`](Self::rerender): what a refresher is armed for.
+    pub fn rewritable(&self) -> Vec<(usize, String)> {
+        self.state
+            .lock()
+            .credentials
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.rewritable())
+            .map(|(i, c)| (i, c.credential.clone()))
+            .collect()
+    }
+
+    /// The names of the files rewriting credential `index` rewrites: its
+    /// qualifying files, then the merged documents it contributes
+    /// qualifying sections to, each once, in that order. What the refresh
+    /// event names (R-D12).
+    pub fn file_names(&self, index: usize) -> Vec<String> {
+        let state = self.state.lock();
+        let Some(inputs) = state.credentials.get(index).and_then(|c| c.inputs.as_ref()) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = Vec::new();
+        for call in &inputs.calls {
+            for (name, _) in &call.files {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        if inputs.calls.iter().any(|c| c.sections) {
+            for doc in state
+                .merged
+                .iter()
+                .filter(|d| d.contributors.contains(&index))
+            {
+                for (name, _) in &doc.files {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// [`rerender_blocking`](Self::rerender_blocking) on the blocking pool.
+    /// Like [`write`](Self::write), dropping the future does not stop a
+    /// rewrite already started.
+    pub async fn rerender(
+        self: &Arc<Self>,
+        index: usize,
+        material: Material,
+    ) -> anyhow::Result<FilesWritten> {
+        let this = Arc::clone(self);
+        hcore::blocking::run(move || this.rerender_blocking(index, &material)).await
+    }
+
+    /// Re-render credential `index` with `material` and rewrite whatever of
+    /// it changed, all under the run's file mutex (R-D9, R-I4): its
+    /// qualifying files, and every merged document its qualifying sections
+    /// are part of, re-merged from the sections every contributor keeps.
+    ///
+    /// Everything is rendered before anything is written, so a presenter
+    /// that fails (or no longer renders a file) writes nothing and the old
+    /// files stay ([`RenderFailed`], R-D3). A file whose bytes did not
+    /// change is not touched (R-I2). Changed environment values and shims
+    /// are ignored: a running process's environment is fixed (R-E1).
+    pub fn rerender_blocking(
+        &self,
+        index: usize,
+        material: &Material,
+    ) -> anyhow::Result<FilesWritten> {
+        let mut state = self.state.lock();
+        // Under the mutex: teardown stores `closed` only while holding it.
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(FilesWritten::Closed);
+        }
+        let state = &mut *state;
+        let cred = state
+            .credentials
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("no rewritable credential at {index}"))?;
+        let Some(inputs) = &cred.inputs else {
+            anyhow::bail!("credential {} keeps nothing to re-render", cred.credential);
+        };
+        let failed = |presenter: &RegisteredPresenter, file: Option<&str>| RenderFailed {
+            credential: cred.credential.clone(),
+            presenter: presenter.component().to_string(),
+            file: file.map(str::to_string),
+        };
+
+        let mut writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let mut sections: Vec<(String, Vec<ConfigSection>)> = Vec::new();
+        for call in &inputs.calls {
+            let mut files = material.files.clone();
+            files.extend(call.earlier.iter().map(|(n, p)| (n.clone(), p.clone())));
+            let req = PresentRequest {
+                credential: cred.credential.clone(),
+                package: inputs.package.clone(),
+                material: material.clone(),
+                config: call.config.clone(),
+                deferred: inputs.deferred.clone(),
+                dir: inputs.dir.clone(),
+                files,
+                helper: inputs.helper.clone(),
+            };
+            let mut rendered = call
+                .presenter
+                .render(&state.res, &req)
+                .map_err(|e| e.context(failed(&call.presenter, None)))?;
+            for (name, path) in &call.files {
+                let body = rendered
+                    .files
+                    .remove(name)
+                    .ok_or_else(|| anyhow::Error::new(failed(&call.presenter, Some(name))))?;
+                if state.on_disk.get(path) != Some(&body) {
+                    writes.push((path.clone(), body));
+                }
+            }
+            if call.sections {
+                sections.push((call.presenter.component().to_string(), rendered.sections));
+            }
+        }
+
+        // Re-merge each document whose sections from this credential moved,
+        // from every contributor's kept sections and this one's new ones.
+        sections.retain(|(component, new)| {
+            cred.sections
+                .iter()
+                .find(|(c, _)| c == component)
+                .is_none_or(|(_, old)| old != new)
+        });
+        for doc in &state.merged {
+            let component = doc.presenter.component();
+            let Some((_, new)) = sections.iter().find(|(c, _)| c == component) else {
+                continue;
+            };
+            if !doc.contributors.contains(&index) {
+                continue;
+            }
+            let parts = doc
+                .contributors
+                .iter()
+                .filter_map(|&i| {
+                    let c = state.credentials.get(i)?;
+                    let sections = if i == index {
+                        new.clone()
+                    } else {
+                        c.sections
+                            .iter()
+                            .find(|(s, _)| s == component)
+                            .map(|(_, s)| s.clone())
+                            .unwrap_or_default()
+                    };
+                    Some(MergePart {
+                        credential: c.credential.clone(),
+                        sections,
+                    })
+                })
+                .collect();
+            let mut merged = doc
+                .presenter
+                .merge_render(
+                    &state.res,
+                    &MergeRequest {
+                        dir: doc.dir.clone(),
+                        parts,
+                    },
+                )
+                .map_err(|e| e.context(failed(&doc.presenter, None)))?;
+            for (name, path) in &doc.files {
+                let body = merged
+                    .files
+                    .remove(name)
+                    .ok_or_else(|| anyhow::Error::new(failed(&doc.presenter, Some(name))))?;
+                if state.on_disk.get(path) != Some(&body) {
+                    writes.push((path.clone(), body));
+                }
+            }
+        }
+
+        // Rendered whole: keep the new sections, then write.
+        if let Some(cred) = state.credentials.get_mut(index) {
+            for (component, new) in sections {
+                match cred.sections.iter_mut().find(|(c, _)| *c == component) {
+                    Some((_, kept)) => *kept = new,
+                    None => cred.sections.push((component, new)),
+                }
+            }
+        }
+        state.replace_all(writes)
+    }
+
+    /// Keep what rewriting a run's qualifying files needs (R-I2, R-D9), from
+    /// one consumer's presentation: each credential's qualifying calls,
+    /// the sections and the merges. `None` when nothing qualifies, so a run
+    /// that has nothing to rewrite keeps nothing (R-I14).
+    fn keep(presented: Kept) -> Option<Self> {
+        let Kept {
+            mut credentials,
+            merged,
+            merge_dir,
+            res,
+            runner_pins,
+        } = presented;
+        // A merged document is rewritten when some contributor's sections
+        // of it qualify; then every contributor's sections of it are kept.
+        let qualifies = |i: usize, component: &str| {
+            credentials
+                .get(i)
+                .and_then(|c| c.qualifying.as_ref())
+                .is_some_and(|q| {
+                    q.inputs
+                        .calls
+                        .iter()
+                        .any(|c| c.sections && c.presenter.component() == component)
+                })
+        };
+        let merged: Vec<_> = merged
+            .into_iter()
+            .filter(|m| m.contributors.iter().any(|&i| qualifies(i, &m.component)))
+            .collect();
+        if merged.is_empty() && credentials.iter().all(|c| c.qualifying.is_none()) {
+            return None;
+        }
+        let mut state = RunFilesState {
+            res,
+            runner_pins,
+            ..RunFilesState::default()
+        };
+        let mut index = vec![None; credentials.len()];
+        for (i, c) in credentials.iter_mut().enumerate() {
+            let contributes = merged.iter().any(|m| m.contributors.contains(&i));
+            if c.qualifying.is_none() && !contributes {
+                continue;
+            }
+            let mut sections = std::mem::take(&mut c.sections);
+            sections.retain(|(component, _)| {
+                merged
+                    .iter()
+                    .any(|m| m.component == *component && m.contributors.contains(&i))
+            });
+            let inputs = c.qualifying.take().map(|q| {
+                state.on_disk.extend(q.written);
+                q.inputs
+            });
+            if let Some(slot) = index.get_mut(i) {
+                *slot = Some(state.credentials.len());
+            }
+            state.credentials.push(CredentialFiles {
+                credential: std::mem::take(&mut c.credential),
+                sections,
+                inputs,
+            });
+        }
+        let dir = merge_dir.unwrap_or_default();
+        for m in merged {
+            // Where `finish_presented_keeping` merged it.
+            let doc_dir = m.presenter.files_dir(&dir);
+            let files = m
+                .files
+                .into_iter()
+                .map(|(name, body)| {
+                    let path = doc_dir.join(&name);
+                    state.on_disk.insert(path.clone(), body);
+                    (name, path)
+                })
+                .collect();
+            state.merged.push(MergedDoc {
+                presenter: m.presenter,
+                dir: doc_dir,
+                contributors: m
+                    .contributors
+                    .iter()
+                    .filter_map(|&i| index.get(i).copied().flatten())
+                    .collect(),
+                files,
+            });
+        }
+        Some(Self {
+            closed: std::sync::atomic::AtomicBool::new(false),
+            state: parking_lot::Mutex::new(state),
+        })
+    }
+
+    /// Call `hook` between each file's write and its rename. It runs under
+    /// the mutex; its error stands for the rename's.
+    #[cfg(test)]
+    pub(crate) fn set_before_rename(
+        &self,
+        hook: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.state.lock().before_rename = Some(Arc::new(hook));
+    }
+
+    /// Every file a rewrite may replace.
+    #[cfg(test)]
+    pub(crate) fn kept_files(&self) -> Vec<PathBuf> {
+        self.state.lock().on_disk.keys().cloned().collect()
+    }
+
+    /// Each kept credential: its address, whether it keeps its render
+    /// inputs, and the components whose sections it keeps.
+    #[cfg(test)]
+    pub(crate) fn kept_credentials(&self) -> Vec<(String, bool, Vec<String>)> {
+        self.state
+            .lock()
+            .credentials
+            .iter()
+            .map(|c| {
+                (
+                    c.credential.clone(),
+                    c.rewritable(),
+                    c.sections.iter().map(|(s, _)| s.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl RunFilesState {
+    /// Replace each of `files` in path order (R-E2), skipping a pinned
+    /// one, and record the bytes of each written. A file a rename refused
+    /// with `EBUSY` is reported once and pinned.
+    fn replace_all(&mut self, mut files: Vec<(PathBuf, Vec<u8>)>) -> anyhow::Result<FilesWritten> {
+        use crate::engine::credential_store::{Replaced, replace_private_file_with};
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut replaced = Vec::with_capacity(files.len());
+        let mut snapshot_only = Vec::new();
+        for (path, body) in files {
+            if self.pinned.contains(&path) {
+                continue;
+            }
+            #[cfg(test)]
+            let hook = self.before_rename.clone();
+            let outcome = replace_private_file_with(&path, &body, |_p| {
+                #[cfg(test)]
+                if let Some(hook) = &hook {
+                    return hook(_p);
+                }
+                Ok(())
+            })?;
+            match outcome {
+                Replaced::Written => {
+                    if let Some(kept) = self.on_disk.get_mut(&path) {
+                        *kept = body;
+                    }
+                    replaced.push(path);
+                }
+                Replaced::Pinned => {
+                    snapshot_only.push((path.clone(), SnapshotReason::FilePinned));
+                    self.pinned.insert(path);
+                }
+            }
+        }
+        Ok(FilesWritten::Written {
+            replaced,
+            snapshot_only,
+            runner_pins: self.runner_pins,
+        })
+    }
+}
+
+/// One consumer's presentation, as [`RunFiles::keep`] takes it.
+struct Kept {
+    credentials: Vec<KeptCredential>,
+    merged: Vec<MergedOut>,
+    /// Where the merges wrote, when anything merged.
+    merge_dir: Option<PathBuf>,
+    /// The registry's reservations, a re-render's output is checked against.
+    res: Reservations,
+    /// The run's exec runner keeps the files the target started with.
+    runner_pins: bool,
+}
+
+/// One credential of a [`Kept`].
+struct KeptCredential {
+    credential: String,
+    sections: Vec<(String, Vec<ConfigSection>)>,
+    qualifying: Option<Qualifying>,
+}
+
+/// A qualifying credential's render inputs, and its qualifying files' bytes
+/// as first written.
+pub(crate) struct Qualifying {
+    inputs: RenderInputs,
+    written: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// One merge [`finish_presented`] ran: the presenter, the contributing
+/// credentials (indices into what it was handed), and the files it wrote.
+struct MergedOut {
+    component: String,
+    presenter: Arc<RegisteredPresenter>,
+    contributors: Vec<usize>,
+    files: BTreeMap<String, Vec<u8>>,
 }
 
 /// A source's own `env`, rendered for this workspace. Its command, its login
@@ -3368,6 +4828,23 @@ pub(crate) fn source_env(
 pub(crate) struct Presented {
     pub(crate) mount: CredentialMount,
     sections: Vec<(String, Vec<ConfigSection>)>,
+    /// What re-rendering it needs, when it qualifies (R-I2). Only a
+    /// target's presentation asks.
+    qualifying: Option<Qualifying>,
+    /// The environment variables whose values move with material expiring
+    /// within the run's snapshot window (R-I9); empty outside it.
+    snapshot_env: BTreeSet<String>,
+}
+
+/// What [`finish_presented`] did: the mounts, and what a rewrite of the
+/// run's files needs from the merge.
+struct Finished {
+    mounts: Vec<CredentialMount>,
+    /// Each credential's sections, in the order it was handed them.
+    sections: Vec<Vec<(String, Vec<ConfigSection>)>>,
+    merged: Vec<MergedOut>,
+    /// Where the merges wrote, when anything merged.
+    merge_dir: Option<PathBuf>,
 }
 
 /// A presenter call, as a message names it: the template presenter is the
@@ -3398,6 +4875,16 @@ fn finish_presented(
     presented: Vec<Presented>,
     dir: impl FnOnce() -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<Vec<CredentialMount>> {
+    Ok(finish_presented_keeping(presenters, presented, dir)?.mounts)
+}
+
+/// [`finish_presented`], also returning each credential's sections and each
+/// merge's presenter, contributors and bytes: what [`RunFiles::keep`] needs.
+fn finish_presented_keeping(
+    presenters: &PresenterRegistry,
+    presented: Vec<Presented>,
+    dir: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Finished> {
     // In the order the consumer's credentials first rendered for them.
     let mut components: Vec<&str> = Vec::new();
     for (component, _) in presented.iter().flat_map(|p| &p.sections) {
@@ -3406,11 +4893,17 @@ fn finish_presented(
         }
     }
     if components.is_empty() {
-        return Ok(presented.into_iter().map(|p| p.mount).collect());
+        let (mounts, sections) = presented.into_iter().map(|p| (p.mount, p.sections)).unzip();
+        return Ok(Finished {
+            mounts,
+            sections,
+            merged: Vec::new(),
+            merge_dir: None,
+        });
     }
     let dir = dir()?;
-    let mut merged: Vec<(String, Vec<usize>, BTreeMap<String, String>)> =
-        Vec::with_capacity(components.len());
+    let mut merged: Vec<MergedOut> = Vec::with_capacity(components.len());
+    let mut merged_env: Vec<BTreeMap<String, String>> = Vec::with_capacity(components.len());
     for component in components {
         let mut contributors = Vec::new();
         let mut parts = Vec::new();
@@ -3425,22 +4918,33 @@ fn finish_presented(
                 }
             }
         }
-        let env = presenters.get(component)?.merge(
+        let presenter = presenters.get(component)?;
+        // Under the presenter's own subdirectory, when it declares one: a
+        // tool whose variable names a directory reads that directory alone.
+        let out = presenter.merge_and_write(
             presenters.reservations(),
             &MergeRequest {
-                dir: dir.clone(),
+                dir: presenter.files_dir(&dir),
                 parts,
             },
         )?;
-        merged.push((component.to_string(), contributors, env));
+        merged_env.push(out.env);
+        merged.push(MergedOut {
+            component: component.to_string(),
+            presenter: Arc::clone(presenter),
+            contributors,
+            files: out.files,
+        });
     }
-    let mut mounts: Vec<CredentialMount> = presented.into_iter().map(|p| p.mount).collect();
-    for (component, contributors, env) in merged {
-        for i in contributors {
+    let (mut mounts, sections): (Vec<CredentialMount>, Vec<_>) =
+        presented.into_iter().map(|p| (p.mount, p.sections)).unzip();
+    for (doc, env) in merged.iter().zip(&merged_env) {
+        let component = &doc.component;
+        for &i in &doc.contributors {
             let Some(mount) = mounts.get_mut(i) else {
                 continue;
             };
-            for (k, v) in &env {
+            for (k, v) in env {
                 if let Some(existing) = mount.env.get(k)
                     && existing != v
                 {
@@ -3455,7 +4959,12 @@ fn finish_presented(
             }
         }
     }
-    Ok(mounts)
+    Ok(Finished {
+        mounts,
+        sections,
+        merged,
+        merge_dir: Some(dir),
+    })
 }
 
 /// The host variables an acquire subprocess is handed, and nothing else.
@@ -3551,6 +5060,14 @@ fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String>
     Ok(key)
 }
 
+/// [`source_config_key`], for the golden keys a test crate outside this one
+/// pins (the vendor plugins' functions and presets): a pinned key is only
+/// worth anything computed by the code the store keys with.
+#[cfg(any(test, feature = "test-support"))]
+pub fn source_config_key_for_tests(source: &SourceDecl, root: &Path) -> anyhow::Result<String> {
+    source_config_key(source, root)
+}
+
 /// Where a run's presented credential files go: beside the workspace directory,
 /// never inside it. See the module docs — output collection walks the workspace
 /// directory and packs every regular file it finds.
@@ -3582,6 +5099,14 @@ fn sanitize_addr(addr: &Addr) -> String {
 /// probe pick a source that cannot possibly work.
 fn host_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// A credential's declaration as a fetch reads it. Every fetch-time reader
+/// (the walk, the acquire, `heph auth`) goes through here, so they all see
+/// one chain; a source names its identity-token provider, so nothing about
+/// the host picks one.
+pub fn parse_for_fetch(spec: &hplugin::provider::TargetSpec) -> anyhow::Result<CredentialDef> {
+    parse_declaration(spec)
 }
 
 /// How long a source's probe may take before it fails the walk (I8, O11,
@@ -3661,6 +5186,9 @@ struct EngineSourceCtx<'a> {
     source: &'a SourceDecl,
     /// `None` on a probe, which runs no command of the source's own.
     chain: Option<&'a Chain>,
+    /// The bound on each wait for a lock of a credential the command is
+    /// presented (`acquire_credential_within`). `None` on a first fetch.
+    lock_wait: Option<std::time::Duration>,
 }
 
 #[async_trait::async_trait]
@@ -3671,6 +5199,10 @@ impl SourceContext for EngineSourceCtx<'_> {
 
     fn env(&self, name: &str) -> Option<String> {
         host_env(name)
+    }
+
+    fn kinds(&self) -> &[hplugin::credential::source::MaterialKindDecl] {
+        self.engine.presenters.kinds()
     }
 
     /// With `tools` on the declaration, `program` is looked up only in the
@@ -3698,7 +5230,7 @@ impl SourceContext for EngineSourceCtx<'_> {
         };
         let stdout = self
             .engine
-            .run_acquire_command(self.rs, self.addr, self.source, req, chain)
+            .run_acquire_command(self.rs, self.addr, self.source, req, chain, self.lock_wait)
             .await?;
         Ok(CommandOutput { stdout })
     }
@@ -3776,6 +5308,8 @@ fn read_producer_outputs(
         fields,
         files,
         expires_at,
+        env_digest: None,
+        expiry_note: None,
     })
 }
 
@@ -3818,6 +5352,8 @@ fn material_from_json_object(text: &str) -> anyhow::Result<Material> {
         fields,
         files: BTreeMap::new(),
         expires_at,
+        env_digest: None,
+        expiry_note: None,
     })
 }
 
@@ -3888,7 +5424,55 @@ mod tests {
     use hbuiltins::plugincredential::sources::env_field_name;
 
     fn when_unmet(when: &When) -> Option<String> {
-        when.unmet(&host_env)
+        when.unmet(&host_env, &[])
+    }
+
+    /// R-D6: a publish replaces the cell's material only with a later expiry,
+    /// so a slower fetch finishing with an older token cannot un-publish a
+    /// refresh.
+    #[test]
+    fn cell_set_is_monotonic() {
+        let acquired = |token: &str, expires_at: Option<u64>| Acquired {
+            material: Material {
+                fields: [("token".to_string(), token.to_string())].into(),
+                expires_at,
+                ..Material::default()
+            },
+            source: "exec(x)".to_string(),
+            source_index: 0,
+            acquired_at: SystemTime::UNIX_EPOCH,
+            key: "k".to_string(),
+            from_disk: false,
+        };
+        let held = |cell: &CredentialCell| {
+            cell.current
+                .read()
+                .as_ref()
+                .and_then(|a| a.material.fields.get("token").cloned())
+        };
+        let cell = CredentialCell::default();
+        assert!(
+            cell.set(acquired("first", Some(100))),
+            "an empty cell takes anything"
+        );
+        assert!(cell.set(acquired("later", Some(200))));
+        assert_eq!(held(&cell).as_deref(), Some("later"));
+        assert!(
+            !cell.set(acquired("older", Some(150))),
+            "an earlier expiry loses"
+        );
+        assert!(
+            !cell.set(acquired("same", Some(200))),
+            "an equal expiry is not later"
+        );
+        assert_eq!(held(&cell).as_deref(), Some("later"));
+        assert!(
+            cell.set(acquired("forever", None)),
+            "no expiry is the latest"
+        );
+        assert!(!cell.set(acquired("bounded", Some(u64::MAX))));
+        assert!(!cell.set(acquired("forever too", None)));
+        assert_eq!(held(&cell).as_deref(), Some("forever"));
     }
 
     /// A source kind whose probe never answers.
@@ -3902,6 +5486,7 @@ mod tests {
         fn yields(
             &self,
             _config: &serde_json::Value,
+            _kinds: &[hplugin::credential::source::MaterialKindDecl],
         ) -> anyhow::Result<hplugin::credential::source::Yield> {
             Ok(hplugin::credential::source::Yield::Deferred)
         }
@@ -3973,7 +5558,6 @@ mod tests {
     }
     use hbuiltins::plugincredential::presenters::NETRC_MERGED_NAME;
     use hplugin::driver::Deferred;
-    use hplugin_aws::{AWS_CONFIG_NAME, AWS_CREDENTIALS_NAME, AWS_NO_DEFAULT_PROFILE};
 
     /// I6: a runtime read's edge has a credential's flags (`hashed: false,
     /// runtime: false`) but not its annotation, so the predicate — and every
@@ -4210,65 +5794,21 @@ mod tests {
         .expect("register the auth presenters")
     }
 
-    /// The presenters of the auth plugin and of the aws plugin, whose merge
-    /// these tests exercise.
-    fn auth_presenters() -> PresenterRegistry {
-        PresenterRegistry::with_plugins([
-            (
-                "auth",
-                hbuiltins::plugincredential::presenters::presenters(),
-            ),
-            (hplugin_aws::PLUGIN, hplugin_aws::presenters()),
-        ])
-        .expect("register the auth and aws presenters")
-    }
-
+    /// Finish through the auth plugin's presenters, whose netrc merge these
+    /// tests exercise (each vendor plugin tests its own merge's document).
     fn finish(
         presented: Vec<Presented>,
         dir: impl FnOnce() -> anyhow::Result<PathBuf>,
     ) -> anyhow::Result<Vec<CredentialMount>> {
-        finish_presented(&auth_presenters(), presented, dir)
+        finish_presented(&builtin_presenters(), presented, dir)
     }
 
-    fn section(addr: &str, profile: Option<&str>, also_default: bool) -> Presented {
-        let addr = Addr::new(
-            hmodel::htpkg::PkgBuf::from("auth"),
-            addr.to_string(),
-            Default::default(),
-        );
-        // The profiles the aws presenter claims for this section: the named
-        // one, plus `default` when it is also the default (or alone).
-        let claims = match profile {
-            None => vec!["default".to_string()],
-            Some(p) if also_default => vec![p.to_string(), "default".to_string()],
-            Some(p) => vec![p.to_string()],
-        };
-        Presented {
-            mount: CredentialMount {
-                addr,
-                env: BTreeMap::new(),
-                path_prefix: vec![],
-                redact: vec![],
-                netrc: None,
-            },
-            sections: vec![(
-                hplugin_aws::PLUGIN.to_string(),
-                vec![ConfigSection {
-                    claims,
-                    entries: vec![(
-                        "credential_process".to_string(),
-                        format!("cb {}", profile.unwrap_or("default")),
-                    )],
-                }],
-            )],
-        }
-    }
-
-    /// The consumer's one AWS config: `[default]` first, then the named
-    /// profiles in name order whatever order the credentials came in, and every
-    /// AWS mount pointing at the same file.
+    /// The consumer's one merged document: written private, and every mount
+    /// that contributed a section, and only those, carries the environment
+    /// the merge returned. No section, no document and no directory asked
+    /// for.
     #[test]
-    fn every_aws_credential_of_a_target_lands_in_one_config() {
+    fn a_merged_document_reaches_every_contributor_and_no_other() {
         let root = tempfile::tempdir().expect("tempdir");
         let plain = Presented {
             mount: CredentialMount {
@@ -4283,103 +5823,42 @@ mod tests {
                 netrc: None,
             },
             sections: vec![],
+            qualifying: None,
+            snapshot_env: Default::default(),
         };
         let mounts = finish(
             vec![
-                section("z", Some("zeta"), false),
+                netrc_presented("z", &["z.example"]),
                 plain,
-                section("e", Some("ecr"), true),
+                netrc_presented("e", &["e.example"]),
             ],
             || Ok(root.path().to_path_buf()),
         )
         .expect("merge");
-        let path = root.path().join(AWS_CONFIG_NAME);
-        let doc = std::fs::read_to_string(&path).expect("written");
-        // Each section under a comment naming its credential, so `cat
-        // "$AWS_CONFIG_FILE"` in a target says which account is which.
-        assert_eq!(
-            doc,
-            "# //auth:e\n[default]\ncredential_process = cb ecr\n\
-             # //auth:e\n[profile ecr]\ncredential_process = cb ecr\n\
-             # //auth:z\n[profile zeta]\ncredential_process = cb zeta\n"
-        );
+        let path = root.path().join(NETRC_MERGED_NAME);
         let want = path.to_string_lossy();
-        let creds = root.path().join(AWS_CREDENTIALS_NAME);
-        let want_creds = creds.to_string_lossy();
         for i in [0, 2] {
             let env = &mounts.get(i).expect("mount").env;
-            assert_eq!(env.get("AWS_CONFIG_FILE").map(String::as_str), Some(&*want));
-            assert_eq!(
-                env.get("AWS_SHARED_CREDENTIALS_FILE").map(String::as_str),
-                Some(&*want_creds)
-            );
-            assert_eq!(env.get("AWS_PROFILE").map(String::as_str), Some("default"));
+            assert_eq!(env.get(NETRC_ENV).map(String::as_str), Some(&*want));
         }
-        // Empty, so `~/.aws/credentials` cannot shadow a section; private like
-        // the config beside it.
-        assert_eq!(std::fs::read(&creds).expect("written"), b"");
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for f in [&path, &creds] {
-                let mode = std::fs::metadata(f).expect("stat").permissions().mode();
-                assert_eq!(mode & 0o777, 0o600, "{}", f.display());
-            }
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
         }
         let gh = &mounts.get(1).expect("mount").env;
-        assert!(!gh.contains_key("AWS_CONFIG_FILE"), "not an AWS credential");
-        assert!(!gh.contains_key("AWS_PROFILE"), "not an AWS credential");
+        assert!(!gh.contains_key(NETRC_ENV), "not a netrc credential");
+        assert_eq!(gh.get("GH_TOKEN").map(String::as_str), Some("t"));
 
-        // Several named profiles and no default: `AWS_PROFILE` names no
-        // section, so a tool that names none fails instead of reaching an
-        // ambient identity. (One credential alone is the default.)
-        let mounts = finish(
-            vec![
-                section("z", Some("zeta"), false),
-                section("y", Some("ypsilon"), false),
-            ],
-            || Ok(root.path().to_path_buf()),
-        )
-        .expect("merge");
-        assert_eq!(
-            mounts
-                .first()
-                .expect("mount")
-                .env
-                .get("AWS_PROFILE")
-                .map(String::as_str),
-            Some(AWS_NO_DEFAULT_PROFILE)
-        );
-
-        // The presentation-time backstop for a clash the declaration check
-        // could not see (a source's own `credentials`).
-        let err = finish(
-            vec![
-                section("a", Some("p"), false),
-                section("b", Some("p"), false),
-            ],
-            || Ok(root.path().to_path_buf()),
-        )
-        .expect_err("one profile, two credentials");
-        assert!(format!("{err:#}").contains("AWS profile `p`"), "{err:#}");
-        let err = finish(
-            vec![section("a", None, false), section("b", Some("p"), true)],
-            || Ok(root.path().to_path_buf()),
-        )
-        .expect_err("two `[default]`s");
-        assert!(
-            format!("{err:#}").contains("both present as `[default]`"),
-            "{err:#}"
-        );
-
-        // No AWS credential, no file and no directory asked for.
+        // No credential, no file and no directory asked for.
         let mounts = finish(vec![], || anyhow::bail!("must not be asked")).expect("none");
         assert!(mounts.is_empty());
     }
 
-    /// Credentials with no AWS section come back exactly as they went in, and
+    /// Credentials with no section come back exactly as they went in, and
     /// no directory is asked for.
     #[test]
-    fn credentials_with_no_aws_section_are_returned_unchanged() {
+    fn credentials_with_no_section_are_returned_unchanged() {
         let mount = |name: &str, var: &str| CredentialMount {
             addr: Addr::new(
                 hmodel::htpkg::PkgBuf::from("auth"),
@@ -4398,11 +5877,13 @@ mod tests {
                 .map(|mount| Presented {
                     mount,
                     sections: vec![],
+                    qualifying: None,
+                    snapshot_env: Default::default(),
                 })
                 .collect(),
             || anyhow::bail!("must not be asked"),
         )
-        .expect("no AWS section");
+        .expect("no section");
         assert_eq!(got, want);
     }
 
@@ -4432,6 +5913,8 @@ mod tests {
                     })
                     .collect(),
             )],
+            qualifying: None,
+            snapshot_env: Default::default(),
         }
     }
 
@@ -4524,31 +6007,34 @@ mod tests {
         );
     }
 
-    /// A variable the aws helper sets, already on the mount: the same value
-    /// is no conflict, a different one is refused rather than overwritten.
+    /// A variable a merge sets, already on the mount: the same value is no
+    /// conflict, a different one is refused rather than overwritten.
     #[test]
-    fn an_aws_variable_already_on_the_mount_must_agree() {
+    fn a_merged_variable_already_on_the_mount_must_agree() {
         let root = tempfile::tempdir().expect("tempdir");
         let with = |value: String| {
-            let mut p = section("e", Some("ecr"), false);
-            p.mount.env.insert("AWS_CONFIG_FILE".to_string(), value);
+            let mut p = netrc_presented("e", &["e.example"]);
+            p.mount.env.insert(NETRC_ENV.to_string(), value);
             p
         };
         let err = finish(vec![with("/elsewhere".to_string())], || {
             Ok(root.path().to_path_buf())
         })
-        .expect_err("another config");
-        assert!(format!("{err:#}").contains("`AWS_CONFIG_FILE`"), "{err:#}");
+        .expect_err("another netrc");
+        assert!(
+            format!("{err:#}").contains(&format!("`{NETRC_ENV}`")),
+            "{err:#}"
+        );
 
         let same = root
             .path()
-            .join(AWS_CONFIG_NAME)
+            .join(NETRC_MERGED_NAME)
             .to_string_lossy()
             .into_owned();
         let mounts = finish(vec![with(same.clone())], || Ok(root.path().to_path_buf()))
-            .expect("the same config");
+            .expect("the same netrc");
         assert_eq!(
-            mounts.first().expect("mount").env.get("AWS_CONFIG_FILE"),
+            mounts.first().expect("mount").env.get(NETRC_ENV),
             Some(&same)
         );
     }
@@ -4568,6 +6054,8 @@ mod tests {
                 tools: vec![],
                 env,
                 timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             when: None,
             credentials: vec![],
@@ -4588,6 +6076,7 @@ mod tests {
             SourceDecl {
                 kind: SourceKind::Env {
                     names: vec!["TOKEN".to_string()],
+                    yields: None,
                 },
                 when: None,
                 credentials: vec![],
@@ -4622,6 +6111,8 @@ mod tests {
                 tools: tools.iter().map(|t| (*t).to_string()).collect(),
                 env: BTreeMap::new(),
                 timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             when: None,
             credentials: vec![],
@@ -4666,3 +6157,15 @@ mod keys_golden;
 #[cfg(test)]
 #[path = "credential_kinds_tests.rs"]
 mod kinds_tests;
+
+#[cfg(test)]
+#[path = "credential_files_tests.rs"]
+mod files_tests;
+
+#[cfg(test)]
+#[path = "credential_rewrite_tests.rs"]
+mod rewrite_tests;
+
+#[cfg(test)]
+#[path = "credential_redaction_tests.rs"]
+mod redaction_tests;
