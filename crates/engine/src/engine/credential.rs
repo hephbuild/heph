@@ -387,6 +387,12 @@ pub struct Acquired {
     pub(crate) flight_key: String,
     /// Whether it came from the disk tier rather than being freshly acquired.
     pub from_disk: bool,
+    /// Whether the material was derived from host environment values a
+    /// declaration names (D22): its own source's (`key` folds the digest),
+    /// or those of the credential it delegated to (`key` folds that one's
+    /// key). Such material is never written to disk. A store hit is never
+    /// env-derived.
+    pub env_derived: bool,
     /// The resolution that produced it, which a refresh starts from: a
     /// refresh re-runs this source, under these nested credentials, and walks
     /// nothing. `None` only for material built outside a fetch (a test's).
@@ -406,6 +412,7 @@ impl Acquired {
             flight_key: key.clone(),
             key,
             from_disk: false,
+            env_derived: false,
             kept: None,
         }
     }
@@ -2155,8 +2162,25 @@ impl Engine {
             }
             SourceRun::Component { .. } | SourceRun::Delegated { .. } => config,
         };
-        let key =
-            crate::engine::credential_store::resolution_key(&addr.format(), &config, inner.keys());
+        // A delegation's material is its delegate's: the delegate's key, which
+        // folds its parents and any `env_digest` of its own, keys it apart
+        // (D22). The chain's keys alone would hand job 2 what job 1's
+        // environment derived.
+        let key = match &run {
+            SourceRun::Delegated { delegate, .. } => {
+                let mut parents = Vec::with_capacity(inner.keys().len().saturating_add(1));
+                parents.extend_from_slice(inner.keys());
+                parents.push(format!("delegate:{delegate}"));
+                crate::engine::credential_store::resolution_key(&addr.format(), &config, &parents)
+            }
+            SourceRun::Component { .. } | SourceRun::Producer { .. } => {
+                crate::engine::credential_store::resolution_key(
+                    &addr.format(),
+                    &config,
+                    inner.keys(),
+                )
+            }
+        };
         Ok(Resolution {
             def: Arc::clone(def),
             index,
@@ -2169,7 +2193,8 @@ impl Engine {
 
     /// Check, bound by `ttl` and store what a source yielded: what every
     /// source run does with its material, a flight's and a delegation's alike.
-    /// The material keeps `res`, which a refresh starts from.
+    /// The material keeps `res`, which a refresh starts from. `derived` says
+    /// whether a delegation's material came from the host environment.
     fn finish_acquired(
         &self,
         addr: &Addr,
@@ -2177,6 +2202,7 @@ impl Engine {
         source: &SourceDecl,
         mut material: Material,
         acquired_at: SystemTime,
+        derived: Derived,
     ) -> anyhow::Result<Acquired> {
         let def = &*res.def;
         let index = res.index;
@@ -2235,7 +2261,11 @@ impl Engine {
                 .files
                 .values()
                 .any(|p| p.starts_with(store.staged_files_dir(&key)));
-        let persist = env_digest.is_none();
+        // A delegation to env-derived material is env-derived itself (D22):
+        // its key already moves with the delegate's, through
+        // `delegate:<key>`, and it is not written either.
+        let env_derived = env_digest.is_some() || matches!(derived, Derived::Env);
+        let persist = !env_derived;
         if persist && material.expires_at.is_some() && staged {
             let durable = store
                 .promote_staged(&key)
@@ -2260,6 +2290,7 @@ impl Engine {
             key,
             flight_key: res.key.clone(),
             from_disk: false,
+            env_derived,
             kept: Some(Arc::clone(res)),
         })
     }
@@ -3073,16 +3104,34 @@ impl Engine {
         }
 
         match &res.run {
-            SourceRun::Delegated { target, chain } => {
+            SourceRun::Delegated {
+                target,
+                chain,
+                delegate,
+            } => {
                 // The delegated credential's own flight is the single flight;
                 // this one only stores under its own key.
                 let acquired_at = self.wall_clock.now();
-                let material = self
+                let got = self
                     .acquire_credential(crs, target, chain)
                     .await
-                    .map_err(|e| acquire_failed(e, addr, source))?
-                    .material;
-                self.finish_acquired(addr, res, source, material, acquired_at)
+                    .map_err(|e| acquire_failed(e, addr, source))?;
+                // The key folds the delegate's key as the walk found it.
+                if got.key != *delegate {
+                    return Err(NestedSourceChanged {
+                        credential: target.clone(),
+                        consumer: addr.clone(),
+                        expected: delegate.clone(),
+                        got: got.key,
+                    }
+                    .into());
+                }
+                let derived = if got.env_derived {
+                    Derived::Env
+                } else {
+                    Derived::Own
+                };
+                self.finish_acquired(addr, res, source, got.material, acquired_at, derived)
             }
             SourceRun::Component { .. } => {
                 // B left the sandbox to a miss here when the store had the
@@ -3410,11 +3459,14 @@ impl Engine {
             // credential's presentation. `chain` already includes the delegating
             // credential, so `a → a` and `a → b → a` are caught rather than
             // parking on a flight. Fetched here, in B, like a source's own
-            // credentials: C takes it again from its cell.
-            self.acquire_credential(rs, target, chain).await?;
+            // credentials: its key is part of this credential's (a delegation
+            // to job 1's environment-derived token must not key as job 2's),
+            // and C takes it again from its cell.
+            let got = self.acquire_credential(rs, target, chain).await?;
             return Ok(SourceRun::Delegated {
                 target: target.clone(),
                 chain: chain.clone(),
+                delegate: got.key,
             });
         }
         self.resolve_producer(rs, target).await
@@ -5858,7 +5910,8 @@ fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String>
 /// filed must not be served. Its **definition** hash, not its input hash:
 /// what `P` reads (its sources, its deps' outputs) is not keyed, as the
 /// files an `exec` source's command reads are not. A delegation keeps the
-/// bare declaration: the delegated credential's own key covers its sources.
+/// bare declaration, and its key folds `delegate:<key>`, the delegated
+/// credential's own key, which covers its sources and its `env_digest`.
 fn producer_config_key(mut config: String, driver: &str, def_hash: &[u8]) -> String {
     config.push_str("\nproducer:");
     config.push_str(driver);
@@ -6133,6 +6186,16 @@ struct NestedDecl {
     deferred: BTreeMap<String, String>,
 }
 
+/// Where a delegation's material came from, for [`Acquired::env_derived`].
+#[derive(Debug, Clone, Copy)]
+enum Derived {
+    /// From its source alone: env-derived only through its own
+    /// `env_digest`.
+    Own,
+    /// From a delegate whose material is env-derived.
+    Env,
+}
+
 /// What phase C runs.
 enum SourceRun {
     /// A source component's `acquire`: a command flight.
@@ -6140,8 +6203,14 @@ enum SourceRun {
         kind: Arc<dyn CredentialSource>,
         config: serde_json::Value,
     },
-    /// Another credential's material.
-    Delegated { target: Addr, chain: Chain },
+    /// Another credential's material. `delegate` is the key its material
+    /// carried when the walk resolved it, which the delegating credential's
+    /// key folds as `delegate:<key>`.
+    Delegated {
+        target: Addr,
+        chain: Chain,
+        delegate: String,
+    },
     /// A producer target's outputs: a producer flight.
     Producer {
         target: Addr,
@@ -6377,9 +6446,9 @@ impl CommandFlight {
                 .into());
             }
         };
-        let acquired = self
-            .fe
-            .with(|e| e.finish_acquired(addr, &self.res, source, material, acquired_at))??;
+        let acquired = self.fe.with(|e| {
+            e.finish_acquired(addr, &self.res, source, material, acquired_at, Derived::Own)
+        })??;
         self.publish(&acquired);
         Ok(acquired)
     }
@@ -6743,7 +6812,7 @@ impl Engine {
             .run_producer(crs, addr, res, stop)
             .await
             .map_err(|e| acquire_failed(e, addr, source))?;
-        self.finish_acquired(addr, res, source, material, acquired_at)
+        self.finish_acquired(addr, res, source, material, acquired_at, Derived::Own)
     }
 }
 
@@ -6769,6 +6838,7 @@ fn stored(
         // The store keeps no material keyed by an `env_digest`.
         flight_key: key.to_owned(),
         from_disk: true,
+        env_derived: false,
         kept,
     }
 }
@@ -7187,6 +7257,7 @@ mod tests {
             key: "k".to_string(),
             flight_key: "k".to_string(),
             from_disk: false,
+            env_derived: false,
             kept: None,
         };
         let held = |cell: &CredentialCell| {

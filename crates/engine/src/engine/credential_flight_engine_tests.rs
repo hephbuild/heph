@@ -524,6 +524,7 @@ async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
             SourceRun::Delegated {
                 target: crate::engine::cache_test_support::addr("d"),
                 chain: Chain::root(),
+                delegate: "d".to_owned(),
             },
         ),
     ];
@@ -598,6 +599,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         key: "k".to_owned(),
         flight_key: "k".to_owned(),
         from_disk: false,
+        env_derived: false,
         kept: None,
     };
     let _ = h
@@ -794,6 +796,7 @@ impl CredentialSource for AsksThenFails {
             key: self.nested.key.clone(),
             flight_key: self.nested.key.clone(),
             from_disk: false,
+            env_derived: false,
             kept: self.nested.kept.clone(),
         };
         let live = crate::engine::live_credential::LiveCredential::new(
@@ -1415,6 +1418,7 @@ fn lapsed(res: &Arc<Resolution>) -> Acquired {
         key: res.key.clone(),
         flight_key: res.key.clone(),
         from_disk: false,
+        env_derived: false,
         kept: Some(Arc::clone(res)),
     }
 }
