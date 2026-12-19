@@ -1299,6 +1299,15 @@ impl CredentialCell {
         self.current.read().clone()
     }
 
+    /// Whether the current material, usable or not, is a flight's on
+    /// `flight_key` ([`Acquired::flight_key`]). Clones nothing.
+    fn current_under(&self, flight_key: &str) -> bool {
+        self.current
+            .read()
+            .as_ref()
+            .is_some_and(|a| a.flight_key == flight_key)
+    }
+
     /// The resolution key of the current material, usable or not.
     fn current_key(&self) -> Option<String> {
         self.current.read().as_ref().map(|a| a.key.clone())
@@ -3090,9 +3099,13 @@ impl Engine {
         // D-W20: material for this key that lapsed (in the cell, or an entry
         // the read below finds unusable) makes this fetch a refresh, which
         // counts against the process's cap if it creates the flight. Peeked
-        // before the sweep, which would remove a lapsed entry unseen.
-        let lapsed = cell.current().is_some_and(|a| a.flight_key == res.key)
-            || store.entry_stamp(&res.key).is_some();
+        // before the sweep, which would remove a lapsed entry unseen; the
+        // entry's stat only when the cell has nothing, off the runtime's
+        // workers.
+        let lapsed = cell.current_under(&res.key) || {
+            let (store, key) = (self.credential_store(), res.key.clone());
+            hcore::blocking::run(move || store.entry_stamp(&key).is_some()).await
+        };
         self.sweep_credential_store_once();
         // The entry's own acquisition time rides back with it. Substituting `now`
         // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
