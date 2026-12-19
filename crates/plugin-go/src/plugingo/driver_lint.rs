@@ -681,8 +681,8 @@ pub(super) fn unit_imports(
         import_map.insert(ip.clone(), ip.clone());
 
         // Facts are optional: an import with no facts group (`unsafe`, or a
-        // standard package under race, see `ProviderInner::lint_facts_addr`) gets
-        // none. unitchecker (x/tools ≥ v0.50) reads an import's types from its
+        // test lib of a config-less module, see `ProviderInner::lint_facts_addr`)
+        // gets none. unitchecker (x/tools ≥ v0.50) reads an import's types from its
         // vetx file too, so heph-govet stands in a types-only, no-facts vetx file
         // for each such import, built from its archive above (see
         // tools/heph-govet/vetx.go). Analyzers degrade to intra-package for that

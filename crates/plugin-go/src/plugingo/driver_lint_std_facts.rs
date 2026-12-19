@@ -21,7 +21,7 @@
 //! the tool input's hashout) and heph-govet (a hashed input). Nothing of a
 //! consumer reaches it: no config, no import list, no build tags — `go install
 //! std` compiles std without the variant's tags too. There is no target under
-//! race, on any OS (see `provider::reads_std_facts`).
+//! race, as a race build has no lint (see `provider::is_lint_unit_name`).
 
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
 use crate::plugingo::driver_lint::{
@@ -572,7 +572,7 @@ mod tests {
                 Value::List(vec![Value::String("fmt".into())]),
             ),
             ("build_tags", Value::List(vec![Value::String("foo".into())])),
-            // No target under race (`provider::reads_std_facts`).
+            // No target under race (`provider::is_lint_unit_name`).
             ("race", Value::Bool(true)),
         ] {
             assert!(parse(spec(&[(k, v)])).await.is_err(), "{k} must be refused");
