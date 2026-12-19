@@ -591,6 +591,155 @@ async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
     );
 }
 
+/// A source whose command asks, through its helper socket, for a refresh of
+/// `nested` (a [`Then::Hang`] fake), and exits 1 once that refresh's own
+/// command has started: the refresh never answers it. Its later runs answer
+/// with material.
+struct AsksThenFails {
+    engine: std::sync::Weak<Engine>,
+    /// The flight's: what its helper socket's refreshes are recorded in.
+    answers: Arc<crate::engine::credential_flight::NestedAnswers>,
+    nested: NestedDecl,
+    nested_fake: Arc<Fake>,
+    runs: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl CredentialSource for AsksThenFails {
+    fn name(&self) -> &str {
+        "exec"
+    }
+    fn yields(&self, _config: &serde_json::Value) -> anyhow::Result<Yield> {
+        Ok(Yield::Deferred)
+    }
+    async fn probe(
+        &self,
+        _ctx: &dyn SourceContext,
+        _config: &serde_json::Value,
+    ) -> anyhow::Result<ProbeOutcome> {
+        Ok(ProbeOutcome::Applies)
+    }
+    async fn acquire(
+        &self,
+        _ctx: &dyn SourceContext,
+        _config: &serde_json::Value,
+    ) -> anyhow::Result<SourceAcquired> {
+        if self.runs.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(SourceAcquired::Material(fake_material()));
+        }
+        // What the helper socket calls for the command's refresh request.
+        let host = EngineHelperHost {
+            engine: self.engine.clone(),
+            owner: HelperOwner::Flight(Arc::clone(&self.answers)),
+        };
+        let refresh = crate::engine::credential_socket::HelperHost::refresh(
+            &host,
+            &self.nested.addr,
+            self.nested.index,
+            &self.nested.under,
+            self.nested.kept.clone(),
+        );
+        tokio::select! {
+            _ = refresh => anyhow::bail!("the nested refresh answered"),
+            () = async {
+                while self.nested_fake.runs.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        // The command exits, its socket closing on the refresh's wait.
+        anyhow::bail!("the source's command exited 1")
+    }
+}
+
+/// Board r5 (A4): a source that fails while a nested refresh its command
+/// asked for is still pending (the command never received its answer) fails
+/// with `NestedNotMaterial` naming that credential, `Pending`. Never
+/// remembered: the next refresh runs the source again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
+    let h = Harness::new(Then::Hang, &[]);
+    let answers = Arc::new(crate::engine::credential_flight::NestedAnswers::default());
+    let source = Arc::new(AsksThenFails {
+        engine: Arc::downgrade(&h.engine),
+        answers: Arc::clone(&answers),
+        nested: h.nested("n", Some(h.resolution("n", h.component()))),
+        nested_fake: Arc::clone(&h.fake),
+        runs: AtomicUsize::new(0),
+    });
+    let chain = Chain::for_consumer(&h.consumer);
+    let parent_addr = crate::engine::cache_test_support::addr("parent");
+    let parent_cell = h
+        .engine
+        .credential_cache
+        .cell(&parent_addr.format(), chain.keys());
+    let parent = Arc::new(Resolution {
+        def: Arc::clone(&h.def),
+        index: 0,
+        key: "p".to_owned(),
+        nested: Vec::new(),
+        runners: Arc::default(),
+        run: SourceRun::Component {
+            kind: Arc::clone(&source) as _,
+            config: serde_json::Value::Null,
+        },
+    });
+    // The parent's command flight as `command_flight` builds it, with its
+    // answers in the test's hands rather than a fresh default.
+    let flight = CommandFlight {
+        fe: FlightEngine::of(&h.engine),
+        cell: Arc::clone(&parent_cell),
+        addr: parent_addr.clone(),
+        res: Arc::clone(&parent),
+        nested: Vec::new(),
+        answers,
+        origin: Origin::Refresh,
+        seed: Seed {
+            id: u64::MAX,
+            token: hcore::hasync::StdCancellationToken::new(),
+            phase: Arc::default(),
+        },
+    };
+    let err = tokio::time::timeout(NO_WAIT, flight.run())
+        .await
+        .expect("the flight ends")
+        .expect_err("the source failed");
+    let unmet = hcore::hmemoizer::find::<crate::engine::credential_flight::NestedNotMaterial>(&err)
+        .unwrap_or_else(|| panic!("a NestedNotMaterial, got: {err:#}"));
+    assert_eq!(unmet.credential, h.addr);
+    assert_eq!(
+        unmet.answer,
+        crate::engine::credential_flight::NestedAnswer::Pending
+    );
+    assert_eq!(h.runs(), 1, "the nested refresh's command had started");
+    assert!(
+        parent_cell.usable(SystemTime::now()).is_none(),
+        "nothing published"
+    );
+
+    // Not remembered: a later refresh runs the source again.
+    let token = hcore::hasync::StdCancellationToken::new();
+    let got = tokio::time::timeout(
+        NO_WAIT,
+        h.engine.refresh_from(
+            &parent_addr,
+            &parent_cell,
+            &parent,
+            &token,
+            RefreshScrub::LogsOnly,
+        ),
+    )
+    .await
+    .expect("the refresh ends")
+    .expect("the source's second run answers");
+    assert_eq!(got.key, "p");
+    assert_eq!(
+        source.runs.load(Ordering::SeqCst),
+        2,
+        "the source ran again"
+    );
+}
+
 /// Two `exec` sources over one component: the first's first probe answers,
 /// once the test's gate opens, with an error (its command was killed, as a
 /// stopped request's is); every later probe applies. Material names the
