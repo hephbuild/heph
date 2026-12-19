@@ -60,6 +60,7 @@ pub fn input(r#ref: hplugin::driver::TargetAddr, i: usize) -> hplugin::driver::t
         hashed: false,
         runtime: false,
         origin: InputOrigin::Scratch,
+        dep_name: String::new(),
     }
 }
 

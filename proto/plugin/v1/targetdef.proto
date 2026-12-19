@@ -81,6 +81,11 @@ message Input {
   // value the receiver does not know: not said (an unknown value never fails
   // the decode), and a failure names no option.
   InputOrigin origin = 7;
+  // The name a transparent group gave this dep (since 0.24.1); absent means
+  // unnamed. Only a transparent def may carry one. An older peer drops it,
+  // which reads as unnamed: its `|name` selection stages the whole group, as
+  // before 0.24.1.
+  string dep_name = 8;
 }
 
 // Mirrors driver::targetdef::InputOrigin. A value this build does not know is

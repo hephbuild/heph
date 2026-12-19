@@ -45,6 +45,7 @@ pub(crate) fn dep_input(
     shape: DepShape,
 ) -> hplugin::driver::targetdef::Input {
     hplugin::driver::targetdef::Input {
+        dep_name: String::new(),
         r#ref,
         mode: hplugin::driver::targetdef::InputMode::Standard,
         origin_id: dep_origin(group, i),

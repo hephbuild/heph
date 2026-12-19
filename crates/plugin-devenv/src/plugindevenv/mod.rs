@@ -516,6 +516,7 @@ impl ManagedDriver for Driver {
             .enumerate()
             .map(|(i, d)| {
                 Ok(Input {
+                    dep_name: String::new(),
                     r#ref: TargetAddr::parse(d, &pkg)?,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Deps,

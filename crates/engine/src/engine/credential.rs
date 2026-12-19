@@ -2088,6 +2088,7 @@ impl Engine {
                 hashed: true,
                 runtime: true,
                 origin: hplugin::driver::targetdef::InputOrigin::Unspecified,
+                dep_name: String::new(),
             })
             .collect();
         let (merged, _) = Arc::clone(self)

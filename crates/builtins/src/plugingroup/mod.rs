@@ -159,6 +159,7 @@ impl hplugin::driver::Driver for Driver {
                     hashed: true,
                     runtime: true,
                     origin: InputOrigin::Deps,
+                    dep_name: String::new(),
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;

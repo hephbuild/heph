@@ -398,6 +398,7 @@ pub(crate) fn toolchain_tool_input(
 ) -> hplugin::driver::targetdef::Input {
     use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, TOOL_HINT_ANNOTATION};
     Input {
+        dep_name: String::new(),
         r#ref,
         mode: InputMode::Tool,
         origin_id: TOOLCHAIN_TOOL_ORIGIN.to_string(),

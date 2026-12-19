@@ -127,6 +127,7 @@ pub fn inputs(
             hashed: false,
             runtime: false,
             origin: InputOrigin::Credentials,
+            dep_name: String::new(),
         });
     }
     Ok(out)

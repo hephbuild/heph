@@ -134,6 +134,7 @@ impl ManagedDriver for Driver {
                     api: spec.api,
                 }),
                 inputs: vec![Input {
+                    dep_name: String::new(),
                     r#ref: src,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,

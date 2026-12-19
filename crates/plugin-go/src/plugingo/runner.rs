@@ -48,6 +48,7 @@ pub(crate) fn parse_runner(
         )
     })?;
     let input = Input {
+        dep_name: String::new(),
         r#ref: target.clone(),
         mode: InputMode::Standard,
         origin_id: RUNNER_ORIGIN.to_string(),

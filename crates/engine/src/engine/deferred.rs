@@ -459,6 +459,7 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
                 annotations.insert(DEFERRED_SRC_ANNOTATION.to_string(), String::new());
             }
             out.push(Input {
+                dep_name: String::new(),
                 r#ref: p.addr.clone(),
                 mode: InputMode::Standard,
                 origin_id: origin_id_for(r, p, via),
@@ -1245,6 +1246,7 @@ mod tests {
 
     fn origin_input(origin_id: &str, origin: InputOrigin) -> Input {
         Input {
+            dep_name: String::new(),
             r#ref: TargetAddr::parse("//p:dep", &pkg()).expect("addr"),
             mode: InputMode::Standard,
             origin_id: origin_id.to_owned(),
