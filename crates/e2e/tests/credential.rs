@@ -2785,3 +2785,388 @@ target(name = "t", driver = "auth.credential",
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// What a credential's walk resolves, and what it holds while it does
+// ---------------------------------------------------------------------------
+
+/// A wrap runner whose `runner.json` the target writes itself. `cache = False`
+/// makes every new request build it again, which is what puts it in the queue.
+fn wrap_runner(name: &str, extra: &str) -> String {
+    format!(
+        r#"
+target(name = "{name}", driver = "bash", out = "runner.json", cache = False, {extra}
+       run = """cat > $OUT <<'JSON'
+{{"version": 1, "fingerprint": "fp-{name}", "runner": "wrap", "config": {{"prefix": ["/usr/bin/env"]}}}}
+JSON""")
+"#
+    )
+}
+
+/// T1. A running target refreshes its credential while another request's
+/// first fetch of that credential waits for the slot the target holds, to
+/// build the runner its first source probes under.
+///
+/// The refresh must not wait on that first fetch: it answers fresh material,
+/// the holder then ends, and the other request's build of the runner gets the
+/// slot.
+async fn refresh_while_another_walk_waits_for_admission(
+    ws: &htestkit::Workspace,
+) -> anyhow::Result<()> {
+    use heph::engine::credential::Chain;
+    use heph::engine::{OutputMatcher, ResultOptions};
+
+    let gates = tempfile::tempdir()?;
+    let parked = gates.path().join("parked");
+    let gate = gates.path().join("open");
+    let counter = gates.path().join("acquisitions");
+    let expiry = gates.path().join("expiry");
+    ws.write_build_file("r", &wrap_runner("r", ""));
+    // S0 probes under `//r:r` for a program that is nowhere, so it is
+    // skipped, but only once the runner is built. S1 lives four seconds the
+    // first time and ten minutes after.
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "c", driver = "auth.credential",
+       sources = [
+           heph.auth.exec(["heph-t1-absent-program"], runner = "//r:r",
+                          fields = {{"token": "token"}}),
+           heph.auth.exec(["sh", "-c",
+               "echo x >> '{c}'; n=$(($(wc -l < '{c}'))); if [ \"$n\" = 1 ]; then e=$(($(date +%s)+4)); echo $e > '{e}'; printf '{{\"token\":\"v%s\",\"expires\":\"%s\"}}' \"$n\" \"$e\"; else printf '{{\"token\":\"v%s\",\"expires\":600}}' \"$n\"; fi"],
+               fields = {{"token": "token"}}, expires = "expires"),
+       ],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            c = counter.display(),
+            e = expiry.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "hold", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"],
+       run = ["touch '{parked}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf '%s' \"$T\" > o.txt"])
+"#,
+            parked = parked.display(),
+            gate = gate.display(),
+        ),
+    );
+    let cred = heph::htaddr::parse_addr("//auth:c")?;
+    let hold = heph::htaddr::parse_addr("//app:hold")?;
+
+    // R1: the holder, on a request the test keeps, so the refresh is its.
+    let rs1 = ws.engine.new_state();
+    let holder = tokio::spawn({
+        let (engine, rs1, hold) = (Arc::clone(&ws.engine), Arc::clone(&rs1), hold.clone());
+        async move {
+            engine
+                .result_addr(rs1, &hold, OutputMatcher::All, &ResultOptions::default())
+                .await
+        }
+    });
+    let scenario = async {
+        while !parked.exists() {
+            anyhow::ensure!(!holder.is_finished(), "the holder ended before it parked");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        anyhow::ensure!(acquisitions(&counter) == 1, "the holder acquired once");
+        wait_past_expiry(&expiry).await?;
+
+        // R2: a first fetch, which has to build the runner, so it queues
+        // behind the holder.
+        let walk = tokio::spawn({
+            let (engine, cred) = (Arc::clone(&ws.engine), cred.clone());
+            async move {
+                engine
+                    .acquire_credential(&engine.new_state(), &cred, &Chain::root())
+                    .await
+            }
+        });
+        while queued(ws) == 0 {
+            anyhow::ensure!(
+                !walk.is_finished(),
+                "the first fetch ended without queueing for the runner"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // The holder's own refresh, from the source it holds.
+        let refreshed = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            ws.engine
+                .refresh_credential_source(&rs1, &cred, 1, &Chain::root()),
+        )
+        .await
+        .context("the refresh waited on the other request's walk")??;
+        // The other walk is still queued behind the holder: the refresh did
+        // not wait for it to end (a probe bound ending it would do that).
+        anyhow::ensure!(
+            !walk.is_finished(),
+            "the refresh returned only once the other request's walk had ended"
+        );
+        anyhow::ensure!(
+            refreshed.fields.get("token").map(String::as_str) != Some("v1"),
+            "the refresh handed back the lapsed material"
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        anyhow::ensure!(
+            refreshed.expires_at.is_some_and(|at| at > now + 60),
+            "the refreshed material is fresh: {:?}",
+            refreshed.expires_at
+        );
+
+        std::fs::write(&gate, "")?;
+        holder.await??;
+        // The runner is built once the holder gives the slot back.
+        walk.await??;
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(NESTED_DEADLINE, scenario)
+        .await
+        .with_context(|| format!("hung: {:?}", ws.engine.resource_snapshot()))??;
+    Ok(())
+}
+
+/// T1 at `-j 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until cred/1 r5 part B/C: the refresh still waits on the cell's fetch lock"]
+async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_j1() -> anyhow::Result<()>
+{
+    refresh_while_another_walk_waits_for_admission(&Workspace::with_parallelism(1)).await
+}
+
+/// T1 with one `sandbox` slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until cred/1 r5 part B/C: the refresh still waits on the cell's fetch lock"]
+async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_sandbox1()
+-> anyhow::Result<()> {
+    refresh_while_another_walk_waits_for_admission(&sandbox_pool_ws(1)?).await
+}
+
+/// T3. A credential's runner that depends on the credential's consumer is a
+/// dependency cycle, reported as one, rather than a runner build waiting on
+/// the consumer that waits on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runner_that_depends_on_its_consumer_is_a_cycle_error() -> anyhow::Result<()> {
+    use heph::engine::{OutputMatcher, ResultOptions};
+
+    let ws = Workspace::new();
+    ws.write_build_file("r", &wrap_runner("r", r#"deps = {"u": ["//app:u"]},"#));
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"token\":\"x\"}'"],
+                                 runner = "//r:r", fields = {"token": "token"})],
+       present = {"env": {"T": "${token}"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "u", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+
+    let u = heph::htaddr::parse_addr("//app:u")?;
+    let rs = ws.engine.new_state();
+    let res = tokio::time::timeout(
+        NESTED_DEADLINE,
+        Arc::clone(&ws.engine).result_addr(
+            Arc::clone(&rs),
+            &u,
+            OutputMatcher::All,
+            &ResultOptions::default(),
+        ),
+    )
+    .await
+    .context("the consumer hung on its credential's runner, which depends on it")?;
+    let err = expect_err(res, "a runner that depends on its consumer must fail");
+    let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(&err)
+        .unwrap_or_else(|| panic!("a CycleError, got: {err:#}"));
+    let path: Vec<String> = cycle.path.iter().map(heph::htaddr::Addr::format).collect();
+    for hop in ["//app:u", "//auth:c", "//r:r"] {
+        assert!(path.iter().any(|p| p == hop), "{hop} in the cycle {path:?}");
+    }
+    Ok(())
+}
+
+/// The workspace of T4: consumer `//app:u` and producer `//auth:fetch` both
+/// declare the exclusive scratch slot `//s:s`, and `//app:u`'s credential is
+/// produced by `//auth:fetch`.
+fn write_shared_scratch(ws: &htestkit::Workspace) {
+    ws.write_build_file(
+        "s",
+        r#"target(name = "s", driver = "scratch", path = ".cache/t4")"#,
+    );
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "fetch", driver = "bash", cache = False, scratch = ["//s:s"],
+       out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"scratched\",\"expires_in\":600}' > cred.json"])
+target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
+       present = {"env": {"T": "${token}"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "u", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], scratch = ["//s:s"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+}
+
+/// T4, one request: the consumer does not hold its scratch slot while its
+/// credential's producer, which needs that slot, builds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scratch_slot_shared_by_consumer_and_producer_finishes() -> anyhow::Result<()> {
+    for j in [4, 1] {
+        let ws = Workspace::with_parallelism(j);
+        write_shared_scratch(&ws);
+        let res = tokio::time::timeout(NESTED_DEADLINE, ws.run("//app:u"))
+            .await
+            .with_context(|| format!("-j {j}: the consumer hung on its own scratch slot"))??;
+        assert_eq!(common::artifact_string(&res), "scratched", "-j {j}");
+    }
+    Ok(())
+}
+
+/// T4, two requests: the consumer in one, a plain run of the producer in the
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scratch_slot_shared_by_consumer_and_producer_finishes_across_requests()
+-> anyhow::Result<()> {
+    let ws = Arc::new(Workspace::new());
+    write_shared_scratch(&ws);
+    let consumer = tokio::spawn({
+        let ws = Arc::clone(&ws);
+        async move { ws.run("//app:u").await }
+    });
+    let plain = tokio::spawn({
+        let ws = Arc::clone(&ws);
+        async move { ws.run("//auth:fetch").await }
+    });
+    let (consumer, plain) = tokio::time::timeout(NESTED_DEADLINE, async {
+        anyhow::Ok((consumer.await??, plain.await??))
+    })
+    .await
+    .context("the consumer and the plain run hung on the shared scratch slot")??;
+    assert_eq!(common::artifact_string(&consumer), "scratched");
+    assert!(common::artifact_string(&plain).contains("scratched"));
+    Ok(())
+}
+
+/// T29. The edges a credential's walk commits (its runner, its nested
+/// credential, its producer) are graph edges only: the consumer's def hash
+/// and `hashin` are the same whatever the credential is sourced from and
+/// whether it was fetched, and the credential's key is the same on a first
+/// fetch and on a later hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn walk_edges_do_not_reach_the_consumers_hashin() -> anyhow::Result<()> {
+    use heph::engine::credential::Chain;
+
+    let ws = Workspace::new();
+    ws.write_build_file("r", &wrap_runner("r", ""));
+    ws.write_build_file(
+        "app",
+        r#"target(name = "u", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+    let present = r#"present = {"env": {"T": "${token}"}})"#;
+    let rows = [
+        (
+            "plain",
+            format!(
+                r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"plain\"}}'"],
+                                 fields = {{"token": "token"}})], {present}"#
+            ),
+        ),
+        (
+            "runner",
+            format!(
+                r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"runner\"}}'"],
+                                 runner = "//r:r", fields = {{"token": "token"}})], {present}"#
+            ),
+        ),
+        (
+            "nested",
+            format!(
+                r#"target(name = "n", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"inner\"}}'"],
+                                 fields = {{"token": "token"}})],
+       present = {{"env": {{"N": "${{token}}"}}}})
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"nested\"}}'"],
+                                 fields = {{"token": "token"}}, credentials = ["//auth:n"])],
+       {present}"#
+            ),
+        ),
+        (
+            "producer",
+            format!(
+                r#"target(name = "fetch", driver = "bash", cache = False,
+       out = {{"credential": "cred.json"}},
+       run = ["printf '{{\"token\":\"producer\",\"expires_in\":600}}' > cred.json"])
+target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], {present}"#
+            ),
+        ),
+    ];
+
+    let cred = heph::htaddr::parse_addr("//auth:c")?;
+    let mut plain: Option<(Vec<u8>, String)> = None;
+    for (row, build) in rows {
+        ws.write_build_file("auth", &build);
+        let engine = ws.reopen()?;
+        let before = (
+            def_hash(&engine, "//app:u").await?,
+            hashin(&engine, "//app:u").await?,
+        );
+
+        // A first fetch, which walks and commits the edges; then a run of
+        // the consumer, and a hit on a new request.
+        let first = tokio::time::timeout(
+            NESTED_DEADLINE,
+            engine.acquire_credential(&engine.new_state(), &cred, &Chain::root()),
+        )
+        .await
+        .with_context(|| format!("{row}: the first fetch hung"))??;
+        assert_eq!(first.material.fields["token"], row, "{row}");
+        let res = Arc::clone(&engine)
+            .result_addr(
+                engine.new_state(),
+                &heph::htaddr::parse_addr("//app:u")?,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            )
+            .await?;
+        assert_eq!(common::artifact_string(&res), row, "{row}");
+        let later = engine
+            .acquire_credential(&engine.new_state(), &cred, &Chain::root())
+            .await?;
+        assert_eq!(
+            first.key, later.key,
+            "{row}: the key moved between a fetch and a hit"
+        );
+
+        let after = (
+            def_hash(&engine, "//app:u").await?,
+            hashin(&engine, "//app:u").await?,
+        );
+        assert_eq!(before, after, "{row}: the walk moved the consumer's key");
+        match &plain {
+            None => plain = Some(before),
+            Some(p) => assert_eq!(
+                *p, before,
+                "{row}: the credential's source moved the consumer's key"
+            ),
+        }
+    }
+    Ok(())
+}
