@@ -197,6 +197,9 @@ pub trait SourceContext: Send + Sync {
     fn root(&self) -> &Path;
     /// A host environment variable.
     fn env(&self, name: &str) -> Option<String>;
+    /// Every registered material kind (G3), which a source that declares a
+    /// kind by name looks it up among.
+    fn kinds(&self) -> &[MaterialKindDecl];
     /// Whether `program` resolves where `runner` (or this host) would run it:
     /// `None` when it does, else the reason it does not.
     async fn resolves(&self, program: &str, runner: Option<&str>)
@@ -211,8 +214,15 @@ pub trait SourceContext: Send + Sync {
 pub trait CredentialSource: Send + Sync {
     /// The local name; the component is `<plugin>.<local>`.
     fn name(&self) -> &str;
-    /// What a source of this kind declared with `config` yields.
-    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield>;
+    /// What a source of this kind declared with `config` yields. `kinds` is
+    /// every registered material kind (G3), handed typed rather than in
+    /// `config`, so a kind a source declares by name is looked up among them
+    /// and none of it reaches the source's resolution key.
+    fn yields(
+        &self,
+        config: &serde_json::Value,
+        kinds: &[MaterialKindDecl],
+    ) -> anyhow::Result<Yield>;
     /// Does it apply here? Cheap by the kind's own design; the host bounds it
     /// in time (I8).
     async fn probe(

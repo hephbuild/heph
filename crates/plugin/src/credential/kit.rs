@@ -457,6 +457,7 @@ pub mod testing {
             files: BTreeMap::new(),
             expires_at,
             env_digest: None,
+            expiry_note: None,
         }
     }
 

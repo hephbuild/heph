@@ -234,3 +234,42 @@ async fn an_env_reading_source_with_a_ttl_is_never_persisted() -> anyhow::Result
     }
     Ok(())
 }
+
+/// The digest an env-derived key folds in is keyed with the home's secret
+/// (`<home>/auth.key`): stable for one home across processes, apart for
+/// another home over the same values, and moved by nothing but that secret
+/// when the values stay put, so it is not a plain digest of the values a
+/// reader of the key could confirm a guess against.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_env_derived_key_is_keyed_per_home() -> anyhow::Result<()> {
+    let (source, extra, field) = (r#"heph.auth.env(["HOME"])"#, r#"ttl = "10m","#, "home");
+    let ws = workspace(source, extra, field);
+    let key = acquire(&ws.engine).await?.key;
+
+    let key_file = ws.engine.home.join("auth.key");
+    let secret = std::fs::read(&key_file)?;
+    assert_eq!(secret.len(), 32, "a 32-byte key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&key_file)?.permissions().mode() & 0o777,
+            0o600,
+            "owner-only"
+        );
+    }
+
+    // Same home, new process: the same key.
+    assert_eq!(acquire(&ws.reopen()?).await?.key, key, "same home");
+
+    // Another home, same declaration and values: another key.
+    let other = workspace(source, extra, field);
+    assert_ne!(acquire(&other.engine).await?.key, key, "another home");
+
+    // Same home and values, another secret: the key moves with it alone.
+    std::fs::write(&key_file, [7u8; 32])?;
+    let rekeyed = acquire(&ws.reopen()?).await?.key;
+    assert_ne!(rekeyed, key, "the secret is folded in");
+    assert_eq!(acquire(&ws.reopen()?).await?.key, rekeyed, "and kept");
+    Ok(())
+}

@@ -8,6 +8,7 @@
 //! construction, the same way `hproc`'s supervisor sink is.
 
 use crate::engine::Engine;
+use crate::engine::driver::targetdef::{Input, InputOrigin};
 use crate::engine::request_state::RequestState;
 use crate::engine::result::{OutputMatcher, ResultOptions};
 use anyhow::Context as _;
@@ -89,7 +90,7 @@ impl EngineRunnerHost {
     /// than "take the first": a driver that emits two files, or none, is a bug
     /// the runner's author needs told about by address, not something to guess
     /// past.
-    fn read_config(res: &EResult, addr: &str) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn read_config(res: &EResult, addr: &str) -> anyhow::Result<Vec<u8>> {
         use std::io::Read as _;
 
         let mut found: Option<Vec<u8>> = None;
@@ -232,6 +233,76 @@ impl Engine {
             cfg,
             Arc::clone(&self.exec_runners),
         ))
+    }
+}
+
+impl Engine {
+    /// Whether a target with `inputs` runs through an exec runner that keeps
+    /// the presented credential files it started with (R-E3,
+    /// [`ExecRunner::pins_presented_files`]), so a rewrite never reaches it.
+    ///
+    /// No runner input: the target runs here and sees every rename. A runner
+    /// whose `runner.json` cannot be read, or that names no registered
+    /// runner, is taken to pin: an event never claims a refresh the target
+    /// may not see. (Its spawn fails on the same resolution anyway.)
+    ///
+    /// The resolution is the one the exec driver makes at spawn
+    /// ([`EngineRunnerHost::resolve`]), from the same run, under the same
+    /// pools: the runner is a hashed input, built before `hashin`, so this
+    /// reads a result and waits on nothing the spawn would not. Each result,
+    /// and its riding read lock, is dropped before anything else is asked.
+    ///
+    /// [`ExecRunner::pins_presented_files`]: hexecrunner::registry::ExecRunner::pins_presented_files
+    pub(crate) async fn runner_pins_files(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        inputs: &[Input],
+    ) -> bool {
+        for input in inputs.iter().filter(|i| i.origin == InputOrigin::Runner) {
+            let addr = &input.r#ref.r#ref;
+            match self.runner_name(rs, addr).await {
+                Ok(name) => {
+                    if self
+                        .exec_runners
+                        .get(&name)
+                        .is_none_or(|r| r.pins_presented_files())
+                    {
+                        return true;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        runner = %addr.format(),
+                        error = %format!("{e:#}"),
+                        "could not tell whether the exec runner keeps the presented credential \
+                         files; taking it to"
+                    );
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The implementation name the runner target at `addr` selects.
+    async fn runner_name(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<String> {
+        let formatted = addr.format();
+        let res = Arc::clone(self)
+            .result_addr(
+                Arc::clone(rs),
+                addr,
+                OutputMatcher::All,
+                &ResultOptions::default(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+        let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
+        drop(res);
+        Ok(RunnerConfig::parse(&bytes, &formatted)?.runner)
     }
 }
 

@@ -247,7 +247,8 @@ pub mod generation {
 
     /// Run `f` under `dir`'s walk lock iff the path still belongs to the
     /// execute that claimed `claimed`; a superseded job declines with `Ok(())`.
-    fn run_if_current(
+    /// Blocking: call it from the blocking pool, never a runtime worker.
+    pub(crate) fn run_if_current(
         dir: &Path,
         claimed: u64,
         what: &str,

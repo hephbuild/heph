@@ -9,9 +9,10 @@
 //! evaluation instead of at run time, which a magic string like
 //! `present = "aws"` can never do; the LSP completes and documents them; and
 //! `heph inspect functions` lists them. Above all, the *presentation* presets
-//! encode third-party wire formats with exactly one correct spelling — the AWS
-//! web-identity variables, Google's `external_account` document, the Docker
-//! credHelpers map — and hand-rolling those is how you get a subtly wrong one.
+//! encode wire formats with exactly one correct spelling — a netrc entry — and
+//! hand-rolling those is how you get a subtly wrong one. A format a vendor
+//! fixes (e.g. a cloud SDK's variables) is that vendor's plugin's function,
+//! `heph.<plugin>.*`, never one of these.
 //!
 //! # Why there are no source presets
 //!
@@ -30,13 +31,14 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
-use hplugin::credential::source::MaterialKind;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionSlot, PluginFn, PluginFnDef};
 use hplugin::htspec::FromSpecValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::source::{InlineKind, LITERAL_KEY, OIDC_PROVIDERS};
+use super::presenters::AUTH_PLUGIN;
+use super::source::{GENERIC_OIDC_PROVIDER, InlineKind, LITERAL_KEY, OIDC_PROVIDERS};
+use hplugin::function::component_name;
 
 // ---------------------------------------------------------------------------
 // Signature helpers
@@ -62,7 +64,28 @@ fn field_map_ty() -> ParamType {
     ParamType::map(ParamType::union(vec![ParamType::String, literal_ty()]))
 }
 
-/// `oidc`'s `provider`: one of [`OIDC_PROVIDERS`], the list the parser checks.
+/// `heph.auth.oidc`: the function the builtin [`OIDC_PROVIDERS`] are
+/// declared under.
+pub(crate) const OIDC_FN: &str = "oidc";
+
+/// What the auth plugin declares as a whole: its builtin identity-token
+/// providers, each minted by [`OIDC_FN`], declared like any plugin's, so
+/// `generic` is referenced as every component is, `auth.generic`
+/// (`heph.auth.oidc` answers it itself and never calls back into the
+/// registry for it).
+pub fn credential_decl() -> hplugin::credential::PluginCredentialDecl {
+    hplugin::credential::PluginCredentialDecl {
+        id_token_providers: OIDC_PROVIDERS
+            .iter()
+            .map(|p| hplugin::credential::IdTokenProvider::new(p, OIDC_FN))
+            .collect(),
+        ..hplugin::credential::PluginCredentialDecl::default()
+    }
+}
+
+/// `oidc`'s `provider` in a source dict: one of [`OIDC_PROVIDERS`], the
+/// list the parser checks. (A plugin's provider is that plugin's function,
+/// which returns its own source.)
 fn oidc_provider_ty() -> ParamType {
     ParamType::one_of(OIDC_PROVIDERS.iter().copied())
 }
@@ -97,26 +120,6 @@ pub(crate) fn presentation_ty() -> ParamType {
             ]),
         ),
     ])
-}
-
-/// `profile` and `default`, which both AWS presets take.
-fn aws_profile_params() -> Vec<Param> {
-    vec![
-        Param::optional("profile", ParamType::String, Value::Null()),
-        Param::optional("default", ParamType::Bool, Value::Bool(false)),
-    ]
-}
-
-/// The helper fields `profile` and `default` set, when the author passed them.
-fn aws_profile_fields(args: &FnArgs) -> Vec<(&'static str, Value)> {
-    let mut out = Vec::new();
-    if let Some(p) = opt_str(args, "profile") {
-        out.push(("profile", s(p)));
-    }
-    if let Some(d @ Value::Bool(true)) = args.named.get("default") {
-        out.push(("default", d.clone()));
-    }
-    out
 }
 
 /// An `http` source's `expires`: a JSON path, or `{"jwt_exp": <path>}`
@@ -191,15 +194,11 @@ fn copy_named(out: &mut HashMap<String, Value>, args: &FnArgs, keys: &[&str]) {
     }
 }
 
-/// The material kinds a text source may declare (D4): every kind but
-/// `files`, which a target or a passthrough yields.
+/// The material kind a text source declares (D4), by name. Which kinds exist
+/// is the registry's, which plugins fill: the host refuses a name no
+/// registered kind has when it checks the credential, not here.
 fn material_kind_ty() -> ParamType {
-    ParamType::one_of(
-        MaterialKind::ALL
-            .into_iter()
-            .filter(|k| *k != MaterialKind::Files)
-            .map(MaterialKind::as_str),
-    )
+    ParamType::String
 }
 
 /// A source constructor's `kind` (D4) and, where `with_ttl`, its `ttl`, put
@@ -352,20 +351,15 @@ fn present_def(
 // The functions
 // ---------------------------------------------------------------------------
 
-/// `heph.auth.oidc`'s legacy provider name, kept so a declaration written
-/// before GitHub's minting moved into the `gh` plugin still parses (D7).
-pub(super) const LEGACY_PROVIDER: &str = "github_actions";
-
-/// Where [`LEGACY_PROVIDER`] now lives: `heph.gh.actions_id_token`.
-pub(super) const LEGACY_PLUGIN: &str = "gh";
-pub(super) const LEGACY_FN: &str = "actions_id_token";
-
-/// `heph.auth.oidc`. `generic` is the builtin `oidc` source.
-/// `github_actions` (also the default) is the `gh` plugin's
-/// `heph.gh.actions_id_token`, called through the engine's function
-/// registry with the same arguments (D7): the `auth` plugin names no GitHub
-/// endpoint itself (I16), and a workspace without the `gh` plugin is told
-/// which entry to add.
+/// `heph.auth.oidc("<provider>", …)`. The provider is a reference, named the
+/// way every plugin component is: `<plugin>.<local>` (or `<plugin>`). The
+/// auth plugin's own, `auth.generic`, is the builtin `oidc` source. Any
+/// other is the function the plugin declares for it
+/// ([`IdTokenProvider`](hplugin::credential::IdTokenProvider)), called
+/// through the engine's function registry with the same arguments (G8): the
+/// `auth` plugin names no provider's endpoint itself (I16). There is no
+/// default: a call naming no provider, or one no configured plugin declares,
+/// is refused at BUILD evaluation, listing the providers there are.
 struct Oidc {
     functions: Arc<FunctionSlot>,
 }
@@ -373,30 +367,81 @@ struct Oidc {
 #[async_trait]
 impl PluginFn for Oidc {
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
-        let provider = match args.positional.first() {
-            Some(Value::String(p)) if !p.is_empty() => p.clone(),
-            _ => LEGACY_PROVIDER.to_string(),
+        let Some(Value::String(reference)) = args.positional.first() else {
+            let registry = self.functions.get()?;
+            let example = component_name(AUTH_PLUGIN, GENERIC_OIDC_PROVIDER);
+            anyhow::bail!(
+                "heph.auth.oidc names no identity-token provider: name one, as in \
+                 `heph.auth.oidc(\"{example}\", audience = …)`; the providers are {}. A \
+                 plugin's provider is `<plugin>.<name>`; `heph tool plugins` lists the \
+                 configured plugins",
+                providers(&registry)
+            );
         };
-        if provider != LEGACY_PROVIDER {
+        self.named(ctx, reference, &args).await
+    }
+}
+
+/// The registered identity-token providers, for an error: the auth
+/// plugin's builtins first, then every plugin's, by reference.
+fn providers(registry: &hplugin::function::FunctionRegistry) -> String {
+    let builtins: Vec<String> = OIDC_PROVIDERS
+        .iter()
+        .map(|p| component_name(AUTH_PLUGIN, p))
+        .collect();
+    builtins
+        .iter()
+        .map(String::as_str)
+        .chain(
+            registry
+                .id_token_providers()
+                .filter(|r| !builtins.iter().any(|b| b == r)),
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Oidc {
+    async fn named(
+        &self,
+        ctx: &FnCallContext<'_>,
+        reference: &str,
+        args: &FnArgs,
+    ) -> anyhow::Result<FnOutcome> {
+        if let Some(builtin) = OIDC_PROVIDERS
+            .iter()
+            .find(|p| component_name(AUTH_PLUGIN, p) == reference)
+        {
             let mut out = HashMap::from([
                 ("kind".to_string(), s("oidc")),
-                ("provider".to_string(), s(provider)),
+                ("provider".to_string(), s(*builtin)),
             ]);
-            if let Some(a) = opt_str(&args, "audience") {
+            if let Some(a) = opt_str(args, "audience") {
                 out.insert("audience".to_string(), s(a));
             }
-            apply_common(&mut out, &args);
+            apply_common(&mut out, args);
             return Ok(Value::Map(out).into());
         }
         let registry = self.functions.get()?;
-        let Some(target) = registry.get(LEGACY_PLUGIN, LEGACY_FN) else {
+        let Some((plugin, func)) = registry.id_token_provider(reference) else {
+            let owner = reference.split_once('.').map_or(reference, |(p, _)| p);
+            let why = if registry.has_plugin(owner) {
+                format!("plugin `{owner}` declares no identity-token provider `{reference}`")
+            } else {
+                format!(
+                    "`{reference}` would be the `{owner}` plugin's, and this workspace configures \
+                     no plugin `{owner}` with identity-token providers: add its entry (`path:` or \
+                     `url:` of its manifest) to `plugins:` in `.hephconfig`"
+                )
+            };
             anyhow::bail!(
-                "heph.auth.oidc({LEGACY_PROVIDER:?}) is the `{LEGACY_PLUGIN}` plugin's \
-                 `heph.{LEGACY_PLUGIN}.{LEGACY_FN}`, and this workspace does not configure the \
-                 `{LEGACY_PLUGIN}` plugin: add its entry (`path:` or `url:` of its manifest) to \
-                 `plugins:` in `.hephconfig`"
+                "heph.auth.oidc({reference:?}): {why}. The providers are {}; `heph tool plugins` \
+                 lists the configured plugins",
+                providers(&registry)
             );
         };
+        let target = registry.resolve(plugin, func)?;
+        let what = format!("heph.auth.oidc({reference:?}) calling heph.{plugin}.{func}");
         let named = ["audience", "when", "credentials", "present", "hint"]
             .into_iter()
             .filter_map(|k| {
@@ -416,9 +461,7 @@ impl PluginFn for Oidc {
             },
         )
         .await
-        .with_context(|| {
-            format!("heph.auth.oidc({LEGACY_PROVIDER:?}) calling heph.{LEGACY_PLUGIN}.{LEGACY_FN}")
-        })
+        .context(what)
     }
 }
 
@@ -431,25 +474,28 @@ fn oidc_def(functions: Arc<FunctionSlot>) -> PluginFnDef {
     named.extend(common_source_params());
     named.sort_by_key(|p| p.name);
     PluginFnDef {
-        name: "oidc".to_string(),
+        name: OIDC_FN.to_string(),
         signature: FnSignature {
-            // `""` is listed because the body takes it for the default — the
-            // schema says what the call accepts, not only what is documented.
+            // Which providers exist is known only once every plugin has
+            // registered, so the schema says string and the body checks. It
+            // is optional here only so that a call naming none reaches the
+            // body, which refuses it listing the providers there are.
             positional: vec![Param::optional(
                 "provider",
-                ParamType::one_of([LEGACY_PROVIDER, "generic", ""]),
-                s(LEGACY_PROVIDER),
+                ParamType::String,
+                Value::Null(),
             )],
             named,
             variadic: None,
             returns: source_ty(),
         },
-        doc: "A source minting a workload-identity token from the CI provider heph \
-              detects. Probes that the provider is present — on a laptop that probe \
-              fails cleanly, which is what lets this sit above the vendor-CLI source in \
-              a chain that serves both. Yields `${id_token}`. `provider` is `generic` \
-              or `github_actions`; `github_actions` (the default) is the `gh` plugin's \
-              `heph.gh.actions_id_token`, so the workspace must configure that plugin."
+        doc: "A source minting a workload-identity token. Probes that the provider is \
+              present — on a laptop that probe fails cleanly, which is what lets this sit \
+              above a CLI source in a chain that serves both. Yields `${id_token}`. \
+              `provider` is required, and named as every plugin component is: \
+              `auth.generic` (a token named by variable or file), or `<plugin>.<name>`, a \
+              provider a configured plugin declares, whose function this calls with the same \
+              arguments; `heph tool plugins` lists the configured plugins."
             .to_string(),
         func: Arc::new(Oidc { functions }),
     }
@@ -742,124 +788,7 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
             },
         ),
         // ---- presentation presets ----
-        present_def(
-            "aws_process",
-            vec![],
-            aws_profile_params(),
-            "Present the credential as an AWS **credential process**: heph writes a \
-             config file naming `heph __auth-helper aws <addr>` as a profile's \
-             `credential_process`, and points `AWS_CONFIG_FILE` at it. The only AWS \
-             shape that survives expiry mid-run, because the SDK re-invokes the helper \
-             whenever it needs a fresh credential. Without `profile` it is \
-             `[default]`. With `profile = \"ecr\"` it is `[profile ecr]`, which the \
-             target selects with `aws --profile ecr`; `default = True` makes it \
-             `[default]` too, which is how to choose what a tool naming no profile \
-             uses. `AWS_PROFILE` is always presented: `default` when some credential \
-             is `[default]`, otherwise a name no section has, so a tool naming no \
-             profile fails rather than reach an ambient identity. Every AWS \
-             credential on one target shares one generated file, so a target can use \
-             one account per profile.",
-            |args| {
-                let mut helper = vec![("presenter", s("aws"))];
-                helper.extend(aws_profile_fields(args));
-                Ok(map(vec![("helper", map(helper))]))
-            },
-        ),
-        present_def(
-            "aws_web_identity",
-            vec![],
-            {
-                let mut p = vec![
-                    Param::required("role", ParamType::String),
-                    Param::optional("session_name", ParamType::String, s("heph")),
-                ];
-                p.extend(aws_profile_params());
-                p
-            },
-            "Present an OIDC token as an AWS web identity: a `0600` token file plus \
-             `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN` and \
-             `AWS_ROLE_SESSION_NAME`. heph performs **no token exchange** — the AWS \
-             SDK does it, and re-reads the token file on every refresh, so a long \
-             build is fine as long as something keeps the file current. \
-             Without `profile` it expands to exactly `{\"files\": {\"token\": \
-             \"${id_token}\"}, \"env\": {...three variables...}}`. With `profile` \
-             the three become a `[profile <name>]` section (`role_arn`, \
-             `web_identity_token_file`, `role_session_name`) in the target's one \
-             generated AWS config instead, so the CI half of a credential can carry \
-             the same profile as its `aws_process(profile = …)` laptop half.",
-            |args| {
-                let role = req_str(args, "role", "aws_web_identity")?;
-                let session = opt_str(args, "session_name").unwrap_or_else(|| "heph".to_string());
-                let token = ("files", map(vec![("token", s("${id_token}"))]));
-                if opt_str(args, "profile").is_some() {
-                    let mut helper = vec![
-                        ("presenter", s("aws")),
-                        ("role", s(role)),
-                        ("session_name", s(session)),
-                    ];
-                    helper.extend(aws_profile_fields(args));
-                    return Ok(map(vec![token, ("helper", map(helper))]));
-                }
-                if matches!(args.named.get("default"), Some(Value::Bool(true))) {
-                    anyhow::bail!(
-                        "heph.auth.aws_web_identity: `default = True` needs a `profile` — \
-                         without one the role is presented through the environment, which \
-                         every tool already uses"
-                    );
-                }
-                Ok(map(vec![
-                    token,
-                    (
-                        "env",
-                        map(vec![
-                            ("AWS_WEB_IDENTITY_TOKEN_FILE", s("${file:token}")),
-                            ("AWS_ROLE_ARN", s(role)),
-                            ("AWS_ROLE_SESSION_NAME", s(session)),
-                        ]),
-                    ),
-                ]))
-            },
-        ),
-        present_def(
-            "gcp",
-            vec![],
-            vec![
-                Param::required("audience", ParamType::String),
-                Param::optional("impersonate", ParamType::String, Value::Null()),
-            ],
-            "Present an OIDC token as Google **workload identity federation**: a \
-             `0600` token file plus the `external_account` document ADC consumers know \
-             how to use, pointed at by both `GOOGLE_APPLICATION_CREDENTIALS` and \
-             `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. Setting the override as well as \
-             the ADC variable is what collapses gcloud's two independent logins into \
-             one credential. `audience` is the full pool-provider audience \
-             (`//iam.googleapis.com/projects/…`); pass `impersonate` when the service \
-             does not accept a federated identity directly — Cloud Run, kubectl from \
-             inside GKE and HCP Terraform all require it.",
-            |args| {
-                let audience = req_str(args, "audience", "gcp")?;
-                let impersonate = opt_str(args, "impersonate");
-                Ok(map(vec![
-                    (
-                        "files",
-                        map(vec![
-                            ("token", s("${id_token}")),
-                            (
-                                "adc",
-                                s(gcp_external_account(&audience, impersonate.as_deref())),
-                            ),
-                        ]),
-                    ),
-                    (
-                        "env",
-                        map(vec![
-                            ("GOOGLE_APPLICATION_CREDENTIALS", s("${file:adc}")),
-                            ("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", s("${file:adc}")),
-                        ]),
-                    ),
-                ]))
-            },
-        ),
+        // `azure_workload` moves to plugin-azure in cred/5 (G7).
         present_def(
             "azure_workload",
             vec![],
@@ -887,90 +816,6 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
                         ]),
                     ),
                 ]))
-            },
-        ),
-        present_def(
-            "github",
-            vec![],
-            vec![Param::optional("hosts", strs(), s("github.com"))],
-            "Present a GitHub token as both `GH_TOKEN` and a git credential helper, so \
-             `gh`, `git` and `go mod download` over HTTPS all authenticate without any \
-             further wiring. The git half is what gives private Go modules a credential \
-             path at all.",
-            |args| {
-                let hosts = match args.named.get("hosts") {
-                    Some(v) if !matches!(v, Value::Null()) => super::present::strings(v, "hosts")?,
-                    _ => vec!["github.com".to_string()],
-                };
-                Ok(map(vec![
-                    ("env", map(vec![("GH_TOKEN", s("${token}"))])),
-                    (
-                        "helper",
-                        map(vec![
-                            ("presenter", s("gh.git")),
-                            (
-                                "hosts",
-                                Value::List(hosts.into_iter().map(Value::String).collect()),
-                            ),
-                        ]),
-                    ),
-                ]))
-            },
-        ),
-        present_def(
-            "docker",
-            vec![Param::required("registries", strs())],
-            vec![Param::optional(
-                "username",
-                ParamType::String,
-                Value::Null(),
-            )],
-            "Present the credential through the **Docker credential-helper** protocol: \
-             heph writes a `DOCKER_CONFIG` directory whose `credHelpers` names each \
-             registry, and prepends the directory holding a `docker-credential-heph` \
-             shim to `PATH`. This is the only presentation that touches `PATH`, because \
-             Docker resolves a helper by executable name. `username` is the name a \
-             token-only credential is answered under, the registry's own convention; \
-             without it the material must hold its own, and a token-only source is \
-             refused at parse.",
-            |args| {
-                let registries = positional_strings(args, "docker", "`registries`")?;
-                let mut helper = vec![
-                    ("presenter", s("oci.docker")),
-                    (
-                        "registries",
-                        Value::List(registries.into_iter().map(Value::String).collect()),
-                    ),
-                ];
-                // Only when set: a declaration without it keeps its
-                // resolution key. The signature holds it to a string; the
-                // presenter's check refuses an empty one.
-                if let Some(v @ Value::String(_)) = args.named.get("username") {
-                    helper.push(("username", v.clone()));
-                }
-                Ok(map(vec![("helper", map(helper))]))
-            },
-        ),
-        present_def(
-            "git",
-            vec![Param::required("hosts", strs())],
-            vec![],
-            "Present the credential through the **git credential-helper** protocol, \
-             injected via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / \
-             `GIT_CONFIG_VALUE_n`. No gitconfig is written and the developer's own is \
-             never touched.",
-            |args| {
-                let hosts = positional_strings(args, "git", "`hosts`")?;
-                Ok(map(vec![(
-                    "helper",
-                    map(vec![
-                        ("presenter", s("gh.git")),
-                        (
-                            "hosts",
-                            Value::List(hosts.into_iter().map(Value::String).collect()),
-                        ),
-                    ]),
-                )]))
             },
         ),
         present_def(
@@ -1046,36 +891,6 @@ fn as_netrc_tokens(param: &str, tmpl: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// The `external_account` document `heph.auth.gcp` generates.
-///
-/// The file-sourced form, rather than the URL-sourced one Google's own Action
-/// writes: heph already holds the token and does not need to hand a caller a live
-/// minting endpoint plus its bearer token.
-///
-/// Written out as a function with a test rather than inline, because it is the one
-/// preset expansion most likely to be wrong if hand-typed and the failure is a
-/// message from inside Google's SDK.
-fn gcp_external_account(audience: &str, impersonate: Option<&str>) -> String {
-    let mut doc = serde_json::json!({
-        "type": "external_account",
-        "audience": audience,
-        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-        "token_url": "https://sts.googleapis.com/v1/token",
-        "credential_source": { "file": "${file:token}" },
-    });
-    if let Some(sa) = impersonate
-        && let Some(obj) = doc.as_object_mut()
-    {
-        obj.insert(
-            "service_account_impersonation_url".to_string(),
-            serde_json::Value::String(format!(
-                "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:generateAccessToken"
-            )),
-        );
-    }
-    doc.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1085,9 +900,19 @@ mod tests {
     /// One case: the function name, its positionals, and its named arguments.
     type Case = (&'static str, Vec<Value>, Vec<(&'static str, Value)>);
 
-    /// Stands in for `heph.gh.actions_id_token`: an http source whose URL
+    /// The fixture plugin declaring an identity-token provider, the
+    /// provider's name and the function minting it.
+    const IDP_PLUGIN: &str = "idp";
+    const IDP_PROVIDER: &str = "fixture_ci";
+    /// How a source names it: `<plugin>.<local>`.
+    const IDP_REF: &str = "idp.fixture_ci";
+    const IDP_FN: &str = "mint";
+    /// How a source names the builtin `generic` provider.
+    const GENERIC_REF: &str = "auth.generic";
+
+    /// Stands in for a plugin's minting function: an http source whose URL
     /// carries the named arguments it was given, sorted, so a test sees what
-    /// `oidc("github_actions")` forwarded.
+    /// `oidc(IDP_PROVIDER)` forwarded.
     struct StubIdToken;
 
     #[async_trait]
@@ -1113,17 +938,37 @@ mod tests {
     }
 
     /// `auth`'s functions in a sealed registry, with the stub as
-    /// `heph.gh.actions_id_token` when `with_gh`.
-    fn registry(with_gh: bool) -> (Arc<hplugin::function::FunctionRegistry>, Arc<FunctionSlot>) {
+    /// `heph.idp.mint`, declared the provider `fixture_ci`, when `with_idp`.
+    /// The identity-token providers the auth plugin declares, as the engine
+    /// registers them: its plugin declaration.
+    fn auth_providers() -> Vec<hplugin::credential::IdTokenProvider> {
+        credential_decl().id_token_providers
+    }
+
+    /// The auth plugin's builtin providers are named as every component is,
+    /// `auth.<name>`: another plugin's same local name is its own reference
+    /// and can never stand for one.
+    #[test]
+    fn the_builtin_oidc_providers_are_referenced_from_the_auth_plugin() {
+        let (reg, _slot) = registry(true);
+        assert_eq!(reg.id_token_provider(GENERIC_REF), Some(("auth", OIDC_FN)));
+        assert_eq!(reg.id_token_provider("generic"), None);
+        assert_eq!(
+            reg.id_token_providers().collect::<Vec<_>>(),
+            [GENERIC_REF, IDP_REF]
+        );
+    }
+
+    fn registry(with_idp: bool) -> (Arc<hplugin::function::FunctionRegistry>, Arc<FunctionSlot>) {
         let slot = FunctionSlot::new();
         let mut reg = hplugin::function::FunctionRegistry::default();
-        reg.insert("auth", definitions(Arc::clone(&slot)))
+        reg.insert_with("auth", definitions(Arc::clone(&slot)), &auth_providers())
             .expect("auth");
-        if with_gh {
-            reg.insert(
-                LEGACY_PLUGIN,
+        if with_idp {
+            reg.insert_with(
+                IDP_PLUGIN,
                 vec![PluginFnDef {
-                    name: LEGACY_FN.to_string(),
+                    name: IDP_FN.to_string(),
                     signature: FnSignature {
                         positional: vec![],
                         named: vec![],
@@ -1133,8 +978,12 @@ mod tests {
                     doc: String::new(),
                     func: Arc::new(StubIdToken),
                 }],
+                &[hplugin::credential::IdTokenProvider::new(
+                    IDP_PROVIDER,
+                    IDP_FN,
+                )],
             )
-            .expect("gh");
+            .expect("idp");
         }
         let reg = Arc::new(reg);
         slot.seal(&reg);
@@ -1146,12 +995,12 @@ mod tests {
     }
 
     fn call_in(
-        with_gh: bool,
+        with_idp: bool,
         name: &str,
         positional: Vec<Value>,
         named: &[(&str, Value)],
     ) -> anyhow::Result<Value> {
-        let (reg, _slot) = registry(with_gh);
+        let (reg, _slot) = registry(with_idp);
         let f = reg
             .get("auth", name)
             .ok_or_else(|| anyhow::anyhow!("no such function {name}"))?
@@ -1245,7 +1094,7 @@ mod tests {
             ),
             (
                 "oidc",
-                vec![s("github_actions")],
+                vec![s(IDP_REF)],
                 vec![("audience", s("sts.amazonaws.com"))],
             ),
             (
@@ -1350,41 +1199,46 @@ mod tests {
         let helper = field_ty(&presentation_ty(), "helper");
         assert!(helper.literals().is_empty(), "{}", helper.render());
 
+        // `oidc`'s provider is an open set (what plugins declare), so the
+        // schema says string and the body checks it. Optional in the schema
+        // only so the body can refuse a call naming none with the list.
         let defs = definitions(FunctionSlot::new());
         let oidc = defs.iter().find(|d| d.name == "oidc").expect("oidc");
-        let provider = &oidc.signature.positional[0].ty;
-        for ok in ["github_actions", "generic", ""] {
-            assert!(provider.matches(&s(ok)), "{ok:?} is accepted by the call");
+        let provider = &oidc.signature.positional[0];
+        assert_eq!(provider.ty, ParamType::String);
+        assert_eq!(
+            provider.default,
+            Some(Value::Null()),
+            "provider is optional"
+        );
+        for ok in [IDP_REF, GENERIC_REF] {
             call("oidc", vec![s(ok)], &[]).unwrap_or_else(|e| panic!("{ok:?}: {e:#}"));
         }
-        assert!(!provider.matches(&s("github")));
     }
 
-    /// D7: `oidc("github_actions")`, and the default, is the `gh` plugin's
-    /// `actions_id_token`, called with every non-null named argument and no
+    /// G8: `oidc("<provider>")` is the function the plugin declaring that
+    /// provider registered, called with every non-null named argument and no
     /// positional. `generic` stays the builtin `oidc` source.
     #[test]
-    fn oidc_github_actions_calls_the_gh_function_with_its_arguments() {
+    fn oidc_calls_the_declared_provider_function_with_its_arguments() {
         let want = s("$U&audience=sts.amazonaws.com&hint=h&when=ci");
-        for provider in [vec![s("github_actions")], vec![s("")], vec![]] {
-            let got = call(
-                "oidc",
-                provider.clone(),
-                &[
-                    ("audience", s("sts.amazonaws.com")),
-                    ("when", s("ci")),
-                    ("hint", s("h")),
-                    ("credentials", Value::Null()),
-                ],
-            )
-            .expect("call");
-            let Value::Map(m) = got else {
-                panic!("not a dict: {got:?}");
-            };
-            assert_eq!(m.get("kind"), Some(&s("http")), "{provider:?}");
-            assert_eq!(m.get("url"), Some(&want), "{provider:?}");
-        }
-        let generic = call("oidc", vec![s("generic")], &[("audience", s("a"))]).expect("generic");
+        let got = call(
+            "oidc",
+            vec![s(IDP_REF)],
+            &[
+                ("audience", s("sts.amazonaws.com")),
+                ("when", s("ci")),
+                ("hint", s("h")),
+                ("credentials", Value::Null()),
+            ],
+        )
+        .expect("call");
+        let Value::Map(m) = got else {
+            panic!("not a dict: {got:?}");
+        };
+        assert_eq!(m.get("kind"), Some(&s("http")));
+        assert_eq!(m.get("url"), Some(&want));
+        let generic = call("oidc", vec![s(GENERIC_REF)], &[("audience", s("a"))]).expect("generic");
         assert_eq!(
             generic,
             Value::Map(HashMap::from([
@@ -1395,24 +1249,63 @@ mod tests {
         );
     }
 
-    /// D7: without the `gh` plugin the legacy name fails at the call, naming
-    /// the function it is and the `.hephconfig` entry that supplies it.
-    /// `generic` needs no plugin.
+    /// G8: a provider no configured plugin declares fails at BUILD
+    /// evaluation, listing the providers there are by reference. A reference
+    /// whose plugin is not configured points at `plugins:`; one whose plugin
+    /// is configured says that plugin declares no such provider. A bare local
+    /// name (the old spelling) is a reference to a plugin of that name.
+    /// `auth.generic` needs no plugin.
     #[test]
-    fn oidc_github_actions_without_the_gh_plugin_names_the_entry_to_add() {
-        for provider in [vec![s("github_actions")], vec![]] {
-            let err = call_in(false, "oidc", provider, &[]).expect_err("refused");
-            let msg = format!("{err:#}");
-            for want in [
-                "heph.gh.actions_id_token",
-                "`gh` plugin",
-                "plugins:",
-                ".hephconfig",
-            ] {
-                assert!(msg.contains(want), "{want:?} missing from: {msg}");
-            }
+    fn oidc_without_a_declaring_plugin_lists_the_providers() {
+        let refused = |with_idp: bool, reference: &str| {
+            let err = call_in(with_idp, "oidc", vec![s(reference)], &[]).expect_err("refused");
+            format!("{err:#}")
+        };
+        let msg = refused(false, IDP_REF);
+        for want in [
+            "heph.auth.oidc(\"idp.fixture_ci\"): `idp.fixture_ci` would be the `idp` plugin's",
+            "to `plugins:` in `.hephconfig`",
+            "The providers are auth.generic;",
+            "heph tool plugins",
+        ] {
+            assert!(msg.contains(want), "{want:?} missing from: {msg}");
         }
-        call_in(false, "oidc", vec![s("generic")], &[]).expect("generic needs no plugin");
+        let msg = refused(true, "idp.nope");
+        for want in [
+            "plugin `idp` declares no identity-token provider `idp.nope`",
+            "The providers are auth.generic, idp.fixture_ci;",
+        ] {
+            assert!(msg.contains(want), "{want:?} missing from: {msg}");
+        }
+        for old in [IDP_PROVIDER, "generic", "", "auth"] {
+            let msg = refused(true, old);
+            assert!(
+                msg.contains("The providers are auth.generic, idp.fixture_ci;"),
+                "{old:?}: {msg}"
+            );
+        }
+        call_in(false, "oidc", vec![s(GENERIC_REF)], &[]).expect("auth.generic needs no plugin");
+    }
+
+    /// A bare `oidc(...)` names no provider and is refused at BUILD
+    /// evaluation, pointing at the named form and listing the providers.
+    #[test]
+    fn a_bare_oidc_is_refused_listing_the_providers() {
+        let named = [("audience", s("sts.amazonaws.com"))];
+        let msg = format!("{:#}", call("oidc", vec![], &named).expect_err("refused"));
+        for want in [
+            "heph.auth.oidc names no identity-token provider",
+            "`heph.auth.oidc(\"auth.generic\", audience = …)`",
+            "the providers are auth.generic, idp.fixture_ci.",
+            "`<plugin>.<name>`",
+        ] {
+            assert!(msg.contains(want), "{want:?} missing from: {msg}");
+        }
+        let msg = format!(
+            "{:#}",
+            call_in(false, "oidc", vec![], &[]).expect_err("refused")
+        );
+        assert!(msg.contains("the providers are auth.generic."), "{msg}");
     }
 
     /// Hand-written source dicts in each shape the parser takes match the
@@ -1545,48 +1438,11 @@ mod tests {
     #[test]
     fn every_presentation_preset_parses_as_a_presentation() {
         let cases: Vec<Case> = vec![
-            ("aws_process", vec![], vec![]),
-            ("aws_process", vec![], vec![("profile", s("ecr"))]),
-            (
-                "aws_process",
-                vec![],
-                vec![("profile", s("ecr")), ("default", Value::Bool(true))],
-            ),
-            (
-                "aws_web_identity",
-                vec![],
-                vec![("role", s("arn:aws:iam::123:role/deployer"))],
-            ),
-            (
-                "aws_web_identity",
-                vec![],
-                vec![
-                    ("role", s("arn:aws:iam::123:role/deployer")),
-                    ("profile", s("ecr")),
-                    ("default", Value::Bool(true)),
-                ],
-            ),
-            (
-                "gcp",
-                vec![],
-                vec![
-                    ("audience", s("//iam.googleapis.com/projects/1/x")),
-                    ("impersonate", s("d@p.iam.gserviceaccount.com")),
-                ],
-            ),
             (
                 "azure_workload",
                 vec![],
                 vec![("client_id", s("c")), ("tenant_id", s("t"))],
             ),
-            ("github", vec![], vec![]),
-            ("docker", vec![list(&["ghcr.io"])], vec![]),
-            (
-                "docker",
-                vec![list(&["ghcr.io"])],
-                vec![("username", s("x-access-token"))],
-            ),
-            ("git", vec![list(&["git.corp.example"])], vec![]),
             ("netrc", vec![list(&["artifacts.corp"])], vec![]),
         ];
         for (name, positional, named) in cases {
@@ -1597,140 +1453,6 @@ mod tests {
                 "{name} returns {v:?}, outside its declared type"
             );
         }
-    }
-
-    /// `username` reaches the helper only when passed, so a declaration
-    /// without it keeps the helper dict, and the resolution key, it had.
-    #[test]
-    fn docker_sets_username_only_when_passed() {
-        let helper = |named: &[(&str, Value)]| {
-            let v = call("docker", vec![list(&["ghcr.io"])], named).expect("call");
-            let Value::Map(m) = v else {
-                panic!("a presentation is a dict")
-            };
-            let Some(Value::Map(h)) = m.get("helper").cloned() else {
-                panic!("a docker presentation is a helper dict")
-            };
-            h
-        };
-        let bare = helper(&[]);
-        assert_eq!(
-            bare.keys()
-                .map(String::as_str)
-                .collect::<std::collections::BTreeSet<_>>(),
-            ["presenter", "registries"].into()
-        );
-        assert_eq!(helper(&[("username", Value::Null())]), bare);
-        let named = helper(&[("username", s("oauth2accesstoken"))]);
-        assert_eq!(named.get("username"), Some(&s("oauth2accesstoken")));
-    }
-
-    #[test]
-    fn aws_web_identity_is_a_token_file_and_three_variables() {
-        let v = call(
-            "aws_web_identity",
-            vec![],
-            &[("role", s("arn:aws:iam::123:role/deployer"))],
-        )
-        .expect("call");
-        let p = Presentation::parse(&v).expect("parse");
-        assert_eq!(p.files.get("token").map(|d| d.raw()), Some("${id_token}"));
-        assert_eq!(
-            p.env.get("AWS_WEB_IDENTITY_TOKEN_FILE").map(|d| d.raw()),
-            Some("${file:token}")
-        );
-        assert_eq!(
-            p.env.get("AWS_ROLE_ARN").map(|d| d.raw()),
-            Some("arn:aws:iam::123:role/deployer")
-        );
-        assert_eq!(
-            p.env.get("AWS_ROLE_SESSION_NAME").map(|d| d.raw()),
-            Some("heph")
-        );
-        assert!(p.helper.is_none(), "web identity is not a callback");
-    }
-
-    /// With a `profile`, the role moves out of the environment and into the
-    /// target's one AWS config: three variables can name one role per target,
-    /// a profile section one role per profile.
-    #[test]
-    fn aws_web_identity_with_a_profile_is_a_section_not_three_variables() {
-        let v = call(
-            "aws_web_identity",
-            vec![],
-            &[
-                ("role", s("arn:aws:iam::123:role/deployer")),
-                ("profile", s("ecr")),
-                ("session_name", s("ci")),
-            ],
-        )
-        .expect("call");
-        let p = Presentation::parse(&v).expect("parse");
-        assert_eq!(p.files.get("token").map(|d| d.raw()), Some("${id_token}"));
-        assert!(p.env.is_empty(), "no AWS_* variable may claim the target");
-        let h = p.helper.expect("an aws helper");
-        assert_eq!(h.presenter, "aws");
-        assert_eq!(
-            h.config_value(),
-            serde_json::json!({
-                "profile": "ecr",
-                "role": "arn:aws:iam::123:role/deployer",
-                "session_name": "ci",
-            })
-        );
-
-        // `default` alone is the environment form already, so it is refused
-        // rather than silently ignored.
-        let err = call(
-            "aws_web_identity",
-            vec![],
-            &[
-                ("role", s("arn:aws:iam::123:role/deployer")),
-                ("default", Value::Bool(true)),
-            ],
-        )
-        .expect_err("default without a profile");
-        assert!(format!("{err:#}").contains("needs a `profile`"), "{err:#}");
-    }
-
-    #[test]
-    fn aws_process_with_a_profile_names_it_on_the_helper() {
-        let p = Presentation::parse(
-            &call(
-                "aws_process",
-                vec![],
-                &[("profile", s("ecr")), ("default", Value::Bool(true))],
-            )
-            .expect("call"),
-        )
-        .expect("parse");
-        let h = p.helper.expect("an aws helper");
-        assert_eq!(h.presenter, "aws");
-        // No `role`: a callback, not a web identity.
-        assert_eq!(
-            h.config_value(),
-            serde_json::json!({"profile": "ecr", "default": true})
-        );
-    }
-
-    #[test]
-    fn the_gcp_document_is_the_file_sourced_external_account_form() {
-        let doc: serde_json::Value =
-            serde_json::from_str(&gcp_external_account("//iam.googleapis.com/x", None))
-                .expect("valid json");
-        assert_eq!(doc["type"], "external_account");
-        assert_eq!(doc["audience"], "//iam.googleapis.com/x");
-        assert_eq!(doc["credential_source"]["file"], "${file:token}");
-        // Absent without `impersonate`: adding it unconditionally would change
-        // which identity the credential ends up being.
-        assert!(doc.get("service_account_impersonation_url").is_none());
-
-        let imp: serde_json::Value =
-            serde_json::from_str(&gcp_external_account("//a", Some("sa@p.iam"))).expect("json");
-        assert_eq!(
-            imp["service_account_impersonation_url"],
-            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam:generateAccessToken"
-        );
     }
 
     #[test]
@@ -1822,8 +1544,11 @@ mod tests {
 
     #[test]
     fn a_missing_required_argument_fails_at_build_evaluation() {
-        let err = call("aws_web_identity", vec![], &[]).expect_err("must fail");
-        assert!(format!("{err:#}").contains("`role` is required"), "{err:#}");
+        let err = call("netrc", vec![], &[]).expect_err("must fail");
+        assert!(
+            format!("{err:#}").contains("`machines` is required"),
+            "{err:#}"
+        );
     }
 
     #[test]

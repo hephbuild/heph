@@ -15,7 +15,8 @@
 
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
-use hplugin::credential::source::{FieldMap, FieldRef, MaterialKind};
+use hplugin::credential::CiDetector;
+use hplugin::credential::source::{FieldMap, FieldRef, MaterialKindDecl};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -35,58 +36,102 @@ pub fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
     expires.is_none() && !fields.values().any(|r| matches!(r, FieldRef::Path(_)))
 }
 
-/// The fields material of a declared kind must hold: its canonical fields,
-/// less AWS's optional `session_token`.
-fn required_fields(kind: MaterialKind) -> impl Iterator<Item = &'static str> {
-    kind.fields()
-        .iter()
-        .copied()
-        .filter(move |f| !(kind == MaterialKind::Aws && *f == "session_token"))
+/// A source's declared material kind, looked up among the registered kinds
+/// the host hands every source beside its config (D4, G3): the auth plugin
+/// knows none but its own, so the kinds a vendor plugin declares reach a
+/// source this way (`CredentialSource::yields`, `SourceContext::kinds`).
+#[derive(Clone, Copy, Debug)]
+pub struct Declared<'a> {
+    /// The declared kind.
+    pub kind: &'a MaterialKindDecl,
+    /// Every registered kind, which a field name is checked against.
+    pub kinds: &'a [MaterialKindDecl],
 }
 
-/// `kind` against the field names a source declares, by name (D4, I14):
-/// `files` is not a text source's kind, and a field that belongs to another
-/// kind would make the material two kinds at once. Returns the required
-/// fields `named` lacks.
-fn declared_kind_missing(kind: MaterialKind, named: &[&str]) -> anyhow::Result<Vec<&'static str>> {
-    if kind == MaterialKind::Files {
-        anyhow::bail!(
-            "`kind = \"files\"` is what a target or a passthrough yields; a source that reads \
-             text yields fields — declare one of {}",
-            text_kinds()
-        );
+impl<'a> Declared<'a> {
+    /// The kind named `yields` among `kinds`, or `None` when it declares
+    /// none. A name no registered kind has is refused, listing those that
+    /// are.
+    pub fn find(
+        yields: Option<&str>,
+        kinds: &'a [MaterialKindDecl],
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(name) = yields else {
+            return Ok(None);
+        };
+        let kind = kinds.iter().find(|k| k.name == name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown material kind {name:?} — a source's `kind` is one of {} (a plugin \
+                 declares its own kinds: add its entry to `plugins:`; `heph tool plugins` lists \
+                 the configured plugins)",
+                text_kinds(kinds)
+            )
+        })?;
+        Ok(Some(Self { kind, kinds }))
     }
-    if let Some((field, other)) = named.iter().find_map(|f| {
-        MaterialKind::ALL
-            .into_iter()
-            .find(|k| *k != kind && k.fields().contains(f))
-            .map(|k| (*f, k))
-    }) {
-        anyhow::bail!(
-            "the source declares `kind = \"{kind}\"`, but its field `{field}` is {other}'s; \
-             material of kind {kind} holds {}",
-            kind.fields().join(", ")
-        );
+
+    fn name(&self) -> &'a str {
+        self.kind.name.as_str()
     }
-    Ok(required_fields(kind)
-        .filter(|f| !named.contains(f))
-        .collect())
+
+    /// Every field the kind may hold, for a message.
+    fn holds(&self) -> String {
+        self.kind.all_fields().collect::<Vec<_>>().join(", ")
+    }
+
+    /// The fields material of the kind must hold.
+    fn required(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        self.kind.fields.iter().map(String::as_str)
+    }
+
+    /// The kind against the field names a source declares, by name (D4,
+    /// I14): a kind of files is not a text source's kind, and a field that
+    /// belongs to another kind would make the material two kinds at once.
+    /// Returns the required fields `named` lacks.
+    fn missing(&self, named: &[&str]) -> anyhow::Result<Vec<&'a str>> {
+        let kind = self.name();
+        if self.kind.fields.is_empty() {
+            anyhow::bail!(
+                "`kind = \"{kind}\"` is what a target or a passthrough yields; a source that \
+                 reads text yields fields — declare one of {}",
+                text_kinds(self.kinds)
+            );
+        }
+        if let Some((field, other)) = named.iter().find_map(|f| {
+            self.kinds
+                .iter()
+                .find(|k| {
+                    k.name != self.kind.name
+                        && k.all_fields().any(|g| g == *f)
+                        && !self.kind.all_fields().any(|g| g == *f)
+                })
+                .map(|k| (*f, k.name.as_str()))
+        }) {
+            anyhow::bail!(
+                "the source declares `kind = \"{kind}\"`, but its field `{field}` is {other}'s; \
+                 material of kind {kind} holds {}",
+                self.holds()
+            );
+        }
+        Ok(self.required().filter(|f| !named.contains(f)).collect())
+    }
 }
 
 /// The field a raw text lands in for a source that declares `kind` and names
 /// `named` itself (its literals): the one field of the kind nothing else
 /// supplies. `kind = "bearer"` puts a bare token in `token`; `kind =
 /// "basic"` with a literal `username` puts it in `password`.
-pub fn declared_raw_field(kind: MaterialKind, named: &[&str]) -> anyhow::Result<&'static str> {
-    match declared_kind_missing(kind, named)?.as_slice() {
+pub fn declared_raw_field<'a>(kind: Declared<'a>, named: &[&str]) -> anyhow::Result<&'a str> {
+    let name = kind.name();
+    match kind.missing(named)?.as_slice() {
         [one] => Ok(one),
         [] => anyhow::bail!(
-            "the source declares `kind = \"{kind}\"` and already names each of its fields ({}), \
+            "the source declares `kind = \"{name}\"` and already names each of its fields ({}), \
              so nothing would read its output",
-            required_fields(kind).collect::<Vec<_>>().join(", ")
+            kind.required().collect::<Vec<_>>().join(", ")
         ),
         many => anyhow::bail!(
-            "the source declares `kind = \"{kind}\"`, which needs {}, but its output is read \
+            "the source declares `kind = \"{name}\"`, which needs {}, but its output is read \
              raw and fills only one: map the fields out of JSON with `fields`, or give all but \
              one as `heph.auth.literal(\"…\")`",
             many.join(", ")
@@ -96,16 +141,17 @@ pub fn declared_raw_field(kind: MaterialKind, named: &[&str]) -> anyhow::Result<
 
 /// A source that declares `kind` and names its fields: each field the kind
 /// requires must be among them, by name (D4, I14).
-pub fn declared_fields_cover(kind: MaterialKind, named: &[&str]) -> anyhow::Result<()> {
-    let missing = declared_kind_missing(kind, named)?;
+pub fn declared_fields_cover(kind: Declared<'_>, named: &[&str]) -> anyhow::Result<()> {
+    let missing = kind.missing(named)?;
     if missing.is_empty() {
         return Ok(());
     }
+    let name = kind.name();
     anyhow::bail!(
-        "the source declares `kind = \"{kind}\"`, but names no {}: material of kind {kind} \
+        "the source declares `kind = \"{name}\"`, but names no {}: material of kind {name} \
          holds {}",
         missing.join(", "),
-        kind.fields().join(", ")
+        kind.holds()
     )
 }
 
@@ -113,11 +159,11 @@ pub fn declared_fields_cover(kind: MaterialKind, named: &[&str]) -> anyhow::Resu
 /// (`raw` false). Undeclared: `value`, as always. Declared: the kind's field
 /// ([`declared_raw_field`]), and a JSON source must name every required
 /// field ([`declared_fields_cover`]).
-pub fn text_raw_field(
-    declared: Option<MaterialKind>,
+pub fn text_raw_field<'a>(
+    declared: Option<Declared<'a>>,
     fields: &FieldMap,
     raw: bool,
-) -> anyhow::Result<Option<&'static str>> {
+) -> anyhow::Result<Option<&'a str>> {
     let Some(kind) = declared else {
         return Ok(raw.then_some(RAW_FIELD));
     };
@@ -131,16 +177,16 @@ pub fn text_raw_field(
 
 /// The material field each of an env source's variables lands in, in
 /// `names`' order. Undeclared: the name, lowercased. Declared: the same when
-/// the lowercased names already are the kind's fields (`AWS_ACCESS_KEY_ID`,
-/// …); otherwise one variable is the kind's one field, so
-/// `env(["GITHUB_TOKEN"], kind = "bearer")` yields `token`.
-pub fn env_fields(names: &[String], declared: Option<MaterialKind>) -> anyhow::Result<Vec<String>> {
+/// the lowercased names already are the kind's fields; otherwise one
+/// variable is the kind's one field, so `env(["API_TOKEN"], kind =
+/// "bearer")` yields `token`.
+pub fn env_fields(names: &[String], declared: Option<Declared<'_>>) -> anyhow::Result<Vec<String>> {
     let lowered: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
     let Some(kind) = declared else {
         return Ok(lowered);
     };
     let named: Vec<&str> = lowered.iter().map(String::as_str).collect();
-    let missing = declared_kind_missing(kind, &named)?;
+    let missing = kind.missing(&named)?;
     match (missing.is_empty(), lowered.len()) {
         (true, _) => Ok(lowered),
         (false, 1) => declared_raw_field(kind, &[]).map(|f| vec![f.to_string()]),
@@ -148,26 +194,38 @@ pub fn env_fields(names: &[String], declared: Option<MaterialKind>) -> anyhow::R
     }
 }
 
-/// A declared material kind, by its name.
-fn parse_material_kind(v: &Value) -> anyhow::Result<MaterialKind> {
+/// A declared material kind's name. Which kinds exist is the registry's: the
+/// host checks the name when the credential is parsed ([`Declared::find`]).
+fn parse_material_kind(v: &Value) -> anyhow::Result<String> {
     let name = string(v, "kind")?;
-    MaterialKind::ALL
-        .into_iter()
-        .find(|k| k.as_str() == name)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "unknown material kind {name:?} — a source's `kind` is one of {}",
-                text_kinds()
-            )
-        })
+    if name.is_empty() {
+        anyhow::bail!("a source's `kind` names an empty material kind");
+    }
+    Ok(name)
 }
 
-/// The kinds a text source may declare, for a message.
-fn text_kinds() -> String {
-    MaterialKind::ALL
-        .into_iter()
-        .filter(|k| *k != MaterialKind::Files)
-        .map(MaterialKind::as_str)
+/// The kinds the tests register: the auth plugin's own, and an `aws` key
+/// pair as a vendor plugin declares it.
+#[cfg(test)]
+pub(crate) fn test_kinds() -> Vec<MaterialKindDecl> {
+    let mut kinds: Vec<MaterialKindDecl> = super::presenters::presenters()
+        .iter()
+        .flat_map(|p| p.declaration().kinds)
+        .collect();
+    kinds.push(MaterialKindDecl::new(
+        "aws",
+        &["access_key_id", "secret_access_key"],
+        &["session_token"],
+    ));
+    kinds
+}
+
+/// The kinds of `kinds` a text source may declare, for a message.
+fn text_kinds(kinds: &[MaterialKindDecl]) -> String {
+    kinds
+        .iter()
+        .filter(|k| !k.fields.is_empty())
+        .map(|k| k.name.as_str())
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -228,9 +286,10 @@ fn field_map(v: &Value, what: &str) -> anyhow::Result<FieldMap> {
 /// nobody can audit.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum When {
-    /// Any CI provider heph can detect.
+    /// A CI job: the conventional `CI` variable says so, or a registered CI
+    /// detector matches.
     Ci,
-    /// One named CI provider (`ci:gitlab_ci`).
+    /// One CI system a registered detector recognizes (`ci:<name>`).
     CiProvider(String),
     /// A terminal is attached, so a human could answer a prompt.
     Interactive,
@@ -247,7 +306,7 @@ impl When {
                 "ci" => Self::Ci,
                 "interactive" => Self::Interactive,
                 other => anyhow::bail!(
-                    "unknown `when` value {other:?} — the vocabulary is `ci`, `ci:<provider>`, \
+                    "unknown `when` value {other:?} — the vocabulary is `ci`, `ci:<name>`, \
                      `interactive`, `env:NAME`, `os:linux`, `os:darwin`. It is deliberately a \
                      fixed list rather than an expression language"
                 ),
@@ -259,23 +318,33 @@ impl When {
                 anyhow::bail!("unknown `when = \"os:{other}\"` — heph supports linux and darwin")
             }
             Some(_) => anyhow::bail!(
-                "unknown `when` value {s:?} — the vocabulary is `ci`, `ci:<provider>`, \
+                "unknown `when` value {s:?} — the vocabulary is `ci`, `ci:<name>`, \
                  `interactive`, `env:NAME`, `os:linux`, `os:darwin`"
             ),
         })
     }
 
     /// `Some(reason)` when this `when` does not hold here, reading the host
-    /// environment through `env` (empty is unset).
-    pub fn unmet(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    /// environment through `env` (empty is unset) and recognizing CI systems
+    /// through the registered `detectors`.
+    pub fn unmet(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        detectors: &[CiDetector],
+    ) -> Option<String> {
         match self {
-            When::Ci => (detected_ci_provider(env).is_none())
-                .then(|| "not running in a CI provider heph recognizes".to_string()),
+            When::Ci => {
+                (!conventional_ci(env) && !detectors.iter().any(|d| d.detects(env))).then(|| {
+                    format!("not a CI job: `{CI_ENV}` is unset or false and no CI detector matches")
+                })
+            }
             When::CiProvider(p) => {
-                let got = detected_ci_provider(env);
-                (got != Some(p.as_str())).then(|| match got {
-                    Some(other) => format!("running in {other}, not {p}"),
-                    None => format!("not running in {p}"),
+                let Some(d) = detectors.iter().find(|d| d.name == *p) else {
+                    return Some(unknown_ci_detector(p, detectors));
+                };
+                (!d.detects(env)).then(|| match &d.value {
+                    Some(v) => format!("not running in {p}: `{}` is not {v:?}", d.env),
+                    None => format!("not running in {p}: `{}` is unset", d.env),
                 })
             }
             When::Interactive => (!std::io::IsTerminal::is_terminal(&std::io::stderr()))
@@ -303,24 +372,39 @@ impl When {
     }
 }
 
-/// Which CI provider a `when` names, and how heph recognizes it.
-///
-/// Detection is by the provider's own marker variable, never by a generic `CI`
-/// alone: `CI=true` is set by a dozen things including a developer's shell
-/// profile, and picking a source on it would be exactly the kind of accidental
-/// identity selection the chain exists to prevent.
-pub fn detected_ci_provider(env: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
-    const MARKERS: &[(&str, &str)] = &[
-        ("github_actions", "GITHUB_ACTIONS"),
-        ("gitlab_ci", "GITLAB_CI"),
-        ("buildkite", "BUILDKITE"),
-        ("circleci", "CIRCLECI"),
-        ("jenkins", "JENKINS_URL"),
-    ];
-    MARKERS
-        .iter()
-        .find(|(_, marker)| env(marker).is_some_and(|v| !v.is_empty()))
-        .map(|(name, _)| *name)
+/// The variable CI systems conventionally set on every job.
+pub const CI_ENV: &str = "CI";
+
+/// Whether the conventional [`CI_ENV`] says this is a CI job: set, non-empty
+/// and not `false` (ASCII case folded). Which system it is, the core does not
+/// know: `ci:<name>` asks a CI detector a plugin registered.
+pub fn conventional_ci(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    env(CI_ENV).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("false"))
+}
+
+/// `ci:<name>` names no registered CI detector.
+fn unknown_ci_detector(name: &str, detectors: &[CiDetector]) -> String {
+    let known: Vec<&str> = detectors.iter().map(|d| d.name.as_str()).collect();
+    let known = if known.is_empty() {
+        "none".to_string()
+    } else {
+        known.join(", ")
+    };
+    format!(
+        "no registered CI detector `{name}` (registered: {known}); a plugin registers one, and \
+         `heph tool plugins` lists the configured plugins"
+    )
+}
+
+/// The parse-time check of a `when`: a `ci:<name>` must name a registered
+/// detector.
+pub fn check_when(when: &When, detectors: &[CiDetector]) -> anyhow::Result<()> {
+    if let When::CiProvider(p) = when
+        && !detectors.iter().any(|d| d.name == *p)
+    {
+        anyhow::bail!("`when = \"ci:{p}\"`: {}", unknown_ci_detector(p, detectors));
+    }
+    Ok(())
 }
 
 /// One way to obtain material.
@@ -332,7 +416,7 @@ pub enum SourceKind {
         /// The material kind it declares (D4), as [`SourceKind::Exec`]'s;
         /// one variable then lands in the kind's field ([`env_fields`]).
         #[serde(skip_serializing_if = "Option::is_none")]
-        yields: Option<MaterialKind>,
+        yields: Option<String>,
     },
     /// A file on the host, read raw or picked apart as JSON.
     File {
@@ -344,7 +428,7 @@ pub enum SourceKind {
         expires: Option<String>,
         /// As [`SourceKind::Exec`]'s.
         #[serde(skip_serializing_if = "Option::is_none")]
-        yields: Option<MaterialKind>,
+        yields: Option<String>,
         /// As [`SourceKind::Exec`]'s.
         #[serde(
             skip_serializing_if = "Option::is_none",
@@ -406,7 +490,7 @@ pub enum SourceKind {
         /// `value` ([`text_raw_field`]). Left out of the serialization when
         /// unset, so an undeclared source keeps its resolution key (D8).
         #[serde(skip_serializing_if = "Option::is_none")]
-        yields: Option<MaterialKind>,
+        yields: Option<String>,
         /// How long material that reports no expiry lives, set when it is
         /// acquired, before the credential's own `ttl`, which then fills in
         /// only for sources that set none. Whole seconds in the key, and left
@@ -452,7 +536,7 @@ pub enum SourceKind {
         timeout: Duration,
         /// As [`SourceKind::Exec`]'s.
         #[serde(skip_serializing_if = "Option::is_none")]
-        yields: Option<MaterialKind>,
+        yields: Option<String>,
         /// As [`SourceKind::Exec`]'s.
         #[serde(
             skip_serializing_if = "Option::is_none",
@@ -475,7 +559,7 @@ pub enum SourceKind {
         timeout: Duration,
         /// As [`SourceKind::Exec`]'s.
         #[serde(skip_serializing_if = "Option::is_none")]
-        yields: Option<MaterialKind>,
+        yields: Option<String>,
         /// As [`SourceKind::Exec`]'s.
         #[serde(
             skip_serializing_if = "Option::is_none",
@@ -661,8 +745,13 @@ impl InlineKind {
 pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The `provider` spellings an `oidc` source accepts; the parser checks against
-/// this list. GitHub Actions' minting is the `gh` plugin's (D7, I16).
-pub(crate) const OIDC_PROVIDERS: &[&str] = &["generic"];
+/// this list. Each is the auth plugin's identity-token provider of that local
+/// name, `heph.auth.oidc("auth.<name>")`. Every other provider is a plugin's
+/// function (G8).
+pub(crate) const OIDC_PROVIDERS: &[&str] = &[GENERIC_OIDC_PROVIDER];
+
+/// The builtin `oidc` provider: a token named by variable or file.
+pub(crate) const GENERIC_OIDC_PROVIDER: &str = "generic";
 
 impl SourceKind {
     pub fn kind_name(&self) -> &'static str {
@@ -1033,7 +1122,6 @@ impl SourceDecl {
                     ],
                     "env",
                 )?;
-                env_fields(&names, yields)?;
                 SourceKind::Env { names, yields }
             }
             InlineKind::File => {
@@ -1060,7 +1148,6 @@ impl SourceDecl {
                     "file",
                 )?;
                 let expires = Expires::path_only(expires, "file")?;
-                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::File {
                     path,
                     fields,
@@ -1132,7 +1219,6 @@ impl SourceDecl {
                     "exec",
                 )?;
                 let expires = Expires::path_only(expires, "exec")?;
-                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::Exec {
                     run,
                     fields,
@@ -1177,30 +1263,24 @@ impl SourceDecl {
                 SourceKind::Passthrough { paths, login }
             }
             InlineKind::Oidc => {
-                use super::functions::{LEGACY_FN, LEGACY_PLUGIN, LEGACY_PROVIDER};
                 let provider = m
                     .get("provider")
                     .map(|v| string(v, "provider"))
                     .transpose()?
                     .unwrap_or_default();
-                // D7: GitHub's minting is the `gh` plugin's now. The function
-                // `heph.auth.oidc` maps the legacy name onto it; a hand-written
-                // dict cannot, so it is pointed at the function.
-                if provider.is_empty() || provider == LEGACY_PROVIDER {
-                    anyhow::bail!(
-                        "an inline `oidc` source with provider {LEGACY_PROVIDER:?} (the old \
-                         default) is the `{LEGACY_PLUGIN}` plugin's \
-                         `heph.{LEGACY_PLUGIN}.{LEGACY_FN}`: write \
-                         `heph.auth.oidc({LEGACY_PROVIDER:?})` or \
-                         `heph.{LEGACY_PLUGIN}.{LEGACY_FN}(…)` instead, with the \
-                         `{LEGACY_PLUGIN}` plugin's entry in `plugins:` in `.hephconfig`; an \
-                         inline `oidc` source names `provider = \"generic\"`"
-                    );
-                }
+                // A provider a plugin registers is that plugin's function,
+                // which `heph.auth.oidc` calls; a hand-written dict cannot, so
+                // it is pointed at the function (G8).
                 if !OIDC_PROVIDERS.contains(&provider.as_str()) {
+                    let (named, call) = if provider.is_empty() {
+                        ("names none".to_owned(), "\"<provider>\"".to_owned())
+                    } else {
+                        (format!("not {provider:?}"), format!("{provider:?}"))
+                    };
                     anyhow::bail!(
-                        "unknown oidc `provider` {provider:?} — the builtin knows `generic` (a \
-                         token named by variable or file)"
+                        "an inline `oidc` source names `provider = \"generic\"` (a token named \
+                         by variable or file), {named}: a provider a plugin registers is its \
+                         function, which `heph.auth.oidc({call})` calls"
                     );
                 }
                 let audience = m
@@ -1264,11 +1344,6 @@ impl SourceDecl {
                     "http",
                 )?;
                 super::requests::check_http(&url, &headers)?;
-                text_raw_field(
-                    yields,
-                    &fields,
-                    reads_raw(&fields, expires.as_ref().map(Expires::key)),
-                )?;
                 SourceKind::Http {
                     url,
                     headers,
@@ -1317,7 +1392,6 @@ impl SourceDecl {
                 )?;
                 super::requests::check_socket(&path, &request)?;
                 let expires = Expires::path_only(expires, "socket")?;
-                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::Socket {
                     path,
                     request,
@@ -1924,49 +1998,51 @@ mod tests {
                 .map(|f| ((*f).to_string(), FieldRef::Path((*f).to_string())))
                 .collect()
         };
-        use MaterialKind::{Aws, Basic, Bearer, IdToken};
+        let kinds = test_kinds();
+        let k = |name: &str| Declared::find(Some(name), &kinds).expect("known");
+        let (aws, basic, bearer, id_token) = ("aws", "basic", "bearer", "id_token");
         // Accepted, and where a raw text lands.
         for (kind, fields, is_raw, want) in [
-            (Bearer, raw.clone(), true, Some("token")),
-            (IdToken, raw.clone(), true, Some("id_token")),
-            (Basic, lit("username"), true, Some("password")),
-            (Basic, lit("password"), true, Some("username")),
-            (Bearer, path(&["token"]), false, None),
+            (bearer, raw.clone(), true, Some("token")),
+            (id_token, raw.clone(), true, Some("id_token")),
+            (basic, lit("username"), true, Some("password")),
+            (basic, lit("password"), true, Some("username")),
+            (bearer, path(&["token"]), false, None),
             (
-                Aws,
+                aws,
                 path(&["access_key_id", "secret_access_key"]),
                 false,
                 None,
             ),
             (
-                Aws,
+                aws,
                 path(&["access_key_id", "secret_access_key", "session_token"]),
                 false,
                 None,
             ),
             // A field no kind owns rides along.
-            (Bearer, lit("registry"), true, Some("token")),
+            (bearer, lit("registry"), true, Some("token")),
         ] {
             assert_eq!(
-                text_raw_field(Some(kind), &fields, is_raw).expect("accepted"),
+                text_raw_field(k(kind), &fields, is_raw).expect("accepted"),
                 want,
                 "{kind} {fields:?}"
             );
         }
         // Refused, each naming what is wrong.
         for (kind, fields, is_raw, wants) in [
-            (Basic, raw.clone(), true, "needs username, password"),
-            (Aws, raw.clone(), true, "access_key_id, secret_access_key"),
-            (Bearer, lit("token"), true, "nothing would read its output"),
+            (basic, raw.clone(), true, "needs username, password"),
+            (aws, raw.clone(), true, "access_key_id, secret_access_key"),
+            (bearer, lit("token"), true, "nothing would read its output"),
             (
-                Bearer,
+                bearer,
                 path(&["id_token"]),
                 false,
                 "`id_token` is id_token's",
             ),
-            (Bearer, lit("password"), true, "`password` is basic's"),
+            (bearer, lit("password"), true, "`password` is basic's"),
             (
-                Aws,
+                aws,
                 path(&["access_key_id"]),
                 false,
                 "names no secret_access_key",
@@ -1974,13 +2050,13 @@ mod tests {
             // By name: the PascalCase spellings an undeclared source may use
             // are not the kind's fields.
             (
-                Aws,
+                aws,
                 path(&["AccessKeyId", "SecretAccessKey"]),
                 false,
                 "names no access_key_id",
             ),
             (
-                MaterialKind::Files,
+                hplugin::credential::source::FILES_KIND,
                 raw.clone(),
                 true,
                 "a source that reads text yields fields",
@@ -1988,12 +2064,14 @@ mod tests {
         ] {
             let err = format!(
                 "{:#}",
-                text_raw_field(Some(kind), &fields, is_raw).expect_err("refused")
+                text_raw_field(k(kind), &fields, is_raw).expect_err("refused")
             );
             assert!(err.contains(wants), "{kind} {fields:?}: {err}");
         }
 
-        // Through the parser: an unknown kind, `files`, and a mismatch.
+        // Through the source, with the registered kinds handed beside its
+        // config: an unknown kind, `files`, and a mismatch. The parser
+        // takes any name; which kinds exist is the registry's.
         let exec = |yields: &str, fields: Option<Value>| {
             let mut pairs = vec![
                 ("kind", s("exec")),
@@ -2003,11 +2081,25 @@ mod tests {
             if let Some(f) = fields {
                 pairs.push(("fields", f));
             }
-            parse_err(&pairs)
+            let config = SourceDecl::parse(&map(&pairs))
+                .expect("parse")
+                .config()
+                .expect("config");
+            let source = super::super::sources::sources()
+                .into_iter()
+                .find(|s| s.name() == "exec")
+                .expect("exec");
+            format!("{:#}", source.yields(&config, &kinds).expect_err("refused"))
         };
+        let unknown = exec("Bearer", None);
         assert!(
-            exec("Bearer", None).contains("unknown material kind \"Bearer\""),
+            unknown.contains("unknown material kind \"Bearer\""),
             "case-sensitive"
+        );
+        // A kind of an unconfigured plugin's: the remedy is its entry.
+        assert!(
+            unknown.contains("`plugins:`") && unknown.contains("`heph tool plugins`"),
+            "{unknown}"
         );
         assert!(exec("files", None).contains("yields fields"));
         assert!(
@@ -2027,18 +2119,20 @@ mod tests {
 
     /// D4: an env source with a declared kind puts one variable in the
     /// kind's field; variables that already are the kind's fields stay as
-    /// they are; anything else is refused at parse.
+    /// they are; anything else is refused when the kinds are checked.
     #[test]
     fn a_declared_env_kind_maps_one_variable() {
+        let kinds = test_kinds();
+        let k = |name: &str| Declared::find(Some(name), &kinds).expect("known");
         let names = |ns: &[&str]| ns.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
         assert_eq!(
-            env_fields(&names(&["GITHUB_TOKEN"]), Some(MaterialKind::Bearer)).expect("one"),
+            env_fields(&names(&["GITHUB_TOKEN"]), k("bearer")).expect("one"),
             ["token"]
         );
         assert_eq!(
             env_fields(
                 &names(&["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"]),
-                Some(MaterialKind::Aws)
+                k("aws")
             )
             .expect("the kind's own names"),
             ["access_key_id", "secret_access_key", "session_token"]
@@ -2047,24 +2141,16 @@ mod tests {
             // By name: `aws_access_key_id` is not the kind's field.
             (
                 &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"][..],
-                MaterialKind::Aws,
+                "aws",
                 "names no access_key_id, secret_access_key",
             ),
-            (&["A", "B"][..], MaterialKind::Bearer, "names no token"),
-            (
-                &["PASS"][..],
-                MaterialKind::Basic,
-                "needs username, password",
-            ),
-            (
-                &["ID_TOKEN"][..],
-                MaterialKind::Bearer,
-                "`id_token` is id_token's",
-            ),
+            (&["A", "B"][..], "bearer", "names no token"),
+            (&["PASS"][..], "basic", "needs username, password"),
+            (&["ID_TOKEN"][..], "bearer", "`id_token` is id_token's"),
         ] {
             let err = format!(
                 "{:#}",
-                env_fields(&names(ns), Some(kind)).expect_err("refused")
+                env_fields(&names(ns), k(kind)).expect_err("refused")
             );
             assert!(err.contains(wants), "{ns:?} {kind}: {err}");
         }
@@ -2279,22 +2365,40 @@ mod tests {
     /// provider (and the old default, no provider) is refused, pointing at
     /// the function and the plugin entry.
     #[test]
-    fn an_inline_github_actions_oidc_points_at_the_gh_function() {
-        for pairs in [
-            vec![("kind", s("oidc")), ("provider", s("github_actions"))],
-            vec![("kind", s("oidc"))],
-            vec![("kind", s("oidc")), ("audience", s("a"))],
+    fn an_inline_oidc_with_a_plugin_provider_points_at_the_function() {
+        for (pairs, named, call) in [
+            (
+                vec![("kind", s("oidc")), ("provider", s("fixture_ci"))],
+                "not \"fixture_ci\"",
+                "heph.auth.oidc(\"fixture_ci\")",
+            ),
+            // No provider says so, rather than quoting an empty one.
+            (
+                vec![("kind", s("oidc"))],
+                "names none",
+                "heph.auth.oidc(\"<provider>\")",
+            ),
+            (
+                vec![("kind", s("oidc")), ("audience", s("a"))],
+                "names none",
+                "heph.auth.oidc(\"<provider>\")",
+            ),
         ] {
             let msg = parse_err(&pairs);
-            for want in [
-                "heph.gh.actions_id_token",
-                "heph.auth.oidc(\"github_actions\")",
-                "plugins:",
-                "provider = \"generic\"",
-            ] {
+            for want in [named, call, "provider = \"generic\""] {
                 assert!(msg.contains(want), "{want:?} missing from: {msg}");
             }
+            assert!(!msg.contains("\"\""), "an empty name quoted: {msg}");
         }
+    }
+
+    /// The detecting dict a bare `heph.auth.oidc(...)` once wrote is gone:
+    /// `provider = "detect"` is refused like any provider but `generic`.
+    #[test]
+    fn a_detecting_oidc_dict_is_refused() {
+        let detect = map(&[("kind", s("oidc")), ("provider", s("detect"))]);
+        let msg = format!("{:#}", SourceDecl::parse(&detect).expect_err("refused"));
+        assert!(msg.contains("not \"detect\""), "{msg}");
     }
 
     /// An `http` URL that starts with a host variable is the whole endpoint
@@ -2333,8 +2437,8 @@ mod tests {
     fn the_when_vocabulary_is_closed() {
         assert_eq!(When::parse("ci").expect("parse"), When::Ci);
         assert_eq!(
-            When::parse("ci:github_actions").expect("parse"),
-            When::CiProvider("github_actions".to_string())
+            When::parse("ci:fixture_ci").expect("parse"),
+            When::CiProvider("fixture_ci".to_string())
         );
         assert_eq!(
             When::parse("env:CI_JOB").expect("parse"),
@@ -2349,15 +2453,90 @@ mod tests {
         drop(When::parse("os:windows").expect_err("not a supported target"));
     }
 
+    /// The fixture detectors a plugin would register: one matching any
+    /// non-empty value, one matching only `true`.
+    fn detectors() -> Vec<CiDetector> {
+        vec![
+            CiDetector::new("any_ci", "ANY_CI_MARK"),
+            CiDetector::new("fixture_ci", "FIXTURE_CI").value("true"),
+        ]
+    }
+
+    fn env_of(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        |n: &str| {
+            vars.iter()
+                .find(|(k, _)| *k == n)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    /// G8: `when = "ci"` is the conventional `CI` (set, non-empty, not
+    /// `false` in any case) or any registered detector.
     #[test]
-    fn ci_detection_needs_a_providers_own_marker() {
-        let none = |_n: &str| None;
-        assert_eq!(detected_ci_provider(&none), None);
-        // A bare `CI=true` is not a provider: a shell profile sets it.
-        let generic = |n: &str| (n == "CI").then(|| "true".to_string());
-        assert_eq!(detected_ci_provider(&generic), None);
-        let gha = |n: &str| (n == "GITHUB_ACTIONS").then(|| "true".to_string());
-        assert_eq!(detected_ci_provider(&gha), Some("github_actions"));
+    fn plain_ci_follows_the_conventional_variable_or_any_detector() {
+        let d = detectors();
+        let unmet = |vars| When::Ci.unmet(&env_of(vars), &d);
+        assert!(unmet(&[]).is_some());
+        assert!(unmet(&[("CI", "true")]).is_none());
+        assert!(unmet(&[("CI", "1")]).is_none());
+        assert!(unmet(&[("CI", "")]).is_some());
+        assert!(unmet(&[("CI", "false")]).is_some());
+        assert!(unmet(&[("CI", "FALSE")]).is_some());
+        // A detector stands in for `CI`.
+        assert!(unmet(&[("ANY_CI_MARK", "x")]).is_none());
+        assert!(unmet(&[("FIXTURE_CI", "TRUE")]).is_none());
+        assert!(unmet(&[("FIXTURE_CI", "1")]).is_some());
+        // No detector registered: only `CI`.
+        assert!(
+            When::Ci
+                .unmet(&env_of(&[("ANY_CI_MARK", "x")]), &[])
+                .is_some()
+        );
+    }
+
+    /// G8: `ci:<name>` holds when that detector matches, never on `CI`
+    /// alone; a name no plugin registered is refused at parse and skipped
+    /// with the same text at probe.
+    #[test]
+    fn a_named_ci_asks_its_registered_detector() {
+        let d = detectors();
+        let named = When::CiProvider("fixture_ci".to_string());
+        assert!(
+            named
+                .unmet(&env_of(&[("FIXTURE_CI", "true")]), &d)
+                .is_none()
+        );
+        let reason = named
+            .unmet(&env_of(&[("FIXTURE_CI", "false")]), &d)
+            .expect("unmet");
+        assert!(reason.contains("FIXTURE_CI"), "{reason}");
+        assert!(named.unmet(&env_of(&[("CI", "true")]), &d).is_some());
+        // The other detector does not answer for this one.
+        assert!(named.unmet(&env_of(&[("ANY_CI_MARK", "x")]), &d).is_some());
+        check_when(&named, &d).expect("registered");
+
+        let unknown = When::CiProvider("nope_ci".to_string());
+        let err = format!("{:#}", check_when(&unknown, &d).expect_err("unregistered"));
+        assert!(
+            err.contains("no registered CI detector `nope_ci`")
+                && err.contains("any_ci, fixture_ci"),
+            "{err}"
+        );
+        let err = format!(
+            "{:#}",
+            check_when(&unknown, &[]).expect_err("none registered")
+        );
+        assert!(err.contains("(registered: none)"), "{err}");
+        let reason = unknown
+            .unmet(&env_of(&[("CI", "true")]), &d)
+            .expect("unmet");
+        assert!(
+            reason.contains("no registered CI detector `nope_ci`"),
+            "{reason}"
+        );
+        // Every other `when` passes the parse-time check.
+        check_when(&When::Ci, &[]).expect("plain ci");
+        check_when(&When::Env("X".to_string()), &[]).expect("env");
     }
 
     #[test]

@@ -150,6 +150,7 @@ fn load_dylib_plugins(
                 hooks,
                 runners,
                 presenters,
+                credential_decl,
                 sources,
             } = hplugin_stabby::load_stable::load(
                 dylib,
@@ -177,6 +178,7 @@ fn load_dylib_plugins(
                 // Registered exactly as a builtin's: the registry checks each
                 // declaration, and every render against it.
                 presenters,
+                credential_decl,
                 sources,
                 ..Default::default()
             };

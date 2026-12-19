@@ -108,7 +108,8 @@ impl StableArtifactContent for HostArtifactContent {
 pub struct HostLogSink;
 
 pub use crate::hostlog::{
-    add_log_redaction, log_redaction_holds, rotate_log_redaction, set_plugin_log_filter,
+    add_log_redaction, log_redaction_holds, rotate_log_redaction, seed_log_redaction,
+    set_plugin_log_filter,
 };
 
 impl HostLogSink {

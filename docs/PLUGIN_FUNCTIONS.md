@@ -79,7 +79,8 @@ A vendor plugin's credential functions (`heph.aws.sso_profile`,
 `heph.auth.exec(...)` returns, `pure_fn` wraps a body that reads only its
 arguments, and `testing::assert_pure_across_environments` re-runs a unit test
 in a child with the environment, `$HOME` and the cwd changed, and compares the
-two outcomes. See docs/CREDENTIALS.md, "Vendor functions".
+two outcomes. See docs/CREDENTIALS.md, "Vendor functions", and each plugin's
+page under docs/plugins/.
 
 ## Calling another plugin's function
 

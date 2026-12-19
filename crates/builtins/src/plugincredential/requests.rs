@@ -15,12 +15,12 @@
 //! bounded by the source's `timeout`, and no error quotes a header value, the
 //! expanded URL or the body: errors name the declared template.
 
-use super::source::{Expires, SUN_PATH_MAX, SocketRequest, SourceDecl, SourceKind};
+use super::source::{Declared, Expires, SUN_PATH_MAX, SocketRequest, SourceDecl, SourceKind};
 use super::sources::{ExpiryAt, TextShape, expand_home, fill_in_ttl, material_from_text};
 use anyhow::Context as _;
 use hplugin::credential::Material;
 use hplugin::credential::source::{
-    Acquired, CredentialSource, FieldMap, MaterialKind, ProbeOutcome, SourceContext, Yield,
+    Acquired, CredentialSource, FieldMap, MaterialKindDecl, ProbeOutcome, SourceContext, Yield,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -381,17 +381,17 @@ struct HttpConfig {
     #[serde(default)]
     probe: super::source::HttpProbe,
     timeout_ms: u64,
-    yields: Option<MaterialKind>,
+    yields: Option<String>,
     ttl: Option<u64>,
 }
 
 impl HttpConfig {
-    fn shape(&self) -> TextShape<'_> {
-        TextShape {
+    fn shape<'a>(&'a self, kinds: &'a [MaterialKindDecl]) -> anyhow::Result<TextShape<'a>> {
+        Ok(TextShape {
             fields: &self.fields,
             expires: self.expires.as_ref().map(Expires::at),
-            declared: self.yields,
-        }
+            declared: Declared::find(self.yields.as_deref(), kinds)?,
+        })
     }
 
     fn vars(&self) -> BTreeSet<String> {
@@ -426,9 +426,13 @@ impl CredentialSource for Http {
         "http"
     }
 
-    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        config: &serde_json::Value,
+        kinds: &[MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         let cfg: HttpConfig = self::config("http", config)?;
-        cfg.shape().yields()
+        cfg.shape(kinds)?.yields()
     }
 
     /// No request by default: the source applies where its `when` and its
@@ -478,7 +482,13 @@ impl CredentialSource for Http {
             })
             .await?
         };
-        let material = material_from_body(&what, body, cfg.shape(), exp.env_digest, cfg.ttl)?;
+        let material = material_from_body(
+            &what,
+            body,
+            cfg.shape(ctx.kinds())?,
+            exp.env_digest,
+            cfg.ttl,
+        )?;
         Ok(Acquired::Material(material))
     }
 }
@@ -494,17 +504,17 @@ struct SocketConfig {
     fields: FieldMap,
     expires: Option<String>,
     timeout_ms: u64,
-    yields: Option<MaterialKind>,
+    yields: Option<String>,
     ttl: Option<u64>,
 }
 
 impl SocketConfig {
-    fn shape(&self) -> TextShape<'_> {
-        TextShape {
+    fn shape<'a>(&'a self, kinds: &'a [MaterialKindDecl]) -> anyhow::Result<TextShape<'a>> {
+        Ok(TextShape {
             fields: &self.fields,
             expires: self.expires.as_deref().map(ExpiryAt::Path),
-            declared: self.yields,
-        }
+            declared: Declared::find(self.yields.as_deref(), kinds)?,
+        })
     }
 
     fn vars(&self) -> BTreeSet<String> {
@@ -540,9 +550,13 @@ impl CredentialSource for Socket {
         "socket"
     }
 
-    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        config: &serde_json::Value,
+        kinds: &[MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         let cfg: SocketConfig = self::config("socket", config)?;
-        cfg.shape().yields()
+        cfg.shape(kinds)?.yields()
     }
 
     /// The socket exists, and each variable the request reads is set. No
@@ -605,7 +619,13 @@ impl CredentialSource for Socket {
             })
             .await?
         };
-        let material = material_from_body(&what, body, cfg.shape(), exp.env_digest, cfg.ttl)?;
+        let material = material_from_body(
+            &what,
+            body,
+            cfg.shape(ctx.kinds())?,
+            exp.env_digest,
+            cfg.ttl,
+        )?;
         Ok(Acquired::Material(material))
     }
 }

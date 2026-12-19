@@ -1,6 +1,6 @@
 use super::*;
 use hplugin::credential::kit::testing::{self, material, present_req, respond, text};
-use hplugin::credential::{Reservations, check_declaration, check_rendered};
+use hplugin::credential::{Reservations, check_declaration, check_merged, check_rendered};
 
 /// The settings the declaration types for a BUILD file are exactly the ones
 /// the presenter decodes, each with the type it decodes.
@@ -153,15 +153,105 @@ fn git_presents_one_helper_per_host_through_the_environment() {
             &m,
         ))
         .expect("present");
-    assert_eq!(r.env["GIT_CONFIG_COUNT"], "1");
+    assert!(r.env.is_empty(), "the environment is the merge's");
+    let merged = Git
+        .merge(&merge_req(vec![("//auth:gh", r.sections)]))
+        .expect("merge");
+    check_merged(COMPONENT, &Git.declaration(), &res(), &merged).expect("declared");
+    assert!(merged.files.is_empty(), "no gitconfig is written");
     assert_eq!(
-        r.env["GIT_CONFIG_KEY_0"],
-        "credential.https://github.com.helper"
+        merged.env,
+        BTreeMap::from([
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+            (
+                "GIT_CONFIG_KEY_0".to_string(),
+                "credential.https://github.com.helper".to_string()
+            ),
+            (
+                "GIT_CONFIG_VALUE_0".to_string(),
+                "!/usr/local/bin/heph __auth-helper x".to_string()
+            ),
+        ])
     );
-    assert_eq!(
-        r.env["GIT_CONFIG_VALUE_0"],
-        "!/usr/local/bin/heph __auth-helper x"
-    );
+}
+
+fn merge_req(parts: Vec<(&str, Vec<ConfigSection>)>) -> MergeRequest {
+    MergeRequest {
+        dir: std::path::PathBuf::from("/s/.heph/auth/consumer"),
+        parts: parts
+            .into_iter()
+            .map(|(credential, sections)| hplugin::credential::MergePart {
+                credential: credential.to_string(),
+                sections,
+            })
+            .collect(),
+    }
+}
+
+fn section(host: &str, helper: &str) -> ConfigSection {
+    ConfigSection {
+        claims: vec![host_claim(host)],
+        entries: vec![
+            (HOST_ENTRY.to_string(), host.to_string()),
+            (HELPER_ENTRY.to_string(), helper.to_string()),
+        ],
+    }
+}
+
+/// Two credentials' hosts merge into one indexed set, in host order whatever
+/// order the credentials came in, each host pointing at its own credential's
+/// helper; one credential listing a host twice keeps its first spelling.
+#[test]
+fn git_merges_every_credentials_hosts_into_one_indexed_set() {
+    let merged = Git
+        .merge(&merge_req(vec![
+            (
+                "//auth:dotcom",
+                vec![section("github.com", "!a"), section("GitHub.com", "!a")],
+            ),
+            ("//auth:ghe", vec![section("ghe.corp.example", "!b")]),
+        ]))
+        .expect("merge");
+    let want: BTreeMap<String, String> = [
+        ("GIT_CONFIG_COUNT", "2"),
+        (
+            "GIT_CONFIG_KEY_0",
+            "credential.https://ghe.corp.example.helper",
+        ),
+        ("GIT_CONFIG_VALUE_0", "!b"),
+        ("GIT_CONFIG_KEY_1", "credential.https://github.com.helper"),
+        ("GIT_CONFIG_VALUE_1", "!a"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(merged.env, want);
+}
+
+/// One host from two credentials is refused by the merge too, naming both,
+/// whatever case each spells it in; and the check claims every host, so the
+/// host refuses it at parse first.
+#[test]
+fn one_host_from_two_credentials_is_refused_naming_both() {
+    let err = Git
+        .merge(&merge_req(vec![
+            ("//auth:ci", vec![section("github.com", "!a")]),
+            ("//auth:dev", vec![section("GitHub.com", "!b")]),
+        ]))
+        .expect_err("one host, two credentials");
+    let err = format!("{err:#}");
+    assert!(err.contains("//auth:ci and //auth:dev"), "{err}");
+    assert!(err.contains("`github.com`"), "{err}");
+
+    let claims = testing::check(
+        &Git,
+        serde_json::json!({"hosts": ["GitHub.com", "ghe.corp.example"]}),
+        &[],
+        &[],
+    )
+    .expect("valid");
+    let keys: Vec<&str> = claims.iter().map(|c| c.key.as_str()).collect();
+    assert_eq!(keys, ["github.com", "ghe.corp.example"]);
 }
 
 /// The checks the auth plugin's `Helper` used to make for git: at least one

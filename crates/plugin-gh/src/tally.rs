@@ -626,6 +626,9 @@ impl Tally {
             // run's own summary; the job summary does not render them yet.
             BuildEventKind::RemoteCacheDisabled { .. }
             | BuildEventKind::RemoteCacheSkips { .. } => {}
+            // A refresh-ahead step reaches the user as a warning line and in
+            // the target's failure report; the job summary does not tally it.
+            BuildEventKind::CredentialRefresh(_) => {}
 
             // Codegen index diagnostics reach the user as log lines; the job
             // summary does not tally them.

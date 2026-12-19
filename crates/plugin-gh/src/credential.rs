@@ -2,7 +2,7 @@
 //!
 //! The presenter speaks the git credential-helper protocol, `gh.git`. A
 //! credential presents it with `helper = {"presenter": "gh.git", "hosts":
-//! [...]}` (or `heph.auth.git(...)` / `heph.auth.github(...)`); a workspace
+//! [...]}` (or `heph.gh.git(...)` / `heph.gh.present(...)`); a workspace
 //! that does not configure the `gh` plugin is refused at parse, naming the
 //! component.
 //!
@@ -11,7 +11,10 @@
 //! plugin ships no source of its own: every token comes from a user-declared
 //! tool (`cli_token`), the job's environment (`job_token`), or one HTTP
 //! request to the Actions OIDC endpoint (`actions_id_token`, I11, I16).
-//! `heph.auth.oidc("github_actions", …)` maps to `actions_id_token` (D7).
+//! The plugin registers GitHub Actions as a CI detector and as an
+//! identity-token provider (G8), so `when = "ci:gh.actions"` and
+//! `heph.auth.oidc("gh.actions", …)` (which calls `actions_id_token`)
+//! work with this plugin configured, and nowhere else.
 //!
 //! Each returns the same dict the matching `heph.auth.*` constructor returns
 //! for the same declaration, so it keys exactly like a hand-written source.
@@ -21,27 +24,43 @@
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
-    self, ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn,
+    self, ExecSource, common_params, exec_source_ty, opt_string, presentation_ty,
+    presentation_ty_with, pure_fn,
 };
-use hplugin::credential::source::MaterialKind;
-use hplugin::function::{FnArgs, PluginFnDef};
-use percent_encoding::utf8_percent_encode;
-use std::collections::HashMap;
 use hplugin::credential::kit::{
     accepts, decode_config, helper_call, helper_fields, is_write, no_deferred, require, shell_join,
     strings,
 };
 use hplugin::credential::{
-    CheckRequest, Claim, CredentialPresenter, EnvName, HelperFieldType, PresentRequest,
-    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest,
+    CheckRequest, CiDetector, Claim, ConfigSection, CredentialPresenter, EnvName, HelperField,
+    HelperFieldType, IdTokenProvider, MergeRequest, Merged, PluginCredentialDecl, PresentRequest,
+    PresenterDecl, Rendered, RespondRequest, UnmatchedRequest, helper_dict_ty,
 };
+use hplugin::function::{FnArgs, PluginFnDef};
+use percent_encoding::utf8_percent_encode;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Every presenter the gh plugin provides.
 pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
     vec![Arc::new(Git)]
 }
+
+/// What the gh plugin declares as a whole (G8): GitHub Actions sets
+/// `GITHUB_ACTIONS=true` in every job, so `when = "ci:gh.actions"` (the
+/// detector [`ACTIONS_NAME`], named as every component is) detects it, and `heph.auth.oidc("gh.actions")` (the plugin's provider
+/// [`ACTIONS_PROVIDER`], named as every component is) is `actions_id_token`.
+pub fn credential_decl() -> PluginCredentialDecl {
+    PluginCredentialDecl {
+        ci_detectors: vec![CiDetector::new(ACTIONS_NAME, ACTIONS_ENV).value("true")],
+        id_token_providers: vec![IdTokenProvider::new(ACTIONS_PROVIDER, ACTIONS_ID_TOKEN_FN)],
+    }
+}
+
+/// The local name of the gh plugin's identity-token provider:
+/// `heph.auth.oidc("gh.actions")`.
+pub const ACTIONS_PROVIDER: &str = "actions";
 
 /// The component name a decode error names.
 const COMPONENT: &str = "gh.git";
@@ -60,10 +79,50 @@ struct GitConfig {
     hosts: Vec<String>,
 }
 
+/// [`GitConfig`]'s fields, as the declaration types them for a BUILD file,
+/// and as the functions presenting through `gh.git` name them.
+fn git_helper_fields() -> Vec<HelperField> {
+    helper_fields(&[("hosts", HelperFieldType::Strings)])
+}
+
+/// What a function presenting through `gh.git` returns.
+fn git_presentation_ty() -> ParamType {
+    presentation_ty_with(helper_dict_ty(COMPONENT, &git_helper_fields()))
+}
+
 /// The git credential-helper protocol, injected through `GIT_CONFIG_*` so no
-/// gitconfig is written and the developer's own is never touched.
+/// gitconfig is written and the developer's own is never touched. The set is
+/// merged across one consumer's `gh.git` credentials, since git reads one
+/// `GIT_CONFIG_COUNT`.
 #[derive(Debug)]
 pub struct Git;
+
+/// A section's entries: the host as listed, and the helper value it names.
+const HOST_ENTRY: &str = "host";
+const HELPER_ENTRY: &str = "helper";
+
+/// What two credentials of one consumer are compared by: the host, lowercased,
+/// since a host name is case-insensitive (and `respond` matches it so).
+fn host_claim(host: &str) -> String {
+    host.to_ascii_lowercase()
+}
+
+/// The sentence for one host presented by two credentials, read after
+/// "… declares both A and B, and".
+fn host_clash(host: &str) -> String {
+    format!(
+        "both present the git host `{host}` — git asks one helper per host, so drop `{host}` \
+         from one of them"
+    )
+}
+
+fn section_entry<'a>(s: &'a ConfigSection, key: &str) -> anyhow::Result<&'a str> {
+    s.entries
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("a git config section has no `{key}`"))
+}
 
 /// The `protocol` and `host` of a git credential request, which is `key=value`
 /// lines up to a blank line or EOF, each ended by LF or CRLF.
@@ -117,18 +176,21 @@ impl CredentialPresenter for Git {
                 EnvName::Indexed("GIT_CONFIG_VALUE_".to_string()),
             ],
             env_prefixes: strings(&["GIT_CONFIG_"]),
+            config_keys: strings(&[HOST_ENTRY, HELPER_ENTRY]),
             accepts: vec![
                 accepts("password", GIT_PASSWORD, true),
                 accepts("username", USERNAME, false),
             ],
             responds: true,
             reads_request: true,
-            helper_fields: helper_fields(&[("hosts", HelperFieldType::Strings)]),
+            helper_fields: git_helper_fields(),
             ..PresenterDecl::default()
         }
     }
 
     /// A helper with no host matches no fetch; no field renders a template.
+    /// Each host is claimed: two credentials of one consumer presenting one
+    /// host are refused, naming both, since git asks one helper per host.
     fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: GitConfig = decode_config(COMPONENT, &req.config)?;
         no_deferred(COMPONENT, &req.config, &[])?;
@@ -138,28 +200,90 @@ impl CredentialPresenter for Git {
                  config with no host matches no fetch"
             );
         }
-        Ok(Vec::new())
+        Ok(cfg
+            .hosts
+            .iter()
+            .map(|h| {
+                let key = host_claim(h);
+                Claim {
+                    clash: host_clash(&key),
+                    label: key.clone(),
+                    key,
+                }
+            })
+            .collect())
     }
 
-    /// Through the environment rather than a gitconfig: it avoids generating a
-    /// file, avoids any chance of touching the developer's real one, and the
-    /// settings vanish with the process.
+    /// One section per host, naming this credential's helper; the
+    /// `GIT_CONFIG_*` set itself is the merge's.
     fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: GitConfig = decode_config(COMPONENT, &req.config)?;
         let call = helper_call(req, "git")?;
         let helper_value = format!("!{}", shell_join(&call.command, &call.args));
-        let mut env =
-            BTreeMap::from([("GIT_CONFIG_COUNT".to_string(), cfg.hosts.len().to_string())]);
-        for (i, host) in cfg.hosts.iter().enumerate() {
+        let sections = cfg
+            .hosts
+            .iter()
+            .map(|h| ConfigSection {
+                claims: vec![host_claim(h)],
+                entries: vec![
+                    (HOST_ENTRY.to_string(), h.clone()),
+                    (HELPER_ENTRY.to_string(), helper_value.clone()),
+                ],
+            })
+            .collect();
+        Ok(Rendered {
+            sections,
+            ..Rendered::default()
+        })
+    }
+
+    /// One indexed `GIT_CONFIG_*` set per consumer, because git reads one
+    /// `GIT_CONFIG_COUNT`: every `gh.git` credential's hosts, in host order,
+    /// each pointing at its own credential's helper. Through the environment
+    /// rather than a gitconfig: it avoids generating a file, avoids any chance
+    /// of touching the developer's real one, and the settings vanish with the
+    /// process.
+    ///
+    /// A host two credentials present is refused, naming both: git asks one
+    /// helper per host, so one identity would silently lose.
+    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+        let mut by_host: BTreeMap<&str, (&str, &str, &str)> = BTreeMap::new();
+        for part in &req.parts {
+            for s in &part.sections {
+                let Some(claim) = s.claims.first() else {
+                    anyhow::bail!("a git config section of {} claims no host", part.credential);
+                };
+                let entry = (
+                    part.credential.as_str(),
+                    section_entry(s, HOST_ENTRY)?,
+                    section_entry(s, HELPER_ENTRY)?,
+                );
+                match by_host.get(claim.as_str()) {
+                    Some((other, ..)) if *other != part.credential => {
+                        anyhow::bail!("{other} and {} {}", part.credential, host_clash(claim))
+                    }
+                    // One credential listing a host twice: the first spelling.
+                    Some(_) => {}
+                    None => {
+                        by_host.insert(claim, entry);
+                    }
+                }
+            }
+        }
+        if by_host.is_empty() {
+            return Ok(Merged::default());
+        }
+        let mut env = BTreeMap::from([("GIT_CONFIG_COUNT".to_string(), by_host.len().to_string())]);
+        for (i, (_, host, helper)) in by_host.values().enumerate() {
             env.insert(
                 format!("GIT_CONFIG_KEY_{i}"),
                 format!("credential.https://{host}.helper"),
             );
-            env.insert(format!("GIT_CONFIG_VALUE_{i}"), helper_value.clone());
+            env.insert(format!("GIT_CONFIG_VALUE_{i}"), (*helper).to_string());
         }
-        Ok(Rendered {
+        Ok(Merged {
             env,
-            ..Rendered::default()
+            ..Merged::default()
         })
     }
 
@@ -216,6 +340,14 @@ impl CredentialPresenter for Git {
 /// default `when` names.
 pub const ACTIONS_ENV: &str = "GITHUB_ACTIONS";
 
+/// GitHub Actions' local name as a CI detector, G8: named as every plugin
+/// component is, so `when = "ci:gh.actions"`. Its identity-token provider,
+/// [`ACTIONS_PROVIDER`], has the same local name.
+pub const ACTIONS_NAME: &str = "actions";
+
+/// The function minting the Actions identity token.
+pub const ACTIONS_ID_TOKEN_FN: &str = "actions_id_token";
+
 /// The job's token variable.
 pub const JOB_TOKEN_ENV: &str = "GITHUB_TOKEN";
 
@@ -271,11 +403,10 @@ fn apply_actions_common(out: &mut HashMap<String, Value>, args: &FnArgs, hint: O
     }
 }
 
-/// `heph.gh.cli_token`: `gh auth token`, run from `tool`.
+/// `heph.gh.cli_token`: `gh auth token`, run from `tools`.
 pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
     const F: &str = "heph.gh.cli_token";
-    let tool = opt_string(args, F, "tool")?
-        .ok_or_else(|| anyhow::anyhow!("{F}: `tool` is required: the target that provides `gh`"))?;
+    let tools = declare::req_strings(args, F, "tools")?;
     let bin = opt_string(args, F, "bin")?.unwrap_or_else(|| "gh".to_string());
     let host = opt_string(args, F, "hostname")?;
     let argv = |verb: &str| {
@@ -286,9 +417,9 @@ pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
             .collect::<Vec<_>>()
     };
     Ok(ExecSource::new(argv("token"))
-        .tool(&tool)
+        .tools(tools)
         .login(argv("login"))
-        .kind(MaterialKind::Bearer)
+        .kind("bearer")
         .common(args)
         .build())
 }
@@ -298,7 +429,7 @@ pub fn job_token(args: &FnArgs) -> anyhow::Result<Value> {
     let mut out = HashMap::from([
         ("kind".to_string(), s("env")),
         ("names".to_string(), Value::List(vec![s(JOB_TOKEN_ENV)])),
-        ("yields".to_string(), s(MaterialKind::Bearer.as_str())),
+        ("yields".to_string(), s("bearer")),
     ]);
     apply_actions_common(&mut out, args, None);
     Ok(Value::Map(out))
@@ -344,14 +475,14 @@ pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
             "expires".to_string(),
             Value::Map(HashMap::from([("jwt_exp".to_string(), s("value"))])),
         ),
-        ("yields".to_string(), s(MaterialKind::IdToken.as_str())),
+        ("yields".to_string(), s("id_token")),
     ]);
     apply_actions_common(&mut out, args, Some(ID_TOKEN_HINT));
     Ok(Value::Map(out))
 }
 
-/// `heph.gh.present`: `GH_TOKEN` plus a git credential helper for `hosts`,
-/// the same presentation `heph.auth.github` returns.
+/// `heph.gh.present`: `GH_TOKEN` plus a git credential helper for `hosts`.
+/// It replaced `heph.auth.github`, whose presentation it always was (G7).
 pub fn present(args: &FnArgs) -> anyhow::Result<Value> {
     let hosts = match args.named.get("hosts") {
         None | Some(Value::Null()) => vec![s("github.com")],
@@ -387,13 +518,13 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
             plugin,
             "cli_token",
             with_common(vec![
-                Param::required("tool", ParamType::String),
+                Param::required("tools", declare::strs()),
                 Param::optional("bin", ParamType::String, s("gh")),
                 Param::optional("hostname", ParamType::String, Value::Null()),
             ]),
             exec_source_ty(),
-            "A source running `gh auth token` from `tool` (a target providing `gh`; \
-             `bin` if it names it otherwise), yielding a bearer `${token}`. The token \
+            "A source running `gh auth token` from its `tools` (one tool target or a list \
+             of them, in order, one providing `gh`; `bin` if it names it otherwise), yielding a bearer `${token}`. The token \
              reports no expiry, so it is never written to disk. `heph auth login` runs \
              `gh auth login`. `hostname` selects a GitHub Enterprise server.",
             |_, args| cli_token(args),
@@ -409,7 +540,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
         ),
         pure_fn(
             plugin,
-            "actions_id_token",
+            ACTIONS_ID_TOKEN_FN,
             with_common(vec![Param::optional(
                 "audience",
                 ParamType::String,
@@ -421,20 +552,49 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              `$ACTIONS_ID_TOKEN_REQUEST_TOKEN`, yielding `${id_token}`. Applies only \
              inside GitHub Actions; the job needs `permissions: { id-token: write }`. \
              It reads the job's environment, so its material is never written to disk. \
-             `heph.auth.oidc(\"github_actions\", …)` is this function.",
+             This plugin declares it as the `gh.actions` identity-token provider, so \
+             `heph.auth.oidc(\"gh.actions\", …)` calls it with the same arguments.",
             |_, args| actions_id_token(args),
         ),
         pure_fn(
             plugin,
             "present",
             vec![Param::optional("hosts", declare::strs(), s("github.com"))],
-            presentation_ty(),
-            "Present a GitHub token as `GH_TOKEN` and a git credential helper for \
-             `hosts`, so `gh`, `git` and `go mod download` over HTTPS authenticate. \
-             The same presentation as `heph.auth.github`.",
+            git_presentation_ty(),
+            "Present a GitHub token as both `GH_TOKEN` and a git credential helper for \
+             `hosts`, so `gh`, `git` and `go mod download` over HTTPS all authenticate \
+             without any further wiring. The git half is what gives private Go modules a \
+             credential path at all.",
             |_, args| present(args),
         ),
+        declare::pure_fn_positional(
+            plugin,
+            "git",
+            vec![Param::required("hosts", declare::strs())],
+            vec![],
+            git_presentation_ty(),
+            "Present the credential through the **git credential-helper** protocol, \
+             injected via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / \
+             `GIT_CONFIG_VALUE_n`. No gitconfig is written and the developer's own is \
+             never touched.",
+            git,
+        ),
     ]
+}
+
+/// `heph.gh.git(hosts)`: the `gh.git` helper for `hosts`, and nothing else.
+fn git(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    let hosts = declare::positional_strings(args, &format!("heph.{plugin}.git"), "`hosts`")?;
+    Ok(Value::Map(HashMap::from([(
+        "helper".to_string(),
+        Value::Map(HashMap::from([
+            ("presenter".to_string(), s(COMPONENT)),
+            (
+                "hosts".to_string(),
+                Value::List(hosts.into_iter().map(Value::String).collect()),
+            ),
+        ])),
+    )])))
 }
 
 #[cfg(test)]
@@ -463,6 +623,35 @@ mod function_tests {
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
         )
+    }
+
+    /// G8: the plugin's declaration registers `gh.actions` as a CI detector
+    /// (`GITHUB_ACTIONS=true`) and as an identity-token provider, both named
+    /// as every component is, and the provider's function is one this plugin
+    /// exports, so the host's registries take them.
+    #[test]
+    fn gh_actions_is_registered_as_a_ci_detector_and_an_id_token_provider() {
+        let decl = credential_decl();
+        assert_eq!(
+            decl.ci_detectors,
+            [CiDetector::new("actions", "GITHUB_ACTIONS").value("true")]
+        );
+        let mut res = hplugin::credential::Reservations::default();
+        res.add_plugin("gh", &decl).expect("the detector registers");
+        let names: Vec<&str> = res.ci_detectors().iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["gh.actions"]);
+        assert_eq!(
+            decl.id_token_providers,
+            [IdTokenProvider::new("actions", "actions_id_token")]
+        );
+        let mut reg = hplugin::function::FunctionRegistry::default();
+        reg.insert_with("gh", functions("gh"), &decl.id_token_providers)
+            .expect("the provider's function is exported");
+        assert_eq!(
+            reg.id_token_provider("gh.actions"),
+            Some(("gh", "actions_id_token"))
+        );
+        assert_eq!(reg.id_token_provider("github_actions"), None);
     }
 
     #[test]
@@ -520,8 +709,8 @@ mod function_tests {
     }
 
     #[test]
-    fn cli_token_runs_gh_auth_token_from_the_tool() {
-        let got = cli_token(&args(&[("tool", s("//tools:gh"))])).expect("call");
+    fn cli_token_runs_gh_auth_token_from_its_tools() {
+        let got = cli_token(&args(&[("tools", s("//tools:gh"))])).expect("call");
         assert_eq!(
             got,
             map(&[
@@ -535,8 +724,23 @@ mod function_tests {
                 ("yields", s("bearer")),
             ])
         );
+        // One target or a list of one: the same declaration.
+        let listed =
+            cli_token(&args(&[("tools", Value::List(vec![s("//tools:gh")]))])).expect("call");
+        assert_eq!(listed, got);
+        // A list keeps its order.
+        let two = cli_token(&args(&[(
+            "tools",
+            Value::List(vec![s("//tools:gh"), s("//tools:wrap")]),
+        )]))
+        .expect("call");
+        let Value::Map(two) = two else { panic!("map") };
+        assert_eq!(
+            two.get("tools"),
+            Some(&Value::List(vec![s("//tools:gh"), s("//tools:wrap")]))
+        );
         let ghe = cli_token(&args(&[
-            ("tool", s("//tools:gh")),
+            ("tools", s("//tools:gh")),
             ("bin", s("gh2")),
             ("hostname", s("ghe.example")),
         ]))
@@ -552,7 +756,16 @@ mod function_tests {
                 s("ghe.example")
             ]))
         );
-        assert!(cli_token(&args(&[])).is_err(), "tool is required");
+        let missing = cli_token(&args(&[])).expect_err("tools is required");
+        assert!(
+            format!("{missing:#}").contains("heph.gh.cli_token: `tools` is required"),
+            "{missing:#}"
+        );
+        let empty = cli_token(&args(&[("tools", Value::List(vec![]))])).expect_err("empty");
+        assert!(
+            format!("{empty:#}").contains("heph.gh.cli_token: `tools` must not be empty"),
+            "{empty:#}"
+        );
     }
 
     #[test]
@@ -573,13 +786,51 @@ mod function_tests {
         );
     }
 
+    /// Moved here from `heph.auth.git` (G7), unchanged but for the name: the
+    /// `gh.git` helper for the hosts, which the presenter's own check takes.
+    #[test]
+    fn git_is_the_git_helper_for_its_hosts() {
+        use hplugin::credential::declare::testing::{call_with, canonical};
+        let def = functions("gh")
+            .into_iter()
+            .find(|d| d.name == "git")
+            .expect("heph.gh.git");
+        let got = call_with(&def, vec![s("git.corp.example")], &[]).expect("call");
+        assert_eq!(
+            canonical(&got),
+            serde_json::json!({"helper": {"presenter": "gh.git", "hosts": ["git.corp.example"]}})
+        );
+        hplugin::credential::kit::testing::check(
+            &Git,
+            serde_json::json!({"hosts": ["git.corp.example"]}),
+            &[],
+            &[],
+        )
+        .expect("the presenter takes it");
+
+        let missing = call_with(&def, vec![], &[]).expect_err("hosts is required");
+        assert!(format!("{missing:#}").contains("hosts"), "{missing:#}");
+        let empty = call_with(&def, vec![Value::List(vec![])], &[]).expect_err("empty hosts");
+        assert!(
+            format!("{empty:#}").contains("must not be empty"),
+            "{empty:#}"
+        );
+    }
+
     #[test]
     fn every_return_matches_its_declared_type() {
-        let cases: [(&str, FnArgs); 4] = [
-            ("cli_token", args(&[("tool", s("//t:gh"))])),
+        let cases: [(&str, FnArgs); 5] = [
+            ("cli_token", args(&[("tools", s("//t:gh"))])),
             ("job_token", args(&[])),
             ("actions_id_token", args(&[("audience", s("a"))])),
             ("present", args(&[])),
+            (
+                "git",
+                FnArgs {
+                    positional: vec![s("github.com")],
+                    named: HashMap::new(),
+                },
+            ),
         ];
         let defs = functions("gh");
         for (name, a) in cases {

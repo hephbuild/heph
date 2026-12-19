@@ -25,6 +25,11 @@ impl SourceContext for FakeCtx {
     fn env(&self, name: &str) -> Option<String> {
         self.env.get(name).cloned()
     }
+    fn kinds(&self) -> &[MaterialKindDecl] {
+        static KINDS: std::sync::LazyLock<Vec<MaterialKindDecl>> =
+            std::sync::LazyLock::new(crate::plugincredential::source::test_kinds);
+        &KINDS
+    }
     async fn resolves(&self, _: &str, _: Option<&str>) -> anyhow::Result<Option<String>> {
         Ok(None)
     }

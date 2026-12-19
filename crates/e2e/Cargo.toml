@@ -33,6 +33,9 @@ hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = [
 ] }
 buffa = { workspace = true }
 hplugin = { package = "plugin", path = "../plugin" }
+# `ExecRunner`: `common::Extras::pinning_runner`, a runner that says nothing
+# about the presented credential files.
+hexecrunner = { package = "execrunner", path = "../execrunner" }
 async-trait = "0.1"
 hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }
 # `heph.go.build_addr` in-process, for the def-hash pin in `plugin_functions`.

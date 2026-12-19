@@ -10,7 +10,9 @@
 //! spec's `a_mid_run_helper_refresh_works` row ("the GKE and EKS step 6
 //! case"): each test below makes two calls, the second after the first
 //! material has lapsed. The last test is GKE on a laptop through
-//! `heph.gcp.token_env()`, a snapshot: one call, and no refresh.
+//! `heph.gcp.token_env()`, which calls nothing back: one call, inside the
+//! token's life. That file's refresh ahead is
+//! `crates/e2e/tests/e2e/credential_refresh_ahead.rs`'s.
 //!
 //! Here rather than in `crates/e2e` because the helper is a process: the
 //! presentation names `std::env::current_exe()`, which in-process is the test
@@ -210,10 +212,11 @@ impl Fixture {
     }
 }
 
-/// O12, option B for GKE, presented through the `gcp` helper dialect: an
+/// O12, option B for GKE, presented through the `gcp` helper presenter: an
 /// executable-sourced external account whose executable is the heph helper
-/// (`heph.auth.gcp(...)` is the token-file snapshot of the same document,
-/// which does not refresh). That presentation takes a subject token (`id_token`; a bearer access token is refused by
+/// (`heph.gcp.workload_identity(...)` is the same document over a token file,
+/// which calls nothing back: heph rewrites the file ahead of the token's
+/// expiry instead). That presentation takes a subject token (`id_token`; a bearer access token is refused by
 /// kind, I14), so the source is a fake `gcloud auth print-identity-token`,
 /// a raw token with a source `ttl`. The fake `gke-gcloud-auth-plugin`, a tool
 /// of the consumer, reads the document as Google's auth library does (through
@@ -255,7 +258,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
        sources = [heph.auth.exec(["gcloud", "auth", "print-identity-token"],
                                  kind = "id_token", ttl = "{FIRST_LIFETIME_SECS}s",
                                  tools = ["//tools:gcloud"])],
-       present = {{"helper": {{"dialect": "gcp",
+       present = {{"helper": {{"presenter": "gcp",
                              "audience": "//iam.googleapis.com/projects/1/x"}}}})
 "#
         ),
@@ -275,7 +278,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
 }
 
 /// Option B for EKS. `heph.aws.sso_profile` over a fake `aws` (`configure
-/// export-credentials`), presented as its default `heph.auth.aws_process`
+/// export-credentials`), presented as its default `heph.aws.process`
 /// profile: an `AWS_CONFIG_FILE` whose `credential_process` is the heph
 /// helper. The consumer runs the same fake `aws` as `aws eks get-token`, which
 /// reads that config as the SDK does, runs the process and signs with the
@@ -310,7 +313,7 @@ esac
     f.ws.write(
         "auth/BUILD",
         r#"target(name = "cred", driver = "auth.credential",
-       sources = [heph.aws.sso_profile(profile = "main", tool = "//tools:aws")])
+       sources = [heph.aws.sso_profile(profile = "main", tools = "//tools:aws")])
 "#,
     )
     .expect("write auth BUILD");
@@ -329,9 +332,12 @@ esac
 /// not consulted. So the plugin's `ExecCredential` carries the token the
 /// credential's fetch minted, and so does `GOOGLE_OAUTH_ACCESS_TOKEN`.
 ///
-/// A snapshot: nothing calls back, so the token is the one presented when
-/// the target started, and gcloud ran once, at the fetch, with `HOME`. The
-/// token file is gone once the run ends.
+/// Nothing calls back, and the token outlives the run, so no refresh ahead
+/// comes due: the token is the one presented when the target started, and
+/// gcloud ran once, at the fetch, with `HOME`. (A run that nears the token's
+/// expiry gets the file rewritten: `crates/e2e`'s
+/// `token_env_file_is_refreshed_ahead_during_a_long_run`.) The token file is
+/// gone once the run ends.
 #[test]
 fn gke_option_b_with_access_token_and_token_env() {
     let dist = Dist::locate();
@@ -340,7 +346,7 @@ fn gke_option_b_with_access_token_and_token_env() {
     let gcloud = f.tool(
         "gcloud",
         &format!(
-            r#"[ "$*" = "config config-helper --format=json" ] || {{ echo "unexpected: $*" >&2; exit 64; }}
+            r#"case "$*" in "config config-helper --format=json"|"config config-helper --format=json --min-expiry=15m") ;; *) echo "unexpected: $*" >&2; exit 64 ;; esac
 if [ -n "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE" ]; then
     printf '{{"credential":{{"access_token":"%s"}}}}' "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")"
     exit 0
@@ -363,7 +369,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
     f.ws.write(
         "auth/BUILD",
         r#"target(name = "cred", driver = "auth.credential",
-       sources = [heph.gcp.access_token(tool = "//tools:gcloud", present = heph.gcp.token_env())])
+       sources = [heph.gcp.access_token(tools = "//tools:gcloud", present = heph.gcp.token_env())])
 "#,
     )
     .expect("write auth BUILD");
@@ -405,6 +411,6 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
     assert_eq!(
         homes,
         [home],
-        "gcloud minted once, at the fetch, with HOME: a snapshot is not refreshed"
+        "gcloud minted once, at the fetch, with HOME: no refresh came due"
     );
 }

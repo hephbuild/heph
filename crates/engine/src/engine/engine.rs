@@ -113,6 +113,9 @@ pub struct PluginParts {
     pub runners: Vec<Arc<dyn hexecrunner::registry::ExecRunner>>,
     /// Credential presenters, each reachable as `<plugin>.<local>`.
     pub presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
+    /// What the plugin declares about credentials as a whole (CI detectors,
+    /// identity-token providers), presenters or not.
+    pub credential_decl: hplugin::credential::PluginCredentialDecl,
     /// Credential source kinds, each reachable as `<plugin>.<local>`.
     pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
 }
@@ -131,6 +134,11 @@ impl PluginParts {
         presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
     ) -> Self {
         self.presenters.extend(presenters);
+        self
+    }
+
+    pub fn with_credential_decl(mut self, decl: hplugin::credential::PluginCredentialDecl) -> Self {
+        self.credential_decl = decl;
         self
     }
 
@@ -177,19 +185,14 @@ pub struct PluginInfo {
 
 /// The name every provider/driver is reachable under: `<plugin>` when the
 /// component reports no local name (or its plugin's own), `<plugin>.<local>`
-/// otherwise.
-pub fn component_name(plugin: &str, local: &str) -> String {
-    if local.is_empty() || local == plugin {
-        plugin.to_string()
-    } else {
-        format!("{plugin}.{local}")
-    }
-}
+/// otherwise. One rule for every component, identity-token providers
+/// included, so it lives beside the function registry.
+pub use hplugin::function::component_name;
 
 /// The rule a plugin name follows: it is the `heph.<name>` namespace source
 /// files call its functions under, so it must be an identifier segment in
 /// the languages providers evaluate (the buildfile plugin's, for example).
-pub const PLUGIN_NAME_RULE: &str = "[a-z_][a-z0-9_]*";
+pub const PLUGIN_NAME_RULE: &str = hplugin::function::NAME_RULE;
 
 /// `PluginInit.name` for the test-only bare registrations, whose plugin is
 /// named after the component they construct — so not known until it exists.
@@ -199,11 +202,7 @@ const BARE_PLUGIN_NAME: &str = "";
 /// (`core`, `types`), which a plugin's namespace would collide with.
 const RESERVED_PLUGIN_NAMES: &[&str] = hplugin::function::STATIC_NAMESPACES;
 
-fn is_valid_name_segment(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
+use hplugin::function::is_valid_name_segment;
 
 /// The full name of a component `kind` ("provider"/"driver") reporting the
 /// local name `local`, inside plugin `plugin`. A local name follows the same
@@ -349,6 +348,10 @@ pub struct Engine {
     /// ([`set_fake_fuse_dirs`](Self::set_fake_fuse_dirs)).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fake_fuse_dirs: Option<(PathBuf, PathBuf)>,
+    /// The refresh-ahead timer's floor and slice: the default in a binary,
+    /// shrunk by a test ([`set_refresh_timing`](Self::set_refresh_timing)).
+    /// Never hashed (R-I10).
+    pub(crate) refresh_timing: crate::engine::credential_refresh::Timing,
     /// How wide the engine's own fan-outs run (top-level spawns, the gc and
     /// clean loops): `2 × parallelism`, independent of the `cpu` capacity, so
     /// `-j 1` does not serialise them.
@@ -424,6 +427,10 @@ pub struct Engine {
     /// The credential store's sweep runs once per engine, at its first
     /// acquisition (`Engine::sweep_credential_store_once`).
     pub(crate) credential_store_swept: std::sync::Once,
+    /// The home's key for env-derived material's digest (D22), read or
+    /// created on the first acquire that needs it. See
+    /// `credential_env_key`.
+    pub(crate) credential_env_key: std::sync::OnceLock<[u8; 32]>,
 
     /// Deferred option values, keyed on the *producer's* `hashin`.
     ///
@@ -937,6 +944,13 @@ impl Engine {
         self.fake_fuse_dirs = Some((lower, upper));
     }
 
+    /// Run refresh-ahead timers with `timing` (a shorter floor and slice),
+    /// so a test of a short-lived token finishes in seconds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_refresh_timing(&mut self, timing: crate::engine::credential_refresh::Timing) {
+        self.refresh_timing = timing;
+    }
+
     /// Announce each run's live log to `announcer` (the process's session)
     /// when the run's first byte creates it: addr, hashin and the file
     /// relative to the home. Diagnostics only: nothing announced reaches a
@@ -1138,6 +1152,7 @@ impl Engine {
             invocation_teardown_hold: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             fake_fuse_dirs: None,
+            refresh_timing: crate::engine::credential_refresh::Timing::default(),
             fan_out,
             admission_notice: crate::engine::result::RESULT_LOCK_NOTICE,
             timeout_grace: crate::engine::run_timeout::GRACE,
@@ -1161,6 +1176,7 @@ impl Engine {
             producer_flight_hook: Default::default(),
             credential_lock,
             credential_store_swept: std::sync::Once::new(),
+            credential_env_key: std::sync::OnceLock::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),
             remote_caches,
             provider_builds: Default::default(),
@@ -1186,8 +1202,8 @@ impl Engine {
         })?;
         // `auth.credential` plus the `heph.auth.*` functions — no provider: the
         // functions are the plugin's, so nothing has to stand in for one.
-        // `heph.auth.oidc("github_actions")` calls `heph.gh.actions_id_token`
-        // through the slot (D7).
+        // `heph.auth.oidc("<provider>")` calls the function a plugin declares
+        // for that identity-token provider, through the slot (G8).
         engine.register_plugin("auth", |init| {
             Ok(PluginParts::default()
                 .with_driver(Box::new(hbuiltins::plugincredential::Driver))
@@ -1195,6 +1211,7 @@ impl Engine {
                     Arc::clone(&init.functions),
                 ))
                 .with_presenters(hbuiltins::plugincredential::presenters::presenters())
+                .with_credential_decl(hbuiltins::plugincredential::functions::credential_decl())
                 .with_sources(hbuiltins::plugincredential::sources::sources()))
         })?;
         engine.register_plugin("query", |_| {
@@ -1516,11 +1533,12 @@ impl Engine {
             hooks,
             runners,
             presenters,
+            credential_decl,
             sources,
         } = parts;
         let presenters = self
             .presenters
-            .prepare(name, presenters, |local| {
+            .prepare(name, presenters, credential_decl, |local| {
                 resolve_component_name(name, local, "credential presenter")
             })
             .with_context(|| format!("registering the credential presenters of {source}"))?;
@@ -1636,7 +1654,7 @@ impl Engine {
             anyhow::anyhow!("{source} registered after the engine handed out its function registry")
         })?;
         registry
-            .insert(name, functions)
+            .insert_with(name, functions, presenters.id_token_providers())
             .with_context(|| format!("registering the functions of {source}"))?;
         // A presentation's `helper` is typed by every registered presenter's
         // settings, so each plugin adding presenters redefines it.

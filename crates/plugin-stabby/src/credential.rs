@@ -11,10 +11,11 @@
 //! itself.
 
 use crate::abi::{
-    CONTEXT_ENV, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND, DynCredentialPresenter,
-    DynCredentialSource, DynSourceContext, PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE,
-    PRESENTER_PRESENT, PRESENTER_REQUIRES, PRESENTER_RESPOND, SOURCE_ACQUIRE, SOURCE_PROBE,
-    SOURCE_YIELDS, StableCredentialPresenterDyn, StableCredentialSourceDyn, StableSourceContext,
+    CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND,
+    DynCredentialPresenter, DynCredentialSource, DynSourceContext, PRESENTER_CHECK,
+    PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
+    PRESENTER_RESPOND, SOURCE_ACQUIRE, SOURCE_PROBE, SOURCE_YIELDS, StableCredentialPresenterDyn,
+    StableCredentialSourceDyn, StableSourceContext,
 };
 use crate::credential_wire::{self, ERR, OK, Reply};
 use crate::seam::panic_text;
@@ -23,7 +24,8 @@ use anyhow::Context as _;
 use futures::StreamExt as _;
 use hcore::diagnostic::Stage;
 use hplugin::credential::source::{
-    Acquired, CommandRequest, CredentialSource, ProbeOutcome, SourceContext, Yield,
+    Acquired, CommandRequest, CredentialSource, MaterialKindDecl, ProbeOutcome, SourceContext,
+    Yield,
 };
 use hplugin::credential::{
     AcceptedField, CheckRequest, Claim, CredentialPresenter, MergeRequest, Merged, PresentRequest,
@@ -201,7 +203,12 @@ impl PluginSource {
         let component = self.component();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CtxCall>();
         let env = Arc::new(EnvSlot::default());
-        let handle = HostSourceContext::wrap(ctx.root().to_path_buf(), Arc::clone(&env), tx);
+        let handle = HostSourceContext::wrap(
+            ctx.root().to_path_buf(),
+            ctx.kinds().to_vec(),
+            Arc::clone(&env),
+            tx,
+        );
         let body = request(config)?;
         // `ctx` is lent to the slot only inside these two calls (the entry
         // point and each poll), never across an await: see `EnvSlot`.
@@ -228,9 +235,15 @@ impl CredentialSource for PluginSource {
         &self.name
     }
 
-    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+    fn yields(
+        &self,
+        config: &serde_json::Value,
+        kinds: &[MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         let component = self.component();
-        let body = request(config)?;
+        let body = request(&(config, kinds))?;
+        // Host-side only, as in `guarded`: a panic in the plugin aborts in
+        // the plugin, and the SDK's catch turns it into an error reply.
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.handle.call(SOURCE_YIELDS, body)
         }))
@@ -368,6 +381,7 @@ impl EnvSlot {
 /// The host end of a source's context, handed to the plugin for one call.
 struct HostSourceContext {
     root: PathBuf,
+    kinds: Vec<MaterialKindDecl>,
     env: Arc<EnvSlot>,
     calls: tokio::sync::mpsc::UnboundedSender<CtxCall>,
 }
@@ -388,10 +402,16 @@ const _: () = {
 impl HostSourceContext {
     fn wrap(
         root: PathBuf,
+        kinds: Vec<MaterialKindDecl>,
         env: Arc<EnvSlot>,
         calls: tokio::sync::mpsc::UnboundedSender<CtxCall>,
     ) -> DynSourceContext {
-        dynify(stabby::boxed::Box::new(Self { root, env, calls }))
+        dynify(stabby::boxed::Box::new(Self {
+            root,
+            kinds,
+            env,
+            calls,
+        }))
     }
 
     fn ask(&self, call: impl FnOnce(tokio::sync::oneshot::Sender<SVec<u8>>) -> CtxCall) -> Waiting {
@@ -425,6 +445,7 @@ impl StableSourceContext for HostSourceContext {
     extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8> {
         match method {
             CONTEXT_ROOT => host_reply(Ok(self.root.to_string_lossy().into_owned())),
+            CONTEXT_KINDS => host_reply(Ok(&self.kinds)),
             CONTEXT_ENV => match decode_req::<String>(&req) {
                 Err(e) => host_reply::<()>(Err(e)),
                 Ok(name) => match self.env.env(&name) {
@@ -495,6 +516,9 @@ mod tests {
         }
         fn env(&self, name: &str) -> Option<String> {
             self.env.get(name).cloned()
+        }
+        fn kinds(&self) -> &[MaterialKindDecl] {
+            &[]
         }
         async fn resolves(&self, _: &str, _: Option<&str>) -> anyhow::Result<Option<String>> {
             Ok(None)

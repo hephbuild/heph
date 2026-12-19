@@ -18,7 +18,6 @@
 //! the function needs the caller at construction. The dict is small, and the
 //! tests above hold it equal to `auth`'s.
 
-use crate::credential::source::MaterialKind;
 use crate::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use crate::htspec::FromSpecValue;
 use async_trait::async_trait;
@@ -49,22 +48,31 @@ pub fn strs() -> ParamType {
 }
 
 /// The shape of a presentation, as a vendor function's `present` argument
-/// and return type. Looser than `auth`'s own type on purpose: it names the
-/// four keys and leaves each helper's settings to `auth`'s parser, so a
-/// helper setting `auth` adds later is not refused here first.
+/// and return type. It names the four keys; `helper` is the host's type
+/// ([`helper_ty`](crate::credential::helper_ty)), which the engine defines
+/// from every registered presenter's declared settings, so it crosses to the
+/// host by name and is checked there as `auth`'s own `present` is. `netrc`
+/// stays looser than `auth`'s own type.
 pub fn presentation_ty() -> ParamType {
+    presentation_ty_with(crate::credential::helper_ty())
+}
+
+/// [`presentation_ty`] with `helper` typed as `helper`: for a function
+/// presenting through its own plugin's presenter, whose return type names
+/// that presenter's dict
+/// ([`helper_dict_ty`](crate::credential::helper_dict_ty)) — so the
+/// function's unit test holds what it returns to what its presenter takes.
+pub fn presentation_ty_with(helper: ParamType) -> ParamType {
     let setting = ParamType::union(vec![
         ParamType::String,
         ParamType::Bool,
+        ParamType::Int,
         ParamType::list(ParamType::String),
     ]);
     ParamType::strukt(vec![
         ("env", ParamType::map(ParamType::String)),
         ("files", ParamType::map(ParamType::String)),
-        (
-            "helper",
-            ParamType::union(vec![ParamType::String, ParamType::map(setting.clone())]),
-        ),
+        ("helper", helper),
         ("netrc", ParamType::map(setting)),
     ])
 }
@@ -84,6 +92,7 @@ pub fn exec_source_ty() -> ParamType {
         ("expires", ParamType::String),
         ("login", ParamType::list(ParamType::list(ParamType::String))),
         ("tools", ParamType::list(ParamType::String)),
+        ("env", ParamType::map(ParamType::String)),
         ("yields", ParamType::String),
         ("ttl", ParamType::String),
         ("when", ParamType::String),
@@ -160,18 +169,33 @@ impl ExecSource {
         self
     }
 
-    /// One more tool target address.
-    pub fn tool(mut self, addr: &str) -> Self {
-        self.tools.push(Value::String(addr.to_string()));
+    /// More tool target addresses, in order.
+    pub fn tools<S: Into<String>>(mut self, addrs: impl IntoIterator<Item = S>) -> Self {
+        self.tools
+            .extend(addrs.into_iter().map(|a| Value::String(a.into())));
         self
     }
 
-    /// The material kind the source yields (D4).
-    pub fn kind(mut self, kind: MaterialKind) -> Self {
-        self.out.insert(
-            "yields".to_string(),
-            Value::String(kind.as_str().to_string()),
-        );
+    /// Variables for the command and its `login`, as `heph.auth.exec`'s `env`
+    /// takes them. Nothing is written when `vars` is empty, so a source
+    /// that sets none keeps the declaration (and its key) it had without.
+    pub fn env(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        let vars: HashMap<String, Value> = vars
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        if !vars.is_empty() {
+            self.out.insert("env".to_string(), Value::Map(vars));
+        }
+        self
+    }
+
+    /// The material kind the source yields (D4), by its registered name: the
+    /// host looks it up among the registered kinds when it checks the
+    /// credential.
+    pub fn kind(mut self, kind: &str) -> Self {
+        self.out
+            .insert("yields".to_string(), Value::String(kind.to_string()));
         self
     }
 
@@ -235,6 +259,99 @@ pub fn req_string(args: &FnArgs, func: &str, name: &str) -> anyhow::Result<Strin
     opt_string(args, func, name)?.ok_or_else(|| anyhow::anyhow!("{func}: `{name}` is required"))
 }
 
+/// The parameter type of a `login` argument, as `heph.auth.exec` takes it:
+/// one argv, or a list of argvs (each may be a bare string).
+pub fn login_ty() -> ParamType {
+    ParamType::list(strs())
+}
+
+/// A `login` argument ([`login_ty`]) as argvs, read as `heph.auth.exec`'s
+/// parser reads it: a list of strings only is one argv, otherwise each item
+/// is one. `None` when absent; `Some(vec![])` for `[]`, which declares no
+/// login. An empty argv inside a list is refused.
+pub fn opt_argvs(
+    args: &FnArgs,
+    func: &str,
+    name: &str,
+) -> anyhow::Result<Option<Vec<Vec<String>>>> {
+    use anyhow::Context as _;
+    let items = match args.named.get(name) {
+        None | Some(Value::Null()) => return Ok(None),
+        Some(Value::List(items)) => items,
+        Some(other) => {
+            anyhow::bail!("{func}: `{name}` must be an argv or a list of argvs, got {other:?}")
+        }
+    };
+    let argv =
+        |v: &Value| Vec::<String>::from_spec_value(v).with_context(|| format!("{func}: `{name}`"));
+    if items.iter().all(|i| matches!(i, Value::String(_))) {
+        let one = argv(&Value::List(items.clone()))?;
+        return Ok(Some(if one.is_empty() { vec![] } else { vec![one] }));
+    }
+    let argvs = items.iter().map(argv).collect::<anyhow::Result<Vec<_>>>()?;
+    if argvs.iter().any(Vec::is_empty) {
+        anyhow::bail!("{func}: `{name}` holds an empty argv");
+    }
+    Ok(Some(argvs))
+}
+
+/// A string-or-list argument ([`strs`]) as strings; empty when absent. An
+/// empty string in it is refused.
+pub fn opt_strings(args: &FnArgs, func: &str, name: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context as _;
+    let out = match args.named.get(name) {
+        None | Some(Value::Null()) => return Ok(Vec::new()),
+        Some(v) => {
+            Vec::<String>::from_spec_value(v).with_context(|| format!("{func}: `{name}`"))?
+        }
+    };
+    if out.iter().any(String::is_empty) {
+        anyhow::bail!("{func}: `{name}` holds an empty string");
+    }
+    Ok(out)
+}
+
+/// A string-or-list argument ([`strs`]) that must be set and name at least
+/// one string, as a vendor function's `tools` must.
+pub fn req_strings(args: &FnArgs, func: &str, name: &str) -> anyhow::Result<Vec<String>> {
+    if matches!(args.named.get(name), None | Some(Value::Null())) {
+        anyhow::bail!("{func}: `{name}` is required");
+    }
+    let out = opt_strings(args, func, name)?;
+    if out.is_empty() {
+        anyhow::bail!("{func}: `{name}` must not be empty");
+    }
+    Ok(out)
+}
+
+/// A `{string: string}` argument; empty when absent.
+pub fn opt_str_map(
+    args: &FnArgs,
+    func: &str,
+    name: &str,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    use anyhow::Context as _;
+    match args.named.get(name) {
+        None | Some(Value::Null()) => Ok(std::collections::BTreeMap::new()),
+        Some(v) => std::collections::BTreeMap::<String, String>::from_spec_value(v)
+            .with_context(|| format!("{func}: `{name}`")),
+    }
+}
+
+/// The first positional argument, one string or a list of them, which must
+/// not be empty. `what` names it in an error (e.g. "`hosts`").
+pub fn positional_strings(args: &FnArgs, func: &str, what: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context as _;
+    let Some(v) = args.positional.first() else {
+        anyhow::bail!("{func}: {what} is required")
+    };
+    let out = Vec::<String>::from_spec_value(v).with_context(|| format!("credential {what}"))?;
+    if out.is_empty() {
+        anyhow::bail!("{func}: {what} must not be empty");
+    }
+    Ok(out)
+}
+
 /// The pure body of a vendor function: the plugin's name (as configured) and
 /// the call's arguments, already checked against the signature, in; the
 /// declaration out.
@@ -257,6 +374,19 @@ impl PluginFn for PureFn {
 pub fn pure_fn(
     plugin: &str,
     name: &str,
+    named: Vec<Param>,
+    returns: ParamType,
+    doc: impl Into<String>,
+    call: PureCall,
+) -> PluginFnDef {
+    pure_fn_positional(plugin, name, vec![], named, returns, doc, call)
+}
+
+/// [`pure_fn`] with `positional` parameters before the named ones.
+pub fn pure_fn_positional(
+    plugin: &str,
+    name: &str,
+    positional: Vec<Param>,
     mut named: Vec<Param>,
     returns: ParamType,
     doc: impl Into<String>,
@@ -266,7 +396,7 @@ pub fn pure_fn(
     PluginFnDef {
         name: name.to_string(),
         signature: FnSignature {
-            positional: vec![],
+            positional,
             named,
             variadic: None,
             returns,
@@ -288,10 +418,19 @@ pub mod testing {
     /// Call `def` as the host does: arguments checked against its signature
     /// (defaults filled in), the value checked against its return type.
     pub fn call(def: &PluginFnDef, named: &[(&str, Value)]) -> anyhow::Result<Value> {
+        call_with(def, vec![], named)
+    }
+
+    /// [`call`] with positional arguments.
+    pub fn call_with(
+        def: &PluginFnDef,
+        positional: Vec<Value>,
+        named: &[(&str, Value)],
+    ) -> anyhow::Result<Value> {
         let display = format!("heph.test.{}", def.name);
         let (positional, named) = def.signature.validate_args(
             &display,
-            vec![],
+            positional,
             named
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
@@ -383,5 +522,45 @@ pub mod testing {
             here, there,
             "the same arguments gave another declaration in another environment"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credential::{HelperField, HelperFieldType, helper_dict_ty};
+
+    fn m(pairs: &[(&str, Value)]) -> Value {
+        Value::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    fn s(v: &str) -> Value {
+        Value::String(v.to_string())
+    }
+
+    /// A function presenting through its own presenter returns that
+    /// presenter's dict and nothing else as its `helper`: a setting the
+    /// presenter does not declare, or another presenter, is outside its
+    /// return type, so its own unit test catches the two drifting apart.
+    #[test]
+    fn a_presentation_through_one_presenter_holds_exactly_its_dict() {
+        let fields = [HelperField::new("hosts", HelperFieldType::Strings)];
+        let ty = presentation_ty_with(helper_dict_ty("p.x", &fields));
+        let helper = |h: Value| m(&[("env", m(&[("T", s("${token}"))])), ("helper", h)]);
+        let hosts = Value::List(vec![s("h")]);
+        assert!(ty.matches(&helper(m(&[
+            ("presenter", s("p.x")),
+            ("hosts", hosts.clone())
+        ]))));
+        assert!(!ty.matches(&helper(m(&[("presenter", s("p.x")), ("user", s("u"))]))));
+        assert!(!ty.matches(&helper(m(&[("presenter", s("p.y")), ("hosts", hosts)]))));
+        // Every other function's `present` and return type name the host's
+        // type, which crosses to the host by name.
+        assert!(presentation_ty().has_named());
     }
 }
