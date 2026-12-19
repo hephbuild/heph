@@ -45,13 +45,17 @@ var toolchainLinters = []string{"depguard", "gocritic", "gomoddirectives", "gomo
 // pinToolchainEnv is D15's environment for the staged toolchain: `go` is the
 // staged one and nothing else is on PATH, no workspace, toolchain switch,
 // GOFLAGS, go/env file or proxy reaches it, and its caches are fresh
-// directories under -heph-gotmp. go/build read GOROOT before main, and a
+// directories under -heph-gotmp. So are its HOME and XDG_CONFIG_HOME: the go
+// command keeps telemetry counters under os.UserConfigDir, which is the
+// sandbox's, never the user's home. go/build read GOROOT before main, and a
 // -trimpath binary has none of its own, so build.Default is updated too.
 func pinToolchainEnv(opts hephOptions) error {
 	dirs := map[string]string{
-		"GOCACHE":    filepath.Join(opts.gotmp, "cache"),
-		"GOPATH":     filepath.Join(opts.gotmp, "path"),
-		"GOMODCACHE": filepath.Join(opts.gotmp, "modcache"),
+		"GOCACHE":         filepath.Join(opts.gotmp, "cache"),
+		"GOPATH":          filepath.Join(opts.gotmp, "path"),
+		"GOMODCACHE":      filepath.Join(opts.gotmp, "modcache"),
+		"HOME":            filepath.Join(opts.gotmp, "home"),
+		"XDG_CONFIG_HOME": filepath.Join(opts.gotmp, "config"),
 	}
 	for _, k := range slices.Sorted(maps.Keys(dirs)) {
 		if err := os.MkdirAll(dirs[k], 0o755); err != nil {
