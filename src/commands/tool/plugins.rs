@@ -31,6 +31,36 @@ pub struct PluginRow<'a> {
     runners: &'a [String],
     /// How many hooks it registered.
     hooks: usize,
+    /// Each remote cache backend it contributed, with the URI schemes it
+    /// serves: a cache whose URI has one of them needs this plugin.
+    cache_backends: Vec<CacheBackendRow<'a>>,
+    /// The full name of each credential presenter it contributed.
+    presenters: &'a [String],
+    /// The full name of each credential source it contributed.
+    sources: &'a [String],
+}
+
+/// One remote cache backend in [`PluginRow::cache_backends`].
+#[derive(Debug, serde::Serialize, output::Shape)]
+pub struct CacheBackendRow<'a> {
+    /// The backend's full name.
+    name: &'a str,
+    /// The URI schemes it serves, without `://` (`s3`, `gs`).
+    schemes: &'a [String],
+    /// The `https://` hosts it claims: a cache on one is refused when the
+    /// engine starts, naming the URI on one of its schemes.
+    https_hosts: Vec<HttpsHostRow<'a>>,
+}
+
+/// One `https://` host suffix in [`CacheBackendRow::https_hosts`].
+#[derive(Debug, serde::Serialize, output::Shape)]
+pub struct HttpsHostRow<'a> {
+    /// The host suffix, matched on a label boundary (`example.com`).
+    suffix: &'a str,
+    /// The patterns of the hosts under the suffix it claims, over the whole
+    /// host: `*` is a run within one label, `**` any run, `{name}` a
+    /// non-empty one. Any other host under the suffix is a plain HTTP cache.
+    hosts: &'a [String],
 }
 
 impl<'a> From<&'a PluginInfo> for PluginRow<'a> {
@@ -43,6 +73,24 @@ impl<'a> From<&'a PluginInfo> for PluginRow<'a> {
             functions: &p.functions,
             runners: &p.runners,
             hooks: p.hooks,
+            cache_backends: p
+                .cache_backends
+                .iter()
+                .map(|b| CacheBackendRow {
+                    name: &b.name,
+                    schemes: &b.schemes,
+                    https_hosts: b
+                        .https_hosts
+                        .iter()
+                        .map(|h| HttpsHostRow {
+                            suffix: &h.suffix,
+                            hosts: &h.hosts,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            presenters: &p.presenters,
+            sources: &p.sources,
         }
     }
 }
@@ -62,7 +110,9 @@ async fn execute_async(
     session: &Arc<SessionSlot>,
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
-    let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
+    // Lists plugins and uses no cache: it must work while a cache's backend
+    // plugin is missing, which is when it is most wanted (D23).
+    let (engine, _shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     let plugins = engine.plugins();
     if args.out.enabled() {
         return args.out.list_iter(
@@ -77,8 +127,13 @@ async fn execute_async(
     Ok(())
 }
 
+/// The kind column's width: the longest kind, `presenter`.
+const KIND_WIDTH: usize = 9;
+
 /// One header line per plugin (its name and where it came from), then one
-/// indented line per component, under the full name it is reachable by.
+/// indented line per component, under the full name it is reachable by; a
+/// cache backend's line ends with the schemes it serves, and is followed by
+/// one line per `https://` host suffix it claims.
 fn render_text(plugins: &[&PluginInfo]) -> Vec<String> {
     let mut lines = Vec::new();
     for p in plugins {
@@ -91,10 +146,35 @@ fn render_text(plugins: &[&PluginInfo]) -> Vec<String> {
             .chain(p.functions.iter().map(|n| ("function", n)))
             .chain(p.runners.iter().map(|n| ("runner", n)));
         for (kind, name) in components {
-            lines.push(format!("  {kind:<8}  {name}"));
+            lines.push(format!("  {kind:<KIND_WIDTH$}  {name}"));
+        }
+        for b in &p.cache_backends {
+            let schemes: Vec<String> = b.schemes.iter().map(|s| format!("{s}://")).collect();
+            lines.push(format!(
+                "  {:<KIND_WIDTH$}  {}  ({})",
+                "backend",
+                b.name,
+                schemes.join(", ")
+            ));
+            for h in &b.https_hosts {
+                lines.push(format!(
+                    "  {:<KIND_WIDTH$}    https  {}  (under {})",
+                    "",
+                    h.hosts.join(", "),
+                    h.suffix
+                ));
+            }
+        }
+        let credentials = p
+            .presenters
+            .iter()
+            .map(|n| ("presenter", n))
+            .chain(p.sources.iter().map(|n| ("source", n)));
+        for (kind, name) in credentials {
+            lines.push(format!("  {kind:<KIND_WIDTH$}  {name}"));
         }
         if p.hooks > 0 {
-            lines.push(format!("  {:<8}  {}", "hooks", p.hooks));
+            lines.push(format!("  {:<KIND_WIDTH$}  {}", "hooks", p.hooks));
         }
     }
     lines
@@ -113,6 +193,9 @@ mod tests {
             functions: vec!["heph.auth.oidc".to_string()],
             runners: vec![],
             hooks: 0,
+            cache_backends: vec![],
+            presenters: vec!["auth.netrc".to_string(), "auth.template".to_string()],
+            sources: vec!["auth.env".to_string()],
         }
     }
 
@@ -125,47 +208,118 @@ mod tests {
             functions: vec![],
             runners: vec![],
             hooks: 1,
+            cache_backends: vec![],
+            presenters: vec![],
+            sources: vec![],
+        }
+    }
+
+    fn aws() -> PluginInfo {
+        PluginInfo {
+            name: "aws".to_string(),
+            source: "cdylib plugin /p/libaws.so (manifest /p/heph-aws.json)".to_string(),
+            provider: None,
+            drivers: vec![],
+            functions: vec![],
+            runners: vec![],
+            hooks: 0,
+            cache_backends: vec![crate::engine::CacheBackendInfo {
+                name: "aws.s3".to_string(),
+                schemes: vec!["s3".to_string(), "s3a".to_string()],
+                https_hosts: vec![
+                    crate::engine::HttpsHostInfo {
+                        suffix: "store.example".to_string(),
+                        hosts: vec![
+                            "{bucket}.api.**".to_string(),
+                            "api-*.store.example".to_string(),
+                        ],
+                    },
+                    crate::engine::HttpsHostInfo {
+                        suffix: "compat.example".to_string(),
+                        hosts: vec!["**".to_string()],
+                    },
+                ],
+            }],
+            presenters: vec!["aws.config".to_string()],
+            sources: vec!["aws.sso".to_string()],
         }
     }
 
     #[test]
     fn components_are_listed_by_full_name_under_their_plugin() {
         assert_eq!(
-            render_text(&[&auth(), &go()]),
+            render_text(&[&auth(), &aws(), &go()]),
             vec![
                 "auth  (builtin plugin \"auth\")",
-                "  driver    auth.credential",
-                "  function  heph.auth.oidc",
+                "  driver     auth.credential",
+                "  function   heph.auth.oidc",
+                "  presenter  auth.netrc",
+                "  presenter  auth.template",
+                "  source     auth.env",
+                "aws  (cdylib plugin /p/libaws.so (manifest /p/heph-aws.json))",
+                "  backend    aws.s3  (s3://, s3a://)",
+                "               https  {bucket}.api.**, api-*.store.example  (under store.example)",
+                "               https  **  (under compat.example)",
+                "  presenter  aws.config",
+                "  source     aws.sso",
                 "go  (cdylib plugin /p/libgo.so (manifest /p/heph-go.json))",
-                "  provider  go",
-                "  driver    go",
-                "  driver    go.test",
-                "  hooks     1",
+                "  provider   go",
+                "  driver     go",
+                "  driver     go.test",
+                "  hooks      1",
             ]
         );
     }
 
-    /// The default set is exactly the keys `PluginInfo` serialized before the
-    /// command opted in (compatibility condition C3), with the same values.
+    /// The default set is the keys `PluginInfo` serializes, with the same
+    /// values: what it serialized before the command opted in (compatibility
+    /// condition C3), plus `cache_backends`, `presenters` and `sources`,
+    /// added since.
     #[test]
     fn json_rows_keep_the_plugin_info_shape() {
-        let (auth, go) = (auth(), go());
+        let (auth, aws, go) = (auth(), aws(), go());
         let mut out = Vec::new();
         output::JsonArgs::<PluginRow<'static>>::try_parse_from(["--json"])
             .expect("--json parses")
             .printer_to(&mut out, output::Style::Compact)
             .list_iter(
-                [&auth, &go].into_iter().map(PluginRow::from),
+                [&auth, &aws, &go].into_iter().map(PluginRow::from),
                 &output::never_cancelled,
             )
             .expect("print");
         let doc: serde_json::Value = serde_json::from_slice(&out).expect("one JSON document");
-        let before = serde_json::to_value([&auth, &go]).expect("PluginInfo serializes");
+        let before = serde_json::to_value([&auth, &aws, &go]).expect("PluginInfo serializes");
         assert_eq!(doc, before);
+        assert_eq!(
+            doc[1]["cache_backends"],
+            serde_json::json!([{
+                "name": "aws.s3",
+                "schemes": ["s3", "s3a"],
+                "https_hosts": [
+                    {"suffix": "store.example", "hosts": ["{bucket}.api.**", "api-*.store.example"]},
+                    {"suffix": "compat.example", "hosts": ["**"]},
+                ],
+            }])
+        );
+        // Asserted on their own, not only through `before`: a field
+        // `PluginInfo` stopped serializing would vanish from both sides.
+        assert_eq!(
+            (&doc[0]["presenters"], &doc[0]["sources"]),
+            (
+                &serde_json::json!(["auth.netrc", "auth.template"]),
+                &serde_json::json!(["auth.env"])
+            ),
+            "each credential presenter and source, by full name"
+        );
+        assert_eq!(
+            (&doc[2]["presenters"], &doc[2]["sources"]),
+            (&serde_json::json!([]), &serde_json::json!([])),
+            "a plugin with none has empty lists"
+        );
     }
 
     #[test]
     fn record_keys_subset_of_fields() -> anyhow::Result<()> {
-        output::check_keys(&PluginRow::from(&go()))
+        output::check_keys(&PluginRow::from(&aws()))
     }
 }

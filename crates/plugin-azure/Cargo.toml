@@ -1,0 +1,31 @@
+[package]
+name = "plugin-azure"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The cache backend seam (`hplugin::cache_backend`) and the material it reads.
+hplugin = { package = "plugin", path = "../plugin" }
+# `heph.azure.workload`'s signature and value.
+hcore = { package = "core", path = "../core" }
+# The object-store backend kit, and object_store's Azure store, which this
+# plugin turns on itself (the kit names no store).
+cache-objstore = { path = "../cache-objstore" }
+object_store = { version = "0.14.2", default-features = false, features = ["azure"] }
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+url = "2.5.8"
+
+[dev-dependencies]
+# `declare::testing`: a BUILD function called as the host calls it.
+hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
+serde_json = "1"
+# The seam, driven in-process: the guest wrapper a cdylib exports and the host
+# wrapper that loads it.
+plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
+hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby" }
+tempfile = "3.27"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }

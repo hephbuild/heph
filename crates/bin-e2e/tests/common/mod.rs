@@ -82,6 +82,20 @@ impl Dist {
     pub fn test_plugin(&self, name: &str) -> PathBuf {
         self.root.join(format!("test-{name}-plugin.{DYLIB_EXT}"))
     }
+
+    /// Configure a shipped plugin by manifest, the way a workspace does: write
+    /// `heph-<name>-plugin.json` (checksummed) into `dir` and return the
+    /// `plugins:` entry naming it, to append to [`BASE_CONFIG`]. E.g.
+    /// `plugin_entry(ws.root(), "aws")` for an `s3://` cache, whose backend
+    /// lives in the `aws` cdylib.
+    pub fn plugin_entry(&self, dir: &Path, name: &str) -> Result<String> {
+        let dylib = self.plugin(name);
+        anyhow::ensure!(dylib.is_file(), "missing {}", dylib.display());
+        let manifest = dir.join(format!("heph-{name}-plugin.json"));
+        let sum = sha256_file(&dylib)?;
+        write_manifest(&manifest, name, &dylib, Some(&sum))?;
+        Ok(format!("  - path: {}\n", manifest.display()))
+    }
 }
 
 /// A throwaway workspace: a temp tree with a `.hephconfig`, plus a temp `HOME`

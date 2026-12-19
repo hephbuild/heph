@@ -256,17 +256,6 @@ fn s(v: impl Into<String>) -> Value {
     Value::String(v.into())
 }
 
-/// A named argument that must be present and a string.
-fn req_str(args: &FnArgs, name: &str, func: &str) -> anyhow::Result<String> {
-    match args.named.get(name) {
-        Some(Value::String(v)) if !v.is_empty() => Ok(v.clone()),
-        Some(Value::String(_)) | None | Some(Value::Null()) => {
-            anyhow::bail!("heph.auth.{func}: `{name}` is required and must be a non-empty string")
-        }
-        Some(other) => anyhow::bail!("heph.auth.{func}: `{name}` must be a string, got {other:?}"),
-    }
-}
-
 fn opt_str(args: &FnArgs, name: &str) -> Option<String> {
     match args.named.get(name) {
         Some(Value::String(v)) if !v.is_empty() => Some(v.clone()),
@@ -788,36 +777,6 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
             },
         ),
         // ---- presentation presets ----
-        // `azure_workload` moves to plugin-azure in cred/5 (G7).
-        present_def(
-            "azure_workload",
-            vec![],
-            vec![
-                Param::required("client_id", ParamType::String),
-                Param::required("tenant_id", ParamType::String),
-            ],
-            "Present an OIDC token as an Azure **federated credential**: a `0600` \
-             token file plus `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID` and \
-             `AZURE_TENANT_ID`. Azure has no generic token-process credential, so this \
-             is the only file-shaped door — the SDKs re-read the file on a timer but \
-             never re-mint, which is why a build outliving the token needs heph to \
-             rotate it.",
-            |args| {
-                let client_id = req_str(args, "client_id", "azure_workload")?;
-                let tenant_id = req_str(args, "tenant_id", "azure_workload")?;
-                Ok(map(vec![
-                    ("files", map(vec![("token", s("${id_token}"))])),
-                    (
-                        "env",
-                        map(vec![
-                            ("AZURE_FEDERATED_TOKEN_FILE", s("${file:token}")),
-                            ("AZURE_CLIENT_ID", s(client_id)),
-                            ("AZURE_TENANT_ID", s(tenant_id)),
-                        ]),
-                    ),
-                ]))
-            },
-        ),
         present_def(
             "netrc",
             vec![Param::required("machines", strs())],
@@ -1437,14 +1396,7 @@ mod tests {
 
     #[test]
     fn every_presentation_preset_parses_as_a_presentation() {
-        let cases: Vec<Case> = vec![
-            (
-                "azure_workload",
-                vec![],
-                vec![("client_id", s("c")), ("tenant_id", s("t"))],
-            ),
-            ("netrc", vec![list(&["artifacts.corp"])], vec![]),
-        ];
+        let cases: Vec<Case> = vec![("netrc", vec![list(&["artifacts.corp"])], vec![])];
         for (name, positional, named) in cases {
             let v = call(name, positional, &named).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             Presentation::parse(&v).unwrap_or_else(|e| panic!("{name} does not parse: {e:#}"));

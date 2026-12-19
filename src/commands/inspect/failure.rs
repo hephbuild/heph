@@ -399,7 +399,9 @@ async fn execute_async(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     let addr = parse_addr_arg(&args.addr)?;
-    let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
+    // Reads local failure slots only: a missing cache backend is no reason to
+    // fail (D23).
+    let (engine, _shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     // The slot first: a recorded failure prints without resolving anything,
     // a stale slot of a since-deleted target included.
     let view = inspect_view(&engine, &addr)?;

@@ -8,7 +8,7 @@ use futures::StreamExt;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
-use crate::commands::progress_app::run_engine_command_out;
+use crate::commands::progress_app::run_lenient_engine_command_out;
 use crate::commands::utils::{require_target, resolve_addr};
 use crate::htaddr::Addr;
 use crate::htmatcher::Matcher;
@@ -63,7 +63,7 @@ async fn execute_async(
         None => Matcher::PackagePrefix(PkgBuf::from("")),
     };
     let json = args.out.clone();
-    run_engine_command_out(
+    run_lenient_engine_command_out(
         format!("Revdeps {}", addr.format()),
         sink,
         session,

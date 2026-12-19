@@ -26,8 +26,9 @@ pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
 /// The plugins whose presenters and BUILD functions a [`Workspace`] configures
 /// beside auth's (D7, D3): a workspace presenting through aws, gcp, gh,
 /// kubernetes or docker, or calling `heph.aws.*`, `heph.gcp.*`, `heph.gh.*`,
-/// `heph.k8s.*` or `heph.oci.docker`, names these plugin entries, so the
-/// harness does too. `oci` here is its presenter and its function only:
+/// `heph.k8s.*`, `heph.oci.docker` or `heph.azure.workload`, names these
+/// plugin entries, so the harness does too. `oci` here is its presenter and
+/// its function only, `azure` its function only (it has no presenter):
 /// `heph.auth.oidc("gh.actions")` and `when = "ci:gh.actions"` are
 /// the identity-token provider and CI detector `gh` declares as a plugin, not
 /// through its presenter (G8).
@@ -37,7 +38,13 @@ pub type PresenterPlugin = (
     fn(&str) -> Vec<PluginFnDef>,
     fn() -> PluginCredentialDecl,
 );
-pub const PRESENTER_PLUGINS: [PresenterPlugin; 5] = [
+
+/// The presenters of a plugin that has none (`azure`).
+fn no_presenters() -> Vec<Arc<dyn CredentialPresenter>> {
+    Vec::new()
+}
+
+pub const PRESENTER_PLUGINS: [PresenterPlugin; 6] = [
     (
         hplugin_aws::PLUGIN,
         hplugin_aws::presenters,
@@ -66,6 +73,12 @@ pub const PRESENTER_PLUGINS: [PresenterPlugin; 5] = [
         "oci",
         hplugin_oci::pluginoci::credential::presenters,
         hplugin_oci::pluginoci::credential::functions,
+        PluginCredentialDecl::default,
+    ),
+    (
+        hplugin_azure::PLUGIN,
+        no_presenters,
+        hplugin_azure::functions::functions,
         PluginCredentialDecl::default,
     ),
 ];

@@ -513,7 +513,117 @@ Such a token does not renew.
 
 ## Remote cache
 
-<!-- TODO(cred/5): the `gs://` backend, its environment and credentials. -->
+The plugin serves `gs://` caches on Google Cloud Storage:
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: gs://acme-heph-cache/main     # bucket, then the prefix the cache writes under
+```
+
+**No `endpoint` or `region`.** The backend takes no cache option, and refuses
+either rather than ignoring it.
+
+**`https://storage.googleapis.com/…` stays a plain HTTP cache.** The plugin
+claims no `https://` host (`heph tool plugins` lists none under its backend,
+and `--json` has an empty `cache_backends[].https_hosts`): a public bucket
+read over plain HTTP, unsigned,
+worked before the backend moved into the plugin and still does. A bucket that
+needs signing is written `gs://`. Over `https://`, with or without the plugin,
+nothing refuses it up front: its requests go out unsigned, the bucket answers
+403 at the first lookup, and the cache is turned off for the run with an
+`authentication failed` warning that says the cache has no `credential:` and
+points at the plugin's scheme.
+<!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::the_gcs_host_behind_https_stays_an_http_cache -->
+
+### Who signs: the environment
+
+With no `credential:` on the cache, the backend reads its settings and its
+identity from heph's environment, the most specific namespace that sets
+anything taking the store alone:
+
+1. `HEPH_CACHE_SHARED_*`: this cache only (the cache's key upper-cased, with
+   anything a shell cannot spell as `_`);
+2. `HEPH_GCS_*`: every `gs://` cache;
+3. the ambient `GOOGLE_*` and `SERVICE_ACCOUNT`, then Application Default
+   Credentials: `GOOGLE_APPLICATION_CREDENTIALS`, else gcloud's
+   `~/.config/gcloud/application_default_credentials.json`, else the
+   metadata server on Google Cloud.
+
+The suffix is the setting's name with or without its `GOOGLE_` half:
+`HEPH_GCS_SERVICE_ACCOUNT` (a key file's path), `HEPH_GCS_SERVICE_ACCOUNT_KEY`
+(the key's JSON itself), `HEPH_GCS_BEARER_TOKEN`. A name under `HEPH_GCS_`
+that is no setting is refused, not ignored.
+
+On a laptop, the simplest is the developer's Application Default Credentials
+login, which is not `gcloud auth login` (that one is what
+`heph.gcp.access_token` reads):
+
+```sh
+gcloud auth application-default login
+```
+
+A refused login turns the cache off for the run with the remedy `gcloud auth
+application-default login`. In CI, a service account key kept as a secret
+works with no credential (`HEPH_GCS_SERVICE_ACCOUNT_KEY: ${{
+secrets.GCS_CACHE_KEY }}`).
+
+**Workload identity federation needs a credential.** The backend does not
+exchange an `external_account` file, which is what
+`google-github-actions/auth` writes and points
+`GOOGLE_APPLICATION_CREDENTIALS` at: it refuses one at the cache's first use
+(see [Troubleshooting](#troubleshooting)). Name a credential on the cache
+instead.
+
+### Who signs: a credential
+
+With `credential:`, the cache signs with that credential's `bearer` token
+(`token`, an OAuth access token for Cloud Storage) and reads no identity from
+the environment. The token is asked of heph on each request, so one heph
+renewed is the one the next request carries.
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: gs://acme-heph-cache/main
+    credential: //auth:cache
+```
+
+`heph.gcp.access_token` yields exactly that. On GitHub Actions, the same
+gcloud runs as the federated identity when `//auth:gcp` (the
+[first recipe](#one-credential-gcloud-auth-login-on-a-laptop-workload-identity-on-github-actions))
+is presented to it, since `heph.gcp.workload_identity` sets
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`:
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [
+        # GitHub Actions: gcloud runs as //auth:gcp's federated identity.
+        heph.gcp.access_token(tools = "//tools:gcloud", credentials = ["//auth:gcp"],
+                              when = "env:GITHUB_ACTIONS"),
+        # Laptop: the developer's own `gcloud auth login`.
+        heph.gcp.access_token(tools = "//tools:gcloud"),
+    ],
+    present = heph.gcp.token_env(),
+)
+```
+
+`present` is there for a target that names the credential; the cache reads
+the material, not the presentation. The identity needs
+`roles/storage.objectUser` on the bucket (`roles/storage.objectViewer` for a
+cache with `write: false`). `//tools:gcloud` is built locally, never read from
+the cache this credential unlocks.
+
+The CI source names a credential of its own, so when its token lapses it
+cannot be re-run under a target's lock: the cache sits out that one
+operation, and the next target that misses locally fetches it again (see
+[Remote caches](../CREDENTIALS.md#remote-caches)). The laptop source is
+re-run in place.
 
 ## Troubleshooting
 
@@ -564,3 +674,29 @@ Such a token does not renew.
   `CLOUDSDK_CONFIG` at a writable directory in the run. The token file and
   the credential override take precedence over whatever account that
   directory holds.
+- A `gs://` cache without the plugin: `` remote cache `shared` uses the
+  scheme `gs://`, which no configured plugin provides: add the plugin that
+  provides `gs://` to `plugins:` in `.hephconfig` … ``. Add the `plugins:`
+  entry from [Setup](#setup).
+  <!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
+- The cache is off from its first use with:
+
+  ```
+  /home/runner/work/_temp/gha-creds-….json holds an external_account credential, which a gs:// cache does not support, so the cache is off from its first use: name a credential on the cache instead (`credential:` under the cache in .hephconfig), an `auth.credential` target whose source yields a `bearer` access token, the only kind a gs:// cache accepts, e.g. `heph.gcp.access_token(tools = "//tools:gcloud")` or `heph.auth.exec(["gcloud", "auth", "print-access-token"], kind = "bearer")` (see docs/plugins/gcp.md)
+  ```
+  <!-- tested: crates/plugin-gcp/src/backend/tests.rs::an_external_account_adc_is_refused_pointing_at_a_cache_credential -->
+
+  `GOOGLE_APPLICATION_CREDENTIALS` names a workload identity file. Give the
+  cache a credential, as in [Who signs: a credential](#who-signs-a-credential).
+  An `oidc` source alone yields an identity token, not the access token the
+  cache needs: `heph.gcp.access_token` with the federated identity presented
+  to it, as there, is the way.
+- `` `endpoint` is not a setting of the backend that serves gs://…: it takes none `` (or `` `region` ``):
+  drop the option.
+  <!-- tested: crates/plugin-gcp/src/backend/tests.rs::endpoint_or_region_on_gs_is_rejected -->
+- `` unknown remote cache setting `HEPH_GCS_…`: `HEPH_GCS_` is heph's own namespace, and `…` is not a setting this store understands ``:
+  a misspelt variable.
+  <!-- tested: crates/plugin-gcp/src/backend/tests.rs::an_unknown_scoped_setting_is_rejected_by_name -->
+- A cache turned off for the run with the remedy `gcloud auth
+  application-default login`: the Application Default Credentials login
+  expired (Google answers `invalid_grant`). Run it again.

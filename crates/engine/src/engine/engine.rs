@@ -118,9 +118,19 @@ pub struct PluginParts {
     pub credential_decl: hplugin::credential::PluginCredentialDecl,
     /// Credential source kinds, each reachable as `<plugin>.<local>`.
     pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
+    /// Remote cache backends, each serving the URI schemes it declares.
+    pub cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
 }
 
 impl PluginParts {
+    pub fn with_cache_backends(
+        mut self,
+        cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    ) -> Self {
+        self.cache_backends.extend(cache_backends);
+        self
+    }
+
     pub fn with_sources(
         mut self,
         sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
@@ -181,6 +191,36 @@ pub struct PluginInfo {
     pub functions: Vec<String>,
     pub runners: Vec<String>,
     pub hooks: usize,
+    /// The remote cache backends it serves, sorted by name.
+    pub cache_backends: Vec<CacheBackendInfo>,
+    /// The full name of each credential presenter it contributed.
+    pub presenters: Vec<String>,
+    /// The full name of each credential source it contributed.
+    pub sources: Vec<String>,
+}
+
+/// One remote cache backend in [`PluginInfo::cache_backends`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CacheBackendInfo {
+    /// `<plugin>` or `<plugin>.<local>`.
+    pub name: String,
+    /// The URI schemes it serves, without `://`, as it declared them.
+    pub schemes: Vec<String>,
+    /// The `https://` hosts it claims, as it declared them: a cache on one
+    /// is refused, naming the URI on [`schemes`](Self::schemes).
+    pub https_hosts: Vec<HttpsHostInfo>,
+}
+
+/// One `https://` host suffix in [`CacheBackendInfo::https_hosts`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HttpsHostInfo {
+    /// The host suffix, lower case, matched on a label boundary.
+    pub suffix: String,
+    /// The patterns of the hosts under [`suffix`](Self::suffix) it claims,
+    /// over the whole host: `*` is a run within one label, `**` any run,
+    /// `{name}` a non-empty one. A host
+    /// under the suffix that none matches is not claimed.
+    pub hosts: Vec<String>,
 }
 
 /// The name every provider/driver is reachable under: `<plugin>` when the
@@ -428,8 +468,10 @@ pub struct Engine {
         hcore::hmemoizer::Memoizer<String, Result<String, Arc<anyhow::Error>>>,
 
     /// Ordered set of remote (shared) caches fronting the local cache. Empty
-    /// (a cheap no-op on every path) unless `caches:` is configured.
-    pub(crate) remote_caches: Arc<crate::engine::RemoteCacheSet>,
+    /// (a cheap no-op on every path) unless `caches:` is configured. Built
+    /// after the plugins register, since a cache's backend may be a plugin's
+    /// ([`Self::finish_remote_caches`]).
+    pub(crate) remote_caches: crate::engine::cache_backend_registry::RemoteCacheSlot,
 
     /// Builds a provider asked for through its executor, in flight: while
     /// one runs, no target waits on a cache credential's closure walk (D36).
@@ -1022,14 +1064,13 @@ impl Engine {
             credential_lock_dir,
         ));
 
-        // Remote caches: backends are constructed synchronously here (no
-        // network); latency ordering is measured lazily on first use.
-        let remote_caches = crate::engine::RemoteCacheSet::build(
-            &cfg.remote_caches,
+        // Remote caches: built once the plugins have registered, since a
+        // cache's backend may be a plugin's (`finish_remote_caches`).
+        let remote_caches = crate::engine::cache_backend_registry::RemoteCacheSlot::pending(
+            cfg.remote_caches.clone(),
             home.to_path_buf(),
             cfg.remote_cache_allow_http(),
-        )
-        .context("configure remote caches")?;
+        );
 
         // Shared cross-run filesystem-walk cache, handed to tree-walking plugins
         // via `PluginInit`. Its own sqlite db so it can be pruned independently.
@@ -1277,6 +1318,27 @@ impl Engine {
         Arc::clone(&self.functions)
     }
 
+    /// Build the remote caches over the backends the registered plugins
+    /// provide. Called once every plugin has registered, by the command that
+    /// built the engine: `missing` is what a cache whose scheme no plugin
+    /// provides does ([`MissingCacheBackend`](crate::engine::MissingCacheBackend),
+    /// D23). Idempotent; a set already built (by this call or by a first use)
+    /// is kept. A plugin with a cache backend registered after this is refused.
+    pub fn finish_remote_caches(
+        &self,
+        missing: crate::engine::MissingBackend,
+    ) -> anyhow::Result<()> {
+        self.remote_caches.finish(missing).map(|_| ())
+    }
+
+    /// Each configured remote cache's backend kind (`http`, `file`, or the
+    /// `kind_label` its plugin backend declares), for telemetry. Call it
+    /// once every plugin has registered: before, a plugin's scheme reads
+    /// `other`.
+    pub fn remote_cache_kinds(&self) -> Vec<String> {
+        self.remote_caches.kind_labels()
+    }
+
     /// Seal the function registry: from here on every plugin's slot resolves
     /// it, and registering another plugin is an error. Idempotent and cheap —
     /// called at the top of every provider dispatch, by which point
@@ -1504,7 +1566,21 @@ impl Engine {
             presenters,
             credential_decl,
             sources,
+            cache_backends,
         } = parts;
+        if !cache_backends.is_empty() && self.remote_caches.is_finished() {
+            anyhow::bail!(
+                "{source} registered a cache backend after the engine built its remote caches; \
+                 every plugin must be registered before the first remote cache use"
+            );
+        }
+        let cache_backends = self
+            .remote_caches
+            .cache_backends
+            .prepare(name, cache_backends, |local| {
+                resolve_component_name(name, local, "cache backend")
+            })
+            .with_context(|| format!("registering the cache backends of {source}"))?;
         let presenters = self
             .presenters
             .prepare(name, presenters, credential_decl, |local| {
@@ -1612,10 +1688,31 @@ impl Engine {
                 .collect(),
             runners: runners.iter().map(|r| r.name().to_string()).collect(),
             hooks: hooks.len(),
+            cache_backends: cache_backends
+                .iter()
+                .map(|b| CacheBackendInfo {
+                    name: b.component.clone(),
+                    schemes: b.decl.schemes.clone(),
+                    https_hosts: b
+                        .decl
+                        .https_hosts
+                        .iter()
+                        .map(|h| HttpsHostInfo {
+                            suffix: h.suffix.clone(),
+                            hosts: h.rewrites.iter().map(|r| r.host.clone()).collect(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            presenters: presenters.components().map(str::to_owned).collect(),
+            sources: credential_sources.iter().map(|(c, _)| c.clone()).collect(),
         };
         info.drivers.sort();
         info.functions.sort();
         info.runners.sort();
+        info.cache_backends.sort_by(|a, b| a.name.cmp(&b.name));
+        info.presenters.sort();
+        info.sources.sort();
 
         // All or nothing, and refused before any other part lands. `get_mut`
         // fails only once the registry has been handed out, which sealing does.
@@ -1649,6 +1746,8 @@ impl Engine {
         }
         self.hooks.extend(hooks);
         self.presenters.insert(presenters);
+        self.remote_caches.kinds = self.presenters.kinds().to_vec();
+        self.remote_caches.cache_backends.insert(cache_backends);
         self.credential_sources.extend(credential_sources);
         self.plugins.insert(name.to_string(), info);
         Ok(())
@@ -2450,6 +2549,59 @@ mod tests {
             assert_eq!(info.provider.as_deref(), Some("bundle"));
             assert_eq!(info.drivers, vec!["bundle", "bundle.from_opts"]);
             assert_eq!(info.functions, vec!["heph.bundle.from_opts"]);
+        }
+
+        /// `heph tool plugins` lists each cache backend under its full name
+        /// with the schemes it declared, and each presenter and source.
+        #[tokio::test]
+        async fn plugin_info_lists_backends_presenters_and_sources() {
+            use crate::engine::cache_backend_registry::tests::DeclOnly;
+            let (_root, mut e) = engine();
+            e.register_plugin("objs", |_| {
+                Ok(PluginParts::default().with_cache_backends(vec![
+                    Arc::new(DeclOnly {
+                        name: "",
+                        schemes: vec!["objs".to_owned(), "objs2".to_owned()],
+                        accepts: Vec::new(),
+                    }),
+                    Arc::new(DeclOnly {
+                        name: "alt",
+                        schemes: vec!["objalt".to_owned()],
+                        accepts: Vec::new(),
+                    }),
+                ]))
+            })
+            .expect("register");
+            let plugins = e.plugins();
+            let objs = plugins
+                .iter()
+                .find(|p| p.name == "objs")
+                .expect("objs is listed");
+            let backends: Vec<(&str, &[String])> = objs
+                .cache_backends
+                .iter()
+                .map(|b| (b.name.as_str(), b.schemes.as_slice()))
+                .collect();
+            assert_eq!(
+                backends,
+                vec![
+                    ("objs", &["objs".to_owned(), "objs2".to_owned()][..]),
+                    ("objs.alt", &["objalt".to_owned()][..]),
+                ]
+            );
+            let auth = plugins
+                .iter()
+                .find(|p| p.name == "auth")
+                .expect("auth is listed");
+            assert!(auth.cache_backends.is_empty());
+            assert!(
+                auth.presenters.iter().all(|p| p.starts_with("auth."))
+                    && auth.presenters.contains(&"auth.template".to_owned()),
+                "{:?}",
+                auth.presenters
+            );
+            assert!(!auth.sources.is_empty(), "the builtin sources are listed");
+            assert!(auth.sources.is_sorted() && auth.presenters.is_sorted());
         }
 
         /// A builtin applied twice is refused, before the seal.

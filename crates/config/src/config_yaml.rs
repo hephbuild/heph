@@ -137,7 +137,7 @@ pub struct ConfigYaml {
     /// Resource pools, one entry per pool: `{unit: <count|cpu|bytes>, value:
     /// <amount>}`, or the amount alone for `cpu` (CPUs, or `50%` of the
     /// parallelism), `memory` (a size, or a percentage of the memory this
-    /// process may use) and a `count` pool (`docker: 2`). A pool with no value
+    /// process may use) and a `count` pool (`licenses: 2`). A pool with no value
     /// is unbounded; `0` declares a pool whose capacity each run sets
     /// (`--resource gpu=<n>` or `HEPH_RESOURCE_GPU=<n>`). A profile overrides
     /// per pool; a pool's unit cannot change across profiles.
@@ -363,28 +363,33 @@ impl PoolValue {
 
 /// One resolved named remote cache: `caches: { name: { uri, read, write } }`.
 ///
-/// `uri` selects the backend by scheme — `s3://bucket/prefix`,
-/// `gs://bucket/prefix` (credentials come from the environment, e.g.
-/// `AWS_ACCESS_KEY_ID` / `GOOGLE_SERVICE_ACCOUNT`), plus `memory://` and
-/// `file://` for tests/local use. `read`/`write` gate whether the cache is
-/// consulted on lookups and pushed to on writes; both default to `true`.
+/// `uri` selects the backend by scheme. The core serves `http(s)://`, plus
+/// `memory://` and `file://` for tests/local use; every other scheme is served
+/// by the plugin backend that declares it, which must be listed under
+/// `plugins:` (`heph tool plugins` lists the schemes each configured plugin
+/// serves). Parsing never checks that: a scheme no plugin declares fails when
+/// the engine starts. `read`/`write` gate whether the cache is consulted on
+/// lookups and pushed to on writes; both default to `true`.
 ///
-/// When the ambient cloud environment belongs to something other than the cache
-/// — an `s3://` cache in Cloudflare R2 on a machine whose `AWS_ACCESS_KEY_ID` is
-/// a real AWS key the build itself needs — the credentials can come from heph's
-/// own namespaces instead: `HEPH_S3_*` / `HEPH_GCS_*` / `HEPH_AZURE_*` /
-/// `HEPH_HTTP_*` for every cache of that kind, or `HEPH_CACHE_<NAME>_*` for this
-/// one cache alone, where `<NAME>` is its key here uppercased with everything a
-/// shell cannot spell flattened to `_`. Two caches of the same kind in two
-/// different accounts is what the second form is for.
+/// A plugin backend reads its credentials from the environment, in the
+/// plugin, not here. When the ambient environment belongs to something other
+/// than the cache — a real cloud key the build itself needs, while the cache
+/// lives elsewhere — the credentials can come from heph's own namespaces
+/// instead: the backend kind's (the plugin declares it; `HEPH_HTTP_*` for
+/// `http(s)://`) for every cache of that kind, or `HEPH_CACHE_<NAME>_*` for
+/// this one cache alone, where `<NAME>` is its key here uppercased with
+/// everything a shell cannot spell flattened to `_`. Two caches of the same
+/// kind in two different accounts is what the second form is for.
 ///
 /// The most specific namespace that says anything configures the store, alone:
-/// the sources never merge, so a leftover `AWS_SESSION_TOKEN` cannot ride along
+/// the sources never merge, so a leftover session token cannot ride along
 /// with a static key pair. `endpoint`/`region` below still win over all of them.
 ///
-/// `endpoint`/`region` point an `s3://` cache at an S3-compatible service that
-/// is not AWS — the URI still names the bucket and prefix, the endpoint names
-/// the host to talk to.
+/// `endpoint`/`region` reach the cache's backend plugin as the options of the
+/// same names, read as that plugin documents (e.g. a store-compatible service
+/// on another host: the URI still names the bucket and prefix, the endpoint
+/// names the host to talk to). A backend that takes no such option refuses
+/// the cache; core's own schemes take neither.
 ///
 /// Produced from one or more layered [`RemoteCacheConfigPatch`]es — see
 /// [`ConfigYaml::resolved_caches`].
@@ -396,13 +401,12 @@ pub struct RemoteCacheConfig {
     /// Max in-flight requests to this cache (object_store `LimitStore`). Caps how
     /// many connections a wide build fan-out opens at once. Defaults to 10.
     pub concurrency: usize,
-    /// Base URL of an S3-compatible service to talk to instead of AWS, e.g.
-    /// `https://<account>.r2.cloudflarestorage.com` or `http://localhost:9000`.
-    /// `s3://` caches only; unset means AWS.
+    /// The backend's `endpoint` option: the base URL of the service to talk
+    /// to, e.g. `http://localhost:9000`. Passed to the cache's backend plugin;
+    /// see its docs (`heph tool plugins`).
     pub endpoint: Option<String>,
-    /// Region to sign S3 requests for. `s3://` caches only; unset leaves the
-    /// choice to the environment (`AWS_REGION`), which in turn defaults to
-    /// `us-east-1`.
+    /// The backend's `region` option: the region to sign requests for.
+    /// Passed to the cache's backend plugin; see its docs.
     pub region: Option<String>,
     /// The address of a credential (`//auth:cache`) whose material signs this
     /// cache's requests. Fetched at the cache's first remote lookup, not at
@@ -423,8 +427,9 @@ pub struct RemoteCacheConfig {
     transform = crate::schema::empty_is_null
 )]
 pub struct RemoteCacheConfigPatch {
-    /// The backend, by scheme: `s3://bucket/prefix`, `gs://bucket/prefix`,
-    /// `memory://` or `file://`. Required once the profiles are merged.
+    /// The backend, by scheme: `http(s)://`, `memory://`, `file://`, or a
+    /// scheme a configured plugin serves (e.g. `<scheme>://bucket/prefix`).
+    /// Required once the profiles are merged.
     #[serde(default)]
     pub uri: Option<String>,
     /// Consult this cache on lookups. Default `true`.
@@ -436,19 +441,21 @@ pub struct RemoteCacheConfigPatch {
     /// Max in-flight requests to this cache. Default 256.
     #[serde(default)]
     pub concurrency: Option<usize>,
-    /// Base URL of an S3-compatible service to talk to instead of AWS, e.g.
-    /// `https://<account>.r2.cloudflarestorage.com`. `s3://` caches only.
+    /// Passed to the cache's backend plugin as its `endpoint` option, e.g. the
+    /// base URL of a compatible service on another host. See the plugin's
+    /// docs (`heph tool plugins`); core's own schemes take none.
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Region to sign S3 requests for. `s3://` caches only; unset leaves it to
-    /// `AWS_REGION`, then `us-east-1`.
+    /// Passed to the cache's backend plugin as its `region` option, e.g. the
+    /// region to sign requests for. See the plugin's docs; core's own schemes
+    /// take none.
     #[serde(default)]
     pub region: Option<String>,
     /// A credential target, e.g. `//auth:cache`, whose material signs this
-    /// cache's requests: `aws` material for `s3://`, a bearer token for
-    /// `gs://` and `az://`, a bearer token or a username and password for
-    /// `http(s)://`. Fetched at the cache's first remote lookup; if it cannot
-    /// be acquired the cache is skipped for the run.
+    /// cache's requests: a material kind the cache's backend accepts (a
+    /// plugin backend declares its own), a bearer token or a username and
+    /// password for `http(s)://`. Fetched at the cache's first remote lookup;
+    /// if it cannot be acquired the cache is skipped for the run.
     #[serde(default)]
     pub credential: Option<String>,
 }

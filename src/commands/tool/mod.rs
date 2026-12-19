@@ -7,7 +7,7 @@ pub mod completions;
 mod config_schema;
 mod coreutils;
 pub mod gc;
-mod plugins;
+pub mod plugins;
 mod resolve_plugins;
 pub(crate) mod scratch;
 mod telemetry;

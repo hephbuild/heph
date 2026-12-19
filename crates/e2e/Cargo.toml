@@ -16,6 +16,8 @@ hplugin-oci = { package = "plugin-oci", path = "../plugin-oci" }
 # The vendor presenters (D7), configured by `common::Workspace`.
 hplugin-aws = { package = "plugin-aws", path = "../plugin-aws" }
 hplugin-gcp = { package = "plugin-gcp", path = "../plugin-gcp" }
+# The `az://` backend, for the per-scheme object-path golden test.
+hplugin-azure = { package = "plugin-azure", path = "../plugin-azure" }
 hplugin-k8s = { package = "plugin-k8s", path = "../plugin-k8s" }
 # `heph.gh.release_asset` + `gh.asset_url`, behind the function ABI.
 hplugin-gh = { package = "plugin-gh", path = "../plugin-gh" }
