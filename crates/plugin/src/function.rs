@@ -9,7 +9,7 @@
 use crate::provider::Approval;
 use async_trait::async_trait;
 use hcore::htvalue::Value;
-use hcore::htvalue::signature::{FnSignature, Param};
+use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
@@ -398,12 +398,20 @@ pub const STATIC_NAMESPACES: &[&str] = &["core", "types"];
 #[derive(Default)]
 pub struct FunctionRegistry {
     map: BTreeMap<String, BTreeMap<String, RegisteredFn>>,
+    /// The named types ([`ParamType::Named`]) the host has defined, by name.
+    types: BTreeMap<String, ParamType>,
+    /// The signatures as declared, of the functions whose signature names a
+    /// type, by `(plugin, function)`: what [`define_type`](Self::define_type)
+    /// resolves again. Every other signature is held as declared.
+    declared: BTreeMap<(String, String), FnSignature>,
 }
 
 impl FunctionRegistry {
     /// Insert all of `plugin`'s functions under its name. All or nothing: a
     /// function name used twice within `defs`, or a plugin that already has
-    /// functions here, is refused and inserts nothing.
+    /// functions here, is refused and inserts nothing. A signature naming a
+    /// type is held resolved against the types defined so far
+    /// ([`define_type`](Self::define_type)).
     pub fn insert(&mut self, plugin: &str, defs: Vec<PluginFnDef>) -> anyhow::Result<()> {
         if defs.is_empty() {
             return Ok(());
@@ -412,6 +420,7 @@ impl FunctionRegistry {
             anyhow::bail!("plugin {plugin:?} registered its functions twice");
         }
         let mut fns = BTreeMap::new();
+        let mut declared = Vec::new();
         for def in defs {
             if fns.contains_key(&def.name) {
                 anyhow::bail!(
@@ -420,17 +429,54 @@ impl FunctionRegistry {
                     def.name
                 );
             }
+            let mut signature = def.signature;
+            if signature.has_named() {
+                declared.push(((plugin.to_string(), def.name.clone()), signature.clone()));
+                self.resolve_signature(&mut signature);
+            }
             fns.insert(
                 def.name,
                 RegisteredFn {
-                    signature: Arc::new(def.signature),
+                    signature: Arc::new(signature),
                     doc: def.doc,
                     func: def.func,
                 },
             );
         }
         self.map.insert(plugin.to_string(), fns);
+        self.declared.extend(declared);
         Ok(())
+    }
+
+    /// Define the named type `name` ([`ParamType::Named`]) as `ty`, and
+    /// resolve every registered signature that names a type again; a
+    /// function inserted later is resolved as it is inserted. Only the host
+    /// defines types (from what the registered plugins declare), while
+    /// plugins register, before the registry is sealed.
+    pub fn define_type(&mut self, name: &str, ty: ParamType) {
+        if self.types.get(name) == Some(&ty) {
+            return;
+        }
+        self.types.insert(name.to_string(), ty);
+        let types = &self.types;
+        for ((plugin, func), declared) in &self.declared {
+            if let Some(rf) = self.map.get_mut(plugin).and_then(|m| m.get_mut(func)) {
+                let mut signature = declared.clone();
+                signature.resolve_named(&|n| types.get(n).cloned());
+                rf.signature = Arc::new(signature);
+            }
+        }
+    }
+
+    /// Resolve every named type in `ty` against the defined types, a type
+    /// not defined to its fallback ([`ParamType::resolve_named`]): for a type
+    /// read beside the functions, such as a driver's schema.
+    pub fn resolve_type(&self, ty: &mut ParamType) {
+        ty.resolve_named(&|n| self.types.get(n).cloned());
+    }
+
+    fn resolve_signature(&self, signature: &mut FnSignature) {
+        signature.resolve_named(&|n| self.types.get(n).cloned());
     }
 
     /// Look up a single function by plugin + function name.
@@ -631,6 +677,51 @@ mod tests {
             doc: String::new(),
             func: Arc::new(Const(value)),
         }
+    }
+
+    /// A signature naming a type is held resolved: against the types defined
+    /// when it is inserted, and again each time a type is redefined, from
+    /// the signature as declared. A type nobody defines reads as its
+    /// fallback; a signature naming none is left as it is.
+    #[test]
+    fn a_named_type_in_a_signature_is_resolved_whenever_it_is_defined() {
+        let fallback = ParamType::String;
+        let named_def = |name: &str| PluginFnDef {
+            signature: FnSignature {
+                positional: vec![Param::required(
+                    "p",
+                    ParamType::named("t", fallback.clone()),
+                )],
+                named: vec![],
+                variadic: None,
+                returns: ParamType::named("undefined", ParamType::Int),
+            },
+            ..def(name, "v")
+        };
+        let ty = |r: &FunctionRegistry, plugin: &str| {
+            let sig = &r.get(plugin, "f").expect("registered").signature;
+            assert!(!sig.has_named(), "a held signature names no type");
+            assert_eq!(sig.returns, ParamType::Int);
+            sig.positional[0].ty.clone()
+        };
+        let mut r = FunctionRegistry::default();
+        r.insert("before", vec![named_def("f")]).expect("insert");
+        assert_eq!(ty(&r, "before"), fallback);
+
+        let one = ParamType::one_of(["a", "b"]);
+        r.define_type("t", one.clone());
+        assert_eq!(ty(&r, "before"), one);
+        r.insert("after", vec![named_def("f")]).expect("insert");
+        assert_eq!(ty(&r, "after"), one);
+
+        let two = ParamType::literal("c");
+        r.define_type("t", two.clone());
+        assert_eq!(ty(&r, "before"), two);
+        assert_eq!(ty(&r, "after"), two);
+
+        let mut field = ParamType::list(ParamType::named("t", fallback.clone()));
+        r.resolve_type(&mut field);
+        assert_eq!(field, ParamType::list(two));
     }
 
     /// What a plugin function must do with another plugin function's

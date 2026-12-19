@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 pub mod archive;
 mod auth;
+pub mod credential;
 pub mod docker_build;
 mod docker_cli;
 pub mod exec_runner;

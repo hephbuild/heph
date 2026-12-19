@@ -34,8 +34,7 @@ use hplugin::htspec::FromSpecValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::present::Dialect;
-use super::source::{InlineKind, OIDC_PROVIDERS};
+use super::source::{InlineKind, LITERAL_KEY, OIDC_PROVIDERS};
 
 // ---------------------------------------------------------------------------
 // Signature helpers
@@ -51,31 +50,29 @@ fn str_map() -> ParamType {
     ParamType::map(ParamType::String)
 }
 
+/// What `heph.auth.literal(v)` returns: `{"literal": v}`.
+fn literal_ty() -> ParamType {
+    ParamType::strukt(vec![(LITERAL_KEY, ParamType::String)])
+}
+
+/// A source's `fields`: material field → a JSON path, or a literal (D21).
+fn field_map_ty() -> ParamType {
+    ParamType::map(ParamType::union(vec![ParamType::String, literal_ty()]))
+}
+
 /// `oidc`'s `provider`: one of [`OIDC_PROVIDERS`], the list the parser checks.
 fn oidc_provider_ty() -> ParamType {
     ParamType::one_of(OIDC_PROVIDERS.iter().copied())
 }
 
-/// `present.helper`: a dialect name, or the dict whose keys [`Helper`]'s
-/// derive owns — the two shapes `parse_helper` dispatches on.
-///
-/// [`Helper`]: super::present::Helper
+/// `present.helper`: a presenter component, or a dict naming one under
+/// `presenter` beside that presenter's settings — the two shapes
+/// `parse_helper` dispatches on. Typed by the engine from every registered
+/// presenter's declared settings ([`hplugin::credential::helper_union`]), so
+/// a key no presenter takes, or a value of the wrong type, is refused before
+/// the presenter's own check at parse.
 pub(crate) fn helper_ty() -> ParamType {
-    let dialect = <Dialect as FromSpecValue>::spec_param_type();
-    ParamType::union(vec![
-        dialect.clone(),
-        ParamType::strukt(vec![
-            ("dialect", dialect),
-            ("registries", strs()),
-            ("hosts", strs()),
-            ("audience", ParamType::String),
-            ("impersonate", ParamType::String),
-            ("profile", ParamType::String),
-            ("default", ParamType::Bool),
-            ("role", ParamType::String),
-            ("session_name", ParamType::String),
-        ]),
-    ])
+    hplugin::credential::helper_ty()
 }
 
 /// The shape a presentation preset returns.
@@ -135,7 +132,7 @@ pub(crate) fn source_ty() -> ParamType {
         ("names", strs()),
         ("path", ParamType::String),
         ("run", strs()),
-        ("fields", str_map()),
+        ("fields", field_map_ty()),
         ("expires", ParamType::String),
         // One argv, or a list of argvs each of which may be a bare string —
         // `parse_login`'s two shapes.
@@ -284,14 +281,35 @@ fn present_def(
 
 pub fn definitions() -> Vec<PluginFnDef> {
     vec![
+        // ---- field values ----
+        def(
+            "literal",
+            vec![Param::required("value", ParamType::String)],
+            vec![],
+            literal_ty(),
+            "A fixed value in a `file` or `exec` source's `fields`, inserted as written \
+             rather than read from the source's output: `fields = {\"token\": \"Token\", \
+             \"username\": heph.auth.literal(\"deploy\")}`. Not material: it is not \
+             redacted, and it is part of the resolution key.",
+            |args| {
+                let value = match args.positional.first() {
+                    Some(Value::String(v)) => v.clone(),
+                    _ => anyhow::bail!("heph.auth.literal: `value` must be a string"),
+                };
+                Ok(Value::Map(HashMap::from([(
+                    LITERAL_KEY.to_string(),
+                    Value::String(value),
+                )])))
+            },
+        ),
         // ---- source constructors ----
         source_def(
             "env",
             vec![Param::required("names", strs())],
             vec![],
             "A source reading host environment variables. Probes that each is set. \
-             Yields one material field per name, lowercased: `env([\"GITHUB_TOKEN\"])` \
-             yields `${github_token}`.",
+             Yields one material field per name, lowercased: `env([\"API_TOKEN\"])` \
+             yields `${api_token}`.",
             |args| {
                 let names = positional_strings(args, "env", "`names`")?;
                 let mut out = HashMap::from([
@@ -309,12 +327,13 @@ pub fn definitions() -> Vec<PluginFnDef> {
             "file",
             vec![Param::required("path", ParamType::String)],
             vec![
-                Param::optional("fields", str_map(), Value::Null()),
+                Param::optional("fields", field_map_ty(), Value::Null()),
                 Param::optional("expires", ParamType::String, Value::Null()),
             ],
             "A source reading a file on the host. Probes that the path exists. With \
              `fields` the file is parsed as JSON and each field is picked out by a \
-             (possibly dotted) key; without it the whole file becomes `${value}`. \
+             (possibly dotted) key; without it the whole file becomes `${value}`. A \
+             field may instead be `heph.auth.literal(\"…\")`, a fixed value. \
              `expires` names the JSON key carrying the expiry — an absolute timestamp \
              or a duration in seconds, told apart by type, since vendors do both.",
             |args| {
@@ -341,7 +360,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
             "exec",
             vec![Param::required("run", strs())],
             vec![
-                Param::optional("fields", str_map(), Value::Null()),
+                Param::optional("fields", field_map_ty(), Value::Null()),
                 Param::optional("expires", ParamType::String, Value::Null()),
                 Param::optional("login", ParamType::list(strs()), Value::Null()),
                 Param::optional("runner", ParamType::String, Value::Null()),
@@ -350,14 +369,15 @@ pub fn definitions() -> Vec<PluginFnDef> {
             ],
             "A source running one command whose **stdout** is the credential. Probes \
              that `run[0]` resolves inside `runner`, then runs it there. Stdout is JSON \
-             and `fields` maps material field → JSON key (keys may be dotted paths). \
-             `login` is a *list* of argvs, because some tools keep more than one login \
+             and `fields` maps material field → JSON key (keys may be dotted paths), \
+             or → `heph.auth.literal(\"…\")`, a fixed value; with literals only, \
+             stdout stays raw as `${value}`. `login` is a *list* of argvs, because some tools keep more than one login \
              store; `heph auth login` runs them when the probe skips this source or \
              acquiring from it fails, and `--force` runs them regardless. `env` sets \
              variables for the command and its `login` — the command's environment, \
              not a presentation — and `${workspace}` in a value is the workspace \
-             root, so `env = {\"AWS_CONFIG_FILE\": \"${workspace}/aws/config\"}` points \
-             the CLI at a config the repository commits. `PATH` is refused: the probe \
+             root, so `env = {\"TOOL_CONFIG\": \"${workspace}/tool/config\"}` points \
+             the tool at a config the repository commits. `PATH` is refused: the probe \
              looks the program up on this host's. `timeout` (default `5m`) stops a \
              command that has not exited by then and fails the source with \
              \"`<program>` timed out after <timeout>\"; it reaches no key. A command \
@@ -395,8 +415,8 @@ pub fn definitions() -> Vec<PluginFnDef> {
              copied into the credential store. Probes that every path exists. Each is \
              reachable as `${file:<name>}`. `env` is a shorthand for the presentation, \
              which is what a passthrough almost always needs: \
-             `passthrough(paths = {\"config\": \"~/.config/gcloud\"}, env = \
-             {\"CLOUDSDK_CONFIG\": \"${file:config}\"})`. No product names: the author \
+             `passthrough(paths = {\"config\": \"~/.config/tool\"}, env = \
+             {\"TOOL_CONFIG\": \"${file:config}\"})`. No product names: the author \
              says which path.",
             |args| {
                 let Some(paths) = args
@@ -491,7 +511,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
              credential on one target shares one generated file, so a target can use \
              one account per profile.",
             |args| {
-                let mut helper = vec![("dialect", s("aws"))];
+                let mut helper = vec![("presenter", s("aws"))];
                 helper.extend(aws_profile_fields(args));
                 Ok(map(vec![("helper", map(helper))]))
             },
@@ -524,7 +544,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 let token = ("files", map(vec![("token", s("${id_token}"))]));
                 if opt_str(args, "profile").is_some() {
                     let mut helper = vec![
-                        ("dialect", s("aws")),
+                        ("presenter", s("aws")),
                         ("role", s(role)),
                         ("session_name", s(session)),
                     ];
@@ -638,7 +658,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                     (
                         "helper",
                         map(vec![
-                            ("dialect", s("git")),
+                            ("presenter", s("gh.git")),
                             (
                                 "hosts",
                                 Value::List(hosts.into_iter().map(Value::String).collect()),
@@ -651,24 +671,35 @@ pub fn definitions() -> Vec<PluginFnDef> {
         present_def(
             "docker",
             vec![Param::required("registries", strs())],
-            vec![],
+            vec![Param::optional(
+                "username",
+                ParamType::String,
+                Value::Null(),
+            )],
             "Present the credential through the **Docker credential-helper** protocol: \
              heph writes a `DOCKER_CONFIG` directory whose `credHelpers` names each \
              registry, and prepends the directory holding a `docker-credential-heph` \
              shim to `PATH`. This is the only presentation that touches `PATH`, because \
-             Docker resolves a helper by executable name.",
+             Docker resolves a helper by executable name. `username` is the name a \
+             token-only credential is answered under, the registry's own convention; \
+             without it the material must hold its own, and a token-only source is \
+             refused at parse.",
             |args| {
                 let registries = positional_strings(args, "docker", "`registries`")?;
-                Ok(map(vec![(
-                    "helper",
-                    map(vec![
-                        ("dialect", s("docker")),
-                        (
-                            "registries",
-                            Value::List(registries.into_iter().map(Value::String).collect()),
-                        ),
-                    ]),
-                )]))
+                let mut helper = vec![
+                    ("presenter", s("oci.docker")),
+                    (
+                        "registries",
+                        Value::List(registries.into_iter().map(Value::String).collect()),
+                    ),
+                ];
+                // Only when set: a declaration without it keeps its
+                // resolution key. The signature holds it to a string; the
+                // presenter's check refuses an empty one.
+                if let Some(v @ Value::String(_)) = args.named.get("username") {
+                    helper.push(("username", v.clone()));
+                }
+                Ok(map(vec![("helper", map(helper))]))
             },
         ),
         present_def(
@@ -684,7 +715,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Ok(map(vec![(
                     "helper",
                     map(vec![
-                        ("dialect", s("git")),
+                        ("presenter", s("gh.git")),
                         (
                             "hosts",
                             Value::List(hosts.into_iter().map(Value::String).collect()),
@@ -938,8 +969,6 @@ mod tests {
     /// the LSP flags a typo and never a value the parser takes.
     #[test]
     fn closed_string_sets_are_the_literals_the_parsers_accept() {
-        let dialect_names = ["aws", "gcp", "docker", "git", "kubernetes"];
-        let dialects = ParamType::one_of(dialect_names);
         let source = source_ty();
         assert_eq!(
             field_ty(&source, "kind"),
@@ -949,15 +978,10 @@ mod tests {
             field_ty(&source, "provider"),
             ParamType::one_of(["github_actions", "generic"])
         );
-        // A dialect name or the dict: the names splice into the union flat,
-        // the dict is its last member.
+        // The helper names a presenter component: an open set, which the
+        // registry checks, so the schema offers no literals for it.
         let helper = field_ty(&presentation_ty(), "helper");
-        assert_eq!(helper.literals(), dialect_names);
-        let ParamType::Union(members) = &helper else {
-            panic!("helper is a dialect or a dict: {}", helper.render());
-        };
-        let dict = members.last().expect("helper has members");
-        assert_eq!(field_ty(dict, "dialect"), dialects);
+        assert!(helper.literals().is_empty(), "{}", helper.render());
 
         let defs = definitions();
         let oidc = defs.iter().find(|d| d.name == "oidc").expect("oidc");
@@ -991,7 +1015,10 @@ mod tests {
                     "present",
                     m(vec![(
                         "helper",
-                        m(vec![("dialect", s("docker")), ("registries", s("ghcr.io"))]),
+                        m(vec![
+                            ("presenter", s("oci.docker")),
+                            ("registries", s("ghcr.io")),
+                        ]),
                     )]),
                 ),
             ]),
@@ -1017,48 +1044,35 @@ mod tests {
         assert!(!entry.matches(&Value::Int(1)));
     }
 
-    /// `Presentation`'s own schema says what `parse_helper` takes, string form
-    /// included — the same type the presets' return value is checked against.
+    /// `Presentation`'s own schema takes every helper shape `parse_helper`
+    /// does — the shorthand and a dict of any presenter's config — so the
+    /// LSP never flags a helper the parser accepts.
     #[test]
-    fn presentation_helper_field_schema_includes_the_dialect_name_form() {
+    fn the_helper_schema_takes_every_shape_parse_helper_does() {
+        let m = |pairs: Vec<(&str, Value)>| {
+            Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        };
         let schema = Presentation::spec_param_type();
-        let rendered = schema.render();
-        assert!(rendered.contains("\"kubernetes\""), "{rendered}");
-        assert!(rendered.contains("registries"), "{rendered}");
-    }
-
-    /// `helper_ty`'s dict form lists exactly `Helper`'s fields (the keys its
-    /// derive parses, read off its serialized form), so neither can gain a key
-    /// the other lacks.
-    #[test]
-    fn helper_ty_dict_lists_exactly_helpers_fields() {
-        use crate::plugincredential::present::Helper;
-        let ParamType::Union(members) = helper_ty() else {
-            panic!("helper is a dialect or a dict");
-        };
-        // The dialect names splice in flat; the dict form is the last member.
-        let Some(ParamType::Struct(fields)) = members.last() else {
-            panic!("the dict form is a struct");
-        };
-        let mut schema: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-        schema.sort_unstable();
-        // Every field set: the AWS ones are skipped when unset, so that a
-        // declaration using none of them keeps its resolution key.
-        let every = Helper {
-            profile: Some("p".to_string()),
-            default: true,
-            role: Some(hplugin::driver::Deferred::new("r")),
-            session_name: Some("s".to_string()),
-            ..Helper::default()
-        };
-        let serde_json::Value::Object(helper) =
-            serde_json::to_value(every).expect("serialize Helper")
-        else {
-            panic!("Helper serializes to an object");
-        };
-        let mut parsed: Vec<&str> = helper.keys().map(String::as_str).collect();
-        parsed.sort_unstable();
-        assert_eq!(schema, parsed);
+        let helper = field_ty(&presentation_ty(), "helper");
+        assert_eq!(helper, helper_ty());
+        for v in [
+            s("k8s.kubernetes"),
+            m(vec![
+                ("presenter", s("aws")),
+                ("profile", s("ecr")),
+                ("default", Value::Bool(true)),
+            ]),
+            m(vec![
+                ("presenter", s("gh.git")),
+                ("hosts", list(&["github.com"])),
+            ]),
+        ] {
+            assert!(helper.matches(&v), "{v:?}");
+            let presentation = m(vec![("helper", v)]);
+            assert!(schema.matches(&presentation), "{presentation:?}");
+            Presentation::parse(&presentation)
+                .unwrap_or_else(|e| panic!("{presentation:?}: {e:#}"));
+        }
     }
 
     #[test]
@@ -1100,6 +1114,11 @@ mod tests {
             ),
             ("github", vec![], vec![]),
             ("docker", vec![list(&["ghcr.io"])], vec![]),
+            (
+                "docker",
+                vec![list(&["ghcr.io"])],
+                vec![("username", s("x-access-token"))],
+            ),
             ("git", vec![list(&["git.corp.example"])], vec![]),
             ("netrc", vec![list(&["artifacts.corp"])], vec![]),
         ];
@@ -1111,6 +1130,32 @@ mod tests {
                 "{name} returns {v:?}, outside its declared type"
             );
         }
+    }
+
+    /// `username` reaches the helper only when passed, so a declaration
+    /// without it keeps the helper dict, and the resolution key, it had.
+    #[test]
+    fn docker_sets_username_only_when_passed() {
+        let helper = |named: &[(&str, Value)]| {
+            let v = call("docker", vec![list(&["ghcr.io"])], named).expect("call");
+            let Value::Map(m) = v else {
+                panic!("a presentation is a dict")
+            };
+            let Some(Value::Map(h)) = m.get("helper").cloned() else {
+                panic!("a docker presentation is a helper dict")
+            };
+            h
+        };
+        let bare = helper(&[]);
+        assert_eq!(
+            bare.keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["presenter", "registries"].into()
+        );
+        assert_eq!(helper(&[("username", Value::Null())]), bare);
+        let named = helper(&[("username", s("oauth2accesstoken"))]);
+        assert_eq!(named.get("username"), Some(&s("oauth2accesstoken")));
     }
 
     #[test]
@@ -1157,14 +1202,15 @@ mod tests {
         assert_eq!(p.files.get("token").map(|d| d.raw()), Some("${id_token}"));
         assert!(p.env.is_empty(), "no AWS_* variable may claim the target");
         let h = p.helper.expect("an aws helper");
-        assert_eq!(h.dialect, Some(Dialect::Aws));
-        assert_eq!(h.profile.as_deref(), Some("ecr"));
+        assert_eq!(h.presenter, "aws");
         assert_eq!(
-            h.role.as_ref().map(|r| r.raw()),
-            Some("arn:aws:iam::123:role/deployer")
+            h.config_value(),
+            serde_json::json!({
+                "profile": "ecr",
+                "role": "arn:aws:iam::123:role/deployer",
+                "session_name": "ci",
+            })
         );
-        assert_eq!(h.session_name.as_deref(), Some("ci"));
-        assert!(!h.default);
 
         // `default` alone is the environment form already, so it is refused
         // rather than silently ignored.
@@ -1192,8 +1238,12 @@ mod tests {
         )
         .expect("parse");
         let h = p.helper.expect("an aws helper");
-        assert_eq!(h.aws_profiles().collect::<Vec<_>>(), ["ecr", "default"]);
-        assert!(h.role.is_none(), "a callback, not a web identity");
+        assert_eq!(h.presenter, "aws");
+        // No `role`: a callback, not a web identity.
+        assert_eq!(
+            h.config_value(),
+            serde_json::json!({"profile": "ecr", "default": true})
+        );
     }
 
     #[test]

@@ -1,0 +1,445 @@
+//! The credential source seam: what a plugin implements to obtain material,
+//! and the material kinds a source yields and a presenter accepts (D3, D4,
+//! D25).
+//!
+//! The chain, the store, the resolution key, nested credentials and target
+//! sources stay in core. A source sees one declaration's slice (its
+//! `config`) and a [`SourceContext`] the host hands it: the environment, a
+//! program lookup and a `run_command` that goes through the host's exec
+//! runner, never a spawn of its own (D25). Outcomes cross typed
+//! ([`ProbeOutcome::Skip`], [`Acquired::NeedsLogin`]), never as text.
+
+use super::{AcceptedField, Material};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+/// A material kind: the contract between what a source yields and what a
+/// presenter (or a cache scheme) accepts (D4).
+///
+/// Kinds are declared by the plugins that know them, on a presenter's
+/// [`PresenterDecl::kinds`](super::PresenterDecl::kinds), and the host holds
+/// the union ([`Reservations`](super::Reservations) refuses a name declared
+/// twice). The SDK names none but [`FILES_KIND`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MaterialKindDecl {
+    /// The name declarations and messages use.
+    pub name: String,
+    /// The fields material of this kind always holds, by their canonical
+    /// spelling. Empty for a kind of opaque files.
+    pub fields: Vec<String>,
+    /// The fields it may also hold.
+    #[serde(default)]
+    pub optional: Vec<String>,
+}
+
+/// The kind of material that is named files and no field: what a
+/// [`Yield::Files`] is.
+pub const FILES_KIND: &str = "files";
+
+impl MaterialKindDecl {
+    /// A kind with these required and optional fields.
+    pub fn new(name: &str, fields: &[&str], optional: &[&str]) -> Self {
+        let owned = |s: &[&str]| s.iter().map(|f| (*f).to_string()).collect();
+        Self {
+            name: name.to_string(),
+            fields: owned(fields),
+            optional: owned(optional),
+        }
+    }
+
+    /// Every field it may hold, required first.
+    pub fn all_fields(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().chain(&self.optional).map(String::as_str)
+    }
+
+    /// The kind a set of field names is structurally, when exactly one of
+    /// `kinds` fits (D4: a legacy undeclared source is typed from its
+    /// fields). A kind fits when the set holds every field it requires; a
+    /// kind that requires none (files) never fits a field set.
+    pub fn infer<'k>(fields: &BTreeSet<String>, kinds: &'k [MaterialKindDecl]) -> Option<&'k str> {
+        let mut fits = kinds.iter().filter(|k| {
+            !k.fields.is_empty() && k.fields.iter().all(|f| fields.contains(f.as_str()))
+        });
+        match (fits.next(), fits.next()) {
+            (Some(one), None) => Some(one.name.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// What a source yields, known when its declaration is parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Yield {
+    /// These material fields, by name.
+    Fields(BTreeSet<String>),
+    /// Named files, which a presenter reads as `${file:<name>}`.
+    Files(BTreeSet<String>),
+    /// Unknown until acquire: the kind is checked then (E2).
+    Deferred,
+}
+
+impl Yield {
+    /// The kind it is among the registered `kinds`, for messages.
+    pub fn kind<'k>(&self, kinds: &'k [MaterialKindDecl]) -> Option<&'k str> {
+        match self {
+            Self::Fields(f) => MaterialKindDecl::infer(f, kinds),
+            Self::Files(_) => Some(FILES_KIND),
+            Self::Deferred => None,
+        }
+    }
+
+    /// What acquired material yields.
+    pub fn of(material: &Material) -> Self {
+        if material.fields.is_empty() && !material.files.is_empty() {
+            Self::Files(material.files.keys().cloned().collect())
+        } else {
+            Self::Fields(material.fields.keys().cloned().collect())
+        }
+    }
+}
+
+/// The kinds of `kinds` a presenter accepts, derived from the fields it
+/// reads: every kind with fields whose fields satisfy each required field, in
+/// the order `kinds` lists them.
+pub fn accepted_kinds(accepts: &[AcceptedField], kinds: &[MaterialKindDecl]) -> Vec<String> {
+    if accepts.is_empty() {
+        return Vec::new();
+    }
+    kinds
+        .iter()
+        .filter(|k| !k.fields.is_empty())
+        .filter(|k| {
+            let fields: BTreeSet<String> = k.all_fields().map(str::to_string).collect();
+            missing_fields(&fields, accepts).is_empty()
+        })
+        .map(|k| k.name.clone())
+        .collect()
+}
+
+/// The required fields of `accepts` that `fields` holds under none of their
+/// spellings. Compared byte-exact (T-K).
+pub fn missing_fields<'a>(
+    fields: &BTreeSet<String>,
+    accepts: &'a [AcceptedField],
+) -> Vec<&'a AcceptedField> {
+    accepts
+        .iter()
+        .filter(|a| a.required && !a.spellings.iter().any(|s| fields.contains(s)))
+        .collect()
+}
+
+/// A probe's answer: does this source apply here?
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProbeOutcome {
+    Applies,
+    /// It does not, and why. `sign_in_repairs` says whether the source's
+    /// sign-in would make it apply (an expired session, a missing file its
+    /// tool writes), so the hint can offer `heph auth login`.
+    Skip {
+        reason: String,
+        sign_in_repairs: bool,
+    },
+}
+
+impl ProbeOutcome {
+    pub fn skip(reason: impl Into<String>) -> Self {
+        Self::Skip {
+            reason: reason.into(),
+            sign_in_repairs: false,
+        }
+    }
+}
+
+/// An acquire's answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Acquired {
+    Material(Material),
+    /// The source needs a sign-in first: these argvs, in order.
+    NeedsLogin {
+        argv: Vec<Vec<String>>,
+    },
+}
+
+/// One command a source asks the host to run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRequest {
+    pub argv: Vec<String>,
+    /// Set over the host's acquire allowlist.
+    pub env: Vec<(String, String)>,
+    /// A runner target address, relative to the declaring package.
+    pub runner: Option<String>,
+    /// Stopped and failed as timed out after this long.
+    pub timeout: Duration,
+}
+
+/// What a command printed. The host has already failed a non-zero exit, so a
+/// source only ever sees a success.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CommandOutput {
+    /// The credential, usually: never logged.
+    pub stdout: Vec<u8>,
+}
+
+impl std::fmt::Debug for CommandOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandOutput")
+            .field("stdout", &self.stdout.len())
+            .finish()
+    }
+}
+
+/// What the host hands a source (D25).
+#[async_trait::async_trait]
+pub trait SourceContext: Send + Sync {
+    /// The workspace root, which relative paths are from.
+    fn root(&self) -> &Path;
+    /// A host environment variable.
+    fn env(&self, name: &str) -> Option<String>;
+    /// Whether `program` resolves where `runner` (or this host) would run it:
+    /// `None` when it does, else the reason it does not.
+    async fn resolves(&self, program: &str, runner: Option<&str>)
+    -> anyhow::Result<Option<String>>;
+    /// Run a command through the host's exec runner, with the source's
+    /// nested credentials presented to it, killed on cancel or timeout.
+    async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput>;
+}
+
+/// A source kind: one way to obtain material.
+#[async_trait::async_trait]
+pub trait CredentialSource: Send + Sync {
+    /// The local name; the component is `<plugin>.<local>`.
+    fn name(&self) -> &str;
+    /// What a source of this kind declared with `config` yields.
+    fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield>;
+    /// Does it apply here? Cheap by the kind's own design; the host bounds it
+    /// in time (I8).
+    async fn probe(
+        &self,
+        ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<ProbeOutcome>;
+    /// Obtain the material.
+    async fn acquire(
+        &self,
+        ctx: &dyn SourceContext,
+        config: &serde_json::Value,
+    ) -> anyhow::Result<Acquired>;
+}
+
+/// The kinds a source yields and a presentation accepts did not meet (I14).
+/// Names the source by index and label, and never holds material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindMismatch {
+    pub credential: String,
+    /// 1-based, as the chain is read.
+    pub index: usize,
+    pub label: String,
+    pub yields: Yield,
+    /// The registered kind `yields` is, if exactly one fits.
+    pub yields_kind: Option<String>,
+    pub presenter: String,
+    /// The fields it needs and the source lacks, with their spellings.
+    pub missing: Vec<AcceptedField>,
+    /// The registered kinds the presenter accepts, by name.
+    pub accepted: Vec<String>,
+}
+
+impl std::fmt::Display for KindMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = |s: &BTreeSet<String>| {
+            if s.is_empty() {
+                "nothing".to_string()
+            } else {
+                s.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+            }
+        };
+        let (what, fields) = match &self.yields {
+            Yield::Fields(f) => ("fields", names(f)),
+            Yield::Files(f) => ("files", names(f)),
+            Yield::Deferred => ("fields", "nothing known".to_string()),
+        };
+        let kind = self.yields_kind.as_deref().unwrap_or("no single kind");
+        let missing = self
+            .missing
+            .iter()
+            .map(|a| format!("`{}` (spelled {})", a.name, a.spellings.join(" or ")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let accepted = if self.accepted.is_empty() {
+            "none of the material kinds".to_string()
+        } else {
+            self.accepted.join(", ")
+        };
+        write!(
+            f,
+            "credential {}: source {} ({}) yields {kind} ({what}: {fields}), but `{}` needs \
+             {missing}; it accepts {accepted}",
+            self.credential, self.index, self.label, self.presenter
+        )?;
+        for hint in self.missing.iter().filter_map(|a| a.hint.as_deref()) {
+            write!(f, ". {hint}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for KindMismatch {}
+
+/// Check one source's yield against the fields one presenter call needs.
+/// `Ok` for a deferred yield: that is checked at acquire (E2).
+pub fn check_kind(yields: &Yield, needs: &[AcceptedField]) -> Result<(), Vec<AcceptedField>> {
+    let fields = match yields {
+        Yield::Fields(f) => f,
+        Yield::Deferred => return Ok(()),
+        // A file presenter reads `${file:…}`, which `needs` does not list.
+        Yield::Files(_) => &BTreeSet::new(),
+    };
+    let missing: Vec<AcceptedField> = missing_fields(fields, needs).into_iter().cloned().collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+/// A field in a source's field map: a path into what the source printed, or
+/// a literal (D21). A path serializes as a bare string and a literal as
+/// `{"literal": …}`, so the two can never share a resolution key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FieldRef {
+    Path(String),
+    Literal { literal: String },
+}
+
+/// A field map, serialized in sorted order whatever it arrived as.
+pub type FieldMap = BTreeMap<String, FieldRef>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn source_outcomes_cross_typed() {
+        // Skip and NeedsLogin round-trip as variants, never as text.
+        let skip = ProbeOutcome::Skip {
+            reason: "AWS_PROFILE unset".into(),
+            sign_in_repairs: true,
+        };
+        let json = serde_json::to_string(&skip).expect("ser");
+        let back: ProbeOutcome = serde_json::from_str(&json).expect("de");
+        assert_eq!(back, skip);
+        let login = Acquired::NeedsLogin {
+            argv: vec![vec!["aws".into(), "sso".into(), "login".into()]],
+        };
+        let json = serde_json::to_string(&login).expect("ser");
+        match serde_json::from_str::<Acquired>(&json).expect("de") {
+            Acquired::NeedsLogin { argv } => assert_eq!(argv[0][0], "aws"),
+            Acquired::Material(_) => panic!("NeedsLogin arrived as material"),
+        }
+    }
+
+    fn kinds() -> Vec<MaterialKindDecl> {
+        vec![
+            MaterialKindDecl::new("pair", &["key_id", "secret"], &["session"]),
+            MaterialKindDecl::new("bearer", &["token"], &[]),
+            MaterialKindDecl::new("id_token", &["id_token"], &[]),
+            MaterialKindDecl::new(FILES_KIND, &[], &[]),
+        ]
+    }
+
+    #[test]
+    fn kinds_are_inferred_only_when_unambiguous() {
+        let kinds = kinds();
+        let infer = |f: &[&str]| MaterialKindDecl::infer(&set(f), &kinds);
+        assert_eq!(infer(&["token"]), Some("bearer"));
+        assert_eq!(infer(&["key_id", "secret"]), Some("pair"));
+        assert_eq!(infer(&["key_id", "secret", "session"]), Some("pair"));
+        assert_eq!(infer(&["key_id"]), None);
+        assert_eq!(infer(&["token", "id_token"]), None);
+        assert_eq!(infer(&["value"]), None);
+        // A kind of files never fits a field set, even an empty one.
+        assert_eq!(infer(&[]), None);
+        assert_eq!(Yield::Files(set(&["f"])).kind(&kinds), Some(FILES_KIND));
+        // Nothing registered, nothing inferred.
+        assert_eq!(MaterialKindDecl::infer(&set(&["token"]), &[]), None);
+    }
+
+    #[test]
+    fn accepted_kinds_come_from_the_registered_kinds() {
+        use crate::credential::kit::accepts;
+        let kinds = kinds();
+        let token = [accepts("token", &["token", "id_token"], true)];
+        assert_eq!(accepted_kinds(&token, &kinds), ["bearer", "id_token"]);
+        // An optional field counts toward what a kind holds.
+        let session = [accepts("session", &["session"], true)];
+        assert_eq!(accepted_kinds(&session, &kinds), ["pair"]);
+        // Reading nothing accepts no kind in particular.
+        assert!(accepted_kinds(&[], &kinds).is_empty());
+    }
+
+    /// A refusal ends with the hint of each field it misses, and only those.
+    #[test]
+    fn a_mismatch_ends_with_the_missing_fields_hints() {
+        use crate::credential::kit::accepts;
+        let needs = [
+            accepts("secret", &["token"], true),
+            accepts("username", &["username"], true).with_hint("pass `username = \"…\"`"),
+        ];
+        let yields = Yield::Fields(set(&["token"]));
+        let missing = check_kind(&yields, &needs).expect_err("no username");
+        let err = KindMismatch {
+            credential: "//c:c".into(),
+            index: 1,
+            label: "exec".into(),
+            yields,
+            yields_kind: Some("bearer".into()),
+            presenter: "p.q".into(),
+            missing,
+            accepted: vec!["basic".into()],
+        };
+        assert!(
+            err.to_string()
+                .ends_with("it accepts basic. pass `username = \"…\"`"),
+            "{err}"
+        );
+        // Nothing missed with a hint: the message is unchanged.
+        let plain = KindMismatch {
+            missing: vec![accepts("secret", &["token"], true)],
+            ..err
+        };
+        assert!(plain.to_string().ends_with("it accepts basic"), "{plain}");
+    }
+
+    /// A field without a hint is the wire shape a plugin predating `hint`
+    /// writes and reads.
+    #[test]
+    fn an_unhinted_field_keeps_its_wire_shape() {
+        use crate::credential::kit::accepts;
+        let field = accepts("token", &["token"], true);
+        let json = serde_json::to_value(&field).expect("ser");
+        assert_eq!(
+            json,
+            serde_json::json!({"name": "token", "spellings": ["token"], "required": true})
+        );
+        let back: AcceptedField = serde_json::from_value(json).expect("de");
+        assert_eq!(back, field);
+    }
+
+    #[test]
+    fn a_literal_and_a_path_serialize_apart() {
+        let path = serde_json::to_string(&FieldRef::Path("x".into())).expect("ser");
+        let lit = serde_json::to_string(&FieldRef::Literal {
+            literal: "x".into(),
+        })
+        .expect("ser");
+        assert_eq!(path, r#""x""#);
+        assert_eq!(lit, r#"{"literal":"x"}"#);
+    }
+}

@@ -27,7 +27,6 @@
 //! run holding another.
 
 use anyhow::Context as _;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,81 +34,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// misreading them.
 const STORE_FORMAT: u32 = 1;
 
-/// How much of a credential's remaining life must be left for it to be handed to
-/// a target.
-///
-/// Covers clock skew between the issuer and this host, plus the gap between
-/// handing material to a target and the target actually using it. A minute is
-/// generous for both and cheap: it costs at most one extra acquisition per
-/// credential lifetime.
-///
-/// A credential whose *whole* life is shorter than this is still usable — see
-/// [`Material::usable_at`] — because refusing to use a 30-second token would make
-/// the feature unusable for exactly the case (Vault's Kubernetes secrets engine)
-/// that most needs a callback presentation.
-pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
-
-/// Acquired credential material.
-///
-/// The one type in heph that holds a secret. It is never hashed, never packed
-/// into an artifact, never put on the event stream, never printed by `inspect`,
-/// and its `Debug` deliberately shows only field *names*.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct Material {
-    /// Named string values, reachable from a presentation as `${<name>}`.
-    pub fields: BTreeMap<String, String>,
-    /// Named files, reachable as `${file:<name>}`. Either a host path a
-    /// `passthrough` source exposed in place, or a file this store owns.
-    pub files: BTreeMap<String, PathBuf>,
-    /// Absolute expiry, in Unix seconds. `None` means the source reported none
-    /// and the declaration set no `ttl`.
-    pub expires_at: Option<u64>,
-}
-
-/// Names only. A `{material:?}` in a log line, a span field or a panic message
-/// must never be the thing that leaks a token, and the only way to guarantee that
-/// is for the formatting not to have the value in it.
-impl std::fmt::Debug for Material {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Material")
-            .field("fields", &self.fields.keys().collect::<Vec<_>>())
-            .field("files", &self.files.keys().collect::<Vec<_>>())
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
-}
-
-impl Material {
-    /// Whether this material may still be handed to a target at `now`.
-    ///
-    /// Material with no expiry is always usable — that is what "no expiry" means
-    /// — and separately is never written to disk, so an unbounded credential is
-    /// re-acquired once per process rather than trusted forever.
-    ///
-    /// The margin shrinks for genuinely short-lived material: a token whose total
-    /// life is under a minute would otherwise be born unusable, and those are
-    /// exactly the credentials a callback presentation exists to serve.
-    pub fn usable_at(&self, now: SystemTime, acquired_at: SystemTime) -> bool {
-        let Some(expires_at) = self.expires_at else {
-            return true;
-        };
-        let expiry = UNIX_EPOCH + Duration::from_secs(expires_at);
-        let lifetime = expiry.duration_since(acquired_at).unwrap_or(Duration::ZERO);
-        let margin = SKEW_MARGIN.min(lifetime / 2);
-        expiry
-            .checked_sub(margin)
-            .is_some_and(|usable_until| now < usable_until)
-    }
-
-    /// Every secret string in this material, for the log redactor.
-    ///
-    /// Field values only: a file *path* is not a secret and redacting it would
-    /// mangle ordinary output. What is in the file is the file's problem, and
-    /// files are `0600` inside a sandbox that is deleted at run end.
-    pub fn secrets(&self) -> impl Iterator<Item = &str> {
-        self.fields.values().map(String::as_str)
-    }
-}
+/// Material and its skew margin are the presenter seam's types: a presenter
+/// plugin reads the same `Material` the store writes.
+pub use hplugin::credential::{Material, SKEW_MARGIN};
 
 /// A hit on the disk tier.
 ///
@@ -375,6 +302,136 @@ impl CredentialStore {
             Err(e) => Err(e).with_context(|| format!("clear {}", self.root.display())),
         }
     }
+
+    /// Remove what no process can serve any more.
+    ///
+    /// The store cannot tell which keys a workspace can still produce: a key
+    /// is a digest, and an entry records no parents. So this does not ask
+    /// whether anyone will want an entry, only whether anyone *could be
+    /// served* it, and removes:
+    ///
+    /// - an entry in this format that [`get`](Self::get) would refuse at `now`
+    ///   (expired, inside its skew margin, or with no expiry), with its files;
+    /// - a key's files whose entry is gone, which `get` can never reach;
+    /// - the staged files of processes that are gone
+    ///   ([`sweep_dead_staged`](Self::sweep_dead_staged)).
+    ///
+    /// Everything else stays: a usable entry, an entry that does not parse (a
+    /// write may be in flight), an entry in another format (another `heph` may
+    /// read it), and any name that is not a resolution key.
+    ///
+    /// A key is removed only under its acquisition lock, taken through
+    /// `try_lock` without waiting, and only once its entry has been read again
+    /// under that lock: an acquisition writes its entry and files under the
+    /// same lock, so a fresh write is never mistaken for the stale one it
+    /// replaced. A key whose lock is held is skipped. Best-effort throughout:
+    /// a failure skips that name and is logged at debug.
+    pub fn sweep<G>(
+        &self,
+        now: SystemTime,
+        try_lock: impl Fn(&str) -> anyhow::Result<Option<G>>,
+    ) -> Swept {
+        let mut swept = Swept::default();
+        let locked = |key: &str| match try_lock(key) {
+            Ok(guard) => guard,
+            Err(err) => {
+                tracing::debug!(error = %err, key, "credential store sweep: lock");
+                None
+            }
+        };
+        for key in keys_in(&self.root, |name| name.strip_suffix(".json")) {
+            let path = self.entry_path(&key);
+            if !self.unservable(&path, now) {
+                continue;
+            }
+            let Some(guard) = locked(&key) else {
+                continue;
+            };
+            if self.unservable(&path, now) {
+                self.remove_key(&key, &path);
+                swept.entries += 1;
+            }
+            drop(guard);
+        }
+        for key in keys_in(&self.root.join("files"), |name| Some(name)) {
+            let path = self.entry_path(&key);
+            if path.exists() {
+                continue;
+            }
+            let Some(guard) = locked(&key) else {
+                continue;
+            };
+            if !path.exists() {
+                match std::fs::remove_dir_all(self.files_dir(&key)) {
+                    Ok(()) => swept.orphan_files += 1,
+                    Err(err) => {
+                        tracing::debug!(error = %err, key, "credential store sweep: files");
+                    }
+                }
+            }
+            drop(guard);
+        }
+        self.sweep_dead_staged();
+        swept
+    }
+
+    /// Whether the entry at `path` is one `get` would refuse at `now` and
+    /// that this `heph` is entitled to remove: in this format, and parsed.
+    fn unservable(&self, path: &Path, now: SystemTime) -> bool {
+        let Ok(raw) = std::fs::read(path) else {
+            return false;
+        };
+        let Ok(entry) = serde_json::from_slice::<Entry>(&raw) else {
+            return false;
+        };
+        entry.format == STORE_FORMAT
+            && (entry.material.expires_at.is_none()
+                || !entry
+                    .material
+                    .usable_at(now, UNIX_EPOCH + Duration::from_secs(entry.acquired_at)))
+    }
+
+    fn remove_key(&self, key: &str, path: &Path) {
+        if let Err(err) = std::fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(error = %err, key, "credential store sweep: entry");
+            return;
+        }
+        drop(std::fs::remove_dir_all(self.files_dir(key)));
+    }
+}
+
+/// What one [`CredentialStore::sweep`] removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Swept {
+    /// Entries, each with its files.
+    pub entries: usize,
+    /// Keys' files whose entry was already gone.
+    pub orphan_files: usize,
+}
+
+/// The resolution keys `dir` holds names for, through `key_of`; any name that
+/// is not one is left alone. Collected, so nothing is removed from `dir` while
+/// it is being listed.
+fn keys_in(dir: &Path, key_of: impl Fn(&str) -> Option<&str>) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let key = key_of(name.to_str()?)?;
+            is_resolution_key(key).then(|| key.to_string())
+        })
+        .collect()
+}
+
+/// Whether `s` has the shape [`resolution_key`] gives a key: sixteen lowercase
+/// hex digits. What the sweep removes is named only by such a key, so a stray
+/// name (`..json`, a directory someone made) can never steer a removal.
+fn is_resolution_key(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `t` in whole seconds since the epoch; `0` for a time before it.
@@ -428,6 +485,7 @@ pub fn write_private_file(path: &Path, body: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn material(expires_in: Option<u64>, now: SystemTime) -> Material {
         Material {
@@ -588,6 +646,216 @@ mod tests {
         store.ensure_root().expect("root");
         std::fs::write(store.root().join("k.json"), b"{not json").expect("write");
         assert!(store.get("k", SystemTime::now()).is_none());
+    }
+
+    /// A resolution-key-shaped name, distinct per `n`.
+    fn key(n: u8) -> String {
+        format!("{n:016x}")
+    }
+
+    /// Material acquired two hours before `now` that lapsed an hour ago.
+    fn lapsed(now: SystemTime) -> (Material, SystemTime) {
+        let acquired = now - Duration::from_secs(7200);
+        (
+            Material {
+                expires_at: Some(unix_secs(acquired) + 3600),
+                ..material(None, now)
+            },
+            acquired,
+        )
+    }
+
+    /// An entry in this format as an older `heph` or a hand might have left
+    /// it, which `put` would refuse to write.
+    fn write_raw(store: &CredentialStore, key: &str, format: u32, m: &Material, at: SystemTime) {
+        let entry = Entry {
+            format,
+            addr: "//auth:a".to_string(),
+            source: "exec(x)".to_string(),
+            acquired_at: unix_secs(at),
+            material: m.clone(),
+        };
+        let body = serde_json::to_vec(&entry).expect("serialize");
+        write_private_file(&store.entry_path(key), &body).expect("write");
+    }
+
+    /// A key's files, with one file in them.
+    fn files_for(store: &CredentialStore, key: &str) -> PathBuf {
+        let dir = store.files_dir(key);
+        std::fs::create_dir_all(&dir).expect("files dir");
+        std::fs::write(dir.join("kubeconfig"), b"s3cr3t").expect("file");
+        dir
+    }
+
+    /// Every lock free.
+    fn free(_: &str) -> anyhow::Result<Option<()>> {
+        Ok(Some(()))
+    }
+
+    /// The sweep removes a lapsed entry, an unbounded one and files no entry
+    /// reaches, and keeps an entry a build could still be served — with its
+    /// files.
+    #[test]
+    fn the_sweep_removes_what_no_process_can_serve() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let (old, at) = lapsed(now);
+        store
+            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .expect("put");
+        let lapsed_files = files_for(&store, &key(1));
+        write_raw(&store, &key(2), STORE_FORMAT, &material(None, now), now);
+        store
+            .put(
+                &key(3),
+                "//auth:a",
+                "exec(x)",
+                &material(Some(3600), now),
+                now,
+            )
+            .expect("put");
+        let live_files = files_for(&store, &key(3));
+        let orphan_files = files_for(&store, &key(4));
+
+        let swept = store.sweep(now, free);
+
+        assert_eq!(
+            swept,
+            Swept {
+                entries: 2,
+                orphan_files: 1
+            }
+        );
+        assert!(!store.entry_path(&key(1)).exists(), "a lapsed entry");
+        assert!(!lapsed_files.exists(), "goes with its files");
+        assert!(!store.entry_path(&key(2)).exists(), "an unbounded entry");
+        assert!(!orphan_files.exists(), "files no entry reaches");
+        assert!(store.get(&key(3), now).is_some(), "a usable entry is kept");
+        assert!(live_files.exists(), "with its files");
+    }
+
+    /// An entry inside its skew margin is one `get` refuses, so it goes too:
+    /// the sweep's line is exactly the store's own.
+    #[test]
+    fn the_sweep_draws_the_line_get_draws() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let acquired = now - Duration::from_secs(3570);
+        let m = Material {
+            expires_at: Some(unix_secs(acquired) + 3600),
+            ..material(None, now)
+        };
+        store
+            .put(&key(1), "//auth:a", "exec(x)", &m, acquired)
+            .expect("put");
+        assert_eq!(store.sweep(now, free).entries, 1);
+        assert!(!store.entry_path(&key(1)).exists());
+    }
+
+    /// What the sweep cannot judge stays: an entry that does not parse (a
+    /// write in flight), a lapsed entry in another format (another `heph`'s),
+    /// a name that is not a resolution key, and this process's staged files.
+    #[test]
+    fn the_sweep_keeps_what_it_cannot_judge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let (old, at) = lapsed(now);
+        store.ensure_root().expect("root");
+        let truncated = store.entry_path(&key(1));
+        std::fs::write(&truncated, b"{\"format\":1,").expect("write");
+        write_raw(&store, &key(2), STORE_FORMAT + 1, &old, at);
+        for name in ["not-a-key", "..", "000000000000000G", "00000000000000001"] {
+            write_raw(&store, name, STORE_FORMAT, &old, at);
+        }
+        files_for(&store, "not-a-key");
+        let staged = store.staged_files_dir(&key(5));
+        std::fs::create_dir_all(&staged).expect("staged");
+
+        assert_eq!(store.sweep(now, free), Swept::default());
+
+        assert!(truncated.exists(), "a half-written entry");
+        assert!(store.entry_path(&key(2)).exists(), "another format's entry");
+        for name in ["not-a-key", "..", "000000000000000G", "00000000000000001"] {
+            assert!(store.entry_path(name).exists(), "{name}");
+        }
+        assert!(store.files_dir("not-a-key").exists());
+        assert!(staged.exists(), "a live process's staged files");
+    }
+
+    /// A key whose lock is held, or whose lock fails, is skipped: an
+    /// acquisition is writing it, and the sweep never waits on one.
+    #[test]
+    fn the_sweep_skips_a_key_whose_lock_it_cannot_take() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let (old, at) = lapsed(now);
+        store
+            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .expect("put");
+        store
+            .put(&key(2), "//auth:a", "exec(x)", &old, at)
+            .expect("put");
+        let orphan = files_for(&store, &key(3));
+
+        let swept = store.sweep(now, |k| {
+            if k == key(2) {
+                anyhow::bail!("lock dir unwritable")
+            }
+            Ok(None::<()>)
+        });
+
+        assert_eq!(swept, Swept::default());
+        assert!(store.entry_path(&key(1)).exists(), "held");
+        assert!(store.entry_path(&key(2)).exists(), "lock failed");
+        assert!(orphan.exists(), "an orphan's key held mid-promotion");
+    }
+
+    /// The entry is read again under its lock: an acquisition that wrote a
+    /// fresh entry (and files) over the lapsed one while the sweep waited for
+    /// nothing but the lock keeps what it wrote.
+    #[test]
+    fn the_sweep_rereads_an_entry_under_its_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let (old, at) = lapsed(now);
+        store
+            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .expect("put");
+        // Files with no entry yet: an acquisition promoted them and is about
+        // to write the entry.
+        let promoted = files_for(&store, &key(2));
+
+        let swept = store.sweep(now, |k| {
+            // The acquisition holding the lock finishes, then releases it.
+            store
+                .put(k, "//auth:a", "exec(x)", &material(Some(3600), now), now)
+                .expect("put");
+            files_for(&store, k);
+            Ok(Some(()))
+        });
+
+        assert_eq!(swept, Swept::default());
+        assert!(store.get(&key(1), now).is_some(), "the fresh entry");
+        assert!(store.files_dir(&key(1)).exists(), "and its files");
+        assert!(
+            store.get(&key(2), now).is_some(),
+            "the promoted key's entry"
+        );
+        assert!(promoted.exists(), "and its files");
+    }
+
+    /// A store that is not there is nothing to sweep, not an error.
+    #[test]
+    fn the_sweep_of_a_missing_store_is_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        assert_eq!(store.sweep(SystemTime::now(), free), Swept::default());
+        assert!(!store.root().exists(), "the sweep creates nothing");
     }
 
     #[cfg(unix)]

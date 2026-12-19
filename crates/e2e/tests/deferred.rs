@@ -1013,7 +1013,7 @@ async fn a_credential_change_with_no_deferred_value_still_rebuilds_nothing() -> 
     ws.write_build_file(
         "auth",
         r#"target(name = "aws", driver = "auth.credential",
-       sources = [heph.auth.env(["B"]), heph.auth.env(["C"])],
+       sources = [heph.auth.env(["B"])],
        ttl = "10m", present = {"env": {"TOTALLY_DIFFERENT": "${b}"}})"#,
     );
     let engine = ws.reopen()?;
