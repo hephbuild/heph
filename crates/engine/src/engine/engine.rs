@@ -393,6 +393,13 @@ pub struct Engine {
     /// expires, and a memoized cell is computed once and kept forever. See
     /// [`CredentialCache`](crate::engine::credential::CredentialCache).
     pub(crate) credential_cache: crate::engine::credential::CredentialCache,
+    /// The parent of every credential command flight's token, cancelled when
+    /// the engine drops: a flight no waiter is attached to (D-W12) still ends
+    /// with the engine, and its command with it (§10 A2).
+    pub(crate) credential_flights: hcore::hasync::StdCancellationToken,
+    /// Test-only: how many credential walks (phase B) ran.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) credential_walks: std::sync::atomic::AtomicUsize,
     /// Serializes acquisition across processes, per resolution key. Two
     /// concurrent `heph` invocations must not both drive an interactive vendor
     /// CLI for the same credential.
@@ -579,6 +586,9 @@ impl EngineFuse {
 /// reading heph's output to EOF.
 impl Drop for Engine {
     fn drop(&mut self) {
+        // Before the runners' sessions go: a detached credential flight's
+        // command may be running in one.
+        self.credential_flights.cancel();
         self.exec_runners.shutdown_all();
     }
 }
@@ -1108,6 +1118,9 @@ impl Engine {
             result_lock,
             scratch_lock,
             credential_cache: Default::default(),
+            credential_flights: hcore::hasync::StdCancellationToken::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            credential_walks: Default::default(),
             credential_lock,
             credential_store_swept: std::sync::Once::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),

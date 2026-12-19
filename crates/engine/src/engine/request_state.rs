@@ -808,6 +808,10 @@ pub struct RequestStateData {
     /// key.
     pub(crate) mem_remote_blob: Memoizer<(AddrKey, String, String), Result<bool, ArcErr>>,
     pub mem_meta: Memoizer<AddrKey, Result<ResultMeta, ArcErr>>,
+    /// A credential's walk (phase B), once per request per `(address, chain
+    /// keys)`: what source, which runners, nested credentials and producer.
+    pub(crate) mem_credential_walk:
+        Memoizer<(String, Vec<String>), Result<Arc<crate::engine::credential::Resolution>, ArcErr>>,
     pub mem_spec: Memoizer<AddrKey, Result<Arc<EngineTargetSpec>, ArcErr>>,
     pub mem_def: Memoizer<AddrKey, Result<Arc<ExtendedTargetDef>, ArcErr>>,
     pub(crate) mem_expanded_inputs:
@@ -2735,6 +2739,7 @@ impl Engine {
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),
+            mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),
             mem_spec: Memoizer::with_tag_task("spec", self.runtime.clone()),
             mem_def: Memoizer::with_tag_task("def", self.runtime.clone()),
             mem_expanded_inputs: Memoizer::with_tag_task("expanded_inputs", self.runtime.clone()),

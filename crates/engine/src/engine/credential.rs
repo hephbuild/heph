@@ -37,11 +37,16 @@
 
 use crate::engine::Engine;
 use crate::engine::credential_claims::{PresentationClaims, check_consumer, check_uniform};
+use crate::engine::credential_flight::{
+    Attached, FlightCancelled, FlightFuture, FlightKind, FlightOutcome, FlightPanicked,
+    InputsLapsed, Phase, RemoveOnExit, Seed, SourceTimedOut,
+};
 use crate::engine::credential_presenter::{PresenterPluginMissing, PresenterRegistry};
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
+use futures::FutureExt as _;
 use hbuiltins::plugincredential::{
     CredentialDef, DRIVER_NAME, Presentation, SourceDecl, parse_declaration, sources::parse_expiry,
 };
@@ -163,9 +168,6 @@ pub struct Chain {
     visited: Vec<Addr>,
     keys: Vec<String>,
     consumer: Option<Addr>,
-    /// `keys.len()` at the last `descend`: the keys from here on are those of
-    /// the credentials the source this chain descended into names, in order.
-    own_from: usize,
 }
 
 impl Chain {
@@ -204,7 +206,6 @@ impl Chain {
             visited,
             keys: self.keys.clone(),
             consumer: self.consumer.clone(),
-            own_from: self.keys.len(),
         }
     }
 
@@ -215,19 +216,6 @@ impl Chain {
             visited: self.visited.clone(),
             keys,
             consumer: self.consumer.clone(),
-            own_from: self.own_from,
-        }
-    }
-
-    /// The chain the `i`th credential of the source this chain descended
-    /// into was acquired under: the keys before the source's own, then those
-    /// of its credentials before the `i`th. Never the `i`th's own key, so
-    /// presenting it finds the acquisition rather than starting another.
-    fn for_source_credential(&self, i: usize) -> Self {
-        let n = self.own_from.saturating_add(i).min(self.keys.len());
-        Self {
-            keys: self.keys.get(..n).unwrap_or_default().to_vec(),
-            ..self.clone()
         }
     }
 
@@ -891,14 +879,17 @@ pub struct CredentialCache {
 ///
 /// Two halves, so a reader never waits on a fetch (D26): `current` is what a
 /// reader takes — the helper socket serving a running target, a consumer that
-/// finds usable material — and `fetch` single-flights every fetch that
-/// replaces it, a chain walk and a helper refresh alike: one fetch per
-/// credential in the process, and a refresh that arrives while a walk is in
-/// flight waits for it and re-checks. A fetch in flight leaves the previous
-/// material readable until it stores the new.
+/// finds usable material — and `flights` single-flights every source run that
+/// replaces it, one per resolution key in the process, a first fetch and a
+/// helper refresh alike (phase C, [`credential_flight`]). Nothing waits on the
+/// cell while it walks: a walk (phase B) is the request's own, on its own
+/// edges, and only the source run is shared. A flight in the air leaves the
+/// previous material readable until it publishes the new.
+///
+/// [`credential_flight`]: crate::engine::credential_flight
 #[derive(Default)]
 pub(crate) struct CredentialCell {
-    fetch: tokio::sync::Mutex<()>,
+    pub(crate) flights: crate::engine::credential_flight::FlightMap,
     current: parking_lot::RwLock<Option<Acquired>>,
 }
 
@@ -936,10 +927,10 @@ impl CredentialCell {
         }
     }
 
-    /// Hold the fetch lock, as a frame walking the chain does.
-    #[cfg(test)]
-    pub(crate) async fn lock_fetch(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.fetch.lock().await
+    /// The current material when it is usable at `now` and is what resolution
+    /// key `key` stored: what a flight's re-check may answer with.
+    fn usable_under(&self, now: SystemTime, key: &str) -> Option<Acquired> {
+        self.usable(now).filter(|a| a.key == key)
     }
 
     /// Store material, as a finished fetch does.
@@ -971,6 +962,20 @@ impl CredentialCache {
 
     fn clear(&self) {
         self.cells.lock().clear();
+    }
+
+    /// The cells of `addr` under every parent identity.
+    #[cfg(any(test, feature = "test-support"))]
+    fn cells_of(&self, addr: &str) -> Vec<Arc<CredentialCell>> {
+        self.cells
+            .lock()
+            .iter()
+            .filter(|(key, _)| {
+                key.strip_prefix(addr)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('\u{1f}'))
+            })
+            .map(|(_, cell)| Arc::clone(cell))
+            .collect()
     }
 
     /// Drop the cells for `addr` under every parent identity.
@@ -1109,30 +1114,74 @@ impl Engine {
     ) -> anyhow::Result<Acquired> {
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
-        if let Some(a) = cell.usable(SystemTime::now()) {
-            scrub_for_consumer(rs, chain, &a);
-            return Ok(a);
-        }
-        // Single-flighted; re-checked under the fetch lock, since the fetch
-        // this waited on may have stored usable material.
-        let _fetch = cell.fetch.lock().await;
-        if let Some(a) = cell.usable(SystemTime::now()) {
-            scrub_for_consumer(rs, chain, &a);
-            return Ok(a);
-        }
-
-        // No context naming `addr` here: every error `walk_and_acquire`
-        // returns names it already, and a consumer's failure names the
-        // credential once.
-        //
         // On the credential's own state: everything the walk resolves (a
         // runner, a nested credential, a producer) is an edge from `addr`, so
         // a dependency back to its consumer is a cycle error, not a wait.
         let crs = rs.with_parent(addr.clone());
-        let acquired = self.walk_and_acquire(&crs, addr, def, chain).await?;
-        scrub_for_consumer(rs, chain, &acquired);
-        cell.set(acquired.clone());
-        Ok(acquired)
+        let def = Arc::new(def.clone());
+        let mut lapses = 0usize;
+        loop {
+            // A: the cell, with nothing allocated and nothing held.
+            if let Some(a) = cell.usable(SystemTime::now()) {
+                scrub_for_consumer(rs, chain, &a);
+                return Ok(a);
+            }
+            // B: this request's walk, once per `(addr, chain keys)`. No
+            // context naming `addr` here: every error it returns names it
+            // already, and a consumer's failure names the credential once.
+            let res = self.resolve_walk(&crs, addr, &def, chain).await?;
+            // C: the process's flight on the resolution key.
+            match self
+                .run_resolution(&crs, &cell, addr, &res, Origin::Fetch)
+                .await
+            {
+                Ok(acquired) => {
+                    scrub_for_consumer(rs, chain, &acquired);
+                    cell.set(acquired.clone());
+                    return Ok(acquired);
+                }
+                // A flight its last waiter cancelled, seen by a waiter whose
+                // own request was not (§10 A5): from phase A again.
+                Err(e) if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some() => {}
+                // A nested credential lapsed before the source ran: its own
+                // A/B/C fetches it again, as the admission lapse rule does.
+                Err(e) if hcore::hmemoizer::find::<InputsLapsed>(&e).is_some() => {
+                    lapses += 1;
+                    if lapses >= LAPSE_ROUNDS {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Phase B, memoized on the request: walk the chain, and resolve the
+    /// winning source on `crs`'s edges, holding no credential lock.
+    async fn resolve_walk(
+        self: &Arc<Self>,
+        crs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &Arc<CredentialDef>,
+        chain: &Chain,
+    ) -> anyhow::Result<Arc<Resolution>> {
+        crs.data
+            .mem_credential_walk
+            .once(
+                (addr.format(), chain.keys().to_vec()),
+                enclose::enclose!((self => engine, crs, addr, def, chain) move || async move {
+                    #[cfg(any(test, feature = "test-support"))]
+                    engine
+                        .credential_walks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    engine
+                        .walk_and_resolve(&crs, &addr, &def, &chain)
+                        .await
+                        .map(Arc::new)
+                }),
+            )
+            .await
+            .map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
     /// Walk the chain and acquire from the first applicable source.
@@ -1144,14 +1193,14 @@ impl Engine {
     /// If a chain fell through on failure, a misconfigured role in CI would
     /// silently fall back to whatever ambient identity the runner happened to
     /// have — which is precisely the class of accident this feature prevents.
-    async fn walk_and_acquire(
+    async fn walk_and_resolve(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
-        def: &CredentialDef,
+        def: &Arc<CredentialDef>,
         chain: &Chain,
-    ) -> anyhow::Result<Acquired> {
-        let runners = WalkRunners::default();
+    ) -> anyhow::Result<Resolution> {
+        let runners = Arc::new(WalkRunners::default());
         let walk = self.walk_chain_on(rs, addr, def, &runners).await?;
         let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
             // A chain that applies nowhere but *could* be repaired by signing in
@@ -1188,29 +1237,27 @@ impl Engine {
             }
             .into());
         };
-        self.acquire_source(rs, addr, def, step.index, chain, &runners)
+        self.resolve_source(rs, addr, def, step.index, chain, runners)
             .await
     }
 
-    /// Acquire from the source at `index` in `def`'s chain, under `chain`.
-    ///
-    /// What a chain walk's winner and a helper refresh share, so the two key
-    /// the material alike and give it the declared `ttl` alike: the source's
-    /// own credentials first, whose keys make this one's identity-specific;
-    /// then the store; then the source itself under the cross-process lock,
-    /// checked for its kind, bounded by `ttl` and stored.
+    /// Resolve the source at `index` in `def`'s chain, under `chain`: phase
+    /// B's half of what a chain walk's winner and a helper refresh share, so
+    /// the two key the material alike. The source's own credentials first,
+    /// whose keys make this one's identity-specific; then what the source run
+    /// needs, resolved on `rs`'s edges, so the run reaches no engine edge.
     ///
     /// `rs` is the credential's own state, and `runners` what its walk (or
     /// the refresh's probe) resolved: a command runs only under those.
-    async fn acquire_source(
+    async fn resolve_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
-        def: &CredentialDef,
+        def: &Arc<CredentialDef>,
         index: usize,
         chain: &Chain,
-        runners: &WalkRunners,
-    ) -> anyhow::Result<Acquired> {
+        runners: Arc<WalkRunners>,
+    ) -> anyhow::Result<Resolution> {
         let source = def.sources.get(index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
         })?;
@@ -1221,6 +1268,7 @@ impl Engine {
         // what makes this credential's key identity-specific. `descend` is what
         // arms the recursion guard for everything below.
         let mut inner = chain.descend(addr);
+        let mut nested = Vec::with_capacity(source.credentials.len());
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let got = self
@@ -1230,13 +1278,34 @@ impl Engine {
                     // A loop is the closing credential's failure, and its
                     // path names each hop of it: no hop restates one, and
                     // none that led into it (a consumer's route is the
-                    // record's path, as a dependency cycle's is).
-                    if e.is::<CredentialLoop>() {
+                    // record's path, as a dependency cycle's is). Found
+                    // through the walk memo's sharing wrapper.
+                    if hcore::hmemoizer::find::<CredentialLoop>(&e).is_some() {
                         e
                     } else {
                         e.context(format!("{addr} source {label} needs {cred_addr}"))
                     }
                 })?;
+            // What presenting it to the source's command needs, resolved
+            // here so the command flight reaches no engine edge (I-W1).
+            let cred_spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
+            let cred_def = Arc::new(parse_declaration(&cred_spec)?);
+            // A source credential's own declaration may name deferred values too.
+            // Only a component's command presents it.
+            let deferred = if source.component().is_some() {
+                let cred_refs = self.deferred_refs(&cred_spec, &cred_spec.driver)?;
+                crate::engine::deferred::refuse_in_credential(&cred_refs, &cred_addr)?;
+                self.deferred_values(rs, &cred_refs, &cred_addr).await?
+            } else {
+                BTreeMap::new()
+            };
+            nested.push(NestedDecl {
+                addr: cred_addr,
+                under: inner.clone(),
+                key: got.key.clone(),
+                def: cred_def,
+                deferred,
+            });
             inner = inner.with_key(got.key);
         }
 
@@ -1247,64 +1316,49 @@ impl Engine {
             inner.keys(),
         );
 
+        let run = match self.source_component(source)? {
+            Some((_, kind)) => SourceRun::Component {
+                kind: Arc::clone(kind),
+                config: source.config()?,
+            },
+            None => {
+                let target = source.target().unwrap_or_default();
+                let target_addr = self.parse_credential_addr(target, addr)?;
+                self.resolve_target_source(rs, &target_addr, &inner)
+                    .await
+                    .map_err(|e| acquire_failed(e, addr, source))?
+            }
+        };
+        Ok(Resolution {
+            def: Arc::clone(def),
+            index,
+            key,
+            nested,
+            runners,
+            run,
+        })
+    }
+
+    /// Check, bound by `ttl` and store what a source yielded: what every
+    /// source run does with its material, a flight's and a delegation's alike.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what one source yielded, and everything that names it"
+    )]
+    fn finish_acquired(
+        &self,
+        addr: &Addr,
+        def: &CredentialDef,
+        index: usize,
+        source: &SourceDecl,
+        mut material: Material,
+        key: &str,
+        acquired_at: SystemTime,
+    ) -> anyhow::Result<Acquired> {
         let store = self.credential_store();
-        self.sweep_credential_store_once();
-        let now = SystemTime::now();
-        // The entry's own acquisition time rides back with it. Substituting `now`
-        // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
-        // exactly the entries that have been sitting longest, so a one-hour token
-        // read with seventy seconds left would be handed out with a 35-second
-        // margin instead of the sixty it was written to have.
-        if let Some(hit) = store.get(&key, now) {
-            redact_plugin_logs(&hit.material);
-            return Ok(Acquired {
-                material: hit.material,
-                source: hit.source,
-                source_index: index,
-                acquired_at: hit.acquired_at,
-                key,
-                from_disk: true,
-            });
-        }
-
-        // Cross-process lock, so two concurrent `heph` invocations do not both
-        // drive an interactive vendor CLI for the same credential.
-        let _guard = self
-            .credential_lock_guard(&key)
-            .await
-            .with_context(|| format!("lock credential {addr}"))?;
-        // Re-check under the lock: the process we waited for may have just
-        // written the entry.
-        if let Some(hit) = store.get(&key, SystemTime::now()) {
-            redact_plugin_logs(&hit.material);
-            return Ok(Acquired {
-                material: hit.material,
-                source: hit.source,
-                source_index: index,
-                acquired_at: hit.acquired_at,
-                key,
-                from_disk: true,
-            });
-        }
-
-        let acquired_at = SystemTime::now();
-        let mut material = self
-            .acquire_from(rs, addr, source, &key, &inner, runners)
-            .await
-            .map_err(|e| {
-                // A delegation that closes a loop: the loop's failure, as
-                // above.
-                if e.is::<CredentialLoop>() {
-                    return e;
-                }
-                let sign_in = !source_login(source).is_empty()
-                    && hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
-                e.context(AcquireFailed {
-                    addr: addr.clone(),
-                    source: label.to_owned(),
-                    sign_in,
-                })
-            })?;
+        let label = source.label();
+        let label = label.as_str();
+        let key = key.to_owned();
         // Before anything else can log it: a presenter will be handed it.
         redact_plugin_logs(&material);
         // E2: a target's or a deferred kind's yield is known only now. Checked
@@ -1389,7 +1443,7 @@ impl Engine {
         chain: &Chain,
     ) -> anyhow::Result<Material> {
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
-        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        let def = Arc::new(parse_declaration(&spec).with_context(|| format!("credential {addr}"))?);
         let source = def.sources.get(source_index).ok_or_else(|| {
             anyhow::anyhow!(
                 "credential {addr} no longer has a source at position {source_index} — the \
@@ -1399,14 +1453,13 @@ impl Engine {
         // The cell the socket read before asking: the material's address
         // under the chain it was acquired under.
         let cell = self.credential_cache.cell(&addr.format(), chain.keys());
-        let _fetch = cell.fetch.lock().await;
         if let Some(a) = cell.usable_from(SystemTime::now(), source_index) {
             return Ok(a.material);
         }
         // On the credential's own state, as a walk is: what the probe and the
         // acquire resolve are edges from `addr`.
         let crs = rs.with_parent(addr.clone());
-        let runners = WalkRunners::default();
+        let runners = Arc::new(WalkRunners::default());
         let skip = match self.probe_source(&crs, addr, source, &runners).await {
             Ok(skip) => skip,
             // A probe that did not answer fails the refresh as itself, and so
@@ -1424,10 +1477,33 @@ impl Engine {
         // The E2 check included: a source that now yields what the presenter
         // cannot read is refused here rather than handed to the helper.
         let label = source.label();
-        let acquired = self
-            .acquire_source(&crs, addr, &def, source_index, chain, &runners)
-            .await
-            .with_context(|| format!("refresh credential {addr} via {label}"))?;
+        let mut lapses = 0usize;
+        let acquired = loop {
+            // No fetch lock: the refresh joins or creates the flight on its
+            // source's key, and holds nothing while it resolves.
+            let res = Arc::new(
+                self.resolve_source(&crs, addr, &def, source_index, chain, Arc::clone(&runners))
+                    .await
+                    .with_context(|| format!("refresh credential {addr} via {label}"))?,
+            );
+            match self
+                .run_resolution(&crs, &cell, addr, &res, Origin::Refresh)
+                .await
+            {
+                Ok(a) => break a,
+                Err(e) if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some() => {}
+                Err(e)
+                    if hcore::hmemoizer::find::<InputsLapsed>(&e).is_some()
+                        && lapses + 1 < LAPSE_ROUNDS =>
+                {
+                    lapses += 1;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("refresh credential {addr} via {label}"));
+                }
+            }
+        };
         let material = acquired.material.clone();
         cell.set_refreshed(acquired);
         Ok(material)
@@ -1626,7 +1702,6 @@ impl Engine {
             rs,
             addr,
             source,
-            chain: None,
             runners,
         };
         let probe = kind.probe(&ctx, &config);
@@ -1855,21 +1930,46 @@ impl Engine {
         runners: &WalkRunners,
     ) -> anyhow::Result<Option<String>> {
         let Some(runner) = runner else {
-            // A name with a `/` is a path, as `execvp` reads it: never looked
-            // up on PATH, so say what is wrong with the path itself. A
-            // relative one is from the workspace root, where it is spawned.
-            if program.contains('/') {
-                return Ok(program_path_unusable(&self.cfg.root.join(program)));
-            }
-            return Ok(which::which(program)
-                .is_err()
-                .then(|| format!("`{program}` not found on PATH")));
+            return Ok(probe_local(&self.cfg.root, program));
         };
         let runner_addr = self.parse_credential_addr(runner, addr)?;
         let prepared = runners
             .prepare(self, rs, &runner_addr)
             .await
             .with_context(|| format!("resolve runner {runner_addr}"))?;
+        probe_under(
+            &prepared,
+            &self.cfg.root,
+            program,
+            &runner_addr,
+            rs.ctoken(),
+        )
+        .await
+    }
+}
+
+/// Whether `program` resolves on this host, from the workspace `root`.
+fn probe_local(root: &Path, program: &str) -> Option<String> {
+    // A name with a `/` is a path, as `execvp` reads it: never looked
+    // up on PATH, so say what is wrong with the path itself. A
+    // relative one is from the workspace root, where it is spawned.
+    if program.contains('/') {
+        return program_path_unusable(&root.join(program));
+    }
+    which::which(program)
+        .is_err()
+        .then(|| format!("`{program}` not found on PATH"))
+}
+
+/// Whether `program` resolves under a prepared runner.
+async fn probe_under(
+    prepared: &hexecrunner::PreparedRunner,
+    root: &Path,
+    program: &str,
+    runner_addr: &Addr,
+    token: &hcore::hasync::StdCancellationToken,
+) -> anyhow::Result<Option<String>> {
+    {
         // `command -v` through a POSIX shell is the portable "does this resolve
         // here" question, and it is the only one that can be asked *inside*
         // another environment without running the tool itself.
@@ -1882,58 +1982,112 @@ impl Engine {
                 std::ffi::OsString::from(program),
             ],
             env: vec![],
-            cwd: self.cfg.root.clone(),
+            cwd: root.to_path_buf(),
             stdin: hproc::proc_exec::StdioSpec::Null,
             stdout: hproc::proc_exec::StdioSpec::Piped,
             stderr: hproc::proc_exec::StdioSpec::Piped,
             setsid: false,
             ctty: false,
         };
-        let out = hexecrunner::output(
-            hexecrunner::RunnerRef::prepared(&prepared),
-            spec,
-            rs.ctoken(),
-        )
-        .await
-        .with_context(|| format!("probe `{program}` under runner {runner_addr}"))?;
+        let out = hexecrunner::output(hexecrunner::RunnerRef::prepared(prepared), spec, token)
+            .await
+            .with_context(|| format!("probe `{program}` under runner {runner_addr}"))?;
         Ok((!out.status.success()).then(|| format!("`{program}` not found in {runner_addr}")))
     }
+}
 
-    async fn acquire_from(
+impl Engine {
+    /// Phase C: run what B resolved, or take what the store holds.
+    ///
+    /// The source's own credentials are taken again first, through their own
+    /// A (normally a hit): fresh, so the flight's re-check of them sees
+    /// what is current. Then the store, then the flight on the resolution
+    /// key: joined, or created.
+    async fn run_resolution(
         self: &Arc<Self>,
-        rs: &Arc<RequestState>,
+        crs: &Arc<RequestState>,
+        cell: &Arc<CredentialCell>,
         addr: &Addr,
-        source: &SourceDecl,
-        key: &str,
-        chain: &Chain,
-        runners: &WalkRunners,
-    ) -> anyhow::Result<Material> {
-        let Some((_, kind)) = self.source_component(source)? else {
-            let target = source.target().unwrap_or_default();
-            let target_addr = self.parse_credential_addr(target, addr)?;
-            return self
-                .material_from_target(rs, &target_addr, key, chain)
-                .await;
-        };
-        let config = source.config()?;
-        let ctx = EngineSourceCtx {
-            engine: self,
-            rs,
-            addr,
-            source,
-            chain: Some(chain),
-            runners,
-        };
-        match kind.acquire(&ctx, &config).await? {
-            SourceAcquired::Material(m) => Ok(m),
-            // Typed, never text: the same refusal a stale session gets, so
-            // `heph auth login` is what the error offers.
-            SourceAcquired::NeedsLogin { argv } => Err(AuthRequiredError {
-                addr: addr.clone(),
-                source: source.label(),
-                login: argv,
+        res: &Arc<Resolution>,
+        origin: Origin,
+    ) -> anyhow::Result<Acquired> {
+        let source = res.source(addr)?;
+        let mut nested = Vec::with_capacity(res.nested.len());
+        for n in &res.nested {
+            let got = self
+                .acquire_credential(crs, &n.addr, &n.under)
+                .await
+                .with_context(|| format!("{addr} source {} needs {}", source.label(), n.addr))?;
+            if got.key != n.key {
+                anyhow::bail!(
+                    "credential {} came from another source while {addr} was being fetched; \
+                     run again",
+                    n.addr
+                );
             }
-            .into()),
+            nested.push(got);
+        }
+
+        let store = self.credential_store();
+        self.sweep_credential_store_once();
+        // The entry's own acquisition time rides back with it. Substituting `now`
+        // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
+        // exactly the entries that have been sitting longest, so a one-hour token
+        // read with seventy seconds left would be handed out with a 35-second
+        // margin instead of the sixty it was written to have.
+        if let Some(hit) = store.get(&res.key, SystemTime::now()) {
+            return Ok(from_store(hit, res));
+        }
+
+        match &res.run {
+            SourceRun::Delegated { target, chain } => {
+                // The delegated credential's own flight is the single flight;
+                // this one only stores under its own key.
+                let acquired_at = SystemTime::now();
+                let material = self
+                    .acquire_credential(crs, target, chain)
+                    .await
+                    .map_err(|e| acquire_failed(e, addr, source))?
+                    .material;
+                self.finish_acquired(
+                    addr,
+                    &res.def,
+                    res.index,
+                    source,
+                    material,
+                    &res.key,
+                    acquired_at,
+                )
+            }
+            SourceRun::Component { .. } => {
+                let fe = FlightEngine::of(self);
+                let (id, owner, done) =
+                    cell.flights
+                        .join_or_create(&res.key, FlightKind::Command, |seed| {
+                            let flight = CommandFlight {
+                                fe,
+                                cell: Arc::clone(cell),
+                                addr: addr.clone(),
+                                res: Arc::clone(res),
+                                nested,
+                                origin,
+                                seed,
+                            };
+                            let handle = tokio::spawn(flight.run());
+                            async move {
+                                handle.await.unwrap_or_else(|e| {
+                                    Err(Arc::new(anyhow::Error::new(FlightPanicked {
+                                        message: panic_message(e),
+                                    })))
+                                })
+                            }
+                            .boxed()
+                            .shared()
+                        });
+                let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
+                await_flight(crs.ctoken(), attached, done).await
+            }
+            SourceRun::Producer { .. } => self.join_producer_flight(crs, cell, addr, res).await,
         }
     }
 
@@ -1943,8 +2097,7 @@ impl Engine {
     /// a chain is written once and read from everywhere, so what `:vault` means
     /// must not depend on who asked.
     fn parse_credential_addr(&self, raw: &str, from: &Addr) -> anyhow::Result<Addr> {
-        hmodel::htaddr::parse_addr_with_base(raw, &from.package)
-            .with_context(|| format!("credential {from} names {raw:?}"))
+        parse_credential_addr(raw, from)
     }
 
     /// A source that is a target: either another credential (a delegation) or a
@@ -1952,29 +2105,31 @@ impl Engine {
     ///
     /// The driver of the referenced target decides which, so this needs no syntax
     /// of its own.
-    async fn material_from_target(
+    async fn resolve_target_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &Addr,
-        key: &str,
         chain: &Chain,
-    ) -> anyhow::Result<Material> {
+    ) -> anyhow::Result<SourceRun> {
         // A delegation back into the chain is a loop, and `acquire_credential`
         // says so before anything is resolved. Resolving the spec first would
         // commit `rs`'s credential → `target` to the graph, and the loop would
         // surface as a dependency cycle instead.
-        if chain.loop_through(target).is_some() {
-            return Ok(self.acquire_credential(rs, target, chain).await?.material);
-        }
-        let spec = Arc::clone(self).get_spec(rs.clone(), target).await?;
-        if spec.driver == DRIVER_NAME {
+        let delegated = chain.loop_through(target).is_some()
+            || Arc::clone(self).get_spec(rs.clone(), target).await?.driver == DRIVER_NAME;
+        if delegated {
             // Delegation: take that credential's material, apply this
             // credential's presentation. `chain` already includes the delegating
             // credential, so `a → a` and `a → b → a` are caught rather than
-            // parking on a held cell.
-            return Ok(self.acquire_credential(rs, target, chain).await?.material);
+            // parking on a flight. Fetched here, in B, like a source's own
+            // credentials: C takes it again from its cell.
+            self.acquire_credential(rs, target, chain).await?;
+            return Ok(SourceRun::Delegated {
+                target: target.clone(),
+                chain: chain.clone(),
+            });
         }
-        self.material_from_producer(rs, target, key).await
+        self.resolve_producer(rs, target).await
     }
 
     /// Run a producer target and take its outputs into the credential store.
@@ -1998,12 +2153,11 @@ impl Engine {
     /// `rs` is the credential's own state, so the producer and everything it
     /// resolves are edges from the credential: a producer that depends on the
     /// credential's consumer is a cycle error.
-    async fn material_from_producer(
+    async fn resolve_producer(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &Addr,
-        key: &str,
-    ) -> anyhow::Result<Material> {
+    ) -> anyhow::Result<SourceRun> {
         let spec = Arc::clone(self).get_spec(rs.clone(), target).await?;
         let def = Arc::clone(self).get_def(rs.clone(), target).await?;
         if def.target_def.cache.enabled {
@@ -2017,8 +2171,32 @@ impl Engine {
             .link(rs.clone(), Arc::clone(&def.target_def))
             .await
             .with_context(|| format!("link credential source {target}"))?;
+        // P's whole closure, on the credential's edges: a producer that
+        // reaches its consumer is a cycle error here, before any wait (I-W0).
         let meta = Arc::clone(self).meta(rs.clone(), target).await?;
-        self.gate_approval(rs, &spec, &linked)
+        Ok(SourceRun::Producer {
+            target: target.clone(),
+            spec,
+            linked: Arc::new(linked),
+            hashin: meta.hashin,
+        })
+    }
+
+    /// The producer flight's run: P's approval, its execute lock and its
+    /// `execute`, on the owner's `rs`, then its outputs into the store.
+    ///
+    /// Approval is asked here rather than in B, so a producer whose material
+    /// the store already holds never prompts.
+    async fn run_producer(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        target: &Addr,
+        spec: &crate::engine::spec::EngineTargetSpec,
+        linked: &crate::engine::link::LinkedTargetDef,
+        hashin: &str,
+        key: &str,
+    ) -> anyhow::Result<Material> {
+        self.gate_approval(rs, spec, linked)
             .await
             .with_context(|| format!("approval {target}"))?;
 
@@ -2041,9 +2219,9 @@ impl Engine {
             .execute(
                 rs.clone(),
                 target,
-                &spec,
-                &linked,
-                &meta.hashin,
+                spec,
+                linked,
+                hashin,
                 None,
                 crate::engine::execute::ExecuteFlags {
                     // The outputs are material: a failure removes the sandbox
@@ -2086,15 +2264,18 @@ impl Engine {
     ///
     /// Still running at `timeout`, the command is stopped and the source fails
     /// with [`CommandExit::TimedOut`] — a failure, not a cancellation.
-    async fn run_acquire_command(
-        self: &Arc<Self>,
-        rs: &Arc<RequestState>,
-        addr: &Addr,
+    ///
+    /// It runs inside a command flight, which holds no request state and no
+    /// engine (I-W1): the source's credentials are the ones B resolved and C
+    /// took again, its runner one B prepared, and the engine is borrowed only
+    /// for the synchronous presentation.
+    async fn run_flight_command(
+        flight: &CommandFlight,
         source: &SourceDecl,
         req: CommandRequest,
-        chain: &Chain,
-        runners: &WalkRunners,
     ) -> anyhow::Result<Vec<u8>> {
+        let addr = &flight.addr;
+        let fe = &flight.fe;
         let CommandRequest {
             argv,
             env: own_env,
@@ -2125,45 +2306,39 @@ impl Engine {
         );
         let mut presented = CredentialTeardown::none();
         let mut source_mounts = Vec::with_capacity(source.credentials.len());
-        for (i, cred) in source.credentials.iter().enumerate() {
-            let cred_addr = self.parse_credential_addr(cred, addr)?;
-            let cred_spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
-            let cred_def = parse_declaration(&cred_spec)?;
-            // `chain` already holds every one of the source's credential keys,
-            // this one's included; acquiring under it would key this
-            // credential apart from the fetch `acquire_source` just made, and
-            // run its source a second time. Present the first fetch.
-            let under = chain.for_source_credential(i);
-            let acquired = self.acquire_credential(rs, &cred_addr, &under).await?;
-            let source_decl = cred_def.sources.get(acquired.source_index);
-            let present = match source_decl {
-                Some(sd) => cred_def.presentation_for(sd)?,
+        let store_root = fe.store().root().to_path_buf();
+        // What C took again: the fetch B made, presented under the chain it
+        // was acquired under, so a refresh through the helper finds its cell.
+        for (n, acquired) in flight.res.nested.iter().zip(&flight.nested) {
+            let cred_addr = &n.addr;
+            let present = match n.def.sources.get(acquired.source_index) {
+                Some(sd) => n.def.presentation_for(sd)?,
                 None => anyhow::bail!("credential {cred_addr} chose a source that vanished"),
             };
             // Unique per acquisition, not per resolution key: two credentials
             // naming one source-credential resolve to the same key, and a shared
             // directory means one acquisition's teardown deletes the other's
             // files while its subprocess is still reading them.
-            let dir = presented.add_under(self.credential_store().root())?;
-            // A source credential's own declaration may name deferred values too.
-            let cred_refs = self.deferred_refs(&cred_spec, &cred_spec.driver)?;
-            crate::engine::deferred::refuse_in_credential(&cred_refs, &cred_addr)?;
-            let values = self.deferred_values(rs, &cred_refs, &cred_addr).await?;
+            let dir = presented.add_under(&store_root)?;
             let slot = HelperSlot {
-                rs,
+                rs: None,
                 teardown: &mut presented,
-                chain: &under,
+                chain: &n.under,
             };
             source_mounts.push(
-                self.present_material(&cred_addr, present, &acquired, &dir, &values, slot)
-                    .with_context(|| format!("present {cred_addr} to a credential command"))?,
+                fe.with(|e| {
+                    e.present_material(cred_addr, present, acquired, &dir, &n.deferred, slot)
+                })?
+                .with_context(|| format!("present {cred_addr} to a credential command"))?,
             );
         }
-        let store_root = self.credential_store().root().to_path_buf();
-        let mounts = finish_presented(&self.presenters, source_mounts, || {
-            presented.add_under(&store_root)
-        })
-        .context("present the per-consumer documents to a credential command")?;
+        let mounts = fe
+            .with(|e| {
+                finish_presented(&e.presenters, source_mounts, || {
+                    presented.add_under(&store_root)
+                })
+            })?
+            .context("present the per-consumer documents to a credential command")?;
         for mount in mounts {
             for (k, v) in mount.env {
                 // The source's `env` and a credential it names both setting
@@ -2188,8 +2363,8 @@ impl Engine {
         // build inside a command, off the credential's graph.
         let prepared = runner
             .map(|r| {
-                let runner_addr = self.parse_credential_addr(r, addr)?;
-                runners.get(&runner_addr).ok_or_else(|| {
+                let runner_addr = parse_credential_addr(r, addr)?;
+                flight.res.runners.get(&runner_addr).ok_or_else(|| {
                     anyhow::Error::new(RunnerNotResolved {
                         credential: addr.clone(),
                         source: source.label(),
@@ -2212,7 +2387,7 @@ impl Engine {
             program: program_path,
             args: args.iter().map(std::ffi::OsString::from).collect(),
             env,
-            cwd: self.cfg.root.clone(),
+            cwd: fe.root.clone(),
             stdin: hproc::proc_exec::StdioSpec::Null,
             stdout: hproc::proc_exec::StdioSpec::Piped,
             stderr: hproc::proc_exec::StdioSpec::Piped,
@@ -2232,7 +2407,7 @@ impl Engine {
         // build: the walk resolved the runner already).
         let deadline = hcore::hasync::StdCancellationToken::new();
         let _watchdog = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(enclose::enclose!(
-            (rs.ctoken() => parent, deadline => token) async move {
+            (flight.seed.token => parent, deadline => token) async move {
                 tokio::select! {
                     biased;
                     () = hcore::hasync::Cancellable::cancelled(&parent) => token.cancel(),
@@ -2356,7 +2531,7 @@ impl Engine {
                 .await
                 .with_context(|| format!("resolve deferred values for credential {}", rc.addr))?;
             let slot = HelperSlot {
-                rs,
+                rs: Some(rs),
                 teardown: &mut teardown,
                 chain: &chain,
             };
@@ -2548,6 +2723,48 @@ impl Engine {
             .with_context(|| format!("forget credential {addr}"))
     }
 
+    /// Test-only: every credential flight in the air in this process.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn credential_flights_for_test(&self) -> usize {
+        self.credential_cache
+            .cells
+            .lock()
+            .values()
+            .map(|c| c.flights.len())
+            .sum()
+    }
+
+    /// Test-only: the waiters attached to `addr`'s flights, under every
+    /// parent identity.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn credential_waiters_for_test(&self, addr: &Addr) -> usize {
+        self.credential_cache
+            .cells_of(&addr.format())
+            .iter()
+            .map(|c| c.flights.waiters())
+            .sum()
+    }
+
+    /// Test-only: the furthest phase of `addr`'s flights, if any is in the air.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn credential_phase_for_test(
+        &self,
+        addr: &Addr,
+    ) -> Option<crate::engine::credential_flight::Phase> {
+        self.credential_cache
+            .cells_of(&addr.format())
+            .iter()
+            .filter_map(|c| c.flights.phase())
+            .max_by_key(|p| *p as u8)
+    }
+
+    /// Test-only: how many phase-B walks this engine ran (T24).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn credential_walks_for_test(&self) -> usize {
+        self.credential_walks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn credential_store(&self) -> CredentialStore {
         CredentialStore::new(&self.home)
     }
@@ -2644,23 +2861,37 @@ impl CredentialLock {
 /// host, which answers from the material it presented and refreshes only from
 /// the *index of the winning source*.
 pub(crate) struct HelperSlot<'a> {
-    pub(crate) rs: &'a Arc<RequestState>,
+    /// The consumer's request, or `None` inside a command flight, which
+    /// holds none (I-W1).
+    pub(crate) rs: Option<&'a Arc<RequestState>>,
     pub(crate) teardown: &'a mut CredentialTeardown,
     /// The chain the material was acquired under, which names its cache cell.
     pub(crate) chain: &'a Chain,
 }
 
 /// The engine, as the helper socket sees it.
+///
+/// It holds the engine weakly: a command flight's socket must not keep the
+/// engine alive (§10 A2).
 struct EngineHelperHost {
-    engine: Arc<Engine>,
-    rs: Arc<RequestState>,
+    engine: std::sync::Weak<Engine>,
+    /// `None` for a command flight's socket.
+    rs: Option<Arc<RequestState>>,
+}
+
+impl EngineHelperHost {
+    fn engine(&self) -> anyhow::Result<Arc<Engine>> {
+        self.engine
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the engine shut down"))
+    }
 }
 
 #[async_trait::async_trait]
 impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
     fn reads_request(&self, component: &str) -> anyhow::Result<bool> {
         Ok(self
-            .engine
+            .engine()?
             .presenter(component)?
             .declaration()
             .reads_request)
@@ -2671,7 +2902,7 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
         component: &str,
         req: &hplugin::credential::RespondRequest,
     ) -> anyhow::Result<Vec<u8>> {
-        self.engine.presenter(component)?.respond(req)
+        self.engine()?.presenter(component)?.respond(req)
     }
 
     async fn refresh(
@@ -2680,8 +2911,15 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
         source_index: usize,
         chain: &Chain,
     ) -> anyhow::Result<Material> {
-        self.engine
-            .refresh_credential_source(&self.rs, credential, source_index, chain)
+        let engine = self.engine()?;
+        // A command flight's socket has no request: its refresh gets its own
+        // (part C replaces this with refresh mode, which needs none).
+        let rs = match &self.rs {
+            Some(rs) => Arc::clone(rs),
+            None => engine.new_state(),
+        };
+        engine
+            .refresh_credential_source(&rs, credential, source_index, chain)
             .await
     }
 }
@@ -2727,12 +2965,12 @@ impl CredentialTeardown {
     fn helper_socket(
         &mut self,
         engine: &Arc<Engine>,
-        rs: &Arc<RequestState>,
+        rs: Option<&Arc<RequestState>>,
     ) -> anyhow::Result<&crate::engine::credential_socket::HelperSocket> {
         if self.socket.is_none() {
             let host = Arc::new(EngineHelperHost {
-                engine: Arc::clone(engine),
-                rs: Arc::clone(rs),
+                engine: Arc::downgrade(engine),
+                rs: rs.cloned(),
             });
             self.socket = Some(crate::engine::credential_socket::HelperSocket::bind(
                 Path::new(hexecrunner::session::SOCKET_ROOT),
@@ -3000,8 +3238,6 @@ struct EngineSourceCtx<'a> {
     rs: &'a Arc<RequestState>,
     addr: &'a Addr,
     source: &'a SourceDecl,
-    /// `None` on a probe, which runs no command of the source's own.
-    chain: Option<&'a Chain>,
     /// The runners the walk resolved: `resolves` adds the one it names, and
     /// `run_command` runs only under one of them.
     runners: &'a WalkRunners,
@@ -3027,16 +3263,455 @@ impl SourceContext for EngineSourceCtx<'_> {
             .await
     }
 
-    async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
-        let Some(chain) = self.chain else {
-            anyhow::bail!("a source's probe runs no command of its own; it asks `resolves`");
-        };
-        let stdout = self
+    async fn run_command(&self, _req: CommandRequest) -> anyhow::Result<CommandOutput> {
+        // A source runs its command in its flight's own context
+        // (`FlightSourceCtx`), never in its probe's.
+        anyhow::bail!(
+            "credential {}: a source's probe runs no command of its own ({}); it asks `resolves`",
+            self.addr,
+            self.source.label()
+        )
+    }
+}
+
+/// How many times a fetch goes round when a nested credential lapses between
+/// B and its flight, as the admission lapse rule does.
+const LAPSE_ROUNDS: usize = 3;
+
+/// Past the source's own `timeout`, how long heph waits for a command to
+/// report its own timeout before it stops the source itself (D-W13).
+const SOURCE_BOUND_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Who started a flight: what it publishes to the cell with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Fetch,
+    Refresh,
+}
+
+/// What phase B resolved for one credential under one chain: the source, its
+/// resolution key, and everything the source run needs, so phase C reaches no
+/// engine edge. It holds no material and no `EResult`; it is dropped with the
+/// request.
+pub(crate) struct Resolution {
+    def: Arc<CredentialDef>,
+    index: usize,
+    key: String,
+    /// The source's own credentials, in order.
+    nested: Vec<NestedDecl>,
+    runners: Arc<WalkRunners>,
+    run: SourceRun,
+}
+
+impl Resolution {
+    fn source(&self, addr: &Addr) -> anyhow::Result<&SourceDecl> {
+        self.def.sources.get(self.index).ok_or_else(|| {
+            anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
+        })
+    }
+}
+
+/// One of a source's own credentials, as B resolved it.
+struct NestedDecl {
+    addr: Addr,
+    /// The chain it was acquired under.
+    under: Chain,
+    key: String,
+    def: Arc<CredentialDef>,
+    deferred: BTreeMap<String, String>,
+}
+
+/// What phase C runs.
+enum SourceRun {
+    /// A source component's `acquire`: a command flight.
+    Component {
+        kind: Arc<dyn CredentialSource>,
+        config: serde_json::Value,
+    },
+    /// Another credential's material.
+    Delegated { target: Addr, chain: Chain },
+    /// A producer target's outputs: a producer flight.
+    Producer {
+        target: Addr,
+        spec: Arc<crate::engine::spec::EngineTargetSpec>,
+        linked: Arc<crate::engine::link::LinkedTargetDef>,
+        hashin: String,
+    },
+}
+
+/// What a command flight holds of the engine: no `new_state`, no
+/// `result_addr`, no `RequestState` (I-W1). The engine itself is borrowed
+/// only for synchronous calls, so a flight never keeps it alive across an
+/// await, and the engine's drop cancels `token`.
+#[derive(Clone)]
+struct FlightEngine {
+    engine: std::sync::Weak<Engine>,
+    token: hcore::hasync::StdCancellationToken,
+    lock: Arc<CredentialLock>,
+    home: PathBuf,
+    root: PathBuf,
+}
+
+impl FlightEngine {
+    fn of(engine: &Arc<Engine>) -> Self {
+        Self {
+            engine: Arc::downgrade(engine),
+            token: engine.credential_flights.clone(),
+            lock: Arc::clone(&engine.credential_lock),
+            home: engine.home.to_path_buf(),
+            root: engine.cfg.root.clone(),
+        }
+    }
+
+    fn store(&self) -> crate::engine::credential_store::CredentialStore {
+        crate::engine::credential_store::CredentialStore::new(&self.home)
+    }
+
+    /// Run `f` on the engine, synchronously.
+    fn with<R>(&self, f: impl FnOnce(&Arc<Engine>) -> R) -> anyhow::Result<R> {
+        let engine = self
             .engine
-            .run_acquire_command(self.rs, self.addr, self.source, req, chain, self.runners)
-            .await?;
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the engine shut down"))?;
+        Ok(f(&engine))
+    }
+}
+
+/// A command flight: its own task, on its own token (§10 A2).
+struct CommandFlight {
+    fe: FlightEngine,
+    cell: Arc<CredentialCell>,
+    addr: Addr,
+    res: Arc<Resolution>,
+    /// The source's own credentials, as C took them.
+    nested: Vec<Acquired>,
+    origin: Origin,
+    seed: Seed,
+}
+
+impl CommandFlight {
+    async fn run(self) -> FlightOutcome {
+        let _remove = RemoveOnExit {
+            cell: Arc::clone(&self.cell),
+            key: self.res.key.clone(),
+            id: self.seed.id,
+        };
+        // The engine's drop ends the flight, and its command with it.
+        let _engine_gone = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(
+            enclose::enclose!((self.fe.token => parent, self.seed.token => token) async move {
+                tokio::select! {
+                    () = hcore::hasync::Cancellable::cancelled(&parent) => token.cancel(),
+                    () = hcore::hasync::Cancellable::cancelled(&token) => {}
+                }
+            }),
+        ));
+        self.body().await.map_err(Arc::new)
+    }
+
+    async fn body(&self) -> anyhow::Result<Acquired> {
+        let key = self.res.key.as_str();
+        let addr = &self.addr;
+        let source = self.res.source(addr)?;
+        let SourceRun::Component { kind, config } = &self.res.run else {
+            anyhow::bail!("credential {addr}: a command flight for a source that runs no command");
+        };
+
+        // Cross-process lock, so two concurrent `heph` invocations do not both
+        // drive an interactive vendor CLI for the same credential.
+        self.seed.phase.set(Phase::AwaitingOtherProcess);
+        let _guard = match self.fe.lock.try_write(key)? {
+            Some(g) => g,
+            None => tokio::select! {
+                biased;
+                () = hcore::hasync::Cancellable::cancelled(&self.seed.token) => {
+                    return Err(FlightCancelled.into());
+                }
+                g = self.fe.lock.write(key) => g.with_context(|| format!("lock credential {addr}"))?,
+            },
+        };
+        // Re-check under the lock: the process we waited for may have just
+        // written the entry.
+        if let Some(a) = self.cell.usable_under(SystemTime::now(), key) {
+            return Ok(a);
+        }
+        if let Some(hit) = self.fe.store().get(key, SystemTime::now()) {
+            let a = from_store(hit, &self.res);
+            self.publish(&a);
+            return Ok(a);
+        }
+        let now = SystemTime::now();
+        for (n, got) in self.res.nested.iter().zip(&self.nested) {
+            if !got.material.usable_at(now, got.acquired_at) {
+                return Err(InputsLapsed {
+                    credential: n.addr.clone(),
+                }
+                .into());
+            }
+        }
+
+        self.seed.phase.set(Phase::Running);
+        let acquired_at = SystemTime::now();
+        let ctx = FlightSourceCtx {
+            flight: self,
+            source,
+        };
+        let bound = source_bound(source);
+        let got = match tokio::time::timeout(bound, kind.acquire(&ctx, config)).await {
+            Ok(got) => got,
+            Err(_) => {
+                self.seed.token.cancel_timed_out();
+                Err(SourceTimedOut {
+                    credential: addr.clone(),
+                    label: source.label(),
+                    after: bound,
+                }
+                .into())
+            }
+        };
+        let material = match got.map_err(|e| acquire_failed(e, addr, source))? {
+            SourceAcquired::Material(m) => m,
+            // Typed, never text: the same refusal a stale session gets, so
+            // `heph auth login` is what the error offers.
+            SourceAcquired::NeedsLogin { argv } => {
+                return Err(AuthRequiredError {
+                    addr: addr.clone(),
+                    source: source.label(),
+                    login: argv,
+                }
+                .into());
+            }
+        };
+        let acquired = self.fe.with(|e| {
+            e.finish_acquired(
+                addr,
+                &self.res.def,
+                self.res.index,
+                source,
+                material,
+                key,
+                acquired_at,
+            )
+        })??;
+        self.publish(&acquired);
+        Ok(acquired)
+    }
+
+    /// Publish to the cell, whether or not a waiter is left (D-W12).
+    fn publish(&self, acquired: &Acquired) {
+        match self.origin {
+            Origin::Fetch => self.cell.set(acquired.clone()),
+            Origin::Refresh => self.cell.set_refreshed(acquired.clone()),
+        }
+    }
+}
+
+/// heph's bound on one source run (D-W13): an `exec` source's own `timeout`
+/// plus a grace for it to report its own, or the default.
+fn source_bound(source: &SourceDecl) -> std::time::Duration {
+    match &source.kind {
+        hbuiltins::plugincredential::source::SourceKind::Exec { timeout, .. } => {
+            timeout.saturating_add(SOURCE_BOUND_GRACE)
+        }
+        _ => hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
+    }
+}
+
+/// A source's context inside its command flight: the program lookup and
+/// `run_command` through a runner B prepared, and nothing else (I-W7).
+struct FlightSourceCtx<'a> {
+    flight: &'a CommandFlight,
+    source: &'a SourceDecl,
+}
+
+#[async_trait::async_trait]
+impl SourceContext for FlightSourceCtx<'_> {
+    fn root(&self) -> &Path {
+        &self.flight.fe.root
+    }
+
+    fn env(&self, name: &str) -> Option<String> {
+        host_env(name)
+    }
+
+    async fn resolves(
+        &self,
+        program: &str,
+        runner: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(runner) = runner else {
+            return Ok(probe_local(&self.flight.fe.root, program));
+        };
+        let runner_addr = parse_credential_addr(runner, &self.flight.addr)?;
+        let prepared = self.flight.res.runners.get(&runner_addr).ok_or_else(|| {
+            anyhow::Error::new(RunnerNotResolved {
+                credential: self.flight.addr.clone(),
+                source: self.source.label(),
+                runner: runner_addr.clone(),
+            })
+        })?;
+        probe_under(
+            &prepared,
+            &self.flight.fe.root,
+            program,
+            &runner_addr,
+            &self.flight.seed.token,
+        )
+        .await
+    }
+
+    async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
+        let stdout = Engine::run_flight_command(self.flight, self.source, req).await?;
         Ok(CommandOutput { stdout })
     }
+}
+
+/// Wait on a flight, attached; leaving by the request's cancel is a cancel
+/// (D-W12).
+async fn await_flight(
+    token: &hcore::hasync::StdCancellationToken,
+    attached: Attached,
+    done: FlightFuture,
+) -> anyhow::Result<Acquired> {
+    tokio::select! {
+        biased;
+        () = hcore::hasync::Cancellable::cancelled(token) => {
+            drop(attached);
+            Err(hplugin::error::CancelledError.into())
+        }
+        r = done => {
+            attached.settle();
+            r.map_err(hcore::hmemoizer::unwrap_arc_err)
+        }
+    }
+}
+
+impl Engine {
+    /// Join or create the producer flight on `res`'s key.
+    ///
+    /// It runs on its owner's state, polled by whichever waiter polls it; the
+    /// owner leaving (cancelled, or its wait dropped) cancels it, and its
+    /// joiners start again from phase A, one of them as the new owner (I-W5).
+    async fn join_producer_flight(
+        self: &Arc<Self>,
+        crs: &Arc<RequestState>,
+        cell: &Arc<CredentialCell>,
+        addr: &Addr,
+        res: &Arc<Resolution>,
+    ) -> anyhow::Result<Acquired> {
+        let (id, owner, done) =
+            cell.flights
+                .join_or_create(&res.key, FlightKind::Producer, |seed| {
+                    let fut = enclose::enclose!((self => engine, crs, cell, addr, res) async move {
+                        let _remove = RemoveOnExit {
+                            cell: Arc::clone(&cell),
+                            key: res.key.clone(),
+                            id: seed.id,
+                        };
+                        seed.phase.set(Phase::Running);
+                        let run = engine.producer_flight(&crs, &addr, &res);
+                        tokio::select! {
+                            biased;
+                            () = hcore::hasync::Cancellable::cancelled(&seed.token) => {
+                                Err(Arc::new(anyhow::Error::new(FlightCancelled)))
+                            }
+                            r = run => r.map_err(Arc::new),
+                        }
+                    });
+                    fut.boxed().shared()
+                });
+        let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
+        await_flight(crs.ctoken(), attached, done).await
+    }
+
+    async fn producer_flight(
+        self: &Arc<Self>,
+        crs: &Arc<RequestState>,
+        addr: &Addr,
+        res: &Resolution,
+    ) -> anyhow::Result<Acquired> {
+        let SourceRun::Producer {
+            target,
+            spec,
+            linked,
+            hashin,
+        } = &res.run
+        else {
+            anyhow::bail!("credential {addr}: a producer flight for a source with no producer");
+        };
+        let source = res.source(addr)?;
+        let key = res.key.as_str();
+        let _guard = self
+            .credential_lock_guard(key)
+            .await
+            .with_context(|| format!("lock credential {addr}"))?;
+        if let Some(hit) = self.credential_store().get(key, SystemTime::now()) {
+            return Ok(from_store(hit, res));
+        }
+        let acquired_at = SystemTime::now();
+        let material = self
+            .run_producer(crs, target, spec, linked, hashin, key)
+            .await
+            .map_err(|e| acquire_failed(e, addr, source))?;
+        self.finish_acquired(
+            addr,
+            &res.def,
+            res.index,
+            source,
+            material,
+            key,
+            acquired_at,
+        )
+    }
+}
+
+/// What the store holds, as an [`Acquired`] from source `res.index`.
+fn from_store(hit: crate::engine::credential_store::Hit, res: &Resolution) -> Acquired {
+    redact_plugin_logs(&hit.material);
+    Acquired {
+        material: hit.material,
+        source: hit.source,
+        source_index: res.index,
+        acquired_at: hit.acquired_at,
+        key: res.key.clone(),
+        from_disk: true,
+    }
+}
+
+/// A source run's failure, naming the credential and its source, unless it
+/// is a loop, whose path names each hop already.
+fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow::Error {
+    if hcore::hmemoizer::find::<CredentialLoop>(&e).is_some() {
+        return e;
+    }
+    let sign_in = !source_login(source).is_empty()
+        && hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
+    e.context(AcquireFailed {
+        addr: addr.clone(),
+        source: source.label(),
+        sign_in,
+    })
+}
+
+fn panic_message(e: tokio::task::JoinError) -> String {
+    if !e.is_panic() {
+        return "the flight's task was cancelled".to_owned();
+    }
+    let payload = e.into_panic();
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no message".to_owned())
+}
+
+/// Resolve an address written in a credential declaration.
+///
+/// Relative to the *declaring credential's* package, not the consumer's:
+/// a chain is written once and read from everywhere, so what `:vault` means
+/// must not depend on who asked.
+fn parse_credential_addr(raw: &str, from: &Addr) -> anyhow::Result<Addr> {
+    hmodel::htaddr::parse_addr_with_base(raw, &from.package)
+        .with_context(|| format!("credential {from} names {raw:?}"))
 }
 
 /// The absolute path of this heph binary, for a config document that calls back.

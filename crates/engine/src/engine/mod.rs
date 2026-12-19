@@ -31,6 +31,7 @@ pub use approval::{ApprovalHandler, ApprovalNotice, ApprovalRequest, read_notice
 pub mod codegen_lock;
 pub mod credential;
 mod credential_claims;
+pub mod credential_flight;
 pub mod credential_presenter;
 pub mod credential_socket;
 pub mod credential_store;
