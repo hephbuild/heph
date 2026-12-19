@@ -4802,12 +4802,10 @@ async fn await_flight(
     }
 }
 
-/// A source's own `timeout`, which D33's bound never exceeds.
+/// A source's own `timeout`, which D33's bound never exceeds:
+/// [`SOURCE_DEFAULT_BOUND`] for a source that runs no command.
 fn source_timeout(source: &SourceDecl) -> std::time::Duration {
-    match &source.kind {
-        hbuiltins::plugincredential::source::SourceKind::Exec { timeout, .. } => *timeout,
-        _ => hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
-    }
+    source.command_timeout().unwrap_or(SOURCE_DEFAULT_BOUND)
 }
 
 impl Engine {
