@@ -91,8 +91,10 @@ async fn remote_cache_cold_warm_hot() {
 /// differently per source and miss on every machine but the one that built it.
 ///
 /// `dep` has two named output groups and a support file; `top` picks one of
-/// the groups. `top` prints a random value, so an unchanged output proves a
-/// cache hit.
+/// the groups, `top_y` the other and `top_all` none. Each key holds only the
+/// entries its selection picks (k2), so a source that lost an entry's group
+/// would key them differently too. Each dependent prints a random value, so
+/// an unchanged output proves a cache hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dependents_key_is_the_same_from_a_fresh_run_a_local_hit_and_a_remote_hit() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -116,37 +118,100 @@ target(
     run = 'cat "$SRC" > $OUT && echo $RANDOM$RANDOM$RANDOM >> $OUT',
     out = "top.txt",
 )
+target(
+    name = "top_y",
+    driver = "bash",
+    deps = [":dep|y"],
+    run = 'cat "$SRC" > $OUT && echo $RANDOM$RANDOM$RANDOM >> $OUT',
+    out = "top_y.txt",
+)
+target(
+    name = "top_all",
+    driver = "bash",
+    deps = [":dep"],
+    run = 'echo $RANDOM$RANDOM$RANDOM > $OUT',
+    out = "top_all.txt",
+)
 "#,
     )
     .expect("write BUILD");
+    const TOPS: [&str; 3] = ["//pkg:top", "//pkg:top_y", "//pkg:top_all"];
 
-    // Cold: `dep` and `top` execute; `top`'s key folds `dep`'s fresh metas.
+    // Cold: `dep` and every dependent execute on one request; each key folds
+    // `dep`'s fresh metas.
     let cold = build_engine(root.path(), &remote_uri);
-    let (out_cold, key_cold) = crate::common::run_drain_hashin(&cold, "//pkg:top").await;
-    assert!(out_cold.starts_with("aye"), "top read dep|x: {out_cold:?}");
+    let built_cold = outs_and_keys(&cold, &TOPS).await;
+    assert!(
+        built_cold[0].0.starts_with("aye"),
+        "top read dep|x: {built_cold:?}"
+    );
+    assert!(
+        built_cold[1].0.starts_with("bee"),
+        "top_y read dep|y: {built_cold:?}"
+    );
     drop(cold);
 
     // Local hit: the next invocation reads `dep`'s metas from its local
     // manifest. No remote, so nothing can come from there.
     let local = build_engine_with_remote(root.path(), None);
-    let (out_local, key_local) = crate::common::run_drain_hashin(&local, "//pkg:top").await;
+    let built_local = outs_and_keys(&local, &TOPS).await;
     drop(local);
-    assert_eq!(
-        key_local, key_cold,
-        "a local hit keys `top` as the fresh run did"
-    );
-    assert_eq!(out_local, out_cold, "`top` was a local cache hit");
+    for ((addr, cold), local) in TOPS.iter().zip(&built_cold).zip(&built_local) {
+        assert_eq!(
+            local.1, cold.1,
+            "a local hit keys `{addr}` as the fresh run did"
+        );
+        assert_eq!(local.0, cold.0, "`{addr}` was a local cache hit");
+    }
 
-    // Remote hit: an empty local cache pulls `dep`'s manifest, and `top`'s,
-    // from the remote.
+    // Remote hit: an empty local cache pulls `dep`'s manifest, and each
+    // dependent's, from the remote.
     std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache")).expect("rm local cache");
     let warm = build_engine(root.path(), &remote_uri);
-    let (out_remote, key_remote) = crate::common::run_drain_hashin(&warm, "//pkg:top").await;
-    assert_eq!(
-        key_remote, key_cold,
-        "a remote hit keys `top` as the fresh run did"
-    );
-    assert_eq!(out_remote, out_cold, "`top` was a remote cache hit");
+    let built_remote = outs_and_keys(&warm, &TOPS).await;
+    for ((addr, cold), remote) in TOPS.iter().zip(&built_cold).zip(&built_remote) {
+        assert_eq!(
+            remote.1, cold.1,
+            "a remote hit keys `{addr}` as the fresh run did"
+        );
+        assert_eq!(remote.0, cold.0, "`{addr}` was a remote cache hit");
+    }
+}
+
+/// Build `addrs` concurrently on one request, after which each one's artifact
+/// string and the `hashin` that request keyed it on; background uploads
+/// drained.
+async fn outs_and_keys(
+    engine: &Arc<heph::engine::Engine>,
+    addrs: &[&str],
+) -> Vec<(String, String)> {
+    let rs = engine.new_state();
+    let futs = addrs.iter().map(|a| {
+        let (engine, rs) = (Arc::clone(engine), Arc::clone(&rs));
+        async move {
+            let addr = heph::htaddr::parse_addr(a).expect("parse addr");
+            let r = Arc::clone(&engine)
+                .result_addr(
+                    Arc::clone(&rs),
+                    &addr,
+                    heph::engine::OutputMatcher::All,
+                    &heph::engine::ResultOptions::default(),
+                )
+                .await
+                .expect("run target");
+            let out = artifact_string(&r);
+            drop(r);
+            let hashin = engine
+                .meta(rs, &addr)
+                .await
+                .expect("hashin of the run")
+                .hashin;
+            (out, hashin)
+        }
+    });
+    let built = futures::future::join_all(futs).await;
+    crate::common::drain(rs).await;
+    built
 }
 
 /// Total bytes of every file under `dir`.
@@ -189,27 +254,36 @@ async fn remote_pull_is_lazy_per_output() {
     std::fs::write(
         root.path().join("pkg").join("BUILD"),
         r#"
-dep = target(
+target(
     name = "dep",
     driver = "bash",
-    run = "head -c 3000000 /dev/urandom | base64 > $OUT",
-    out = "dep.txt",
+    run = "head -c 3000000 /dev/urandom | base64 > $OUT_BIG; echo small > $OUT_SMALL",
+    out = {"big": "dep.txt", "small": "small.txt"},
 )
 
 target(
     name = "top",
     driver = "bash",
     run = "echo $RANDOM$RANDOM$RANDOM$(wc -c < $SRC_DEP) > $OUT",
-    deps = {"dep": dep},
+    deps = {"dep": ":dep|big"},
     out = "top.txt",
+)
+
+target(
+    name = "top_small",
+    driver = "bash",
+    run = "echo $RANDOM$RANDOM$RANDOM$(cat $SRC_DEP) > $OUT",
+    deps = {"dep": ":dep|small"},
+    out = "top_small.txt",
 )
 "#,
     )
     .expect("write BUILD");
 
-    // ---- COLD: build both, push both to the remote. ----
+    // ---- COLD: build all three, push them to the remote. ----
     let cold = build_engine(root.path(), &remote_uri);
     let top_cold = run_drain(&cold, "//pkg:top").await;
+    let top_small_cold = run_drain(&cold, "//pkg:top_small").await;
     let dep_cold = run_drain(&cold, "//pkg:dep").await;
     let dep_bytes = dep_cold.len() as u64;
     assert!(
@@ -228,13 +302,38 @@ target(
         top_warm, top_cold,
         "warm run must serve the remote-cached output, not re-execute"
     );
+    let top_small_warm = run_drain(&warm, "//pkg:top_small").await;
+    assert_eq!(
+        top_small_warm, top_small_cold,
+        "a consumer of the other group is a remote hit too"
+    );
 
     let after_top = dir_bytes(&local_cache);
     assert!(
         after_top < dep_bytes / 2,
-        "resolving //pkg:top pulled {after_top} bytes into the local cache — \
-         //pkg:dep's {dep_bytes}-byte output was downloaded despite only its \
-         hashout being needed"
+        "resolving //pkg:top and //pkg:top_small pulled {after_top} bytes into \
+         the local cache — //pkg:dep's {dep_bytes}-byte output was downloaded \
+         despite only its hashouts being needed"
+    );
+
+    // ---- Asking for dep's small group pulls that group alone. ----
+    let rs = warm.new_state();
+    let small = Arc::clone(&warm)
+        .result_addr(
+            rs.clone(),
+            &heph::htaddr::parse_addr("//pkg:dep").expect("parse addr"),
+            heph::engine::OutputMatcher::Exact(vec!["small".to_string()]),
+            &heph::engine::ResultOptions::default(),
+        )
+        .await
+        .expect("dep|small");
+    assert_eq!(artifact_string(&small), "small\n");
+    drop(small);
+    crate::common::drain(rs).await;
+    let after_small = dir_bytes(&local_cache);
+    assert!(
+        after_small < dep_bytes / 2,
+        "pulling //pkg:dep|small downloaded the big group too: {after_small} bytes"
     );
 
     // ---- Asking for dep's output pulls exactly that blob, on demand. ----
