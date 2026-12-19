@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(
             deps.get("testmain"),
             Some(&Value::List(vec![Value::String(
-                "//pkg:build_testmain_lib".to_string()
+                "//pkg:build_testmain_lib|a".to_string()
             )])),
             "deps must have the testmain group: {:?}",
             deps.keys().collect::<Vec<_>>()

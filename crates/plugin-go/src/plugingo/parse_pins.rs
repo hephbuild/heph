@@ -142,14 +142,16 @@ async fn compile() {
     // tool hint (D19), which is off every hash: `hash` did not. All but
     // `outputs` moved when the pin stopped taking the SDK's platform from the
     // machine running it (`HOST`); no production hash did. `hash` and
-    // `raw_def` moved with 6, when `-lang` joined the def.
+    // `raw_def` moved with 6, when `-lang` joined the def, and with 7, when
+    // the export data split off (`export_file`; this spec declares no
+    // `export` group, so it stays unsplit).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "b39ae274ea4c521f",
+            "1295e51d639792ec",
             13766703830203519830,
             10521890657529364954,
-            9109511035229562739
+            8852280943964926235
         )
     );
 }

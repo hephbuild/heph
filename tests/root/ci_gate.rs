@@ -1030,6 +1030,14 @@ fn go_smoke_runs_inside_tst() {
             "ci-go-smoke keeps plugingo-e2e's {binary}: {smoke}"
         );
     }
+    // One test of its binary, not the whole binary: the rest of split_export
+    // checks heph's own logic, the same on every platform.
+    assert!(
+        smoke.contains(
+            "(binary_id(plugingo-e2e::split_export) & test(=split_binary_with_asm_and_x_sys_links))"
+        ),
+        "ci-go-smoke keeps split_export's link smoke: {smoke}"
+    );
 }
 
 /// The shard list, the partition's denominator and the count check agree.

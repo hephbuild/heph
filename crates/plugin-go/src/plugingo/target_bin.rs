@@ -196,11 +196,11 @@ mod tests {
         assert_eq!(strs(&spec, "import_paths"), vec!["fmt".to_string()]);
         assert_eq!(
             group(&spec, &import_path_to_dep_group("example.com/cmd")),
-            vec!["//cmd:build_lib".to_string()]
+            vec!["//cmd:build_lib|a".to_string()]
         );
         assert_eq!(
             group(&spec, &import_path_to_dep_group("fmt")),
-            vec!["//@heph/go/std/fmt:build_lib".to_string()]
+            vec!["//@heph/go/std/fmt:build_lib|a".to_string()]
         );
     }
 

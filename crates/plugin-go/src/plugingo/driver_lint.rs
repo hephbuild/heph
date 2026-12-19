@@ -4,8 +4,8 @@
 //! it runs the hermetic `heph-govet` binary (an `x/tools` unitchecker, built as
 //! an ordinary Go target and staged read-only). It analyzes exactly ONE package:
 //!
-//!   - dep type info  → export data `.a` archives, via the `lib_*` dep groups
-//!     (identical wiring to `go_compile`'s importcfg);
+//!   - dep type info  → export data, via the `lib_*` dep groups (identical
+//!     wiring to `go_compile`'s importcfg): a non-std dep's `.x`, std's `.a`;
 //!   - dep facts      → each dep's `lint.facts`, via the `facts_*` dep groups;
 //!   - own facts out  → `lint.facts` (the `facts` output group), consumed by
 //!     dependents;
@@ -1139,7 +1139,7 @@ impl ManagedDriver for GoLintFixDriver {
 // Provider-facing spec builder
 // ---------------------------------------------------------------------------
 
-use crate::plugingo::addr_util::import_path_to_dep_group;
+use crate::plugingo::addr_util::{LibUse, import_path_to_dep_group, lib_dep_ref};
 use crate::plugingo::factors::Factors;
 use crate::plugingo::listed;
 use crate::plugingo::pkg_analysis::GoModule;
@@ -1176,10 +1176,16 @@ pub struct LintParams<'a> {
 pub fn build_lint_spec(p: LintParams) -> TargetSpec {
     let str_one = |a: &Addr| Value::List(vec![Value::String(a.format())]);
 
+    // Type information only, as a compile reads it (I4).
     let mut deps: BTreeMap<String, Value> = p
         .transitive_libs
         .iter()
-        .map(|(import_path, dep_addr)| (import_path_to_dep_group(import_path), str_one(dep_addr)))
+        .map(|(import_path, dep_addr)| {
+            (
+                import_path_to_dep_group(import_path),
+                Value::List(vec![Value::String(lib_dep_ref(dep_addr, LibUse::Types))]),
+            )
+        })
         .collect();
     for (import_path, lint_addr) in p.facts_libs {
         // `|facts` selects the analyze target's facts output ONLY. Without it the
