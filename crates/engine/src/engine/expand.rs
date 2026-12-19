@@ -4,7 +4,9 @@ use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
 use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::error::{InputDefFailed, MultiError};
+use crate::engine::group_select::{GroupSelectionRefused, Selection, select};
 use crate::engine::invoke::EntrypointAsInput;
+use crate::engine::meta::matcher_for;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
 use async_recursion::async_recursion;
@@ -301,6 +303,80 @@ impl std::fmt::Display for PartialExpansion {
 
 impl std::error::Error for PartialExpansion {}
 
+/// The reference a selection on a group came from, as its author wrote it:
+/// what a refusal names. For a pass-through (`:G|x` on `G = [":H"]`) it stays
+/// the outer `:G|x` all the way down, not the `:H|x` it became.
+#[derive(Clone, Copy)]
+struct SelectedBy<'a> {
+    /// The target (or group) whose declaration lists `input`.
+    consumer: &'a Addr,
+    input: &'a TargetAddr,
+}
+
+/// A transparent group met by the walk: its reference, who declared that
+/// reference, and where its selection came from.
+struct GroupRef<'a> {
+    group: &'a Input,
+    /// The target or group whose declaration lists `group`.
+    declarer: &'a Addr,
+    selected_by: SelectedBy<'a>,
+}
+
+/// A filter on a transparent group's reference (`:G[f]`, `:G|x[f]`). A group
+/// has no outputs of its own, and the filter cannot be pushed down onto its
+/// members, which may filter or select their own; dropped silently before.
+#[derive(Debug)]
+pub(crate) struct FilteredGroupRef {
+    pub(crate) consumer: Addr,
+    pub(crate) input: TargetAddr,
+}
+
+impl std::fmt::Display for FilteredGroupRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { consumer, input } = self;
+        let group = &input.r#ref;
+        write!(
+            f,
+            "{consumer}: input \"{input}\": {group} is a transparent group, which has no \
+             outputs of its own to filter. Filter its members in {group}, or depend on a \
+             member directly with the filter."
+        )
+    }
+}
+
+impl std::error::Error for FilteredGroupRef {}
+
+/// The one-release notice (D13 migration) that `:G|x` on a group of one
+/// unnamed dep now takes only `x` of that dep, where it took every group:
+/// named with the groups the consumer no longer stages. Only when there are
+/// any: a dep that declares nothing else loses nothing.
+fn warn_narrowed(selected_by: SelectedBy<'_>, group: &Addr, member: &Input, dep: &TargetDef) {
+    let Some(kept) = member.r#ref.output.as_deref() else {
+        return;
+    };
+    let mut dropped: Vec<&str> = dep
+        .outputs
+        .iter()
+        .map(|o| o.group.as_str())
+        .filter(|g| *g != kept)
+        .collect();
+    if dropped.is_empty() {
+        return;
+    }
+    dropped.sort_unstable();
+    dropped.dedup();
+    tracing::warn!(
+        consumer = %selected_by.consumer,
+        input = %selected_by.input,
+        group = %group,
+        dep = %member.r#ref.r#ref,
+        selected = kept,
+        no_longer_staged = ?dropped,
+        "a selection on a group of one dep now selects that output group of the dep; \
+         before, it was ignored and every output group was staged",
+    );
+}
+
 /// What a group's expansion appends to, and the path it is on.
 struct GroupWalk<'a> {
     /// The target's expanded inputs so far.
@@ -407,7 +483,14 @@ impl Engine {
                     Arc::clone(&self)
                         .expand_group_into(
                             rs.clone(),
-                            input,
+                            &GroupRef {
+                                group: input,
+                                declarer: consumer,
+                                selected_by: SelectedBy {
+                                    consumer,
+                                    input: &input.r#ref,
+                                },
+                            },
                             &def,
                             &ParentOverride::of(input),
                             &mut walk,
@@ -458,6 +541,12 @@ impl Engine {
     /// intent, not the group's internal ids. Its annotations form the base; a
     /// member's own annotations override them on key conflict.
     ///
+    /// The members are those the reference selects ([`select`], D13): every
+    /// member for `:G`, the deps named `x` for `:G|x` on a named group, and
+    /// for `:G|x` on a group of one unnamed dep `:d`, that dep as `:d|x`. A
+    /// transparent `d` selects again, through this same walk, so a cycle of
+    /// pass-throughs meets `visited` like any other.
+    ///
     /// A member that fails ends the walk under `fail_fast` (the error is
     /// returned); otherwise it joins `walk.errors` and the walk goes on. Either
     /// way `group` leaves the path before this returns, so a later walk that
@@ -466,32 +555,77 @@ impl Engine {
     async fn expand_group_into(
         self: Arc<Self>,
         rs: Arc<RequestState>,
-        group: &Input,
+        at: &GroupRef<'_>,
         group_def: &ExtendedTargetDef,
         routing: &ParentOverride,
         walk: &mut GroupWalk<'_>,
     ) -> anyhow::Result<()> {
+        let &GroupRef {
+            group,
+            declarer,
+            selected_by,
+        } = at;
         let addr = &group.r#ref.r#ref;
+        // A group has no outputs of its own to filter, and a filter cannot be
+        // pushed down onto members that select their own (hermeticity r3).
+        if !group.r#ref.filters.is_empty() {
+            return Err(FilteredGroupRef {
+                consumer: declarer.clone(),
+                input: group.r#ref.clone(),
+            }
+            .into());
+        }
+        let selection =
+            select(&group_def.target_def, &matcher_for(&group.r#ref)).map_err(|refusal| {
+                GroupSelectionRefused {
+                    consumer: Some(selected_by.consumer.clone()),
+                    input: selected_by.input.clone(),
+                    refusal,
+                }
+            })?;
+        // The selection passed through to the group's one unnamed dep: its
+        // members carry the outer reference's selection, so a refusal deeper
+        // down names the reference the consumer wrote.
+        let passed_through =
+            matches!(selection, Selection::Picked(_)) && group_def.target_def.dep_names.is_empty();
+        // ... and narrowed a dep written without one (migration warning).
+        let narrowed = passed_through
+            && group_def
+                .target_def
+                .inputs
+                .first()
+                .is_some_and(|dep| dep.r#ref.output.is_none());
         if !walk.visited.insert(addr.clone()) {
             anyhow::bail!("circular group dependency at '{}'", addr.format());
         }
 
         // A member is the group's declaration, not the outer target's.
-        let mut resolved = self.input_defs(
-            &rs,
-            addr,
-            &group_def.target_def.inputs,
-            &group_def.merged_transitives,
-        );
+        let mut resolved =
+            self.input_defs(&rs, addr, selection.iter(), &group_def.merged_transitives);
         let mut ended = Ok(());
         while let Some(next) = resolved.next().await {
             let step = match next {
                 Ok((member, def)) if def.target_def.transparent => {
+                    let nested = GroupRef {
+                        group: member,
+                        declarer: addr,
+                        selected_by: if passed_through {
+                            selected_by
+                        } else {
+                            SelectedBy {
+                                consumer: addr,
+                                input: &member.r#ref,
+                            }
+                        },
+                    };
                     Arc::clone(&self)
-                        .expand_group_into(rs.clone(), member, &def, &routing.nested(member), walk)
+                        .expand_group_into(rs.clone(), &nested, &def, &routing.nested(member), walk)
                         .await
                 }
                 Ok((member, def)) => {
+                    if narrowed {
+                        warn_narrowed(selected_by, addr, member, &def.target_def);
+                    }
                     walk.inputs.push(routing.apply(member));
                     walk.defs.push(def);
                     walk.origins.push(walk.origin);
@@ -537,16 +671,16 @@ impl Engine {
     ///
     /// An input `merged` records was merged from a dependency's `transitive`:
     /// its declarer is the record's, not `declarer`, which only received it.
-    fn input_defs<'a>(
+    fn input_defs<'a, I: IntoIterator<Item = &'a Input>>(
         self: &Arc<Self>,
         rs: &'a Arc<RequestState>,
         declarer: &'a Addr,
-        inputs: &'a [Input],
+        inputs: I,
         merged: &'a MergedTransitives,
-    ) -> impl Stream<Item = anyhow::Result<(&'a Input, Arc<ExtendedTargetDef>)>> + Send + use<'a>
+    ) -> impl Stream<Item = anyhow::Result<(&'a Input, Arc<ExtendedTargetDef>)>> + Send + use<'a, I>
     {
         inputs
-            .iter()
+            .into_iter()
             .map(move |input| self.input_def(rs, declarer, merged, input))
             .collect::<FuturesOrdered<_>>()
     }
@@ -1345,6 +1479,189 @@ mod tests {
         assert!(placed.dep_name.is_empty(), "{:?}", placed.dep_name);
         let nested = routing.nested(&member).apply(&member);
         assert!(nested.dep_name.is_empty());
+    }
+
+    fn strings(items: &[&str]) -> Value {
+        Value::List(
+            items
+                .iter()
+                .map(|s| Value::String((*s).to_string()))
+                .collect(),
+        )
+    }
+
+    /// A group with named deps: `deps = {"lib": [...], ...}`.
+    fn named_group_spec(addr: &str, deps: &[(&str, &[&str])]) -> TargetSpec {
+        let mut spec = group_spec(addr, &[]);
+        spec.config.insert(
+            "deps".to_string(),
+            Value::Map(
+                deps.iter()
+                    .map(|(name, deps)| ((*name).to_string(), strings(deps)))
+                    .collect(),
+            ),
+        );
+        spec
+    }
+
+    /// An exec target declaring output groups `x` and `y`.
+    fn grouped_exec_spec(addr: &str) -> TargetSpec {
+        let mut spec = exec_spec(addr);
+        spec.config.insert(
+            "out".to_string(),
+            Value::Map(HashMap::from([
+                ("x".to_string(), Value::String("x.txt".to_string())),
+                ("y".to_string(), Value::String("y.txt".to_string())),
+            ])),
+        );
+        spec
+    }
+
+    /// `//pkg:app`, declaring `inputs`.
+    fn app(inputs: &[&str]) -> ExtendedTargetDef {
+        let mut def = declaring(
+            inputs
+                .iter()
+                .enumerate()
+                .map(|(i, addr)| input(addr, &format!("deps|{i}"), &[]))
+                .collect(),
+        );
+        Arc::make_mut(&mut def.target_def).addr =
+            hmodel::htaddr::parse_addr("//pkg:app").expect("addr");
+        def
+    }
+
+    async fn expand_app(engine: &Arc<Engine>, inputs: &[&str]) -> anyhow::Result<Vec<String>> {
+        let expanded = Arc::clone(engine)
+            .expand_inputs(engine.new_state(), &app(inputs))
+            .await?;
+        Ok(expanded.iter().map(|i| i.r#ref.to_string()).collect())
+    }
+
+    async fn expand_app_err(engine: &Arc<Engine>, inputs: &[&str]) -> String {
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            expand_app(engine, inputs),
+        )
+        .await
+        .expect("the expansion hangs");
+        match res {
+            Ok(refs) => panic!("expanded to {refs:?}"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    /// K4: expansion and the `${read://}` merge take the same members, both
+    /// through `select`, the merge with the matcher a read of the reference
+    /// resolves with.
+    #[tokio::test]
+    async fn select_merge_expansion_parity() -> anyhow::Result<()> {
+        let (engine, _root) = engine_with(vec![
+            named_group_spec(
+                "//pkg:G",
+                &[("lib", &["//pkg:a", "//pkg:b|y"]), ("data", &["//pkg:c"])],
+            ),
+            group_spec("//pkg:H", &["//pkg:b"]),
+            group_spec("//pkg:outer", &["//pkg:H"]),
+            exec_spec("//pkg:a"),
+            grouped_exec_spec("//pkg:b"),
+            exec_spec("//pkg:c"),
+        ])?;
+        for (reference, want) in [
+            ("//pkg:G|lib", &["//pkg:a", "//pkg:b|y"][..]),
+            ("//pkg:G|data", &["//pkg:c"]),
+            // Emitted sorted by name, then by position.
+            ("//pkg:G", &["//pkg:c", "//pkg:a", "//pkg:b|y"]),
+            ("//pkg:H|x", &["//pkg:b|x"]),
+        ] {
+            let expanded = expand_app(&engine, &[reference]).await?;
+            assert_eq!(expanded, want, "{reference}: expansion");
+
+            let r = TargetAddr::parse(reference, &PkgBuf::from(""))?;
+            let def = Arc::clone(&engine)
+                .get_def(engine.new_state(), &r.r#ref)
+                .await?;
+            let merged: Vec<String> = select(&def.target_def, &matcher_for(&r))
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                .iter()
+                .map(|i| i.r#ref.to_string())
+                .collect();
+            assert_eq!(merged, expanded, "{reference}: merge vs expansion");
+        }
+        // A pass-through to a transparent dep selects again.
+        assert_eq!(
+            expand_app(&engine, &["//pkg:outer|y"]).await?,
+            ["//pkg:b|y"]
+        );
+        Ok(())
+    }
+
+    /// The refusals expansion makes, each naming the reference its author
+    /// wrote: a nested pass-through's names the consumer's `:G|x`, not the
+    /// `:H|x` it became (the D8 `via` side table is not built yet).
+    #[tokio::test]
+    async fn via_names_the_outermost_selection() -> anyhow::Result<()> {
+        let (engine, _root) = engine_with(vec![
+            group_spec("//pkg:G", &["//pkg:H"]),
+            group_spec("//pkg:H", &["//pkg:a", "//pkg:b"]),
+            group_spec("//pkg:S", &["//pkg:T"]),
+            group_spec("//pkg:T", &["//pkg:b|y"]),
+            named_group_spec("//pkg:N", &[("lib", &["//pkg:H"])]),
+            group_spec("//pkg:one", &["//pkg:b"]),
+            exec_spec("//pkg:a"),
+            grouped_exec_spec("//pkg:b"),
+        ])?;
+
+        let msg = expand_app_err(&engine, &["//pkg:G|x"]).await;
+        assert!(
+            msg.contains(
+                "//pkg:app: input \"//pkg:G|x\": //pkg:H is a transparent group with 2 \
+                 unnamed deps"
+            ),
+            "{msg}"
+        );
+        let msg = expand_app_err(&engine, &["//pkg:S|x"]).await;
+        assert!(
+            msg.contains("//pkg:app: input \"//pkg:S|x\": //pkg:T's only dep is \"//pkg:b|y\""),
+            "{msg}"
+        );
+        // A selection a group's own declaration writes is that group's.
+        let msg = expand_app_err(&engine, &["//pkg:N|libs"]).await;
+        assert!(
+            msg.contains("//pkg:app: input \"//pkg:N|libs\": group //pkg:N declares"),
+            "{msg}"
+        );
+        // Named deps, nested: `N|lib` takes H, which takes everything.
+        assert_eq!(
+            expand_app(&engine, &["//pkg:N|lib"]).await?,
+            ["//pkg:a", "//pkg:b"]
+        );
+        // K3 holds through a pass-through: `|tpyo` is checked against `b`.
+        let msg = expand_app_err(&engine, &["//pkg:one|tpyo"]).await;
+        assert!(msg.contains("declares no output group \"tpyo\""), "{msg}");
+        // A filter on a group reference is refused, not dropped.
+        for filtered in ["//pkg:one[x.txt]", "//pkg:one|x[x.txt]"] {
+            let msg = expand_app_err(&engine, &[filtered]).await;
+            assert!(
+                msg.contains(&format!(
+                    "//pkg:app: input \"{filtered}\": //pkg:one is a transparent group"
+                )),
+                "{msg}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A cycle of pass-throughs is refused, not walked forever.
+    #[tokio::test]
+    async fn a_pass_through_cycle_is_refused() -> anyhow::Result<()> {
+        let (engine, _root) = engine_with(vec![
+            group_spec("//pkg:G", &["//pkg:H"]),
+            group_spec("//pkg:H", &["//pkg:G"]),
+        ])?;
+        let msg = expand_app_err(&engine, &["//pkg:G|x"]).await;
+        assert!(msg.contains("cyclic") || msg.contains("circular"), "{msg}");
+        Ok(())
     }
 
     // Regression: when a tool input refers to a transparent group, the parent
