@@ -304,6 +304,7 @@ let
     "plugin-azure-cdylib"
     "archive"
     "plugin-archive"
+    "plugin-store"
     "plugin-oci-cdylib"
     "plugin-entrypoint-test-cdylib"
     "telemetry"
