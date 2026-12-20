@@ -2,7 +2,7 @@ use crate::pluginbuildfile::checks::targets::CheckKind;
 use crate::pluginbuildfile::matrix;
 use crate::pluginbuildfile::meta;
 use crate::pluginbuildfile::provider::{PackageList, Provider};
-use crate::pluginbuildfile::scripted::evaluate::CancelCheck;
+use crate::pluginbuildfile::scripted::evaluate::{CancelCheck, PluginEvalFailed};
 use crate::pluginbuildfile::scripted::{ScriptedFn, ScriptedPlugin};
 use crate::pluginbuildfile::source_index;
 use anyhow::Context;
@@ -420,7 +420,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ScriptedCall {
         let module = self
             .plugin
             .evaluated(extra.registry, extra.kwargs, extra.cancel)
-            .map_err(starlark::Error::new_other)?;
+            .map_err(|e| starlark::Error::new_other(e.into_error()))?;
         let def = module
             .get(&self.name)
             .with_context(|| format!("{}: the plugin's entry does not define it", self.display))
@@ -3265,9 +3265,25 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
         Some((Err(_), span_file, begin, _)) => format!("{span_file}:{begin}"),
         None => rel.clone(),
     };
-    let loaded = match se.kind() {
-        ErrorKind::Other(inner) | ErrorKind::Native(inner) => find_diagnostic(inner).cloned(),
-        _ => None,
+    let (loaded, plugin, cancelled) = match se.kind() {
+        ErrorKind::Other(inner) | ErrorKind::Native(inner) => (
+            find_diagnostic(inner).cloned(),
+            hcore::hmemoizer::downcast_chain_ref::<PluginEvalFailed>(inner).is_some(),
+            hplugin::error::is_cancelled(inner),
+        ),
+        _ => (None, false, false),
+    };
+    // A cancelled call (a plugin's evaluation, say) stays a cancellation. A
+    // plugin that did not evaluate is the plugin's failure, reported in its
+    // own words whichever BUILD file called it first, so the one record the
+    // run keeps for it reads the same every run.
+    let se = if cancelled || plugin {
+        match se.into_kind() {
+            ErrorKind::Other(inner) | ErrorKind::Native(inner) => return inner,
+            kind => starlark::Error::new_kind(kind),
+        }
+    } else {
+        se
     };
     if let Some(mut d) = loaded
         && let ErrorKind::Other(inner) | ErrorKind::Native(inner) = se.into_kind()
