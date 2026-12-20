@@ -46,6 +46,8 @@ hplugin-go = { package = "plugin-go", path = "../plugin-go" }
 hcore = { package = "core", path = "../core" }
 # `EndpointName`: the binding an `endpoints` test hands an invocation.
 hmodel = { package = "model", path = "../model" }
+# `plugin_files`: a lazy asset's store entry, by its variant's key.
+hplugin-store = { package = "plugin-store", path = "../plugin-store" }
 # `Row` and `At`: what `Engine::file_targets` answers, in `file_targets`.
 hattach = { package = "attach", path = "../attach" }
 # `pluginfs::holds_request`: `fs_glob` checks a request's end drops its memos.
