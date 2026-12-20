@@ -343,7 +343,10 @@ fn failed_plugin_is_one_culprit() {
     let broken = plugin_named(
         "node",
         &[
-            (ENTRY, "load(\"./lib.star\", _V = \"V\")\ndef app():\n    pass\n"),
+            (
+                ENTRY,
+                "load(\"./lib.star\", _V = \"V\")\ndef app():\n    pass\n",
+            ),
             ("src/lib.star", "V = 1\nW = V // 0\n"),
         ],
     );
@@ -508,5 +511,57 @@ fn plugin_sees_no_starlark_namespace() {
         // `htaddr::Addr::format`'s canonical form, which quotes a value only
         // when it needs it.
         Some("//@heph/plugin/node:file@path=bin/node")
+    );
+}
+
+/// `heph.plugin` is a plugin module's own handle: a user BUILD file naming
+/// it fails before evaluating, whatever member it names (D37).
+#[test]
+fn heph_plugin_refused_in_build() {
+    let ws = workspace(&[
+        ("a/BUILD", "X = heph.plugin.file(\"bin/node\")\n"),
+        ("b/BUILD", "X = heph.plugin\n"),
+    ]);
+    let loader = registry_loader(ws.path().to_path_buf(), registry_of(&[&plugin(APP)]));
+    for (pkg, at) in [("a", "a/BUILD:1:5-21"), ("b", "b/BUILD:1:5-16")] {
+        let err = format!("{:#}", loader.load_pkg(pkg).expect_err("refused"));
+        assert!(
+            err.contains(&format!(
+                "{at}: heph.plugin is only defined inside a plugin module"
+            )),
+            "{err}"
+        );
+    }
+}
+
+/// `heph.plugin.file(path)` in a plugin module is the address of the
+/// plugin's file `path`, as the asset target is named; it fetches nothing.
+#[test]
+fn heph_plugin_file_address() {
+    let p = plugin(
+        "S = heph.plugin.file(\"src/scripts/build.sh\")\nQ = heph.plugin.file(\"a b.sh\")\ndef app():\n    pass\n",
+    );
+    let m = p
+        .evaluated(
+            &FunctionRegistry::default(),
+            &DriverKwargs::default(),
+            &never(),
+        )
+        .expect("evaluates");
+    let get = |n: &str| m.get(n).expect(n).value().unpack_str().map(str::to_owned);
+    assert_eq!(
+        get("S").as_deref(),
+        Some("//@heph/plugin/node:file@path=src/scripts/build.sh")
+    );
+    assert_eq!(
+        get("S"),
+        Some(crate::pluginbuildfile::run_file::plugin_file_addr(
+            "node",
+            "src/scripts/build.sh"
+        ))
+    );
+    assert_eq!(
+        get("Q").as_deref(),
+        Some("//@heph/plugin/node:file@path=\"a b.sh\"")
     );
 }
