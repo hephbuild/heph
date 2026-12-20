@@ -298,64 +298,20 @@ impl fmt::Display for Platform {
     }
 }
 
-/// How fetched bytes become files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Encoding {
-    Identity,
-    Zstd,
-    Gzip,
-    Tar,
-    TarZstd,
-    TarGzip,
-    Zip,
-}
+/// How fetched bytes become files: the store's own enum, so the manifest and
+/// the decoder cannot disagree on a spelling.
+pub use hplugin_store::Encoding;
 
-impl Encoding {
-    /// Every encoding this heph knows.
-    pub const ALL: [Self; 7] = [
-        Self::Identity,
-        Self::Zstd,
-        Self::Gzip,
-        Self::Tar,
-        Self::TarZstd,
-        Self::TarGzip,
-        Self::Zip,
-    ];
+/// The encoding a variant that names none uses.
+pub const DEFAULT_ENCODING: Encoding = Encoding::Identity;
 
-    /// The default when a variant names none.
-    pub const DEFAULT: Self = Self::Identity;
-
-    /// The manifest spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Identity => "identity",
-            Self::Zstd => "zstd",
-            Self::Gzip => "gzip",
-            Self::Tar => "tar",
-            Self::TarZstd => "tar+zstd",
-            Self::TarGzip => "tar+gzip",
-            Self::Zip => "zip",
-        }
-    }
-
-    /// The encoding `name` spells, if this heph knows it.
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|e| e.as_str() == name)
-    }
-
-    /// A file encoding gives the file `<name>`, an archive the directory
-    /// `<name>/`.
-    pub fn kind(self) -> AssetKind {
-        match self {
-            Self::Identity | Self::Zstd | Self::Gzip => AssetKind::File,
-            Self::Tar | Self::TarZstd | Self::TarGzip | Self::Zip => AssetKind::Archive,
-        }
-    }
-}
-
-impl fmt::Display for Encoding {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+/// A file encoding gives the file `<name>`, an archive the directory
+/// `<name>/`.
+pub fn encoding_kind(encoding: Encoding) -> AssetKind {
+    if encoding.is_archive() {
+        AssetKind::Archive
+    } else {
+        AssetKind::File
     }
 }
 
@@ -481,7 +437,7 @@ impl Asset {
     pub fn kind(&self) -> Option<AssetKind> {
         self.variants()
             .find_map(Variant::known_encoding)
-            .map(Encoding::kind)
+            .map(encoding_kind)
     }
 }
 
@@ -1034,7 +990,7 @@ fn parse_variant(ctx: &Ctx<'_>, path: &str, value: &Json) -> Result<Variant, Man
                     ),
                 )
             })?;
-            let encoding = encoding.unwrap_or_else(|| Encoding::DEFAULT.as_str().to_owned());
+            let encoding = encoding.unwrap_or_else(|| DEFAULT_ENCODING.as_str().to_owned());
             if !is_token(&encoding) {
                 return Err(ctx.err(
                     ManifestErrorKind::Shape,
@@ -1045,8 +1001,7 @@ fn parse_variant(ctx: &Ctx<'_>, path: &str, value: &Json) -> Result<Variant, Man
                     ),
                 ));
             }
-            if executable.is_some()
-                && Encoding::parse(&encoding).map(Encoding::kind) == Some(AssetKind::Archive)
+            if executable.is_some() && Encoding::parse(&encoding).is_some_and(Encoding::is_archive)
             {
                 return Err(shape(format!(
                     "has executable with the archive encoding {}; an archive's entries carry \
@@ -1236,7 +1191,7 @@ fn check_variants(
     let kinds: BTreeSet<_> = asset
         .variants()
         .filter_map(Variant::known_encoding)
-        .map(|e| e.kind() == AssetKind::Archive)
+        .map(Encoding::is_archive)
         .collect();
     if kinds.len() > 1 {
         return Err(err(format!(
