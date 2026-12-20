@@ -203,6 +203,35 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
 ];
 
+const CLASSIFIES_NO_HOST: &str = "a cloud store's real host as the input: the test proves core \
+     classifies no host, which means something only for a host object_store's URL parser \
+     recognizes";
+
+/// Test fixtures that keep a vendor's word, for the every-line check only:
+/// `(file, word, mentions, reason)`, pinned like [`ALLOWED`] but counted over
+/// the whole file. [`ALLOWED`]'s pins count code alone, where these words
+/// do not appear, so they cannot live there.
+const ALLOWED_FIXTURES: &[(&str, &str, usize, &str)] = &[
+    (
+        "crates/engine/src/engine/remote_cache_objstore.rs",
+        "s3",
+        1,
+        CLASSIFIES_NO_HOST,
+    ),
+    (
+        "crates/engine/src/engine/remote_cache_objstore.rs",
+        "amazonaws",
+        1,
+        CLASSIFIES_NO_HOST,
+    ),
+    (
+        "crates/engine/src/engine/remote_cache_objstore.rs",
+        "googleapis",
+        1,
+        CLASSIFIES_NO_HOST,
+    ),
+];
+
 /// What the engine may name under `hbuiltins::plugincredential::`.
 const ALLOWED_IMPORTS: &[(&str, &str)] = &[
     (
@@ -653,13 +682,17 @@ fn generic_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Every line of `text` that names a word outside [`STANDARDS`] and the
-/// words [`ALLOWED`] lists for `rel`, as `rel:line: names `word`: line`.
+/// words [`ALLOWED`] and [`ALLOWED_FIXTURES`] list for `rel`, as
+/// `rel:line: names `word`: line`.
 fn lines_naming_a_vendor(rel: &str, text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         for w in named_words(line) {
-            let allowed =
-                STANDARDS.contains(&w) || ALLOWED.iter().any(|(f, a, ..)| *f == rel && *a == w);
+            let allowed = STANDARDS.contains(&w)
+                || ALLOWED
+                    .iter()
+                    .chain(ALLOWED_FIXTURES)
+                    .any(|(f, a, ..)| *f == rel && *a == w);
             if !allowed {
                 out.push(format!("{rel}:{}: names `{w}`: {}", i + 1, line.trim()));
             }
@@ -673,7 +706,7 @@ fn lines_naming_a_vendor(rel: &str, text: &str) -> Vec<String> {
 /// comments, doc comments, tests and snapshots say "a CI provider", "a cloud
 /// CLI" or `fixture.registry` rather than name one, so nothing there reads
 /// as a vendor they know. A word [`ALLOWED`] lets a file's code name, its
-/// comments may name too.
+/// comments may name too; a fixture [`ALLOWED_FIXTURES`] pins stays.
 #[test]
 fn generic_crates_name_no_vendor_anywhere() {
     let root = super::execrunner_gate::repo_root();
@@ -685,6 +718,7 @@ fn generic_crates_name_no_vendor_anywhere() {
         files.len()
     );
     let mut offenders = Vec::new();
+    let mut fixture_words = std::collections::BTreeMap::new();
     for path in &files {
         let rel = path
             .strip_prefix(&root)
@@ -693,12 +727,21 @@ fn generic_crates_name_no_vendor_anywhere() {
             .replace('\\', "/");
         let text = std::fs::read_to_string(path).expect("read source");
         offenders.extend(lines_naming_a_vendor(&rel, &text));
+        for (_, w, ..) in ALLOWED_FIXTURES.iter().filter(|(f, ..)| *f == rel) {
+            fixture_words.insert((rel.clone(), *w), mentions(&text, w));
+        }
     }
     assert!(
         offenders.is_empty(),
         "the generic crates name no vendor, not even in a comment or a test \
          fixture: a vendor is a plugin that registers with them. These do:\n  {}",
         offenders.join("\n  ")
+    );
+    let pins = pin_mismatches(ALLOWED_FIXTURES, &fixture_words);
+    assert!(
+        pins.is_empty(),
+        "ALLOWED_FIXTURES pins each allowed word's mentions per file:\n  {}",
+        pins.join("\n  ")
     );
 }
 
