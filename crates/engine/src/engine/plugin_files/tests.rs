@@ -117,3 +117,31 @@ fn asset_target_config_golden() {
         "__heph/plugin/node/src/scripts/build.sh"
     );
 }
+
+/// The stored hashout of a fixed `(plugin, asset, relpath, preimage)` is
+/// frozen; the same bytes at two relpaths or in two plugins are two
+/// hashouts (the out_path is in it).
+#[test]
+fn asset_hashout_pinned() {
+    let variant = Variant {
+        encoding: hplugin_store::Encoding::TarZstd,
+        executable: false,
+        checksum: hplugin_store::Checksum::parse(SUM).expect("checksum"),
+    };
+    let key = variant.key();
+    let at = |plugin: &str, path: &str| {
+        stored_hashout(
+            &out_path(plugin, &PluginPath::parse(path).expect("path")),
+            &key,
+        )
+    };
+    assert_eq!(at("node", "src/scripts/build.sh"), "b2c4e407a26565b9");
+    assert_ne!(
+        at("node", "src/scripts/build.sh"),
+        at("node", "src/scripts/other.sh")
+    );
+    assert_ne!(
+        at("node", "src/scripts/build.sh"),
+        at("deno", "src/scripts/build.sh")
+    );
+}
