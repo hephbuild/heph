@@ -27,6 +27,7 @@ pub use hconfig as config_yaml;
 pub use hconfig::{FuseConfig, FuseMode, get_cwd, get_root};
 pub mod plugin_host;
 mod plugin_load;
+pub use hplugin_store::Removal as PluginStoreRemoval;
 pub use plugin_load::manifest as plugin_manifest;
 pub use plugin_load::{PluginLoad, remove_legacy_plugin_cache};
 pub mod approval;
