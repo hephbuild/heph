@@ -1542,7 +1542,12 @@ fn load_refused_fixture(dist: &Dist, source: &str) -> (Workspace, std::path::Pat
     assert!(cc.status.success(), "build fixture: {}", describe(&cc));
 
     let manifest = ws.root().join("heph-drift-plugin.json");
-    write_manifest(&manifest, "drift", &dylib, None).expect("write manifest");
+    // Declared, not probed: the probe refuses a skewed library as the load
+    // does. The manifest requires this heph's ABI, so the refusal under test
+    // is the library's own report at `dlopen`, not the manifest's.
+    let host = common::host_abi().expect("this heph's plugin ABI");
+    common::write_manifest_declaring(&manifest, "drift", &dylib, None, &host, &["drivers"])
+        .expect("write manifest");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
         .expect("write config");
 
@@ -1729,6 +1734,139 @@ fn allotment_crosses_the_plugin_seam() {
             describe(&out)
         );
     }
+}
+
+/// **`native_plugin_from_store`: a real cdylib from a `core.native` manifest
+/// loads from the plugin store**, from a plain and from a `zstd` asset: each
+/// is a relative url beside a `path:` manifest, so heph verifies its checksum,
+/// decodes it and stores it, and `dlopen`s the stored copy. Only a real
+/// `dlopen` of the stored bytes proves the store hands the loader a usable
+/// library (its mode, its name, the decoded bytes).
+///
+/// And a manifest whose `entries` list fewer kinds than the library returns
+/// is refused (I14): the host returns exactly the kinds its entries run.
+#[test]
+fn native_plugin_from_store() {
+    let dist = Dist::locate();
+    let lib = dist.test_plugin("entrypoint");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();
+    let bytes = std::fs::read(&lib).expect("read the test cdylib");
+
+    let zst_name = format!("test-entrypoint-plugin.{}.zst", common::DYLIB_EXT);
+    let zst = zstd::encode_all(bytes.as_slice(), 3).expect("zstd-compress the test cdylib");
+    let zst_sum = {
+        use sha2::{Digest as _, Sha256};
+        format!("sha256:{}", hex::encode(Sha256::digest(&zst)))
+    };
+    let (os, arch) = common::host_os_arch();
+
+    for encoded in [false, true] {
+        let ws = Workspace::new().expect("workspace");
+        let manifest = ws.root().join("test-entrypoint-plugin.json");
+        if encoded {
+            std::fs::write(ws.root().join(&zst_name), &zst).expect("write the .zst");
+            common::write_manifest_json(
+                &manifest,
+                &serde_json::json!({
+                    "manifest": 1,
+                    "name": "entrypoint_test",
+                    "version": "e2e",
+                    "host": {"name": "core.native", "requires": probe.abi},
+                    "entries": kinds.iter().map(|k| ((*k).to_owned(), "lib".into()))
+                        .collect::<serde_json::Map<_, _>>(),
+                    "assets": {"lib": [{
+                        "os": os, "arch": arch, "url": zst_name,
+                        "encoding": "zstd", "checksum": zst_sum,
+                    }]},
+                }),
+            )
+            .expect("write manifest");
+        } else {
+            let sum = sha256_file(&lib).expect("hash test cdylib");
+            common::write_manifest_declaring(
+                &manifest,
+                "entrypoint_test",
+                &lib,
+                Some(&sum),
+                &probe.abi,
+                &kinds,
+            )
+            .expect("write manifest");
+        }
+        ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+            .expect("write config");
+
+        let out = ws.run(&dist, &["tool", "plugins"]).expect("run");
+        assert!(
+            out.status.success(),
+            "encoded={encoded}: {}",
+            describe(&out)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("plugin \"entrypoint_test\" e2e (manifest "),
+            "encoded={encoded}: the plugin is not listed: {}",
+            describe(&out)
+        );
+
+        // The library it loaded is the store's copy of the decoded bytes.
+        let store = ws.home().join(".heph/plugins/store");
+        assert!(
+            holds_file_with(&store, &bytes),
+            "encoded={encoded}: no file under {} holds the library's bytes",
+            store.display()
+        );
+    }
+
+    // `entries` lists one kind fewer than the library returns: the gh
+    // library, which returns several (the test cdylib returns only drivers).
+    let lib = dist.plugin("gh");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the gh cdylib");
+    let kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();
+    let Some((dropped, listed)) = kinds.split_last().filter(|(_, rest)| !rest.is_empty()) else {
+        panic!("the gh cdylib must return at least two kinds: {kinds:?}");
+    };
+    let ws = Workspace::new().expect("workspace");
+    let manifest = ws.root().join("heph-gh-plugin.json");
+    let sum = sha256_file(&lib).expect("hash gh cdylib");
+    common::write_manifest_declaring(&manifest, "gh", &lib, Some(&sum), &probe.abi, listed)
+        .expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    let out = ws.run(&dist, &["tool", "plugins"]).expect("run");
+    assert!(
+        !out.status.success(),
+        "loaded a plugin returning {dropped}, which its entries do not list: {}",
+        describe(&out)
+    );
+    assert_contains_all(
+        &String::from_utf8_lossy(&out.stderr),
+        &[
+            "plugin \"gh\" (host core.native, manifest ",
+            &format!("returned {dropped}, which none of its entries on core.native lists"),
+        ],
+    );
+}
+
+/// Whether any regular file under `dir` has exactly `want` as its contents.
+fn holds_file_with(dir: &std::path::Path, want: &[u8]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => holds_file_with(&path, want),
+            Ok(t) if t.is_file() => {
+                e.metadata().is_ok_and(|m| m.len() == want.len() as u64)
+                    && std::fs::read(&path).is_ok_and(|b| b == want)
+            }
+            _ => false,
+        }
+    })
 }
 
 /// A workspace loading the test cdylib as `entrypoint_test`, with `app/BUILD`
@@ -2057,6 +2195,26 @@ fn assert_provider_panic_is_the_calls_error(call: &str, addr: &str, during: &str
         &dist,
         "target(name = \"t\", driver = \"entrypoint_test.fault\")\n",
     );
+    // Under `HEPH_TEST_PLUGIN_FAULT=get|probe` the library also returns a
+    // provider, and a host returns exactly the kinds its entries list (I14):
+    // the manifest lists it beside what the probe (run without the fault)
+    // reports, as a real plugin's would.
+    let lib = dist.test_plugin("entrypoint");
+    let sum = sha256_file(&lib).expect("hash test cdylib");
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let mut kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();
+    if !kinds.contains(&"providers") {
+        kinds.push("providers");
+    }
+    common::write_manifest_declaring(
+        &ws.root().join("test-entrypoint-plugin.json"),
+        "entrypoint_test",
+        &lib,
+        Some(&sum),
+        &probe.abi,
+        &kinds,
+    )
+    .expect("write manifest");
     let out = run_app(
         &ws,
         &dist,

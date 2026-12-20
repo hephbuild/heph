@@ -486,6 +486,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "vt100",
+ "zstd",
 ]
 
 [[package]]
