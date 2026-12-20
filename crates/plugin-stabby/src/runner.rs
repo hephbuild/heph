@@ -12,7 +12,7 @@
 //! Naming a builtin stays the right answer whenever `session` fits (the devenv
 //! plugin holds a `devenv shell` open and gets descriptor passing, pooling and
 //! signal fidelity for free). This is for the lifecycles it does not fit: a
-//! per-exec `docker exec` carrying the target's own cwd, which a static wrap
+//! per-exec `exec` into a container carrying the target's own cwd, which a static wrap
 //! prefix cannot produce.
 
 use crate::abi::{DynRunner, StableRunnerDyn};
@@ -121,8 +121,8 @@ impl ExecRunner for PluginRunner {
         };
         // The plugin is handed a token of its own that nothing cancels (a
         // token cannot cross the seam), so the run's cancel reaches it as the
-        // drop of its future: a runner stuck on a slow environment — a `docker`
-        // whose daemon hangs — stops when the run does, not when it answers.
+        // drop of its future: a runner stuck on a slow environment — a container
+        // engine whose daemon hangs — stops when the run does, not when it answers.
         let prepare = self.runner.prepare(SVec::from(req.encode().as_slice()));
         let reply =
             match futures::future::select(std::pin::pin!(prepare), ctx.ctoken.cancelled()).await {
@@ -460,7 +460,7 @@ mod tests {
     }
 
     /// The run's cancel stops the route question as it stops `prepare`: the
-    /// plugin's future is dropped (a `docker info` whose daemon hangs is
+    /// plugin's future is dropped (a container engine probe whose daemon hangs is
     /// killed with it) and the answer is no route, which the engine reads as
     /// the stop because its token is cancelled.
     #[test]

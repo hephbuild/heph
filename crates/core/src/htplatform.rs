@@ -1,17 +1,17 @@
 //! Host platform identification with a unified naming convention.
 //!
 //! Every ecosystem names operating systems and architectures differently
-//! (Rust: `macos`/`x86_64`/`aarch64`; Go/OCI/Docker: `darwin`/`amd64`/`arm64`).
-//! This module exposes the host's os/arch in both the canonical Go/OCI
+//! (Rust: `macos`/`x86_64`/`aarch64`; Go and container images: `darwin`/`amd64`/`arm64`).
+//! This module exposes the host's os/arch in both the canonical Go
 //! convention (the common-denominator naming) and the raw Rust convention,
 //! so callers do not each reinvent the mapping.
 
-/// Host operating system in canonical (Go/OCI) naming, e.g. `linux`, `darwin`.
+/// Host operating system in canonical (Go) naming, e.g. `linux`, `darwin`.
 pub fn os() -> &'static str {
     rust_os_to_canonical(std::env::consts::OS)
 }
 
-/// Host architecture in canonical (Go/OCI) naming, e.g. `amd64`, `arm64`.
+/// Host architecture in canonical (Go) naming, e.g. `amd64`, `arm64`.
 pub fn arch() -> &'static str {
     rust_arch_to_canonical(std::env::consts::ARCH)
 }
@@ -26,7 +26,7 @@ pub fn arch_raw() -> &'static str {
     std::env::consts::ARCH
 }
 
-/// Map a Rust os name to the canonical (Go/OCI) convention. Unknown names pass through.
+/// Map a Rust os name to the canonical (Go) convention. Unknown names pass through.
 pub fn rust_os_to_canonical(os: &str) -> &str {
     match os {
         "macos" => "darwin",
@@ -34,7 +34,7 @@ pub fn rust_os_to_canonical(os: &str) -> &str {
     }
 }
 
-/// Map a Rust arch name to the canonical (Go/OCI) convention. Unknown names pass through.
+/// Map a Rust arch name to the canonical (Go) convention. Unknown names pass through.
 pub fn rust_arch_to_canonical(arch: &str) -> &str {
     match arch {
         "x86_64" => "amd64",

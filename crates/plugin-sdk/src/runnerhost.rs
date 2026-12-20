@@ -113,7 +113,7 @@ pub fn install_runner_host(host: DynRunnerHost) {
 ///
 /// The mirror of [`install_runner_host`]. That one lets a plugin *use* the
 /// host's runners; this lets a plugin *be* one, for a lifecycle no builtin
-/// expresses — a per-exec `docker exec` carrying the target's own cwd, say.
+/// expresses — a per-exec `exec` into a container carrying the target's own cwd, say.
 /// When `session` fits, name it in a `runner.json` instead and inherit its
 /// descriptor passing, pooling and signal fidelity.
 pub fn make_dyn_runner(runner: Arc<dyn RunnerImpl>) -> hplugin_stabby::abi::DynRunner {

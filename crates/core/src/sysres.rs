@@ -236,17 +236,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
-            "memory/docker/abc/memory.limit_in_bytes",
+            "memory/ctr/abc/memory.limit_in_bytes",
             "9223372036854771712\n",
         );
-        let text = "12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n";
+        let text = "12:cpu,cpuacct:/ctr/abc\n4:memory:/ctr/abc\n";
         let limit = cgroup_memory_limit(text, dir.path());
         assert_eq!(memory_capacity(Some(16 * GIB), limit), 16 * GIB);
 
         // And a real v1 limit is honoured.
         write(
             dir.path(),
-            "memory/docker/abc/memory.limit_in_bytes",
+            "memory/ctr/abc/memory.limit_in_bytes",
             &format!("{}\n", 3 * GIB),
         );
         let limit = cgroup_memory_limit(text, dir.path());

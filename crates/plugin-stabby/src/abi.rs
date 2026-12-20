@@ -408,7 +408,7 @@ pub struct NamedHook {
 ///   whenever "hold a process open inside the environment" describes the job —
 ///   it is what the devenv plugin does.
 /// - **Export one of these.** For a lifecycle a held process cannot express: a
-///   per-exec `docker exec` carrying the target's own cwd, which a static wrap
+///   per-exec `exec` into a container carrying the target's own cwd, which a static wrap
 ///   prefix cannot produce, or a remote executor with a queue of its own.
 ///
 /// A runner exported here is a *peer* of the builtins — same registry, same

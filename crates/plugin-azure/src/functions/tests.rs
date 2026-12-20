@@ -96,11 +96,22 @@ fn every_function_is_documented() {
 /// included), `$HOME` and the cwd changed between the calls.
 #[test]
 fn convenience_functions_are_pure() {
-    assert_pure_across_environments("functions::tests::convenience_functions_are_pure", || {
-        let w = expand("workload", &[("client_id", s("c")), ("tenant_id", s("t"))])
-            .unwrap_or_else(|e| panic!("workload: {e:#}"));
-        let every: Vec<String> = functions("azure").into_iter().map(|d| d.name).collect();
-        assert_eq!(every, ["workload"], "every function is rendered");
-        json!({ "workload": w })
-    });
+    // The variables `workload` presents: a function that read them instead
+    // of its arguments would render these.
+    const BAIT: &[(&str, &str)] = &[
+        (CLIENT_ID_ENV, "heph-purity-client"),
+        (TENANT_ID_ENV, "heph-purity-tenant"),
+        (TOKEN_FILE_ENV, "/nonexistent/heph-purity-azure-token"),
+    ];
+    assert_pure_across_environments(
+        "functions::tests::convenience_functions_are_pure",
+        BAIT,
+        || {
+            let w = expand("workload", &[("client_id", s("c")), ("tenant_id", s("t"))])
+                .unwrap_or_else(|e| panic!("workload: {e:#}"));
+            let every: Vec<String> = functions("azure").into_iter().map(|d| d.name).collect();
+            assert_eq!(every, ["workload"], "every function is rendered");
+            json!({ "workload": w })
+        },
+    );
 }

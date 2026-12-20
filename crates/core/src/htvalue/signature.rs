@@ -271,7 +271,7 @@ impl ParamType {
     /// A scalar is named by its kind — or, for a string offered where literals
     /// are accepted, by the string itself, since "expected \"a\" | \"b\", got
     /// string" names no mistake. A list or map also names the first entry that
-    /// does not match and what it holds, `map (`helper`: "k8s")`, so a typo
+    /// does not match and what it holds, `map (`helper`: "cluster")`, so a typo
     /// deep in a dict is found without reading the whole type. Quoted strings
     /// are cut at 64 characters.
     pub fn describe_mismatch(&self, v: &Value) -> String {
@@ -731,7 +731,7 @@ mod tests {
     /// union, a struct, a map and a list, in sorted key order.
     #[test]
     fn a_container_mismatch_names_the_offending_path_and_value() {
-        let presenter = ParamType::one_of(["aws", "oci.docker"]);
+        let presenter = ParamType::one_of(["cloud", "registry.config"]);
         let present = ParamType::strukt(vec![
             ("env", ParamType::map(ParamType::String)),
             (
@@ -742,13 +742,16 @@ mod tests {
                 ]),
             ),
         ]);
-        let v = map(&[("helper", s("k8s"))]);
-        assert_eq!(present.describe_mismatch(&v), r#"map (`helper`: "k8s")"#);
-        // Into the union's struct member, then its literal field.
-        let v = map(&[("helper", map(&[("presenter", s("gcp"))]))]);
+        let v = map(&[("helper", s("cluster"))]);
         assert_eq!(
             present.describe_mismatch(&v),
-            r#"map (`helper.presenter`: "gcp")"#
+            r#"map (`helper`: "cluster")"#
+        );
+        // Into the union's struct member, then its literal field.
+        let v = map(&[("helper", map(&[("presenter", s("secrets"))]))]);
+        assert_eq!(
+            present.describe_mismatch(&v),
+            r#"map (`helper.presenter`: "secrets")"#
         );
         // An unknown key, and the first offender in sorted order.
         let v = map(&[("zzz", s("x")), ("env", map(&[("B", Value::Int(1))]))]);

@@ -131,10 +131,16 @@ fn every_function_is_documented() {
 /// included), `$HOME` and the cwd changed between the calls.
 #[test]
 fn convenience_functions_are_pure() {
-    assert_pure_across_environments("functions::tests::convenience_functions_are_pure", || {
-        let v = expand(&[("user", s("oidc"))]).unwrap_or_else(|e| panic!("exec_credential: {e:#}"));
-        let every: Vec<String> = functions("k8s").into_iter().map(|d| d.name).collect();
-        assert_eq!(every, ["exec_credential"], "every function is rendered");
-        json!({ "exec_credential": v })
-    });
+    const BAIT: &[(&str, &str)] = &[("KUBECONFIG", "/nonexistent/heph-purity-kubeconfig")];
+    assert_pure_across_environments(
+        "functions::tests::convenience_functions_are_pure",
+        BAIT,
+        || {
+            let v =
+                expand(&[("user", s("oidc"))]).unwrap_or_else(|e| panic!("exec_credential: {e:#}"));
+            let every: Vec<String> = functions("k8s").into_iter().map(|d| d.name).collect();
+            assert_eq!(every, ["exec_credential"], "every function is rendered");
+            json!({ "exec_credential": v })
+        },
+    );
 }
