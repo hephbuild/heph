@@ -11,9 +11,8 @@ use std::sync::Arc;
 pub struct Args {
     /// Re-fetch every plugin asset this workspace resolves
     ///
-    /// Removes those assets (and the `url:` manifests) from the plugin store
-    /// first, and nothing else; an asset another process holds is skipped
-    /// and named, with its holder.
+    /// Removes only those assets and `url:` manifests from the plugin store
+    /// first; one another process holds is skipped and named, with its holder.
     #[arg(long)]
     pub force: bool,
     #[command(flatten)]
