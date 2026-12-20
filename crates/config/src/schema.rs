@@ -85,7 +85,8 @@ impl JsonSchema for FuseEnabled {
 }
 
 /// Mirrors `PluginSpec`'s `Deserialize`: exactly one source key, plus
-/// `options` and (for `url:`) `checksum`.
+/// `options`, the `checksum` a `url:` needs, and a `path:` entry's
+/// `remote_cache_writes`.
 impl JsonSchema for PluginSpec {
     fn schema_name() -> Cow<'static, str> {
         "PluginSpec".into()
@@ -98,9 +99,13 @@ impl JsonSchema for PluginSpec {
             "oneOf": [
                 { "required": ["builtin"] },
                 { "required": ["path"] },
-                { "required": ["url"] }
+                { "required": ["url", "checksum"] }
             ],
-            "dependentRequired": { "checksum": ["url"] },
+            "dependentRequired": {
+                "checksum": ["url"],
+                "url": ["checksum"],
+                "remote_cache_writes": ["path"]
+            },
             "properties": {
                 "builtin": {
                     "type": "string",
@@ -116,7 +121,11 @@ impl JsonSchema for PluginSpec {
                 },
                 "checksum": {
                     "type": "string",
-                    "description": "`sha256:<hex>` of the manifest a `url:` source downloads. Only valid with `url:`."
+                    "description": "`sha256:<hex>` of the manifest a `url:` source downloads. Required with `url:`, and only valid there: `heph tool plugin add <url>` writes it, or copy it from the release's `.sha256` file."
+                },
+                "remote_cache_writes": {
+                    "type": "boolean",
+                    "description": "Keep remote-cache writes on while this plugin provides drivers or runners from a `local` asset; without it such a plugin turns them off. Only valid with `path:`."
                 },
                 "options": {
                     "type": ["object", "null"],
@@ -683,6 +692,8 @@ mod tests {
         "plugins:\n  - path: tools/heph-go-plugin.json\n  - url: https://x/p.json\n    \
          checksum: sha256:9f86d0\n    options: {a: 1}\n",
         "plugins:\n  - builtin: exec\n    options: {}\n  - builtin: bash\n    options: ~\n",
+        "plugins:\n  - path: p.json\n    remote_cache_writes: true\n",
+        "plugins:\n  - path: p.json\n    remote_cache_writes: false\n",
         "resources: {cpu: 0}\n",
         "resources: {cpu: 8, memory: 24G, sandbox: 8}\n",
         "resources: {cpu: 1.5, memory: \"32G\"}\n",
@@ -781,6 +792,23 @@ mod tests {
         (
             "plugins:\n- path: p.json\n  checksum: sha256:00\n",
             "checksum with path",
+        ),
+        (
+            "plugins:\n- url: https://x/p.json\n",
+            "url without checksum",
+        ),
+        (
+            "plugins:\n- path: p.json\n  host: core.native\n",
+            "a host key",
+        ),
+        (
+            "plugins:\n- url: https://x/p.json\n  checksum: sha256:00\n  \
+             remote_cache_writes: true\n",
+            "remote_cache_writes with url",
+        ),
+        (
+            "plugins:\n- builtin: exec\n  remote_cache_writes: true\n",
+            "remote_cache_writes with builtin",
         ),
         ("lock:\n  backend: sqlite\n", "a bad lock backend"),
         ("fuse:\n  enabled: maybe\n", "a bad fuse mode"),
