@@ -20,6 +20,7 @@ use crate::htaddr::Addr;
 use crate::htmatcher::{MatchResult, Matcher};
 use crate::htpkg::PkgBuf;
 use crate::pluginbuildfile::ShadowedChecks;
+use crate::pluginbuildfile::scripted::PluginEvalFailed;
 use crate::tui::failure_report::{RenderCtx, RenderMode, render_box};
 use crate::tui::text::{Redact, WorkspaceRel};
 use crate::tui::{self, App, AppContext, BufferedStdout, LogSink};
@@ -76,7 +77,8 @@ pub enum Check {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, output::Shape)]
 pub struct ValidateProblem {
     /// The check that found it. A failure several checks' walks met is
-    /// reported once, under the first of them.
+    /// reported once, under the first of them; a Starlark plugin that does
+    /// not evaluate, under `plugin` whichever walk met it first.
     pub check: Check,
     /// The target it is about: a failure's culprit when that is a target,
     /// the target a finding names (for an overlap, the first of the two);
@@ -853,11 +855,25 @@ fn dedupe_problems(problems: Vec<Problem>) -> Vec<Problem> {
         let Some(w) = walked.get_mut(chosen).and_then(Option::take) else {
             continue;
         };
+        // A plugin that does not evaluate is the plugin check's, whichever
+        // walk met it first through a BUILD file's call.
+        let check = if innermost_cause_is::<PluginEvalFailed>(&w.error) {
+            Check::Plugin
+        } else {
+            check
+        };
         if let Some(slot) = place.get(first).and_then(|&i| out.get_mut(i)) {
             *slot = Some(Problem::Walked(Walked { check, ..w }));
         }
     }
     out.into_iter().flatten().collect()
+}
+
+/// Whether `e`'s innermost cause, the one [`ProblemKind`] keys, is a `T`.
+fn innermost_cause_is<T: std::error::Error + 'static>(e: &anyhow::Error) -> bool {
+    crate::hmemoizer::frames(e)
+        .last()
+        .is_some_and(|f| f.error().is::<T>())
 }
 
 /// What makes two walked errors one problem, all of it typed: never an
@@ -902,6 +918,15 @@ enum ProblemKind {
         column: usize,
     },
     UnknownOptions(Vec<String>),
+    /// A Starlark plugin whose modules did not evaluate, by the plugin and
+    /// the module it failed in. Its evaluation is not kept, so the plugin
+    /// check evaluating it again raises it as a new object from the one a
+    /// BUILD file's call raised; and its diagnostic has no location to key
+    /// on, since a plugin module is no workspace file.
+    PluginEval {
+        plugin: String,
+        module: String,
+    },
     /// Any other type, and a diagnostic with no location: the address of
     /// the error object, so it merges only with itself. A cause a memoizer
     /// shares is one object however many paths reach it.
@@ -933,6 +958,14 @@ impl ProblemKind {
         }
         if let Some(u) = e.downcast_ref::<crate::htspec::UnknownOptions>() {
             return Self::UnknownOptions(u.keys.clone());
+        }
+        if let Some(p) = e.downcast_ref::<PluginEvalFailed>()
+            && let Some(module) = p.module()
+        {
+            return Self::PluginEval {
+                plugin: p.plugin().to_owned(),
+                module: module.to_owned(),
+            };
         }
         Self::Object(std::ptr::from_ref(e).cast::<()>().addr())
     }
