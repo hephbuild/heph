@@ -76,6 +76,10 @@ pub struct LoadedComponents {
     /// Remote cache backend kinds, each with the declaration it reported at
     /// load.
     pub cache_backends: Vec<std::sync::Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    /// The plugin ABI version the library exports (`heph_plugin_abi_semver`),
+    /// accepted by [`check_plugin_abi`]: what a release manifest's
+    /// `core.native` `requires` states.
+    pub abi: String,
 }
 
 /// The text a create entry that fails stabby's structural check gets: the
@@ -481,6 +485,7 @@ pub fn load(
         credential_decl,
         sources: host_sources,
         cache_backends: host_backends,
+        abi: reported_abi.unwrap_or_default(),
     })
 }
 
