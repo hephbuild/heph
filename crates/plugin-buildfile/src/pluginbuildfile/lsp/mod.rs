@@ -31,23 +31,28 @@ pub use sessions::{
     WorkspaceRoot,
 };
 
+pub use server::EngineFactory;
 #[cfg(feature = "test-support")]
 pub use server::{RunOptions, run_with};
 
-use hplugin::lsp::LspEngine;
 use lsp_server::Connection;
 use std::sync::Arc;
 
-/// Serve the BUILD-file LSP over stdio until the client disconnects.
+/// Serve the BUILD-file LSP over stdio until the client disconnects, on an
+/// engine `engines` builds: once at start, and again whenever one of the
+/// engine's local plugin files or the root's config file changes.
 ///
 /// Must be called with a tokio runtime context entered: the LSP context
 /// captures `Handle::current()` at construction and enters it around each
-/// engine listing and buffer evaluation. `build_lsp.rs` enters the command
-/// runtime before calling in.
+/// engine listing and buffer evaluation, and `engines` runs on this thread.
+/// `build_lsp.rs` enters the command runtime before calling in.
 pub fn serve_stdio(
-    engine: Arc<dyn LspEngine>,
+    engines: EngineFactory,
     sessions: Option<Arc<dyn LspSessions>>,
 ) -> anyhow::Result<()> {
+    // Before the transport: an engine that does not build is the command's
+    // error, as it was before the server could rebuild one.
+    let engine = engines.build()?;
     // `_io_threads` is intentionally never joined — see the `process::exit` note
     // below. Kept bound (not dropped) so the stdout writer thread stays alive to
     // flush responses until the process exits.
@@ -59,6 +64,7 @@ pub fn serve_stdio(
         engine,
         server::RunOptions {
             sessions,
+            rebuild: Some(engines),
             ..server::RunOptions::default()
         },
     )?;

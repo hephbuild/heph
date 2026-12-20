@@ -84,9 +84,28 @@ pub fn execute(
         .build()
         .context("building tokio runtime for build-lsp")?;
     let _guard = runtime.enter();
-    // An editor's server: a missing cache backend leaves that cache out with
-    // a warning rather than leaving the editor with no server (D23).
-    let (engine, _shutdown) = bootstrap::new_lenient_engine(global, session)?;
+    // The server builds a new engine when a local plugin or the config file
+    // changes. Each is built unwired, and Ctrl-C is wired once, to whichever
+    // engine serves at the time: wiring each one would leave a SIGINT task,
+    // a shutdown task and the hooks of every engine replaced behind.
+    let current: Arc<std::sync::Mutex<std::sync::Weak<crate::engine::Engine>>> = Arc::default();
+    let _shutdown = bootstrap::cancel_on_ctrl_c({
+        let current = Arc::clone(&current);
+        move || current.lock().ok()?.upgrade()
+    });
+    let engines = crate::pluginbuildfile::LspEngineFactory::new({
+        let (global, session) = (global.clone(), Arc::clone(session));
+        move || {
+            // An editor's server: a missing cache backend leaves that cache
+            // out with a warning rather than leaving the editor with no
+            // server (D23).
+            let engine = bootstrap::new_rebuildable_engine(&global, &session)?;
+            if let Ok(mut current) = current.lock() {
+                *current = Arc::downgrade(&engine);
+            }
+            Ok(Arc::new(crate::engine::EngineLsp::new(engine)) as Arc<dyn hplugin::lsp::LspEngine>)
+        }
+    });
     // This workspace's sessions, as editor progress and `heph/sessions`. The
     // LSP's own engine work records none (it does not run under `run_app`).
     let sessions: Option<Arc<dyn crate::pluginbuildfile::LspSessions>> =
@@ -103,7 +122,7 @@ pub fn execute(
                 None
             }
         };
-    crate::pluginbuildfile::serve_stdio(Arc::new(crate::engine::EngineLsp::new(engine)), sessions)
+    crate::pluginbuildfile::serve_stdio(engines, sessions)
 }
 
 #[cfg(test)]

@@ -77,6 +77,12 @@ impl Listing {
         &self.progress
     }
 
+    /// This listing's progress, leaving none behind: for the listing that
+    /// replaces it, so the client's progress tokens never restart.
+    pub(crate) fn take_progress(&mut self) -> Progress {
+        std::mem::replace(&mut self.progress, Progress::off())
+    }
+
     /// Package names beginning with `prefix` (no leading `//`), sorted.
     pub(crate) fn packages(&self, prefix: &str) -> Vec<String> {
         let dir = prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -264,8 +270,8 @@ impl Progress {
         }
     }
 
-    /// No progress, ever: for a context without a client.
-    #[cfg(test)]
+    /// No progress, ever: for a context without a client, or left behind in
+    /// one whose progress moved to its replacement ([`Listing::take_progress`]).
     pub(crate) fn off() -> Progress {
         Progress {
             send: None,

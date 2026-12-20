@@ -123,6 +123,12 @@ impl HephLspContext {
         &self.listing
     }
 
+    /// The listing's progress, for the context that replaces this one
+    /// (the server rebuilt its engine).
+    pub(crate) fn take_progress(&mut self) -> Progress {
+        self.listing.take_progress()
+    }
+
     /// Evaluate with `source`'s drivers from now on: the registry snapshot
     /// landed. The globals built without them are dropped, so they never
     /// serve a file that names a driver's `Kwargs` as one that does not
