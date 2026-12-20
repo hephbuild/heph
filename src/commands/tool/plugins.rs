@@ -196,6 +196,7 @@ mod tests {
             cache_backends: vec![],
             presenters: vec!["auth.netrc".to_string(), "auth.template".to_string()],
             sources: vec!["auth.env".to_string()],
+            hosts: vec![],
         }
     }
 
@@ -211,6 +212,7 @@ mod tests {
             cache_backends: vec![],
             presenters: vec![],
             sources: vec![],
+            hosts: vec![],
         }
     }
 
@@ -242,6 +244,7 @@ mod tests {
             }],
             presenters: vec!["cloud.config".to_string()],
             sources: vec!["cloud.account".to_string()],
+            hosts: vec![],
         }
     }
 
