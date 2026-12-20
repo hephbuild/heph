@@ -15,7 +15,36 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// Whether the evaluation should stop: checked before every statement.
-pub(crate) type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Evaluates every Starlark plugin in `registry` that has not evaluated yet,
+/// as its first call would. Evaluation is lazy (a broken plugin fails at its
+/// first call); `heph validate` forces it here, so a plugin no BUILD file
+/// calls is checked too. One error per plugin that fails, each as a call
+/// raises it ([`PluginEvalFailed::into_error`]). A cancellation stops at the
+/// plugin it reached, which is the last error.
+///
+/// `schemas` are the engine's drivers, as the buildfile provider's globals
+/// are built from them: the module evaluated here is the one every later
+/// call uses.
+pub fn evaluate_plugins(
+    registry: &FunctionRegistry,
+    schemas: &hplugin::driver::DriverSchemas,
+    cancel: CancelCheck,
+) -> Vec<anyhow::Error> {
+    let kwargs = DriverKwargs::from_schemas(schemas);
+    let mut errors = Vec::new();
+    for plugin in super::plugins(registry) {
+        if let Err(e) = plugin.evaluated(registry, &kwargs, &cancel) {
+            let cancelled = matches!(e.failure, EvalFailure::Cancelled);
+            errors.push(e.into_error());
+            if cancelled {
+                break;
+            }
+        }
+    }
+    errors
+}
 
 /// Why a plugin's modules did not evaluate.
 #[derive(Debug)]
