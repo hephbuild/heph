@@ -146,7 +146,9 @@ async fn credential_driver_and_auth_functions_come_from_the_auth_bundle() -> any
         .map(String::as_str)
         .collect();
     providers.sort_unstable();
-    assert_eq!(providers, ["buildfile", "fs", "query"]);
+    // `plugin` is the engine's own plugin file provider, registered in every
+    // engine; what matters here is that no `auth` provider is listed.
+    assert_eq!(providers, ["buildfile", "fs", "plugin", "query"]);
     assert!(ws.engine.function_registry().get("auth", "oidc").is_some());
     Ok(())
 }
