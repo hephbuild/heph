@@ -44,6 +44,7 @@ use crate::engine::credential_flight::{
 use crate::engine::credential_presenter::{
     PresenterPluginMissing, PresenterRegistry, RegisteredPresenter,
 };
+use crate::engine::credential_sandbox::command_program;
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
 use crate::engine::live_credential::{LiveCredential, LiveRun};
@@ -2931,13 +2932,8 @@ impl Engine {
         } else {
             None
         };
-        let program_path = match (&sandbox, &runner_addr) {
-            (Some(sb), _) => sb
-                .resolve_run0(std::ffi::OsStr::new(program))
-                .with_context(|| format!("credential {addr} via {}", source.label()))?,
-            (None, None) => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
-            (None, Some(_)) => PathBuf::from(program),
-        };
+        let program_path = command_program(sandbox.as_deref(), runner_addr.is_some(), program)
+            .with_context(|| format!("credential {addr} via {}", source.label()))?;
         // A login is interactive and belongs to the user, not to a build, so it
         // gets the user's own environment rather than the acquire allowlist: a
         // browser flow reads `BROWSER`, `DISPLAY`, proxy settings and whatever
@@ -4487,11 +4483,7 @@ impl Engine {
         if let Some(sb) = &sandbox {
             set_tools_path(&mut env, sb)?;
         }
-        let program_path = match (&sandbox, &prepared) {
-            (Some(sb), _) => sb.resolve_run0(std::ffi::OsStr::new(program))?,
-            (None, None) => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
-            (None, Some(_)) => PathBuf::from(program),
-        };
+        let program_path = command_program(sandbox.as_deref(), prepared.is_some(), program)?;
         let cwd = sandbox
             .as_ref()
             .map_or_else(|| fe.root.clone(), |sb| sb.cwd().to_path_buf());

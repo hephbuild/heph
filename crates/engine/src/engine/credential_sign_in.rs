@@ -15,7 +15,7 @@ use super::{
 };
 use crate::engine::Engine;
 use crate::engine::credential_flight::NestedAnswers;
-use crate::engine::credential_sandbox::KeptSandbox;
+use crate::engine::credential_sandbox::{KeptSandbox, command_program};
 use crate::engine::credential_state::{
     self, ChoiceContext, Generations, Hold, LoginTerminal, SignInState, StateLocks, TerminalMutex,
 };
@@ -1217,15 +1217,8 @@ impl LoginContext for EngineLoginCtx<'_> {
         if let Some(sb) = self.sandbox {
             set_tools_path(&mut env, sb)?;
         }
-        // The same lookup as acquire's (`run_acquire_command`): the tools'
-        // only, else the host's PATH, else the runner's.
-        let program_path = match (self.sandbox, &runner_addr) {
-            (Some(sb), _) => sb
-                .resolve_run0(OsStr::new(program))
-                .with_context(|| format!("credential {addr}: the sign-in command"))?,
-            (None, None) => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
-            (None, Some(_)) => PathBuf::from(program),
-        };
+        let program_path = command_program(self.sandbox, runner_addr.is_some(), program)
+            .with_context(|| format!("credential {addr}: the sign-in command"))?;
         // A stray write lands in the state, never in the workspace. The
         // generation written before `login` made the directory.
         let cwd = sign_in.state.dir().to_path_buf();
