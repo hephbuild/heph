@@ -463,4 +463,4 @@ fn instantiate_hosts(
 mod native;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
