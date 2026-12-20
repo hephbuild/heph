@@ -632,11 +632,18 @@ that is one of a loaded plugin's modules is served as a plugin module: its
 loads resolve inside the plugin, and completion offers the plugin's other
 modules.
 
+Inside a call to `heph.<plugin>.<fn>(…)`, signature help shows the
+function's parameters with the one being typed highlighted, each documented
+from the docstring's `Args:` section
+([LSP.md](LSP.md#signature-help)).
+
+A saved edit to a `local` plugin's files, or to `.hephconfig`, rebuilds the
+LSP's engine before its next answer, so the new exports show without
+restarting the server; if the plugin no longer loads, the server keeps the
+previous engine and says so ([LSP.md](LSP.md#the-engine)).
+
 Current limits:
 
-- No signature help (the LSP has no `textDocument/signatureHelp`).
-- The LSP loads plugins once, at start: an edit to a `local` plugin's files,
-  or to `.hephconfig`, is seen after the editor restarts the server.
 - A plugin module the entry's loads never reach is not recognized as a plugin
   module.
 
