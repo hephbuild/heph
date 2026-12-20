@@ -175,6 +175,41 @@ impl Workspace {
     }
 }
 
+/// heph's plugin store (`$HOME/.heph/plugins/store`) keeps its trees
+/// read-only, which `TempDir`'s drop cannot remove and ignores: without this,
+/// every workspace that loaded a plugin from the store would strand its HOME,
+/// library copies included, in `$TMPDIR`.
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        make_writable(self.home.path());
+        make_writable(self.dir.path());
+    }
+}
+
+/// Give the owner write access to every directory under `dir`, best effort.
+fn make_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    // A failure leaves the tree as it was: the drop that follows then strands
+    // it, which is all this can do about it.
+    if mode & 0o700 != 0o700
+        && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700)).is_err()
+    {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            make_writable(&entry.path());
+        }
+    }
+}
+
 /// How long any one heph run may take before the suite kills it: generous for
 /// a release binary building a dependency on a shared CI runner.
 pub const RUN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
@@ -215,29 +250,142 @@ pub fn describe(out: &Output) -> String {
     )
 }
 
-/// Write a plugin distribution manifest (`*-plugin.json`) naming `dylib` as the
-/// artifact for this host — the same shape `tools/pluginmanifest` emits, built
-/// here so the suite needs no Go toolchain.
-///
-/// `checksum` is what heph verifies the artifact bytes against before loading;
-/// [`sha256_file`] produces the honest one, and a wrong value is how the
-/// rejection path gets tested.
-pub fn write_manifest(path: &Path, name: &str, dylib: &Path, checksum: Option<&str>) -> Result<()> {
-    let (os, arch) = host_os_arch();
-    let mut artifact = serde_json::Map::new();
-    artifact.insert("os".into(), os.into());
-    artifact.insert("arch".into(), arch.into());
-    artifact.insert("path".into(), dylib.to_string_lossy().into_owned().into());
-    if let Some(sum) = checksum {
-        artifact.insert("checksum".into(), sum.into());
+/// What `heph tool probe-native` reports of a library: the `core.native`
+/// ABI it requires and the component kinds its `create` returns.
+#[derive(Debug, Clone)]
+pub struct NativeProbe {
+    pub abi: String,
+    pub kinds: Vec<String>,
+}
+
+/// Ask the shipped `heph` what `lib` exports (`heph tool probe-native`), the
+/// way `tools/pluginmanifest` does before it writes a manifest. `options` is
+/// the plugin's options as JSON, for a library whose `create` needs one.
+pub fn probe_native(lib: &Path, options: Option<&str>) -> Result<NativeProbe> {
+    let dist = Dist::locate();
+    let mut cmd = Command::new(dist.heph());
+    cmd.args(["tool", "probe-native"]);
+    if let Some(options) = options {
+        cmd.args(["--options", options]);
     }
-    let manifest = serde_json::json!({
-        "name": name,
-        "version": "e2e",
-        "artifacts": [artifact],
-    });
-    let bytes = serde_json::to_vec_pretty(&manifest).context("encode plugin manifest")?;
+    let out = cmd
+        .arg(lib)
+        .env("HEPH_NO_SELF_UPDATE", "1")
+        .env("HEPH_DISABLE_TELEMETRY", "1")
+        .stdin(Stdio::null())
+        .output()
+        .context("spawn heph tool probe-native")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "heph tool probe-native {}: {}",
+        lib.display(),
+        describe(&out)
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("parse the probe's JSON")?;
+    let abi = v
+        .get("abi")
+        .and_then(serde_json::Value::as_str)
+        .context("the probe reports no abi")?
+        .to_owned();
+    let kinds = v
+        .get("kinds")
+        .and_then(serde_json::Value::as_array)
+        .context("the probe reports no kinds")?
+        .iter()
+        .map(|k| {
+            k.as_str()
+                .map(str::to_owned)
+                .context("a kind is not a string")
+        })
+        .collect::<Result<_>>()?;
+    Ok(NativeProbe { abi, kinds })
+}
+
+/// This heph's plugin ABI, learned from the binary: the probe of a library
+/// built with it (this crate links no workspace crate).
+pub fn host_abi() -> Result<String> {
+    Ok(probe_native(&Dist::locate().test_plugin("entrypoint"), None)?.abi)
+}
+
+/// Write a `manifest: 1` plugin manifest (`*-plugin.json`) on the
+/// `core.native` host whose `lib` asset is `lib` — the shape
+/// `tools/pluginmanifest` emits, built here so the suite needs no Go
+/// toolchain. `requires` and `entries` come from [`probe_native`]; the go
+/// library (`heph-go-plugin.<ext>`, whatever `name` it loads under) is probed
+/// with `gotool: host`, which its `create` needs (its kinds do not depend on
+/// it).
+///
+/// The asset is the library's file beside the manifest (hard-linked there,
+/// or copied, when it is elsewhere):
+/// - `checksum: Some` — a relative `url` with that checksum: heph verifies the
+///   bytes and copies them into its plugin store before loading. A wrong value
+///   is how the rejection path gets tested; [`sha256_file`] gives the honest one.
+/// - `checksum: None` — a `local` asset, used in place, unchecked.
+pub fn write_manifest(path: &Path, name: &str, lib: &Path, checksum: Option<&str>) -> Result<()> {
+    let go = lib.file_name() == Some(format!("heph-go-plugin.{DYLIB_EXT}").as_ref());
+    let options = go.then_some(r#"{"gotool":"host"}"#);
+    let probe = probe_native(lib, options)?;
+    let kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();
+    write_manifest_declaring(path, name, lib, checksum, &probe.abi, &kinds)
+}
+
+/// [`write_manifest`] with `requires` and the `entries` kinds given rather
+/// than probed: for a library the probe refuses, or a manifest that lists
+/// fewer kinds than its library has.
+pub fn write_manifest_declaring(
+    path: &Path,
+    name: &str,
+    lib: &Path,
+    checksum: Option<&str>,
+    requires: &str,
+    kinds: &[&str],
+) -> Result<()> {
+    let file = place_beside(path, lib)?;
+    let (os, arch) = host_os_arch();
+    let variant = match checksum {
+        Some(sum) => serde_json::json!({"os": os, "arch": arch, "url": file, "checksum": sum}),
+        None => serde_json::json!({"os": os, "arch": arch, "local": file}),
+    };
+    let entries: serde_json::Map<String, serde_json::Value> = kinds
+        .iter()
+        .map(|k| ((*k).to_owned(), "lib".into()))
+        .collect();
+    write_manifest_json(
+        path,
+        &serde_json::json!({
+            "manifest": 1,
+            "name": name,
+            "version": "e2e",
+            "host": {"name": "core.native", "requires": requires},
+            "entries": entries,
+            "assets": {"lib": [variant]},
+        }),
+    )
+}
+
+/// Write `doc` to `path` as a plugin manifest.
+pub fn write_manifest_json(path: &Path, doc: &serde_json::Value) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(doc).context("encode plugin manifest")?;
     std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+}
+
+/// The file name of `lib` beside `manifest`: hard-linked there (copied when
+/// the link fails, e.g. across filesystems) unless it already is.
+pub fn place_beside(manifest: &Path, lib: &Path) -> Result<String> {
+    let dir = manifest.parent().context("the manifest has no parent")?;
+    let file = lib
+        .file_name()
+        .and_then(|f| f.to_str())
+        .with_context(|| format!("{} has no UTF-8 file name", lib.display()))?
+        .to_owned();
+    let beside = dir.join(&file);
+    if beside != lib && !beside.exists() {
+        std::fs::hard_link(lib, &beside)
+            .or_else(|_| std::fs::copy(lib, &beside).map(|_| ()))
+            .with_context(|| format!("place {} beside {}", lib.display(), manifest.display()))?;
+    }
+    Ok(file)
 }
 
 /// `sha256:<hex>` of a file, in the spelling the manifest's `checksum` field
