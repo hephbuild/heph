@@ -12,6 +12,7 @@ use crate::pluginbuildfile::provider::{DriverSource, PackageList};
 use crate::pluginbuildfile::run_file::{
     BuildFileLoader, build_globals, eval_parsed, eval_source, resolve_load_target,
 };
+use crate::pluginbuildfile::scripted;
 use crate::pluginbuildfile::types::DriverKwargs;
 use hplugin::function::FunctionRegistry;
 use hplugin::lsp::LspEngine;
@@ -314,8 +315,13 @@ impl LspContext for HephLspContext {
         // the source and its `load(...)` imports survive, so completion, hover
         // and goto-definition keep working. We do not surface eval errors as
         // diagnostics (they would be noisy while typing).
+        //
+        // A Starlark plugin's module is not a workspace file: evaluated as
+        // one it would resolve its loads against the workspace and declare
+        // nothing anyway (its top level declares nothing), so it is not.
         let pkg = pkg_of(&self.root, &path);
-        if let Ok(result) = eval_parsed(ast.clone(), &pkg, &self.loader()) {
+        let plugin_module = scripted::module_at(&self.registry, &path).is_some();
+        if !plugin_module && let Ok(result) = eval_parsed(ast.clone(), &pkg, &self.loader()) {
             self.shared.set_index(
                 uri.clone(),
                 DocIndex::build(&result, &pkg, &filename, content),
@@ -337,6 +343,17 @@ impl LspContext for HephLspContext {
         current_file: &LspUri,
         _workspace_root: Option<&Path>,
     ) -> Result<LspUri, String> {
+        // In a Starlark plugin's module, `//` is the plugin root and a load
+        // reaches the plugin's own files, as the host resolves it.
+        if let LspUri::File(p) = current_file
+            && let Some((plugin, current)) = scripted::module_at(&self.registry, p)
+        {
+            let file = plugin
+                .load_file(current, path)
+                .ok_or_else(|| format!("plugin {:?} has no module {path}", plugin.name()))?;
+            let uri = file_path_to_uri(&file).ok_or_else(|| "non-file load path".to_string())?;
+            return LspUri::try_from(uri).map_err(|e| e.to_string());
+        }
         // Resolve exactly as the buildfile loader does (`//pkg`, `//pkg/x.BUILD`,
         // `./rel`, `../rel`), so loaded symbols point at the same file heph reads.
         let current_pkg = match current_file {

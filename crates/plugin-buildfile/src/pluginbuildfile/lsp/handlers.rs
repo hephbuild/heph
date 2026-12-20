@@ -28,6 +28,7 @@ use super::position::{self, Encoding};
 use super::site::{ArgCall, Builtin, Call, Quote, Site, Str};
 use crate::pluginbuildfile::provider::{DriverSource, build_files_in_dir};
 use crate::pluginbuildfile::run_file::{parse_build_file, resolve_load_target, target_base_fields};
+use crate::pluginbuildfile::scripted::{self, ScriptedPlugin};
 use crate::pluginbuildfile::types::{self, DriverKwargs};
 use crate::pluginbuildfile::{DEFAULT_INDENT, build_file_indent_from_options};
 use hplugin::driver::{DriverSchema, DriverSchemas};
@@ -162,6 +163,14 @@ impl Ctx<'_> {
             .provider_schemas
             .get_key_value(name)
             .map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// The Starlark plugin this document is a module of, with its plugin
+    /// path, when it is one: its `load()`s resolve inside the plugin.
+    fn plugin_module(&self) -> Option<(Arc<ScriptedPlugin>, String)> {
+        let registry = self.shared.engine.function_registry();
+        let (plugin, path) = scripted::module_at(&registry, self.path()?)?;
+        Some((Arc::clone(plugin), path.to_owned()))
     }
 }
 
@@ -913,6 +922,19 @@ fn addresses(prefix: &str, ctx: &Ctx<'_>) -> Vec<Candidate> {
 
 /// `load("//…` → package paths.
 fn load_paths(prefix: &str, ctx: &Ctx<'_>) -> Vec<Candidate> {
+    // A plugin module loads the plugin's own modules, `//` its root.
+    if let Some((plugin, current)) = ctx.plugin_module() {
+        return plugin
+            .module_paths()
+            .filter(|p| *p != current)
+            .map(|p| Candidate {
+                doc: format!("Load plugin {:?}'s module `//{p}`.", plugin.name()),
+                detail: Some("plugin module".to_string()),
+                insert: format!("//{p}"),
+                label: format!("//{p}"),
+            })
+            .collect();
+    }
     let rest = prefix.strip_prefix("//").unwrap_or("");
     ctx.listing
         .list_packages(rest)
@@ -930,6 +952,9 @@ fn load_paths(prefix: &str, ctx: &Ctx<'_>) -> Vec<Candidate> {
 /// The files a load path names: every BUILD file of a package directory, or
 /// the one file.
 fn load_files(path: &str, ctx: &Ctx<'_>) -> Vec<PathBuf> {
+    if let Some((plugin, current)) = ctx.plugin_module() {
+        return plugin.load_file(&current, path).into_iter().collect();
+    }
     let resolve = |p: &str| resolve_load_target(&ctx.shared.root, &ctx.package(), p).ok();
     // `//pkg:file.star` is how a load path is rendered for an auto-`load`
     // edit; on disk it is `//pkg/file.star`.
@@ -1303,8 +1328,34 @@ pub(crate) fn definition(site: &Site, ctx: &Ctx<'_>) -> Option<Vec<LocationLink>
                     .collect(),
             )
         }
+        Site::PluginMember {
+            plugin, path, edit, ..
+        } if path.is_empty() => Some(
+            plugin_fn_definition(plugin, ctx.text.get(edit.clone()).unwrap_or(""), edit, ctx)
+                .into_iter()
+                .collect(),
+        ),
         _ => Some(Vec::new()),
     }
+}
+
+/// A Starlark plugin function's definition: the `def` line in the plugin's
+/// entry module, from the host's record of where each module's file is. A
+/// native function has none.
+fn plugin_fn_definition(
+    plugin: &str,
+    name: &str,
+    edit: &Bytes<usize>,
+    ctx: &Ctx<'_>,
+) -> Option<LocationLink> {
+    let registry = ctx.shared.engine.function_registry();
+    let scripted = scripted::plugin_of(registry.get(plugin, name)?)?;
+    let (file, line) = scripted.definition(name)?;
+    link(
+        ctx.range(edit),
+        file,
+        u32::try_from(line.saturating_sub(1)).ok()?,
+    )
 }
 
 /// `//pkg:name` → the line of the call that declared the target, from
