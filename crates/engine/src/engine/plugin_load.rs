@@ -34,9 +34,8 @@ pub mod manifest;
 #[cfg(test)]
 mod tests;
 
-use assets::{
-    StoreFetch, read_url_manifest, stored_variant, url_manifest_variant, user_store_root,
-};
+pub(crate) use assets::stored_variant;
+use assets::{StoreFetch, read_url_manifest, url_manifest_variant, user_store_root};
 
 /// What loading manifest plugins needs beyond the engine: the plugin store,
 /// the platform whose variants are selected, and where download progress is
@@ -210,6 +209,8 @@ impl Engine {
             store: &load.store,
             downloads: &load.downloads,
         };
+        // Where the plugins' lazy assets are fetched to, when a run needs one.
+        self.plugin_files.set_store(load.store.clone());
         self.load_manifest_plugins(pending, &load.platform, &fetch)
     }
 }

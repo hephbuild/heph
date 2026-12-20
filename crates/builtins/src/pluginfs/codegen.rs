@@ -322,9 +322,11 @@ impl<'a> GlobLookup<'a> {
         let moved: FxHashSet<&[u8]> = rows.iter().map(|r| r.path.as_slice()).collect();
         let named = |a: &OutputArtifact| match &a.content {
             Content::File(f) => moved.contains(f.out_path.as_bytes()),
-            Content::Raw(_) | Content::TarPath(_) | Content::CpioPath(_) | Content::View(_) => {
-                false
-            }
+            Content::Raw(_)
+            | Content::TarPath(_)
+            | Content::CpioPath(_)
+            | Content::View(_)
+            | Content::InProcess(_) => false,
         };
         if !artifacts.iter().any(named) {
             return Ok(());
