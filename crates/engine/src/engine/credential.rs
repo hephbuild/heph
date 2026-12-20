@@ -30,7 +30,7 @@
 //!
 //! Two more rules fall out of the same reasoning. The directory is named by the
 //! full sanitized *address* rather than the target name, so two credentials called
-//! `aws` in different packages cannot collide. And it is deleted at run end
+//! `cloud` in different packages cannot collide. And it is deleted at run end
 //! regardless of outcome — a failed target's sandbox can be kept for
 //! inspection (`--keep-failed-sandboxes`), and its log is what makes it
 //! useful, not the token.
@@ -463,7 +463,7 @@ pub fn redact_adopted(
 #[derive(Debug, Clone)]
 pub struct Acquired {
     pub material: Material,
-    /// The winning source's label, e.g. `exec(aws)`.
+    /// The winning source's label, e.g. `exec(cloud)`.
     pub source: String,
     /// Index of the winning source in the chain.
     pub source_index: usize,
@@ -2939,7 +2939,7 @@ impl Engine {
         // gets the user's own environment rather than the acquire allowlist: a
         // browser flow reads `BROWSER`, `DISPLAY`, proxy settings and whatever
         // else the vendor CLI needs to open a page. The source's own `env` goes
-        // on top: a login that read a different `AWS_CONFIG_FILE` from the one
+        // on top: a login that read a different `TOOL_CONFIG` from the one
         // its command reads would sign in to a session the command never sees.
         // With tools, the tools' `transitive` env goes between the two, as for
         // the command, and the tools go first on the user's PATH.
@@ -3106,7 +3106,7 @@ impl Engine {
         // A target has no cheap probe — you cannot ask "is this applicable
         // here?" of a target without running it — so it is selected by `when`
         // alone, which is exactly right for the case it serves: "am I in CI"
-        // is a `when`, "is the AWS CLI installed" is a probe.
+        // is a `when`, "is the cloud CLI installed" is a probe.
         let Some((component, kind)) = self.source_component(source)? else {
             return Ok(None);
         };
@@ -3896,7 +3896,7 @@ impl Engine {
     /// Resolve an address written in a credential declaration.
     ///
     /// Relative to the *declaring credential's* package, not the consumer's:
-    /// a chain is written once and read from everywhere, so what `:vault` means
+    /// a chain is written once and read from everywhere, so what `:secrets` means
     /// must not depend on who asked.
     pub(crate) fn parse_credential_addr(&self, raw: &str, from: &Addr) -> anyhow::Result<Addr> {
         parse_credential_addr(raw, from)
@@ -3955,7 +3955,7 @@ impl Engine {
     /// Each credential `producer`'s dependency closure uses, acquired under
     /// [`Chain::for_producer`] — the cell their runs read — before the
     /// producer's key is computed, as a delegate is: their keys are part of
-    /// the producer's (a kubeconfig minted from job 1's environment-derived
+    /// the producer's (a cluster config minted from job 1's environment-derived
     /// token must not key as job 2's).
     async fn producer_closure(
         self: &Arc<Self>,
@@ -4478,8 +4478,8 @@ impl Engine {
         // The probe answered with `which::which` against *this* PATH, so the
         // spawn has to ask the same question or the two disagree: a bare program
         // name spawned into a cleared environment resolves against `confstr(_CS_PATH)`,
-        // which is `/usr/bin:/bin` — where neither `aws` nor `gcloud` nor `vault`
-        // is installed on any supported target. Under a runner the runner supplies
+        // which is `/usr/bin:/bin` — where no cloud or secrets-store CLI is
+        // installed on any supported target. Under a runner the runner supplies
         // the PATH and resolves the name itself, so leave it alone there.
         if let Some(sb) = &sandbox {
             set_tools_path(&mut env, sb)?;
@@ -4840,7 +4840,7 @@ impl Engine {
     /// order) renders through its registered presenter, is checked against
     /// that presenter's declaration and is written by the host
     /// ([`RegisteredPresenter::present`]). Sections for a per-consumer
-    /// document (an AWS profile, netrc machines) are kept on the result for
+    /// document (a cloud CLI's profile, netrc machines) are kept on the result for
     /// [`finish_presented`] to merge with the consumer's other credentials.
     ///
     /// [`RegisteredPresenter::present`]: crate::engine::credential_presenter::RegisteredPresenter::present
@@ -4878,7 +4878,7 @@ impl Engine {
 
         // Registered on the consumer's helper socket before anything that
         // might name it, because every helper document's argv points at it.
-        // For every helper, an AWS web identity included: it calls nothing
+        // For every helper, a web-identity token file included: it calls nothing
         // back itself, but its presentation's templates may still name
         // `${helper:command}`/`${helper:args}`. Nothing is written to disk:
         // the socket answers from memory, for the run's life only (D6).
@@ -5000,7 +5000,7 @@ impl Engine {
             };
 
         // Material files first; each presenter's own files join them, so a
-        // later call (an `env` template, the aws web identity) may name one.
+        // later call (an `env` template, a web-identity token file) may name one.
         let mut files: BTreeMap<String, PathBuf> = material.files.clone();
         let mut written: BTreeMap<String, &str> = BTreeMap::new();
         let mut path_prefix: Vec<PathBuf> = Vec::new();
@@ -5118,7 +5118,7 @@ impl Engine {
             // secret and redacting it would mangle ordinary output; what is in
             // the file is the file's problem, and files are `0600` inside a
             // sandbox that is deleted at run end. The stated consequence is that
-            // a target which `cat`s its own kubeconfig puts that token in
+            // a target which `cat`s its own cluster config puts that token in
             // `log.txt` — see `docs/CREDENTIALS.md`, "Redaction".
             //
             // The floor is applied here so a driver receives only what it can
@@ -5358,9 +5358,9 @@ impl CredentialLock {
 /// the sandbox's, and there is no `HOME` — so a helper that re-walked the chain
 /// would probe a different environment and could pick a *different source*,
 /// silently acquiring a different identity than the one the host chose. On a
-/// GitHub Actions runner that is concretely: the host wins on
-/// an Actions identity-token source, the callback finds no OIDC endpoint in the sandbox,
-/// falls to `exec(aws)`, and the build runs against whatever ambient identity
+/// CI runner that is concretely: the host wins on
+/// the CI provider's identity-token source, the callback finds no OIDC endpoint in the sandbox,
+/// falls to `exec(cloud)`, and the build runs against whatever ambient identity
 /// the runner happened to have. So the helper resolves nothing: it asks the
 /// host, which answers from the material it presented and refreshes only from
 /// the *index of the winning source*.
@@ -5390,8 +5390,8 @@ pub(crate) struct ClientNeed<'a> {
 /// under `token`: a shim (which calls the helper), or the token in an
 /// environment value, a file's bytes or a merged section's entry. Every
 /// rendering that names the helper's argv (`${helper:args}`) carries the
-/// token; one that registers a helper and never names it (an AWS web
-/// identity, which calls nothing back) does not, and its run needs no route
+/// token; one that registers a helper and never names it (a web-identity
+/// token file, which calls nothing back) does not, and its run needs no route
 /// to the socket.
 fn hands_helper(rendered: &hplugin::credential::Rendered, token: &str) -> bool {
     if token.is_empty() {
@@ -5540,8 +5540,8 @@ pub struct CredentialTeardown {
     listeners: Vec<crate::engine::credential_listener::CredentialListener>,
     /// One per credential whose rendering hands the target the helper
     /// (`hands_helper`): what the run's runner is asked to reach. A helper
-    /// registered on the socket but named nowhere the target reads (an AWS
-    /// web identity) is not here. Empty, and so unallocated, for a run with
+    /// registered on the socket but named nowhere the target reads (a
+    /// web-identity token file) is not here. Empty, and so unallocated, for a run with
     /// none.
     helper_uses: Vec<HelperUse>,
     files: Option<Arc<RunFiles>>,
@@ -5944,8 +5944,8 @@ pub enum SnapshotReason {
 /// One credential's part of a run's rewritable files (R-D9).
 ///
 /// A credential that qualifies (R-I2) keeps its render inputs. One that does
-/// not is here only when it shares a merged document (a netrc, an AWS
-/// config) with one that does, and then keeps only its sections of that
+/// not is here only when it shares a merged document (a netrc, a cloud
+/// CLI's config) with one that does, and then keeps only its sections of that
 /// document, which the re-merge needs: never its presentation or its
 /// deferred values.
 #[derive(Default)]
@@ -6093,7 +6093,7 @@ pub enum FilesWritten {
 ///
 /// One per run, shared by every qualifying credential of it, so that two
 /// credentials of one consumer refreshing together cannot lose each other's
-/// netrc or AWS-config section: the update, the merge and the write all
+/// netrc or cloud-config section: the update, the merge and the write all
 /// happen under one `parking_lot` mutex, inside one blocking closure with no
 /// `.await` in it (R-I4). The run's [`CredentialTeardown`] takes the same
 /// mutex on the blocking pool to set `closed`, then removes the directories.
@@ -6650,7 +6650,7 @@ fn presenter_role(component: &str) -> String {
 
 /// Finish one consumer's presentations: every presenter that rendered
 /// sections merges all of the consumer's into one document (one netrc, one
-/// AWS config), and every credential that contributed carries the
+/// cloud config), and every credential that contributed carries the
 /// environment the merge returned.
 ///
 /// One document per consumer, because the variable naming it names one file:
@@ -6763,7 +6763,7 @@ fn finish_presented_keeping(
 /// An explicit allowlist rather than an empty environment or the whole host's.
 /// Empty is what the first version did, and it does not work: `execve` with a
 /// cleared environ resolves a bare program name against `confstr(_CS_PATH)`, and
-/// every vendor CLI worth acquiring from (`aws`, `gcloud`, `az`, `vault`) reads
+/// every vendor CLI worth acquiring from (a cloud CLI, a secrets-store CLI) reads
 /// `$HOME` to find the session cache the probe just decided was there. Passing
 /// the whole host environment is the other extreme, and is how a source quietly
 /// picks up an ambient identity the declaration never mentioned — the accident
@@ -6831,10 +6831,10 @@ fn set_tools_path(
 ///
 /// An `exec` source's `env` is keyed **rendered** as well: `${workspace}` is
 /// the same text in every checkout, and two checkouts sharing one heph home
-/// whose commands read two different `AWS_CONFIG_FILE`s must not share
+/// whose commands read two different `TOOL_CONFIG`s must not share
 /// material. A source with no `env` keeps the bare declaration as its key, so
 /// its cached material outlives the field's introduction. What the command
-/// reads from those files is not keyed, as `~/.aws/config` never was. A
+/// reads from those files is not keyed, as a CLI's `~/.tool/config` never was. A
 /// tools source's `run` is keyed rendered too, for the same reason, when
 /// rendering changes it.
 fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String> {
@@ -7137,7 +7137,7 @@ pub fn credential_dir(sandbox_dir: &Path) -> PathBuf {
 
 /// One path component per credential, from its *full* address.
 ///
-/// The address rather than the name, so two credentials called `aws` in different
+/// The address rather than the name, so two credentials called `cloud` in different
 /// packages cannot collide.
 fn sanitize_addr(addr: &Addr) -> String {
     addr.format()
@@ -8617,7 +8617,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// Resolve an address written in a credential declaration.
 ///
 /// Relative to the *declaring credential's* package, not the consumer's:
-/// a chain is written once and read from everywhere, so what `:vault` means
+/// a chain is written once and read from everywhere, so what `:secrets` means
 /// must not depend on who asked.
 fn parse_credential_addr(raw: &str, from: &Addr) -> anyhow::Result<Addr> {
     hmodel::htaddr::parse_addr_with_base(raw, &from.package)
@@ -9184,15 +9184,15 @@ mod tests {
                 derived_from: derived_from.iter().map(|s| (*s).to_string()).collect(),
             });
         };
-        let gcp_key = ["gcp-key".to_string()];
-        holding("//auth:gcp", &[], &[]);
-        holding("//auth:kc", &[], &["//auth:gcp"]);
-        holding("//auth:deep", &gcp_key, &["//auth:gcp", "//auth:kc"]);
-        holding("//auth:other", &[], &["//auth:aws"]);
-        holding("//auth:near", &[], &["//auth:gcp2"]);
+        let cloud_key = ["cloud-key".to_string()];
+        holding("//auth:cloud", &[], &[]);
+        holding("//auth:kc", &[], &["//auth:cloud"]);
+        holding("//auth:deep", &cloud_key, &["//auth:cloud", "//auth:kc"]);
+        holding("//auth:other", &[], &["//auth:store"]);
+        holding("//auth:near", &[], &["//auth:cloud2"]);
         drop(cache.cell("//auth:fetching", &[]));
 
-        cache.forget("//auth:gcp");
+        cache.forget("//auth:cloud");
 
         let mut left: Vec<String> = cache.cells.lock().keys().cloned().collect();
         left.sort();
@@ -9213,18 +9213,18 @@ mod tests {
     fn a_credential_directory_is_named_by_its_full_address() {
         let a = Addr::new(
             hmodel::htpkg::PkgBuf::from("infra/auth"),
-            "aws".to_string(),
+            "cloud".to_string(),
             Default::default(),
         );
         let b = Addr::new(
             hmodel::htpkg::PkgBuf::from("svc/auth"),
-            "aws".to_string(),
+            "cloud".to_string(),
             Default::default(),
         );
         assert_ne!(
             sanitize_addr(&a),
             sanitize_addr(&b),
-            "two credentials called `aws` in different packages must not collide"
+            "two credentials called `cloud` in different packages must not collide"
         );
         assert!(!sanitize_addr(&a).contains('/'));
     }
@@ -9336,10 +9336,10 @@ mod tests {
             mount: CredentialMount {
                 addr: Addr::new(
                     hmodel::htpkg::PkgBuf::from("auth"),
-                    "gh".to_string(),
+                    "forge".to_string(),
                     Default::default(),
                 ),
-                env: BTreeMap::from([("GH_TOKEN".to_string(), "t".to_string())]),
+                env: BTreeMap::from([("CI_TOKEN".to_string(), "t".to_string())]),
                 path_prefix: vec![],
                 redact: vec![],
                 netrc: None,
@@ -9368,9 +9368,9 @@ mod tests {
             let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{}", path.display());
         }
-        let gh = &mounts.get(1).expect("mount").env;
-        assert!(!gh.contains_key(NETRC_ENV), "not a netrc credential");
-        assert_eq!(gh.get("GH_TOKEN").map(String::as_str), Some("t"));
+        let forge = &mounts.get(1).expect("mount").env;
+        assert!(!forge.contains_key(NETRC_ENV), "not a netrc credential");
+        assert_eq!(forge.get("CI_TOKEN").map(String::as_str), Some("t"));
 
         // No credential, no file and no directory asked for.
         let mounts = finish(vec![], || anyhow::bail!("must not be asked")).expect("none");
@@ -9392,7 +9392,7 @@ mod tests {
             redact: vec!["secret-value".to_string()],
             netrc: None,
         };
-        let want = vec![mount("gh", "GH_TOKEN"), mount("cf", "CLOUDFLARE_API_TOKEN")];
+        let want = vec![mount("forge", "CI_TOKEN"), mount("cdn", "CDN_API_TOKEN")];
         let got = finish(
             want.iter()
                 .cloned()
@@ -9568,7 +9568,7 @@ mod tests {
     fn a_source_key_holds_its_rendered_env() {
         let exec = |env: BTreeMap<String, String>| SourceDecl {
             kind: SourceKind::Exec {
-                run: vec!["aws".to_string()],
+                run: vec!["cloud".to_string()],
                 fields: BTreeMap::new(),
                 expires: None,
                 login: vec![],
@@ -9585,13 +9585,13 @@ mod tests {
             hint: None,
         };
         let with_env = exec(BTreeMap::from([(
-            "AWS_CONFIG_FILE".to_string(),
-            "${workspace}/tools/aws/config".to_string(),
+            "TOOL_CONFIG".to_string(),
+            "${workspace}/tools/cloud/config".to_string(),
         )]));
         let a = source_config_key(&with_env, Path::new("/ws/a")).expect("key");
         let b = source_config_key(&with_env, Path::new("/ws/b")).expect("key");
         assert_ne!(a, b, "two checkouts, two keys");
-        assert!(a.contains("/ws/a/tools/aws/config"), "{a}");
+        assert!(a.contains("/ws/a/tools/cloud/config"), "{a}");
 
         for plain in [
             exec(BTreeMap::new()),
@@ -9625,7 +9625,7 @@ mod tests {
     fn tools_do_not_move_the_resolution_key() {
         let exec = |tools: &[&str]| SourceDecl {
             kind: SourceKind::Exec {
-                run: vec!["aws".to_string()],
+                run: vec!["cloud".to_string()],
                 fields: BTreeMap::new(),
                 expires: None,
                 login: vec![],
@@ -9646,18 +9646,22 @@ mod tests {
         let plain = key(&[]);
         assert_eq!(
             plain,
-            r#"{"kind":{"Exec":{"run":["aws"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":null,"hint":null}"#,
+            r#"{"kind":{"Exec":{"run":["cloud"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":null,"hint":null}"#,
             "a source without tools keys as before `tools` existed"
         );
-        let with = key(&["//tools:aws"]);
+        let with = key(&["//tools:cloud"]);
         assert_ne!(plain, with, "adding tools is another key");
-        assert_ne!(with, key(&["//tools:aws2"]), "another tool, another key");
-        assert_eq!(with, key(&["//tools:aws"]), "the same tools, the same key");
+        assert_ne!(with, key(&["//tools:cloud2"]), "another tool, another key");
+        assert_eq!(
+            with,
+            key(&["//tools:cloud"]),
+            "the same tools, the same key"
+        );
     }
 
     #[test]
     fn an_env_variable_becomes_a_lowercase_field() {
-        assert_eq!(env_field_name("GITHUB_TOKEN"), "github_token");
+        assert_eq!(env_field_name("CI_TOKEN"), "ci_token");
     }
 
     #[test]
@@ -9673,7 +9677,7 @@ mod tests {
 
     /// A rendering hands the target the helper when it writes a shim, or
     /// carries the socket token anywhere the target reads it; one that
-    /// registered a helper and names it nowhere (an AWS web identity) does
+    /// registered a helper and names it nowhere (a web-identity token file) does
     /// not, nor does a near miss of the token.
     #[test]
     fn a_rendering_hands_the_helper_only_when_it_carries_the_token() {
@@ -9686,11 +9690,7 @@ mod tests {
                 "a web identity: a file, no token",
                 Rendered {
                     files: [("token".to_string(), b"eyJ.material".to_vec())].into(),
-                    env: [(
-                        "AWS_ROLE_ARN".to_string(),
-                        "arn:aws:iam::1:role/r".to_string(),
-                    )]
-                    .into(),
+                    env: [("CLOUD_ROLE".to_string(), "role:1/r".to_string())].into(),
                     ..Rendered::default()
                 },
                 false,
@@ -9698,7 +9698,7 @@ mod tests {
             (
                 "a shim",
                 Rendered {
-                    shims: vec!["docker-credential-heph".to_string()],
+                    shims: vec!["registry-credential-heph".to_string()],
                     ..Rendered::default()
                 },
                 true,
@@ -9712,10 +9712,10 @@ mod tests {
                 true,
             ),
             (
-                "a kubeconfig's exec args",
+                "a cluster config's exec args",
                 Rendered {
                     files: [(
-                        "kubeconfig".to_string(),
+                        "cluster-config".to_string(),
                         format!("users:\n- user:\n    exec:\n      args: [{args}]\n").into_bytes(),
                     )]
                     .into(),

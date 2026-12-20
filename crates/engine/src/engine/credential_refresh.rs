@@ -1391,8 +1391,8 @@ mod tests {
         let mut distinct = std::collections::BTreeSet::new();
         for run in 0..64 {
             let run = format!("run-{run}");
-            let a = Schedule::new(&m, t0, &run, "//auth:gcp").expect("schedule");
-            let b = Schedule::new(&m, t0, &run, "//auth:gcp").expect("schedule");
+            let a = Schedule::new(&m, t0, &run, "//auth:cloud").expect("schedule");
+            let b = Schedule::new(&m, t0, &run, "//auth:cloud").expect("schedule");
             assert_eq!(a, b, "same (run, credential), same jitter");
             assert!(
                 a.point() <= unjittered,
@@ -1408,7 +1408,7 @@ mod tests {
 
         // The cap follows the life: under life / 20.
         for life in [1, 20, 120, 599] {
-            let j = jitter("run", "//auth:gcp", Duration::from_secs(life));
+            let j = jitter("run", "//auth:cloud", Duration::from_secs(life));
             assert!(j < Duration::from_secs(life) / 20, "life {life}: {j:?}");
         }
         // Zero life: zero jitter, not a division by zero.
@@ -1629,7 +1629,7 @@ mod tests {
         let t0 = at(1_000_000);
         let (clock, fake) = Clock::fake(t0);
         let t = Timing::default();
-        let held = Schedule::new(&expiring(t0, 3600), t0, "run", "//auth:gcp").expect("schedule");
+        let held = Schedule::new(&expiring(t0, 3600), t0, "run", "//auth:cloud").expect("schedule");
         let timer = {
             let (clock, t) = (clock.clone(), t);
             tokio::spawn(async move { until_refresh(&clock, &held, &t, 1000).await })
@@ -1653,7 +1653,7 @@ mod tests {
         let t0 = at(1_000_000);
         let (clock, fake) = Clock::fake(t0);
         let t = Timing::default();
-        let held = Schedule::new(&expiring(t0, 3600), t0, "run", "//auth:gcp").expect("schedule");
+        let held = Schedule::new(&expiring(t0, 3600), t0, "run", "//auth:cloud").expect("schedule");
         // A wall clock stepped back an hour, just before the point.
         let before_point = (held.point() - Duration::from_secs(5))
             .duration_since(t0)

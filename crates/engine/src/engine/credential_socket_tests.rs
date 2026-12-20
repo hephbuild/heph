@@ -252,8 +252,8 @@ async fn socket_refuses_a_wrong_token_or_uid() {
         (
             "its token through another presenter",
             token_a.clone(),
-            "oci.docker",
-            "not `oci.docker`",
+            "fixture.registry",
+            "not `fixture.registry`",
         ),
     ] {
         let err = ask_off_thread(a.path(), &token, presenter)

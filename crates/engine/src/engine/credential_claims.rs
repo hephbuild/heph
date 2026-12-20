@@ -367,24 +367,33 @@ mod tests {
         for creds in [
             [
                 ("//auth:web", vec![pres(&[], &["FX_ID"])]),
-                ("//auth:ecr", vec![pres(&[("fx.env", &["ecr"])], &[])]),
+                (
+                    "//auth:registry",
+                    vec![pres(&[("fx.env", &["registry"])], &[])],
+                ),
             ],
             [
-                ("//auth:ecr", vec![pres(&[("fx.env", &["ecr"])], &[])]),
+                (
+                    "//auth:registry",
+                    vec![pres(&[("fx.env", &["registry"])], &[])],
+                ),
                 ("//auth:web", vec![pres(&[], &["FX_ID"])]),
             ],
         ] {
             let err = consumer(&creds).expect_err("an env identity beside a named claim");
             assert_eq!(
                 err.to_string(),
-                "//svc:deploy declares both //auth:web and //auth:ecr, and //auth:web presents \
-                 `FX_ID` itself beside //auth:ecr's presentation through `fx.env`: a tool reads \
+                "//svc:deploy declares both //auth:web and //auth:registry, and //auth:web presents \
+                 `FX_ID` itself beside //auth:registry's presentation through `fx.env`: a tool reads \
                  it before any claim"
             );
         }
 
-        let err = consumer(&[("//auth:a", vec![pres(&[("fx.env", &["ecr"])], &["FX_ID"])])])
-            .expect_err("beside its own call");
+        let err = consumer(&[(
+            "//auth:a",
+            vec![pres(&[("fx.env", &["registry"])], &["FX_ID"])],
+        )])
+        .expect_err("beside its own call");
         assert!(
             err.to_string()
                 .starts_with("//auth:a presents `FX_ID` in `env` beside `fx.env`"),
@@ -395,8 +404,8 @@ mod tests {
         consumer(&[
             ("//auth:web", vec![pres(&[], &["FX_ID"])]),
             (
-                "//auth:gh",
-                vec![pres(&[("fx.plain", &["x"])], &["GH_TOKEN"])],
+                "//auth:forge",
+                vec![pres(&[("fx.plain", &["x"])], &["CI_TOKEN"])],
             ),
         ])
         .expect("not presented through `fx.env`");

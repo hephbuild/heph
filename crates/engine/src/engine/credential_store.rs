@@ -7,7 +7,7 @@
 //!   costs the better part of a second.
 //! - **Across processes**, under `<home>/auth/` at mode `0700` with entries at
 //!   `0600`, so signing in once a day means signing in once a day. This is what
-//!   `~/.aws/cli/cache` already is — heph is not inventing a mechanism, only
+//!   a cloud CLI's own session cache already is — heph is not inventing a mechanism, only
 //!   owning one.
 //!
 //! No daemon. Same reasoning as the local build cache: a disk store plus the
@@ -141,7 +141,7 @@ pub(crate) fn store_stamp(home: &Path) -> Option<SystemTime> {
 /// **not** a keychain: there is no consent dialog to block an unattended agent, no
 /// dependency on a session bus a CI container does not have, and no re-prompt
 /// every time a locally built binary changes its code signature. It is also what
-/// the AWS, gcloud and Azure CLIs all do — and it is the choice that removes a
+/// the major cloud CLIs all do — and it is the choice that removes a
 /// per-platform divergence rather than creating one.
 pub struct CredentialStore {
     root: PathBuf,
@@ -947,7 +947,7 @@ mod tests {
 
     #[test]
     fn a_very_short_lived_token_is_still_usable_when_fresh() {
-        // Vault's Kubernetes engine leases tokens that live for minutes; a flat
+        // A secrets store's cluster engine leases tokens that live for minutes; a flat
         // margin would make them born unusable, which would rule out exactly the
         // case the callback presentation exists for.
         let now = SystemTime::now();
@@ -981,7 +981,7 @@ mod tests {
                 .put(
                     "k",
                     "//auth:a",
-                    "exec(aws)",
+                    "exec(cloud)",
                     &[],
                     &material(Some(3600), now),
                     now
@@ -993,7 +993,7 @@ mod tests {
             hit.material.fields.get("token").map(String::as_str),
             Some("s3cr3t")
         );
-        assert_eq!(hit.source, "exec(aws)");
+        assert_eq!(hit.source, "exec(cloud)");
         // The entry's own time, not the read time.
         assert!(hit.acquired_at <= now);
         // Past its expiry, the entry is both a miss and gone.
@@ -1065,13 +1065,13 @@ mod tests {
         let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
         let m = material(Some(3600), t0);
         let later = t0 + Duration::from_secs(600);
-        let gcp = ["//auth:gcp".to_string()];
+        let cloud = ["//auth:cloud".to_string()];
         assert!(
             store
-                .put("k", "//auth:kc", "target(//auth:mint)", &gcp, &m, t0)
+                .put("k", "//auth:kc", "target(//auth:mint)", &cloud, &m, t0)
                 .expect("put")
         );
-        let both = ["//auth:gcp".to_string(), "//auth:job".to_string()];
+        let both = ["//auth:cloud".to_string(), "//auth:job".to_string()];
         assert!(
             store
                 .put("k", "//auth:kc", "target(//auth:mint)", &both, &m, later)
@@ -1210,16 +1210,16 @@ mod tests {
         let store = CredentialStore::new(dir.path());
         let now = SystemTime::now();
         let m = material(Some(3600), now);
-        let gcp = "//auth:gcp".to_string();
+        let cloud = "//auth:cloud".to_string();
         let kc = "//auth:kc".to_string();
         for (key, addr, derived_from) in [
-            ("gcp", "//auth:gcp", vec![]),
-            ("kc", "//auth:kc", vec![gcp.clone()]),
-            ("kc-2", "//auth:kc", vec![gcp.clone()]),
-            ("deep", "//auth:deep", vec![gcp.clone(), kc.clone()]),
-            ("aws", "//auth:aws", vec![]),
-            ("other", "//auth:other", vec!["//auth:aws".to_string()]),
-            ("near", "//auth:near", vec!["//auth:gcp2".to_string()]),
+            ("cloud", "//auth:cloud", vec![]),
+            ("kc", "//auth:kc", vec![cloud.clone()]),
+            ("kc-2", "//auth:kc", vec![cloud.clone()]),
+            ("deep", "//auth:deep", vec![cloud.clone(), kc.clone()]),
+            ("store", "//auth:store", vec![]),
+            ("other", "//auth:other", vec!["//auth:store".to_string()]),
+            ("near", "//auth:near", vec!["//auth:cloud2".to_string()]),
         ] {
             assert!(
                 store
@@ -1230,22 +1230,22 @@ mod tests {
         std::fs::create_dir_all(store.files_dir("deep")).expect("files dir");
 
         assert_eq!(
-            store.forget("//auth:gcp").expect("forget"),
+            store.forget("//auth:cloud").expect("forget"),
             Forgotten {
                 entries: 1,
                 derived: BTreeMap::from([("//auth:deep".to_string(), 1), (kc, 2)]),
             }
         );
-        for gone in ["gcp", "kc", "kc-2", "deep"] {
+        for gone in ["cloud", "kc", "kc-2", "deep"] {
             assert!(store.get(gone, now).is_none(), "{gone} is forgotten");
         }
         assert!(!store.files_dir("deep").exists(), "its files go with it");
-        for kept in ["aws", "other", "near"] {
+        for kept in ["store", "other", "near"] {
             assert!(store.get(kept, now).is_some(), "{kept} is kept");
         }
         assert_eq!(
             store.get("other", now).expect("hit").derived_from,
-            ["//auth:aws"],
+            ["//auth:store"],
             "what an entry was derived under rides back with a hit"
         );
 
@@ -1257,7 +1257,7 @@ mod tests {
                     "kc",
                     "//auth:kc",
                     "exec(x)",
-                    std::slice::from_ref(&gcp),
+                    std::slice::from_ref(&cloud),
                     &m,
                     now
                 )
@@ -1265,11 +1265,11 @@ mod tests {
         );
         assert!(
             store
-                .put("gcp", "//auth:gcp", "exec(x)", &[], &m, now)
+                .put("cloud", "//auth:cloud", "exec(x)", &[], &m, now)
                 .expect("put")
         );
         assert_eq!(store.forget("//auth:kc").expect("forget").entries, 1);
-        assert!(store.get("gcp", now).is_some(), "a parent is kept");
+        assert!(store.get("cloud", now).is_some(), "a parent is kept");
     }
 
     /// An entry of the previous format records no `derived_from`: it is never
@@ -1553,9 +1553,9 @@ mod tests {
 
     #[test]
     fn a_key_separates_sources_and_root_identities() {
-        let a = resolution_key("//auth:aws", "exec(aws)", &[]);
-        let b = resolution_key("//auth:aws", "oidc(github_actions)", &[]);
-        let c = resolution_key("//auth:aws", "exec(aws)", &["parent-1".to_string()]);
+        let a = resolution_key("//auth:cloud", "exec(cloud)", &[]);
+        let b = resolution_key("//auth:cloud", "oidc(fixture_ci)", &[]);
+        let c = resolution_key("//auth:cloud", "exec(cloud)", &["parent-1".to_string()]);
         assert_ne!(a, b, "two sources yield different material");
         assert_ne!(
             a, c,
@@ -1608,7 +1608,7 @@ mod tests {
     fn files_for(store: &CredentialStore, key: &str) -> PathBuf {
         let dir = store.files_dir(key);
         std::fs::create_dir_all(&dir).expect("files dir");
-        std::fs::write(dir.join("kubeconfig"), b"s3cr3t").expect("file");
+        std::fs::write(dir.join("config"), b"s3cr3t").expect("file");
         dir
     }
 

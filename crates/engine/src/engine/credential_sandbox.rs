@@ -505,9 +505,9 @@ fn link_bin(bin: &Path, lists: &[(String, PathBuf, bool)]) -> anyhow::Result<()>
 /// tools (D2, T-T). The host `PATH` is never searched.
 ///
 /// - A bare name matches an entry of `bin` **byte for byte** (O17), never by a
-///   lookup through the filesystem, which on macOS is case-insensitive: `AWS`
-///   does not find a tool's `aws` on either OS.
-/// - A relative path with a slash (`./aws`, `../aws`, `x/aws`) names no tool
+///   lookup through the filesystem, which on macOS is case-insensitive: `CLI`
+///   does not find a tool's `cli` on either OS.
+/// - A relative path with a slash (`./cli`, `../cli`, `x/cli`) names no tool
 ///   and is refused.
 /// - An absolute path is accepted only if it resolves inside a tool.
 ///
@@ -883,15 +883,15 @@ mod tests {
         }
     }
 
-    /// `//tools:aws` (one binary plus a 40-file support tree) and `//tools:kit`
+    /// `//tools:cli` (one binary plus a 40-file support tree) and `//tools:kit`
     /// (five binaries, staged per file): three stage entries, 46 files.
     fn two_tools() -> Vec<ToolResult> {
-        let tree: Vec<String> = (0..40).map(|i| format!("tools/aws_dist/f{i}")).collect();
+        let tree: Vec<String> = (0..40).map(|i| format!("tools/cli_dist/f{i}")).collect();
         let tree: Vec<&str> = tree.iter().map(String::as_str).collect();
         vec![
             tool(
-                "//tools:aws",
-                vec![content("aaaa", &["tools/aws"])],
+                "//tools:cli",
+                vec![content("aaaa", &["tools/cli"])],
                 vec![content("aaab", &tree)],
             ),
             tool(
@@ -915,7 +915,7 @@ mod tests {
         prepare(
             home,
             pid_hold(home),
-            "//auth:aws",
+            "//auth:cli",
             two_tools(),
             Transitive::default(),
             &StdCancellationToken::new(),
@@ -965,8 +965,8 @@ mod tests {
         let (a_dir, b_dir) = (a.dir().to_path_buf(), b.dir().to_path_buf());
 
         let kept = KeptSandboxes::default();
-        let first = kept.install("//auth:aws", "k", a);
-        let second = kept.install("//auth:aws", "k", b);
+        let first = kept.install("//auth:cli", "k", a);
+        let second = kept.install("//auth:cli", "k", b);
         assert!(
             Arc::ptr_eq(&first, &second),
             "the second install returns the first"
@@ -995,11 +995,11 @@ mod tests {
         let dir = sb.dir().to_path_buf();
         engine
             .credential_cache
-            .install_sandbox("//auth:aws", "k", sb);
+            .install_sandbox("//auth:cli", "k", sb);
         assert!(
             engine
                 .credential_cache
-                .kept_sandbox("//auth:aws", "k")
+                .kept_sandbox("//auth:cli", "k")
                 .is_some()
         );
         let stage = home.join("stage");
@@ -1029,7 +1029,7 @@ mod tests {
         // A crashed engine's sandbox (its lock file left, nobody holding it),
         // with a read-only dir as a staged tree leaves.
         let dead = root.join(i32::MAX.to_string());
-        let dead_ro = dead.join("auth_aws-0").join("tools");
+        let dead_ro = dead.join("auth_cli-0").join("tools");
         std::fs::create_dir_all(&dead_ro).expect("mkdir");
         std::fs::write(dead.join(PID_LOCK), "").expect("lock file");
         std::fs::write(dead_ro.join("f"), "x").expect("write");
@@ -1038,10 +1038,10 @@ mod tests {
         // the number does not keep it.
         let reused = root
             .join(std::os::unix::process::parent_id().to_string())
-            .join("auth_aws-0");
+            .join("auth_cli-0");
         std::fs::create_dir_all(&reused).expect("mkdir");
         // What an interrupted sweep left.
-        let grave = root.join(format!("{SWEEP_PREFIX}1-0")).join("auth_aws-0");
+        let grave = root.join(format!("{SWEEP_PREFIX}1-0")).join("auth_cli-0");
         std::fs::create_dir_all(&grave).expect("mkdir");
 
         let _engine = Engine::new(Config::for_tests(tmp.path())).expect("engine");
@@ -1069,10 +1069,10 @@ mod tests {
         // No process has pid i32::MAX (pid_max is at most 2^22).
         let held = fetch_root(home).join(i32::MAX.to_string());
         let hold = PidDirHold::take_at(held.clone()).expect("hold");
-        std::fs::create_dir(held.join("auth_aws-0")).expect("mkdir");
+        std::fs::create_dir(held.join("auth_cli-0")).expect("mkdir");
         sweep_unheld_fetch_sandboxes(home);
         assert!(
-            held.join("auth_aws-0").exists(),
+            held.join("auth_cli-0").exists(),
             "a held pid directory is never swept, whatever its pid number"
         );
         drop(hold);
@@ -1089,9 +1089,9 @@ mod tests {
         let home = tmp.path();
         let root = fetch_root(home);
         let hold = PidDirHold::take(home).expect("hold");
-        std::fs::create_dir(hold.dir.join("auth_aws-0")).expect("mkdir");
+        std::fs::create_dir(hold.dir.join("auth_cli-0")).expect("mkdir");
         sweep_pid_dir(&root, &hold.dir).expect("sweep");
-        assert!(hold.dir.join("auth_aws-0").exists(), "held: kept");
+        assert!(hold.dir.join("auth_cli-0").exists(), "held: kept");
         let dir = hold.dir.clone();
         drop(hold);
         sweep_pid_dir(&root, &dir).expect("sweep");
@@ -1111,7 +1111,7 @@ mod tests {
         let sb = prepare(
             &home,
             a.credential_cache.sandbox_pid_dir(&home).expect("hold"),
-            "//auth:aws",
+            "//auth:cli",
             two_tools(),
             Transitive::default(),
             &StdCancellationToken::new(),
@@ -1119,7 +1119,7 @@ mod tests {
         .await
         .expect("prepare");
         let a_dir = sb.dir().to_path_buf();
-        a.credential_cache.install_sandbox("//auth:aws", "k", sb);
+        a.credential_cache.install_sandbox("//auth:cli", "k", sb);
 
         // B starts (and sweeps) while A's sandbox is kept.
         let b = Engine::new(Config::for_tests(tmp.path())).expect("engine b");
@@ -1127,7 +1127,7 @@ mod tests {
         let sb = prepare(
             &home,
             b.credential_cache.sandbox_pid_dir(&home).expect("hold"),
-            "//auth:aws",
+            "//auth:cli",
             two_tools(),
             Transitive::default(),
             &StdCancellationToken::new(),
@@ -1135,7 +1135,7 @@ mod tests {
         .await
         .expect("prepare");
         let b_dir = sb.dir().to_path_buf();
-        b.credential_cache.install_sandbox("//auth:aws", "k", sb);
+        b.credential_cache.install_sandbox("//auth:cli", "k", sb);
         assert_eq!(a_dir.parent(), b_dir.parent(), "one pid directory");
 
         drop(a);
@@ -1311,7 +1311,7 @@ mod tests {
             }
         }
         assert_eq!(shared.len(), 6, "only the per-file tool files: {shared:?}");
-        for name in ["aws", "k1", "k5"] {
+        for name in ["cli", "k1", "k5"] {
             assert!(
                 std::fs::symlink_metadata(sb.bin().join(name))
                     .expect("stat")
@@ -1327,7 +1327,7 @@ mod tests {
             .map(|h| h.path().canonicalize().expect("canonical"))
             .collect();
         let f0 = tools_dir
-            .join("tools/aws_dist/f0")
+            .join("tools/cli_dist/f0")
             .canonicalize()
             .expect("resolve");
         assert!(held.iter().any(|h| f0.starts_with(h)), "{}", f0.display());
@@ -1375,7 +1375,7 @@ mod tests {
         assert_eq!(hdriver_support::stage::clear_stage(&stage).0, 0);
         assert_eq!(stage_entries(home).len(), 3, "GC removed no held entry");
         assert!(
-            sb.resolve_run0(OsStr::new("aws")).is_ok(),
+            sb.resolve_run0(OsStr::new("cli")).is_ok(),
             "the sandbox still runs its tool after GC"
         );
         drop(sb);
@@ -1389,10 +1389,10 @@ mod tests {
     async fn command_program_looks_in_tools_then_host_path_then_runner() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sb = prepared(tmp.path()).await;
-        let in_tools = command_program(Some(&sb), false, "aws").expect("a tool");
+        let in_tools = command_program(Some(&sb), false, "cli").expect("a tool");
         assert!(in_tools.starts_with(sb.bin()), "{}", in_tools.display());
         assert_eq!(
-            command_program(Some(&sb), true, "aws").expect("a tool under a runner"),
+            command_program(Some(&sb), true, "cli").expect("a tool under a runner"),
             in_tools,
             "tools win over a runner"
         );
@@ -1421,8 +1421,8 @@ mod tests {
     async fn two_tools_providing_one_name_link_the_first() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let tools = vec![
-            tool("//a:aws", vec![content("a1", &["a/aws"])], vec![]),
-            tool("//b:aws", vec![content("b1", &["b/aws"])], vec![]),
+            tool("//a:cli", vec![content("a1", &["a/cli"])], vec![]),
+            tool("//b:cli", vec![content("b1", &["b/cli"])], vec![]),
         ];
         let sb = prepare(
             tmp.path(),
@@ -1434,10 +1434,10 @@ mod tests {
         )
         .await
         .expect("prepare");
-        let p = sb.resolve_run0(OsStr::new("aws")).expect("resolve");
+        let p = sb.resolve_run0(OsStr::new("cli")).expect("resolve");
         let body = std::fs::read_to_string(p).expect("read");
-        assert!(body.contains("a/aws"), "{body}");
-        assert_eq!(sb.tools(), ["//a:aws", "//b:aws"]);
+        assert!(body.contains("a/cli"), "{body}");
+        assert_eq!(sb.tools(), ["//a:cli", "//b:cli"]);
         // The command's PATH starts with this sandbox's bin/.
         let path = sb.path_env(Some(OsStr::new("/usr/bin"))).expect("path");
         let mut want = sb.bin().as_os_str().as_bytes().to_vec();
@@ -1468,7 +1468,7 @@ mod tests {
         let err = prepare(
             tmp.path(),
             pid_hold(tmp.path()),
-            "//auth:aws",
+            "//auth:cli",
             tools,
             Transitive::default(),
             &StdCancellationToken::new(),
@@ -1510,13 +1510,13 @@ mod tests {
         for d in [&root, &bin, &outside] {
             std::fs::create_dir_all(d).expect("mkdir");
         }
-        write_exec(&root.join("aws"), 0o755);
+        write_exec(&root.join("cli"), 0o755);
         write_exec(&root.join("plain"), 0o644);
         write_exec(&root.join("my tool é"), 0o755);
-        write_exec(&outside.join("aws"), 0o755);
-        write_exec(&outside.join("kubectl"), 0o755);
-        std::os::unix::fs::symlink(outside.join("aws"), root.join("escape")).expect("symlink");
-        for name in ["aws", "plain", "my tool é", "escape"] {
+        write_exec(&outside.join("cli"), 0o755);
+        write_exec(&outside.join("ctl"), 0o755);
+        std::os::unix::fs::symlink(outside.join("cli"), root.join("escape")).expect("symlink");
+        for name in ["cli", "plain", "my tool é", "escape"] {
             std::os::unix::fs::symlink(root.join(name), bin.join(name)).expect("symlink");
         }
         let roots = vec![root.canonicalize().expect("canonical")];
@@ -1526,7 +1526,7 @@ mod tests {
             bin,
             outside,
             roots,
-            tools: vec!["//tools:aws".to_string()],
+            tools: vec!["//tools:cli".to_string()],
         }
     }
 
@@ -1545,20 +1545,20 @@ mod tests {
     #[test]
     fn run0_outside_the_tools_is_refused() {
         let l = layout();
-        // `aws` in the tool and on the host: the tool's, never the host's.
-        assert_eq!(run0(&l, "aws").expect("aws"), l.bin.join("aws"));
+        // `cli` in the tool and on the host: the tool's, never the host's.
+        assert_eq!(run0(&l, "cli").expect("cli"), l.bin.join("cli"));
         // Only on the host PATH: refused, naming the tools searched.
-        refused(&l, "kubectl", "not provided by the tools (//tools:aws)");
+        refused(&l, "ctl", "not provided by the tools (//tools:cli)");
         // Near miss.
-        refused(&l, "aws2", "not provided by the tools");
+        refused(&l, "cli2", "not provided by the tools");
         // Absolute, inside a tool's output.
-        let inside = l.root.join("aws");
+        let inside = l.root.join("cli");
         assert_eq!(run0(&l, &inside).expect("absolute inside"), inside);
         // Absolute outside every tool, and relative paths.
-        refused(&l, l.outside.join("aws"), "outside every tool's output");
-        refused(&l, "../aws", "a relative path names no tool");
-        refused(&l, "./aws", "a relative path names no tool");
-        refused(&l, "tool/aws", "a relative path names no tool");
+        refused(&l, l.outside.join("cli"), "outside every tool's output");
+        refused(&l, "../cli", "a relative path names no tool");
+        refused(&l, "./cli", "a relative path names no tool");
+        refused(&l, "tool/cli", "a relative path names no tool");
         // A link inside a tool pointing at the host: refused, naming the link.
         refused(&l, "escape", &format!("{}", l.bin.join("escape").display()));
         refused(&l, "escape", "outside every tool's output");
@@ -1579,7 +1579,7 @@ mod tests {
     #[test]
     fn run0_accepts_a_non_utf8_tool_name_where_the_filesystem_does() {
         let l = layout();
-        let name = OsStr::from_bytes(b"aws\xff");
+        let name = OsStr::from_bytes(b"cli\xff");
         let file = l.root.join(name);
         if std::fs::write(&file, "#!/bin/sh\n").is_err() {
             return;
@@ -1589,14 +1589,14 @@ mod tests {
         assert_eq!(run0(&l, name).expect("non-utf8"), l.bin.join(name));
     }
 
-    /// O17: `AWS` does not resolve to a tool's `aws`, though macOS's
+    /// O17: `CLI` does not resolve to a tool's `cli`, though macOS's
     /// case-insensitive filesystem would open it.
     #[test]
     fn run0_case_is_compared_byte_exact_on_every_platform() {
         let l = layout();
-        refused(&l, "AWS", "not provided by the tools");
-        refused(&l, "Aws", "not provided by the tools");
-        assert!(run0(&l, "aws").is_ok());
+        refused(&l, "CLI", "not provided by the tools");
+        refused(&l, "Cli", "not provided by the tools");
+        assert!(run0(&l, "cli").is_ok());
     }
 
     #[test]

@@ -2067,7 +2067,7 @@ mod tests {
         let claim = cell.claim("r1", home.path()).expect("first claim");
         // Another request fetches on its own edges rather than wait (D34).
         let other = cell
-            .claim("r2", home.path())
+            .claim("req2", home.path())
             .expect("a second request's claim");
         drop(claim);
         assert_eq!(cell.state(), CacheCredentialState::Fetching);
@@ -2075,7 +2075,7 @@ mod tests {
         assert_eq!(cell.state(), CacheCredentialState::NotBootstrapped);
 
         let first = cell.claim("r1", home.path()).expect("claim");
-        let second = cell.claim("r2", home.path()).expect("claim");
+        let second = cell.claim("req2", home.path()).expect("claim");
         first.enable(
             Held {
                 fitted: Arc::new(material(&[("token", "t")])),
@@ -2089,7 +2089,7 @@ mod tests {
             CacheDisablePhase::Acquire,
             "could not be acquired (x)".into(),
             Some(Rearm::Acquire(Remembered {
-                request: Some("r2".into()),
+                request: Some("req2".into()),
                 store: store_stamp(home.path()),
             })),
         );
@@ -2107,7 +2107,7 @@ mod tests {
             None,
         );
         assert!(
-            cell.claim("r2", home.path()).is_none(),
+            cell.claim("req2", home.path()).is_none(),
             "a disabled cache with nothing remembered is not fetched again"
         );
         assert!(!cell.enabled());
@@ -2163,7 +2163,7 @@ mod tests {
         }));
         let store = crate::engine::credential_store::store_root(home.path());
         std::fs::create_dir_all(&store).expect("store dir");
-        cell.claim("r2", home.path()).expect("retry").disable(
+        cell.claim("req2", home.path()).expect("retry").disable(
             CacheDisablePhase::Acquire,
             "could not be acquired (y)".into(),
             None,
@@ -2193,7 +2193,7 @@ mod tests {
         );
         assert!(cell.claim("r1", home.path()).is_none(), "same request");
         assert!(
-            cell.claim("r2", home.path()).is_none(),
+            cell.claim("req2", home.path()).is_none(),
             "another request, the store unchanged"
         );
 
@@ -2204,7 +2204,7 @@ mod tests {
             cell.claim("r1", home.path()).is_none(),
             "the request it failed in never fetches again"
         );
-        let claim = cell.claim("r2", home.path()).expect("the store changed");
+        let claim = cell.claim("req2", home.path()).expect("the store changed");
         assert_eq!(cell.state(), CacheCredentialState::Fetching);
         // A third request joins the running fetch on its own edges (D34).
         let joined = cell.claim("r3", home.path()).expect("joins");
@@ -2440,14 +2440,14 @@ mod tests {
                 )
                 .expect("put");
             assert!(
-                cache.claim("r2", home.path()).is_none(),
+                cache.claim("req2", home.path()).is_none(),
                 "another credential's write does not re-arm it"
             );
             store
                 .put(key, "//auth:c", "env(X)", &[], &entry, SystemTime::now())
                 .expect("put");
             assert!(
-                cache.claim("r2", home.path()).is_some(),
+                cache.claim("req2", home.path()).is_some(),
                 "its own entry's write re-arms it"
             );
         }
@@ -2527,17 +2527,17 @@ mod tests {
         let kinds = [
             MaterialKindDecl::new("bearer", &["token"], &[]),
             MaterialKindDecl::new("basic", &["username", "password"], &[]),
-            MaterialKindDecl::new(
-                "aws",
-                &["access_key_id", "secret_access_key"],
-                &["session_token"],
-            ),
+            MaterialKindDecl::new("keypair", &["key_id", "secret_key"], &["session_token"]),
         ];
         let mut cache_backends = CacheBackendRegistry::default();
         for (plugin, schemes, accepts) in [
-            ("aws", &["s3", "s3a"][..], vec!["aws".to_owned()]),
-            ("gcp", &["gs"][..], vec!["bearer".to_owned()]),
-            ("azure", &["az", "abfss"][..], vec!["bearer".to_owned()]),
+            ("objstore", &["obj", "obja"][..], vec!["keypair".to_owned()]),
+            ("blobs", &["blob"][..], vec!["bearer".to_owned()]),
+            (
+                "shares",
+                &["share", "shares"][..],
+                vec!["bearer".to_owned()],
+            ),
         ] {
             let prepared = cache_backends
                 .prepare(
@@ -2553,21 +2553,21 @@ mod tests {
             cache_backends.insert(prepared);
         }
 
-        let aws = material(&[("access_key_id", "A"), ("secret_access_key", "S")]);
+        let keypair = material(&[("key_id", "A"), ("secret_key", "S")]);
         let bearer = material(&[("token", "T")]);
         let basic = material(&[("username", "u"), ("password", "p")]);
         let rows: &[(&str, &Material, bool)] = &[
-            ("s3://bucket/x", &bearer, false),
-            ("s3://bucket/x", &aws, true),
-            ("s3a://bucket/x", &basic, false),
-            ("s3a://bucket/x", &aws, true),
-            ("gs://bucket/x", &aws, false),
-            ("gs://bucket/x", &bearer, true),
-            ("az://container/x", &basic, false),
-            ("az://container/x", &bearer, true),
-            ("abfss://fs@acct.dfs.core.windows.net/x", &aws, false),
-            ("abfss://fs@acct.dfs.core.windows.net/x", &bearer, true),
-            ("https://cache.example.com/x", &aws, false),
+            ("obj://bucket/x", &bearer, false),
+            ("obj://bucket/x", &keypair, true),
+            ("obja://bucket/x", &basic, false),
+            ("obja://bucket/x", &keypair, true),
+            ("blob://bucket/x", &keypair, false),
+            ("blob://bucket/x", &bearer, true),
+            ("share://container/x", &basic, false),
+            ("share://container/x", &bearer, true),
+            ("shares://fs@acct.store.example/x", &keypair, false),
+            ("shares://fs@acct.store.example/x", &bearer, true),
+            ("https://cache.example.com/x", &keypair, false),
             ("https://cache.example.com/x", &bearer, true),
             ("https://cache.example.com/x", &basic, true),
         ];

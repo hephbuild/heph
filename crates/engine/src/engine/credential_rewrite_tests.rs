@@ -16,8 +16,8 @@ use std::os::unix::fs::MetadataExt as _;
 pub(super) const FIXTURE_PLUGIN: &str = "acme";
 
 /// A helper presenter that writes no document of its own: the author's
-/// template places the callback (`${helper:command}`), as a kubeconfig's
-/// `exec` stanza does.
+/// template places the callback (`${helper:command}`), as a cluster
+/// config's `exec` stanza does.
 #[derive(Debug)]
 pub(super) struct FixtureHelper;
 
@@ -109,12 +109,12 @@ fn templated(files: &[(&str, &str)]) -> Presentation {
     }
 }
 
-/// A templated file (a kubeconfig, say) that calls heph back through the
+/// A templated file (a cluster config, say) that calls heph back through the
 /// fixture helper: no material in it.
-fn kubeconfig(extra: &[(&str, &str)]) -> Presentation {
+fn helper_config(extra: &[(&str, &str)]) -> Presentation {
     let mut p = templated(extra);
     p.files.insert(
-        "kubeconfig".to_string(),
+        "config".to_string(),
         Deferred::new("command: ${helper:command}\nargs: ${helper:args}\n"),
     );
     p.helper = Some(Helper {
@@ -278,26 +278,26 @@ async fn a_credential_without_expiry_never_renders_a_dummy() {
 }
 
 #[tokio::test]
-async fn a_helper_kubeconfig_presentation_arms_no_timer() {
+async fn a_helper_config_presentation_arms_no_timer() {
     let (teardown, root, _sandbox, _engine, _home) = present(vec![(
-        cred("k", kubeconfig(&[])),
+        cred("k", helper_config(&[])),
         token("s3cret-value", true),
     )])
     .await;
     assert!(
-        read(&file_of(&root, "k", "kubeconfig")).contains("command: "),
-        "the kubeconfig is presented"
+        read(&file_of(&root, "k", "config")).contains("command: "),
+        "the helper config is presented"
     );
     assert!(
         teardown.files().is_none(),
-        "a kubeconfig that calls back holds no material: nothing to rewrite (R-I2)"
+        "a config that calls back holds no material: nothing to rewrite (R-I2)"
     );
 }
 
 #[tokio::test]
 async fn a_file_with_an_expiring_token_plus_a_helper_file_arms_once() {
     let (teardown, root, _sandbox, _engine, _home) = present(vec![(
-        cred("k", kubeconfig(&[("token", "${token}")])),
+        cred("k", helper_config(&[("token", "${token}")])),
         token("s3cret-value", true),
     )])
     .await;
@@ -310,7 +310,7 @@ async fn a_file_with_an_expiring_token_plus_a_helper_file_arms_once() {
     assert_eq!(
         files.kept_files(),
         vec![file_of(&root, "k", "token")],
-        "only the file whose bytes move with the material is rewritten, not the kubeconfig"
+        "only the file whose bytes move with the material is rewritten, not the helper config"
     );
 }
 
@@ -325,7 +325,7 @@ async fn only_qualifying_credentials_retain_render_inputs() {
             cred("static", templated(&[("token", "${token}")])),
             token("s3cret-b", false),
         ),
-        (cred("helper", kubeconfig(&[])), token("s3cret-c", true)),
+        (cred("helper", helper_config(&[])), token("s3cret-c", true)),
     ])
     .await;
     let files = teardown.files().expect("one qualifies");
@@ -464,16 +464,10 @@ async fn a_kind_mismatch_on_refresh_is_failed() {
     )])
     .await;
     let files = teardown.files().expect("qualifies");
-    let aws = material(
-        &[
-            ("access_key_id", "AKIAEXAMPLE"),
-            ("secret_access_key", "s3cret"),
-        ],
-        true,
-    );
+    let keypair = material(&[("key_id", "KEYEXAMPLE"), ("secret_key", "s3cret")], true);
     let err = files
-        .rerender_blocking(0, &aws)
-        .expect_err("aws material has no `token`");
+        .rerender_blocking(0, &keypair)
+        .expect_err("keypair material has no `token`");
     assert!(
         hcore::hmemoizer::find::<RenderFailed>(&err).is_some(),
         "{err:#}"

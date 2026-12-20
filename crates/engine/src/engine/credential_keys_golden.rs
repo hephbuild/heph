@@ -38,8 +38,8 @@ pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
 }
 
 /// `heph.auth.<name>(...)`, from a sealed registry holding `auth`'s functions
-/// alone. The vendor plugins' functions and presets (`heph.aws.*`,
-/// `heph.gh.*`, `oidc("gh.actions")`, …) keep their golden keys in
+/// alone. The vendor plugins' functions and presets (`heph.<vendor>.*`,
+/// a CI provider's `oidc("<vendor>.<ci>")`, …) keep their golden keys in
 /// `crates/e2e/tests/e2e/credential_vendor_keys.rs`, beside the plugins.
 fn call_fn(plugin: &str, name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> Value {
     let slot = hplugin::function::FunctionSlot::new();
@@ -118,11 +118,11 @@ fn exec_source() -> Value {
     call(
         "exec",
         vec![list(&[
-            "aws",
-            "configure",
-            "export-credentials",
+            "cloud",
+            "credentials",
+            "export",
             "--format",
-            "process",
+            "json",
         ])],
         &[],
     )
@@ -132,7 +132,7 @@ fn exec_source() -> Value {
 #[test]
 fn auth_source_resolution_keys_are_unchanged() {
     let cases: Vec<(&str, Value)> = vec![
-        ("env", call("env", vec![list(&["GITHUB_TOKEN"])], &[])),
+        ("env", call("env", vec![list(&["CI_TOKEN"])], &[])),
         (
             "env_when",
             call("env", vec![list(&["A", "B"])], &[("when", s("ci"))]),
@@ -153,21 +153,21 @@ fn auth_source_resolution_keys_are_unchanged() {
             "exec_full",
             call(
                 "exec",
-                vec![list(&["vault", "read", "-format=json", "secret/cf"])],
+                vec![list(&["secrets", "read", "-format=json", "secret/cf"])],
                 &[
                     (
                         "fields",
                         map(&[
-                            ("access_key_id", s("data.AccessKeyId")),
-                            ("secret_access_key", s("data.SecretAccessKey")),
+                            ("key_id", s("data.KeyId")),
+                            ("secret_key", s("data.SecretKey")),
                         ]),
                     ),
                     ("expires", s("data.Expiration")),
-                    ("login", Value::List(vec![list(&["vault", "login"])])),
+                    ("login", Value::List(vec![list(&["secrets", "login"])])),
                     ("runner", s("//tools/devenv:runner")),
-                    ("credentials", s("//auth:vault")),
+                    ("credentials", s("//auth:secrets")),
                     ("timeout", s("30s")),
-                    ("hint", s("run vault login")),
+                    ("hint", s("run secrets login")),
                 ],
             ),
         ),
@@ -175,10 +175,10 @@ fn auth_source_resolution_keys_are_unchanged() {
             "exec_env",
             call(
                 "exec",
-                vec![list(&["aws", "sts", "get-caller-identity"])],
+                vec![list(&["cloud", "whoami"])],
                 &[(
                     "env",
-                    map(&[("AWS_CONFIG_FILE", s("${workspace}/tools/aws/config"))]),
+                    map(&[("TOOL_CONFIG", s("${workspace}/tools/cloud/config"))]),
                 )],
             ),
         ),
@@ -188,8 +188,8 @@ fn auth_source_resolution_keys_are_unchanged() {
                 "passthrough",
                 vec![],
                 &[
-                    ("paths", map(&[("kubeconfig", s("~/.kube/config"))])),
-                    ("env", map(&[("KUBECONFIG", s("${file:kubeconfig}"))])),
+                    ("paths", map(&[("config", s("~/.cluster/config"))])),
+                    ("env", map(&[("CLUSTER_CONFIG", s("${file:config}"))])),
                 ],
             ),
         ),
@@ -376,14 +376,11 @@ fn golden_keys_for_every_preset_and_kind() {
     let presets: Vec<(&str, Value)> = vec![
         ("netrc", call("netrc", vec![list(&["example.com"])], &[])),
         (
-            "kubernetes_template",
+            "helper_template",
             map(&[
-                ("helper", s("k8s.kubernetes")),
-                (
-                    "files",
-                    map(&[("kubeconfig", s("command: ${helper:command}"))]),
-                ),
-                ("env", map(&[("KUBECONFIG", s("${file:kubeconfig}"))])),
+                ("helper", s("fixture.helper")),
+                ("files", map(&[("config", s("command: ${helper:command}"))])),
+                ("env", map(&[("CLUSTER_CONFIG", s("${file:config}"))])),
             ]),
         ),
         (
@@ -406,28 +403,27 @@ fn golden_keys_for_every_preset_and_kind() {
 /// (whose own bytes [`auth_source_resolution_keys_are_unchanged`] pins).
 #[test]
 fn golden_keys_for_declared_kinds_and_source_ttls() {
-    let gh = || list(&["gh", "auth", "token"]);
+    let forge = || list(&["forge", "auth", "token"]);
     let cases: Vec<(&str, Value)> = vec![
         (
             "exec_bearer",
-            call("exec", vec![gh()], &[("kind", s("bearer"))]),
+            call("exec", vec![forge()], &[("kind", s("bearer"))]),
         ),
-        ("exec_ttl", call("exec", vec![gh()], &[("ttl", s("45m"))])),
+        (
+            "exec_ttl",
+            call("exec", vec![forge()], &[("ttl", s("45m"))]),
+        ),
         (
             "exec_bearer_ttl",
             call(
                 "exec",
-                vec![gh()],
+                vec![forge()],
                 &[("kind", s("bearer")), ("ttl", s("45m"))],
             ),
         ),
         (
             "env_bearer",
-            call(
-                "env",
-                vec![list(&["GITHUB_TOKEN"])],
-                &[("kind", s("bearer"))],
-            ),
+            call("env", vec![list(&["CI_TOKEN"])], &[("kind", s("bearer"))]),
         ),
         (
             "file_id_token_ttl",
@@ -439,8 +435,8 @@ fn golden_keys_for_declared_kinds_and_source_ttls() {
         ),
     ];
     let bare = [
-        key_of(&call("exec", vec![gh()], &[])),
-        key_of(&call("env", vec![list(&["GITHUB_TOKEN"])], &[])),
+        key_of(&call("exec", vec![forge()], &[])),
+        key_of(&call("env", vec![list(&["CI_TOKEN"])], &[])),
         key_of(&call("file", vec![s("~/.svc/token")], &[])),
     ];
     for (name, source) in &cases {
@@ -466,20 +462,20 @@ fn config_of(source: &Value) -> String {
 }
 
 /// D21: a literal serializes tagged, a field path as the bare string it
-/// always was, so `username = heph.auth.literal("AWS")` and `username =
-/// "AWS"` (a path into the source's JSON) are two credentials.
+/// always was, so `username = heph.auth.literal("USER")` and `username =
+/// "USER"` (a path into the source's JSON) are two credentials.
 #[test]
 fn a_literal_and_a_path_key_differently() {
-    let lit = exec_with(map(&[("username", literal("AWS"))]));
-    let path = exec_with(map(&[("username", s("AWS"))]));
+    let lit = exec_with(map(&[("username", literal("USER"))]));
+    let path = exec_with(map(&[("username", s("USER"))]));
     assert_ne!(key_of(&lit), key_of(&path));
     assert!(
-        config_of(&lit).contains(r#""username":{"literal":"AWS"}"#),
+        config_of(&lit).contains(r#""username":{"literal":"USER"}"#),
         "{}",
         config_of(&lit)
     );
     assert!(
-        config_of(&path).contains(r#""username":"AWS""#),
+        config_of(&path).contains(r#""username":"USER""#),
         "{}",
         config_of(&path)
     );
@@ -487,7 +483,7 @@ fn a_literal_and_a_path_key_differently() {
 
 /// T-L: literals in the resolution key. Two rows wait for a plugin source
 /// kind, which no plugin ships yet: "one kind name under two plugins
-/// (acme.token, other.token)" and "kinds aws and aws2" — both are a
+/// (acme.token, other.token)" and "kinds keypair and keypair2" — both are a
 /// `(plugin, kind)` pair in the key, and only a non-builtin source adds one.
 /// The last row, every builtin kind and preset keeping its bytes, is
 /// [`auth_source_resolution_keys_are_unchanged`] and
@@ -611,19 +607,21 @@ fn resolution_key_adversarial() {
     }
 }
 
-// Captured at 432ef87b4, before the presenter seam. The vendor rows
-// (`oidc_github_actions`) are pinned in
-// `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
+// Captured at 432ef87b4, before the presenter seam. The rows whose fixture
+// named a vendor (`env`, `exec`, `exec_full`, `exec_env`, `passthrough`) were
+// recaptured once when their fixtures became vendor-neutral: the declaration
+// changed, not how it is keyed. The vendor rows (a CI provider's OIDC
+// source) are pinned in `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 const GOLDEN_SOURCES: &[(&str, &str)] = &[
-    ("env", "14b1c4850f85ad6a"),
+    ("env", "4b8ea2abe9a4fab9"),
     ("env_when", "d07e80eb2d21bebb"),
     ("file", "d1e750c95fe109db"),
-    ("exec", "f7bfe7c1ce4a23ec"),
-    ("exec_full", "5f861db876f3ad0c"),
-    ("exec_env", "810b9ced79eca5ec"),
-    ("passthrough", "00ab9c5bb809bf9d"),
+    ("exec", "2de710cb387ab682"),
+    ("exec_full", "bb49b0483fff907d"),
+    ("exec_env", "289bf343f527c42d"),
+    ("passthrough", "ce032af19babef32"),
     // Before stage 4 this row passed `provider` by name, which the function
-    // ignores, so it keyed `github_actions` with audience `aud`
+    // ignores, so it keyed a CI provider's source with audience `aud`
     // (5714be054c837ca6). It now passes it positionally and keys `generic`;
     // the reference became `auth.generic` without moving the key, since the
     // declaration still named the builtin `generic` (8af5a27e27625a2f). It
@@ -636,22 +634,25 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
 ];
 
 // Captured at 432ef87b4, before the presenter seam. The six presets that
-// present through a helper moved once, on purpose, when a helper started
-// naming its presenter component instead of a dialect (G1): `aws_process`,
-// `aws_process_profile`, `github`, `docker`, `git`, `kubernetes_template`.
-// The vendor plugins' rows are pinned in
-// `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
+// present through a helper (all but one now a vendor plugin's) moved once,
+// on purpose, when a helper started naming its presenter component instead
+// of a dialect (G1). Every row was recaptured once more when the source
+// fixture they share and the helper template's fixture became
+// vendor-neutral: the declaration changed, not how it is keyed. The vendor
+// plugins' rows are pinned in `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 const GOLDEN_PRESETS: &[(&str, &str)] = &[
-    ("netrc", "f1105a47eb7da1ec"),
-    ("kubernetes_template", "b914030c56d3d630"),
-    ("template", "7a170d1f65a9017b"),
+    ("netrc", "ef127f5233287254"),
+    ("helper_template", "2beee64059e768b0"),
+    ("template", "1f8387b9cdf1e61d"),
 ];
 
-// Captured when `kind` and the source `ttl` were added (stage 4, U1).
+// Captured when `kind` and the source `ttl` were added (stage 4, U1). The
+// rows over an `exec` or `env` source were recaptured once when that fixture
+// became vendor-neutral.
 const GOLDEN_DECLARED: &[(&str, &str)] = &[
-    ("exec_bearer", "2dfba2051ea7e82b"),
-    ("exec_ttl", "7dcf7e91f58a0faa"),
-    ("exec_bearer_ttl", "b2757d7b1b37b8e0"),
-    ("env_bearer", "0415e1e20cc03e80"),
+    ("exec_bearer", "b9bee4f3ebd720a3"),
+    ("exec_ttl", "3cc83c01cbfeb66c"),
+    ("exec_bearer_ttl", "dcdfe5e0bf13866c"),
+    ("env_bearer", "8f05cf4c1b46eb01"),
     ("file_id_token_ttl", "d00c55c92e44284c"),
 ];
