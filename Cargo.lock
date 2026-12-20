@@ -1945,6 +1945,7 @@ dependencies = [
  "plugin-exec",
  "plugin-query",
  "plugin-stabby",
+ "plugin-store",
  "proc",
  "quick_cache",
  "r2d2",
