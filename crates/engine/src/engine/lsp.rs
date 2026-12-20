@@ -175,6 +175,10 @@ impl hplugin::lsp::LspEngine for EngineLsp {
     fn invalidate_all_packages(&self) {
         self.engine.invalidate_all_packages();
     }
+
+    fn local_plugin_paths(&self) -> Vec<std::path::PathBuf> {
+        self.engine.local_plugin_paths()
+    }
 }
 
 /// `heph inspect file --json` and `heph/fileTargets`: [`FileTargets`] through
