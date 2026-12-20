@@ -1102,7 +1102,7 @@ async fn execute_async(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         Check, ItemKind, Problem, Shown, StatusReport, ValidateView, ValidationFailed, Walked,
         What, local_findings_warnings,
@@ -1609,14 +1609,20 @@ mod tests {
             std::fs::create_dir_all(abs.parent().expect("parent")).expect("mkdir");
             std::fs::write(&abs, content).expect("write");
         }
-        let mut e = Engine::new(Config::for_tests(dir.path().to_path_buf())).expect("engine");
+        let (e, shadowed) = shadow_engine(dir.path(), &[]);
+        (dir, e, shadowed)
+    }
+
+    /// The engine [`shadow_ws`] builds over `root`, with `plugins` applied
+    /// after `buildfile` the way a run applies them.
+    pub(crate) fn shadow_engine(
+        root: &std::path::Path,
+        plugins: &[crate::engine::config_yaml::PluginSpec],
+    ) -> (Arc<Engine>, ShadowedChecks) {
+        let mut e = Engine::new(Config::for_tests(root.to_path_buf())).expect("engine");
         let shadowed = ShadowedChecks::default();
-        crate::commands::bootstrap::register_builtin_factories_with(
-            &mut e,
-            dir.path(),
-            shadowed.clone(),
-        )
-        .expect("factories");
+        crate::commands::bootstrap::register_builtin_factories_with(&mut e, root, shadowed.clone())
+            .expect("factories");
         e.register_plugin("codegen", |_| {
             Ok(PluginParts::default().with_functions(vec![PluginFnDef {
                 name: "rule".to_string(),
@@ -1631,9 +1637,16 @@ mod tests {
             }]))
         })
         .expect("codegen plugin");
-        e.apply_builtin("buildfile", &Default::default())
-            .expect("buildfile");
-        (dir, Arc::new(e), shadowed)
+        let mut specs: Vec<crate::engine::config_yaml::PluginSpec> =
+            serde_yaml::from_str::<crate::engine::config_yaml::ConfigYaml>(
+                "plugins: [{builtin: buildfile}]",
+            )
+            .expect("buildfile spec")
+            .plugins;
+        specs.extend_from_slice(plugins);
+        e.register_plugins_with(&specs, &crate::commands::bootstrap::test_host::load(root))
+            .expect("apply plugins");
+        (Arc::new(e), shadowed)
     }
 
     /// Run validate's link walk over `matcher` (which lists every package in
