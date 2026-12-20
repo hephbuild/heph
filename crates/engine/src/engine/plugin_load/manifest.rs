@@ -316,6 +316,22 @@ pub fn describe_json(value: &serde_json::Value) -> String {
     }
 }
 
+/// The tail of the message for an entry path whose kind does not fit its
+/// asset's: from the parser for an asset whose encoding says its kind, and
+/// from the loader once a `local` asset is stat'd.
+pub fn path_kind_message(kind: EntryKind, path: &PluginPath, err: PathKindError) -> String {
+    let asset = path.asset();
+    match err {
+        PathKindError::ArchiveWithoutRelpath => format!(
+            "entries.{kind} names {asset}, an archive asset; name a file inside it, \
+             {asset}/<relpath>"
+        ),
+        PathKindError::RelpathOnFile => {
+            format!("entries.{kind} names {path}, but {asset} is a file asset; name it {asset}")
+        }
+    }
+}
+
 /// The encoding a variant that names none uses.
 pub const DEFAULT_ENCODING: Encoding = Encoding::Identity;
 
@@ -1316,16 +1332,8 @@ fn check_entries(
             ))
         })?;
         if let Some(asset_kind) = asset.kind() {
-            path.check_kind(asset_kind).map_err(|e| match e {
-                PathKindError::ArchiveWithoutRelpath => path_err(format!(
-                    "entries.{kind} names {asset_name}, an archive asset; name a file inside it, \
-                     {asset_name}/<relpath>"
-                )),
-                PathKindError::RelpathOnFile => path_err(format!(
-                    "entries.{kind} names {path}, but {asset_name} is a file asset; name it \
-                     {asset_name}"
-                )),
-            })?;
+            path.check_kind(asset_kind)
+                .map_err(|e| path_err(path_kind_message(kind, &path, e)))?;
         }
         checked.push(Entry {
             kind,
