@@ -443,6 +443,8 @@ impl Engine {
                 p.manifest.name.clone(),
                 crate::engine::plugin_files::LoadedPlugin {
                     manifest: p.manifest,
+                    base: p.base,
+                    platform: platform.clone(),
                 },
             );
         }

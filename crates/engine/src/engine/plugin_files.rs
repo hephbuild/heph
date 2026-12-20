@@ -18,17 +18,19 @@
 //! `plugin` (no manifest or builtin can take it), so its driver is `plugin`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
+use hcore::hartifactcontent::{Content as HContent, WalkEntry, WalkEntryKind};
 use hcore::hasync::Cancellable;
 use hcore::htvalue::Value;
 use hmodel::htaddr::{PLUGIN_FILE_ARG, PLUGIN_FILE_TARGET, plugin_of_package};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, RunRequest, RunResponse,
+    outputartifact::{self, OutputArtifact},
     targetdef::{
         Output, TargetDef,
         path::{CodegenMode, Content, Path},
@@ -39,8 +41,17 @@ use hplugin::provider::{
     GetRequest, GetResponse, ListPackageResponse, ListPackagesRequest, ListRequest, ListResponse,
     ProbeRequest, ProbeResponse, TargetSpec,
 };
+use hplugin_store::{
+    DecodedFile, FileSource, HeldAsset, HttpSource, Source, Store, StoreKey, Variant,
+};
 
-use crate::engine::plugin_manifest::{Manifest, PathKindError, PluginPath};
+use crate::engine::plugin_load::stored_variant;
+use crate::engine::plugin_manifest::{
+    Manifest, ManifestBase, PathKindError, Platform, PluginPath, ResolvedSource,
+};
+
+mod fetches;
+pub(crate) use fetches::AssetFetches;
 
 /// The reserved plugin name the engine registers this component under; its
 /// driver is reachable by the same name.
@@ -58,13 +69,144 @@ pub(crate) fn out_path(plugin: &str, path: &PluginPath) -> String {
     format!("__heph/plugin/{plugin}/{}", path.as_str())
 }
 
+/// A stored (`url`) asset file's hashout: where the file lands bound to what
+/// the manifest pins (I21). Built like [`hwalk::fs_entry_hashout`]: a domain
+/// tag, the out\_path (plugin, asset and relpath), NUL, then the hex digest of
+/// the variant's store-key preimage (encoding, executable, checksum, the
+/// decoders' unpack versions). Never the url, and never the downloaded
+/// bytes: a consumer's key is computed with no download, a moved mirror
+/// keeps it, and a downstream cache hit fetches nothing.
+///
+/// Frozen: pinned by `asset_hashout_pinned`.
+pub(crate) fn stored_hashout(out_path: &str, key: &StoreKey) -> String {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    h.update(b"plugin_asset\0");
+    h.update(out_path.as_bytes());
+    h.update(b"\0");
+    h.update(hex::encode(key.digest()).as_bytes());
+    format!("{:x}", h.digest())
+}
+
+/// A stored asset's file as a consumer reads it: the store entry the
+/// variant keys, fetched before the consumer is staged ([`Self::pending`])
+/// and read from that entry's recorded file list.
+struct StoredFile {
+    plugin: String,
+    /// The plugin path, for messages.
+    path: String,
+    /// The file's name in `<key>.files`: the relpath, or the file token for
+    /// a file asset.
+    entry: String,
+    out_path: String,
+    hashout: String,
+    /// From the manifest read the hashout came from (I21 a).
+    variant: Variant,
+    source: Arc<dyn Source>,
+    store: Store,
+    fetches: Arc<AssetFetches>,
+    /// The entry, once fetched.
+    held: Arc<OnceLock<Arc<HeldAsset>>>,
+}
+
+impl StoredFile {
+    /// The fetched entry and this file's record in it.
+    fn held(&self) -> anyhow::Result<(&HeldAsset, &DecodedFile)> {
+        let held = self.held.get().with_context(|| {
+            format!(
+                "plugin {} file {:?}: read before its asset was fetched",
+                self.plugin, self.path
+            )
+        })?;
+        let file = held
+            .file(&self.entry)
+            .with_context(|| missing_in_asset(&self.plugin, &self.path))?;
+        Ok((held, file))
+    }
+
+    fn open(&self) -> anyhow::Result<(std::fs::File, u64, bool)> {
+        let (held, file) = self.held()?;
+        let on_disk = held.path_of(file);
+        let f = std::fs::File::open(&on_disk)
+            .with_context(|| format!("open plugin file {}", on_disk.display()))?;
+        let size = f
+            .metadata()
+            .with_context(|| format!("stat plugin file {}", on_disk.display()))?
+            .len();
+        Ok((f, size, file.executable))
+    }
+}
+
+/// A plugin path whose asset holds no regular file by that name: a missing
+/// file, or a directory.
+fn missing_in_asset(plugin: &str, path: &str) -> String {
+    format!(
+        "plugin {plugin} has no file {path:?}: its asset holds no regular file at that path \
+         (paths match byte for byte)"
+    )
+}
+
+impl HContent for StoredFile {
+    fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
+        Ok(Box::new(self.open()?.0))
+    }
+
+    fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>> {
+        let (data, size, x) = self.open()?;
+        Ok(Box::new(std::iter::once(Ok(WalkEntry {
+            path: std::path::PathBuf::from(&self.out_path),
+            kind: WalkEntryKind::File {
+                data: Box::new(data),
+                x,
+                size,
+            },
+        }))))
+    }
+
+    fn hashout(&self) -> anyhow::Result<String> {
+        Ok(self.hashout.clone())
+    }
+
+    /// One file, at its out\_path: known without the fetch.
+    fn entry_paths(&self) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        Ok(vec![std::path::PathBuf::from(&self.out_path)])
+    }
+
+    /// The fetch, unless done: once per engine for the variant, shared with
+    /// every other consumer. Then the file is looked up in the entry's
+    /// recorded list, byte for byte, never on the filesystem, and must be a
+    /// regular file (I21 c). Every failure happens here, before the
+    /// consumer's run (I21 e).
+    fn pending(&self) -> Option<BoxFuture<'static, anyhow::Result<()>>> {
+        if self.held.get().is_some() {
+            return None;
+        }
+        let fetch = self
+            .fetches
+            .ensure(&self.store, self.variant, Arc::clone(&self.source));
+        let held = Arc::clone(&self.held);
+        let (plugin, path, entry) = (self.plugin.clone(), self.path.clone(), self.entry.clone());
+        Some(Box::pin(async move {
+            let asset = fetch
+                .await
+                .with_context(|| format!("plugin {plugin} file {path:?}: fetching its asset"))?;
+            if asset.file(&entry).is_none() {
+                anyhow::bail!(missing_in_asset(&plugin, &path));
+            }
+            let _first = held.set(asset);
+            Ok(())
+        }))
+    }
+}
+
 /// What the engine keeps of a loaded manifest plugin to resolve its files:
-/// the manifest as read at load (I21 a: the same read the hashout and the
-/// staging use). The run (next) adds the pinned base, the platform and the
-/// start-up tree.
+/// the manifest as read at load (I21 a: the one read both the hashout and the
+/// staging come from), the base its relative urls resolve against, and the
+/// platform whose variants are selected.
 #[derive(Debug)]
 pub(crate) struct LoadedPlugin {
     pub manifest: Manifest,
+    pub base: ManifestBase,
+    pub platform: Platform,
 }
 
 /// Every loaded manifest plugin's files, by plugin name. Filled once per
@@ -72,6 +214,11 @@ pub(crate) struct LoadedPlugin {
 #[derive(Debug, Default)]
 pub(crate) struct PluginFiles {
     plugins: RwLock<HashMap<String, Arc<LoadedPlugin>>>,
+    /// The plugin store the load used, where lazy assets are fetched to.
+    store: OnceLock<Store>,
+    /// This engine's lazy fetches, holding each fetched asset until the
+    /// engine ends (I5).
+    fetches: Arc<AssetFetches>,
 }
 
 impl PluginFiles {
@@ -81,8 +228,69 @@ impl PluginFiles {
         }
     }
 
+    /// The store lazy assets are fetched to: the load's. Set before the
+    /// first plugin is inserted; a second load keeps the first store.
+    pub(crate) fn set_store(&self, store: Store) {
+        let _first = self.store.set(store);
+    }
+
     fn get(&self, name: &str) -> Option<Arc<LoadedPlugin>> {
         self.plugins.read().ok()?.get(name).cloned()
+    }
+
+    /// The artifact of `plugin`'s file `path`, from the plugin's manifest
+    /// alone: nothing is downloaded or read from the store here, so a
+    /// consumer's key needs no download. A `url` asset's bytes are fetched
+    /// when a consumer is staged ([`StoredFile::pending`]).
+    fn artifact(&self, plugin: &str, path: &str) -> anyhow::Result<OutputArtifact> {
+        let loaded = self
+            .get(plugin)
+            .with_context(|| format!("no plugin named {plugin:?} is loaded from a manifest"))?;
+        let parsed = resolve_in(&loaded, plugin, path)?;
+        let selected = loaded
+            .manifest
+            .select_asset(parsed.asset(), &loaded.platform, &loaded.base)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let out_path = out_path(plugin, &parsed);
+        let source: Arc<dyn Source> = match &selected.source {
+            ResolvedSource::Local { .. } => anyhow::bail!(
+                "plugin {plugin} file {path:?}: a local asset's files are not targets yet"
+            ),
+            ResolvedSource::Url(url) => Arc::new(HttpSource::new(url.fetch_url())),
+            ResolvedSource::File { path, .. } => Arc::new(FileSource::new(path)),
+        };
+        let variant = stored_variant(selected.variant)
+            .context("internal: a stored variant with no known encoding")?;
+        let store = self
+            .store
+            .get()
+            .context("internal: manifest plugins were loaded with no plugin store")?
+            .clone();
+        let hashout = stored_hashout(&out_path, &variant.key());
+        let file = StoredFile {
+            plugin: plugin.to_owned(),
+            path: path.to_owned(),
+            entry: parsed
+                .relpath()
+                .unwrap_or(hplugin_store::FILE_TOKEN)
+                .to_owned(),
+            out_path: out_path.clone(),
+            hashout: hashout.clone(),
+            variant,
+            source,
+            store,
+            fetches: Arc::clone(&self.fetches),
+            held: Arc::default(),
+        };
+        Ok(OutputArtifact {
+            group: String::new(),
+            name: out_path.replace('/', "_"),
+            r#type: outputartifact::Type::Output,
+            content: outputartifact::Content::InProcess(outputartifact::ContentInProcess {
+                content: Arc::new(file),
+            }),
+            hashout,
+        })
     }
 
     /// `path` of `plugin`, checked against its manifest: everything that can
@@ -336,11 +544,13 @@ impl hplugin::driver::Driver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse> {
         let def = req.target.def::<PluginFileDef>();
-        anyhow::bail!(
-            "plugin {} file {:?}: plugin file targets do not run yet",
-            def.plugin,
-            def.path
-        )
+        let artifact = self.files.artifact(&def.plugin, &def.path)?;
+        Ok(RunResponse {
+            artifacts: vec![artifact],
+            host_paths: Vec::new(),
+            sandbox_cleanup: None,
+            sandbox_guards: Vec::new(),
+        })
     }
 
     async fn run_shell<'a, 'io>(

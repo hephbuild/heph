@@ -112,6 +112,24 @@ impl Engine {
             .inputs_result_exec(rs.clone(), addr, &def.inputs)
             .await?;
 
+        // Inputs whose bytes are not yet readable (a plugin asset nothing
+        // fetched yet): fetched now, before admission and before the run,
+        // so a failed fetch fails this target with nothing cached, and a
+        // cancelled request stops waiting at once.
+        hcore::hmemoizer::set_phase("execute:pending_inputs");
+        for input in &deps_result {
+            if let Some(pending) = input.artifact.content.pending() {
+                use hcore::hasync::Cancellable as _;
+                tokio::select! {
+                    biased;
+                    () = rs.ctoken().cancelled() => {
+                        return Err(anyhow::Error::new(hplugin::error::CancelledError));
+                    }
+                    done = pending => done.with_context(|| format!("staging the inputs of {addr}"))?,
+                }
+            }
+        }
+
         // Which scratch slots the run declares. They are taken in
         // `admit_with_credentials`, after the credentials and before the
         // worker permit.

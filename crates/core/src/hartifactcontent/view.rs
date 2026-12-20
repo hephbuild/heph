@@ -766,6 +766,11 @@ impl Content for ViewContent {
     fn byte_size(&self) -> Option<u64> {
         self.source.byte_size()
     }
+
+    /// The source's: a view of a plugin asset reads the asset's bytes.
+    fn pending(&self) -> Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
+        self.source.pending()
+    }
 }
 
 /// Walk `source`, rewrite each path through `mapping`, and pack the result as

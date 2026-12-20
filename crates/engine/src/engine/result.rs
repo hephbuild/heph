@@ -895,6 +895,9 @@ impl Content for GuardedArtifact {
     fn origin(&self) -> Option<hcore::hartifactcontent::Origin> {
         self.inner.origin()
     }
+    fn pending(&self) -> Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
+        self.inner.pending()
+    }
 }
 
 /// One produced output of a target as it travels the result pipeline: an opaque
@@ -940,8 +943,8 @@ impl ResultArtifact {
     /// it on consume and fails if it diverges from the hash recorded at
     /// input-hashing time. See [`PassthroughContent`].
     ///
-    /// `is_passthrough` only ever flags a `Content::File` or a
-    /// `Content::View`; any other variant reaching here is a producer bug, so
+    /// `is_passthrough` only ever flags a `Content::File`, a `Content::View`
+    /// or a `Content::InProcess`; any other variant reaching here is a producer bug, so
     /// it falls back to carrying the raw artifact rather than panicking.
     fn passthrough(a: outputartifact::OutputArtifact) -> Self {
         let group = a.group.clone();
@@ -958,6 +961,9 @@ impl ResultArtifact {
             // so consumers get its header-only `entry_paths` and its
             // data-forwarding `walk` instead of the enum's generic fallbacks.
             outputartifact::Content::View(v) => v.view,
+            // Its own `hashout` is the artifact's (a plugin asset's, from
+            // its manifest): handed out as is.
+            outputartifact::Content::InProcess(c) => c.content,
             other => Arc::new(outputartifact::OutputArtifact {
                 content: other,
                 ..a
@@ -1153,7 +1159,7 @@ fn is_passthrough(use_tmp_cache: bool, content: &outputartifact::Content) -> boo
     use_tmp_cache
         && match content {
             outputartifact::Content::File(f) => f.passthrough,
-            outputartifact::Content::View(_) => true,
+            outputartifact::Content::View(_) | outputartifact::Content::InProcess(_) => true,
             _ => false,
         }
 }
