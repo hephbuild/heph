@@ -24,7 +24,7 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 
 | File | What it owns |
 |---|---|
-| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation, the lens opt-in), open/change/save/close, watched files, routing (each request's `workDoneToken` handed to the listing), formatting, `textDocument/codeLens`, `heph/packageTargets`, `heph/fileTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit |
+| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation, the lens opt-in), open/change/save/close, watched files, routing (each request's `workDoneToken` handed to the listing), formatting, `textDocument/codeLens`, `heph/packageTargets`, `heph/fileTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit; the engine, and building a new one when a local plugin or the config file changes (see "The engine") |
 | `lens.rs` | The code lenses (see "Lenses"): each open file's rows, resolved off the loop, cached by text, refreshed after an invalidation |
 | `lex.rs` | The token array: kind, span and bracket link per token, lexer errors as tokens |
 | `site.rs` | The resolver: `Site`, `Resolution`, the bracket stack, call extents, the AST overlay |
@@ -50,6 +50,49 @@ start; until that snapshot lands, heph answers with the stock results and
 `reason: providers_loading`. A document evaluated before it lands lacks the
 drivers' `heph.types.<driver>.Kwargs`, so when it lands every open document is
 evaluated again and its diagnostics are republished, with no edit needed.
+
+### The engine
+
+The loop owns the engine. `heph tool build-lsp` hands `serve_stdio` an
+`EngineFactory`, not an engine: the server builds its first engine with it,
+and builds a new one when what the engine was built from changes. Nothing
+else replaces it, and only the loop's thread does.
+
+**The rebuild rule.** What a plugin exports (its functions, their
+signatures and docs) is read when the engine loads it, before the function
+registry seals, so no invalidation reaches it. The engine is marked stale when
+`didSave` or a `workspace/didChangeWatchedFiles` event names:
+
+- a path under one of the engine's local plugin paths
+  (`LspEngine::local_plugin_paths`: each `path:` manifest's file and each of
+  its `local` assets, every platform's, resolved; read once per engine). A
+  `url:` plugin is immutable and names none. The check runs before the
+  watched-file filters, so a plugin outside the root or under a hidden
+  directory counts;
+- the root's config file (`.hephconfig`), which can add or drop a plugin.
+
+The next request builds the new engine before it is answered, so a burst of
+saves is one rebuild, and the request that found it stale sees the new
+plugin: the context, the per-document shared state, the registry snapshot
+(taken on the loop, so no `providers_loading`) and the lenses' engine move to
+it, the listing's progress moves with them (token numbers never restart),
+every open document is evaluated again, and every open file's lenses resolve
+again. A thread already answering a request (`heph/fileTargets`, a lens) keeps
+the engine it took; a lens answer from the old engine is never current.
+
+**A failed rebuild** (the plugin no longer parses, the config does not load)
+keeps the old engine, whose answers keep working, logs the error and sends
+one `window/showMessage` error, `heph: rebuilding the engine after a plugin
+change failed; answers come from the previous one: <error>`. It is not
+retried until the next change. It never ends the server.
+
+Each engine is built without the per-process wiring a command's engine gets
+(`bootstrap::new_rebuildable_engine`): Ctrl-C is wired once
+(`bootstrap::cancel_on_ctrl_c`) and cancels whichever engine serves at the
+time, and no engine's hooks join the exit drain (the server exits with
+`process::exit` and drains none). Once the requests holding a replaced
+engine end, it is dropped; only its exec-runner host entry (a weak handle)
+stays, until the next engine's install prunes it.
 
 ## Site kinds
 
