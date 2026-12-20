@@ -79,7 +79,7 @@ refuses it at parse (an entrypoint reserves nothing, see
 |---|---|
 | any driver not below, including `exec`, `bash`, `docker_build`, the runners, and a def from a plugin built before resources existed | 1 (the engine's default) |
 | `http`; OCI `pull`, `push`, `load`, `layer`, `index`, `image`; `go.download` | 0.1, advertised by the driver: IO-bound, so ten downloads share one CPU |
-| `fs`, a *relocating* `group` | 0, advertised by the driver: they reserve nothing and are admitted at once (see zero-cost targets below) |
+| `fs`, a *relocating* `group`, the engine's plugin file targets (`//@heph/plugin/<plugin>:file`) | 0, advertised by the driver: they reserve nothing and are admitted at once (see zero-cost targets below) |
 | an aggregate `group` (no transform) | nothing, whatever it declares: it never executes |
 
 A driver whose targets cost other than one CPU **advertises** it: when the
