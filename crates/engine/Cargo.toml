@@ -35,6 +35,9 @@ hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["con
 # The content-addressed store manifest plugins' assets are fetched into and
 # held from (`plugin_host::TreeHold`).
 hplugin-store = { package = "plugin-store", path = "../plugin-store" }
+# `core.native` judges a manifest's `requires` with the load-time ABI
+# predicate (`load_stable::accepted_plugin_abi`, a `semver::VersionReq`).
+semver = "1"
 htelemetry = { package = "telemetry", path = "../telemetry" }
 # `derive(Record)` on `file_view::FileView`, the one `inspect file` document.
 # Named `output`, unaliased: the derive emits `::output::…` paths.

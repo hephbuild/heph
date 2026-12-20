@@ -340,7 +340,7 @@ fn host_checks_before_fetch() {
         err,
         pre(
             "entries.functions needs host \"b.nope\", which is not registered; registered \
-             hosts: a.s (level 1)"
+             hosts: core.native (requires an ABI version), a.s (level 1)"
         )
     );
     assert_eq!(fetched, 0);
@@ -729,7 +729,10 @@ fn host_order_bytewise() {
             })
             .expect("register");
     }
-    assert_eq!(engine.hosts.names().collect::<Vec<_>>(), ["z.h", "a.h"]);
+    assert_eq!(
+        engine.hosts.names().collect::<Vec<_>>(),
+        [CORE_NATIVE, "z.h", "a.h"]
+    );
     let mut f = Fixture {
         engine,
         _dir: dir,
@@ -776,4 +779,42 @@ fn entry_host_default_and_override() {
     assert_eq!(info.provider.as_deref(), Some("x.faulty"));
     assert_eq!(info.drivers, ["x"]);
     assert_eq!(info.functions, ["heph.x.f"]);
+}
+
+/// `core.native` is registered with every engine and judges its `requires`
+/// before any fetch: a wrong JSON type is a manifest error, an ABI this heph
+/// does not load names the plugin's version.
+#[test]
+fn core_native_requires_checked_before_fetch() {
+    let mut f = fixture(vec![]);
+    let native = |requires: serde_json::Value| {
+        let v = json!({
+            "manifest": 1, "name": "x", "version": "1.0.0",
+            "host": {"name": CORE_NATIVE, "requires": requires},
+            "entries": {"functions": "lib"},
+            "assets": {"lib": [{"url": "lib", "checksum": SUM}]}
+        });
+        parse_manifest_bytes(v.to_string().as_bytes(), SRC, ManifestOrigin::Url).expect("manifest")
+    };
+    let (err, fetched) = f.load_err(vec![native(json!(1))]);
+    assert_eq!(
+        err,
+        pre(&format!(
+            "host.requires for core.native must be a version string like \"{}\", got the \
+             number 1",
+            hplugin_abi::ABI_SEMVER
+        ))
+    );
+    assert_eq!(fetched, 0);
+
+    let (err, fetched) = f.load_err(vec![native(json!("99.0.0"))]);
+    assert_eq!(
+        err,
+        format!(
+            "plugin \"x\" 1.0.0 (manifest {SRC}) requires plugin ABI 99.0.0; this heph provides \
+             {}. Upgrade heph",
+            hplugin_abi::ABI_SEMVER
+        )
+    );
+    assert_eq!(fetched, 0);
 }

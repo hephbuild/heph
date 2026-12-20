@@ -302,6 +302,20 @@ impl fmt::Display for Platform {
 /// the decoder cannot disagree on a spelling.
 pub use hplugin_store::Encoding;
 
+/// How a message names a JSON value's type, as the parser's own messages do:
+/// the value itself for a number or a string, the type otherwise (`the number
+/// 1`, `an array`). For hosts wording a `requires` they refuse.
+pub fn describe_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "null".to_owned(),
+        serde_json::Value::Bool(_) => "a boolean".to_owned(),
+        serde_json::Value::Number(n) => format!("the number {n}"),
+        serde_json::Value::String(s) => format!("the string \"{}\"", s.escape_default()),
+        serde_json::Value::Array(_) => "an array".to_owned(),
+        serde_json::Value::Object(_) => "an object".to_owned(),
+    }
+}
+
 /// The encoding a variant that names none uses.
 pub const DEFAULT_ENCODING: Encoding = Encoding::Identity;
 

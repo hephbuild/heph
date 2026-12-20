@@ -1286,7 +1286,7 @@ impl Engine {
             timeout_grace: crate::engine::run_timeout::GRACE,
             plugin_factories: HashMap::new(),
             plugins: HashMap::new(),
-            hosts: Default::default(),
+            hosts: crate::engine::plugin_host::HostRegistry::with_core(),
             plugin_trees: HashMap::new(),
             fuse,
             failure_slots: crate::engine::failure_slot::FailureSlots::new(&home),
