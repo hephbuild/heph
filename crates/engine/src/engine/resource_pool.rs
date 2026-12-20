@@ -1961,12 +1961,12 @@ mod tests {
 
     #[test]
     fn cancelling_the_head_admits_the_follower_without_a_release() {
-        let p = pool(&[("cpu", 2 * CPU), ("docker", 1)]);
-        let _docker = now(&p, &req(&[("cpu", 0), ("docker", 1)]));
+        let p = pool(&[("cpu", 2 * CPU), ("fpga", 1)]);
+        let _fpga = now(&p, &req(&[("cpu", 0), ("fpga", 1)]));
         let passes = |n| (0..n).map(|_| drop(now(&p, &req(&[])))).count();
-        // Waits for `docker`, and is overtaken by cpu runs until its cpu
+        // Waits for `fpga`, and is overtaken by cpu runs until its cpu
         // debt reaches its limit: min(16 × 2, 4 × 2) cpu.
-        let head = queued(&p, &req(&[("cpu", 2 * CPU), ("docker", 1)]));
+        let head = queued(&p, &req(&[("cpu", 2 * CPU), ("fpga", 1)]));
         assert_eq!(passes(8), 8);
         // Fits, but would take the cpu the head is now owed.
         let mut follower = queued(&p, &req(&[]));
@@ -2309,13 +2309,8 @@ mod tests {
         }
         assert_eq!(p.snapshot().main.queued, 0, "refused before queueing");
 
-        let err = p.acquire(&req(&[("docker", 1)])).unwrap_err();
-        assert_eq!(
-            err,
-            AcquireError::UnknownPool {
-                pool: name("docker")
-            }
-        );
+        let err = p.acquire(&req(&[("fpga", 1)])).unwrap_err();
+        assert_eq!(err, AcquireError::UnknownPool { pool: name("fpga") });
 
         // A cpu capacity of 0 refuses even the default one-CPU request.
         let none = pool(&[("cpu", 0)]);
@@ -2777,19 +2772,17 @@ mod tests {
 
         let err = p
             .acquire_with(
-                &req(&[("docker", 1)]),
-                &implicit(&[("gpu", 1), ("tpu", 1), ("docker", 1)]),
+                &req(&[("fpga", 1)]),
+                &implicit(&[("gpu", 1), ("tpu", 1), ("fpga", 1)]),
             )
             .unwrap_err();
         assert_eq!(
             err,
-            AcquireError::UnknownPool {
-                pool: name("docker")
-            },
+            AcquireError::UnknownPool { pool: name("fpga") },
             "the declaration is checked first"
         );
         let err = p
-            .acquire_with(&req(&[("gpu", 1)]), &implicit(&[("tpu", 1), ("docker", 1)]))
+            .acquire_with(&req(&[("gpu", 1)]), &implicit(&[("tpu", 1), ("fpga", 1)]))
             .unwrap_err();
         assert_eq!(
             err,
@@ -2806,14 +2799,14 @@ mod tests {
 
     #[test]
     fn a_run_needing_another_pool_passes_a_waiting_head() {
-        let p = pool(&[("cpu", 4 * CPU), ("docker", 1)]);
+        let p = pool(&[("cpu", 4 * CPU), ("fpga", 1)]);
         let cpu = now(&p, &cpus(4));
-        let _docker = now(&p, &req(&[("cpu", 0), ("docker", 1)]));
-        let mut head = queued(&p, &req(&[("cpu", CPU), ("docker", 1)]));
+        let _fpga = now(&p, &req(&[("cpu", 0), ("fpga", 1)]));
+        let mut head = queued(&p, &req(&[("cpu", CPU), ("fpga", 1)]));
         let mut waiter = queued(&p, &cpus(1));
 
         drop(cpu);
-        assert!(granted(&mut head).is_none(), "docker is still held");
+        assert!(granted(&mut head).is_none(), "fpga is still held");
         let run = granted(&mut waiter).expect("cpu is free and the head keeps its own");
         assert_eq!(run.admitted(), Admitted::Pass);
         assert_eq!(overtaken(&p, "cpu").0, 0, "it left the head's cpu");
@@ -2898,12 +2891,12 @@ mod tests {
 
     #[test]
     fn a_hand_off_to_the_head_changes_the_head_and_walks() {
-        let p = pool(&[("cpu", 2 * CPU), ("docker", 1)]);
-        let shape = req(&[("cpu", CPU), ("docker", 1)]);
+        let p = pool(&[("cpu", 2 * CPU), ("fpga", 1)]);
+        let shape = req(&[("cpu", CPU), ("fpga", 1)]);
         let first = now(&p, &shape);
         let mut head = queued(&p, &shape);
         let _next = queued(&p, &cpus(2));
-        // The head waits for `docker` and is overtaken on cpu up to its
+        // The head waits for `fpga` and is overtaken on cpu up to its
         // limit, min(16 × 1, 4 × 2); the next cpu run is then held back.
         assert_eq!(passes(&p, &cpus(1)), 8);
         let mut held_back = queued(&p, &cpus(1));
@@ -3180,9 +3173,9 @@ mod tests {
 
     #[test]
     fn a_grant_that_leaves_room_is_never_charged() {
-        let p = pool(&[("cpu", 8 * CPU), ("docker", 1)]);
-        let _docker = now(&p, &req(&[("cpu", 0), ("docker", 1)]));
-        let _head = queued(&p, &req(&[("cpu", CPU), ("docker", 1)]));
+        let p = pool(&[("cpu", 8 * CPU), ("fpga", 1)]);
+        let _fpga = now(&p, &req(&[("cpu", 0), ("fpga", 1)]));
+        let _head = queued(&p, &req(&[("cpu", CPU), ("fpga", 1)]));
         for _ in 0..200 {
             // Seven cpu at most: the head's one stays free.
             let runs: Vec<Reservation> = (0..7).map(|_| now(&p, &cpus(1))).collect();
@@ -3232,10 +3225,10 @@ mod tests {
 
     #[test]
     fn a_pool_the_head_does_not_need_never_protects_it() {
-        let p = pool(&[("cpu", 8 * CPU), ("docker", 1)]);
-        let docker = req(&[("cpu", 0), ("docker", 1)]);
-        let _held = now(&p, &docker);
-        let _head = queued(&p, &docker);
+        let p = pool(&[("cpu", 8 * CPU), ("fpga", 1)]);
+        let fpga = req(&[("cpu", 0), ("fpga", 1)]);
+        let _held = now(&p, &fpga);
+        let _head = queued(&p, &fpga);
         for _ in 0..100 {
             drop(now(&p, &cpus(8)));
         }
@@ -3243,7 +3236,7 @@ mod tests {
         assert_eq!(
             head.overtaken,
             [Overtaken {
-                pool: name("docker"),
+                pool: name("fpga"),
                 by: 0,
                 limit: 4,
             }],
@@ -3292,11 +3285,11 @@ mod tests {
 
     #[test]
     fn nothing_takes_from_a_protected_heads_pools() {
-        let p = pool(&[("cpu", 8 * CPU), ("docker", 1)]);
-        let _docker = now(&p, &req(&[("cpu", 0), ("docker", 1)]));
+        let p = pool(&[("cpu", 8 * CPU), ("fpga", 1)]);
+        let _fpga = now(&p, &req(&[("cpu", 0), ("fpga", 1)]));
         let _stays = now(&p, &cpus(4));
-        // Short of `docker` only: its 4 cpu are free.
-        let _head = queued(&p, &req(&[("cpu", 4 * CPU), ("docker", 1)]));
+        // Short of `fpga` only: its 4 cpu are free.
+        let _head = queued(&p, &req(&[("cpu", 4 * CPU), ("fpga", 1)]));
         assert_eq!(passes(&p, &cpus(1)), 32);
 
         let waiter = queued(&p, &cpus(1));
@@ -3391,11 +3384,11 @@ mod tests {
 
     #[test]
     fn a_need_is_one_shape_whatever_its_pool_order() {
-        let p = pool(&[("cpu", 4 * CPU), ("docker", 1)]);
-        // `cpu` is appended after `docker` in the first, declared before it
+        let p = pool(&[("cpu", 4 * CPU), ("fpga", 1)]);
+        // `cpu` is appended after `fpga` in the first, declared before it
         // in the second.
-        let implicit_cpu = req(&[("docker", 1)]);
-        let declared_cpu = req(&[("cpu", CPU), ("docker", 1)]);
+        let implicit_cpu = req(&[("fpga", 1)]);
+        let declared_cpu = req(&[("cpu", CPU), ("fpga", 1)]);
         let running = now(&p, &declared_cpu);
         let _stays = now(&p, &cpus(3));
         let _head = queued(&p, &cpus(4));
@@ -3494,10 +3487,10 @@ mod tests {
 
     #[test]
     fn an_arrival_queues_behind_its_own_shape() {
-        let p = pool(&[("cpu", 8 * CPU), ("docker", 1)]);
-        let _docker = now(&p, &req(&[("cpu", 0), ("docker", 1)]));
+        let p = pool(&[("cpu", 8 * CPU), ("fpga", 1)]);
+        let _fpga = now(&p, &req(&[("cpu", 0), ("fpga", 1)]));
         let _stays = now(&p, &cpus(4));
-        let head = queued(&p, &req(&[("cpu", 4 * CPU), ("docker", 1)]));
+        let head = queued(&p, &req(&[("cpu", 4 * CPU), ("fpga", 1)]));
         assert_eq!(passes(&p, &cpus(1)), 32);
         let mut older = queued(&p, &cpus(1));
         let before = visited(&p);
@@ -3517,11 +3510,11 @@ mod tests {
 
     #[test]
     fn a_full_hand_off_does_not_walk() {
-        let p = pool(&[("cpu", 8 * CPU), ("docker", 1)]);
-        let _docker = now(&p, &req(&[("cpu", 0), ("docker", 1)]));
+        let p = pool(&[("cpu", 8 * CPU), ("fpga", 1)]);
+        let _fpga = now(&p, &req(&[("cpu", 0), ("fpga", 1)]));
         let running = now(&p, &cpus(4));
         let _stays = now(&p, &cpus(4));
-        let _head = queued(&p, &req(&[("cpu", CPU), ("docker", 1)]));
+        let _head = queued(&p, &req(&[("cpu", CPU), ("fpga", 1)]));
         let mut same = queued(&p, &cpus(4));
         let _same_too = queued(&p, &cpus(4));
         let _others = [queued(&p, &cpus(2)), queued(&p, &cpus(3))];
@@ -3989,10 +3982,10 @@ mod tests {
 
     #[test]
     fn a_waiter_held_back_for_the_head_says_what_it_yields_to() {
-        let p = pool(&[("cpu", 8 * CPU), ("docker", 1)]);
-        let _docker = now(&p, &req(&[("cpu", 0), ("docker", 1)]));
+        let p = pool(&[("cpu", 8 * CPU), ("fpga", 1)]);
+        let _fpga = now(&p, &req(&[("cpu", 0), ("fpga", 1)]));
         let _stays = now(&p, &cpus(4));
-        let head = queued(&p, &req(&[("cpu", 4 * CPU), ("docker", 1)]));
+        let head = queued(&p, &req(&[("cpu", 4 * CPU), ("fpga", 1)]));
         let too_wide = queued(&p, &cpus(6));
         assert_eq!(passes(&p, &cpus(1)), 32);
         let fits = queued(&p, &cpus(1));
@@ -4329,7 +4322,7 @@ mod tests {
         for seed in 0..40 {
             let pool = ResourcePool::new([
                 (name("cpu"), Limit::Bounded(8 * CPU)),
-                (name("docker"), Limit::Bounded(2)),
+                (name("fpga"), Limit::Bounded(2)),
                 (name("memory"), Limit::Bounded(16 * GIB)),
                 (name("sandbox"), Limit::Bounded(4)),
                 (name("tokens"), Limit::Unbounded),
@@ -4344,17 +4337,17 @@ mod tests {
                 cpus(16),
                 req(&[("memory", 4 * GIB)]),
                 req(&[("memory", 16 * GIB)]),
-                req(&[("cpu", 0), ("docker", 1)]),
-                req(&[("cpu", 2 * CPU), ("docker", 1)]),
-                req(&[("docker", 1), ("cpu", 2 * CPU)]),
+                req(&[("cpu", 0), ("fpga", 1)]),
+                req(&[("cpu", 2 * CPU), ("fpga", 1)]),
+                req(&[("fpga", 1), ("cpu", 2 * CPU)]),
                 req(&[("tokens", 3)]),
                 req(&[("tokens", 5)]),
-                req(&[("cpu", 4 * CPU), ("memory", 8 * GIB), ("docker", 2)]),
+                req(&[("cpu", 4 * CPU), ("memory", 8 * GIB), ("fpga", 2)]),
             ];
             let managed = vec![
                 cpus(1),
                 req(&[("cpu", 0)]),
-                req(&[("cpu", 2 * CPU), ("docker", 1)]),
+                req(&[("cpu", 2 * CPU), ("fpga", 1)]),
             ];
             let mut script = Script::with_managed(pool, shapes, managed);
             script.run(seed, 600);
@@ -4386,7 +4379,7 @@ mod tests {
         for seed in 0..6 {
             let pool = ResourcePool::new([
                 (name("cpu"), Limit::Bounded(8 * CPU)),
-                (name("docker"), Limit::Bounded(2)),
+                (name("fpga"), Limit::Bounded(2)),
                 (name("memory"), Limit::Bounded(16 * GIB)),
                 (name("sandbox"), Limit::Bounded(8)),
             ]);
@@ -4394,8 +4387,8 @@ mod tests {
             shapes.extend([
                 req(&[("memory", 4 * GIB)]),
                 req(&[("memory", 16 * GIB)]),
-                req(&[("cpu", 0), ("docker", 1)]),
-                req(&[("cpu", 2 * CPU), ("docker", 1)]),
+                req(&[("cpu", 0), ("fpga", 1)]),
+                req(&[("cpu", 2 * CPU), ("fpga", 1)]),
             ]);
             let managed = vec![cpus(1), req(&[("cpu", CPU / 12)]), req(&[("cpu", 0)])];
             let mut script = Script::with_managed(pool, shapes, managed);
@@ -4431,13 +4424,13 @@ mod tests {
     #[test]
     fn grants_are_deterministic() {
         let run = |history: bool| {
-            let pool = pool(&[("cpu", 8 * CPU), ("docker", 2)]);
+            let pool = pool(&[("cpu", 8 * CPU), ("fpga", 2)]);
             let mut shapes: Vec<Demand> = (1..=20).map(|i| req(&[("cpu", i * CPU / 4)])).collect();
-            shapes.extend((1..=4).map(|i| req(&[("cpu", i * CPU), ("docker", 1)])));
+            shapes.extend((1..=4).map(|i| req(&[("cpu", i * CPU), ("fpga", 1)])));
             if history {
                 let full = [
                     now(&pool, &cpus(8)),
-                    now(&pool, &req(&[("cpu", 0), ("docker", 2)])),
+                    now(&pool, &req(&[("cpu", 0), ("fpga", 2)])),
                 ];
                 // A few micro-CPUs each: no shape of the script's.
                 let others = (1..=200).map(|i| req(&[("cpu", i)]));
@@ -4455,7 +4448,7 @@ mod tests {
                 }
                 drop(full);
                 assert_eq!(classes(&pool), 0);
-                assert_eq!((free(&pool, "cpu"), free(&pool, "docker")), (8 * CPU, 2));
+                assert_eq!((free(&pool, "cpu"), free(&pool, "fpga")), (8 * CPU, 2));
             }
             let mut script = Script::new(pool, shapes);
             script.run(11, 2000);
@@ -4469,13 +4462,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mixed_shapes_with_aborts_return_everything() {
-        let p = pool(&[("cpu", 4 * CPU), ("docker", 1), ("memory", 8 * GIB)]);
+        let p = pool(&[("cpu", 4 * CPU), ("fpga", 1), ("memory", 8 * GIB)]);
         let shapes = [
             cpus(1),
             cpus(2),
             cpus(4),
             req(&[("cpu", CPU / 10)]),
-            req(&[("docker", 1)]),
+            req(&[("fpga", 1)]),
             req(&[("memory", 6 * GIB)]),
             req(&[("cpu", 0), ("memory", 4 * GIB)]),
         ];
@@ -4510,7 +4503,7 @@ mod tests {
         .await;
         assert!(done.is_ok(), "waiters starved");
         assert_eq!(
-            (free(&p, "cpu"), free(&p, "docker"), free(&p, "memory")),
+            (free(&p, "cpu"), free(&p, "fpga"), free(&p, "memory")),
             (4 * CPU, 1, 8 * GIB)
         );
         assert_eq!(p.snapshot().main.queued, 0);

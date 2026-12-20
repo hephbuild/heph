@@ -1759,7 +1759,7 @@ impl RequestState {
     /// ([`MissingDep::wrap_or`](hplugin::error::MissingDep::wrap_or)).
     ///
     /// The one way a `MissingDep` site locates the declaration, so none can
-    /// look it up in an index it never loaded (FQ r2 N-3).
+    /// look it up in an index it never loaded (FQ round 2 N-3).
     ///
     /// [`DeclaredIn::field`]: crate::engine::expand::DeclaredIn::field
     pub(crate) async fn missing_dep_or(
@@ -4262,8 +4262,8 @@ mod tests {
 
         #[test]
         fn several_requested_at_equal_distance_start_at_the_smallest() {
-            let d = dag(&[("r2", "x"), ("r1", "x"), ("x", "c")], &["r2", "r1"]);
-            assert_eq!(names(&d.culprit_path(&addr("c"))), ["r1", "x", "c"]);
+            let d = dag(&[("q2", "x"), ("q1", "x"), ("x", "c")], &["q2", "q1"]);
+            assert_eq!(names(&d.culprit_path(&addr("c"))), ["q1", "x", "c"]);
         }
 
         /// Distance first: a larger requested address one hop away beats a
@@ -4518,7 +4518,7 @@ mod tests {
 
             let fixtures = [
                 dag(&[("r", "a"), ("a", "b"), ("b", "c"), ("r", "c")], &["r"]),
-                dag(&[("r2", "x"), ("r1", "x"), ("x", "c")], &["r2", "r1"]),
+                dag(&[("q2", "x"), ("q1", "x"), ("x", "c")], &["q2", "q1"]),
                 dag(&[("z", "c"), ("a", "m"), ("m", "c")], &["z", "a"]),
                 dag(&[("p", "c")], &[]),
                 ties,

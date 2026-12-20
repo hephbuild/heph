@@ -861,7 +861,7 @@ mod tests {
 
     /// A message `compact` already cut to the cap, in a file that changed
     /// since evaluation: the message makes room for the marker, so the record
-    /// stays within the cap and still says the file changed (CQ r2).
+    /// stays within the cap and still says the file changed (CQ round 2).
     #[tokio::test]
     async fn a_changed_marker_keeps_the_message_within_its_cap() -> anyhow::Result<()> {
         use hcore::diagnostic::MESSAGE_CAP;
@@ -890,7 +890,7 @@ mod tests {
 
     /// A not-found of the dep a target declares, in a request that loaded no
     /// index yet: the `MissingDep` is located at the option its origin names,
-    /// because locating it loads the index first (FQ r2 N-3). Any other
+    /// because locating it loads the index first (FQ round 2N-3). Any other
     /// failure is `otherwise`'s, and loads nothing.
     #[tokio::test]
     async fn a_missing_dep_loads_the_index_it_is_located_in() -> anyhow::Result<()> {
@@ -1000,7 +1000,7 @@ mod tests {
 
     /// A parse refused by the driver loads the file's index, for the
     /// diagnostic about it; a cancelled parse does not, since no diagnostic
-    /// is shown for it (FQ r2 N-2).
+    /// is shown for it (FQ round 2N-2).
     #[tokio::test]
     async fn a_cancelled_parse_loads_no_index() -> anyhow::Result<()> {
         use crate::engine::result::{OutputMatcher, ResultOptions};

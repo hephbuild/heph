@@ -124,7 +124,7 @@ impl fmt::Debug for Scrub {
 
 /// `s` with every scrubbed value replaced, through the same scrubber the run
 /// log's tee uses (one scrubber, as `hdriver_support::redact` asks). `s`
-/// itself, uncopied, when there is nothing to scrub (FQ r2).
+/// itself, uncopied, when there is nothing to scrub (FQ round 2).
 fn scrub_text<'s>(needles: Option<&Arc<Needles>>, s: &'s str) -> Cow<'s, str> {
     let Some(needles) = needles else {
         return Cow::Borrowed(s);
@@ -923,7 +923,7 @@ fn bound_frames(frames: &mut Vec<String>, cut: &mut bool) {
 /// changed since evaluation, ` (file changed since evaluation)` after the
 /// message, still within [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP)
 /// and [`RECORD_CAP`], and the location `stale`. The message is cut to make
-/// room, never the marker (CQ r2): a re-bound after appending could cut the
+/// room, never the marker (CQ round 2): a re-bound after appending could cut the
 /// marker itself.
 pub(crate) fn locate(rec: &mut FailureRecord, at: hplugin::provider::DeclAt) {
     rec.diagnostic.location = Some(at.location());
@@ -1662,7 +1662,7 @@ mod tests {
     #[test]
     fn a_process_end_keeps_the_wrappers_context() {
         let e = anyhow::Error::new(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))))
-            .context("docker_build //app:img: select a builder with `builder = \"heph\"`")
+            .context("image_build //app:img: select a builder with `builder = \"heph\"`")
             .context(hplugin::diagnostic::DriverCall("driver run"))
             .context(FailureSlot::default())
             .context("//fix:upper rewrites //fix:src in place, and it changed while it ran");
@@ -1670,7 +1670,7 @@ mod tests {
         assert_eq!(
             rec.diagnostic.message,
             "//fix:upper rewrites //fix:src in place, and it changed while it ran: \
-             docker_build //app:img: select a builder with `builder = \"heph\"`: exit status 1"
+             image_build //app:img: select a builder with `builder = \"heph\"`: exit status 1"
         );
         assert!(!rec.message_is_status(), "{rec:?}");
         // R6-9: the wrappers' words, apart from the end, as the message
@@ -1679,7 +1679,7 @@ mod tests {
             rec.message_without_end.as_deref(),
             Some(
                 "//fix:upper rewrites //fix:src in place, and it changed while it ran: \
-                 docker_build //app:img: select a builder with `builder = \"heph\"`"
+                 image_build //app:img: select a builder with `builder = \"heph\"`"
             )
         );
         assert!(!rec.message_is_end);
@@ -2322,7 +2322,7 @@ mod tests {
         );
     }
 
-    /// FQ r2: a scrub with nothing to scrub hands the text back uncopied.
+    /// FQ round 2: a scrub with nothing to scrub hands the text back uncopied.
     #[test]
     fn nothing_to_scrub_is_not_copied() {
         let text = "no secret here";
@@ -2489,7 +2489,7 @@ mod tests {
                     path: "/h/helper.sock".into(),
                     command: "/bin/heph".into(),
                 },
-                runner: addr("//r:oci"),
+                runner: addr("//r:remote"),
                 reason: "it said hunter2-hunter2".to_owned(),
                 hint: "present it another way".to_owned(),
             }),
@@ -2510,7 +2510,7 @@ mod tests {
                 component: "p.listening".to_owned(),
                 kind: ClientUnreachableData::HELPER_SOCKET.to_owned(),
                 endpoint: "/h/helper.sock".to_owned(),
-                runner: "//r:oci".to_owned(),
+                runner: "//r:remote".to_owned(),
                 reason: "it said [redacted]".to_owned(),
             })
         );

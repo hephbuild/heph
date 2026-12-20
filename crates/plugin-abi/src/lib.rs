@@ -300,8 +300,8 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.19.0 (a break): the exec-runner seam says whether the target runs on a
 /// terminal. `PrepareRequest` and `RunnerRequest` (`hexecrunner::wire`) end in
 /// a `tty` byte, read into `RunnerCtx::tty`, so a runner that moves the target
-/// behind another transport can hand a terminal through — the oci runner
-/// enters a `--shell` with `docker exec -it`. The frames are hand-encoded
+/// behind another transport can hand a terminal through — a container runner
+/// enters a `--shell` with its runtime's `exec -it`. The frames are hand-encoded
 /// bytes, not prost, so there is no absent-field default: a 0.18 plugin's
 /// runner would ignore this host's trailing byte and never see the flag (the
 /// terminal silently missing, the bug this fixes), and a 0.18 plugin driver's
@@ -437,13 +437,13 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.12.0: `ManagedRunInput` gained `string hashout` — the input artifact's
 /// hashout, the value the consumer's hashin folded in. A guest driver's
 /// `content.hashout()` returned `""` before, so a driver deriving a value from
-/// it (`oci_push`'s `${image_hashout}`) worked in-process and not in the cdylib.
+/// it (an image push's `${image_hashout}`) worked in-process and not in the cdylib.
 /// Additive and cold-path (a prost wire field, no vtable change), so an old
 /// plugin still loads.
 ///
 /// Skew fails closed in both directions: an old host sends no hashout, and an
 /// old plugin ignores it. A driver that reads it must refuse an empty one, as
-/// `oci_push` does. Minor, therefore.
+/// the image push does. Minor, therefore.
 ///
 /// 0.11.0: `ListResponse` gained `repeated string labels` and `bool
 /// labels_known` — the labels `get` will give the target, so a label selector

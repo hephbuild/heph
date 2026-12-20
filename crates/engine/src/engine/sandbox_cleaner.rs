@@ -103,8 +103,8 @@ use std::{io, thread};
 /// On the first permission failure we recursively `chmod 0777` every
 /// directory under `dir` and retry the removal once.
 ///
-/// Borrowed from the Go toolchain's `modfetch.MakeDirsReadWrite`:
-/// https://github.com/golang/go/blob/3c72dd513c30df60c0624360e98a77c4ae7ca7c8/src/cmd/go/internal/modfetch/fetch.go
+/// Borrowed from the Go toolchain's `modfetch.MakeDirsReadWrite`
+/// (`src/cmd/go/internal/modfetch/fetch.go` at golang/go@3c72dd513c30).
 // The permission-recovering `remove_dir_all` now lives in `heph-core` so the
 // driver-support crate can share it; re-exported here for existing callers.
 pub use hcore::fsutil::remove_dir_all;

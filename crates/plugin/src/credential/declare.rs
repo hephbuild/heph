@@ -2,8 +2,8 @@
 //! presentation declarations, as the plain dicts the `auth` plugin parses (D3).
 //!
 //! A first-party vendor plugin ships presenters and pure functions, and no
-//! source of its own. A function such as `heph.aws.sso_profile` or
-//! `heph.gcp.access_token` expands to an `exec` source over a tool the user
+//! source of its own. A function such as `heph.<vendor>.profile` or
+//! `heph.<vendor>.access_token` expands to an `exec` source over a tool the user
 //! declares, holding the vendor's conventions: the argv, the field map, a
 //! literal username, a ttl under the token's life. The expansion is the dict
 //! `heph.auth.exec(...)` returns for the same arguments, so it parses, keys and

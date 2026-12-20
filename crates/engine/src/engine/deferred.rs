@@ -8,7 +8,7 @@
 //! to keep agreeing with the first, purely to satisfy heph.
 //!
 //! ```python
-//! role = "${read://infra/aws:role-arn}"
+//! role = "${read://infra/cloud:role-arn}"
 //! ```
 //!
 //! # Why this is not what every other build system does
@@ -173,7 +173,7 @@ pub struct DeferredRef {
     /// The runtime values this text names (`${resource:…}`, `${endpoint:…}`),
     /// typed, in order of appearance: what the link-time checks read (ED16).
     pub runtime: Vec<RuntimeRef>,
-    /// Where in the config it was found, e.g. `sources[0].present.env.AWS_ROLE_ARN`.
+    /// Where in the config it was found, e.g. `sources[0].present.env.CLOUD_ROLE`.
     /// Diagnostics only: it is what makes `heph inspect deps` able to say *which
     /// field* wanted an edge.
     pub path: String,
@@ -396,7 +396,7 @@ pub fn inputs_for(refs: &[DeferredRef]) -> Vec<Input> {
 /// `via` is set when the references were written somewhere other than this
 /// target's own config — a credential declaration it names. Without it the edge
 /// would land on the consumer carrying a path into a config the consumer does not
-/// have (`option|sources[0].present.env.AWS_ROLE_ARN`), which is the opposite of
+/// have (`option|sources[0].present.env.CLOUD_ROLE`), which is the opposite of
 /// what an origin id is for; and two credentials with a reference at the same path
 /// would give one consumer two inputs with identical ids.
 /// The `origin_id` a reference's edge carries — and the key a pending `${src:}`
@@ -781,7 +781,7 @@ impl Engine {
             .await?;
 
         // Counted before anything is read. A reference pointed at an ordinary
-        // build target — a binary, an OCI layer — would otherwise buffer its whole
+        // build target — a binary, an image layer — would otherwise buffer its whole
         // output in memory and only then discover there is no single value, which
         // makes the *error* path the expensive one.
         let names = crate::engine::link::exposed_entry_paths(
@@ -1147,13 +1147,16 @@ mod tests {
 
     #[test]
     fn a_reference_is_found_with_the_path_that_wanted_it() {
-        let refs =
-            collect(&cfg(&[("role", s("${read://infra/aws:role-arn}"))]), &pkg()).expect("collect");
+        let refs = collect(
+            &cfg(&[("role", s("${read://infra/cloud:role-arn}"))]),
+            &pkg(),
+        )
+        .expect("collect");
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].path, "role");
         assert_eq!(
             refs[0].producers[0].addr.to_string(),
-            "//infra/aws:role-arn"
+            "//infra/cloud:role-arn"
         );
     }
 
@@ -1167,15 +1170,15 @@ mod tests {
             Value::Map(HashMap::from([(
                 "env".to_string(),
                 Value::Map(HashMap::from([(
-                    "AWS_ROLE_ARN".to_string(),
-                    s("${read://infra/aws:role-arn}"),
+                    "CLOUD_ROLE".to_string(),
+                    s("${read://infra/cloud:role-arn}"),
                 )])),
             )])),
         )]));
         let refs =
             collect(&cfg(&[("sources", Value::List(vec![inner]))]), &pkg()).expect("collect");
         assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].path, "sources[0].present.env.AWS_ROLE_ARN");
+        assert_eq!(refs[0].path, "sources[0].present.env.CLOUD_ROLE");
     }
 
     #[test]

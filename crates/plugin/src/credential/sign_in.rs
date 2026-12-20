@@ -33,7 +33,7 @@ pub struct SignInDecl {
     /// Their values reach no key: not the store's resolution key, not a
     /// target's. Material acquired with them is persisted and served to the
     /// next run whatever they are then. So a variable that selects an
-    /// identity (`AWS_PROFILE`, `AWS_ACCESS_KEY_ID`) must never be named
+    /// identity (`CLOUD_PROFILE`, `CLOUD_ACCESS_KEY_ID`) must never be named
     /// here: on a reused runner, the next job would be served the last
     /// job's identity, which a source's own `env_digest` exists to prevent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

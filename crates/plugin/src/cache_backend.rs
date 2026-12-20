@@ -37,14 +37,14 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackendDecl {
-    /// The URI schemes it serves (`s3`, `s3a`), without `://`.
+    /// The URI schemes it serves (`objstore`, `objstores`), without `://`.
     pub schemes: Vec<String>,
     /// The material kinds a cache credential may have, by their registered
     /// names ([`MaterialKindDecl::name`]), in order of preference.
     pub accepts: Vec<String>,
-    /// The prefix of the environment variables it reads (`HEPH_S3_`).
+    /// The prefix of the environment variables it reads (`HEPH_OBJSTORE_`).
     pub env_namespace: String,
-    /// Its label in telemetry and diagnostics (`s3`).
+    /// Its label in telemetry and diagnostics (`objstore`).
     pub kind_label: String,
     /// The `https://` hosts its store answers on. The host refuses an
     /// `https://` cache on one of them, which a plain HTTP cache would reach
@@ -80,7 +80,7 @@ pub struct OpenRequest {
     pub credentialed: bool,
 }
 
-/// Names only: `env` may hold a secret (`HEPH_S3_SECRET_ACCESS_KEY`).
+/// Names only: `env` may hold a secret (`HEPH_OBJSTORE_SECRET_KEY`).
 impl std::fmt::Debug for OpenRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenRequest")
@@ -127,7 +127,7 @@ impl OpenRequest {
 /// An opened cache.
 pub struct Opened {
     pub backend: Arc<dyn CacheBackend>,
-    /// The command that renews the credential this cache uses (`az login`),
+    /// The command that renews the credential this cache uses (`cloud login`),
     /// shown when it is refused. Only for a credential with a known way to
     /// renew it; a remedy that is a guess sends the user the wrong way.
     ///
@@ -364,11 +364,11 @@ mod tests {
     #[test]
     fn an_open_request_debug_shows_env_names_only() {
         let req = OpenRequest {
-            env: vec![("HEPH_S3_SECRET".to_owned(), "hunter2".to_owned())],
+            env: vec![("HEPH_OBJSTORE_SECRET".to_owned(), "hunter2".to_owned())],
             ..OpenRequest::default()
         };
         let shown = format!("{req:?}");
-        assert!(shown.contains("HEPH_S3_SECRET"), "{shown}");
+        assert!(shown.contains("HEPH_OBJSTORE_SECRET"), "{shown}");
         assert!(!shown.contains("hunter2"), "{shown}");
     }
 }

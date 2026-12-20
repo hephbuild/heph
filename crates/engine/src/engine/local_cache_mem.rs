@@ -477,13 +477,13 @@ mod tests {
         write_blob(&dec, &addr, "small", b"hello");
 
         // First read: miss → inner called once.
-        let r = dec.reader(&addr, "h1", "small").expect("r1");
+        let r = dec.reader(&addr, "h1", "small").expect("first read");
         assert_eq!(r.size, 5);
         assert_eq!(drain(r.reader), b"hello");
         assert_eq!(inner.reader_calls.load(Ordering::Relaxed), 1);
 
         // Second read: hit → inner not called again.
-        let r = dec.reader(&addr, "h1", "small").expect("r2");
+        let r = dec.reader(&addr, "h1", "small").expect("second read");
         assert_eq!(drain(r.reader), b"hello");
         assert_eq!(inner.reader_calls.load(Ordering::Relaxed), 1);
     }
@@ -536,8 +536,8 @@ mod tests {
 
         write_blob(&dec, &addr, "big", b"0123456789"); // 10 bytes > 8
 
-        let _ = drain(dec.reader(&addr, "h1", "big").expect("r1").reader);
-        let _ = drain(dec.reader(&addr, "h1", "big").expect("r2").reader);
+        let _ = drain(dec.reader(&addr, "h1", "big").expect("first read").reader);
+        let _ = drain(dec.reader(&addr, "h1", "big").expect("second read").reader);
 
         // Both reads fall through to inner — no caching.
         assert_eq!(inner.reader_calls.load(Ordering::Relaxed), 2);
@@ -557,7 +557,7 @@ mod tests {
 
         write_blob(&dec, &addr, "k", b"0123456789");
         // Prime the mem cache with a regular read.
-        let _ = drain(dec.reader(&addr, "h1", "k").expect("r1").reader);
+        let _ = drain(dec.reader(&addr, "h1", "k").expect("first read").reader);
         let inner_before = inner.reader_calls.load(Ordering::Relaxed);
 
         let mut sk = dec
@@ -647,13 +647,13 @@ mod tests {
         let addr = make_addr();
 
         // First read: miss path with bytes=Some → cache the inner Arc directly.
-        let r1 = dec.reader(&addr, "h1", "k").expect("r1");
-        let b1 = r1.bytes.expect("bytes set by inner");
+        let first = dec.reader(&addr, "h1", "k").expect("first read");
+        let b1 = first.bytes.expect("bytes set by inner");
         assert!(Arc::ptr_eq(&b1, &arc), "miss path must reuse the inner Arc");
 
         // Second read: hit → same Arc.
-        let r2 = dec.reader(&addr, "h1", "k").expect("r2");
-        let b2 = r2.bytes.expect("bytes set on hit");
+        let second = dec.reader(&addr, "h1", "k").expect("second read");
+        let b2 = second.bytes.expect("bytes set on hit");
         assert!(Arc::ptr_eq(&b2, &arc), "hit path must return cached Arc");
     }
 

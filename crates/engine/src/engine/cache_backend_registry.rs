@@ -633,7 +633,7 @@ pub(crate) mod tests {
     #[test]
     fn a_core_or_malformed_scheme_is_refused() {
         let reg = CacheBackendRegistry::default();
-        for bad in [&["file"][..], &["https"], &["S3"], &["s3://"], &[]] {
+        for bad in [&["file"][..], &["https"], &["OBJ"], &["obj://"], &[]] {
             assert!(
                 reg.prepare("alpha", vec![decl("store", bad)], named("alpha"))
                     .is_err(),

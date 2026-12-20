@@ -305,7 +305,7 @@ mod tests {
         }
         for name in [
             "gpu",
-            "docker",
+            "fpga",
             "count",
             "bytes",
             "cpus",
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn pool_names() {
-        for ok in ["cpu", "gpu", "a", "docker_2", &"a".repeat(64)] {
+        for ok in ["cpu", "gpu", "a", "gpu_2", &"a".repeat(64)] {
             assert!(is_pool_name(ok), "{ok}");
         }
         for bad in ["", "Cpu", "cpu ", "1a", "_a", "a-b", &"a".repeat(65)] {

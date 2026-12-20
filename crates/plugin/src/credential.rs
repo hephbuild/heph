@@ -30,8 +30,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 ///
 /// A credential whose *whole* life is shorter than this is still usable — see
 /// [`Material::usable_at`] — because refusing to use a 30-second token would
-/// make the feature unusable for exactly the case (Vault's Kubernetes secrets
-/// engine) that most needs a callback presentation.
+/// make the feature unusable for exactly the case (a secret store's
+/// short-lived cluster tokens) that most needs a callback presentation.
 pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
 
 /// Acquired credential material.
@@ -1266,7 +1266,7 @@ pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
 }
 
 /// Refuse a name a host name, a reserved name or another name of the same set
-/// equals with ASCII case folded: APFS folds case, so `AWS` and `aws` are one
+/// equals with ASCII case folded: APFS folds case, so `CFG` and `cfg` are one
 /// file on macOS, and the rule is the same on Linux (O17). A name `owner`
 /// reserved is its to use; with no `owner`, no reserved name is.
 fn check_case_collisions<'a>(
@@ -1886,7 +1886,7 @@ mod tests {
         // Anything else is the author's to name.
         let r = Rendered {
             env: BTreeMap::from([("TOOL_TOKEN".to_string(), "v".to_string())]),
-            ..files(&["kubeconfig"])
+            ..files(&["toolconfig"])
         };
         assert!(check_rendered(TEMPLATE_PRESENTER, &decl, &res(), &r).is_ok());
         // Reserved names are refused at render too, in any case.
@@ -2067,7 +2067,7 @@ mod tests {
         for (bad, want) in [
             (CiDetector::new("a:b", "X"), "local name \"a:b\""),
             (CiDetector::new("a.b", "X"), "local name \"a.b\""),
-            (CiDetector::new("GitHub", "X"), "local name \"GitHub\""),
+            (CiDetector::new("MyCi", "X"), "local name \"MyCi\""),
             (
                 CiDetector::new("a_ci", ""),
                 "the CI detector `x.a_ci` on no variable",

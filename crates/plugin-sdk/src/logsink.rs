@@ -319,16 +319,16 @@ mod tests {
 
     #[test]
     fn host_filter_drops_what_the_host_would() {
-        let slot = slot_with(&pb_filter(L::Info, &[("oci_client", L::Debug)]));
+        let slot = slot_with(&pb_filter(L::Info, &[("net_client", L::Debug)]));
         let seen = forwarded_through(slot, || {
-            tracing::debug!(target: "oci_client::client", "kept: oci_client=debug");
+            tracing::debug!(target: "net_client::client", "kept: net_client=debug");
             tracing::debug!(target: "reqwest::connect", "dropped: default info");
             tracing::info!(target: "reqwest::connect", "kept: default info");
-            tracing::trace!(target: "oci_client::client", "dropped: above debug");
+            tracing::trace!(target: "net_client::client", "dropped: above debug");
         });
         assert_eq!(
             targets_of(&seen),
-            vec!["oci_client::client", "reqwest::connect"]
+            vec!["net_client::client", "reqwest::connect"]
         );
     }
 
@@ -337,17 +337,17 @@ mod tests {
     fn longest_target_prefix_wins() {
         let slot = slot_with(&pb_filter(
             L::Off,
-            &[("oci_client", L::Debug), ("oci", L::Warn)],
+            &[("net_client", L::Debug), ("net", L::Warn)],
         ));
         let seen = forwarded_through(slot, || {
-            tracing::debug!(target: "oci_client::client", "kept: oci_client=debug");
-            tracing::info!(target: "oci_spec::image", "dropped: oci=warn");
-            tracing::warn!(target: "oci_spec::image", "kept: oci=warn");
+            tracing::debug!(target: "net_client::client", "kept: net_client=debug");
+            tracing::info!(target: "net_spec::image", "dropped: net=warn");
+            tracing::warn!(target: "net_spec::image", "kept: net=warn");
             tracing::error!(target: "reqwest", "dropped: default off");
         });
         assert_eq!(
             targets_of(&seen),
-            vec!["oci_client::client", "oci_spec::image"]
+            vec!["net_client::client", "net_spec::image"]
         );
     }
 
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn forwards_target_level_and_fields() {
         let seen = forwarded(|| {
-            tracing::debug!(target: "oci_client::client", url = %"ghcr.io/x", n = 3, "pulling");
+            tracing::debug!(target: "net_client::client", url = %"registry.example/x", n = 3, "pulling");
             tracing::warn!(target: "plug", only = "fields");
         });
         assert_eq!(
@@ -452,8 +452,8 @@ mod tests {
             vec![
                 (
                     4,
-                    "oci_client::client".to_string(),
-                    "pulling url=ghcr.io/x n=3".to_string()
+                    "net_client::client".to_string(),
+                    "pulling url=registry.example/x n=3".to_string()
                 ),
                 (2, "plug".to_string(), "only=\"fields\"".to_string()),
             ]

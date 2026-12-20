@@ -566,7 +566,7 @@ impl Engine {
                     let decl = merged.get(input);
                     let declarer = decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
                     // Boxed: every in-flight edge holds a pointer for this
-                    // failure-only path, not the index load's state (FQ r2
+                    // failure-only path, not the index load's state (FQ round 2
                     // N-1; `an_edge_future_does_not_hold_the_index_load`).
                     return Err(Box::pin(rs.missing_dep_or(
                         e,
@@ -645,7 +645,7 @@ mod edge_future_size_tests {
     use std::sync::Arc;
 
     /// An edge's future reserves a pointer for the error path's source-index
-    /// load, not the load's own state (FQ r2 N-1): every in-flight edge of
+    /// load, not the load's own state (FQ round 2 N-1): every in-flight edge of
     /// every target holds one, and the load runs only when a dep is missing.
     #[tokio::test]
     async fn an_edge_future_does_not_hold_the_index_load() -> anyhow::Result<()> {

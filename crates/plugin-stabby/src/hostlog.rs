@@ -4,8 +4,8 @@
 //! `tracing`'s macros take a `'static` target, fixed at the call site, so the host
 //! cannot write `debug!(target: <string from the plugin>, ..)`. Re-emitting under
 //! one fixed target (`heph::plugin`, as this used to) breaks every per-crate
-//! directive: `HEPH_LOG=oci_client=debug` never matches an event from the OCI
-//! plugin's `oci_client`, and its debug events fall to the default `info` level.
+//! directive: `HEPH_LOG=net_client=debug` never matches an event from a plugin's
+//! dependency `net_client`, and its debug events fall to the default `info` level.
 //!
 //! Instead each distinct `(target, level)` gets a callsite built at runtime and
 //! registered like a macro's static one, so `EnvFilter` (and every other layer)
@@ -529,7 +529,7 @@ mod filter_tests {
     #[test]
     fn target_directives_map_one_to_one() {
         let mut f = log_filter(
-            "info,fuser=error,oci_client=debug",
+            "info,fuser=error,net_client=debug",
             Some(LevelFilter::DEBUG),
         );
         f.directives
@@ -537,14 +537,14 @@ mod filter_tests {
         assert_eq!(f.default_level, level(L::Info));
         assert_eq!(
             f.directives,
-            vec![dir("fuser", L::Error), dir("oci_client", L::Debug)]
+            vec![dir("fuser", L::Error), dir("net_client", L::Debug)]
         );
     }
 
     /// No bare level: `EnvFilter` drops whatever no directive names, so must the plugin.
     #[test]
     fn no_default_level_is_off() {
-        let f = log_filter("oci_client=debug", Some(LevelFilter::DEBUG));
+        let f = log_filter("net_client=debug", Some(LevelFilter::DEBUG));
         assert_eq!(f.default_level, level(L::Off));
     }
 
@@ -605,25 +605,25 @@ mod filter_tests {
             "info",
             "info,",
             ",info",
-            "debug,,oci_client=trace",
-            "oci_client=",
-            "info,oci_client=",
+            "debug,,net_client=trace",
+            "net_client=",
+            "info,net_client=",
             "info,[build]=trace",
-            "info,oci_client[build]=trace",
+            "info,net_client[build]=trace",
             "info,[{x}]=off",
-            "info,oci_client[{x}]=off",
-            "oci_client[{x}]=trace,oci_client=off",
+            "info,net_client[{x}]=off",
+            "net_client[{x}]=trace,net_client=off",
             "3",
-            "INFO,oci_client=Debug",
-            "oci_client",
-            "off,oci_client=error",
-            "warn,oci=error,oci_client=debug",
-            "info,oci_client=debug,oci_client=warn",
+            "INFO,net_client=Debug",
+            "net_client",
+            "off,net_client=error",
+            "warn,net=error,net_client=debug",
+            "info,net_client=debug,net_client=warn",
             "info,fuser=error,object_store=warn",
         ];
         const TARGETS: &[&str] = &[
-            "oci_client::client",
-            "oci_spec",
+            "net_client::client",
+            "net_spec",
             "reqwest",
             "fuser",
             "other",
@@ -724,23 +724,23 @@ mod tests {
         seen.lock().expect("lock").clone()
     }
 
-    /// The reported bug: `RUST_LOG=info,oci_client=debug` showed no `oci_client`
+    /// The reported bug: `RUST_LOG=info,net_client=debug` showed no `net_client`
     /// line, because every plugin event was re-emitted as `heph::plugin`.
     #[test]
     fn per_crate_directive_matches_the_plugins_target() {
-        let seen = capture("info,oci_client=debug", || {
-            log(4, "oci_client::client", "pulling manifest");
+        let seen = capture("info,net_client=debug", || {
+            log(4, "net_client::client", "pulling manifest");
             log(4, "reqwest::connect", "filtered out");
             log(3, "reqwest::connect", "kept at info");
-            log(5, "oci_client::client", "below oci_client=debug");
+            log(5, "net_client::client", "below net_client=debug");
         });
         assert_eq!(
             seen,
             vec![
                 (
-                    "oci_client::client".to_string(),
+                    "net_client::client".to_string(),
                     Level::DEBUG,
-                    "pulling manifest plugin=oci_client::client".to_string()
+                    "pulling manifest plugin=net_client::client".to_string()
                 ),
                 (
                     "reqwest::connect".to_string(),

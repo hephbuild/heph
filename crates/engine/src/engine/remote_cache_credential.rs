@@ -325,7 +325,7 @@ mod tests {
     }
 
     /// The kinds a host would hold: auth's, and a key pair whose plugin
-    /// declares PascalCase aliases (as a vendor's STS answers).
+    /// declares PascalCase aliases (as a vendor's token service answers).
     fn kinds() -> Vec<MaterialKindDecl> {
         vec![
             MaterialKindDecl::new(BEARER, &["token"], &[]),
