@@ -187,7 +187,7 @@ impl Drop for Workspace {
 }
 
 /// Give the owner write access to every directory under `dir`, best effort.
-fn make_writable(dir: &Path) {
+pub fn make_writable(dir: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return;
