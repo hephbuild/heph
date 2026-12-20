@@ -192,7 +192,36 @@ impl Fx {
         extra: impl FnOnce(&mut Engine),
     ) -> Engine {
         let home = HomeDir::resolve(&self.root, home).expect("home");
-        let mut e = Engine::new(Config::new(self.root.clone(), home)).expect("engine");
+        self.engine_cfg(Config::new(self.root.clone(), home), store, specs, extra)
+    }
+
+    /// An engine with the default home and one read-write `file://` remote
+    /// cache at `remote`.
+    fn engine_remote(&self, remote: &Path, specs: &[PluginSpec]) -> Arc<Engine> {
+        let home = HomeDir::resolve(&self.root, None).expect("home");
+        let cfg = Config {
+            remote_caches: vec![heph::engine::RemoteCacheDef {
+                name: "shared".to_owned(),
+                uri: format!("file://{}", remote.display()),
+                read: true,
+                write: true,
+                concurrency: 10,
+                endpoint: None,
+                region: None,
+            }],
+            ..Config::new(self.root.clone(), home)
+        };
+        Arc::new(self.engine_cfg(cfg, &self.store(), specs, |_| {}))
+    }
+
+    fn engine_cfg(
+        &self,
+        cfg: Config,
+        store: &Path,
+        specs: &[PluginSpec],
+        extra: impl FnOnce(&mut Engine),
+    ) -> Engine {
+        let mut e = Engine::new(cfg).expect("engine");
         e.register_provider(|init| buildfile_provider(init.root.to_path_buf(), init))
             .expect("buildfile provider");
         e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))
@@ -696,23 +725,154 @@ async fn relative_url_hashes_unchanged() {
     assert_eq!(fx.server.hits("/a/x") + fx.server.hits("/b/x"), 0);
 }
 
-/// The consumer key of a `url` asset is the same under two `HOME`s (and two
-/// stores).
+/// The consumer key of a `url` and of a `local` asset is the same under two
+/// `HOME`s (and two stores).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asset_target_hash_home_independent() {
     let fx = Fx::new();
-    let spec = fx.default_spec();
-    let mut keys = Vec::new();
-    for n in ["one", "two"] {
-        let home = fx.dir.path().join(format!("home-{n}"));
-        let e = fx.engine_at(
-            Some(&home),
-            &fx.dir.path().join(format!("store-{n}")),
-            std::slice::from_ref(&spec),
-        );
-        keys.push((hashin(&e, "//pkg:c").await, hashin(&e, "//pkg:build").await));
+    let (local, _) = local_spec(&fx, false);
+    for spec in [fx.default_spec(), local] {
+        let mut keys = Vec::new();
+        for n in ["one", "two"] {
+            let home = fx.dir.path().join(format!("home-{n}"));
+            let e = fx.engine_at(
+                Some(&home),
+                &fx.dir.path().join(format!("store-{n}")),
+                std::slice::from_ref(&spec),
+            );
+            keys.push((hashin(&e, "//pkg:c").await, hashin(&e, "//pkg:build").await));
+        }
+        assert_eq!(keys[0], keys[1], "{:?}", spec.identifier);
     }
-    assert_eq!(keys[0], keys[1]);
+}
+
+/// Plugin `p` from a `local` manifest in `<tmp>/lp/`: start-up asset `lib`
+/// (`lib.txt`), file asset `x` (`x.txt`) and tree asset `src` (`tree/`,
+/// holding `scripts/build.sh`). The spec, and the plugin's directory.
+fn local_spec(fx: &Fx, remote_cache_writes: bool) -> (PluginSpec, PathBuf) {
+    let dir = fx.dir.path().join("lp");
+    std::fs::create_dir_all(dir.join("tree/scripts")).expect("mkdir tree");
+    std::fs::write(dir.join("lib.txt"), LIB).expect("write lib");
+    std::fs::write(dir.join("x.txt"), X).expect("write x");
+    std::fs::write(dir.join("tree/scripts/build.sh"), b"build\n").expect("write build.sh");
+    let m = json!({
+        "manifest": 1, "name": "p", "version": "1.0.0",
+        "host": {"name": "dev.d", "requires": 1},
+        "entries": {"drivers": "lib"},
+        "assets": {
+            "lib": [{"local": "lib.txt"}],
+            "x": [{"local": "x.txt"}],
+            "src": [{"local": "tree"}],
+        },
+    });
+    let path = dir.join("plugin.json");
+    std::fs::write(&path, m.to_string()).expect("write manifest");
+    let spec = PluginSpec {
+        identifier: PluginIdentifier::Path(path.display().to_string()),
+        options: Options::new(),
+        checksum: None,
+        remote_cache_writes,
+    };
+    (spec, dir)
+}
+
+/// Editing a `local` asset file's bytes moves its consumer's key, within one
+/// engine (I21).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_asset_content_moves_key() {
+    let fx = Fx::new();
+    let (spec, dir) = local_spec(&fx, false);
+    let e = fx.engine(&[spec]);
+    let key = hashin(&e, "//pkg:c").await;
+    assert_eq!(hashin(&e, "//pkg:c").await, key, "unedited, the same key");
+    std::fs::write(dir.join("x.txt"), X2).expect("edit x");
+    assert_ne!(hashin(&e, "//pkg:c").await, key);
+    assert_eq!(fx.server.total(), 0, "a local plugin fetches nothing");
+}
+
+/// The same bytes with the exec bit flipped move the consumer's key (I21).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_asset_exec_bit_moves_key() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Fx::new();
+    let (spec, dir) = local_spec(&fx, false);
+    let e = fx.engine(&[spec]);
+    let key = hashin(&e, "//pkg:c").await;
+    std::fs::set_permissions(dir.join("x.txt"), std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    assert_ne!(hashin(&e, "//pkg:c").await, key);
+}
+
+/// A `local` edit between two runs reruns the consumer with the new bytes;
+/// only the consumer reaches the cache, with D30's opt-in or without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_asset_never_cached() {
+    use heph::engine::event::BuildEventKind;
+    for opt_in in [false, true] {
+        let fx = Fx::new();
+        let (spec, dir) = local_spec(&fx, opt_in);
+        let e = fx.engine_remote(&fx.dir.path().join("remote"), &[spec]);
+        let m = heph::htmatcher::Matcher::Addr(heph::htaddr::parse_addr("//pkg:c").expect("addr"));
+        for (bytes, want) in [(X, "x-bytes\n"), (X2, "x-bytes, release 2\n")] {
+            std::fs::write(dir.join("x.txt"), bytes).expect("write x");
+            let (res, events) = crate::common::run_drain_events(&e, &m).await;
+            assert!(res.expect("run").errors.is_empty(), "opt_in {opt_in}");
+            let outcomes: Vec<String> = events
+                .iter()
+                .filter_map(|ev| match &ev.kind {
+                    BuildEventKind::CacheOutcome { addr, .. } => Some(addr.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(outcomes, ["//pkg:c"], "opt_in {opt_in}: only the consumer");
+            assert_eq!(
+                run(&e, "//pkg:c").await.expect("c"),
+                want,
+                "opt_in {opt_in}"
+            );
+        }
+    }
+}
+
+/// In a `local` tree, a directory beside one of the same name after case
+/// folding (`scripts`, `Scripts`), and an NFC/NFD pair, are refused when a
+/// path through them is reached. A filesystem that folds the pair into one
+/// name cannot hold it; that case is skipped there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_parent_collision_refused() {
+    let fx = Fx::new();
+    let (spec, dir) = local_spec(&fx, false);
+    let tree = dir.join("tree");
+    let e = fx.engine(&[spec]);
+    assert_eq!(run(&e, "//pkg:build").await.expect("build"), "build\n");
+
+    if std::fs::create_dir(tree.join("Scripts")).is_ok() {
+        std::fs::write(tree.join("Scripts/b"), b"b").expect("write b");
+        let err = run(&e, "//pkg:build").await.expect_err("parent collision");
+        let shown = text(&err);
+        assert!(shown.contains("local asset directory src ("), "{shown}");
+        assert!(shown.contains("case folding"), "{shown}");
+        std::fs::remove_dir_all(tree.join("Scripts")).expect("rm Scripts");
+    } else {
+        eprintln!("skipping the case pair: this filesystem folds case");
+    }
+
+    std::fs::write(tree.join("scripts/caf\u{e9}"), b"nfc").expect("write nfc");
+    let nfd = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tree.join("scripts/cafe\u{301}"));
+    if nfd.is_ok() {
+        let err = run(&e, "//pkg:build").await.expect_err("leaf collision");
+        let shown = text(&err);
+        assert!(
+            shown.contains("local asset directory src/scripts ("),
+            "{shown}"
+        );
+        assert!(shown.contains("Unicode normalization"), "{shown}");
+    } else {
+        eprintln!("skipping the NFC/NFD pair: this filesystem normalizes names");
+    }
 }
 
 /// A second engine with the server gone makes no request for a lazy asset a

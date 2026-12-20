@@ -10,6 +10,10 @@
 //!   on a file asset. A missing file or a directory inside an archive asset
 //!   fails when the consuming target is staged: the asset may not be fetched
 //!   before then.
+//! - **A `local` asset's file** is read in place when its target runs, every
+//!   run (never cached, I21): looked up byte for byte in each directory's
+//!   listing on its path, every such listing held to the tree rules, and
+//!   hashed like an `@heph/fs:file`.
 //! - **Config** holds the plugin name and the path, never an absolute path or
 //!   a digest (pinned by `asset_target_config_golden`); the driver resolves the
 //!   asset through the plugin's loaded manifest.
@@ -42,12 +46,13 @@ use hplugin::provider::{
     ProbeRequest, ProbeResponse, TargetSpec,
 };
 use hplugin_store::{
-    DecodedFile, FileSource, HeldAsset, HttpSource, Source, Store, StoreKey, Variant,
+    DecodedFile, FileSource, HeldAsset, HttpSource, NodeKind, Source, Store, StoreKey,
+    TreeViolation, Variant, check_tree,
 };
 
 use crate::engine::plugin_load::stored_variant;
 use crate::engine::plugin_manifest::{
-    Manifest, ManifestBase, PathKindError, Platform, PluginPath, ResolvedSource,
+    AssetKind, Manifest, ManifestBase, PathKindError, Platform, PluginPath, ResolvedSource,
 };
 
 mod fetches;
@@ -261,11 +266,12 @@ impl PluginFiles {
         }
     }
 
-    /// The artifact of `plugin`'s file `path`, from the plugin's manifest
-    /// alone: nothing is downloaded or read from the store here, so a
-    /// consumer's key needs no download. A `url` asset's bytes are fetched
-    /// when a consumer is staged ([`StoredFile::pending`]).
-    fn artifact(&self, plugin: &str, path: &str) -> anyhow::Result<OutputArtifact> {
+    /// The artifact of `plugin`'s file `path`, or for a `local` asset what
+    /// to read to build it. A `url` asset's artifact comes from the plugin's
+    /// manifest alone: nothing is downloaded or read from the store here, so
+    /// a consumer's key needs no download, and its bytes are fetched when a
+    /// consumer is staged ([`StoredFile::pending`]).
+    fn plan(&self, plugin: &str, path: &str) -> anyhow::Result<Plan> {
         let loaded = self
             .get(plugin)
             .with_context(|| format!("no plugin named {plugin:?} is loaded from a manifest"))?;
@@ -278,9 +284,14 @@ impl PluginFiles {
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         let out_path = out_path(plugin, &parsed);
         let source: Arc<dyn Source> = match &selected.source {
-            ResolvedSource::Local { .. } => anyhow::bail!(
-                "plugin {plugin} file {path:?}: a local asset's files are not targets yet"
-            ),
+            ResolvedSource::Local { path: root, .. } => {
+                return Ok(Plan::Local(LocalFile {
+                    plugin: plugin.to_owned(),
+                    path: parsed,
+                    root: root.clone(),
+                    out_path,
+                }));
+            }
             ResolvedSource::Url(url) => Arc::new(HttpSource::new(url.fetch_url())),
             ResolvedSource::File { path, .. } => Arc::new(FileSource::new(path)),
         };
@@ -307,7 +318,7 @@ impl PluginFiles {
             fetches: Arc::clone(&self.fetches),
             held: Arc::default(),
         };
-        Ok(OutputArtifact {
+        Ok(Plan::Stored(OutputArtifact {
             group: String::new(),
             name: out_path.replace('/', "_"),
             r#type: outputartifact::Type::Output,
@@ -315,7 +326,7 @@ impl PluginFiles {
                 content: Arc::new(file),
             }),
             hashout,
-        })
+        }))
     }
 
     /// `path` of `plugin`, checked against its manifest: everything that can
@@ -337,21 +348,192 @@ fn resolve_in(loaded: &LoadedPlugin, plugin: &str, path: &str) -> anyhow::Result
         )
     })?;
     // A `local` asset's kind is the filesystem's: checked once it is read.
-    if let Some(kind) = asset.kind()
-        && let Err(err) = parsed.check_kind(kind)
-    {
-        let asset = parsed.asset();
-        anyhow::bail!(match err {
-            PathKindError::ArchiveWithoutRelpath => format!(
-                "plugin {plugin} has no file {path:?}: {asset} is an archive asset; name a file \
-                 inside it, {asset}/<relpath>"
-            ),
-            PathKindError::RelpathOnFile => format!(
-                "plugin {plugin} has no file {path:?}: {asset} is a file asset; name it {asset}"
-            ),
-        });
+    if let Some(kind) = asset.kind() {
+        check_kind(plugin, &parsed, kind)?;
     }
     Ok(parsed)
+}
+
+/// `path` names a file of an asset of `kind`: no relpath on a file asset, one
+/// on an archive asset (or a `local` directory).
+fn check_kind(plugin: &str, path: &PluginPath, kind: AssetKind) -> anyhow::Result<()> {
+    let Err(err) = path.check_kind(kind) else {
+        return Ok(());
+    };
+    let asset = path.asset();
+    anyhow::bail!(match err {
+        PathKindError::ArchiveWithoutRelpath => format!(
+            "plugin {plugin} has no file {path:?}: {asset} is an archive asset; name a file \
+             inside it, {asset}/<relpath>",
+            path = path.as_str()
+        ),
+        PathKindError::RelpathOnFile => format!(
+            "plugin {plugin} has no file {path:?}: {asset} is a file asset; name it {asset}",
+            path = path.as_str()
+        ),
+    })
+}
+
+/// What a plugin file target produces: a stored asset's artifact, known from
+/// the manifest, or a `local` file still to be read.
+enum Plan {
+    Stored(OutputArtifact),
+    Local(LocalFile),
+}
+
+/// A file of a `local` asset, used in place: read, checked and hashed on
+/// every run of its target, never cached (I21), so an author's edit shows on
+/// the next run.
+struct LocalFile {
+    plugin: String,
+    path: PluginPath,
+    /// The asset's `local` path: a file, or a directory for a tree.
+    root: std::path::PathBuf,
+    out_path: String,
+}
+
+impl LocalFile {
+    /// The artifact, like an `@heph/fs:file`'s: the content hash of the bytes
+    /// and the exec bit, bound to the out\_path by [`hwalk::fs_entry_hashout`].
+    /// Blocking: it lists and reads the filesystem.
+    fn artifact(self) -> anyhow::Result<OutputArtifact> {
+        let (file, x) = local_file(&self.plugin, &self.path, &self.root)?;
+        let content = hwalk::file_hashout(&file, x)?;
+        let hashout = hwalk::fs_entry_hashout(&self.out_path, &content);
+        let source_path = file
+            .to_str()
+            .with_context(|| {
+                format!(
+                    "plugin {} file {}: path is not UTF-8",
+                    self.plugin,
+                    file.display()
+                )
+            })?
+            .to_owned();
+        Ok(OutputArtifact {
+            group: String::new(),
+            name: self.out_path.replace('/', "_"),
+            r#type: outputartifact::Type::Output,
+            content: outputartifact::Content::File(outputartifact::ContentFile {
+                source_path,
+                out_path: self.out_path,
+                x,
+                // The author's file, in place for the build: read by path,
+                // never packed into the cache.
+                passthrough: true,
+            }),
+            hashout,
+        })
+    }
+}
+
+/// The on-disk file `path` names in a `local` asset at `root`, and its exec
+/// bit. The asset's kind (file or directory) is checked against the path,
+/// then each relpath segment is looked up in its directory's listing, byte
+/// for byte (APFS is case-insensitive, so a stat would let `Build.sh` reach
+/// `build.sh`), and every listing on the way is held to the tree rules: a
+/// collision in a parent is caught as well as one in the leaf. Nothing on
+/// the path may be a symlink.
+fn local_file(
+    plugin: &str,
+    path: &PluginPath,
+    root: &std::path::Path,
+) -> anyhow::Result<(std::path::PathBuf, bool)> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let asset = path.asset();
+    let stat = |p: &std::path::Path| match std::fs::symlink_metadata(p) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("stat {}", p.display())),
+    };
+    let missing = || anyhow::anyhow!(missing_in_asset(plugin, path.as_str()));
+    let meta = stat(root)?
+        .filter(|m| m.is_file() || m.is_dir())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "plugin {plugin} has no file {:?}: local asset {asset} ({}) is missing, or not a \
+             regular file or a directory",
+                path.as_str(),
+                root.display()
+            )
+        })?;
+    let kind = if meta.is_dir() {
+        AssetKind::Archive
+    } else {
+        AssetKind::File
+    };
+    check_kind(plugin, path, kind)?;
+    let Some(relpath) = path.relpath() else {
+        return Ok((root.to_path_buf(), meta.permissions().mode() & 0o111 != 0));
+    };
+    let mut dir = root.to_path_buf();
+    let mut segments = relpath.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        let mut found = None;
+        let mut nodes: Vec<(String, NodeKind)> = Vec::new();
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("list {}", dir.display()))? {
+            let entry = entry.with_context(|| format!("list {}", dir.display()))?;
+            let ty = entry
+                .file_type()
+                .with_context(|| format!("stat {}", entry.path().display()))?;
+            let kind = if ty.is_file() {
+                NodeKind::File
+            } else if ty.is_dir() {
+                NodeKind::Dir
+            } else if ty.is_symlink() {
+                NodeKind::Symlink
+            } else {
+                NodeKind::Other
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                let violation = TreeViolation::NotUtf8 {
+                    raw: name.as_encoded_bytes().to_vec(),
+                };
+                anyhow::bail!(local_tree_refusal(plugin, path, &dir, root, &violation));
+            };
+            if name == segment {
+                found = Some(kind);
+            }
+            nodes.push((name.to_owned(), kind));
+        }
+        check_tree(nodes.iter().map(|(n, k)| (n.as_str(), *k)))
+            .map_err(|v| anyhow::anyhow!(local_tree_refusal(plugin, path, &dir, root, &v)))?;
+        dir.push(segment);
+        let want = if segments.peek().is_some() {
+            NodeKind::Dir
+        } else {
+            NodeKind::File
+        };
+        if found != Some(want) {
+            return Err(missing());
+        }
+    }
+    let meta = stat(&dir)?
+        .filter(std::fs::Metadata::is_file)
+        .ok_or_else(missing)?;
+    Ok((dir, meta.permissions().mode() & 0o111 != 0))
+}
+
+/// A `local` asset directory on a plugin path that breaks the tree rules.
+fn local_tree_refusal(
+    plugin: &str,
+    path: &PluginPath,
+    dir: &std::path::Path,
+    root: &std::path::Path,
+    violation: &TreeViolation,
+) -> String {
+    let within = dir.strip_prefix(root).unwrap_or(dir);
+    let shown = if within.as_os_str().is_empty() {
+        path.asset().to_owned()
+    } else {
+        format!("{}/{}", path.asset(), within.display())
+    };
+    format!(
+        "plugin {plugin} file {:?}: local asset directory {shown} ({}) {violation}",
+        path.as_str(),
+        dir.display()
+    )
 }
 
 /// The provider of every `@heph/plugin/<plugin>` package: `get` only.
@@ -569,7 +751,10 @@ impl hplugin::driver::Driver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse> {
         let def = req.target.def::<PluginFileDef>();
-        let artifact = self.files.artifact(&def.plugin, &def.path)?;
+        let artifact = match self.files.plan(&def.plugin, &def.path)? {
+            Plan::Stored(artifact) => artifact,
+            Plan::Local(file) => hcore::blocking::run(move || file.artifact()).await?,
+        };
         Ok(RunResponse {
             artifacts: vec![artifact],
             host_paths: Vec::new(),
