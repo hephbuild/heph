@@ -51,20 +51,24 @@ impl PluginLoad {
     /// progress drawn on stderr: plugins load while the engine is built,
     /// before any TUI owns the terminal.
     pub fn user() -> anyhow::Result<Self> {
-        Ok(Self::new(
-            &user_store_root()?,
-            Platform::host(),
-            DownloadUi::stderr(),
-        ))
+        Ok(Self::new(&user_store_root()?, Platform::host()).with_downloads(DownloadUi::stderr()))
     }
 
-    /// A store rooted at `store_root`, selecting `platform`'s variants.
-    pub fn new(store_root: &Path, platform: Platform, downloads: DownloadUi) -> Self {
+    /// A store rooted at `store_root`, selecting `platform`'s variants,
+    /// drawing no progress.
+    pub fn new(store_root: &Path, platform: Platform) -> Self {
         Self {
             store: Store::new(store_root),
             platform,
-            downloads,
+            downloads: DownloadUi::new(None),
         }
+    }
+
+    /// Draws download progress on `downloads`.
+    #[must_use]
+    pub fn with_downloads(mut self, downloads: DownloadUi) -> Self {
+        self.downloads = downloads;
+        self
     }
 }
 
