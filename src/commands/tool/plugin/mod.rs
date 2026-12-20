@@ -1,6 +1,7 @@
 //! `heph tool plugin list|pack|add|check`: the one command group for
 //! plugins (D26). `heph tool plugins` is removed, with no alias (D46).
 
+pub mod add;
 pub mod check;
 pub mod list;
 pub mod pack;
@@ -47,6 +48,18 @@ pub enum PluginCommands {
     ///
     /// Example: `heph tool plugin pack plugins/node --json`
     Pack(pack::Args),
+    /// Install a published plugin: pin its manifest in `.hephconfig`
+    ///
+    /// Fetches the manifest at `<MANIFEST_URL>`, and no asset, and checks it
+    /// against this heph: each host is known and accepts its `requires`, and
+    /// every start-up asset has a variant for this platform. Prints the
+    /// plugin's name, version and what each host provides, and that
+    /// installing it trusts its author with code execution; then appends a
+    /// `url:` entry with the manifest's checksum to `plugins:`. A plugin
+    /// already loaded, or a manifest it refuses, writes nothing.
+    ///
+    /// Example: `heph tool plugin add https://example.com/v1/node-plugin.json`
+    Add(add::Args),
     /// Check a plugin's manifest, then load it and evaluate every module
     ///
     /// Runs everything `pack` checks (the known `os`, `arch` and `encoding`
@@ -70,6 +83,7 @@ impl PluginArgs {
         match &self.command {
             PluginCommands::List(a) => list::execute(a, sink, session, global),
             PluginCommands::Pack(a) => pack::execute(a),
+            PluginCommands::Add(a) => add::execute(a, sink, session, global),
             PluginCommands::Check(a) => check::execute(a),
         }
     }

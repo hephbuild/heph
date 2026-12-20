@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use heph::commands::bootstrap;
-use heph::commands::tool::plugin::{check, list, pack};
+use heph::commands::tool::plugin::{add, check, list, pack};
 use heph::engine::config_yaml;
 use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
 use heph::engine::plugin_manifest::{Encoding, Platform};
@@ -989,4 +989,118 @@ async fn plugin_check_lists_platforms() {
         let msg = format!("{err:#}");
         assert!(msg.contains(refused), "{msg}");
     }
+}
+
+/// `add` writes a `url:` entry whose checksum is the manifest's, prints the
+/// hosts with what they provide and the trust statement, and fetches no
+/// asset; the plugin then loads from the pin. A manifest it refuses, or a
+/// plugin already loaded, leaves `.hephconfig` byte-identical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_add_writes_pin() {
+    let ws = Ws::new(&[]);
+    let config = "# the workspace\nplugins:\n  - builtin: buildfile\n\
+                  telemetry:\n  enabled: false\n";
+    ws.write(".hephconfig", config);
+    let src = tar_of(&[("functions.star", 0o644, FUNCTIONS.as_bytes())]);
+    let data = b"data\n".to_vec();
+    let published = json!({
+        "manifest": 1, "name": "node", "version": "1.2.0",
+        "host": {"name": "buildfile.starlark", "requires": 1},
+        "entries": {"functions": "src/functions.star"},
+        "assets": {
+            "src": [{"url": "node-src.tar", "encoding": "tar", "checksum": sum(&src)}],
+            "data": [{"url": "node-data", "checksum": sum(&data)}],
+        },
+    })
+    .to_string()
+    .into_bytes();
+    let mut refused = serde_json::from_slice::<Value>(&published).expect("json");
+    refused["name"] = json!("other");
+    refused["host"]["requires"] = json!(99);
+    let mut unknown_host = refused.clone();
+    unknown_host["host"] = json!({"name": "nope.host", "requires": 1});
+    let srv = server::serve(vec![
+        ("/v1/node-plugin.json", vec![Resp::Body(published.clone())]),
+        ("/v1/node-src.tar", vec![Resp::Body(src.clone())]),
+        ("/v1/node-data", vec![Resp::Body(data.clone())]),
+        (
+            "/v1/other-plugin.json",
+            vec![Resp::Body(refused.to_string().into_bytes())],
+        ),
+        (
+            "/v1/nope-plugin.json",
+            vec![Resp::Body(unknown_host.to_string().into_bytes())],
+        ),
+    ]);
+    let url = srv.url("/v1/node-plugin.json");
+
+    let added = add::add(&ws.engine(), &ws.root, &url).await.expect("adds");
+    assert_eq!(srv.hits("/v1/node-src.tar"), 0, "no asset fetched");
+    assert_eq!(srv.hits("/v1/node-data"), 0, "no asset fetched");
+    let file = config_yaml::load_from_root(&ws.root).expect("config parses");
+    let pin = file.plugins.last().expect("an entry");
+    assert_eq!(
+        pin.identifier,
+        config_yaml::PluginIdentifier::Url(url.clone())
+    );
+    assert_eq!(pin.checksum.as_deref(), Some(sum(&published).as_str()));
+    assert_eq!(file.plugins.len(), 2);
+    let written = std::fs::read_to_string(ws.root.join(".hephconfig")).expect("read");
+    assert!(
+        written.starts_with("# the workspace\nplugins:\n"),
+        "{written}"
+    );
+    assert!(
+        written.ends_with("telemetry:\n  enabled: false\n"),
+        "{written}"
+    );
+    let text = add::render_text(&added);
+    assert_eq!(
+        text,
+        [
+            "plugin node 1.2.0".to_owned(),
+            "  host  buildfile.starlark  provides functions".to_owned(),
+            add::TRUST.to_owned(),
+            format!(
+                "added to {}: url {url}, checksum {}",
+                ws.root.join(".hephconfig").display(),
+                sum(&published)
+            ),
+        ]
+    );
+
+    // The pin loads.
+    let e = ws.engine();
+    assert_eq!(functions_of(&e), json!(["heph.node.app", "heph.node.use"]));
+
+    // Already loaded: refused, nothing written.
+    let err = add::add(&e, &ws.root, &url).await.expect_err("refused");
+    assert!(
+        format!("{err:#}").contains("plugin node is already installed"),
+        "{err:#}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.root.join(".hephconfig")).expect("read"),
+        written
+    );
+
+    // A manifest this heph refuses: nothing written.
+    for (path, want) in [
+        ("/v1/other-plugin.json", "99"),
+        (
+            "/v1/nope-plugin.json",
+            "\"nope.host\", which is not registered",
+        ),
+    ] {
+        let err = add::add(&e, &ws.root, &srv.url(path))
+            .await
+            .expect_err("refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(want), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(ws.root.join(".hephconfig")).expect("read"),
+            written
+        );
+    }
+    assert_eq!(srv.hits("/v1/node-data"), 0, "never a lazy asset");
 }
