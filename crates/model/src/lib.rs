@@ -19,3 +19,4 @@ pub mod htlabel;
 pub mod htmatcher;
 pub mod htpkg;
 pub mod htquery;
+pub mod plugin_path;
