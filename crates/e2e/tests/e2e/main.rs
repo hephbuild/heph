@@ -105,6 +105,7 @@ mod output_links;
 mod plugin_buildfile;
 mod plugin_fn_declarations;
 mod plugin_functions;
+mod plugin_load;
 mod provider_address_args;
 mod query;
 mod query_wait_cycle;
