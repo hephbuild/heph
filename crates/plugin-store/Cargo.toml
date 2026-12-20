@@ -1,0 +1,32 @@
+[package]
+name = "plugin-store"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+# `decode`: one API for every asset encoding, file or archive, with the tree
+# rules (portable names, no links) applied while unpacking.
+archive = { path = "../archive" }
+# `fsutil::remove_dir_all`, which removes the read-only trees the store makes.
+hcore = { package = "core", path = "../core" }
+# `HttpSource`: the blocking download with connect/read bounds and no total
+# one, on a runtime of its own (callers are rayon workers with none).
+hfetch = { package = "fetch", path = "../fetch" }
+# `FRWLock`: the per-key flock the build, the holds and the removals share.
+hlock = { package = "lock", path = "../lock" }
+# `CancelledError`, the engine's typed cancellation.
+hplugin = { package = "plugin", path = "../plugin" }
+hex = "0.4"
+sha2 = "0.11"
+tracing = "0.1"
+
+[dev-dependencies]
+# Fixture assets, built with the same codec crates `archive` decodes with.
+flate2 = "1.1.11"
+tar = "0.4"
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
+zstd = "0.14"
