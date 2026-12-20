@@ -946,6 +946,7 @@ validate	problems[].check	"config"	free	default
 validate	problems[].check	"gitignore"	free	default
 validate	problems[].check	"link"	free	default
 validate	problems[].check	"listed_facts"	free	default
+validate	problems[].check	"plugin"	free	default
 validate	problems[].check	"shadowed_check"	free	default
 validate	problems[].check	string	free	default
 validate	problems[].error	string	free	default
