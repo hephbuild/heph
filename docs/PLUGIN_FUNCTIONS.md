@@ -4,9 +4,10 @@ A BUILD file calls `heph.<plugin>.<fn>(…)`: `heph.fs.glob("*.go")`,
 `heph.go.build_addr("./lib")`, `heph.gh.actions_id_token(…)`. Each one is
 a **function of a plugin** — a component next to the plugin's provider, drivers,
 hooks and runners, not a method on a provider. `<plugin>` is the plugin's name: a
-builtin's registration key, or a cdylib's manifest `name`. A plugin can ship
-functions and nothing else; the `auth` plugin is a driver plus functions, with no
-provider.
+builtin's registration key, or the `name` in a plugin's manifest, whether its
+functions are native (a cdylib) or Starlark ([PLUGINS.md](PLUGINS.md)). A plugin
+can ship functions and nothing else; the `auth` plugin is a driver plus
+functions, with no provider.
 
 `heph inspect functions` lists every function as `<plugin>.<signature>`, sorted
 by plugin, then function.
@@ -27,9 +28,18 @@ A function implements `PluginFn` (`hplugin::function`, re-exported by the SDK as
   an empty bundle instead). Each function's metadata crosses once, at load;
   metadata the host cannot decode, or a function without a signature, fails
   the plugin's load. Every call runs on the plugin's own runtime, so a function may use tokio.
+  The library is published as the `lib` asset of a manifest whose `functions`
+  entry runs on `core.native`; `tools/pluginmanifest` writes it
+  ([PLUGINS.md](PLUGINS.md#native-plugin-releases)).
+- **Starlark**: a public top-level `def` in the module the manifest's
+  `entries.functions` names, run by the `buildfile.starlark` host. Its
+  signature comes from its annotations and its doc from its docstring; a call
+  runs the def in the calling BUILD file's evaluator, so what it declares lands
+  in the caller's package directly, with no `FnOutcome`. See
+  [Authoring a Starlark plugin](PLUGINS.md#authoring-a-starlark-plugin).
 
 The engine enforces the signature on every call (arity, types, defaults, the
-return value). A function returns an `FnOutcome`: the value substituted at the
+return value). A native or builtin function returns an `FnOutcome`: the value substituted at the
 call site, plus any targets and `provider_state` it **declared**, which the host
 merges into the calling package as if the BUILD file had written them.
 
@@ -50,6 +60,11 @@ A function's outcome — the value **and** what it declares — depends only on:
 It must not read the environment, the cwd, `$HOME`, the clock, the network, or a
 path outside the root. Its outputs never contain an absolute path: values and
 declarations are workspace- or package-relative.
+
+A Starlark plugin's functions get most of this by construction: they have no
+file-read API, no `heph.core.num_cpu` or `heph.core.resource`, and see their
+own files only as `//@heph/plugin` addresses, never as paths
+([PLUGINS.md](PLUGINS.md#what-is-refused)).
 
 Why: a function's value lands in `TargetSpec.config`, and so in the def hash of
 every target that uses it. The host may replay a whole outcome instead of calling
@@ -108,6 +123,10 @@ out.set_value(addr);
 Reading `.value()` and dropping the rest loses the declarations: a lost target
 fails loudly ("target not found"), a lost `provider_state` silently.
 
+A Starlark plugin's function cannot be called this way (it runs in a BUILD
+file's evaluator): the call fails with `heph.<plugin>.<fn>: starlark function;
+callable from BUILD files only`. Starlark plugins do not call each other.
+
 ## When a name is wrong
 
 A reference to a plugin or function that does not exist fails before the BUILD
@@ -118,7 +137,13 @@ p/BUILD:2:57-70: heph.fss.glob: no plugin named "fss" (did you mean "fs"?); plug
 p/BUILD:1:8-19: heph.fs.glb: plugin "fs" has no function "glb"; available: base, dir, glob, join, parent. Did you mean "glob"?
 ```
 
-A cdylib built against another heph ABI is refused at load, once, before any of
-its functions is registered: "plugin <path> was built against a different heph
-ABI (plugin <its version>; host <this heph's>, which loads …); rebuild it against
-this heph, or reinstall plugins from the same release as this heph".
+A cdylib built against another heph ABI is refused before any of its functions
+is registered. Its manifest's `host.requires` is checked first, before anything
+is downloaded ("requires plugin ABI <its version>; this heph provides <this
+heph's>. Upgrade heph", or "…built for an older plugin ABI; use a release made
+for this heph"); the library's own ABI symbol has the final say at `dlopen`:
+"plugin <path> was built against a different heph ABI (plugin <its version>;
+host <this heph's>, which loads …); rebuild it against this heph, or reinstall
+plugins from the same release as this heph". A Starlark plugin that needs a
+newer `buildfile.starlark` API level is refused the same way, before download.
+How plugins are loaded is in [PLUGINS.md](PLUGINS.md).
