@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use heph::commands::bootstrap;
-use heph::commands::tool::plugin::{list, pack};
+use heph::commands::tool::plugin::{check, list, pack};
 use heph::engine::config_yaml;
 use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
 use heph::engine::plugin_manifest::{Encoding, Platform};
@@ -858,4 +858,135 @@ async fn plugin_pack_local_extra_asset() {
             .expect("tools"),
         "#!/bin/sh\necho tools\n"
     );
+}
+
+/// `check` of a local plugin whose module fails at top level reports the
+/// failing statement as `@<name>/<relpath>:<line>`, in the report and as
+/// its error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_check_reports_eval_error() {
+    let ws = Ws::new(&[(
+        "node/src/functions.star",
+        "def app(name):\n    pass\n\nfail(\"broken at load\")\n",
+    )]);
+    ws.write_manifest(&dev_manifest("src", "src/functions.star", &json!({})));
+    let load = PluginLoad::new(&ws.store(), Platform::host());
+    let node = ws.root.join("node");
+    let checked = check::check(node.to_str().expect("utf-8"), &load)
+        .await
+        .expect("the manifest checks");
+    let report = serde_json::to_value(&checked.report).expect("report");
+    assert_eq!(report["error"]["at"], json!("@node/src/functions.star:4"));
+    assert_eq!(report["error"]["module"], json!("@node/src/functions.star"));
+    let failure = format!("{:#}", checked.failure.as_ref().expect("a failure"));
+    assert!(failure.contains("@node/src/functions.star:4"), "{failure}");
+    assert!(failure.contains("broken at load"), "{failure}");
+    assert!(
+        !check::render_text(&checked)
+            .iter()
+            .any(|l| l.contains("every module evaluates"))
+    );
+
+    // Fixed, it loads and evaluates.
+    ws.write("node/src/functions.star", FUNCTIONS);
+    let checked = check::check(node.to_str().expect("utf-8"), &load)
+        .await
+        .expect("checks");
+    assert!(checked.failure.is_none());
+    assert_eq!(
+        check::render_text(&checked).last().map(String::as_str),
+        Some("loads, and every module evaluates")
+    );
+}
+
+/// `check` lists the platforms each asset covers; on a `url` manifest it
+/// fetches the start-up assets and no lazy one; it refuses `arch: aarch64`,
+/// `os: Linux` and an unknown encoding. DEVIATION: the spec puts this test
+/// in a unit layer; it loads through a real engine and the `crates/e2e`
+/// server fixture, so it lives here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_check_lists_platforms() {
+    let ws = Ws::new(&[]);
+    let src = tar_of(&[("functions.star", 0o644, FUNCTIONS.as_bytes())]);
+    let data = b"data\n".to_vec();
+    let platforms = [("darwin", "arm64"), ("linux", "amd64"), ("linux", "arm64")];
+    let mut routes = vec![("/src.tar".to_owned(), vec![Resp::Body(src.clone())])];
+    for (os, arch) in platforms {
+        routes.push((format!("/data-{os}-{arch}"), vec![Resp::Body(data.clone())]));
+    }
+    let srv = server::serve(
+        routes
+            .iter()
+            .map(|(p, r)| (p.as_str(), r.clone()))
+            .collect(),
+    );
+    let data_variants = |os_key: &str, arch: &str, encoding: &str| -> Value {
+        platforms
+            .iter()
+            .map(|(os, a)| {
+                json!({
+                    "os": if *os == "linux" { os_key } else { os },
+                    "arch": if *a == "arm64" && *os == "linux" { arch } else { a },
+                    "url": srv.url(&format!("/data-{os}-{a}")),
+                    "checksum": sum(&data),
+                    "encoding": encoding,
+                })
+            })
+            .collect()
+    };
+    let manifest = |data: Value| {
+        json!({
+            "manifest": 1, "name": "node", "version": "1.0.0",
+            "host": {"name": "buildfile.starlark", "requires": 1},
+            "entries": {"functions": "src/functions.star"},
+            "assets": {
+                "src": [{"url": srv.url("/src.tar"), "encoding": "tar", "checksum": sum(&src)}],
+                "data": data,
+            },
+        })
+    };
+    let published = manifest(data_variants("linux", "arm64", "identity"));
+    srv.set(
+        "/node-plugin.json",
+        vec![Resp::Body(published.to_string().into_bytes())],
+    );
+    let load = PluginLoad::new(&ws.store(), Platform::host());
+    let checked = check::check(&srv.url("/node-plugin.json"), &load)
+        .await
+        .expect("checks");
+    assert!(checked.failure.is_none(), "{:?}", checked.failure);
+    let report = serde_json::to_value(&checked.report).expect("report");
+    assert_eq!(
+        report["assets"],
+        json!([
+            {"name": "data", "startup": false,
+             "platforms": ["darwin/arm64", "linux/amd64", "linux/arm64"]},
+            {"name": "src", "startup": true, "platforms": ["all"]},
+        ])
+    );
+    assert_eq!(
+        report["checksum"],
+        json!(sum(published.to_string().as_bytes()))
+    );
+    assert_eq!(srv.hits("/src.tar"), 1, "the start-up asset is fetched");
+    for (os, arch) in platforms {
+        assert_eq!(srv.hits(&format!("/data-{os}-{arch}")), 0, "no lazy asset");
+    }
+
+    // The publisher's lists, on a path manifest.
+    for (data, refused) in [
+        (data_variants("linux", "aarch64", "identity"), "\"aarch64\""),
+        (data_variants("Linux", "arm64", "identity"), "\"Linux\""),
+        (data_variants("linux", "arm64", "brotli"), "\"brotli\""),
+    ] {
+        ws.write_manifest(&manifest(data));
+        let err = check::check(
+            ws.root.join("node/plugin.json").to_str().expect("utf-8"),
+            &load,
+        )
+        .await
+        .expect_err("refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(refused), "{msg}");
+    }
 }
