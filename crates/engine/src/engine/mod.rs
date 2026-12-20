@@ -25,6 +25,7 @@ pub use hconfig::{DEFAULT_HOME_DIR, HomeDir};
 // unchanged across the monolith.
 pub use hconfig as config_yaml;
 pub use hconfig::{FuseConfig, FuseMode, get_cwd, get_root};
+pub mod plugin_host;
 mod plugin_load;
 pub use plugin_load::manifest as plugin_manifest;
 pub use plugin_load::{clear_plugin_cache, sweep_checksum_stamps};
