@@ -967,9 +967,10 @@ in
   # whose `.hephconfig2` names the go, devenv and oci plugins by path).
   #
   # Which plugins it installs is whatever the release published, not a list kept
-  # here — a new plugin needs no change. The released manifests reference their
-  # cdylibs by `url` + `sha256`, so nothing is downloaded per-platform here:
-  # heph pulls and verifies the one matching the host on first load.
+  # here — a new plugin needs no change. A released manifest names its cdylibs
+  # by urls relative to itself, so the one this host selects (the `.zst`) is
+  # downloaded beside the installed manifest, verified against its checksum;
+  # heph copies it into its plugin store on first load.
   #
   #   install-release-plugins                 # from `heph version`
   #   install-release-plugins --bin heph3     # ask a different binary

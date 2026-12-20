@@ -10,9 +10,12 @@ text and no hint about the cause.
 
 This script takes the other route — it installs the manifests published
 *alongside the binary that is running*, so host and plugins always come from one
-build. A released manifest points at the release assets by `url:` with a
-`sha256:` per os/arch, so no cdylib is downloaded here: heph pulls and verifies
-the one matching the host on first load (`heph tool resolve-plugins` forces it).
+build. A released `manifest: 1` names its assets by urls *relative to the
+manifest* (`heph-go-plugin_darwin_arm64.dylib.zst`), each with a checksum.
+Installed for a `path:` entry, those resolve beside the installed manifest on
+disk, so the variant this host selects is downloaded there too, verified against
+its checksum. heph checks it again and copies it into its plugin store on first
+load (`heph tool resolve-plugins` forces that); the file is never used in place.
 
 Which plugins get installed is not a list kept here — it is whatever the release
 actually published (`heph-<name>-plugin.json` assets), so a new plugin needs no
@@ -30,6 +33,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -120,7 +124,74 @@ def release_assets(version: str) -> dict[str, str]:
     return {a["name"]: a["browser_download_url"] for a in body.get("assets", [])}
 
 
-def install_one(name: str, assets: dict[str, str], dest: str, dry_run: bool) -> str:
+def host_platform() -> tuple[str, str]:
+    """This host's `os`/`arch`, in the manifest's (Go's) spelling."""
+    system = platform.system()
+    os_name = {"Darwin": "darwin", "Linux": "linux"}.get(system)
+    machine = platform.machine().lower()
+    arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}.get(
+        machine
+    )
+    if os_name is None or arch is None:
+        die(f"no heph release supports this host ({system}/{machine})")
+    return os_name, arch
+
+
+def select_variant(variants: list[dict], host: tuple[str, str]) -> dict | None:
+    """The variant heph selects on `host`: this platform's, else the platform-less one."""
+    for v in variants:
+        if (v.get("os"), v.get("arch")) == host:
+            return v
+    for v in variants:
+        if "os" not in v and "arch" not in v:
+            return v
+    return None
+
+
+def local_downloads(
+    manifest_name: str, manifest: bytes, manifest_url: str, host: tuple[str, str]
+) -> list[tuple[str, str, str]]:
+    """(file name, download url, checksum) of every asset this host selects
+    whose url is relative to the manifest: the files a `path:` install needs
+    beside it. An absolute url is left to heph, which fetches it on load."""
+    try:
+        doc = json.loads(manifest)
+    except json.JSONDecodeError as e:
+        die(f"{manifest_name}: not JSON: {e}")
+    if doc.get("manifest") != 1:
+        die(
+            f"{manifest_name}: `manifest: {doc.get('manifest')}` is not one this script knows",
+            "update this checkout, or install with a `url:` entry instead",
+        )
+    out = []
+    for asset, variants in sorted(doc.get("assets", {}).items()):
+        v = select_variant(variants, host)
+        if v is None or ":" in v.get("url", ":"):
+            continue
+        rel = v["url"]
+        # Released manifests name a sibling file. Anything else would land
+        # outside the plugin's directory here.
+        if "/" in rel or rel in (".", ".."):
+            die(f"{manifest_name}: asset {asset!r} url {rel!r} is not a file beside the manifest")
+        checksum = v.get("checksum", "")
+        if not checksum.startswith("sha256:"):
+            die(f"{manifest_name}: asset {asset!r} has no sha256 checksum")
+        out.append((rel, urllib.parse.urljoin(manifest_url, rel), checksum))
+    return out
+
+
+def write_file(path: str, data: bytes) -> None:
+    # Write-then-rename: a half-written file is a load failure, and this may be
+    # overwriting the files of a plugin another process is loading.
+    tmp = path + ".new"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def install_one(
+    name: str, assets: dict[str, str], dest: str, dry_run: bool, host: tuple[str, str]
+) -> str:
     manifest_name = f"heph-{name}-plugin.json"
     sidecar_name = manifest_name + ".sha256"
     manifest = fetch(assets[manifest_name])
@@ -139,30 +210,42 @@ def install_one(name: str, assets: dict[str, str], dest: str, dry_run: bool) -> 
     else:
         want = digest
 
+    downloads = local_downloads(manifest_name, manifest, assets[manifest_name], host)
     plugin_dir = os.path.join(dest, name)
     if dry_run:
+        for fname, _, _ in downloads:
+            print(f"  would download {os.path.join(plugin_dir, fname)}")
         return plugin_dir
 
-    os.makedirs(plugin_dir, exist_ok=True)
-    # A dev install left a cdylib next to the manifest and a manifest pointing at
-    # it by `path`. The new manifest resolves by `url`, so that file becomes dead
-    # weight — say so rather than deleting someone's build artifact.
-    stale = [
-        f
-        for f in os.listdir(plugin_dir)
-        if f.endswith((".so", ".dylib"))
-    ]
-    for f in stale:
-        print(f"  note: {os.path.join(plugin_dir, f)} is now unused (built locally)")
+    # Every download is verified before anything is written, so a bad asset
+    # leaves the previous install whole.
+    files = []
+    for fname, url, checksum in downloads:
+        data = fetch(url)
+        got = "sha256:" + hashlib.sha256(data).hexdigest()
+        if got != checksum:
+            die(f"{fname}: checksum mismatch", f"the manifest says {checksum}, downloaded {got}")
+        files.append((fname, data))
 
-    for fname, data in ((manifest_name, manifest), (sidecar_name, want.encode() + b"\n")):
-        path = os.path.join(plugin_dir, fname)
-        # Write-then-rename: a half-written manifest is a load failure, and this
-        # may be overwriting the manifest of a plugin another process is loading.
-        tmp = path + ".new"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, path)
+    os.makedirs(plugin_dir, exist_ok=True)
+    # The manifest goes after the files it names, and the old files go after
+    # it: at every point, the manifest on disk names files that are there.
+    for fname, data in [*files, (sidecar_name, want.encode() + b"\n"), (manifest_name, manifest)]:
+        write_file(os.path.join(plugin_dir, fname), data)
+
+    keep = {manifest_name, sidecar_name} | {fname for fname, _ in files}
+    for f in sorted(os.listdir(plugin_dir)):
+        if f in keep:
+            continue
+        path = os.path.join(plugin_dir, f)
+        if f.startswith(f"heph-{name}-plugin_") and f.endswith(".zst"):
+            # A previous release's download, written by this script.
+            os.remove(path)
+        elif f.endswith((".so", ".dylib")):
+            # A dev install's cdylib, which a `local` manifest named. The new
+            # manifest does not, so it is dead weight; say so rather than
+            # deleting someone's build artifact.
+            print(f"  note: {path} is now unused (built locally)")
     return plugin_dir
 
 
@@ -201,15 +284,16 @@ def main() -> None:
             f"assets found: {', '.join(sorted(assets)) or '(none)'}",
         )
 
+    host = host_platform()
     for name in names:
-        where = install_one(name, assets, args.dest, args.dry_run)
+        where = install_one(name, assets, args.dest, args.dry_run, host)
         verb = "would install" if args.dry_run else "installed"
         print(f"  {verb} {name:<8} -> {where}")
 
     if not args.dry_run:
         print(
-            f"{len(names)} plugin(s) from {version}. The cdylibs download on first "
-            "load — `heph tool resolve-plugins` forces it now."
+            f"{len(names)} plugin(s) from {version}. heph copies each into its plugin "
+            "store on first load — `heph tool resolve-plugins` does it now."
         )
 
 
