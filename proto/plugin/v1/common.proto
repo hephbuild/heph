@@ -47,8 +47,11 @@ message CreateConfig {
   string home = 2;
   map<string, Value> options = 3;
   // The plugin's name, from its manifest (since 0.16.0): its `heph.<name>`
-  // namespace and the prefix of its components' names. Informational — for a
-  // plugin that wants it in messages; the binary reports no name of its own.
+  // namespace and the prefix of its components' names. Normative (since
+  // 0.27.0): the SDK records it at create and builds the plugin's file
+  // addresses from it (`//@heph/plugin/<name>:file@path=...`), so it must be
+  // the name the host loaded the plugin under. The binary reports no name of
+  // its own.
   string name = 4;
   // What this host understands beyond ABI_SEMVER's floor (since 0.17.1).
   // Absent, and every absent bit, means "no": an older host sends none.

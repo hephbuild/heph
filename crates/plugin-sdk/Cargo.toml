@@ -15,6 +15,9 @@ hcore = { package = "core", path = "../core" }
 # The runner registry this cdylib forwards into the host's, plus the wire shape.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
 anyhow = "1.0.104"
+# `PluginTree`'s verified reads and digests.
+sha2 = "0.11"
+hex = "0.4"
 
 # Transport: the in-process stable-ABI cdylib (stabby). Opt-in — a consumer
 # enables `features = ["stabby"]` to serve a plugin over it. Everything below is
