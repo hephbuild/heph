@@ -127,13 +127,7 @@ pub(super) fn read_url_manifest(
     url: &str,
     checksum: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    let checksum = Checksum::parse(checksum)
-        .with_context(|| format!("plugins entry {}: checksum", hfetch::redact_url(url)))?;
-    let variant = Variant {
-        encoding: Encoding::Identity,
-        executable: false,
-        checksum,
-    };
+    let variant = url_manifest_variant(url, checksum)?;
     let file = url.rsplit('/').next().unwrap_or(url);
     let source = ProgressSource {
         url,
@@ -147,6 +141,36 @@ pub(super) fn read_url_manifest(
         .map(|f| held.path_of(f))
         .with_context(|| format!("stored manifest {} has no file", held.key()))?;
     std::fs::read(&path).with_context(|| format!("read stored manifest {}", path.display()))
+}
+
+/// How a `url:` manifest is stored: an `identity` file keyed by its
+/// `.hephconfig` checksum.
+pub(super) fn url_manifest_variant(url: &str, checksum: &str) -> anyhow::Result<Variant> {
+    let checksum = Checksum::parse(checksum)
+        .with_context(|| format!("plugins entry {}: checksum", hfetch::redact_url(url)))?;
+    Ok(Variant {
+        encoding: Encoding::Identity,
+        executable: false,
+        checksum,
+    })
+}
+
+/// How a manifest variant is stored: `None` for a `local` one (used in
+/// place) and for one whose encoding this heph does not know.
+pub(super) fn stored_variant(v: &super::manifest::Variant) -> Option<Variant> {
+    let VariantSource::Url {
+        checksum,
+        executable,
+        ..
+    } = &v.source
+    else {
+        return None;
+    };
+    Some(Variant {
+        encoding: v.known_encoding()?,
+        executable: *executable,
+        checksum: Checksum::from_digest(*checksum.digest()),
+    })
 }
 
 /// The engine's [`StartupFetch`]: every start-up asset into the store (or,
