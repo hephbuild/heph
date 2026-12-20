@@ -562,3 +562,45 @@ fn heph_plugin_file_address() {
         Some("//@heph/plugin/node:file@path=\"a b.sh\"")
     );
 }
+
+/// `heph validate`'s forced evaluation (D7): a plugin that evaluates gives
+/// no error, each broken one gives one as its first call would raise it, a
+/// plugin already evaluated is not evaluated again, and a cancellation stops
+/// the walk at the plugin it reached.
+#[test]
+fn evaluate_plugins_reports_each_broken_plugin() {
+    let schemas = hplugin::driver::DriverSchemas::default();
+    let ok = plugin_named("ok", &[(ENTRY, APP)]);
+    let broken = plugin_named("bad", &[(ENTRY, "def app():\n    pass\nX = 1 // 0\n")]);
+
+    let reg = registry_of(&[&ok]);
+    assert!(evaluate_plugins(&reg, &schemas, never()).is_empty());
+    assert_eq!(ok.evaluations(), 1);
+    assert!(evaluate_plugins(&reg, &schemas, never()).is_empty());
+    assert_eq!(ok.evaluations(), 1, "an evaluated plugin is kept");
+
+    let reg = registry_of(&[&ok, &broken]);
+    let errors: Vec<String> = evaluate_plugins(&reg, &schemas, never())
+        .iter()
+        .map(|e| format!("{e:#}"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0]
+            .starts_with("plugin \"bad\" 0.3.1 failed to evaluate at @bad/src/functions.star:3: "),
+        "{errors:?}"
+    );
+
+    let other = plugin_named("other", &[(ENTRY, "def app():\n    pass\nY = 1 // 0\n")]);
+    let reg = registry_of(&[&broken, &other]);
+    let cancelled: CancelCheck = Arc::new(|| true);
+    let before = (broken.evaluations(), other.evaluations());
+    let errors = evaluate_plugins(&reg, &schemas, cancelled);
+    assert_eq!(errors.len(), 1, "stops at the first cancelled plugin");
+    assert!(hplugin::error::is_cancelled(&errors[0]), "{:#}", errors[0]);
+    assert_eq!(
+        before.0 + before.1 + 1,
+        broken.evaluations() + other.evaluations(),
+        "only the plugin it reached started"
+    );
+}
