@@ -17,7 +17,7 @@
 //! default) is generic over [`AxisValue`], so it is tested over plain strings
 //! without an evaluator; [`matrix`] is the Starlark half.
 
-use crate::pluginbuildfile::run_file::{Extra, render_span};
+use crate::pluginbuildfile::run_file::{PackageEval, render_span};
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::eval::Evaluator;
@@ -468,8 +468,8 @@ where
     }
 }
 
-/// Resets [`Extra::cell`] when a cell's call ends, error or not.
-struct CellGuard<'a>(&'a Extra<'a>);
+/// Resets [`PackageEval::cell`] when a cell's call ends, error or not.
+struct CellGuard<'a>(&'a PackageEval<'a>);
 
 impl Drop for CellGuard<'_> {
     fn drop(&mut self) {
@@ -551,7 +551,7 @@ pub(crate) struct Args<'v> {
 /// `heph.core.matrix()`.
 pub(crate) fn matrix<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
-    extra: &Extra,
+    extra: &PackageEval,
     args: Args<'v>,
 ) -> starlark::Result<Value<'v>> {
     let site = call_site(eval, extra.root);

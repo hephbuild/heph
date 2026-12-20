@@ -4,13 +4,13 @@ use std::collections::HashMap;
 /// A plugin tree in memory: plugin path → text. Paths under an asset named in
 /// `lazy` answer as not fetched at start-up.
 #[derive(Default)]
-struct MemFiles {
+pub(super) struct MemFiles {
     files: HashMap<String, String>,
     lazy: Vec<String>,
 }
 
 impl MemFiles {
-    fn new(files: &[(&str, &str)]) -> Self {
+    pub(super) fn new(files: &[(&str, &str)]) -> Self {
         Self {
             files: files
                 .iter()
