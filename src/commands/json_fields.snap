@@ -350,9 +350,13 @@ inspect file	skipped[].reason	"rows_truncated"	free	default
 inspect file	skipped[].reason	"value_unaddressable"	free	default
 inspect file	skipped[].reason	string	free	default
 inspect file	with_entries	number	free	default
+inspect functions	host	string?	free	default
+inspect functions	local	bool	free	default
 inspect functions	name	string	free	default
 inspect functions	plugin	string	free	default
 inspect functions	signature	string	free	default
+inspect functions	source	string?	free	default
+inspect functions	version	string?	free	default
 inspect hashin	addr	string	free	default
 inspect hashin	hashin	string	free	default
 inspect hashin	inputs	[object]?	free	default
