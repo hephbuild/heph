@@ -282,6 +282,23 @@ fn resolve_component_name(plugin: &str, local: &str, kind: &str) -> anyhow::Resu
     Ok(component_name(plugin, local))
 }
 
+/// Names no plugin may take that are not `heph.<name>` namespaces of a BUILD
+/// file, so they stay out of [`RESERVED_PLUGIN_NAMES`] (which the LSP offers
+/// as completions and the function-ref check skips), each with its reason:
+/// `plugin` is a plugin module's own handle, `heph.plugin`; `heph` keeps a
+/// packed plugin's files apart from heph's own `heph-<name>-plugin…`
+/// release files.
+const RESERVED_OTHER_PLUGIN_NAMES: &[(&str, &str)] = &[
+    (
+        "plugin",
+        "it is `heph.plugin`, a plugin module's handle on its own plugin",
+    ),
+    (
+        "heph",
+        "a packed plugin's files would collide with heph's own `heph-<name>-plugin` release files",
+    ),
+];
+
 /// Checks a plugin name against the naming rule and the reserved set.
 pub fn validate_plugin_name(name: &str) -> anyhow::Result<()> {
     if RESERVED_PLUGIN_NAMES.contains(&name) {
@@ -289,6 +306,9 @@ pub fn validate_plugin_name(name: &str) -> anyhow::Result<()> {
             "plugin name {name:?} is reserved (it is the built-in `heph.{name}` namespace); \
              choose another name"
         );
+    }
+    if let Some((_, why)) = RESERVED_OTHER_PLUGIN_NAMES.iter().find(|(n, _)| *n == name) {
+        anyhow::bail!("plugin name {name:?} is reserved ({why}); choose another name");
     }
     if !is_valid_name_segment(name) {
         anyhow::bail!(
