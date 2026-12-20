@@ -808,18 +808,19 @@ jobs:
           EXPECTED_VERSION: "${{needs.gen.outputs.version}}"
 
       # A zstd copy of every published asset, `<asset>.zst`, published beside
-      # the plain one rather than in place of it: self-upgrade and the plugin
-      # loader fetch the `.zst` and decode it in-process (falling back to the
-      # plain asset on a 404, for releases from before this step), and
-      # install.sh uses it only where a `zstd` binary is on PATH. The plain
-      # asset stays for every client that has no decoder.
+      # the plain one rather than in place of it: self-upgrade fetches the
+      # `.zst` and decodes it in-process (falling back to the plain asset on a
+      # 404, for releases from before this step), a plugin manifest names only
+      # the `.zst` (`encoding: zstd`), and install.sh uses it only where a
+      # `zstd` binary is on PATH. The plain asset stays for every client that
+      # has no decoder.
       #
-      # Runs on every build, publishing or not: the `manifests` job records each
-      # plugin's `.zst` (URL and checksum) from the workflow artifacts, and a
-      # missing one would silently ship a manifest without it.
+      # Runs on every build, publishing or not: the `manifests` job names each
+      # plugin's `.zst` (url and checksum) from the workflow artifacts, and
+      # fails on a manifest without one.
       #
       # Compressed after stamping, stripping and signing, so the decoded bytes
-      # are exactly the plain asset's: a plugin's manifest checksum checks both.
+      # are exactly the plain asset's.
       # Level 19 took a 78 MB heph to 20 MB in 18s on 10 cores; the debug
       # flavour (~480 MB, rarely fetched) gets 15, about 5x faster for ~6% more.
       # `--long=27` is the largest window the decoders accept by default.
@@ -878,8 +879,8 @@ jobs:
               name: ${{steps.build.outputs.bench_bin_name}}
               path: ${{steps.build.outputs.bench_bin_name}}
 
-          # Each plugin with its `.zst`: `manifests` lists the compressed copy
-          # in the plugin's manifest only if it finds the file.
+          # Each plugin with its `.zst`: `manifests` names the compressed copy
+          # in the plugin's manifest, and probes the plain one.
           - name: Upload go plugin artifact
             uses: actions/upload-artifact@v7
             with:
@@ -1075,35 +1076,55 @@ jobs:
           name: heph-govet
           path: dist
 
-      - name: List artifacts
-        run: ls -lahR dist
+      # This runner's heph (linux/amd64), outside dist/ so it is never taken
+      # for a release asset here. The manifests read each plugin's ABI and
+      # component kinds from the built library through it.
+      - name: Download heph (linux/amd64)
+        uses: actions/download-artifact@v8
+        with:
+          name: heph_linux_amd64
+          path: probe
 
-      # One distribution manifest per plugin in $CDYLIB_PLUGINS, built from its
-      # per-os/arch cdylibs in dist/ — one entry per artifact, its `url` the
-      # release-asset URL it's published alongside (so `plugins: - { identifier:
-      # { url: .../heph-go-plugin.json } }` resolves the right dylib for the
-      # host). Each entry carries the artifact's `sha256:` checksum; a
-      # `<manifest>.sha256` sidecar (published too) holds the manifest's own
-      # checksum for consumers to pin as `plugins[].checksum`. JSON via
-      # tools/pluginmanifest.
+      - name: List artifacts
+        run: ls -lahR dist probe
+
+      # One `manifest: 1` per plugin in $CDYLIB_PLUGINS, via
+      # tools/pluginmanifest: a `core.native`
+      # host whose `requires` is the ABI the library exports, `entries` from the
+      # kinds its `create` returns (`heph tool probe-native` on this runner's
+      # library), and one `lib` variant per platform. Each variant's url is
+      # relative: the libraries are published beside the manifest, in the same
+      # release. A `<manifest>.sha256` sidecar (published too) holds the
+      # manifest's own checksum, which a `.hephconfig` `url:` entry must pin as
+      # `checksum:`.
+      #
+      # The go plugin's `create` refuses to run without `gotool`; the probe
+      # passes "host", which changes nothing it reports.
       - name: Generate plugin manifests
         run: |
+          set -euo pipefail
           VERSION="${{needs.gen.outputs.version}}"
-          BASE="https://github.com/hephbuild/heph-artifacts-v1/releases/download/$VERSION"
+          HEPH="$GITHUB_WORKSPACE/probe/heph_linux_amd64"
+          chmod +x "$HEPH"
           for p in $CDYLIB_PLUGINS; do
-            ( cd tools/pluginmanifest && go run . -name "$p" -version "$VERSION" \
-                -prefix "heph-$p-plugin" -from-dir "$GITHUB_WORKSPACE/dist" -url-base "$BASE" \
-                -out "$GITHUB_WORKSPACE/dist/heph-$p-plugin.json" )
+            opts=()
+            if [ "$p" = go ]; then opts=(-options '{"gotool":"host"}'); fi
+            ( cd tools/pluginmanifest && go run . -heph "$HEPH" -name "$p" -version "$VERSION" \
+                -prefix "heph-$p-plugin" -from-dir "$GITHUB_WORKSPACE/dist" \
+                -out "$GITHUB_WORKSPACE/dist/heph-$p-plugin.json" "${opts[@]}" )
             cat "dist/heph-$p-plugin.json"
             echo "manifest checksum: $(cat "dist/heph-$p-plugin.json.sha256")"
           done
-          # Every artifact lists its zstd copy. pluginmanifest records one only
-          # when it finds the `.zst` beside the artifact, so a build leg that
-          # stopped producing them would otherwise ship plain-only manifests
-          # without a word.
+          # Every library is published as its zstd copy, for every platform.
+          # pluginmanifest names the `.zst` only when it finds one beside the
+          # library, so a build leg that stopped producing them would otherwise
+          # ship plain variants without a word; a missing platform would ship a
+          # plugin that platform cannot load.
           for m in dist/heph-*-plugin.json; do
-            jq -e 'all(.artifacts[]; .compressed[0].encoding == "zstd")' "$m" >/dev/null \
-              || { echo "::error title=Plugin manifests::$m has an artifact without a zstd copy"; exit 1; }
+            jq -e '.manifest == 1
+                   and ([.assets.lib[] | "\(.os)/\(.arch)"] | sort) == ["darwin/arm64", "linux/amd64", "linux/arm64"]
+                   and all(.assets.lib[]; .encoding == "zstd")' "$m" >/dev/null \
+              || { echo "::error title=Plugin manifests::$m lacks a platform or a zstd variant"; exit 1; }
           done
 
       # The manifests, their `.sha256` sidecars and `heph-govet`, then mark the
