@@ -764,3 +764,166 @@ fn asset_count_and_concurrency() {
     assert_eq!(srv.total(), 12);
     assert!(srv.peak() <= 8, "peak {}", srv.peak());
 }
+
+/// The download path a stored asset takes (`assets::ProgressSource` into the
+/// store), on a local server: progress, retries and failures.
+mod downloads {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use hfetch::progress::DownloadUi;
+    use hplugin_store::{Checksum, Encoding, HeldAsset, Store, Variant};
+
+    use super::super::assets::ProgressSource;
+    use super::server::{Resp, Server, serve};
+    use super::sum;
+
+    const LIB: &[u8] = b"library bytes";
+
+    /// No waits between retries: three retries, four attempts.
+    const NO_WAIT: &[Duration] = &[Duration::ZERO; 3];
+
+    fn variant() -> Variant {
+        Variant {
+            encoding: Encoding::Identity,
+            executable: false,
+            checksum: Checksum::parse(&sum(LIB)).expect("checksum"),
+        }
+    }
+
+    fn fetch(store: &Store, srv: &Server, ui: &DownloadUi) -> anyhow::Result<HeldAsset> {
+        let url = srv.url("/lib");
+        let source = ProgressSource {
+            url: &url,
+            label: "plugin demo lib".to_owned(),
+            downloads: ui,
+            backoff: NO_WAIT,
+        };
+        store.ensure(&variant(), &source, &|| false)
+    }
+
+    fn quiet(store: &Store, srv: &Server) -> anyhow::Result<HeldAsset> {
+        fetch(store, srv, &DownloadUi::new(None))
+    }
+
+    /// Whether the store holds the asset: `force` removes only what exists.
+    fn stored(store: &Store) -> bool {
+        !store
+            .force([variant().key()])
+            .expect("force")
+            .removed
+            .is_empty()
+    }
+
+    fn busy() -> Resp {
+        Resp::Status("503 Service Unavailable")
+    }
+
+    /// A terminal stand-in: everything drawn, readable afterwards.
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Screen {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Screen {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+                .into_owned()
+        }
+    }
+
+    /// A download is on the line while it runs, a retry says why and when,
+    /// and the line is gone once loading ends.
+    #[test]
+    fn a_download_shows_on_the_line_and_is_wiped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path());
+        let srv = serve(vec![("/lib", vec![busy(), Resp::Body(LIB.to_vec())])]);
+        let screen = Screen::default();
+        let ui = DownloadUi::new(Some(Box::new(screen.clone())));
+        drop(fetch(&store, &srv, &ui).expect("loads after retrying"));
+        drop(ui);
+
+        let text = screen.text();
+        assert!(text.contains("downloading plugin demo"), "{text:?}");
+        assert!(text.contains("HTTP 503, retrying in 0s"), "{text:?}");
+        assert!(
+            text.ends_with("\r\x1b[K"),
+            "the line must be wiped: {text:?}"
+        );
+    }
+
+    /// A 404 is the server's answer: no retry, and the error names the url
+    /// and the status.
+    #[test]
+    fn a_404_fails_at_once_naming_url_and_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path());
+        let srv = serve(vec![(
+            "/lib",
+            vec![Resp::Status("404 Not Found"), Resp::Body(LIB.to_vec())],
+        )]);
+        let err = quiet(&store, &srv).expect_err("404 fails");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&srv.url("/lib")), "{msg}");
+        assert!(msg.contains("404"), "{msg}");
+        assert_eq!(srv.hits("/lib"), 1, "a 404 is not retried");
+        assert!(!stored(&store), "nothing is stored");
+    }
+
+    #[test]
+    fn two_503s_then_a_200_loads_after_retrying() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path());
+        let srv = serve(vec![(
+            "/lib",
+            vec![busy(), busy(), Resp::Body(LIB.to_vec())],
+        )]);
+        let held = quiet(&store, &srv).expect("loads after retrying");
+        let file = held.file(hplugin_store::FILE_TOKEN).expect("one file");
+        assert_eq!(std::fs::read(held.path_of(file)).expect("read"), LIB);
+        assert_eq!(srv.hits("/lib"), 3);
+    }
+
+    /// Retries are bounded: a host that keeps answering 503 fails after the
+    /// last one, with the status and the attempt count.
+    #[test]
+    fn a_persistent_503_gives_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path());
+        let srv = serve(vec![("/lib", vec![busy(), busy(), busy(), busy(), busy()])]);
+        let err = quiet(&store, &srv).expect_err("gives up");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("503"), "{msg}");
+        assert!(msg.contains("gave up after 4 attempts"), "{msg}");
+        assert_eq!(srv.hits("/lib"), 4);
+    }
+
+    /// An asset already in the store is not downloaded, and nothing is drawn.
+    #[test]
+    fn a_stored_asset_draws_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path());
+        let srv = serve(vec![("/lib", vec![Resp::Body(LIB.to_vec())])]);
+        drop(quiet(&store, &srv).expect("loads"));
+
+        let screen = Screen::default();
+        let ui = DownloadUi::new(Some(Box::new(screen.clone())));
+        drop(fetch(&store, &srv, &ui).expect("stored"));
+        drop(ui);
+        assert_eq!(srv.hits("/lib"), 1);
+        assert_eq!(screen.text(), "");
+    }
+}
