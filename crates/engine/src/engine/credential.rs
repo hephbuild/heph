@@ -75,7 +75,8 @@ pub use crate::engine::credential_store::{CredentialStore, Material};
 #[path = "credential_sign_in.rs"]
 mod sign_in;
 pub use sign_in::{
-    CredentialSignInStatus, SignInGenerations, SignedInAndStillFails, SourceLogin, SourceSignIn,
+    CredentialSignInStatus, SignInGenerations, SignInRecheckRaced, SignedInAndStillFails,
+    SourceLogin, SourceSignIn,
 };
 
 #[path = "credential_lapse.rs"]

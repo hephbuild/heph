@@ -72,6 +72,14 @@ pub struct Control {
     pub not_refreshable: std::sync::atomic::AtomicBool,
     /// `status` fails, as a state whose files cannot be read does.
     pub status_fails: std::sync::atomic::AtomicBool,
+    /// Told each time a probe of [`probe_hold`](Self::probe_hold)'s account
+    /// is about to wait on it.
+    pub probe_entered: tokio::sync::Notify,
+    /// When set to `(account, permits)`, a probe of that account waits for
+    /// a permit first and uses it up: one permit lets one probe through. A
+    /// sign-in's re-check probes once per round, so a test pauses each
+    /// round here.
+    pub probe_hold: parking_lot::Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
 }
 
 impl Control {
@@ -181,8 +189,15 @@ impl CredentialSource for FakeAccount {
     async fn probe(
         &self,
         ctx: &dyn SourceContext,
-        _config: &serde_json::Value,
+        config: &serde_json::Value,
     ) -> anyhow::Result<ProbeOutcome> {
+        let hold = self.control.probe_hold.lock().clone();
+        if let Some((account, hold)) = hold
+            && text(config, "account")? == account
+        {
+            self.control.probe_entered.notify_one();
+            hold.acquire().await?.forget();
+        }
         Ok(match ctx.state_read("home/token").await? {
             Some(_) => ProbeOutcome::Applies,
             None => ProbeOutcome::Skip {

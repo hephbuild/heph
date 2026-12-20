@@ -9,7 +9,8 @@
 
 use crate::common::{Extras, Workspace};
 use heph::engine::credential::{
-    AcquireFailed, Acquired, AuthRequiredError, Chain, SourceLogin, parse_for_fetch,
+    AcquireFailed, Acquired, AuthRequiredError, Chain, SignInRecheckRaced, SourceLogin,
+    parse_for_fetch,
 };
 use heph::engine::credential_state::{Hold, write_pause};
 use heph::engine::sign_in_fixture::{Control, ScriptedTerminal};
@@ -1436,6 +1437,132 @@ async fn concurrent_logins_two_accounts_one_start_url() -> anyhow::Result<()> {
         (field(&a, "role"), field(&b, "role")),
         ("dev".into(), "ops".into())
     );
+    Ok(())
+}
+
+/// Accounts `111` (`//auth:a`) and `222` (`//auth:b`) on one session, both
+/// signed in with role `dev`, and nothing held in this process: `a`'s next
+/// plain login re-checks its source (its probe, then its acquire).
+async fn two_signed_in_accounts(control: &Arc<Control>) -> anyhow::Result<Workspace> {
+    let ws = workspace(
+        control,
+        &[
+            ("a", account("111", &["dev", "ops"], "")),
+            ("b", account("222", &["dev", "ops"], "")),
+        ],
+    );
+    signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
+    signed_in(login(&ws, "b", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
+    next_invocation(&ws);
+    Ok(ws)
+}
+
+/// `//auth:a`'s plain login, its re-check paused at each round's probe: in
+/// each of the first `bumps` rounds `//auth:b` signs in with `bump`, to the
+/// end, before the round goes on. Returns the login's outcome and how many
+/// rounds it ran. Bounded: a deadlock fails the test.
+async fn a_login_bumped_during_recheck(
+    ws: &Workspace,
+    control: &Control,
+    bump: LoginRequest,
+    bumps: usize,
+) -> anyhow::Result<(anyhow::Result<SourceLogin>, usize)> {
+    let permits = Arc::new(tokio::sync::Semaphore::new(0));
+    *control.probe_hold.lock() = Some(("111".to_owned(), Arc::clone(&permits)));
+    let terminal = ScriptedTerminal::none();
+    let run = async {
+        let a = login(ws, "a", PLAIN, &terminal);
+        tokio::pin!(a);
+        let mut rounds = 0usize;
+        loop {
+            tokio::select! {
+                outcome = &mut a => return anyhow::Ok((outcome, rounds)),
+                () = control.probe_entered.notified() => {
+                    rounds += 1;
+                    if rounds <= bumps {
+                        // `a` holds no lock while it re-checks: `b` signs
+                        // in to the same session meanwhile.
+                        signed_in(login(ws, "b", bump, &ScriptedTerminal::tty(&["dev"])).await?);
+                    }
+                    permits.add_permits(1);
+                }
+            }
+        }
+    };
+    let out = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .map_err(|_e| anyhow::anyhow!("the login or a re-check round hung"))?;
+    *control.probe_hold.lock() = None;
+    out
+}
+
+/// The generation file of `dir`: the session's generation, then scope
+/// `111`'s and scope `222`'s.
+fn generations(dir: &Path) -> anyhow::Result<[Option<String>; 3]> {
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("generation"))?)?;
+    let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_owned);
+    let scope = |s: &str| text(file.get("scopes").and_then(|scopes| scopes.get(s)));
+    Ok([text(file.get("generation")), scope("111"), scope("222")])
+}
+
+/// D-S3: the re-check runs with the state's lock dropped, so another login
+/// that moves the session meanwhile makes its answer stale: the re-check
+/// runs again, and the second answer (the source applies) is the login's.
+#[tokio::test]
+async fn a_session_moved_during_the_recheck_runs_it_again() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = two_signed_in_accounts(&control).await?;
+    let dir = state_dir(&ws, "a").await;
+    let [session, ..] = generations(&dir)?;
+    let (outcome, rounds) = a_login_bumped_during_recheck(&ws, &control, FORCE, 1).await?;
+    assert!(
+        matches!(outcome?, SourceLogin::Applies),
+        "the second re-check applies"
+    );
+    let [session_after, ..] = generations(&dir)?;
+    assert_ne!(session_after, session, "b moved the session");
+    assert_eq!(rounds, 2, "re-checked once more after the session moved");
+    Ok(())
+}
+
+/// D-S3: a re-check overtaken by another sign-in in each of its rounds
+/// ends, after three, in the typed `SignInRecheckRaced` instead of looping.
+#[tokio::test]
+async fn a_recheck_raced_three_times_fails_typed() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = two_signed_in_accounts(&control).await?;
+    let (outcome, rounds) = a_login_bumped_during_recheck(&ws, &control, FORCE, 3).await?;
+    let Err(e) = outcome else {
+        anyhow::bail!("the login ended without the race error after {rounds} rounds");
+    };
+    let raced = hcore::hmemoizer::find::<SignInRecheckRaced>(&e)
+        .ok_or_else(|| anyhow::anyhow!("not a race error: {e:#}"))?;
+    assert_eq!((raced.addr.clone(), raced.rounds), (addr("a"), 3));
+    assert_eq!(rounds, 3, "three rounds, no fourth");
+    Ok(())
+}
+
+/// D-S3, I3: only this source's generation counts. Another account's login
+/// that moves its own scope alone (a rechoose) leaves `a`'s answer current:
+/// no second round.
+#[tokio::test]
+async fn another_accounts_scope_moved_during_the_recheck_is_not_a_race() -> anyhow::Result<()> {
+    let control = Arc::new(Control::default());
+    let ws = two_signed_in_accounts(&control).await?;
+    let dir = state_dir(&ws, "a").await;
+    let [session, a_scope, b_scope] = generations(&dir)?;
+    let rechoose = LoginRequest {
+        reauth: false,
+        rechoose: true,
+    };
+    let (outcome, rounds) = a_login_bumped_during_recheck(&ws, &control, rechoose, 1).await?;
+    assert!(matches!(outcome?, SourceLogin::Applies));
+    let [session_after, a_after, b_after] = generations(&dir)?;
+    assert!(session.is_some() && b_scope.is_some());
+    assert_eq!(session_after, session, "the session did not move");
+    assert_eq!(a_after, a_scope, "a's scope did not move");
+    assert_ne!(b_after, b_scope, "b's scope moved");
+    assert_eq!(rounds, 1, "b's scope is not a's: one round");
     Ok(())
 }
 
