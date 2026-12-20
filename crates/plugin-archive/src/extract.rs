@@ -477,6 +477,9 @@ impl ManagedDriver for Driver {
                 .to_unpack()
                 .with_context(|| format!("{addr}: `executable`"))?,
             limits: def.limits,
+            // A plugin asset's rules, not `archive.extract`'s.
+            portable_names: false,
+            no_links: false,
         };
 
         // Reading the list, sniffing, decompressing and writing are blocking
