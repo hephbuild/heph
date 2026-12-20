@@ -120,7 +120,8 @@ pub struct Pty {
     cursor: usize,
     /// The number the next prompt of a [`Pty::shell`] will carry.
     prompt: u32,
-    _home: tempfile::TempDir,
+    /// The child's `HOME`, made writable again on drop.
+    home: tempfile::TempDir,
 }
 
 impl Pty {
@@ -254,7 +255,7 @@ impl Pty {
             closing,
             cursor: 0,
             prompt: 0,
-            _home: home,
+            home,
         }
     }
 
@@ -632,7 +633,13 @@ impl Drop for Pty {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             drop(self.child.kill());
+            // Reap it: a heph still unpacking into the store could recreate a
+            // read-only tree after the chmod below.
+            drop(self.child.wait());
         }
         self.closing.store(true, Ordering::SeqCst);
+        // This HOME is the PTY's own, not a `Workspace`'s: its plugin store
+        // is read-only too (see `Workspace`'s Drop).
+        super::make_writable(self.home.path());
     }
 }
