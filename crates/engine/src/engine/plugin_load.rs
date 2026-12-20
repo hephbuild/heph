@@ -31,6 +31,7 @@ use super::plugin_manifest::{ManifestBase, ManifestOrigin, Platform, redact_url}
 
 mod assets;
 pub mod manifest;
+pub mod pack;
 #[cfg(test)]
 mod tests;
 

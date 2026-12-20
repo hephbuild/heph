@@ -29,6 +29,7 @@ pub mod plugin_host;
 mod plugin_load;
 pub use hplugin_store::Removal as PluginStoreRemoval;
 pub use plugin_load::manifest as plugin_manifest;
+pub use plugin_load::pack as plugin_pack;
 pub use plugin_load::{PluginLoad, remove_legacy_plugin_cache};
 pub mod approval;
 pub mod diag;
