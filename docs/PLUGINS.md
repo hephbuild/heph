@@ -658,11 +658,30 @@ Current limits:
 | `heph tool plugin list` | Every registered plugin: where it came from, its version, each component under the name a BUILD file uses and the host that runs it, each host with its `requires` and the kinds it runs, and each asset as start-up or lazy, fetched or not. A `local` plugin shows `local (live)`. Never fetches. |
 | `heph tool plugin pack <dir>` | Publishes a development manifest (see below). |
 | `heph tool plugin add <manifest-url>` | Fetches the manifest, never an asset; checks it against this heph (each host and its `requires`, the entries, a variant of every start-up asset for this platform); prints its name, version and each host with what it provides; says that installing a plugin trusts its author with code execution; and writes the `url:` entry with the manifest's checksum into `.hephconfig`. A manifest it refuses writes nothing. |
-| `heph tool plugin check <dir\|manifest>` | Everything `pack` checks, and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
+| `heph tool plugin check <dir\|manifest\|url>` | Everything `pack` checks, and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
 | `heph tool resolve-plugins` | Loads every configured plugin, fetching its start-up assets; `--force` re-fetches them. |
 | `heph tool gc` | Among the rest, removes unused store entries (see [The plugin store](#the-plugin-store)). |
 
-<!-- TODO(l7): confirm flags of `add` and `check` (and whether `add`/`check` take `--json`) against the final code. -->
+`add` takes the manifest's url and no flags of its own. It prints
+`plugin <name> <version>`, one `host <name> provides <kinds>` line per host,
+the trust statement, then `added to <config file>: url <url>, checksum
+sha256:…`. It appends the entry at the end of the `plugins:` list, keeping
+the rest of the file as written, and writes only if the file parses back with
+exactly that entry added; otherwise it prints the entry to paste. A plugin of
+that name already loaded is refused: remove its entry first to pin another
+version. It has no `--json`: `heph tool plugin list --json` shows the plugin
+once added.
+
+`check` takes a plugin directory, its manifest, or a published manifest's
+url (fetched, at most 1 MiB). A manifest that does not parse, or that `pack`
+would refuse, is an error. Otherwise it loads the plugin into an empty
+workspace and evaluates every module; text output lists each asset as
+`asset <name> start-up|lazy <platforms>` and ends with `loads, and every
+module evaluates`. `--json` prints one record `{name, version, manifest,
+checksum, assets: [{name, startup, platforms}], warnings, error}`:
+`checksum` is set for a url only, a platform is `linux/amd64` or `all`, and
+`error` (`{at, module, message}`, `null` on success) is also the command's
+failure, so it exits non-zero after printing it.
 
 `heph tool plugins` is removed, with no alias: use `heph tool plugin list`.
 Its `--json` keeps the old keys with their meaning (`name`, `source`,
@@ -672,10 +691,12 @@ host's format, so read it by `name`), `manifest`, `assets`
 (`{name, startup, fetched, url, platform}`) and `local`. See
 [JSON_OUTPUT.md](JSON_OUTPUT.md).
 
-<!-- TODO(l7): confirm the `heph inspect functions --json` keys (`plugin`, `version`, `host`, `source`, `local`) once the CLI lands. -->
 `heph inspect functions --json` shows, for each function, its `plugin`,
-`version`, the `host` that runs its entry, its `source`
-(`@node/src/functions.star:12`) and `local`.
+`name` and `signature`, the plugin's `version`, the `host` that runs its
+`functions` entry, its `source` (`@node/src/functions.star:12`, for a
+Starlark function) and `local`. A builtin's function has `version`, `host`
+and `source` `null`. Rows are sorted by plugin, then name, and hold no path
+on disk.
 
 ### `pack`
 
@@ -714,7 +735,16 @@ with the manifest".
   or the published manifest is edited to point at its upstream url (and its
   checksum, and the manifest's `.sha256`, updated).
 
-<!-- TODO(l7): confirm `pack`'s flags: `--out <dir>` (default `<manifest dir>/dist`), `--encoding tar+zstd|tar`, `--base-url <url>`, and `--json`. -->
+Flags:
+
+| Flag | Does |
+| --- | --- |
+| `--out <dir>` | Where the files go; default `dist/` beside the manifest |
+| `--encoding tar+zstd\|tar` | How a directory asset is written (default `tar+zstd`); a file is always `zstd` |
+| `--base-url <url>` | Write absolute urls `<url>/<file>` instead of relative ones |
+| `--json` | One record `{name, version, manifest, checksum, files, warnings}`: `manifest` is the published manifest's path under `--out`, `checksum` its `sha256:<hex>`, and each of `files` is `{path, kind, asset, platform, encoding, checksum}` with `kind` `asset`, `manifest` or `checksum` |
+
+Warnings (a plain `http` url) go to stderr.
 
 ### Native plugin releases
 
