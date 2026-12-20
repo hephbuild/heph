@@ -408,10 +408,14 @@ federated principal directly, but Cloud Run, kubectl from inside GKE and HCP
 Terraform need a service account.
 
 The sources present differently. That is allowed (the CI half writes an
-`external_account` document, the laptop half an access token), but a
-consumer must read the credential the way both present it: gcloud reads
-either, Terraform's google provider reads either, and a Google client library
-reads only the CI half (see [Client libraries](#client-libraries-application-default-credentials)).
+`external_account` document, the laptop half an access token), and a
+consumer must read the credential the way both present it. gcloud,
+Terraform's google provider and a Google client library read both halves:
+`heph.gcp.token_env()` defaults to `adc = True`, so the laptop half is
+Application Default Credentials too, a `GOOGLE_APPLICATION_CREDENTIALS`
+document refreshed from a token endpoint heph serves for the run (see
+[`heph.gcp.token_env`](#hephgcptoken_env) and
+[Client libraries](#client-libraries-application-default-credentials)).
 
 Signing in on a laptop:
 
