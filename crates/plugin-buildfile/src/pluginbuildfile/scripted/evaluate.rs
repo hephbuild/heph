@@ -24,9 +24,11 @@ pub(crate) enum EvalFailure {
     /// fault, and not reported as a failure of it.
     Cancelled,
     /// The plugin's code failed: `at` is the failing statement's
-    /// `@<plugin>/<path>:<line>`, when the error has a span.
+    /// `@<plugin>/<path>:<line>`, when the error has a span; `file` is the
+    /// module it failed in (`@<plugin>/<path>`), the entry's without a span.
     Failed {
         at: Option<String>,
+        file: String,
         error: starlark::Error,
     },
 }
@@ -58,7 +60,7 @@ impl std::fmt::Display for PluginEvalFailed {
             EvalFailure::Cancelled => {
                 write!(f, "evaluating plugin \"{plugin}\" {version}: cancelled")
             }
-            EvalFailure::Failed { at, error } => {
+            EvalFailure::Failed { at, error, .. } => {
                 write!(f, "plugin \"{plugin}\" {version} failed to evaluate")?;
                 if let Some(at) = at {
                     write!(f, " at {at}")?;
@@ -74,6 +76,38 @@ impl std::fmt::Display for PluginEvalFailed {
 }
 
 impl std::error::Error for PluginEvalFailed {}
+
+impl PluginEvalFailed {
+    /// The error a BUILD file's call reports.
+    ///
+    /// A cancellation is a [`CancelledError`](hplugin::error::CancelledError),
+    /// so the engine reads it as one. A failure is the plugin module's: it
+    /// carries the spec's message as its [`Diagnostic`] and names the module
+    /// as the file that did not evaluate ([`FileEvalFailed`]), so the calling
+    /// BUILD file is not blamed, and the engine's culprit registry records
+    /// one failure for it however many packages call the plugin in a run
+    /// (the "one deduplicated diagnostic per run").
+    ///
+    /// [`Diagnostic`]: hplugin::diagnostic::Diagnostic
+    /// [`FileEvalFailed`]: hplugin::error::FileEvalFailed
+    pub(crate) fn into_error(self) -> anyhow::Error {
+        use hplugin::diagnostic::{Diagnostic, Stage};
+        match &self.failure {
+            EvalFailure::Cancelled => {
+                anyhow::Error::new(hplugin::error::CancelledError).context(self.to_string())
+            }
+            EvalFailure::Failed { file, .. } => {
+                let file: Arc<str> = Arc::from(file.as_str());
+                let d = Diagnostic::new(Stage::Eval, self.to_string()).bounded();
+                hcore::hmemoizer::nest(
+                    anyhow::Error::new(self)
+                        .context(d)
+                        .context(hplugin::error::FileEvalFailed { file }),
+                )
+            }
+        }
+    }
+}
 
 impl ScriptedPlugin {
     /// The entry's frozen module: evaluated on the first call, under
@@ -122,10 +156,14 @@ impl ScriptedPlugin {
             if error.is_cancelled() {
                 return EvalFailure::Cancelled;
             }
-            let at = error
-                .span()
+            let span = error.span();
+            let at = span
                 .map(|span| format!("{}:{}", span.filename(), span.resolve_span().begin.line + 1));
-            EvalFailure::Failed { at, error }
+            let file = span.map_or_else(
+                || super::module_name(&self.name, &self.entry),
+                |span| span.filename().to_owned(),
+            );
+            EvalFailure::Failed { at, file, error }
         })
     }
 }
