@@ -1523,8 +1523,7 @@ mod tests {
     /// guards `auth` only: a vendor's convenience functions live in its own
     /// plugin (`heph.<plugin>.*`), as pure expansions to these generic
     /// sources. So `heph.auth` is exactly the generic kinds and formats, and
-    /// a new function is a reviewed change to this list. `azure_workload`
-    /// moves to its plugin in cred/5.
+    /// a new function is a reviewed change to this list.
     #[test]
     fn there_is_no_source_preset_for_any_product() {
         let mut names: Vec<String> = definitions(FunctionSlot::new())
@@ -1535,7 +1534,6 @@ mod tests {
         assert_eq!(
             names,
             [
-                "azure_workload",
                 "env",
                 "exec",
                 "file",
