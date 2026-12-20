@@ -131,6 +131,7 @@ mod scratch;
 mod source_location;
 #[cfg(target_os = "macos")]
 mod spawn_without_fork;
+mod starlark_plugins;
 mod suggestions;
 mod tool_env;
 mod validate;
