@@ -574,14 +574,25 @@ mod tests {
         heph::commands::bootstrap::register_builtin_factories(&mut e, dir.path())
             .expect("register");
 
-        let mut builtins = 0;
-        for spec in &file.plugins {
-            if let PluginIdentifier::Builtin(name) = &spec.identifier {
-                e.apply_builtin(name, &spec.options)
-                    .unwrap_or_else(|err| panic!("builtin `{name}`: {err:#}"));
-                builtins += 1;
-            }
-        }
-        assert!(builtins > 0, "config lists no builtins: {:?}", file.plugins);
+        // Through the path a run takes. The manifest entries point at the
+        // prepared dist's plugins, which a unit test has none of: only the
+        // builtins are applied.
+        let builtins: Vec<_> = file
+            .plugins
+            .iter()
+            .filter(|spec| matches!(spec.identifier, PluginIdentifier::Builtin(_)))
+            .cloned()
+            .collect();
+        assert!(
+            !builtins.is_empty(),
+            "config lists no builtins: {:?}",
+            file.plugins
+        );
+        let load = heph::engine::PluginLoad::new(
+            &dir.path().join("store"),
+            heph::engine::plugin_manifest::Platform::host(),
+        );
+        e.register_plugins_with(&builtins, &load)
+            .unwrap_or_else(|err| panic!("builtins: {err:#}"));
     }
 }

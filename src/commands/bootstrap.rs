@@ -288,7 +288,130 @@ pub fn register_builtin_factories_with(
                 .with_coreutils(hcoreutils::COREUTILS_VERSION, coreutils_bash.clone()),
         )))
     })?;
+    // Tests only: a host every engine builder offers, so a test can load a
+    // manifest plugin with no real library (`engine_builders_see_manifest_plugins`).
+    #[cfg(test)]
+    test_host::register(e)?;
     Ok(())
+}
+
+/// A builtin plugin `testhost` registering host `testhost.echo`, and a
+/// manifest plugin `fake` on it exposing `heph.fake.hello`: a manifest plugin
+/// any engine builder loads without a real library.
+#[cfg(test)]
+pub(crate) mod test_host {
+    use std::sync::Arc;
+
+    use crate::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
+    use crate::engine::{self, PluginInit, PluginParts, config_yaml};
+    use hcore::htvalue::Value;
+    use hcore::htvalue::signature::{FnSignature, ParamType};
+    use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+
+    /// What a builder's workspace needs beside its `.hephconfig`.
+    pub(crate) const FILES: &[(&str, &str)] = &[
+        (
+            "fake/fake.json",
+            r#"{"manifest": 1, "name": "fake", "version": "1.0.0",
+                "host": {"name": "testhost.echo", "requires": 1},
+                "entries": {"functions": "lib"},
+                "assets": {"lib": [{"local": "lib.txt"}]}}"#,
+        ),
+        ("fake/lib.txt", "lib"),
+    ];
+
+    /// The `plugins:` that load `fake` (after any builtin a builder needs).
+    pub(crate) const PLUGINS: &str = "  - builtin: testhost\n  - path: fake/fake.json\n";
+
+    /// [`PLUGINS`] parsed.
+    pub(crate) fn specs() -> Vec<config_yaml::PluginSpec> {
+        let file: config_yaml::ConfigYaml =
+            serde_yaml::from_str(&format!("plugins:\n{PLUGINS}")).expect("test plugins parse");
+        file.plugins
+    }
+
+    /// Writes [`FILES`] under `root`.
+    pub(crate) fn write(root: &std::path::Path) {
+        for (path, content) in FILES {
+            let abs = root.join(path);
+            std::fs::create_dir_all(abs.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&abs, content).expect("write");
+        }
+    }
+
+    /// A load on a store under `root`'s `.heph/`, for test builders.
+    pub(crate) fn load(root: &std::path::Path) -> engine::PluginLoad {
+        engine::PluginLoad::new(
+            &root.join(".heph").join("plugin-store"),
+            engine::plugin_manifest::Platform::host(),
+        )
+    }
+
+    /// Whether `e` loaded `fake`: its function is registered.
+    pub(crate) fn sees_hello(e: &engine::Engine) -> bool {
+        e.plugins()
+            .iter()
+            .any(|p| p.functions.iter().any(|f| f == "heph.fake.hello"))
+    }
+
+    pub(crate) fn register(e: &mut engine::Engine) -> anyhow::Result<()> {
+        e.register_plugin_factory("testhost", |_init, _opts| {
+            Ok(PluginParts {
+                hosts: vec![HostDef {
+                    local: "echo".to_owned(),
+                    host: Arc::new(EchoHost),
+                }],
+                ..Default::default()
+            })
+        })
+    }
+
+    struct EchoHost;
+
+    impl PluginHost for EchoHost {
+        fn check_requires(
+            &self,
+            _plugin: &str,
+            _requires: &serde_json::Value,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn components(&self) -> &[ComponentKind] {
+            &[ComponentKind::Functions]
+        }
+
+        fn requires_summary(&self) -> String {
+            "anything".to_owned()
+        }
+
+        fn instantiate(
+            &self,
+            _init: &PluginInit,
+            _src: HostedSource,
+        ) -> anyhow::Result<PluginParts> {
+            Ok(PluginParts::default().with_functions(vec![PluginFnDef {
+                name: "hello".to_owned(),
+                signature: FnSignature {
+                    positional: vec![],
+                    named: vec![],
+                    variadic: None,
+                    returns: ParamType::String,
+                },
+                doc: String::new(),
+                func: Arc::new(Hello),
+            }]))
+        }
+    }
+
+    struct Hello;
+
+    #[async_trait::async_trait]
+    impl PluginFn for Hello {
+        async fn call(&self, _ctx: &FnCallContext<'_>, _args: FnArgs) -> anyhow::Result<FnOutcome> {
+            Ok(FnOutcome::from(Value::String("hello".to_owned())))
+        }
+    }
 }
 
 /// Whether `HEPH_NO_LISTED_FACTS` turns listed facts off: off when unset, empty,
@@ -1255,40 +1378,88 @@ mod tests {
         }
     }
 
-    fn build_engine_from_yaml(yaml: &str) -> anyhow::Result<(tempfile::TempDir, engine::Engine)> {
-        // Engine::new captures the ambient runtime for its request memoizers;
-        // these are plain #[test]s, so provide one. Static: handles captured
-        // from it stay valid for the life of the test process.
+    /// Engine::new captures the ambient runtime for its request memoizers;
+    /// these are plain #[test]s, so provide one. Static: handles captured
+    /// from it stay valid for the life of the test process.
+    fn test_rt() -> tokio::runtime::EnterGuard<'static> {
         static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-        let _rt = RT
-            .get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_all()
-                    .build()
-                    .expect("test runtime")
-            })
-            .enter();
-        let file: config_yaml::ConfigYaml = serde_yaml::from_str(yaml)?;
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("test runtime")
+        })
+        .enter()
+    }
+
+    fn build_engine_from_yaml(yaml: &str) -> anyhow::Result<(tempfile::TempDir, engine::Engine)> {
         let dir = tempfile::tempdir()?;
-        let config = file.resolve(dir.path())?;
+        let e = build_engine_at(dir.path(), yaml)?;
+        Ok((dir, e))
+    }
+
+    /// The test builder over the workspace at `root`: its `plugins:` applied
+    /// the way a run applies them, manifest plugins loaded through a store
+    /// under `root`.
+    fn build_engine_at(root: &std::path::Path, yaml: &str) -> anyhow::Result<engine::Engine> {
+        let _rt = test_rt();
+        let file: config_yaml::ConfigYaml = serde_yaml::from_str(yaml)?;
+        let config = file.resolve(root)?;
         let home_dir = config.home_dir.clone();
         let mut e = engine::Engine::new(config)?;
 
         // `fs` is auto-registered by `Engine::new`.
         register_builtin_plugins(&mut e, &home_dir)?;
         register_builtin_factories(&mut e, &home_dir)?;
+        e.register_plugins_with(&file.plugins, &test_host::load(root))?;
+        Ok(e)
+    }
 
-        // The helper exercises built-in plugins only (no cdylib loading).
-        for spec in &file.plugins {
-            match &spec.identifier {
-                config_yaml::PluginIdentifier::Builtin(name) => {
-                    e.apply_builtin(name, &spec.options)?
-                }
-                _ => anyhow::bail!("test helper supports only `builtin:` plugins"),
-            }
+    /// Every engine builder, the production one and each test builder, loads
+    /// a manifest plugin and sees its function: none applies builtins on its
+    /// own and skips the manifest entries.
+    #[test]
+    fn engine_builders_see_manifest_plugins() {
+        let _rt = test_rt();
+        let config = format!("plugins:\n{}", test_host::PLUGINS);
+        type Builder = fn(&std::path::Path, &str) -> bool;
+        let builders: [(&str, Builder); 4] = [
+            ("production (new_engine_at)", |root, config| {
+                std::fs::write(root.join(".hephconfig"), config).expect("write config");
+                let (e, _trigger) = new_engine_at(
+                    root,
+                    &super::super::GlobalOptions::default(),
+                    BadEnv::Refuse,
+                    None,
+                    pluginbuildfile::ShadowedChecks::default(),
+                )
+                .expect("production engine");
+                test_host::sees_hello(&e)
+            }),
+            ("bootstrap tests", |root, config| {
+                test_host::sees_hello(&build_engine_at(root, config).expect("engine"))
+            }),
+            ("completion tests", |root, _| {
+                test_host::sees_hello(&crate::commands::completion::tests::engine_with(
+                    root.to_path_buf(),
+                    &test_host::specs(),
+                ))
+            }),
+            ("validate tests", |root, _| {
+                let (e, _) =
+                    crate::commands::validate::tests::shadow_engine(root, &test_host::specs());
+                test_host::sees_hello(&e)
+            }),
+        ];
+        for (name, build) in builders {
+            let dir = tempfile::tempdir().expect("tempdir");
+            test_host::write(dir.path());
+            assert!(
+                build(dir.path(), &config),
+                "{name}: heph.fake.hello missing"
+            );
         }
-        Ok((dir, e))
     }
 
     #[test]
