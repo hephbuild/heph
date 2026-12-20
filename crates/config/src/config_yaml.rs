@@ -862,17 +862,36 @@ pub enum LockBackendConfig {
 /// a YAML key.
 ///
 /// `checksum` pins the *manifest* fetched from a `url:` source (format
-/// `sha256:<hex>`). It is only meaningful for remote manifests, so it is rejected
-/// alongside `builtin:`/`path:`. Per-host artifact (cdylib) integrity is pinned
-/// separately by the manifest itself (`artifacts[].checksum`), giving a full
-/// trust chain: config pins the manifest, the manifest pins each artifact.
+/// `sha256:<hex>`), and a `url:` entry must have one (D19). It is only
+/// meaningful for remote manifests, so it is rejected alongside
+/// `builtin:`/`path:`. The manifest pins each asset's checksum in turn, giving
+/// a full trust chain: config pins the manifest, the manifest pins each asset.
+///
+/// `remote_cache_writes: true` (on a `path:` entry only) keeps remote-cache
+/// writes on while this plugin provides drivers or runners from a `local`
+/// asset; without it such a plugin turns them off (D30).
+///
+/// A `host:` key is refused: the manifest names the host each entry runs on,
+/// never the user (I2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginSpec {
     pub identifier: PluginIdentifier,
     pub options: Options,
-    /// Expected checksum of the downloaded manifest (`sha256:<hex>`), for `url:`
-    /// sources only. `None` skips manifest verification.
+    /// Expected checksum of the downloaded manifest (`sha256:<hex>`): required
+    /// for `url:` sources, refused for the others.
     pub checksum: Option<String>,
+    /// The D30 opt-in; only a `path:` entry may set it.
+    pub remote_cache_writes: bool,
+}
+
+/// The message for a `url:` entry with no `checksum:` (D19), naming `url` as
+/// messages may quote it.
+pub fn url_without_checksum_message(url: &str) -> String {
+    let shown = hcore::redact::redact_url(url);
+    format!(
+        "plugins entry {shown} has no checksum; run heph tool plugin add {shown}, or copy the \
+         checksum from the release's .sha256 file"
+    )
 }
 
 // Hand-rolled so the source kind (builtin/path/url) sits at the top of the entry
@@ -896,6 +915,22 @@ impl<'de> Deserialize<'de> for PluginSpec {
             None => None,
         };
 
+        let remote_cache_writes = match map.remove("remote_cache_writes") {
+            Some(v) => serde_yaml::from_value::<bool>(v).map_err(|e| {
+                D::Error::custom(format!(
+                    "plugin `remote_cache_writes` must be a boolean: {e}"
+                ))
+            })?,
+            None => false,
+        };
+
+        if map.contains_key("host") {
+            return Err(D::Error::custom(
+                "plugin `host` is not a .hephconfig key: a plugin's manifest names the host each \
+                 of its entries runs on",
+            ));
+        }
+
         let mut source: Option<PluginIdentifier> = None;
         for (key, value) in map {
             let id = match key.as_str() {
@@ -911,7 +946,8 @@ impl<'de> Deserialize<'de> for PluginSpec {
                 }
                 other => {
                     return Err(D::Error::custom(format!(
-                        "unknown plugin field `{other}` (expected builtin/path/url/options/checksum)"
+                        "unknown plugin field `{other}` (expected \
+                         builtin/path/url/options/checksum/remote_cache_writes)"
                     )));
                 }
             };
@@ -924,16 +960,32 @@ impl<'de> Deserialize<'de> for PluginSpec {
 
         let identifier = source
             .ok_or_else(|| D::Error::custom("plugin entry must set one of builtin/path/url"))?;
-        // `checksum` pins a downloaded manifest, so it only applies to `url:`.
-        if checksum.is_some() && !matches!(identifier, PluginIdentifier::Url(_)) {
+        // `checksum` pins a downloaded manifest, so it only applies to `url:`,
+        // where it is required.
+        match (&identifier, &checksum) {
+            (PluginIdentifier::Url(url), None) => {
+                return Err(D::Error::custom(url_without_checksum_message(url)));
+            }
+            (PluginIdentifier::Url(_), Some(_)) | (_, None) => {}
+            (_, Some(_)) => {
+                return Err(D::Error::custom(
+                    "plugin `checksum` is only valid with a `url:` source",
+                ));
+            }
+        }
+        // Only a `path:` manifest can load code from a `local` asset; on any
+        // other entry the opt-in would mean nothing.
+        if remote_cache_writes && !matches!(identifier, PluginIdentifier::Path(_)) {
             return Err(D::Error::custom(
-                "plugin `checksum` is only valid with a `url:` source",
+                "plugin `remote_cache_writes` is only valid with a `path:` source: only a \
+                 `path:` manifest can load a plugin from a `local` asset",
             ));
         }
         Ok(PluginSpec {
             identifier,
             options,
             checksum,
+            remote_cache_writes,
         })
     }
 }
@@ -1956,6 +2008,7 @@ plugins:
     options: { patterns: [BUILD] }
   - path: .heph3/heph-go-plugin.json
   - url: https://example.com/heph-go-plugin.json
+    checksum: sha256:00
 "#;
         let cfg: ConfigYaml = serde_yaml::from_str(yaml).expect("parse");
         assert_eq!(
@@ -1979,11 +2032,84 @@ plugins:
         assert_eq!(cfg.plugins[0].checksum.as_deref(), Some("sha256:abc123"));
     }
 
+    /// D19: a `url:` entry without `checksum:` is refused; a `path:` entry
+    /// needs none.
     #[test]
-    fn plugin_checksum_defaults_none() {
-        let yaml = "plugins:\n  - url: https://e/x.json\n";
-        let cfg: ConfigYaml = serde_yaml::from_str(yaml).expect("parse");
+    fn url_manifest_needs_checksum() {
+        let err = serde_yaml::from_str::<ConfigYaml>("plugins:\n  - url: https://e/x.json\n")
+            .expect_err("a url needs its checksum");
+        assert!(err.to_string().contains("has no checksum"), "{err}");
+        let cfg: ConfigYaml =
+            serde_yaml::from_str("plugins:\n  - path: x.json\n").expect("a path needs none");
         assert!(cfg.plugins[0].checksum.is_none());
+    }
+
+    /// The message names `heph tool plugin add` and the `.sha256` file, and
+    /// quotes the url redacted. The schema half is `schema::tests::REJECTED`.
+    #[test]
+    fn url_entry_without_checksum_message() {
+        let err = serde_yaml::from_str::<ConfigYaml>(
+            "plugins:\n  - url: https://u:s3cr3t@e.example/x.json?sig=s3cr3t\n",
+        )
+        .expect_err("refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "plugins entry https://e.example/x.json has no checksum; run heph \
+                 tool plugin add https://e.example/x.json, or copy the checksum from the \
+                 release's .sha256 file"
+            ),
+            "{msg}"
+        );
+        assert!(!msg.contains("s3cr3t"), "{msg}");
+    }
+
+    /// I2: the user never names a plugin's host.
+    #[test]
+    fn hephconfig_refuses_host_key() {
+        for entry in [
+            "path: p.json\n    host: core.native",
+            "builtin: exec\n    host: core.native",
+            "url: https://e/x.json\n    checksum: sha256:00\n    host: core.native",
+        ] {
+            let err = serde_yaml::from_str::<ConfigYaml>(&format!("plugins:\n  - {entry}\n"))
+                .expect_err("host is refused");
+            assert!(
+                err.to_string()
+                    .contains("plugin `host` is not a .hephconfig key"),
+                "{entry}: {err}"
+            );
+        }
+    }
+
+    /// D30's opt-in: a boolean on a `path:` entry, refused on any other.
+    #[test]
+    fn remote_cache_writes_only_on_path() {
+        let cfg: ConfigYaml = serde_yaml::from_str(
+            "plugins:\n  - path: p.json\n    remote_cache_writes: true\n  - path: q.json\n",
+        )
+        .expect("parse");
+        assert!(cfg.plugins[0].remote_cache_writes);
+        assert!(!cfg.plugins[1].remote_cache_writes);
+        for entry in [
+            "url: https://e/x.json\n    checksum: sha256:00",
+            "builtin: exec",
+        ] {
+            let err = serde_yaml::from_str::<ConfigYaml>(&format!(
+                "plugins:\n  - {entry}\n    remote_cache_writes: true\n"
+            ))
+            .expect_err("meaningless off a path entry");
+            assert!(
+                err.to_string()
+                    .contains("`remote_cache_writes` is only valid with a `path:` source"),
+                "{entry}: {err}"
+            );
+        }
+        let err = serde_yaml::from_str::<ConfigYaml>(
+            "plugins:\n  - path: p.json\n    remote_cache_writes: yes please\n",
+        )
+        .expect_err("not a boolean");
+        assert!(err.to_string().contains("must be a boolean"), "{err}");
     }
 
     #[test]

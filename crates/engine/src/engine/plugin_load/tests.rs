@@ -98,6 +98,7 @@ fn path_spec(path: &Path) -> config_yaml::PluginSpec {
         identifier: config_yaml::PluginIdentifier::Path(path.display().to_string()),
         options: config_yaml::Options::new(),
         checksum: None,
+        remote_cache_writes: false,
     }
 }
 
@@ -106,6 +107,7 @@ fn builtin_spec(name: &str) -> config_yaml::PluginSpec {
         identifier: config_yaml::PluginIdentifier::Builtin(name.to_owned()),
         options: config_yaml::Options::new(),
         checksum: None,
+        remote_cache_writes: false,
     }
 }
 
@@ -114,6 +116,7 @@ fn url_spec(url: &str, checksum: &str) -> config_yaml::PluginSpec {
         identifier: config_yaml::PluginIdentifier::Url(url.to_owned()),
         options: config_yaml::Options::new(),
         checksum: Some(checksum.to_owned()),
+        remote_cache_writes: false,
     }
 }
 

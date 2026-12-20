@@ -290,6 +290,7 @@ fn pending(manifest: Manifest) -> PendingPlugin {
         manifest,
         base: ManifestBase::Url("https://h/p.json".to_owned()),
         options: Options::new(),
+        remote_cache_writes: false,
     }
 }
 

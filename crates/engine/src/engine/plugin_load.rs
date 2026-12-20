@@ -151,11 +151,9 @@ fn read_manifest(
     let (manifest, base) = match &spec.identifier {
         config_yaml::PluginIdentifier::Url(url) => {
             let shown = redact_url(url);
+            // Refused at config parse too; a spec built in code reaches here.
             let Some(checksum) = spec.checksum.as_deref() else {
-                anyhow::bail!(
-                    "plugins entry {shown} has no checksum; run heph tool plugin add {shown}, or \
-                     copy the checksum from the release's .sha256 file"
-                );
+                anyhow::bail!(config_yaml::url_without_checksum_message(url));
             };
             let bytes = read_url_manifest(&load.store, &load.downloads, url, checksum)?;
             let manifest = manifest::parse_manifest_bytes(&bytes, &shown, ManifestOrigin::Url)?;
@@ -177,6 +175,7 @@ fn read_manifest(
         manifest,
         base,
         options: spec.options.clone(),
+        remote_cache_writes: spec.remote_cache_writes,
     })
 }
 
