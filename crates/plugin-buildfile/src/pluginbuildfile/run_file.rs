@@ -2,6 +2,8 @@ use crate::pluginbuildfile::checks::targets::CheckKind;
 use crate::pluginbuildfile::matrix;
 use crate::pluginbuildfile::meta;
 use crate::pluginbuildfile::provider::{PackageList, Provider};
+use crate::pluginbuildfile::scripted::evaluate::CancelCheck;
+use crate::pluginbuildfile::scripted::{ScriptedFn, ScriptedPlugin};
 use crate::pluginbuildfile::source_index;
 use anyhow::Context;
 use enclose::enclose;
@@ -24,7 +26,7 @@ use starlark::syntax::AstModule;
 use starlark::values::dict::DictRef;
 use starlark::values::float::UnpackFloat;
 use starlark::values::list::{AllocList, ListRef, UnpackList};
-use starlark::values::{Heap, UnpackValue, Value, ValueOfUnchecked};
+use starlark::values::{UnpackValue, Value, ValueOfUnchecked};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -297,31 +299,187 @@ pub(crate) fn build_globals(
     registry: &FunctionRegistry,
     kwargs: &crate::pluginbuildfile::types::DriverKwargs,
 ) -> Globals {
-    heph_globals(kwargs, |hb| {
-        // One `heph.<plugin>` namespace per plugin with functions; each
-        // function becomes a native callable bridging into its async `PluginFn`.
-        for (provider, fns) in registry.plugins() {
-            hb.namespace(provider, |nb| {
-                for (name, rf) in fns {
-                    // Each plugin function carries per-fn state (its async
-                    // `PluginFn` + declared signature), so it's registered as a
-                    // custom callable value rather than `set_function` (whose
-                    // 0.14 `NativeFuncFn` is a stateless `fn` pointer). The
-                    // engine-side validator in `invoke` is the canonical guard
-                    // for arity/types/return; the LSP proxy renders hover and
-                    // completion for these from the registry.
+    heph_globals(kwargs, |hb| register_plugin_fns(hb, registry, true))
+}
+
+/// The globals a Starlark plugin's modules see (D29, D12): a BUILD file's,
+/// minus `heph.core.num_cpu` and `heph.core.resource`, minus every Starlark
+/// plugin's namespace (its own included), plus `heph.plugin`, bound to
+/// `plugin`.
+pub(crate) fn plugin_globals(
+    registry: &FunctionRegistry,
+    kwargs: &crate::pluginbuildfile::types::DriverKwargs,
+    plugin: &str,
+) -> Globals {
+    globals_with(kwargs, false, |hb| {
+        register_plugin_fns(hb, registry, false);
+        hb.namespace(PLUGIN_NAMESPACE, |pb| {
+            pb.set(
+                "file",
+                PluginFileFn {
+                    plugin: plugin.to_owned(),
+                },
+            );
+        });
+    })
+}
+
+/// `heph.plugin`: a plugin module's handle on its own plugin, defined only
+/// there.
+pub(crate) const PLUGIN_NAMESPACE: &str = "plugin";
+
+/// One `heph.<plugin>` namespace per plugin with functions; each function
+/// becomes a native callable bridging into its async `PluginFn`. Without
+/// `scripted`, a Starlark plugin's namespace is left out: a plugin calls no
+/// other Starlark plugin (D12).
+fn register_plugin_fns(hb: &mut GlobalsBuilder, registry: &FunctionRegistry, scripted: bool) {
+    for (provider, fns) in registry.plugins() {
+        if !scripted && fns.values().any(|rf| is_scripted(rf.func.as_ref())) {
+            continue;
+        }
+        hb.namespace(provider, |nb| {
+            for (name, rf) in fns {
+                // A Starlark plugin's def runs in the caller's evaluator.
+                if let Some(f) = rf
+                    .func
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<ScriptedFn>())
+                {
                     nb.set(
                         name.as_str(),
-                        ProviderNativeFn {
+                        ScriptedCall {
                             display: format!("heph.{provider}.{name}"),
-                            signature: Arc::clone(&rf.signature),
-                            func: Arc::clone(&rf.func),
+                            plugin: Arc::clone(&f.plugin),
+                            name: f.name.clone(),
                         },
                     );
+                    continue;
                 }
-            });
-        }
-    })
+                // Each plugin function carries per-fn state (its async
+                // `PluginFn` + declared signature), so it's registered as a
+                // custom callable value rather than `set_function` (whose
+                // 0.14 `NativeFuncFn` is a stateless `fn` pointer). The
+                // engine-side validator in `invoke` is the canonical guard
+                // for arity/types/return; the LSP proxy renders hover and
+                // completion for these from the registry.
+                nb.set(
+                    name.as_str(),
+                    ProviderNativeFn {
+                        display: format!("heph.{provider}.{name}"),
+                        signature: Arc::clone(&rf.signature),
+                        func: Arc::clone(&rf.func),
+                    },
+                );
+            }
+        });
+    }
+}
+
+/// Whether `func` is a Starlark plugin's def.
+fn is_scripted(func: &dyn PluginFn) -> bool {
+    func.as_any().is_some_and(|a| a.is::<ScriptedFn>())
+}
+
+/// `heph.<plugin>.<fn>` of a Starlark plugin: on the first call the plugin's
+/// modules evaluate ([`ScriptedPlugin::evaluated`]); then the frozen def runs
+/// in the caller's evaluator, so what it declares is the caller's, with the
+/// caller's matrix cell and traceback (I8).
+#[derive(ProvidesStaticType, starlark::values::NoSerialize, allocative::Allocative)]
+struct ScriptedCall {
+    display: String,
+    #[allocative(skip)]
+    plugin: Arc<ScriptedPlugin>,
+    name: String,
+}
+
+impl std::fmt::Debug for ScriptedCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptedCall")
+            .field("display", &self.display)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for ScriptedCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display)
+    }
+}
+
+starlark::starlark_simple_value!(ScriptedCall);
+
+#[starlark::values::starlark_value(type = "provider_function")]
+impl<'v> starlark::values::StarlarkValue<'v> for ScriptedCall {
+    fn invoke(
+        &self,
+        _me: Value<'v>,
+        args: &Arguments<'v, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let extra = package_of(eval, &format!("{}()", self.display))?;
+        let module = self
+            .plugin
+            .evaluated(extra.registry, extra.kwargs, extra.cancel)
+            .map_err(starlark::Error::new_other)?;
+        let def = module
+            .get(&self.name)
+            .with_context(|| format!("{}: the plugin's entry does not define it", self.display))
+            .map_err(starlark::Error::new_other)?;
+        // SAFETY: `owned_frozen_value` makes the evaluator's frozen heap keep
+        // the plugin's heap alive, so the def outlives every value of this
+        // evaluation (what `owned_value` does, without tying the value to the
+        // evaluator's heap borrow rather than to `'v`).
+        let def = unsafe { def.owned_frozen_value(eval.frozen_heap()) }.to_value();
+        let positional: Vec<Value<'v>> = args.positions(eval.heap())?.collect();
+        let named = args.names_map()?;
+        let named: Vec<(&str, Value<'v>)> = named.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        eval.eval_function(def, &positional, &named)
+    }
+}
+
+/// `heph.plugin.file(path)`: the address of file `path` of the plugin,
+/// `//@heph/plugin/<plugin>:file@path="<path>"`.
+#[derive(Debug, ProvidesStaticType, starlark::values::NoSerialize, allocative::Allocative)]
+struct PluginFileFn {
+    plugin: String,
+}
+
+impl std::fmt::Display for PluginFileFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("heph.plugin.file")
+    }
+}
+
+starlark::starlark_simple_value!(PluginFileFn);
+
+#[starlark::values::starlark_value(type = "function")]
+impl<'v> starlark::values::StarlarkValue<'v> for PluginFileFn {
+    fn invoke(
+        &self,
+        _me: Value<'v>,
+        args: &Arguments<'v, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        args.no_named_args()?;
+        let path = args.positional1(eval.heap())?;
+        let Some(path) = path.unpack_str() else {
+            return Err(starlark::Error::new_other(anyhow::anyhow!(
+                "heph.plugin.file: the path must be a string, got {}",
+                path.get_type()
+            )));
+        };
+        Ok(eval.heap().alloc(plugin_file_addr(&self.plugin, path)))
+    }
+}
+
+/// `//@heph/plugin/<plugin>:file@path="<path>"`.
+pub(crate) fn plugin_file_addr(plugin: &str, path: &str) -> String {
+    htaddr::Addr::new(
+        PkgBuf::from(format!("@heph/plugin/{plugin}")),
+        "file".to_owned(),
+        std::collections::BTreeMap::from([("path".to_owned(), path.to_owned())]),
+    )
+    .format()
 }
 
 /// The globals every BUILD file sees: the static `starlark_module` builtins
@@ -334,6 +492,16 @@ pub(crate) fn heph_globals(
     kwargs: &crate::pluginbuildfile::types::DriverKwargs,
     plugins: impl Fn(&mut GlobalsBuilder),
 ) -> Globals {
+    globals_with(kwargs, true, plugins)
+}
+
+/// [`heph_globals`], with `heph.core`'s host numbers or without them (a
+/// plugin's globals, D29).
+fn globals_with(
+    kwargs: &crate::pluginbuildfile::types::DriverKwargs,
+    host_numbers: bool,
+    plugins: impl Fn(&mut GlobalsBuilder),
+) -> Globals {
     // `Typing` is starlark's `typing` namespace (`typing.Any`, `typing.Never`,
     // `typing.Iterable`, `typing.Callable[[str], str]`) plus `isinstance` and
     // `eval_type`: without it a `def` parameter that takes a function, or one
@@ -342,7 +510,12 @@ pub(crate) fn heph_globals(
         .with(starlark_module)
         .with_namespace("heph", |hb| {
             // Static `heph.core` host/platform builtins.
-            hb.namespace("core", heph_core_module);
+            hb.namespace("core", |cb| {
+                heph_core_module(cb);
+                if host_numbers {
+                    heph_core_host_numbers(cb);
+                }
+            });
             // `heph.types`: aliases for `target()`'s fields, and the
             // per-driver kwargs types.
             hb.namespace(crate::pluginbuildfile::types::NAMESPACE, |tb| {
@@ -447,11 +620,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let extra = eval
-            .extra
-            .expect("evaluator extra must be set before calling a plugin function")
-            .downcast_ref::<Extra>()
-            .expect("evaluator extra must be of type Extra");
+        let extra = package_of(eval, &format!("{}()", self.display))?;
 
         // No public accessor returns an arbitrary positional slice; read up to a
         // fixed cap and let the signature validator enforce the real arity. Eight
@@ -743,7 +912,7 @@ pub(crate) struct DeclSite {
 impl DeclSite {
     /// The declaring call: the innermost frame's, whose arguments are
     /// `args` (the `target()` builtin's own call, or a plugin function's).
-    fn capture(eval: &Evaluator, extra: &Extra, args: CallArgs) -> Self {
+    fn capture(eval: &Evaluator, extra: &PackageEval, args: CallArgs) -> Self {
         let span = eval.call_stack_top_location();
         let source = span
             .as_ref()
@@ -774,7 +943,7 @@ impl DeclSite {
 /// evaluated (the span's own source, digested once per file) and `args`.
 /// `None` when the file is outside the workspace or not UTF-8.
 fn spec_source(
-    extra: &Extra,
+    extra: &PackageEval,
     span: &starlark::codemap::FileSpan,
     args: CallArgs,
 ) -> Option<SpecSource> {
@@ -1268,10 +1437,30 @@ fn merge_pkg_results(
     Ok(RunResult::new(targets, states, frozen))
 }
 
+/// What an evaluation is: a package's BUILD file (and the files it loads), or
+/// a Starlark plugin module's top level. Every builtin that needs a package
+/// reads it through [`package_of`], so a plugin's top level, which has no
+/// package, gets "call this inside a def" from each of them (I9).
 #[derive(ProvidesStaticType)]
-pub(crate) struct Extra<'a> {
+pub(crate) enum Extra<'a> {
+    Package(PackageEval<'a>),
+    /// The top level of plugin `plugin`'s modules: it defines, and calls
+    /// nothing of the host's. A def it defines runs later in a caller's
+    /// evaluator, whose extra is that caller's [`Extra::Package`].
+    PluginTop {
+        plugin: &'a str,
+    },
+}
+
+/// A package evaluation's context ([`Extra::Package`]).
+pub(crate) struct PackageEval<'a> {
     pub pkg: &'a str,
     pub root: &'a Path,
+    /// The plugin functions the globals were built from: a Starlark plugin's
+    /// first call builds that plugin's globals from them.
+    pub registry: &'a FunctionRegistry,
+    /// Stops a Starlark plugin's evaluation that a call started.
+    pub cancel: &'a CancelCheck,
     /// The cell being run while a `heph.core.matrix()` cell function runs
     /// (`go="1.23", race=True`), else `None`: stamped on what the cell declares,
     /// for the duplicate-declaration error, and how a nested matrix is refused.
@@ -1395,11 +1584,7 @@ fn resolve_fs_path_with(
     if abs {
         return Ok(path.to_string());
     }
-    let extra = eval
-        .extra
-        .expect("evaluator extra must be set")
-        .downcast_ref::<Extra>()
-        .expect("evaluator extra must be of type Extra");
+    let extra = package_of(eval, "a package-relative path").map_err(StarlarkError::into_anyhow)?;
     // `..` pops whole components and escaping never adds a `/`, so an escaped
     // package joins exactly as the literal one would.
     hmodel::htpkg::join_rel_checked(&pkg_prefix(extra.pkg), path)
@@ -1569,11 +1754,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         args: &Arguments<'v, '_>,
     ) -> starlark::Result<String> {
         args.no_positional_args(eval.heap())?;
-        let extra = eval
-            .extra
-            .expect("evaluator extra must be set before calling target()")
-            .downcast_ref::<Extra>()
-            .expect("evaluator extra must be of type Extra");
+        let extra = package_of(eval, "target()")?;
 
         let m = args.names_map()?;
 
@@ -1686,6 +1867,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         path: &str,
         #[starlark(require = named, default = false)] abs: bool,
     ) -> starlark::Result<String> {
+        not_at_plugin_top(eval, "file()")?;
         let resolved = resolve_fs_path(eval, path, abs)?;
         Ok(hbuiltins::pluginfs::file_addr(&resolved).format())
     }
@@ -1703,6 +1885,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         exclude: Option<Value<'v>>,
         #[starlark(require = named, default = false)] abs: bool,
     ) -> starlark::Result<String> {
+        not_at_plugin_top(eval, "glob()")?;
         let resolved = resolve_fs_glob(eval, pattern, abs)?;
         let excludes: Vec<String> = match exclude {
             Some(v) => {
@@ -1735,11 +1918,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
     /// query sees sibling BUILD-file targets (the common intent in a BUILD file).
     fn query<'v>(eval: &mut Evaluator<'v, '_, '_>, expr: &str) -> starlark::Result<String> {
         use hplugin_query::pluginquery;
-        let extra = eval
-            .extra
-            .expect("evaluator extra must be set before calling query()")
-            .downcast_ref::<Extra>()
-            .expect("evaluator extra must be of type Extra");
+        let extra = package_of(eval, "query()")?;
         Ok(
             pluginquery::query_addr(expr, extra.pkg, &[pluginquery::NO_PROVIDER_EXCLUSION])
                 .format(),
@@ -1766,8 +1945,9 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         }
         let span = eval.call_stack_top_location();
         let site = match eval.extra.and_then(|e| e.downcast_ref::<Extra>()) {
-            Some(extra) => render_span(extra.root, span.as_ref()),
-            None => render_span(Path::new(""), span.as_ref()),
+            Some(Extra::Package(extra)) => render_span(extra.root, span.as_ref()),
+            // A plugin module's span names its plugin path, never a file on disk.
+            Some(Extra::PluginTop { .. }) | None => render_span(Path::new(""), span.as_ref()),
         };
         // The user's text is the message; shown escaped, never obeyed (D2).
         tracing::debug!(site = %site, "{}", hcore::diagnostic::escape_control(&text));
@@ -1792,11 +1972,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         args: &Arguments<'v, '_>,
     ) -> starlark::Result<starlark::values::none::NoneType> {
         args.no_positional_args(eval.heap())?;
-        let extra = eval
-            .extra
-            .expect("evaluator extra must be set before calling provider_state()")
-            .downcast_ref::<Extra>()
-            .expect("evaluator extra must be of type Extra");
+        let extra = package_of(eval, "provider_state()")?;
 
         let m = args.names_map()?;
 
@@ -1854,36 +2030,62 @@ fn host_resource(name: &str) -> anyhow::Result<HostAmount> {
     }
 }
 
-/// The evaluation's [`Extra`], for a builtin that reads it.
-fn extra_of<'a>(eval: &Evaluator<'_, 'a, '_>, builtin: &str) -> starlark::Result<&'a Extra<'a>> {
-    eval.extra
-        .and_then(|e| e.downcast_ref::<Extra>())
-        .ok_or_else(|| {
-            starlark::Error::new_other(anyhow::anyhow!(
-                "{builtin} needs a BUILD-file evaluation (no evaluator extra is set)"
-            ))
-        })
+/// The package being evaluated, for a builtin that needs one: an error with
+/// no evaluator extra, and "call this inside a def" at a plugin's top level
+/// (I9).
+pub(crate) fn package_of<'a>(
+    eval: &Evaluator<'_, 'a, '_>,
+    builtin: &str,
+) -> starlark::Result<&'a PackageEval<'a>> {
+    match eval.extra.and_then(|e| e.downcast_ref::<Extra>()) {
+        Some(Extra::Package(p)) => Ok(p),
+        Some(Extra::PluginTop { plugin }) => Err(top_level_call(builtin, plugin)),
+        None => Err(starlark::Error::new_other(anyhow::anyhow!(
+            "{builtin} needs a BUILD-file evaluation (no evaluator extra is set)"
+        ))),
+    }
+}
+
+/// Refuses `builtin` at a plugin's top level, and allows it anywhere else:
+/// for a builtin that reads no package but is still the host's (every
+/// `heph.core.*`, I9).
+fn not_at_plugin_top(eval: &Evaluator, builtin: &str) -> starlark::Result<()> {
+    match eval.extra.and_then(|e| e.downcast_ref::<Extra>()) {
+        Some(Extra::PluginTop { plugin }) => Err(top_level_call(builtin, plugin)),
+        _ => Ok(()),
+    }
+}
+
+fn top_level_call(builtin: &str, plugin: &str) -> starlark::Error {
+    starlark::Error::new_other(anyhow::anyhow!(
+        "{builtin} at the top level of plugin \"{plugin}\", which has no package; \
+         call this inside a def"
+    ))
 }
 
 #[starlark_module]
 fn heph_core_module(builder: &mut GlobalsBuilder) {
     /// Host operating system in canonical (Go/OCI) naming, e.g. `linux`, `darwin`.
-    fn os() -> starlark::Result<String> {
+    fn os<'v>(eval: &mut Evaluator<'v, '_, '_>) -> starlark::Result<String> {
+        not_at_plugin_top(eval, "heph.core.os()")?;
         Ok(hcore::htplatform::os().to_string())
     }
 
     /// Host architecture in canonical (Go/OCI) naming, e.g. `amd64`, `arm64`.
-    fn arch() -> starlark::Result<String> {
+    fn arch<'v>(eval: &mut Evaluator<'v, '_, '_>) -> starlark::Result<String> {
+        not_at_plugin_top(eval, "heph.core.arch()")?;
         Ok(hcore::htplatform::arch().to_string())
     }
 
     /// Host operating system as Rust reports it, e.g. `linux`, `macos`.
-    fn os_raw() -> starlark::Result<String> {
+    fn os_raw<'v>(eval: &mut Evaluator<'v, '_, '_>) -> starlark::Result<String> {
+        not_at_plugin_top(eval, "heph.core.os_raw()")?;
         Ok(hcore::htplatform::os_raw().to_string())
     }
 
     /// Host architecture as Rust reports it, e.g. `x86_64`, `aarch64`.
-    fn arch_raw() -> starlark::Result<String> {
+    fn arch_raw<'v>(eval: &mut Evaluator<'v, '_, '_>) -> starlark::Result<String> {
+        not_at_plugin_top(eval, "heph.core.arch_raw()")?;
         Ok(hcore::htplatform::arch_raw().to_string())
     }
 
@@ -1919,7 +2121,7 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] exclude: Option<ValueOfUnchecked<'v, matrix::EntriesTy>>,
         #[starlark(require = named)] include: Option<ValueOfUnchecked<'v, matrix::EntriesTy>>,
     ) -> starlark::Result<Value<'v>> {
-        let extra = extra_of(eval, "heph.core.matrix()")?;
+        let extra = package_of(eval, "heph.core.matrix()")?;
         matrix::matrix(
             eval,
             extra,
@@ -1939,7 +2141,11 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
     /// driver option is the address's value for it, e.g.
     /// `params = {"test": heph.core.param()}` and
     /// `run = ["pytest", "${param:test}"]`, run as `//p:t@test=…`.
-    fn param(#[starlark(require = named)] default: Option<&str>) -> starlark::Result<meta::Param> {
+    fn param<'v>(
+        eval: &mut Evaluator<'v, '_, '_>,
+        #[starlark(require = named)] default: Option<&str>,
+    ) -> starlark::Result<meta::Param> {
+        not_at_plugin_top(eval, "heph.core.param()")?;
         Ok(meta::Param {
             default: default.map(str::to_owned),
         })
@@ -1954,11 +2160,13 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
     /// - `bind = {"<param>": "<template>"}`: each match binds the target's
     ///   params, from `{file}`, `{symbol}`, `{symbols}` (`|re` escapes them).
     fn attach<'v>(
+        eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = pos)] files: Value<'v>,
         #[starlark(require = named)] pattern: Option<&str>,
         #[starlark(require = named)] bind: Option<Value<'v>>,
         #[starlark(require = named)] line: Option<i32>,
     ) -> starlark::Result<meta::Attach> {
+        not_at_plugin_top(eval, "heph.core.attach()")?;
         meta::attach_from(files, pattern, bind, line).map_err(starlark::Error::new_other)
     }
 
@@ -1969,11 +2177,13 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
     /// names none (`--endpoint debug=P`); `program` a dep whose single output
     /// is the program a client debugs. `${endpoint:debug}` in a driver option
     /// is `127.0.0.1:<port>`.
-    fn endpoint(
+    fn endpoint<'v>(
+        eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = named)] protocol: &str,
         #[starlark(require = named)] port: i32,
         #[starlark(require = named)] program: Option<&str>,
     ) -> starlark::Result<meta::Endpoint> {
+        not_at_plugin_top(eval, "heph.core.endpoint()")?;
         Ok(meta::Endpoint {
             protocol: protocol.to_owned(),
             port: i64::from(port),
@@ -1981,44 +2191,16 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// The number of CPUs available to the process, falling back to 1 when the
-    /// host count can't be determined.
-    fn num_cpu() -> starlark::Result<i32> {
-        let n = hcore::sysres::host_cpus();
-        // `host_cpus` returns a `usize`; clamp into Starlark's `i32`
-        // so an implausibly large host count can't overflow.
-        Ok(i32::try_from(n).unwrap_or(i32::MAX))
-    }
-
-    /// One pool's host capacity as the engine reads it: `resource("cpu")` is
-    /// the CPUs this process may use, a float in cores (the engine's default
-    /// parallelism); `resource("memory")` the memory it may use, an int in
-    /// bytes (the cgroup limit on Linux when one is set, else physical memory).
-    /// The host's numbers, not this run's: `-j` and `--resource` leave them
-    /// alone. A custom pool has no host value, so any other name is an error.
-    ///
-    /// Meant for `resources = {"cpu": heph.core.resource("cpu")}` (one target
-    /// at the machine's full width) or a fraction of it: `resources` stays out
-    /// of every def hash. Any other use (an `env` value, an argument, a file's
-    /// contents) puts a per-machine number into driver config and so into the
-    /// def hash of every consumer, and `heph validate` cannot catch it.
-    fn resource<'v>(
-        eval: &mut Evaluator<'v, '_, '_>,
-        #[starlark(require = pos)] name: &str,
-    ) -> starlark::Result<Value<'v>> {
-        let heap = eval.heap();
-        match host_resource(name).map_err(starlark::Error::new_other)? {
-            HostAmount::Cores(c) => Ok(heap.alloc(c)),
-            HostAmount::Bytes(b) => Ok(heap.alloc(b)),
-        }
-    }
-
     /// `value` as a compact JSON string. `None` is `null`, a list or tuple an
     /// array, a dict an object with its keys in insertion order (an int key is
     /// written as its decimal string), so the same value always encodes to the
     /// same string. A value with no JSON form (a function, a target) is an
     /// error.
-    fn json_encode(#[starlark(require = pos)] value: Value) -> starlark::Result<String> {
+    fn json_encode<'v>(
+        eval: &mut Evaluator<'v, '_, '_>,
+        #[starlark(require = pos)] value: Value<'v>,
+    ) -> starlark::Result<String> {
+        not_at_plugin_top(eval, "heph.core.json_encode()")?;
         value
             .to_json()
             .context("heph.core.json_encode: the value has no JSON form")
@@ -2031,22 +2213,19 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
     /// fraction or exponent (of any size), else a float. Malformed JSON is an
     /// error.
     fn json_decode<'v>(
+        eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = pos)] s: &str,
-        heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
+        not_at_plugin_top(eval, "heph.core.json_decode()")?;
         let value: serde_json::Value = serde_json::from_str(s)
             .context("heph.core.json_decode: invalid JSON")
             .map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(value))
+        Ok(eval.heap().alloc(value))
     }
 
     /// The package currently being evaluated.
     fn pkg<'v>(eval: &mut Evaluator<'v, '_, '_>) -> starlark::Result<String> {
-        let extra = eval
-            .extra
-            .expect("evaluator extra must be set before calling heph.core.pkg()")
-            .downcast_ref::<Extra>()
-            .expect("evaluator extra must be of type Extra");
+        let extra = package_of(eval, "heph.core.pkg()")?;
         Ok(extra.pkg.to_string())
     }
 
@@ -2066,11 +2245,7 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
         matcher: &str,
     ) -> starlark::Result<Value<'v>> {
         use hmodel::htmatcher::MatchResult;
-        let extra = eval
-            .extra
-            .expect("evaluator extra must be set before calling heph.core.packages()")
-            .downcast_ref::<Extra>()
-            .expect("evaluator extra must be of type Extra");
+        let extra = package_of(eval, "heph.core.packages()")?;
         let base = PkgBuf::from(extra.pkg);
         let m = hmodel::htquery::parse(matcher, &base)
             .map_err(|e| anyhow::anyhow!("heph.core.packages: invalid matcher `{matcher}`: {e}"))?;
@@ -2108,6 +2283,44 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
         // order this returns lands in the calling target's def hash.
         let heap = eval.heap();
         Ok(heap.alloc(AllocList(matched.iter().map(|p| heap.alloc(*p)))))
+    }
+}
+
+/// `heph.core`'s host numbers, which a BUILD file sees and a plugin does not
+/// (D29): a shared function writing one into a command would give every
+/// machine different keys.
+#[starlark_module]
+fn heph_core_host_numbers(builder: &mut GlobalsBuilder) {
+    /// The number of CPUs available to the process, falling back to 1 when the
+    /// host count can't be determined.
+    fn num_cpu() -> starlark::Result<i32> {
+        let n = hcore::sysres::host_cpus();
+        // `host_cpus` returns a `usize`; clamp into Starlark's `i32`
+        // so an implausibly large host count can't overflow.
+        Ok(i32::try_from(n).unwrap_or(i32::MAX))
+    }
+
+    /// One pool's host capacity as the engine reads it: `resource("cpu")` is
+    /// the CPUs this process may use, a float in cores (the engine's default
+    /// parallelism); `resource("memory")` the memory it may use, an int in
+    /// bytes (the cgroup limit on Linux when one is set, else physical memory).
+    /// The host's numbers, not this run's: `-j` and `--resource` leave them
+    /// alone. A custom pool has no host value, so any other name is an error.
+    ///
+    /// Meant for `resources = {"cpu": heph.core.resource("cpu")}` (one target
+    /// at the machine's full width) or a fraction of it: `resources` stays out
+    /// of every def hash. Any other use (an `env` value, an argument, a file's
+    /// contents) puts a per-machine number into driver config and so into the
+    /// def hash of every consumer, and `heph validate` cannot catch it.
+    fn resource<'v>(
+        eval: &mut Evaluator<'v, '_, '_>,
+        #[starlark(require = pos)] name: &str,
+    ) -> starlark::Result<Value<'v>> {
+        let heap = eval.heap();
+        match host_resource(name).map_err(starlark::Error::new_other)? {
+            HostAmount::Cores(c) => Ok(heap.alloc(c)),
+            HostAmount::Bytes(b) => Ok(heap.alloc(b)),
+        }
     }
 }
 
@@ -2368,6 +2581,10 @@ pub(crate) struct BuildFileLoader {
     loads: Arc<LoadRegistry>,
     /// This loader's identity in [`LoadRegistry`]'s wait-for graph.
     chain: u64,
+    /// Whether the evaluation is cancelled: stops a Starlark plugin's
+    /// evaluation that a function call started. Never, unless set
+    /// ([`Self::with_cancel`]).
+    cancel: CancelCheck,
 }
 
 impl BuildFileLoader {
@@ -2399,7 +2616,19 @@ impl BuildFileLoader {
             packages,
             loads,
             chain,
+            cancel: Arc::new(|| false),
         }
+    }
+
+    /// Stops a Starlark plugin's evaluation, started by a function call of
+    /// this loader's packages, once `cancel` answers true. Only tests set it
+    /// so far: a package evaluation is shared by every request that asks for
+    /// it (`run_pkg_for`'s single flight), so one request's token
+    /// must not cancel it for the others.
+    #[cfg(test)]
+    pub(crate) fn with_cancel(mut self, cancel: CancelCheck) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// The Starlark globals for this loader, built once from the function
@@ -3324,9 +3553,11 @@ fn eval_ast(
     // inside the closure, returning the frozen result. The `targets`/`states`
     // sinks are owned outside so they survive after the closure drops `extra`.
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
-        let extra = Extra {
+        let extra = Extra::Package(PackageEval {
             pkg,
             root: &loader.root,
+            registry: &loader.registry,
+            cancel: &loader.cancel,
             cell: std::cell::RefCell::new(None),
             capture_provenance,
             source_file: std::cell::RefCell::default(),
@@ -3352,7 +3583,7 @@ fn eval_ast(
                 let packages = Arc::clone(&loader.packages);
                 Box::new(move || packages.get())
             },
-        };
+        });
         let scoped = ScopedLoader {
             inner: loader,
             current_pkg: pkg,
@@ -3943,6 +4174,32 @@ pub(crate) mod tests {
 
     pub(crate) fn source_loader(root: PathBuf) -> BuildFileLoader {
         source_loader_with(root, crate::pluginbuildfile::types::DriverKwargs::empty())
+    }
+
+    /// [`source_loader`] whose BUILD files see `registry`'s functions.
+    pub(crate) fn registry_loader(
+        root: PathBuf,
+        registry: Arc<FunctionRegistry>,
+    ) -> BuildFileLoader {
+        let patterns = vec![glob::Pattern::new("BUILD").unwrap()];
+        let walker = Arc::new(CachedWalker::disabled());
+        BuildFileLoader::new(
+            root.clone(),
+            patterns.clone(),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            registry,
+            crate::pluginbuildfile::types::DriverKwargs::empty(),
+            Arc::new(OnceLock::new()),
+            Arc::clone(&walker),
+            Arc::new(PackageList::new(
+                root,
+                patterns,
+                Arc::new(hwalk::Ignore::default()),
+                walker,
+            )),
+            Arc::default(),
+        )
     }
 
     /// [`source_loader`], exposing `kwargs` as `heph.types.<driver>.Kwargs`.
