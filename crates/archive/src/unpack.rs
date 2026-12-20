@@ -98,7 +98,9 @@
 //! [`gz_file_name`]), held to the same rules as a tar's file entry, `include`
 //! and `executable` included.
 
-use crate::{DIR_MODE, Format, Limits, file_mode};
+use crate::decode::{DecodedFile, Hashing};
+use crate::portable::{NodeKind, PortableNames, TreeViolation};
+use crate::{DIR_MODE, Format, LimitExceeded, Limits, file_mode};
 use anyhow::{Context as _, bail};
 use hcore::hartifactcontent::StopRead;
 use std::collections::VecDeque;
@@ -253,6 +255,17 @@ pub struct UnpackOptions {
     pub executable: Executable,
     /// How much the archive may unpack to.
     pub limits: Limits,
+    /// Hold every entry's name to [`crate::portable`]'s rules: UTF-8, a
+    /// component at most 255 bytes and a path at most 1,024, no `\` or
+    /// control character, and no two names that are one after Unicode
+    /// normalization and case folding, in the leaf or any parent. Checked
+    /// for every entry, left out or not, before anything is written for it,
+    /// so the same archive fails the same way on Linux and on macOS. A
+    /// refusal carries a [`TreeViolation`] in its chain.
+    pub portable_names: bool,
+    /// Refuse every symlink, hard link, device and fifo entry with a
+    /// [`TreeViolation`], instead of only devices and fifos.
+    pub no_links: bool,
 }
 
 /// Unpack `archive` (in `format`) into `dest`, which must not exist yet.
@@ -266,12 +279,41 @@ pub fn unpack(
     dest: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> anyhow::Result<usize> {
+    unpack_impl(archive, format, opts, dest, cancelled, false).map(|(n, _)| n)
+}
+
+/// [`unpack`] in `decode`'s mode: no directory is created but as a file's
+/// parent (so the tree holds no empty one), each file is hashed as it is
+/// written, a `tar.gz` or `tar.zst` stream is read to its end so trailing
+/// garbage or a corrupt frame fails, and the files are returned sorted by
+/// their path's bytes.
+pub(crate) fn unpack_recorded(
+    archive: &Path,
+    format: Format,
+    opts: UnpackOptions,
+    dest: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> anyhow::Result<Vec<DecodedFile>> {
+    let (_, files) = unpack_impl(archive, format, opts, dest, cancelled, true)?;
+    Ok(files.unwrap_or_default())
+}
+
+fn unpack_impl(
+    archive: &Path,
+    format: Format,
+    opts: UnpackOptions,
+    dest: &Path,
+    cancelled: &dyn Fn() -> bool,
+    record: bool,
+) -> anyhow::Result<(usize, Option<Vec<DecodedFile>>)> {
     let UnpackOptions {
         strip_components,
         include,
         support,
         executable,
         limits,
+        portable_names,
+        no_links,
     } = opts;
     if include.is_empty() && !support.is_empty() {
         bail!("`support_files` needs `include`: without it every file is the output");
@@ -300,14 +342,25 @@ pub fn unpack(
         limits,
         cancelled,
     );
+    if portable_names {
+        tree.names = Some(PortableNames::new());
+    }
+    tree.no_links = no_links;
+    if record {
+        tree.record = Some(Vec::new());
+    }
     match format {
         Format::Tar => unpack_tar(StopRead::new(&mut reader, cancelled), &mut tree)?,
         // Multi-member: a gzip stream may be several members back to back
         // (`cat a.gz b.gz`, pigz), and `gzip -d` reads them all. Read only
-        // to tar's end marker, so the last member's trailer is not verified.
+        // to tar's end marker, so the last member's trailer is not verified,
+        // except when recording, which reads to the stream's end.
         Format::TarGz => {
             let mut gz = flate2::read::MultiGzDecoder::new(reader);
             unpack_tar(StopRead::new(&mut gz, cancelled), &mut tree)?;
+            if record {
+                drain(&mut gz, &mut tree).context("read the gzip stream to its end")?;
+            }
         }
         // Multi-stream, as `xz -d` reads `cat a.xz b.xz`.
         Format::TarXz => {
@@ -331,6 +384,9 @@ pub fn unpack(
             let mut zst =
                 zstd::stream::read::Decoder::with_buffer(reader).context("open zstd stream")?;
             unpack_tar(StopRead::new(&mut zst, cancelled), &mut tree)?;
+            if record {
+                drain(&mut zst, &mut tree).context("read the zstd stream to its end")?;
+            }
         }
         Format::Zip => unpack_zip(reader, &mut tree)?,
     }
@@ -424,26 +480,29 @@ fn unpack_tar(reader: impl Read, tree: &mut Tree<'_>) -> anyhow::Result<()> {
     for entry in archive.entries().context("read tar entries")? {
         tree.entry()?;
         let mut entry = entry.context("read tar entry")?;
-        let path = utf8(&entry.path_bytes(), "entry path")?.to_string();
+        let path = tree.entry_path(&entry.path_bytes())?.to_string();
         let kind = entry.header().entry_type();
         let mode = entry.header().mode().unwrap_or(0o644);
         let result = match kind {
             EntryType::Regular | EntryType::Continuous => tree.file(&path, &mut entry, mode),
             EntryType::Directory => tree.dir(&path),
-            EntryType::Symlink => {
+            EntryType::Symlink => tree.refuse_link(&path, NodeKind::Symlink).and_then(|()| {
                 let target = link_name(&entry)?;
                 tree.symlink(&path, &target)
-            }
-            EntryType::Link => {
+            }),
+            EntryType::Link => tree.refuse_link(&path, NodeKind::HardLink).and_then(|()| {
                 let target = link_name(&entry)?;
                 tree.hardlink(&path, &target)
-            }
+            }),
             // Metadata records (pax/GNU long names are folded into the entry
             // they describe by `tar`; a pax *global* header is yielded alone).
             EntryType::XGlobalHeader | EntryType::XHeader => Ok(()),
-            EntryType::Char | EntryType::Block | EntryType::Fifo => {
-                Err(anyhow::anyhow!("device and fifo entries are refused"))
-            }
+            EntryType::Char | EntryType::Block => tree
+                .refuse_link(&path, NodeKind::Device)
+                .and_then(|()| Err(anyhow::anyhow!("device and fifo entries are refused"))),
+            EntryType::Fifo => tree
+                .refuse_link(&path, NodeKind::Fifo)
+                .and_then(|()| Err(anyhow::anyhow!("device and fifo entries are refused"))),
             other => Err(anyhow::anyhow!("unsupported tar entry type {other:?}")),
         }
         // Whatever the entry left unread (all of a file left out or
@@ -481,23 +540,32 @@ fn unpack_zip<R: Read + std::io::Seek>(reader: R, tree: &mut Tree<'_>) -> anyhow
         let mut file = archive
             .by_index(i)
             .with_context(|| format!("read zip entry #{i}"))?;
-        let path = utf8(file.name_raw(), "entry path")?.to_string();
+        let path = tree.entry_path(file.name_raw())?.to_string();
         let mode = file.unix_mode();
         let file_type = mode.map_or(0, |m| m & S_IFMT);
         let result = if file.is_dir() {
             tree.dir(&path)
         } else if file.is_symlink() {
-            let mut target = Vec::new();
-            (&mut file)
-                .take(MAX_LINK_TARGET as u64 + 1)
-                .read_to_end(&mut target)
-                .context("read symlink target")?;
-            utf8(&target, "link target").and_then(|t| tree.symlink(&path, t))
+            tree.refuse_link(&path, NodeKind::Symlink).and_then(|()| {
+                let mut target = Vec::new();
+                (&mut file)
+                    .take(MAX_LINK_TARGET as u64 + 1)
+                    .read_to_end(&mut target)
+                    .context("read symlink target")?;
+                utf8(&target, "link target").and_then(|t| tree.symlink(&path, t))
+            })
         } else if file_type != 0 && file_type != S_IFREG && file_type != S_IFDIR {
-            Err(anyhow::anyhow!(
-                "device and fifo entries are refused (unix mode {:o})",
-                mode.unwrap_or(0)
-            ))
+            let kind = match file_type {
+                0o010_000 => NodeKind::Fifo,
+                0o020_000 | 0o060_000 => NodeKind::Device,
+                _ => NodeKind::Other,
+            };
+            tree.refuse_link(&path, kind).and_then(|()| {
+                Err(anyhow::anyhow!(
+                    "device and fifo entries are refused (unix mode {:o})",
+                    mode.unwrap_or(0)
+                ))
+            })
         } else {
             tree.file(&path, &mut file, mode.unwrap_or(0o644))
         };
@@ -580,6 +648,13 @@ struct Tree<'a> {
     candidates: Vec<String>,
     candidate_count: u64,
     exec: Exec,
+    /// [`UnpackOptions::portable_names`]'s checker, when set.
+    names: Option<PortableNames>,
+    /// [`UnpackOptions::no_links`].
+    no_links: bool,
+    /// `decode`'s mode ([`unpack_recorded`]): every file written, with its
+    /// digest, and no directory made but as a parent.
+    record: Option<Vec<DecodedFile>>,
 }
 
 /// How many entry paths an error lists.
@@ -665,7 +740,37 @@ impl<'a> Tree<'a> {
                 Executable::Matching(g) if g.is_empty() => Exec::Archive,
                 Executable::Matching(g) => Exec::Matching(Selector::new(g)),
             },
+            names: None,
+            no_links: false,
+            record: None,
         }
+    }
+
+    /// An entry's raw path as UTF-8: a name only some filesystems can spell
+    /// (APFS refuses invalid UTF-8) would unpack differently per platform.
+    /// Under `portable_names` the refusal is a [`TreeViolation`].
+    fn entry_path<'r>(&self, raw: &'r [u8]) -> anyhow::Result<&'r str> {
+        if self.names.is_some() {
+            return std::str::from_utf8(raw)
+                .map_err(|_utf8| anyhow::Error::new(TreeViolation::NotUtf8 { raw: raw.to_vec() }));
+        }
+        utf8(raw, "entry path")
+    }
+
+    /// Under `no_links`, refuse the entry at `raw`, which is a `kind` (a
+    /// link, a device or a fifo), with a [`TreeViolation`] naming its path.
+    fn refuse_link(&self, raw: &str, kind: NodeKind) -> anyhow::Result<()> {
+        if !self.no_links {
+            return Ok(());
+        }
+        let path = match self.components(raw) {
+            Ok(Some(comps)) => comps.join("/"),
+            _ => raw.to_string(),
+        };
+        Err(anyhow::Error::new(TreeViolation::NotFileOrDir {
+            path,
+            kind,
+        }))
     }
 
     /// Whether the file, symlink or hard link at `comps` is extracted:
@@ -734,11 +839,17 @@ impl<'a> Tree<'a> {
 
     /// [`Self::components`] of an entry's own path, remembering the first
     /// few that `strip_components` removed whole.
-    fn entry_components(&mut self, raw: &str) -> anyhow::Result<Option<Vec<String>>> {
+    /// Under `portable_names` the path is checked against every path seen
+    /// before; `is_dir` says whether the entry is a directory.
+    fn entry_components(&mut self, raw: &str, is_dir: bool) -> anyhow::Result<Option<Vec<String>>> {
         let comps = self.components(raw)?;
         // With no strip, only `.` entries come out empty: nothing to report.
         if comps.is_none() && self.strip > 0 && self.stripped.len() < STRIPPED_SHOWN {
             self.stripped.push(raw.to_string());
+        }
+        if let (Some(names), Some(comps)) = (self.names.as_mut(), comps.as_ref()) {
+            let parts: Vec<&str> = comps.iter().map(String::as_str).collect();
+            names.check(&parts, is_dir)?;
         }
         Ok(comps)
     }
@@ -750,10 +861,7 @@ impl<'a> Tree<'a> {
         }
         self.entries += 1;
         if self.entries > self.limits.max_entries {
-            bail!(
-                "the archive has more than {} entries; raise `max_entries` if it is meant to",
-                self.limits.max_entries
-            );
+            return Err(LimitExceeded::Entries(self.limits.max_entries).into());
         }
         Ok(())
     }
@@ -782,10 +890,7 @@ impl<'a> Tree<'a> {
     }
 
     fn too_many_bytes(&self) -> anyhow::Error {
-        anyhow::anyhow!(
-            "the archive unpacks to more than {} bytes; raise `max_bytes` if it is meant to",
-            self.limits.max_bytes
-        )
+        LimitExceeded::Bytes(self.limits.max_bytes).into()
     }
 
     /// An archive path's components below the root, after `strip_components`,
@@ -844,11 +949,12 @@ impl<'a> Tree<'a> {
     }
 
     fn dir(&mut self, raw: &str) -> anyhow::Result<()> {
-        let Some(comps) = self.entry_components(raw)? else {
+        let Some(comps) = self.entry_components(raw, true)? else {
             return Ok(());
         };
-        // With `include`, only what an extracted entry needs is created.
-        if self.include.is_some() {
+        // With `include`, and when recording, only what an extracted entry
+        // needs is created.
+        if self.include.is_some() || self.record.is_some() {
             return Ok(());
         }
         self.parents(&comps)?;
@@ -868,7 +974,7 @@ impl<'a> Tree<'a> {
     }
 
     fn file(&mut self, raw: &str, data: &mut dyn Read, mode: u32) -> anyhow::Result<()> {
-        let Some(comps) = self.entry_components(raw)? else {
+        let Some(comps) = self.entry_components(raw, false)? else {
             return Ok(());
         };
         // Left out: not written. A tar's bytes are read past and counted by
@@ -892,8 +998,14 @@ impl<'a> Tree<'a> {
         // without reading the rest of a bomb.
         let left = self.bytes_left();
         let mut guarded = StopRead::new(data, self.cancelled).take(left.saturating_add(1));
-        let n = std::io::copy(&mut guarded, &mut out)
-            .with_context(|| format!("write {}", path.display()))?;
+        let (n, digest) = if self.record.is_some() {
+            let mut hashing = Hashing::new(&mut out);
+            let n = std::io::copy(&mut guarded, &mut hashing);
+            (n, Some(hashing.finish()))
+        } else {
+            (std::io::copy(&mut guarded, &mut out), None)
+        };
+        let n = n.with_context(|| format!("write {}", path.display()))?;
         if n > left {
             return Err(self.too_many_bytes());
         }
@@ -901,12 +1013,19 @@ impl<'a> Tree<'a> {
         drop(out);
         let mode = self.file_mode_of(&comps, file_mode(mode));
         set_mode(&path, mode)?;
+        if let (Some(files), Some(sha256)) = (self.record.as_mut(), digest) {
+            files.push(DecodedFile {
+                relpath: comps.join("/"),
+                sha256,
+                executable: mode & 0o111 != 0,
+            });
+        }
         self.written += 1;
         Ok(())
     }
 
     fn symlink(&mut self, raw: &str, target: &str) -> anyhow::Result<()> {
-        let Some(comps) = self.entry_components(raw)? else {
+        let Some(comps) = self.entry_components(raw, false)? else {
             return Ok(());
         };
         if !self.included(&comps)? {
@@ -952,7 +1071,7 @@ impl<'a> Tree<'a> {
     /// A hard link names an entry already extracted; it is written as a copy,
     /// so the output holds no inode shared with anything.
     fn hardlink(&mut self, raw: &str, target: &str) -> anyhow::Result<()> {
-        let Some(comps) = self.entry_components(raw)? else {
+        let Some(comps) = self.entry_components(raw, false)? else {
             return Ok(());
         };
         if !self.included(&comps)? {
@@ -1013,7 +1132,17 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    fn finish(self) -> anyhow::Result<usize> {
+    fn finish(mut self) -> anyhow::Result<(usize, Option<Vec<DecodedFile>>)> {
+        let mut record = self.record.take();
+        let written = self.check_finished()?;
+        if let Some(files) = record.as_mut() {
+            // `String`'s order is its UTF-8 bytes' order.
+            files.sort_unstable_by(|a, b| a.relpath.cmp(&b.relpath));
+        }
+        Ok((written, record))
+    }
+
+    fn check_finished(self) -> anyhow::Result<usize> {
         // First: a typo in a pattern is likelier than an empty archive, and
         // this error says what the pattern was matched against.
         for (option, sel) in [("include", &self.include), ("support_files", &self.support)] {

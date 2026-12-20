@@ -14,16 +14,52 @@
 //! does not compile or link the codecs.
 
 #[cfg(feature = "codec")]
+pub mod decode;
+#[cfg(feature = "codec")]
+pub mod portable;
+#[cfg(feature = "codec")]
 mod unpack;
 #[cfg(feature = "codec")]
 mod write;
 
+#[cfg(feature = "codec")]
+pub use decode::{Decoded, DecodedFile, Encoding, decode};
+#[cfg(feature = "codec")]
+pub use portable::{NodeKind, TreeViolation, check_tree};
 #[cfg(feature = "codec")]
 pub use unpack::{Executable, Globs, UnpackOptions, gz_holds_tar, unpack};
 #[cfg(feature = "codec")]
 pub use write::{GZIP_LEVEL, Member, WriteOptions, ZIP_DEFLATE_LEVEL, ZSTD_LEVEL, write};
 
 use anyhow::Context as _;
+
+/// A [`Limits`] bound an archive or a decoded file went over, carried in the
+/// error's chain so a caller can word it for its own users without reading
+/// the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitExceeded {
+    /// More entries than this.
+    Entries(u64),
+    /// More bytes decoded than this.
+    Bytes(u64),
+}
+
+impl std::fmt::Display for LimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Entries(n) => write!(
+                f,
+                "the archive has more than {n} entries; raise `max_entries` if it is meant to"
+            ),
+            Self::Bytes(n) => write!(
+                f,
+                "the archive unpacks to more than {n} bytes; raise `max_bytes` if it is meant to"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LimitExceeded {}
 
 /// How much one archive may unpack to. Exceeding either fails the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
