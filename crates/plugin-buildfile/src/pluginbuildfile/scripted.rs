@@ -112,6 +112,12 @@ pub struct ScriptedPlugin {
     /// Every module the entry reaches, by plugin path.
     pub(crate) modules: BTreeMap<String, PluginModule>,
     pub(crate) exports: Vec<Export>,
+    /// The entry's frozen module, once the plugin's modules have evaluated:
+    /// at the first call of one of its functions, one evaluation at a time; a
+    /// failure is not kept, so the next caller evaluates again.
+    evaluated: once_cell::sync::OnceCell<starlark::environment::FrozenModule>,
+    /// How many evaluations started, finished or not.
+    evaluations: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for ScriptedPlugin {
@@ -156,6 +162,8 @@ impl ScriptedPlugin {
             entry: entry.to_owned(),
             modules,
             exports,
+            evaluated: once_cell::sync::OnceCell::new(),
+            evaluations: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -709,6 +717,8 @@ fn intern(name: &str) -> &'static str {
     names.insert(leaked);
     leaked
 }
+
+pub(crate) mod evaluate;
 
 #[cfg(test)]
 mod tests;
