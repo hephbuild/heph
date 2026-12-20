@@ -9,8 +9,11 @@ use std::sync::Arc;
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
-    /// Re-download every plugin even if already cached (clears
-    /// `~/.heph/plugins/<os>-<arch>/` first).
+    /// Re-fetch every plugin asset this workspace resolves
+    ///
+    /// Removes those assets (and the `url:` manifests) from the plugin store
+    /// first, and nothing else; an asset another process holds is skipped
+    /// and named, with its holder.
     #[arg(long)]
     pub force: bool,
     #[command(flatten)]
@@ -25,6 +28,9 @@ pub struct Resolved {
     providers: Vec<String>,
     /// Every registered driver, by full name, sorted.
     drivers: Vec<String>,
+    /// Under `--force`: each stored asset left in place because a process
+    /// holds it, as `<key>: skipped, <holder>`.
+    held_assets: Vec<String>,
 }
 
 pub fn execute(
@@ -41,9 +47,16 @@ async fn execute_async(
     session: &Arc<SessionSlot>,
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
-    if args.force {
+    // Before the engine is built, so this process holds nothing yet: a
+    // skipped asset is another process's.
+    let forced = if args.force {
+        let (root, plugins) = bootstrap::workspace_plugins()?;
+        let removal = crate::engine::PluginLoad::user()?.force(&plugins, &root)?;
         crate::engine::remove_legacy_plugin_cache()?;
-    }
+        Some(super::gc::PluginSweep::of(&removal))
+    } else {
+        None
+    };
 
     // Building the engine resolves every `plugins:` entry end to end: built-ins
     // are instantiated, and each `path:`/`url:` plugin's manifest is read (a
@@ -58,11 +71,19 @@ async fn execute_async(
     providers.sort();
     drivers.sort();
 
+    let forced = forced.unwrap_or_default();
     if args.out.enabled() {
-        let resolved = Resolved { providers, drivers };
+        let resolved = Resolved {
+            providers,
+            drivers,
+            held_assets: forced.skipped,
+        };
         return args.out.record(&resolved, &output::never_cancelled);
     }
     let mut out = std::io::stdout().lock();
+    forced
+        .write("Removed", &mut out)
+        .context("writing the removed plugin assets")?;
     writeln!(
         out,
         "plugins resolved \u{2713} ({} providers, {} drivers)\n  providers: {}\n  drivers:   {}",
@@ -83,6 +104,7 @@ mod tests {
         output::check_keys(&Resolved {
             providers: vec!["fs".to_string()],
             drivers: vec!["exec".to_string()],
+            held_assets: vec![],
         })
     }
 }

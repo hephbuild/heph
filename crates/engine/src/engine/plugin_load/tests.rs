@@ -50,6 +50,113 @@ fn legacy_plugin_cache_removed() {
     assert!(!remove_legacy_plugin_cache_in(dir.path()).expect("again"));
 }
 
+/// Stores `bytes` as an `identity` file asset and drops the hold: an entry
+/// nothing holds, as a previous run leaves it.
+fn store_file(e: &Env, bytes: &[u8]) -> hplugin_store::StoreKey {
+    let src = e.dir.path().join(format!("src-{}", hex::encode(bytes)));
+    std::fs::write(&src, bytes).expect("write source");
+    let variant = hplugin_store::Variant {
+        encoding: hplugin_store::Encoding::Identity,
+        executable: false,
+        checksum: hplugin_store::Checksum::parse(&sum(bytes)).expect("checksum"),
+    };
+    let held = e
+        .load
+        .store
+        .ensure(&variant, &hplugin_store::FileSource::new(&src), &|| false)
+        .expect("store");
+    held.key()
+}
+
+/// Plugin `p` with start-up asset `lib` and lazy asset `data`, both beside
+/// its `path:` manifest (so stored, not used in place).
+fn lib_and_data(e: &Env) -> PathBuf {
+    let dir = e.dir.path().join("p");
+    write_files(&dir, &[("lib.bin", b"lib"), ("data.bin", b"data")]);
+    write_manifest(
+        &dir,
+        &manifest(
+            "p",
+            "a.f",
+            json!({"functions": "lib"}),
+            json!({"lib": url_asset("lib.bin", b"lib"), "data": url_asset("data.bin", b"data")}),
+        ),
+    )
+}
+
+/// `resolve-plugins --force` removes the assets the workspace references,
+/// start-up or lazy, and nothing else; the start-up asset the loaded plugin
+/// holds is skipped and named with its holder.
+#[test]
+fn force_reports_held_assets() {
+    let mut e = env();
+    let (a, _) = two_hosts(&mut e);
+    let m = lib_and_data(&e);
+    e.load(&[path_spec(&m)]).expect("loads");
+    a.calls().clear();
+    let data = store_file(&e, b"data");
+    let other = store_file(&e, b"other");
+
+    let removal = e.load.force(&[path_spec(&m)], &e.ws()).expect("force");
+    assert_eq!(removal.removed, vec![data]);
+    assert_eq!(
+        removal.skipped,
+        vec![hplugin_store::Skipped {
+            key: file_key(b"lib"),
+            holder: hplugin_store::Holder::ThisProcess,
+        }]
+    );
+    let line = removal.skipped[0].to_string();
+    assert_eq!(
+        line,
+        format!("{}: skipped, held by this process", file_key(b"lib"))
+    );
+    assert!(
+        e.load.store.entry_dir(&other).exists(),
+        "an asset the workspace does not reference is not touched"
+    );
+}
+
+/// `tool gc` keeps what the workspace references, whatever its age, and
+/// removes an old unreferenced asset; a `url:` manifest's own entry counts
+/// as referenced.
+#[test]
+fn gc_keeps_what_the_workspace_references() {
+    let mut e = env();
+    two_hosts(&mut e);
+    let m = lib_and_data(&e);
+    let v = manifest(
+        "q",
+        "a.f",
+        json!({"functions": "lib"}),
+        json!({"lib": url_asset("qlib", b"qlib")}),
+    );
+    let bytes = v.to_string().into_bytes();
+    let srv = serve(vec![
+        ("/q.json", vec![Resp::Body(bytes.clone())]),
+        ("/qlib", vec![Resp::Body(b"qlib".to_vec())]),
+    ]);
+    let specs = [path_spec(&m), url_spec(&srv.url("/q.json"), &sum(&bytes))];
+    e.load(&specs).expect("loads");
+    // The next run: nothing of this workspace is held.
+    e.next_run(2);
+    let data = store_file(&e, b"data");
+    let other = store_file(&e, b"other");
+
+    let later = std::time::SystemTime::now() + Duration::from_secs(31 * 24 * 60 * 60);
+    let removal = e.load.gc(&specs, &e.ws(), later).expect("gc");
+    assert_eq!(removal.removed, vec![other]);
+    assert!(removal.skipped.is_empty(), "{:?}", removal.skipped);
+    for key in [file_key(b"lib"), data, file_key(b"qlib"), file_key(&bytes)] {
+        assert!(e.load.store.entry_dir(&key).exists(), "{key} kept");
+    }
+    assert_eq!(
+        srv.hits("/q.json"),
+        1,
+        "the manifest is read from the store"
+    );
+}
+
 /// An engine on a temp workspace, with a temp plugin store selecting
 /// linux/amd64 and drawing nothing.
 struct Env {
