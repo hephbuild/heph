@@ -32,6 +32,7 @@ use hplugin::lsp::{
 use hplugin::provider::Provider as _;
 use hplugin::provider::{MetaDecl, StateField, StateSchema, TargetMeta};
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
+use plugin_buildfile::pluginbuildfile::scripted::{FileError, PluginFiles, ScriptedPlugin};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -269,6 +270,59 @@ impl PluginFn for JoinFn {
 }
 
 fn registry() -> Arc<FunctionRegistry> {
+    Arc::new(base_registry())
+}
+
+/// Where the Starlark plugin `node` lives in the workspace: its one asset,
+/// `src`, is this directory (a `local` tree).
+const NODE_PLUGIN_DIR: &str = "plugins/node";
+
+/// The `node` plugin's files: `src/functions.star` exports `app`, which loads
+/// a private helper from `src/lib/util.star` through `//` (the plugin root).
+const NODE_ENTRY: &str = "load(\"//src/lib/util.star\", \"_label\")\n\ndef app(name: str, port: int = 8080):\n    \"\"\"Declare a node app.\"\"\"\n    target(name = _label(name), driver = \"exec\", cmd = \"node\")\n";
+const NODE_UTIL: &str = "def _label(name):\n    return name + \"-app\"\n";
+
+/// The `node` plugin's `src` asset over a directory, as the engine's held
+/// tree reads a `local` one.
+struct DirFiles(PathBuf);
+
+impl DirFiles {
+    fn file(&self, path: &str) -> Option<PathBuf> {
+        path.strip_prefix("src/").map(|rel| self.0.join(rel))
+    }
+}
+
+impl PluginFiles for DirFiles {
+    fn read(&self, path: &str) -> Result<String, FileError> {
+        let file = self.file(path).ok_or_else(|| FileError::NotStartup {
+            asset: path.split('/').next().unwrap_or(path).to_owned(),
+        })?;
+        std::fs::read_to_string(file).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => FileError::Missing,
+            _ => FileError::Other(e.into()),
+        })
+    }
+}
+
+/// [`registry`] plus the Starlark plugin `node`, its files written under
+/// [`NODE_PLUGIN_DIR`] of `root`.
+fn registry_with_node(root: &Path) -> Arc<FunctionRegistry> {
+    let dir = root.join(NODE_PLUGIN_DIR);
+    std::fs::create_dir_all(dir.join("lib")).expect("mkdir plugin");
+    std::fs::write(dir.join("functions.star"), NODE_ENTRY).expect("write entry");
+    std::fs::write(dir.join("lib/util.star"), NODE_UTIL).expect("write util");
+    let plugin = Arc::new(
+        ScriptedPlugin::parse("node", "1.0.0", "src/functions.star", &DirFiles(dir))
+            .expect("node parses"),
+    );
+    let mut registry = base_registry();
+    registry
+        .insert("node", plugin.function_defs())
+        .expect("insert node");
+    Arc::new(registry)
+}
+
+fn base_registry() -> FunctionRegistry {
     let mut registry = FunctionRegistry::default();
     registry
         .insert(
@@ -289,7 +343,7 @@ fn registry() -> Arc<FunctionRegistry> {
             }],
         )
         .expect("insert fs.join");
-    Arc::new(registry)
+    registry
 }
 
 fn field(name: &str, ty: ParamType, doc: &str, required: bool) -> DriverField {
@@ -692,9 +746,21 @@ impl Lsp {
         options: plugin_buildfile::pluginbuildfile::LspRunOptions,
         buildfile: hplugin::config::Options,
     ) -> Lsp {
+        Lsp::with_registry(gate, options, buildfile, |_| registry())
+    }
+
+    /// [`Lsp::with_buildfile`], the engine's function registry built by
+    /// `registry` over the workspace root.
+    fn with_registry(
+        gate: Option<Arc<Gate>>,
+        options: plugin_buildfile::pluginbuildfile::LspRunOptions,
+        buildfile: hplugin::config::Options,
+        registry: impl FnOnce(&Path) -> Arc<FunctionRegistry>,
+    ) -> Lsp {
         let dir = tempfile::tempdir().expect("tempdir");
         // Canonical, so macOS `/var` vs `/private/var` never splits a path.
         let root = dir.path().canonicalize().expect("canonical root");
+        let registry = registry(&root);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -704,7 +770,7 @@ impl Lsp {
         let attached = Arc::new(Attached::default());
         let engine: Arc<dyn LspEngine> = Arc::new(FakeEngine {
             root,
-            registry: registry(),
+            registry,
             gate: gate.clone(),
             buildfile,
             listed: Arc::clone(&listed),
@@ -743,6 +809,19 @@ impl Lsp {
                 ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
             },
         )
+    }
+
+    /// [`Lsp::start`], the registry holding the Starlark plugin `node` too
+    /// ([`registry_with_node`]).
+    fn with_node_plugin() -> Lsp {
+        let mut lsp = Lsp::with_registry(
+            None,
+            plugin_buildfile::pluginbuildfile::LspRunOptions::default(),
+            hplugin::config::Options::default(),
+            registry_with_node,
+        );
+        lsp.initialize();
+        lsp
     }
 
     /// A server, initialized with default client capabilities.
@@ -3289,6 +3368,20 @@ fn broken_unclosed_load_offers_symbols() {
     let mut lsp = Lsp::workspace();
     let doc = lsp.open("BUILD", "load(\"//x:y.star\", \"f│");
     assert_eq!(labels(&lsp.completion(&doc)), vec!["foo", "fun"]);
+}
+
+/// `heph.plugin` is defined only inside a plugin module: `heph.│` in a BUILD
+/// file offers every plugin, a Starlark one included, but never `plugin`.
+#[test]
+fn heph_plugin_refused_in_build() {
+    let mut lsp = Lsp::with_node_plugin();
+    let doc = lsp.open("BUILD", "x = heph.│\n");
+    assert_eq!(
+        labels(&lsp.completion(&doc)),
+        vec!["core", "fs", "node", "types"]
+    );
+    let doc = lsp.open("a/BUILD", "x = heph.pl│\n");
+    assert_eq!(labels(&lsp.completion(&doc)), Vec::<String>::new());
 }
 
 #[test]
