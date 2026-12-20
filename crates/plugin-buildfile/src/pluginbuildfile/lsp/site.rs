@@ -452,6 +452,34 @@ impl Degraded {
     }
 }
 
+/// The call whose arguments the cursor is in, for signature help: the
+/// innermost round bracket open at the cursor whose `(` follows a name path
+/// (`f(`, `heph.node.app(`; not `def f(`, not `x().f(`, not a grouping or
+/// tuple paren). It is read beside the site, not instead of it: the cursor
+/// in `heph.node.app(name = "//a:│")` is an `address` site and also argument
+/// 0 of `heph.node.app`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CallArg {
+    /// The callee's dotted path: `["heph", "node", "app"]`.
+    pub callee: Vec<String>,
+    /// The 0-based argument under the cursor: the commas written directly
+    /// inside the call before it.
+    pub index: usize,
+    /// The argument's keyword, once its `name =` is written before the
+    /// cursor.
+    pub keyword: Option<String>,
+}
+
+impl CallArg {
+    fn to_json(&self) -> Value {
+        json!({
+            "callee": self.callee.join("."),
+            "index": self.index,
+            "keyword": self.keyword,
+        })
+    }
+}
+
 /// The resolver's answer: the site, why it is empty when it is, and what a
 /// present answer could not do in full.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,6 +487,8 @@ pub(crate) struct Resolution {
     pub site: Site,
     pub reason: Option<Reason>,
     pub degraded: Vec<Degraded>,
+    /// The call the cursor is an argument of, whatever the site.
+    pub call_arg: Option<CallArg>,
 }
 
 impl Resolution {
@@ -467,12 +497,19 @@ impl Resolution {
             site: Site::None,
             reason: Some(reason),
             degraded: Vec::new(),
+            call_arg: None,
         }
     }
 
+    /// `call_arg` rides inside the `site` object, present only when the
+    /// cursor is in a call's arguments.
     pub(crate) fn to_json(&self) -> Value {
+        let mut site = self.site.to_json();
+        if let (Some(call_arg), Some(map)) = (&self.call_arg, site.as_object_mut()) {
+            map.insert("call_arg".to_string(), call_arg.to_json());
+        }
         json!({
-            "site": self.site.to_json(),
+            "site": site,
             "reason": self.reason.as_ref().map(Reason::to_json),
             "degraded": self.degraded.iter().map(Degraded::to_json).collect::<Vec<_>>(),
         })
@@ -652,6 +689,45 @@ impl Doc<'_> {
             _ => return None,
         };
         Some((builtin, c.range()))
+    }
+
+    /// The dotted name path before the round opener at `i` (`f(` is `["f"]`,
+    /// `heph.node.app(` is `["heph", "node", "app"]`). `None` for any other
+    /// bracket, a `def`'s parameter list, a path whose receiver is an
+    /// expression (`x().f(`, `"s".format(`), and a paren with no name before
+    /// it.
+    fn callee_path(&self, i: usize) -> Option<Vec<String>> {
+        if self.tok(i)?.kind != Kind::Open(Bracket::Round) {
+            return None;
+        }
+        let mut first = i.checked_sub(1)?;
+        if self.tok(first)?.kind != Kind::Ident {
+            return None;
+        }
+        while let Some(dot) = first.checked_sub(1)
+            && self.tok(dot).is_some_and(|t| t.kind == Kind::Dot)
+        {
+            // A receiver that is not a name: `x().f(`, `"s".format(`.
+            let name = dot.checked_sub(1)?;
+            if self.tok(name)?.kind != Kind::Ident {
+                return None;
+            }
+            first = name;
+        }
+        if first
+            .checked_sub(1)
+            .and_then(|j| self.tok(j))
+            .is_some_and(|t| t.kind == Kind::Keyword && self.text_of(t) == "def")
+        {
+            return None;
+        }
+        Some(
+            (first..i)
+                .step_by(2)
+                .filter_map(|j| self.tok(j))
+                .map(|t| self.text_of(t).to_string())
+                .collect(),
+        )
     }
 
     /// The closed-string content of token `t` (between its quotes).
@@ -865,12 +941,21 @@ impl Doc<'_> {
 /// Classify byte offset `o` of `doc`. `None` positions (past the end) are
 /// handled by the caller.
 pub(crate) fn resolve(doc: &Doc<'_>, o: usize) -> Resolution {
-    let site = classify(doc, o);
+    let stack = doc.open_stack(o);
+    let mut resolution = resolve_site(doc, o, &stack);
+    resolution.call_arg = call_arg(doc, o, &stack);
+    resolution
+}
+
+/// The site at `o`, given the openers still open there.
+fn resolve_site(doc: &Doc<'_>, o: usize, stack: &[usize]) -> Resolution {
+    let site = classify(doc, o, stack);
     let mut resolution = match site {
         Ok(site) => Resolution {
             site,
             reason: None,
             degraded: Vec::new(),
+            call_arg: None,
         },
         Err(reason) => return Resolution::none(reason),
     };
@@ -897,6 +982,7 @@ pub(crate) fn resolve(doc: &Doc<'_>, o: usize) -> Resolution {
                 name: name.to_string(),
             }),
             degraded: ast_degraded.into_iter().collect(),
+            call_arg: None,
         };
     }
     if let Some(line) = resolution.site.guessed() {
@@ -918,7 +1004,73 @@ pub(crate) fn resolve(doc: &Doc<'_>, o: usize) -> Resolution {
     resolution
 }
 
-fn classify(doc: &Doc<'_>, o: usize) -> Result<Site, Reason> {
+/// The call whose arguments `o` lies in (see [`CallArg`]), from the openers
+/// still open there. Only tokens before the cursor count: an argument's
+/// keyword is known once its `=` is written, and an error after the cursor
+/// changes nothing. `None` in a comment, outside any call, and when the
+/// file rebinds the callee path's first name.
+fn call_arg(doc: &Doc<'_>, o: usize, stack: &[usize]) -> Option<CallArg> {
+    if doc
+        .inside(o)
+        .and_then(|i| doc.tok(i))
+        .is_some_and(|t| t.kind == Kind::Comment)
+    {
+        return None;
+    }
+    // The innermost call wins; a list, dict or grouping paren between it and
+    // the cursor does not hide it.
+    let (open, callee) = stack
+        .iter()
+        .rev()
+        .find_map(|&i| doc.callee_path(i).map(|path| (i, path)))?;
+    if callee
+        .first()
+        .is_some_and(|root| is_rebound(doc.overlay, root))
+    {
+        return None;
+    }
+    let upto = doc.first_at_or_after(o);
+    let mut index = 0;
+    let mut arg_start = open + 1;
+    let mut i = open + 1;
+    while i < upto {
+        let Some(t) = doc.tok(i) else { break };
+        match t.kind {
+            // Still open at the cursor: everything after it is inside it.
+            Kind::Open(_) if stack.contains(&i) => break,
+            // Closed (or popped) before the cursor: skip its contents.
+            Kind::Open(_) if t.link != NO_LINK && t.link as usize > i => {
+                i = t.link as usize;
+            }
+            // Unclosed, its guessed extent ended before the cursor.
+            Kind::Open(_) => {
+                let end = doc.guessed_extent(t.start as usize);
+                i = doc.first_at_or_after(end).max(i + 1);
+                continue;
+            }
+            Kind::Comma => {
+                index += 1;
+                arg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let significant =
+        |from: usize| (from..upto).find(|&j| doc.tok(j).is_some_and(|t| t.kind != Kind::Comment));
+    let keyword = significant(arg_start).and_then(|name| {
+        let t = doc.tok(name).filter(|t| t.kind == Kind::Ident)?;
+        let eq = significant(name + 1)?;
+        (doc.tok(eq)?.kind == Kind::Equal).then(|| doc.text_of(t).to_string())
+    });
+    Some(CallArg {
+        callee,
+        index,
+        keyword,
+    })
+}
+
+fn classify(doc: &Doc<'_>, o: usize, stack: &[usize]) -> Result<Site, Reason> {
     let inside = doc.inside(o);
     let inside_tok = inside.and_then(|i| doc.tok(i)).copied();
 
@@ -927,7 +1079,6 @@ fn classify(doc: &Doc<'_>, o: usize) -> Result<Site, Reason> {
         return Err(Reason::NotASite);
     }
 
-    let stack = doc.open_stack(o);
     let innermost = stack.last().copied();
     let enclosing_call = innermost.and_then(|i| doc.call_at(i, Some(o)).map(|c| (i, c)));
 
@@ -1356,6 +1507,81 @@ mod tests {
         assert_eq!(kind(&single), "driver_value");
         assert_eq!(single.site.prefix(), double.site.prefix());
         assert_eq!(single.site.keyword(), Some("driver"));
+    }
+
+    /// `call_arg` over near misses: each fixture's callee path, argument
+    /// index and keyword, or `None` where no call's arguments hold the cursor.
+    #[test]
+    fn call_arg_table() {
+        /// The callee path, the argument index and the keyword.
+        type Want = Option<(&'static str, usize, Option<&'static str>)>;
+        let cases: &[(&str, Want)] = &[
+            ("heph.node.app(│", Some(("heph.node.app", 0, None))),
+            ("heph.node.app(│)", Some(("heph.node.app", 0, None))),
+            ("heph.node.app()│", None),
+            ("heph.node.a│pp()", None),
+            ("heph.node.app(\"a\", │", Some(("heph.node.app", 1, None))),
+            (
+                "heph.node.app(\"a\", port = │",
+                Some(("heph.node.app", 1, Some("port"))),
+            ),
+            (
+                "heph.node.app(port = 1, na│",
+                Some(("heph.node.app", 1, None)),
+            ),
+            (
+                "heph.node.app(name = \"//a:│\")",
+                Some(("heph.node.app", 0, Some("name"))),
+            ),
+            // Commas inside nested brackets and strings are not this call's.
+            (
+                "f([1, 2], {\"a\": (3, 4)}, \"x, y\", │",
+                Some(("f", 3, None)),
+            ),
+            // The cursor inside a list or a grouping paren: the call around it.
+            ("f(a, [1, 2, │", Some(("f", 1, None))),
+            ("f(a, (1, │", Some(("f", 1, None))),
+            // The inner call wins.
+            (
+                "heph.node.app(name = heph.fs.join(\"a\", │",
+                Some(("heph.fs.join", 1, None)),
+            ),
+            (
+                "heph.node.app(name = heph.fs.join(\"a\"), │",
+                Some(("heph.node.app", 1, None)),
+            ),
+            // A keyword is known once its `=` is written before the cursor.
+            ("f(port│ = 1)", Some(("f", 0, None))),
+            ("f(port =│", Some(("f", 0, Some("port")))),
+            ("f(# c\n  port = │", Some(("f", 0, Some("port")))),
+            // Not a call: a `def`'s parameters, an expression receiver, a
+            // bare paren, a comment.
+            ("def f(a, │", None),
+            ("x().f(│", None),
+            ("\"s\".format(│", None),
+            ("(1, │", None),
+            ("f(a, # c│\n", None),
+            // An unclosed call ends at the next column-0 line.
+            ("f(a, b\nx = │", None),
+            ("f(a,\n    b, │", Some(("f", 2, None))),
+            // An error after the cursor changes nothing.
+            ("f(a, │ \"unterminated\n", Some(("f", 1, None))),
+            // Non-ASCII before the cursor.
+            ("f(\"é\", │", Some(("f", 1, None))),
+        ];
+        for (fixture, want) in cases {
+            let got = at(fixture)
+                .call_arg
+                .map(|c| (c.callee.join("."), c.index, c.keyword));
+            let want = want.map(|(c, i, k)| (c.to_string(), i, k.map(str::to_string)));
+            assert_eq!(got, want, "{fixture:?}");
+        }
+    }
+
+    #[test]
+    fn call_arg_off_when_the_root_name_is_rebound() {
+        assert_eq!(with_overlay("heph.fs.join(│", &["heph"]).call_arg, None);
+        assert!(with_overlay("heph.fs.join(│", &["join"]).call_arg.is_some());
     }
 
     #[test]

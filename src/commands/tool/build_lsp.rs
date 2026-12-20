@@ -197,6 +197,20 @@ mod tests {
     }
 
     #[test]
+    fn explain_text_names_the_call_argument() {
+        let mut e = explanation();
+        e.site = serde_json::json!({
+            "kind": "address",
+            "call_arg": {"callee": "heph.node.app", "index": 1, "keyword": "port"},
+        });
+        assert_eq!(
+            e.text(),
+            "BUILD:3:7\n  site: address\n  argument 1 of: heph.node.app (keyword port)\n  \
+             reason: none (heph answers here)\n  degraded: {\"degraded\":\"ast_absent\"}"
+        );
+    }
+
+    #[test]
     fn record_keys_subset_of_fields() -> anyhow::Result<()> {
         output::check_keys(&ExplainView::from(&explanation()))
     }

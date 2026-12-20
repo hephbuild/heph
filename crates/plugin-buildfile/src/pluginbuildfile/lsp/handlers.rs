@@ -25,7 +25,7 @@ use super::context::HephLspContext;
 use super::index::SharedState;
 use super::lex::{self, Bracket, Kind, NO_LINK, Tok, Tokens};
 use super::position::{self, Encoding};
-use super::site::{ArgCall, Builtin, Call, Quote, Site, Str};
+use super::site::{ArgCall, Builtin, Call, CallArg, Quote, Site, Str};
 use crate::pluginbuildfile::provider::{DriverSource, build_files_in_dir};
 use crate::pluginbuildfile::run_file::{parse_build_file, resolve_load_target, target_base_fields};
 use crate::pluginbuildfile::scripted::{self, ScriptedPlugin};
@@ -1236,12 +1236,24 @@ pub(crate) fn def_fallback(ctx: &Ctx<'_>, offset: usize) -> Option<String> {
 /// Starlark `def` prototype (the stock renderer, so it reads like a local
 /// `def`), then its doc.
 fn function_doc(name: &str, rf: &hplugin::function::RegisteredFn) -> String {
-    use hcore::htvalue::signature::Param;
     use starlark::docs::markdown::render_doc_item_no_link;
-    use starlark::docs::{
-        DocFunction, DocItem, DocMember, DocParam, DocParams, DocReturn, DocString, DocStringKind,
-    };
+    use starlark::docs::{DocFunction, DocItem, DocMember, DocReturn, DocString, DocStringKind};
     let sig = &rf.signature;
+    let item = DocItem::Member(DocMember::Function(DocFunction {
+        docs: DocString::from_docstring(DocStringKind::Starlark, &rf.doc),
+        params: doc_params(sig),
+        ret: DocReturn {
+            docs: None,
+            typ: crate::pluginbuildfile::run_file::param_type_to_ty(&sig.returns),
+        },
+    }));
+    render_doc_item_no_link(name, &item)
+}
+
+/// A plugin function's parameters as starlark's doc model, undocumented.
+fn doc_params(sig: &hcore::htvalue::signature::FnSignature) -> starlark::docs::DocParams {
+    use hcore::htvalue::signature::Param;
+    use starlark::docs::{DocParam, DocParams};
     let ty = |p: &Param| crate::pluginbuildfile::run_file::param_type_to_ty(&p.ty);
     let to_param = |p: &Param| DocParam {
         name: p.name.to_string(),
@@ -1249,7 +1261,7 @@ fn function_doc(name: &str, rf: &hplugin::function::RegisteredFn) -> String {
         typ: ty(p),
         default_value: p.default.as_ref().map(default_repr),
     };
-    let params = DocParams {
+    DocParams {
         pos_only: Vec::new(),
         pos_or_named: sig.positional.iter().map(to_param).collect(),
         args: sig.variadic.as_ref().map(|p| DocParam {
@@ -1260,16 +1272,114 @@ fn function_doc(name: &str, rf: &hplugin::function::RegisteredFn) -> String {
         }),
         named_only: sig.named.iter().map(to_param).collect(),
         kwargs: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signature help.
+// ---------------------------------------------------------------------------
+
+/// Signature help for the call the cursor is an argument of, when its callee
+/// is a registry function (`heph.<plugin>.<fn>(`: a Starlark plugin's or a
+/// native one). The label reads like the hover's prototype; each parameter's
+/// doc comes from the function's docstring `Args:` section, which is taken
+/// out of the function's own doc. The active parameter is the keyword's when
+/// one is written, else the positional slot (the variadic past the last);
+/// with neither, it is past the last parameter, which highlights none.
+pub(crate) fn signature_help(
+    call: &CallArg,
+    registry: &hplugin::function::FunctionRegistry,
+    encoding: Encoding,
+) -> Option<lsp_types::SignatureHelp> {
+    use lsp_types::{ParameterInformation, ParameterLabel, SignatureHelp, SignatureInformation};
+    use starlark::docs::{DocFunction, DocParam, DocString, DocStringKind};
+    let [root, plugin, name] = call.callee.as_slice() else {
+        return None;
     };
-    let item = DocItem::Member(DocMember::Function(DocFunction {
-        docs: DocString::from_docstring(DocStringKind::Starlark, &rf.doc),
-        params,
-        ret: DocReturn {
-            docs: None,
-            typ: crate::pluginbuildfile::run_file::param_type_to_ty(&sig.returns),
-        },
-    }));
-    render_doc_item_no_link(name, &item)
+    if root != "heph" {
+        return None;
+    }
+    let rf = registry.get(plugin, name)?;
+    let sig = &rf.signature;
+    let f = DocFunction::from_docstring(
+        DocStringKind::Starlark,
+        doc_params(sig),
+        crate::pluginbuildfile::run_file::param_type_to_ty(&sig.returns),
+        Some(&rf.doc),
+    );
+    let markdown = |d: &DocString| {
+        let mut md = d.summary.clone();
+        if let Some(details) = &d.details {
+            md.push_str("\n\n");
+            md.push_str(details);
+        }
+        Documentation::MarkupContent(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: md,
+        })
+    };
+    let units = |label: &str| position::to_position(label, label.len(), encoding).character;
+
+    let mut label = format!("{name}(");
+    let mut parameters = Vec::new();
+    let mut push = |label: &mut String, text: String, p: Option<&DocParam>| {
+        if !label.ends_with('(') {
+            label.push_str(", ");
+        }
+        let start = units(label);
+        label.push_str(&text);
+        if let Some(p) = p {
+            parameters.push(ParameterInformation {
+                label: ParameterLabel::LabelOffsets([start, units(label)]),
+                documentation: p.docs.as_ref().map(markdown),
+            });
+        }
+    };
+    let render = |p: &DocParam| match &p.default_value {
+        Some(default) => format!("{}: {} = {default}", p.name, p.typ),
+        None => format!("{}: {}", p.name, p.typ),
+    };
+    for p in &f.params.pos_or_named {
+        push(&mut label, render(p), Some(p));
+    }
+    match &f.params.args {
+        Some(p) => push(&mut label, format!("*{}: {}", p.name, p.typ), Some(p)),
+        None if !f.params.named_only.is_empty() => push(&mut label, "*".to_string(), None),
+        None => {}
+    }
+    for p in &f.params.named_only {
+        push(&mut label, render(p), Some(p));
+    }
+    label.push_str(&format!(") -> {}", f.ret.typ));
+
+    let variadic = f.params.args.as_ref().map(|_| f.params.pos_or_named.len());
+    let active = match &call.keyword {
+        Some(k) => f
+            .params
+            .pos_or_named
+            .iter()
+            .position(|p| &p.name == k)
+            .or_else(|| {
+                f.params
+                    .named_only
+                    .iter()
+                    .position(|p| &p.name == k)
+                    .map(|i| i + f.params.pos_or_named.len() + usize::from(variadic.is_some()))
+            }),
+        None if call.index < f.params.pos_or_named.len() => Some(call.index),
+        None => variadic,
+    };
+    let active = active.unwrap_or(parameters.len()) as u32;
+    Some(SignatureHelp {
+        signatures: vec![SignatureInformation {
+            label,
+            documentation: f.docs.as_ref().map(markdown),
+            parameters: Some(parameters),
+            active_parameter: Some(active),
+        }],
+        active_signature: Some(0),
+        active_parameter: Some(active),
+    })
 }
 
 /// An htvalue default as a Starlark literal for a hover prototype.

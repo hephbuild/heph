@@ -604,6 +604,11 @@ fn capabilities(encoding: Encoding, lenses: bool) -> ServerCapabilities {
         )),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
+        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: Some(vec![",".to_string()]),
+            work_done_progress_options: lsp_types::WorkDoneProgressOptions::default(),
+        }),
         code_lens_provider: lenses.then_some(lsp_types::CodeLensOptions {
             resolve_provider: Some(false),
         }),
@@ -792,6 +797,7 @@ impl Server<'_> {
             "heph/sessions" => self.list_sessions(&req),
             "textDocument/completion" => parse(&req).map(|p| self.completion(p)),
             "textDocument/hover" => parse(&req).map(|p| self.hover(p)),
+            "textDocument/signatureHelp" => parse(&req).map(|p| self.signature_help(p)),
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
             "textDocument/formatting" => Ok(self.formatting(&req.params)),
             "textDocument/documentSymbol" => parse(&req).map(|p| self.document_symbol(p)),
@@ -1395,7 +1401,12 @@ impl Server<'_> {
         let resolution = if doc.outside_root {
             Resolution::none(site::Reason::OutsideRoot)
         } else if !ready && !matches!(resolution.site, Site::None | Site::ArgKey { .. }) {
-            Resolution::none(site::Reason::ProvidersLoading)
+            // Signature help reads the sealed function registry, not the
+            // snapshot: it answers while the snapshot loads.
+            Resolution {
+                call_arg: resolution.call_arg,
+                ..Resolution::none(site::Reason::ProvidersLoading)
+            }
         } else {
             resolution
         };
@@ -1566,6 +1577,28 @@ impl Server<'_> {
         };
         self.log("hover", &located, usize::from(hover.is_some()), started);
         hover.map_or(Value::Null, |h| {
+            serde_json::to_value(h).unwrap_or(Value::Null)
+        })
+    }
+
+    /// Signature help: heph's answer only, from the resolution's `call_arg`
+    /// and the sealed function registry (there is no stock answer).
+    fn signature_help(&mut self, params: lsp_types::SignatureHelpParams) -> Value {
+        let started = Instant::now();
+        let pos = params.text_document_position_params;
+        let Some(located) = self.locate(&pos.text_document.uri, pos.position) else {
+            return Value::Null;
+        };
+        let help = located.resolution.call_arg.as_ref().and_then(|call| {
+            handlers::signature_help(call, &self.shared.engine.function_registry(), self.encoding)
+        });
+        self.log(
+            "signatureHelp",
+            &located,
+            usize::from(help.is_some()),
+            started,
+        );
+        help.map_or(Value::Null, |h| {
             serde_json::to_value(h).unwrap_or(Value::Null)
         })
     }

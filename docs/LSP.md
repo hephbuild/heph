@@ -17,14 +17,14 @@ didChange ──> lex.rs ──> token array (once per edit)
                            └──> overlay: rebound names, loaded names
 
 request ──> position.rs (UTF-16/8/32 → byte, once)
-        ──> site.rs: resolve(tokens, overlay, offset) → Resolution { site, reason, degraded }
-        ──> handlers.rs: items / hover / definition for the site kind
+        ──> site.rs: resolve(tokens, overlay, offset) → Resolution { site, reason, degraded, call_arg }
+        ──> handlers.rs: items / hover / definition for the site kind; signature help for call_arg
         ──> merge policy: heph replaces the stock answer, or the stock answer passes through
 ```
 
 | File | What it owns |
 |---|---|
-| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation, the lens opt-in), open/change/save/close, watched files, routing (each request's `workDoneToken` handed to the listing), formatting, `textDocument/codeLens`, `heph/packageTargets`, `heph/fileTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit; the engine, and building a new one when a local plugin or the config file changes (see "The engine") |
+| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation, the lens opt-in), open/change/save/close, watched files, routing (each request's `workDoneToken` handed to the listing), formatting, `textDocument/signatureHelp`, `textDocument/codeLens`, `heph/packageTargets`, `heph/fileTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit; the engine, and building a new one when a local plugin or the config file changes (see "The engine") |
 | `lens.rs` | The code lenses (see "Lenses"): each open file's rows, resolved off the loop, cached by text, refreshed after an invalidation |
 | `lex.rs` | The token array: kind, span and bracket link per token, lexer errors as tokens |
 | `site.rs` | The resolver: `Site`, `Resolution`, the bracket stack, call extents, the AST overlay |
@@ -123,6 +123,37 @@ the helper computes, and the `target(` call for a direct one. Evaluation
 only enriches the answer. In a package that does not evaluate, the
 definition falls back to the line of the target's `name = "…"`, read from the
 tokens, and then to the BUILD file.
+
+### Signature help
+
+Signature help is not a site kind. A cursor inside a call's arguments is
+also on a site (`heph.node.app(name = "//a:│")` is an `address`), so the
+resolver reads the call beside the site, from the same bracket stack, as the
+resolution's `call_arg`:
+
+| Field | Read from |
+|---|---|
+| `callee` | the innermost round bracket open at the cursor whose `(` follows a name path (`f(`, `heph.node.app(`). A list, dict or grouping paren in between does not hide it; a `def`'s parameters, a path whose receiver is an expression (`x().f(`) and a bare paren are not calls |
+| `index` | the commas directly inside that call before the cursor (commas in nested brackets and strings are not its own) |
+| `keyword` | the argument's `name =`, once its `=` is written before the cursor |
+
+It is absent in a comment, outside any call, and when the file rebinds the
+path's first name. Like the site, it reads only tokens before the cursor, so
+an unclosed call or an error after the cursor changes nothing, and a call
+unclosed at top level ends at the next column-0 line.
+
+`textDocument/signatureHelp` (triggered by `(` and `,`) answers when the
+callee is `heph.<plugin>.<fn>` and the function registry has it: a Starlark
+plugin's function and a native one alike, from its `FnSignature`. The label
+reads like the hover's prototype; each parameter's doc comes from the
+function's docstring `Args:` section (starlark's
+`DocFunction::from_docstring`), which leaves the function's own doc. The
+active parameter is the keyword's when one is written, otherwise the
+positional slot (the variadic past the last). With neither, it is past the
+last parameter, and the client highlights none. Any other callee
+(`target(`, a loaded `def`, `heph.core.*`) answers `null`: there is no stock
+signature help. It reads the sealed registry, not the snapshot, so it answers
+while `providers_loading`.
 
 ### Starlark plugins
 
@@ -636,7 +667,10 @@ $ heph tool build-lsp --explain BUILD:12:20 --json
 Line and column are 1-based, the column counted in characters.
 
 `--json` prints one object, `{col, degraded, file, line, reason, site}`:
-`site` is the classification (its `kind`, and what the resolver read there),
+`site` is the classification (its `kind`, and what the resolver read there;
+inside a call's arguments also `call_arg`, `{callee, index, keyword}`, what
+signature help reads, which the text form prints as
+`argument 1 of: heph.node.app (keyword port)`),
 `reason` why heph's answer would be empty (`null` when heph answers), and
 `degraded` the list above. `--fields` and `--jq` work as on every command
 (`docs/JSON_OUTPUT.md`). They apply to `--explain` only: the server itself

@@ -1184,6 +1184,14 @@ impl Lsp {
         self.request("textDocument/definition", params)
     }
 
+    /// Signature help as an editor sends it when `trigger` was just typed.
+    fn signature_help(&mut self, doc: &Doc, trigger: &str) -> Value {
+        let mut params = self.at(doc);
+        params["context"] =
+            json!({"triggerKind": 2, "triggerCharacter": trigger, "isRetrigger": false});
+        self.request("textDocument/signatureHelp", params)
+    }
+
     fn document_symbols(&mut self, uri: &str) -> Value {
         self.request(
             "textDocument/documentSymbol",
@@ -3459,6 +3467,153 @@ fn heph_plugin_refused_in_build() {
     );
     let doc = lsp.open("a/BUILD", "x = heph.pl│\n");
     assert_eq!(labels(&lsp.completion(&doc)), Vec::<String>::new());
+}
+
+/// The `node` plugin's entry with an `Args:` section in its docstring, for
+/// signature help's per-parameter docs.
+const NODE_ENTRY_WITH_ARGS: &str = "def app(name: str, port: int = 8080):\n    \"\"\"Declare a node app.\n\n    Args:\n        name: The app's name.\n        port: The port it listens on.\n    \"\"\"\n    target(name = name, driver = \"exec\", cmd = \"node\")\n";
+
+/// [`Lsp::with_node_plugin`], its entry [`NODE_ENTRY_WITH_ARGS`].
+fn lsp_with_documented_node() -> Lsp {
+    let mut lsp = Lsp::with_registry(
+        None,
+        plugin_buildfile::pluginbuildfile::LspRunOptions::default(),
+        hplugin::config::Options::default(),
+        |root| {
+            let dir = root.join(NODE_PLUGIN_DIR);
+            std::fs::create_dir_all(&dir).expect("mkdir plugin");
+            std::fs::write(dir.join("functions.star"), NODE_ENTRY_WITH_ARGS).expect("write entry");
+            node_registry(root).expect("node parses")
+        },
+    );
+    lsp.initialize();
+    lsp
+}
+
+/// The one signature in a `textDocument/signatureHelp` answer: its label,
+/// the active parameter's label (cut from the label by its offsets), and
+/// the answer itself.
+fn signature(help: &Value) -> (String, Option<String>, Value) {
+    let sig = &help["signatures"][0];
+    let label = sig["label"].as_str().expect("a label").to_string();
+    let active = help["activeParameter"].as_u64().expect("activeParameter");
+    let param = sig["parameters"]
+        .get(usize::try_from(active).expect("index"))
+        .map(|p| {
+            let [s, e] = [&p["label"][0], &p["label"][1]]
+                .map(|v| usize::try_from(v.as_u64().expect("offset")).expect("offset"));
+            label.get(s..e).expect("offsets in the label").to_string()
+        });
+    (label, param, sig.clone())
+}
+
+/// Signature help inside `heph.<plugin>.<fn>(…)`: a Starlark plugin's
+/// function (its parameters' docs from the docstring's `Args:`) and a native
+/// one, with the active parameter moving with commas and keywords, the
+/// inner call winning, and an unclosed call still answering. Nothing outside
+/// a call, nor for a callee the registry does not know.
+#[test]
+fn signature_help_for_plugin_functions() {
+    let mut lsp = lsp_with_documented_node();
+
+    // A Starlark plugin function, right after `(`.
+    let doc = lsp.open("BUILD", "heph.node.app(│)\n");
+    let (label, param, sig) = signature(&lsp.signature_help(&doc, "("));
+    assert!(
+        label.starts_with("app(name: str, port: int = 8080) -> "),
+        "{label}"
+    );
+    assert_eq!(param.as_deref(), Some("name: str"));
+    let docs = sig["documentation"]["value"].as_str().unwrap_or_default();
+    assert!(docs.contains("Declare a node app."), "{docs}");
+    assert!(
+        !docs.contains("Args:"),
+        "the section moved to the parameters: {docs}"
+    );
+    assert_eq!(
+        sig["parameters"][1]["documentation"]["value"],
+        json!("The port it listens on.")
+    );
+
+    // After a comma: the next positional parameter.
+    let doc = lsp.change(&doc, "heph.node.app(\"web\", │)\n");
+    assert_eq!(
+        signature(&lsp.signature_help(&doc, ",")).1.as_deref(),
+        Some("port: int = 8080")
+    );
+
+    // After a keyword: that keyword's parameter, wherever it sits.
+    let doc = lsp.change(&doc, "heph.node.app(port = 1, name = │)\n");
+    assert_eq!(
+        signature(&lsp.signature_help(&doc, ",")).1.as_deref(),
+        Some("name: str")
+    );
+
+    // A native function.
+    let doc = lsp.change(&doc, "heph.fs.join(\"a\", │)\n");
+    let (label, param, sig) = signature(&lsp.signature_help(&doc, ","));
+    assert_eq!(label, "join(a: str, b: str) -> str");
+    assert_eq!(param.as_deref(), Some("b: str"));
+    assert_eq!(
+        sig["documentation"]["value"],
+        json!("Join two path segments.")
+    );
+
+    // A nested call: the inner call wins; past it, the outer again.
+    let doc = lsp.change(&doc, "heph.node.app(name = heph.fs.join(\"a\", │\n");
+    let (label, param, _) = signature(&lsp.signature_help(&doc, ","));
+    assert!(label.starts_with("join("), "{label}");
+    assert_eq!(param.as_deref(), Some("b: str"));
+    let doc = lsp.change(&doc, "heph.node.app(name = heph.fs.join(\"a\", \"b\"), │\n");
+    assert_eq!(
+        signature(&lsp.signature_help(&doc, ",")).1.as_deref(),
+        Some("port: int = 8080")
+    );
+
+    // A broken document: the call unclosed, an unterminated string after the
+    // cursor, another unclosed bracket further down.
+    let doc = lsp.change(
+        &doc,
+        "heph.node.app(\n    \"web\",\n    │ \"unterminated\n\nx = [\n",
+    );
+    assert_eq!(
+        signature(&lsp.signature_help(&doc, ",")).1.as_deref(),
+        Some("port: int = 8080")
+    );
+
+    // Nothing outside a call, after it closed, for an unknown function, for
+    // a plain call, or in a comment.
+    for fixture in [
+        "x = 1│\n",
+        "heph.node.app(\"web\")│\n",
+        "heph.node.nope(│)\n",
+        "heph.nope.app(│)\n",
+        "glob(│)\n",
+        "heph.node.app(\"web\", # c│\n)\n",
+    ] {
+        let doc = lsp.change(&doc, fixture);
+        assert_eq!(lsp.signature_help(&doc, "("), Value::Null, "{fixture:?}");
+    }
+
+    // `heph/explain` shows what the answer was read from, under `site`.
+    let doc = lsp.change(&doc, "heph.node.app(\"web\", port = \"//a:│\")\n");
+    let explained = lsp.explain(&doc);
+    assert_eq!(kind(&explained), "address", "the site is unchanged");
+    assert_eq!(
+        explained["site"]["call_arg"],
+        json!({"callee": "heph.node.app", "index": 1, "keyword": "port"})
+    );
+}
+
+/// The server advertises signature help, triggered by `(` and `,`.
+#[test]
+fn signature_help_is_advertised() {
+    let mut lsp = Lsp::new();
+    let init = lsp.initialize();
+    assert_eq!(
+        init["capabilities"]["signatureHelpProvider"],
+        json!({"triggerCharacters": ["(", ","], "retriggerCharacters": [","]})
+    );
 }
 
 /// A Starlark plugin's function answers like a native one: completion and
