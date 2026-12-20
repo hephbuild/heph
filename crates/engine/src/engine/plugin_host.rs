@@ -22,7 +22,9 @@ use anyhow::Context;
 
 use super::config_yaml::Options;
 use super::engine::{Engine, PluginInit, PluginParts};
-use super::plugin_manifest::{Manifest, ManifestBase, Platform, PluginPath, Selected};
+use super::plugin_manifest::{
+    Manifest, ManifestBase, Platform, PluginPath, ResolvedSource, Selected,
+};
 
 /// A component kind a host can produce: the `entries` keys, in kind order.
 pub use super::plugin_manifest::EntryKind as ComponentKind;
@@ -215,6 +217,24 @@ pub struct PendingPlugin {
     pub manifest: Manifest,
     pub base: ManifestBase,
     pub options: Options,
+    /// The entry's D30 opt-in: remote-cache writes stay on while this plugin
+    /// provides drivers or runners from a `local` asset.
+    pub remote_cache_writes: bool,
+}
+
+/// Whether loading `m` with `selected` turns remote-cache writes off (D30):
+/// a drivers or runners entry runs code from a `local` asset, which no key
+/// covers, and the entry did not opt in.
+fn blocks_remote_writes(p: &PendingPlugin, selected: &[Selected<'_>]) -> bool {
+    if p.remote_cache_writes {
+        return false;
+    }
+    p.manifest.entries.iter().any(|e| {
+        matches!(e.kind, ComponentKind::Drivers | ComponentKind::Runners)
+            && selected.iter().any(|s| {
+                s.name == e.path.asset() && matches!(s.source, ResolvedSource::Local { .. })
+            })
+    })
 }
 
 /// Fetches a plugin's start-up assets once every check has passed: the one
@@ -361,6 +381,24 @@ impl Engine {
             self.check_manifest_hosts(m)?;
             selected.push(m.select_startup(platform, &p.base)?);
         }
+        let blocking: Vec<&str> = pending
+            .iter()
+            .zip(&selected)
+            .filter(|(p, s)| blocks_remote_writes(p, s))
+            .map(|(p, _)| p.manifest.name.as_str())
+            .collect();
+        let blocked_writes = (!blocking.is_empty()).then(|| {
+            format!(
+                "remote cache writes are off: plugin {} provides drivers or runners from a \
+                 local asset, which no cache key covers; set remote_cache_writes: true on its \
+                 plugins entry to keep them",
+                blocking
+                    .iter()
+                    .map(|n| format!("{n:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
 
         let hosts = self.hosts.clone();
         let inits: Vec<PluginInit> = pending
@@ -381,6 +419,13 @@ impl Engine {
         for (p, (parts, tree)) in pending.iter().zip(loaded) {
             self.insert_plugin(&p.manifest.name, manifest_source(&p.manifest), parts)?;
             self.plugin_trees.insert(p.manifest.name.clone(), tree);
+        }
+        // Once every plugin is in: a failed load turns nothing off. Said once,
+        // and only when a configured write is lost.
+        if let Some(why) = blocked_writes
+            && self.remote_caches.block_writes(why.clone())
+        {
+            tracing::warn!("{why}");
         }
         Ok(())
     }
