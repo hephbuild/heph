@@ -488,6 +488,7 @@ mod tests {
             "HttpsHostRow" => Derived(tool::plugin::list::HttpsHostRow::__OUTPUT_SHAPE),
             "HostRow" => Derived(tool::plugin::list::HostRow::__OUTPUT_SHAPE),
             "AssetRow" => Derived(tool::plugin::list::AssetRow::__OUTPUT_SHAPE),
+            "PackFileRow" => Derived(tool::plugin::pack::PackFileRow::__OUTPUT_SHAPE),
             // `impl Serialize for StatusItem`: an unresolved package has no
             // path, addr or output, but a package and an error.
             "StatusItem" => Hand(&[
