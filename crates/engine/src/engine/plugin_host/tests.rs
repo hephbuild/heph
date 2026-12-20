@@ -83,7 +83,7 @@ impl hplugin::driver::Driver for NamedDriver {
 
 /// Parts holding exactly `kinds` (providers, drivers or functions); each
 /// function counts its drop into `drops`.
-fn parts(kinds: &[ComponentKind], drops: Option<&Arc<AtomicUsize>>) -> PluginParts {
+pub(crate) fn parts(kinds: &[ComponentKind], drops: Option<&Arc<AtomicUsize>>) -> PluginParts {
     let mut parts = PluginParts::default();
     for kind in kinds {
         match kind {
@@ -117,20 +117,20 @@ fn parts(kinds: &[ComponentKind], drops: Option<&Arc<AtomicUsize>>) -> PluginPar
 }
 
 /// What one `instantiate` received.
-struct Call {
-    plugin: String,
+pub(crate) struct Call {
+    pub(crate) plugin: String,
     entries: Vec<(ComponentKind, String)>,
     options: Options,
     version: String,
     manifest: String,
-    tree: Arc<PluginAssets>,
+    pub(crate) tree: Arc<PluginAssets>,
 }
 
-type Returns = Box<dyn Fn(&HostedSource) -> anyhow::Result<PluginParts> + Send + Sync>;
+pub(crate) type Returns = Box<dyn Fn(&HostedSource) -> anyhow::Result<PluginParts> + Send + Sync>;
 
 /// A host producing `components`, accepting `requires` 1 only, returning what
 /// `returns` builds, and recording each call (and its name into `order`).
-struct FakeHost {
+pub(crate) struct FakeHost {
     name: String,
     components: Vec<ComponentKind>,
     returns: Returns,
@@ -139,11 +139,11 @@ struct FakeHost {
 }
 
 impl FakeHost {
-    fn new(name: &str, components: &[ComponentKind], returns: Returns) -> Arc<Self> {
+    pub(crate) fn new(name: &str, components: &[ComponentKind], returns: Returns) -> Arc<Self> {
         Self::ordered(name, components, returns, &Arc::default())
     }
 
-    fn ordered(
+    pub(crate) fn ordered(
         name: &str,
         components: &[ComponentKind],
         returns: Returns,
@@ -159,16 +159,16 @@ impl FakeHost {
     }
 
     /// Returns exactly the kinds of the entries it is given.
-    fn echo(name: &str, components: &[ComponentKind]) -> Arc<Self> {
+    pub(crate) fn echo(name: &str, components: &[ComponentKind]) -> Arc<Self> {
         Self::new(name, components, echo())
     }
 
-    fn calls(&self) -> std::sync::MutexGuard<'_, Vec<Call>> {
+    pub(crate) fn calls(&self) -> std::sync::MutexGuard<'_, Vec<Call>> {
         self.calls.lock().expect("calls")
     }
 }
 
-fn echo() -> Returns {
+pub(crate) fn echo() -> Returns {
     Box::new(|s: &HostedSource| {
         let kinds: Vec<_> = s.entries.iter().map(|e| e.kind).collect();
         Ok(parts(&kinds, None))
