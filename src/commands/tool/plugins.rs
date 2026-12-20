@@ -45,7 +45,7 @@ pub struct PluginRow<'a> {
 pub struct CacheBackendRow<'a> {
     /// The backend's full name.
     name: &'a str,
-    /// The URI schemes it serves, without `://` (`s3`, `gs`).
+    /// The URI schemes it serves, without `://` (`objstore`, `mem`).
     schemes: &'a [String],
     /// The `https://` hosts it claims: a cache on one is refused when the
     /// engine starts, naming the URI on one of its schemes.
@@ -214,18 +214,18 @@ mod tests {
         }
     }
 
-    fn aws() -> PluginInfo {
+    fn cloud() -> PluginInfo {
         PluginInfo {
-            name: "aws".to_string(),
-            source: "cdylib plugin /p/libaws.so (manifest /p/heph-aws.json)".to_string(),
+            name: "cloud".to_string(),
+            source: "cdylib plugin /p/libcloud.so (manifest /p/heph-cloud.json)".to_string(),
             provider: None,
             drivers: vec![],
             functions: vec![],
             runners: vec![],
             hooks: 0,
             cache_backends: vec![crate::engine::CacheBackendInfo {
-                name: "aws.s3".to_string(),
-                schemes: vec!["s3".to_string(), "s3a".to_string()],
+                name: "cloud.store".to_string(),
+                schemes: vec!["objstore".to_string(), "objs".to_string()],
                 https_hosts: vec![
                     crate::engine::HttpsHostInfo {
                         suffix: "store.example".to_string(),
@@ -240,15 +240,15 @@ mod tests {
                     },
                 ],
             }],
-            presenters: vec!["aws.config".to_string()],
-            sources: vec!["aws.sso".to_string()],
+            presenters: vec!["cloud.config".to_string()],
+            sources: vec!["cloud.account".to_string()],
         }
     }
 
     #[test]
     fn components_are_listed_by_full_name_under_their_plugin() {
         assert_eq!(
-            render_text(&[&auth(), &aws(), &go()]),
+            render_text(&[&auth(), &cloud(), &go()]),
             vec![
                 "auth  (builtin plugin \"auth\")",
                 "  driver     auth.credential",
@@ -256,12 +256,12 @@ mod tests {
                 "  presenter  auth.netrc",
                 "  presenter  auth.template",
                 "  source     auth.env",
-                "aws  (cdylib plugin /p/libaws.so (manifest /p/heph-aws.json))",
-                "  backend    aws.s3  (s3://, s3a://)",
+                "cloud  (cdylib plugin /p/libcloud.so (manifest /p/heph-cloud.json))",
+                "  backend    cloud.store  (objstore://, objs://)",
                 "               https  {bucket}.api.**, api-*.store.example  (under store.example)",
                 "               https  **  (under compat.example)",
-                "  presenter  aws.config",
-                "  source     aws.sso",
+                "  presenter  cloud.config",
+                "  source     cloud.account",
                 "go  (cdylib plugin /p/libgo.so (manifest /p/heph-go.json))",
                 "  provider   go",
                 "  driver     go",
@@ -277,24 +277,24 @@ mod tests {
     /// added since.
     #[test]
     fn json_rows_keep_the_plugin_info_shape() {
-        let (auth, aws, go) = (auth(), aws(), go());
+        let (auth, cloud, go) = (auth(), cloud(), go());
         let mut out = Vec::new();
         output::JsonArgs::<PluginRow<'static>>::try_parse_from(["--json"])
             .expect("--json parses")
             .printer_to(&mut out, output::Style::Compact)
             .list_iter(
-                [&auth, &aws, &go].into_iter().map(PluginRow::from),
+                [&auth, &cloud, &go].into_iter().map(PluginRow::from),
                 &output::never_cancelled,
             )
             .expect("print");
         let doc: serde_json::Value = serde_json::from_slice(&out).expect("one JSON document");
-        let before = serde_json::to_value([&auth, &aws, &go]).expect("PluginInfo serializes");
+        let before = serde_json::to_value([&auth, &cloud, &go]).expect("PluginInfo serializes");
         assert_eq!(doc, before);
         assert_eq!(
             doc[1]["cache_backends"],
             serde_json::json!([{
-                "name": "aws.s3",
-                "schemes": ["s3", "s3a"],
+                "name": "cloud.store",
+                "schemes": ["objstore", "objs"],
                 "https_hosts": [
                     {"suffix": "store.example", "hosts": ["{bucket}.api.**", "api-*.store.example"]},
                     {"suffix": "compat.example", "hosts": ["**"]},
@@ -320,6 +320,6 @@ mod tests {
 
     #[test]
     fn record_keys_subset_of_fields() -> anyhow::Result<()> {
-        output::check_keys(&PluginRow::from(&aws()))
+        output::check_keys(&PluginRow::from(&cloud()))
     }
 }

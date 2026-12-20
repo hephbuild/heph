@@ -82,7 +82,7 @@ pub enum ScratchCommands {
     /// the one the cache was seeded from. That isolation is what makes this safe
     /// to enable on untrusted PR CI at all.
     ///
-    /// Example: `heph tool scratch push --all --producer "$GITHUB_RUN_ID"`
+    /// Example: `heph tool scratch push --all --producer "$CI_RUN_ID"`
     Push {
         /// Address of the `scratch` target to publish.
         addr: Option<String>,
@@ -1539,7 +1539,7 @@ mod tests {
 
     fn remote_head(scope: &str, generation: u64, producer: &str, produced_at: &str) -> RemoteHead {
         RemoteHead {
-            cache: "r2".to_string(),
+            cache: "store".to_string(),
             stem: "stem".to_string(),
             meta: SnapshotMeta {
                 format: 1,
@@ -1636,14 +1636,14 @@ mod tests {
                 "    local `pr-1`: cold".to_string(),
                 "    local `master`: cold".to_string(),
                 "    remote `pr-1`: nothing published".to_string(),
-                "  * remote `master`: generation 3 (2.0 KiB unpacked, from `r2`, producer run-7)"
+                "  * remote `master`: generation 3 (2.0 KiB unpacked, from `store`, producer run-7)"
                     .to_string(),
                 format!(
                     "      produced under /ci/s1/master, restores under {} — a cache whose \
                      contents embed absolute paths will restore but be inert",
                     dir("pr-1")
                 ),
-                "    remote `release`: generation 1 (2.0 KiB unpacked, from `r2`)".to_string(),
+                "    remote `release`: generation 1 (2.0 KiB unpacked, from `store`)".to_string(),
             ]
         );
 
@@ -1670,7 +1670,7 @@ mod tests {
         );
         assert_eq!(
             t.render(home)[3..],
-            ["    remote `pr-1`: generation 0 (2.0 KiB unpacked, from `r2`)".to_string()]
+            ["    remote `pr-1`: generation 0 (2.0 KiB unpacked, from `store`)".to_string()]
         );
 
         // Nothing anywhere: a build starts cold.

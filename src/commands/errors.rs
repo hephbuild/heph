@@ -1360,13 +1360,13 @@ mod tests {
     /// since no renderer cuts a frame against its source's text.
     #[test]
     fn a_cause_its_wrapper_embeds_is_rendered_whole() {
-        let embedded = || Embeds("Generic GCS error", anyhow::anyhow!("token refused"));
+        let embedded = || Embeds("Generic store error", anyhow::anyhow!("token refused"));
         let e = anyhow::Error::new(embedded()).context("open remote object k");
         let out = render_anyhow_to_string(&e, false).expect("rendered");
         assert_eq!(
             out,
             "error: open remote object k\n\
-             ├─▶ Generic GCS error: token refused\n\
+             ├─▶ Generic store error: token refused\n\
              ╰─▶ token refused\n"
         );
 
@@ -1378,7 +1378,7 @@ mod tests {
         );
         assert_eq!(
             hplugin::diagnostic::cause_frames(&e).join(": "),
-            "Generic GCS error: token refused: token refused"
+            "Generic store error: token refused: token refused"
         );
     }
 
@@ -1394,7 +1394,7 @@ mod tests {
         let addr = |s: &str| crate::htaddr::parse_addr(s).expect("addr");
         let lapsed = CredentialLapsed {
             credential: addr("//auth:cloud"),
-            consumer: addr("//tools:_kubeconfig"),
+            consumer: addr("//tools:_clusterconf"),
             source_index: 1,
             source: "exec(cli)".to_owned(),
             source_hint: Some("local CLI session".to_owned()),
@@ -1407,21 +1407,21 @@ mod tests {
         // The producer's run reaches the consumer's acquisition through a
         // memoizer: shared, behind the adapter the walker descends into.
         let e = crate::hmemoizer::nest(anyhow::Error::new(lapsed)).context(AcquireFailed {
-            addr: addr("//tools:kubeconfig"),
-            source: "target(//tools:_kubeconfig)".to_owned(),
+            addr: addr("//tools:clusterconf"),
+            source: "target(//tools:_clusterconf)".to_owned(),
             sign_in: false,
             remember: false,
         });
         let e = hplugin::diagnostic::with_stage(
             e,
             hplugin::diagnostic::Boundary::Credentials,
-            &addr("//tools:kubectl"),
+            &addr("//tools:deploy"),
         );
         assert_eq!(
             render_anyhow_to_string(&e, false).as_deref(),
             Some(
-                "error: credentials for //tools:kubectl\n\
-                 ├─▶ credential //tools:kubeconfig via target(//tools:_kubeconfig)\n\
+                "error: credentials for //tools:deploy\n\
+                 ├─▶ credential //tools:clusterconf via target(//tools:_clusterconf)\n\
                  ╰─▶ credential //auth:cloud lapsed while the run waited to start, 3 times in a \
                  row: its material had 5m00s left when acquired, and the run waited 6m00s\n\
                  help: give the material a longer lifetime (`ttl`, or what its source reports), \
@@ -1443,7 +1443,7 @@ mod tests {
         let render = |sign_in: bool| {
             let lapsed = CredentialLapsed {
                 credential: addr("//auth:cloud"),
-                consumer: addr("//tools:_kubeconfig"),
+                consumer: addr("//tools:_clusterconf"),
                 source_index: 1,
                 source: "exec(cli)".to_owned(),
                 source_hint: Some("local CLI session".to_owned()),
@@ -1453,20 +1453,20 @@ mod tests {
                 sign_in,
             };
             let e = crate::hmemoizer::nest(anyhow::Error::new(lapsed)).context(AcquireFailed {
-                addr: addr("//tools:kubeconfig"),
-                source: "target(//tools:_kubeconfig)".to_owned(),
+                addr: addr("//tools:clusterconf"),
+                source: "target(//tools:_clusterconf)".to_owned(),
                 sign_in: false,
                 remember: false,
             });
             let e = hplugin::diagnostic::with_stage(
                 e,
                 hplugin::diagnostic::Boundary::Credentials,
-                &addr("//tools:kubectl"),
+                &addr("//tools:deploy"),
             );
             render_anyhow_to_string(&e, false).expect("rendered")
         };
-        let failure = "error: credentials for //tools:kubectl\n\
-             ├─▶ credential //tools:kubeconfig via target(//tools:_kubeconfig)\n\
+        let failure = "error: credentials for //tools:deploy\n\
+             ├─▶ credential //tools:clusterconf via target(//tools:_clusterconf)\n\
              ╰─▶ credential //auth:cloud: source 2 (\"local CLI session\") handed back \
              material that had already expired\n";
         assert_eq!(

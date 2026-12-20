@@ -125,8 +125,8 @@ mod tests {
     #[test]
     fn record_keys_subset_of_fields() -> anyhow::Result<()> {
         let r = CacheLatency {
-            name: "r2".to_string(),
-            uri: "s3://bucket".to_string(),
+            name: "store".to_string(),
+            uri: "objstore://bucket".to_string(),
             readable: true,
             writable: false,
             latency: Some(std::time::Duration::from_micros(1500)),

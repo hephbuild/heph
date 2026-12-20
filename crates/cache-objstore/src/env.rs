@@ -44,20 +44,20 @@ impl std::error::Error for SigningSetting {}
 ///
 /// Three sources can describe a store, in order of how specifically they name
 /// it: this one cache (`HEPH_CACHE_<NAME>_*`), any cache of this kind
-/// (`HEPH_S3_*` and friends), and the ambient cloud environment. **The most
+/// (`HEPH_<SCHEME>_*`), and the ambient cloud environment. **The most
 /// specific source that says anything configures the store, alone** — the
 /// sources never merge, not even with each other.
 ///
 /// That is deliberate, because a credential set is atomic. Merging per key
-/// would let an `AWS_SESSION_TOKEN` left over from an SSO login ride along with
-/// a `HEPH_S3_ACCESS_KEY_ID` / `HEPH_S3_SECRET_ACCESS_KEY` pair meant for another store,
+/// would let an ambient session token left over from a cloud CLI login ride
+/// along with a `HEPH_<SCHEME>_*` key pair meant for another provider,
 /// signing every request with a token that key never issued — a 403 with no
 /// trace of its cause in either the config or the variables the user set. So
 /// naming one setting in a namespace means naming all of them there, which is
 /// the point: the cache's credentials stop being a function of whatever else
 /// the shell happens to carry.
 ///
-/// A cache's own config file settings (an S3 cache's `endpoint`/`region`)
+/// A cache's own config file settings (its `endpoint`/`region`)
 /// still win over all three — they are the repo's own statement of where its
 /// cache lives.
 ///
@@ -192,7 +192,7 @@ impl SchemeEnv {
 
 /// `str::strip_prefix`, case-insensitive over ASCII. Environment variable names
 /// are conventionally uppercase, but nothing enforces it and a lowercase
-/// `heph_s3_access_key_id` should not silently become an ambient variable.
+/// `heph_cache_ci_key_id` should not silently become an ambient variable.
 fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     // `split_at_checked` rather than indexing: a name shorter than the prefix,
     // or one whose first character is multi-byte, has no boundary there.

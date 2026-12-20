@@ -16,7 +16,7 @@ use crate::options::Options;
 /// targets pull at once. The old value of 10 throttled a wide fan-out of small
 /// blobs to a crawl (and a few stalled reads could pin all 10 permits and starve
 /// the rest). It only exists to stop a runaway from opening unbounded
-/// connections; since GCS goes through the HTTP/2 `NegotiatingConnector` (many
+/// connections; since a store on HTTP/2 goes through the `NegotiatingConnector` (many
 /// streams over few connections), a high ceiling is safe. The Go (v0) cache had
 /// no such store-level cap at all.
 pub const DEFAULT_CACHE_CONCURRENCY: usize = 256;
@@ -1257,7 +1257,7 @@ plugins:
         let yaml = r#"
 caches:
   remote:
-    uri: s3://my-bucket/heph
+    uri: objstore://my-bucket/heph
     read: true
     write: false
   local:
@@ -1267,7 +1267,7 @@ caches:
         assert_eq!(cfg.caches.len(), 2);
         let caches = cfg.resolved_caches().expect("resolve");
         let remote = caches.get("remote").expect("remote present");
-        assert_eq!(remote.uri, "s3://my-bucket/heph");
+        assert_eq!(remote.uri, "objstore://my-bucket/heph");
         assert!(remote.read);
         assert!(!remote.write);
         // read/write/concurrency default when omitted.
@@ -1279,7 +1279,7 @@ caches:
 
     #[test]
     fn cache_concurrency_is_configurable() {
-        let yaml = "caches:\n  c:\n    uri: s3://b/p\n    concurrency: 32\n";
+        let yaml = "caches:\n  c:\n    uri: objstore://b/p\n    concurrency: 32\n";
         let cfg: ConfigYaml = serde_yaml::from_str(yaml).expect("parse");
         let caches = cfg.resolved_caches().expect("resolve");
         assert_eq!(caches.get("c").expect("present").concurrency, 32);
@@ -1287,13 +1287,13 @@ caches:
 
     #[test]
     fn cache_endpoint_and_region_are_configurable() {
-        // An S3-compatible service that isn't AWS: the uri still names the
-        // bucket and prefix, the endpoint names the host.
+        // A compatible service hosted by someone else: the uri still names
+        // the bucket and prefix, the endpoint names the host.
         let yaml = concat!(
             "caches:\n",
             "  remote:\n",
-            "    uri: s3://my-bucket/heph\n",
-            "    endpoint: https://accountid.r2.cloudflarestorage.com\n",
+            "    uri: objstore://my-bucket/heph\n",
+            "    endpoint: https://accountid.store.example\n",
             "    region: auto\n",
         );
         let cfg: ConfigYaml = serde_yaml::from_str(yaml).expect("parse");
@@ -1301,7 +1301,7 @@ caches:
         let remote = caches.get("remote").expect("present");
         assert_eq!(
             remote.endpoint.as_deref(),
-            Some("https://accountid.r2.cloudflarestorage.com")
+            Some("https://accountid.store.example")
         );
         assert_eq!(remote.region.as_deref(), Some("auto"));
     }
@@ -1334,7 +1334,7 @@ caches:
     #[test]
     fn cache_endpoint_and_region_default_to_unset() {
         let cfg: ConfigYaml =
-            serde_yaml::from_str("caches:\n  c:\n    uri: s3://b/p\n").expect("parse");
+            serde_yaml::from_str("caches:\n  c:\n    uri: objstore://b/p\n").expect("parse");
         let caches = cfg.resolved_caches().expect("resolve");
         let c = caches.get("c").expect("present");
         assert_eq!(c.endpoint, None);
@@ -1551,11 +1551,11 @@ caches:
     #[test]
     fn merge_overrides_caches_by_key() {
         let mut base: ConfigYaml = serde_yaml::from_str(
-            "caches:\n  a:\n    uri: s3://base/a\n  b:\n    uri: s3://base/b\n",
+            "caches:\n  a:\n    uri: objstore://base/a\n  b:\n    uri: objstore://base/b\n",
         )
         .expect("parse base");
         let overlay: ConfigYaml = serde_yaml::from_str(
-            "caches:\n  b:\n    uri: s3://prof/b\n  c:\n    uri: s3://prof/c\n",
+            "caches:\n  b:\n    uri: objstore://prof/b\n  c:\n    uri: objstore://prof/c\n",
         )
         .expect("parse overlay");
 
@@ -1564,22 +1564,22 @@ caches:
         let caches = base.resolved_caches().expect("resolve");
         assert_eq!(caches.len(), 3);
         // Untouched key keeps its base value.
-        assert_eq!(caches.get("a").expect("a").uri, "s3://base/a");
+        assert_eq!(caches.get("a").expect("a").uri, "objstore://base/a");
         // Shared key's uri is overridden by the overlay.
-        assert_eq!(caches.get("b").expect("b").uri, "s3://prof/b");
+        assert_eq!(caches.get("b").expect("b").uri, "objstore://prof/b");
         // New key is added.
-        assert_eq!(caches.get("c").expect("c").uri, "s3://prof/c");
+        assert_eq!(caches.get("c").expect("c").uri, "objstore://prof/c");
     }
 
     #[test]
     fn merge_deep_merges_cache_endpoint_and_region() {
-        // A profile can re-point a cache at a different S3-compatible service
+        // A profile can re-point a cache at a different compatible service
         // (e.g. a local MinIO) while inheriting the base bucket and prefix.
         let mut base: ConfigYaml = serde_yaml::from_str(concat!(
             "caches:\n",
             "  remote:\n",
-            "    uri: s3://bucket/heph\n",
-            "    endpoint: https://accountid.r2.cloudflarestorage.com\n",
+            "    uri: objstore://bucket/heph\n",
+            "    endpoint: https://accountid.store.example\n",
             "    region: auto\n",
         ))
         .expect("parse base");
@@ -1591,7 +1591,7 @@ caches:
 
         let caches = base.resolved_caches().expect("resolve");
         let remote = caches.get("remote").expect("present");
-        assert_eq!(remote.uri, "s3://bucket/heph");
+        assert_eq!(remote.uri, "objstore://bucket/heph");
         assert_eq!(remote.endpoint.as_deref(), Some("http://localhost:9000"));
         // Untouched by the overlay, so the base value survives.
         assert_eq!(remote.region.as_deref(), Some("auto"));
@@ -1601,7 +1601,7 @@ caches:
     fn merge_deep_merges_cache_fields() {
         // Base defines uri (+ default read/write); profile flips write only.
         let mut base: ConfigYaml =
-            serde_yaml::from_str("caches:\n  remote:\n    uri: s3://base/remote\n")
+            serde_yaml::from_str("caches:\n  remote:\n    uri: objstore://base/remote\n")
                 .expect("parse base");
         let overlay: ConfigYaml =
             serde_yaml::from_str("caches:\n  remote:\n    write: false\n").expect("parse overlay");
@@ -1614,7 +1614,7 @@ caches:
             .remove("remote")
             .expect("remote present");
         // uri inherited from base, write patched by profile, read still default.
-        assert_eq!(remote.uri, "s3://base/remote");
+        assert_eq!(remote.uri, "objstore://base/remote");
         assert!(remote.read);
         assert!(!remote.write);
     }
@@ -1671,17 +1671,17 @@ caches:
         let root = dir.path();
         std::fs::write(
             root.join(".hephconfig"),
-            "homeDir: .base\ncaches:\n  shared:\n    uri: s3://base/shared\n",
+            "homeDir: .base\ncaches:\n  shared:\n    uri: objstore://base/shared\n",
         )
         .expect("write base");
         std::fs::write(
             root.join("a.hephconfig"),
-            "caches:\n  shared:\n    uri: s3://a/shared\n",
+            "caches:\n  shared:\n    uri: objstore://a/shared\n",
         )
         .expect("write a");
         std::fs::write(
             root.join("b.hephconfig"),
-            "homeDir: .b\ncaches:\n  shared:\n    uri: s3://b/shared\n",
+            "homeDir: .b\ncaches:\n  shared:\n    uri: objstore://b/shared\n",
         )
         .expect("write b");
 
@@ -1690,7 +1690,10 @@ caches:
         // Last profile wins per key / scalar.
         assert_eq!(cfg.home_dir.as_deref(), Some(Path::new(".b")));
         let caches = cfg.resolved_caches().expect("resolve");
-        assert_eq!(caches.get("shared").expect("shared").uri, "s3://b/shared");
+        assert_eq!(
+            caches.get("shared").expect("shared").uri,
+            "objstore://b/shared"
+        );
     }
 
     #[test]
@@ -2200,7 +2203,7 @@ plugins:
         let root = dir.path();
         std::fs::write(
             root.join(".hephconfig"),
-            "resources:\n  cpu: 8\n  memory: 24G\n  docker: 2\n  slots: {unit: cpu, value: 2}\n",
+            "resources:\n  cpu: 8\n  memory: 24G\n  fpga: 2\n  slots: {unit: cpu, value: 2}\n",
         )
         .expect("write base");
         // A profile's shorthand value keeps the base's unit.
@@ -2217,7 +2220,7 @@ plugins:
             Some(Amount(4 * hcore::capacity::MICROS_PER_CPU))
         );
         assert_eq!(capacity(&r, "memory"), Some(Amount(24 << 30)));
-        assert_eq!(capacity(&r, "docker"), Some(Amount(2)));
+        assert_eq!(capacity(&r, "fpga"), Some(Amount(2)));
         let slots = r.get("slots").expect("slots");
         assert_eq!(slots.unit, Unit::Cpu);
         assert_eq!(slots.capacity, Some(Amount(500_000)));

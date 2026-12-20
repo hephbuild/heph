@@ -645,8 +645,8 @@ where
 }
 
 /// What a streamed run's failure line is worded with: `engine`'s home
-/// redacted and its workspace's paths relative, as the box words them (CQ
-/// r2). Reads the filesystem, so it is built once, before the run.
+/// redacted and its workspace's paths relative, as the box words them (code
+/// review, round 2). Reads the filesystem, so it is built once, before the run.
 pub fn streamed_line_text(engine: &crate::engine::Engine) -> tui::failure_report::RenderCtx {
     tui::failure_report::RenderCtx {
         redact: tui::text::Redact::heph_home(&engine.home),
@@ -1912,7 +1912,7 @@ impl RunArgs {
     /// their hashouts alone, as dependencies are, so a remote hit transfers no
     /// blob. Asking for every output instead downloaded each selected
     /// target's bytes into the local cache for nobody: a fully cached CI run
-    /// over 91 OCI images, each archive carrying its base's layers, spent
+    /// over 91 container images, each archive carrying its base's layers, spent
     /// minutes pulling them. Execution and the codegen write-back do not
     /// depend on this: a miss still runs and caches the full output set, and
     /// a codegen target still writes its tree.

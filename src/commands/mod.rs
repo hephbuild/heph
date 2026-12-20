@@ -133,7 +133,7 @@ pub enum Commands {
     ///
     /// `heph auth status` — one row per declared credential
     ///
-    /// `heph auth explain //auth:aws` — why a chain picked what it picked
+    /// `heph auth explain //auth:cloud` — why a chain picked what it picked
     ///
     /// `heph auth login` — run whichever sign-ins have gone stale
     Auth(auth::AuthArgs),

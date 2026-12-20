@@ -59,7 +59,7 @@ pub struct MaterialCredential<C> {
 }
 
 impl<C> MaterialCredential<C> {
-    /// The signer of `store` (`S3`, `GCS`, `Azure`) over `ctx`'s material.
+    /// The signer of `store` (a backend's store name) over `ctx`'s material.
     pub fn new(
         ctx: Arc<dyn BackendContext>,
         store: &'static str,
@@ -160,18 +160,18 @@ mod tests {
     fn the_cache_namespace_outranks_the_backend_one() {
         let r = req("HEPH_CACHE_CI_");
         assert_eq!(
-            env_prefixes(&r, "HEPH_GCS_"),
-            ["HEPH_CACHE_CI_", "HEPH_GCS_"]
+            env_prefixes(&r, "HEPH_OBJSTORE_"),
+            ["HEPH_CACHE_CI_", "HEPH_OBJSTORE_"]
         );
         let r = req("");
-        assert_eq!(env_prefixes(&r, "HEPH_GCS_"), ["HEPH_GCS_"]);
+        assert_eq!(env_prefixes(&r, "HEPH_OBJSTORE_"), ["HEPH_OBJSTORE_"]);
     }
 
     #[test]
     fn a_typed_host_refusal_stays_an_auth_error() {
-        let refused = material_error("GCS", BackendFailure::auth(anyhow::anyhow!("no")));
+        let refused = material_error("STORE", BackendFailure::auth(anyhow::anyhow!("no")));
         assert!(crate::is_auth_chain(&anyhow::Error::new(refused)));
-        let lapsed = material_error("GCS", anyhow::anyhow!("lapsed"));
+        let lapsed = material_error("STORE", anyhow::anyhow!("lapsed"));
         assert!(!crate::is_auth_chain(&anyhow::Error::new(lapsed)));
         // A host skip, as the SDK hands it over (its marker under a link of
         // its own), is boxed without losing the marker and is not an auth
@@ -181,7 +181,7 @@ mod tests {
             anyhow::anyhow!("skipped"),
         ))
         .context("the host's answer to material");
-        let skipped = anyhow::Error::new(material_error("GCS", skip));
+        let skipped = anyhow::Error::new(material_error("STORE", skip));
         assert!(!crate::is_auth_chain(&skipped));
         assert_eq!(BackendFailure::kind_of(&skipped), FailureKind::Skip);
     }

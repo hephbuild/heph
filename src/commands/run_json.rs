@@ -1854,7 +1854,7 @@ mod tests {
             file: Some("p/BUILD".to_string()),
             outcome: Outcome::Failed,
             cache: Some(CacheTier::Remote),
-            remote: Some("r2".to_string()),
+            remote: Some("store".to_string()),
             duration_ms: 3,
             exit_code: Some(1),
             timed_out: true,
@@ -1946,7 +1946,7 @@ mod tests {
                     4,
                     BuildEventKind::RemoteCacheHit {
                         addr: "//p:hit".to_string(),
-                        cache: Some("r2".to_string()),
+                        cache: Some("store".to_string()),
                     },
                 ),
                 ev(4, outcome("//p:hit", CacheOutcomeKind::RemoteHit)),
@@ -1991,7 +1991,7 @@ mod tests {
                     at("//p:hit"),
                     Outcome::Cached,
                     Some(CacheTier::Remote),
-                    Some("r2"),
+                    Some("store"),
                     7,
                     None,
                     None
