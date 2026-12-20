@@ -45,6 +45,11 @@ pub mod foreground {
     pub use hexecrunner::{PathPolicy, RunnerRef, SpawnedAs};
 }
 
+/// A plugin's own files: their target addresses and in-process reads, and
+/// what a native plugin owes the cache for them (I7, I22).
+pub mod files;
+pub use files::{FileDigest, PluginTree, VerifiedFile, plugin_file, plugin_file_in, plugin_name};
+
 #[cfg(feature = "stabby")]
 mod backend;
 #[cfg(feature = "stabby")]
@@ -53,6 +58,8 @@ mod capabilities;
 mod create;
 #[cfg(feature = "stabby")]
 mod credential;
+#[cfg(feature = "stabby")]
+mod ctx;
 #[cfg(feature = "stabby")]
 mod guest;
 #[cfg(feature = "stabby")]
@@ -82,6 +89,9 @@ pub mod stabby {
         encode_credential_decl, make_dyn_presenter, make_dyn_source, named_presenters,
         named_sources,
     };
+    /// The plugin instance's handle on its host: `ctx.asset(name)` reads the
+    /// plugin's own files in process.
+    pub use crate::ctx::PluginCtx;
     pub use crate::guest::GuestExecutor;
     pub use crate::logsink::{install_log_filter, install_log_sink};
     pub use crate::runnerhost::{install_runner_host, make_dyn_runner};
