@@ -875,6 +875,33 @@ async fn local_parent_collision_refused() {
     }
 }
 
+/// A `url` asset with a variant for another platform only: the plugin loads
+/// and its other assets work; a consumer of that asset fails when it is
+/// staged, naming the platform, and nothing is fetched for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lazy_asset_missing_variant_at_use() {
+    let fx = Fx::new();
+    let host = Platform::host();
+    let (os, arch) = if host.to_string().starts_with("darwin/") {
+        ("linux", "amd64")
+    } else {
+        ("darwin", "arm64")
+    };
+    let mut m = manifest(&fx.server.url("/"));
+    m["assets"]["x"] = json!([{"os": os, "arch": arch, "url": fx.server.url("/x"),
+                               "checksum": sum(X)}]);
+    let e = fx.engine(&[fx.spec("p", &m)]);
+    assert_eq!(run(&e, "//pkg:build").await.expect("build"), "build\n");
+    let err = run(&e, "//pkg:c")
+        .await
+        .expect_err("no variant for this platform");
+    // The plugin name quoted, as every manifest message quotes it
+    // (`select_asset`'s unit test pins the same form).
+    let want = format!("plugin \"p\" has no asset x for {host}");
+    assert!(text(&err).contains(&want), "{err:#}");
+    assert_eq!(fx.server.hits("/x"), 0);
+}
+
 /// A second engine with the server gone makes no request for a lazy asset a
 /// first engine fetched, for a consumer that is not cached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
