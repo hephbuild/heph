@@ -295,6 +295,52 @@ fn failed_evaluation_retried() {
     assert_eq!(p.evaluations(), 2);
 }
 
+/// Every package calling a plugin that does not evaluate fails with the
+/// same error, blamed on the plugin's module and never on the calling BUILD
+/// file: the engine's culprit registry keeps one record per culprit file, so
+/// the run reports the plugin once however many packages called it.
+#[test]
+fn failed_plugin_is_one_culprit() {
+    use hplugin::diagnostic::find_diagnostic;
+    use hplugin::error::FileEvalFailed;
+    let broken = plugin_named(
+        "node",
+        &[
+            (ENTRY, "load(\"./lib.star\", _V = \"V\")\ndef app():\n    pass\n"),
+            ("src/lib.star", "V = 1\nW = V // 0\n"),
+        ],
+    );
+    let ws = workspace(&[
+        ("a/BUILD", "heph.node.app()\n"),
+        ("b/BUILD", "X = 1\n\nheph.node.app()\n"),
+    ]);
+    let loader = registry_loader(ws.path().to_path_buf(), registry_of(&[&broken]));
+    let seen: Vec<(String, String)> = ["a", "b"]
+        .into_iter()
+        .map(|pkg| {
+            let err = loader.load_pkg(pkg).expect_err("the plugin fails");
+            let file = hcore::hmemoizer::downcast_chain_ref::<FileEvalFailed>(&err)
+                .expect("a culprit file")
+                .file
+                .to_string();
+            let message = find_diagnostic(&err).expect("a diagnostic").message.clone();
+            (file, message)
+        })
+        .collect();
+    assert_eq!(seen[0], seen[1], "one culprit, one message");
+    let (file, message) = &seen[0];
+    assert_eq!(file, "@node/src/lib.star");
+    assert!(
+        message.starts_with("plugin \"node\" 0.3.1 failed to evaluate at @node/src/lib.star:2: "),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("(this is the plugin, not your BUILD file)"),
+        "{message}"
+    );
+    assert!(!message.contains("BUILD:"), "{message}");
+}
+
 /// Cancellation stops an evaluation that would otherwise run for a long
 /// time, between two statements.
 #[test]
@@ -330,7 +376,7 @@ fn plugin_evaluation_cancelled() {
         })
         .load_pkg("a")
         .expect_err("cancelled");
-    assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+    assert!(hplugin::error::is_cancelled(&err), "{err:#}");
 }
 
 /// Packages evaluating concurrently, all calling one plugin whose modules
