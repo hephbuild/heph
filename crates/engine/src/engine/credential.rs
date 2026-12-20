@@ -1254,7 +1254,7 @@ pub fn source_login(src: &SourceDecl) -> &[Vec<String>] {
 ///
 /// Both flags false *and* the annotation. The flags alone are the scratch shape
 /// too, so the annotation is what tells them apart.
-pub(crate) fn is_credential_input(i: &Input) -> bool {
+pub fn is_credential_input(i: &Input) -> bool {
     !i.hashed && !i.runtime && is_credential(&i.annotations)
 }
 
