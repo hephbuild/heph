@@ -32,6 +32,7 @@ use super::plugin_manifest::{ManifestBase, ManifestOrigin, Platform};
 mod assets;
 pub mod manifest;
 pub mod pack;
+pub mod remote;
 #[cfg(test)]
 mod tests;
 
