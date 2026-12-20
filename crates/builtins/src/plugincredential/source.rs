@@ -202,7 +202,7 @@ pub enum SourceKind {
         #[serde(skip)]
         timeout: std::time::Duration,
     },
-    /// Host paths and variables exposed in place — `~/.aws`, `~/.config/gcloud`.
+    /// Host paths and variables exposed in place — a CLI's `~/.config/<tool>`.
     /// Nothing is copied into the credential store.
     Passthrough {
         paths: BTreeMap<String, String>,
@@ -855,7 +855,7 @@ mod tests {
 
     #[test]
     fn a_bare_address_is_a_source_with_no_syntax_of_its_own() {
-        let d = SourceDecl::parse(&s("//auth:vault")).expect("parse");
+        let d = SourceDecl::parse(&s("//auth:secrets")).expect("parse");
         assert!(matches!(d.kind, SourceKind::Target { .. }));
     }
 
@@ -863,27 +863,30 @@ mod tests {
     fn an_exec_source_carries_its_argv_and_field_map() {
         let d = SourceDecl::parse(&map(&[
             ("kind", s("exec")),
-            ("run", list(&["vault", "read", "-format=json", "secret/cf"])),
+            (
+                "run",
+                list(&["secrets", "read", "-format=json", "secret/cf"]),
+            ),
             ("fields", map(&[("token", s("data.token"))])),
-            ("expires", s("lease_duration")),
-            ("credentials", s("//auth:vault")),
+            ("expires", s("expires_in")),
+            ("credentials", s("//auth:secrets")),
         ]))
         .expect("parse");
         let SourceKind::Exec { run, fields, .. } = &d.kind else {
             panic!("expected exec")
         };
-        assert_eq!(run.first().map(String::as_str), Some("vault"));
+        assert_eq!(run.first().map(String::as_str), Some("secrets"));
         assert_eq!(
             fields.get("token"),
             Some(&FieldRef::Path("data.token".to_string()))
         );
-        assert_eq!(d.credentials, vec!["//auth:vault".to_string()]);
+        assert_eq!(d.credentials, vec!["//auth:secrets".to_string()]);
     }
 
     fn exec_with_env(env: Value) -> anyhow::Result<SourceDecl> {
         SourceDecl::parse(&map(&[
             ("kind", s("exec")),
-            ("run", list(&["aws", "configure", "export-credentials"])),
+            ("run", list(&["cloud", "configure", "export-credentials"])),
             ("env", env),
         ]))
     }
@@ -894,7 +897,7 @@ mod tests {
     #[test]
     fn an_exec_source_timeout_defaults_and_reaches_no_key() {
         let exec = |timeout: Option<&str>| {
-            let mut m = vec![("kind", s("exec")), ("run", list(&["aws"]))];
+            let mut m = vec![("kind", s("exec")), ("run", list(&["cloud"]))];
             if let Some(t) = timeout {
                 m.push(("timeout", s(t)));
             }
@@ -923,7 +926,7 @@ mod tests {
     #[test]
     fn an_exec_source_env_takes_the_workspace_token_and_nothing_else() {
         let d = exec_with_env(map(&[
-            ("AWS_CONFIG_FILE", s("${workspace}/tools/aws/config")),
+            ("CLOUD_CONFIG_FILE", s("${workspace}/tools/cloud/config")),
             ("PRICE", s("$$5")),
         ]))
         .expect("parse");
@@ -936,8 +939,8 @@ mod tests {
             rendered,
             [
                 (
-                    "AWS_CONFIG_FILE".to_string(),
-                    "/repo/tools/aws/config".to_string()
+                    "CLOUD_CONFIG_FILE".to_string(),
+                    "/repo/tools/cloud/config".to_string()
                 ),
                 ("PRICE".to_string(), "$5".to_string()),
             ]
@@ -985,13 +988,13 @@ mod tests {
     fn an_unchanged_declaration_keeps_its_resolution_key() {
         let d = SourceDecl::parse(&map(&[
             ("kind", s("exec")),
-            ("run", list(&["aws"])),
-            ("present", map(&[("helper", s("aws"))])),
+            ("run", list(&["cloud"])),
+            ("present", map(&[("helper", s("cloud"))])),
         ]))
         .expect("parse");
         assert_eq!(
             serde_json::to_string(&d).expect("serialize"),
-            r#"{"kind":{"Exec":{"run":["aws"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":{"env":{},"files":{},"helper":{"presenter":"aws"}},"hint":null}"#
+            r#"{"kind":{"Exec":{"run":["cloud"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":{"env":{},"files":{},"helper":{"presenter":"cloud"}},"hint":null}"#
         );
     }
 
@@ -999,8 +1002,8 @@ mod tests {
     /// key two different stores of material.
     #[test]
     fn an_exec_source_env_is_part_of_the_declaration() {
-        let a = exec_with_env(map(&[("AWS_CONFIG_FILE", s("${workspace}/a"))])).expect("a");
-        let b = exec_with_env(map(&[("AWS_CONFIG_FILE", s("${workspace}/b"))])).expect("b");
+        let a = exec_with_env(map(&[("CLOUD_CONFIG_FILE", s("${workspace}/a"))])).expect("a");
+        let b = exec_with_env(map(&[("CLOUD_CONFIG_FILE", s("${workspace}/b"))])).expect("b");
         assert_ne!(
             serde_json::to_string(&a).expect("a"),
             serde_json::to_string(&b).expect("b")
@@ -1009,11 +1012,11 @@ mod tests {
 
     #[test]
     fn login_accepts_one_argv_and_a_list_of_them() {
-        let one = parse_login(&list(&["gcloud", "auth", "login"])).expect("parse");
+        let one = parse_login(&list(&["cloud", "auth", "login"])).expect("parse");
         assert_eq!(one.len(), 1);
         let two = parse_login(&Value::List(vec![
-            list(&["gcloud", "auth", "login"]),
-            list(&["gcloud", "auth", "application-default", "login"]),
+            list(&["cloud", "auth", "login"]),
+            list(&["cloud", "auth", "application-default", "login"]),
         ]))
         .expect("parse");
         assert_eq!(two.len(), 2);
@@ -1043,11 +1046,11 @@ mod tests {
             (
                 "run",
                 list(&[
-                    "aws",
-                    "sts",
+                    "cloud",
+                    "auth",
                     "assume-role",
-                    "--role-arn",
-                    "${read://infra:role-arn}",
+                    "--role",
+                    "${read://infra:role}",
                 ]),
             ),
         ]))
@@ -1067,7 +1070,7 @@ mod tests {
         // And the standing rule that a runner spec is never deferrable.
         SourceDecl::parse(&map(&[
             ("kind", s("exec")),
-            ("run", list(&["vault"])),
+            ("run", list(&["secrets"])),
             ("runner", s("${read://infra:runner}")),
         ]))
         .expect_err("a runner's fingerprint moves every consumer's key, so it is never deferred");
@@ -1111,7 +1114,7 @@ mod tests {
 
     #[test]
     fn a_product_named_source_kind_is_refused_with_the_reason() {
-        let err = SourceDecl::parse(&map(&[("kind", s("vault"))])).expect_err("must fail");
+        let err = SourceDecl::parse(&map(&[("kind", s("fixture_vendor"))])).expect_err("must fail");
         assert!(format!("{err:#}").contains("field map"), "{err:#}");
     }
 
@@ -1158,7 +1161,7 @@ mod tests {
                 expires: None,
             },
             SourceKind::Exec {
-                run: vec!["aws".to_string()],
+                run: vec!["cloud".to_string()],
                 fields: BTreeMap::new(),
                 expires: None,
                 login: vec![],
@@ -1167,7 +1170,7 @@ mod tests {
                 timeout: EXEC_DEFAULT_TIMEOUT,
             },
             SourceKind::Passthrough {
-                paths: BTreeMap::from([("c".to_string(), "~/.aws".to_string())]),
+                paths: BTreeMap::from([("c".to_string(), "~/.cloud".to_string())]),
                 login: vec![],
             },
             SourceKind::Oidc {
@@ -1214,20 +1217,20 @@ mod tests {
             present: None,
             hint: None,
         };
-        let host = exec("vault", None).default_hint(false);
+        let host = exec("secrets", None).default_hint(false);
         assert_eq!(
             host,
-            "install vault on this host's PATH, or give the source a `runner` that provides it"
+            "install secrets on this host's PATH, or give the source a `runner` that provides it"
         );
         assert_eq!(
-            exec("vault", Some("//tools:devenv")).default_hint(false),
-            "install vault in the runner //tools:devenv"
+            exec("secrets", Some("//tools:devenv")).default_hint(false),
+            "install secrets in the runner //tools:devenv"
         );
         assert_eq!(
-            exec("/opt/bin/vault", None).default_hint(false),
-            "create /opt/bin/vault, or point `run` at an executable that exists"
+            exec("/opt/bin/secrets", None).default_hint(false),
+            "create /opt/bin/secrets, or point `run` at an executable that exists"
         );
-        for h in [&host, &exec("vault", Some("//t:r")).default_hint(false)] {
+        for h in [&host, &exec("secrets", Some("//t:r")).default_hint(false)] {
             assert!(!h.contains("tools"), "{h}");
         }
     }
@@ -1238,10 +1241,10 @@ mod tests {
     fn an_exec_hint_offers_the_sign_in_only_when_it_repairs() {
         let d = SourceDecl {
             kind: SourceKind::Exec {
-                run: vec!["vault".to_string()],
+                run: vec!["secrets".to_string()],
                 fields: BTreeMap::new(),
                 expires: None,
-                login: vec![vec!["vault".to_string(), "login".to_string()]],
+                login: vec![vec!["secrets".to_string(), "login".to_string()]],
                 runner: None,
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,

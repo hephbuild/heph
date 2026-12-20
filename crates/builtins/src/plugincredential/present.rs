@@ -8,7 +8,7 @@
 //! > content** (a region, an account, a project, a profile in the ambient
 //! > config) is an ordinary hashed input on the consumer.
 //!
-//! A helper's profile name (e.g. the AWS presenter's `profile`) is a handle,
+//! A helper's profile name (e.g. a presenter's `profile`) is a handle,
 //! not one of those: it names the section heph writes for this credential, and
 //! the consumer's own hashed command selects it.
 //!
@@ -19,7 +19,7 @@
 //! not read, and a presenter declares the variables that select content so the
 //! host refuses them. A content-selecting **value** in `env` under any other
 //! name is not caught: nothing from the outside tells it apart from a handle
-//! such as a role ARN.
+//! such as a role name.
 //!
 //! What keeps that sound is the contract rather than the parser: a target whose
 //! *output* depends on which identity ran it is not cacheable and says so with
@@ -76,8 +76,8 @@ pub use hplugin::credential::kit::{NETRC_KIND, NetrcTokenProblem};
 
 /// How material reaches the sandbox.
 ///
-/// Three shapes, in preference order, and they compose: a kubernetes helper is a
-/// `files` kubeconfig plus an `env` pointing at it plus the callback argv.
+/// Three shapes, in preference order, and they compose: a helper may be a
+/// `files` config plus an `env` pointing at it plus the callback argv.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default, SpecStruct)]
 pub struct Presentation {
     /// Name → template. Injected as **runtime** environment — never `env`, never
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn a_presentation_maps_to_its_presenter_calls_in_order() {
         let p = Presentation {
-            env: BTreeMap::from([("KUBECONFIG".to_string(), Deferred::new("${file:kc}"))]),
+            env: BTreeMap::from([("TOOL_CONFIG".to_string(), Deferred::new("${file:kc}"))]),
             netrc: Some(Netrc {
                 machines: vec!["x.example".to_string()],
                 login: Deferred::new("${netrc:u}"),
@@ -481,7 +481,7 @@ mod tests {
             }),
             helper: Some(helper(
                 "x.proto",
-                &[("hosts", serde_json::json!(["github.com"]))],
+                &[("hosts", serde_json::json!(["git.example"]))],
             )),
             ..Presentation::default()
         };
@@ -491,7 +491,7 @@ mod tests {
         assert!(calls.iter().all(|c| c.helper == Some("x.proto")));
         assert_eq!(
             calls.first().map(|c| &c.config),
-            Some(&serde_json::json!({"env": {"KUBECONFIG": "${file:kc}"}, "files": {}}))
+            Some(&serde_json::json!({"env": {"TOOL_CONFIG": "${file:kc}"}, "files": {}}))
         );
         assert_eq!(
             calls.get(1).map(|c| &c.config["login"]),
@@ -499,7 +499,7 @@ mod tests {
         );
         assert_eq!(
             calls.get(2).map(|c| &c.config["hosts"]),
-            Some(&serde_json::json!(["github.com"]))
+            Some(&serde_json::json!(["git.example"]))
         );
 
         // A helper alone is one call, to the component it names, with an
@@ -519,15 +519,9 @@ mod tests {
 
     #[test]
     fn an_env_presentation_parses() {
-        let p = Presentation::parse(&map(&[(
-            "env",
-            map(&[("CLOUDFLARE_API_TOKEN", s("${token}"))]),
-        )]))
-        .expect("parse");
-        assert_eq!(
-            p.env.get("CLOUDFLARE_API_TOKEN").map(|d| d.raw()),
-            Some("${token}")
-        );
+        let p = Presentation::parse(&map(&[("env", map(&[("API_TOKEN", s("${token}"))]))]))
+            .expect("parse");
+        assert_eq!(p.env.get("API_TOKEN").map(|d| d.raw()), Some("${token}"));
     }
 
     /// I3 / D16: a presentation refuses `${runtime_read://…}` in every template
@@ -536,13 +530,13 @@ mod tests {
     fn runtime_read_allowed_or_refused_per_driver() {
         Presentation::parse(&map(&[(
             "env",
-            map(&[("AWS_ROLE_ARN", s("${read://infra:role-arn}"))]),
+            map(&[("ROLE", s("${read://infra:role}"))]),
         )]))
         .expect("a read is accepted");
         for field in ["env", "files"] {
             let err = Presentation::parse(&map(&[(
                 field,
-                map(&[("X", s("arn:${runtime_read://infra:role-arn}"))]),
+                map(&[("X", s("role:${runtime_read://infra:role}"))]),
             )]))
             .expect_err(field);
             let msg = format!("{err:#}");
@@ -562,7 +556,7 @@ mod tests {
         // The value of an `env`/`files` entry is a template: allowed.
         Presentation::parse(&map(&[(
             "env",
-            map(&[("AWS_ROLE_ARN", s("${read://infra:role-arn}"))]),
+            map(&[("ROLE", s("${read://infra:role}"))]),
         )]))
         .expect("a presentation template renders references");
 
@@ -649,7 +643,7 @@ mod tests {
         // refuse (its `check`): auth cannot tell a template from a handle.
         Presentation::parse(&map(&[(
             "helper",
-            map(&[("presenter", s("x")), ("arn", s("${read://infra:a}"))]),
+            map(&[("presenter", s("x")), ("role", s("${read://infra:a}"))]),
         )]))
         .expect("opaque to auth");
     }

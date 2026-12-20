@@ -126,7 +126,7 @@ struct CredentialSpec {
     sources: Vec<SourceDecl>,
     /// How the material reaches a consumer: `env` (name → template), `files`
     /// (name → content template, written 0600 and deleted at run end) and/or
-    /// `helper` (a callback protocol — aws, gcp, docker, git, kubernetes). May
+    /// `helper` (a callback protocol a plugin's presenter speaks). May
     /// instead be set per source, which is required when two sources yield
     /// different material shapes. A presentation carries material and handles
     /// only: anything that selects content (a region, an account, a project) is
@@ -282,7 +282,7 @@ impl hplugin::driver::Driver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse> {
         // Reachable and not an error, exactly as for `scratch`: resolving a
-        // declaration directly (`heph run //auth:aws`) executes it like any other
+        // declaration directly (`heph run //auth:cloud`) executes it like any other
         // target, and a declaration is inert by construction. Acquiring material
         // here would be wrong twice over — it would put a secret behind an
         // ordinary `run`, and it would make a build sign someone in.
@@ -322,7 +322,7 @@ mod tests {
 
     fn spec(config: &[(&str, Value)]) -> hplugin::provider::TargetSpec {
         hplugin::provider::TargetSpec {
-            addr: Addr::new(PkgBuf::from("auth"), "aws".to_string(), BTreeMap::new()),
+            addr: Addr::new(PkgBuf::from("auth"), "cloud".to_string(), BTreeMap::new()),
             driver: DRIVER_NAME.to_string(),
             config: config
                 .iter()
@@ -339,8 +339,8 @@ mod tests {
             list(vec![
                 map(&[
                     ("kind", s("oidc")),
-                    ("provider", s("github_actions")),
-                    ("audience", s("sts.amazonaws.com")),
+                    ("provider", s("generic")),
+                    ("audience", s("fixture-audience")),
                     (
                         "present",
                         map(&[
@@ -348,8 +348,8 @@ mod tests {
                             (
                                 "env",
                                 map(&[
-                                    ("AWS_WEB_IDENTITY_TOKEN_FILE", s("${file:token}")),
-                                    ("AWS_ROLE_ARN", s("arn:aws:iam::1:role/deployer")),
+                                    ("CLOUD_TOKEN_FILE", s("${file:token}")),
+                                    ("CLOUD_ROLE", s("role:1/deployer")),
                                 ]),
                             ),
                         ]),
@@ -359,20 +359,20 @@ mod tests {
                     ("kind", s("exec")),
                     (
                         "run",
-                        list(vec![s("aws"), s("configure"), s("export-credentials")]),
+                        list(vec![s("cloud"), s("configure"), s("export-credentials")]),
                     ),
-                    ("present", map(&[("helper", s("aws"))])),
+                    ("present", map(&[("helper", s("cloud"))])),
                 ]),
             ]),
         )]))
         .expect("parse");
         assert_eq!(def.sources.len(), 2);
-        assert_eq!(def.sources[0].label(), "oidc(github_actions)");
-        assert_eq!(def.sources[1].label(), "exec(aws)");
+        assert_eq!(def.sources[0].label(), "oidc(generic)");
+        assert_eq!(def.sources[1].label(), "exec(cloud)");
         let laptop = def.presentation_for(&def.sources[1]).expect("presentation");
         assert_eq!(
             laptop.helper.as_ref().map(|h| h.presenter.as_str()),
-            Some("aws")
+            Some("cloud")
         );
     }
 

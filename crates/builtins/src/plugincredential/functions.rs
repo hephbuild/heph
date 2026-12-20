@@ -15,7 +15,7 @@
 //!
 //! # Why there are no source presets
 //!
-//! There is no `heph.auth.vault()`, no `heph.auth.op()`, no `heph.auth.aws_sso()`,
+//! There is no `heph.auth.<secret manager>()`, no `heph.auth.<cloud CLI>()`,
 //! and this is a rule rather than a gap. That list has no end — every secret
 //! manager, every cloud CLI, every internal tool at every company — and each entry
 //! would be a workflow frozen into a plugin, ageing badly, for no gain over four
@@ -878,11 +878,7 @@ mod tests {
     #[test]
     fn every_source_preset_parses_as_a_source() {
         let cases: Vec<Case> = vec![
-            (
-                "env",
-                vec![list(&["GITHUB_TOKEN"])],
-                vec![("when", s("ci"))],
-            ),
+            ("env", vec![list(&["CI_TOKEN"])], vec![("when", s("ci"))]),
             (
                 "file",
                 vec![s("~/.config/svc/creds.json")],
@@ -900,11 +896,11 @@ mod tests {
             ),
             (
                 "exec",
-                vec![list(&["vault", "read", "-format=json", "secret/cf"])],
+                vec![list(&["secrets", "read", "-format=json", "secret/cf"])],
                 vec![
-                    ("login", Value::List(vec![list(&["vault", "login"])])),
+                    ("login", Value::List(vec![list(&["secrets", "login"])])),
                     ("runner", s("//tools/devenv:runner")),
-                    ("credentials", s("//auth:vault")),
+                    ("credentials", s("//auth:secrets")),
                 ],
             ),
             (
@@ -914,7 +910,7 @@ mod tests {
                     (
                         "paths",
                         Value::Map(
-                            [("config".to_string(), s("~/.config/gcloud"))]
+                            [("config".to_string(), s("~/.config/cloud"))]
                                 .into_iter()
                                 .collect(),
                         ),
@@ -922,7 +918,7 @@ mod tests {
                     (
                         "env",
                         Value::Map(
-                            [("CLOUDSDK_CONFIG".to_string(), s("${file:config}"))]
+                            [("CLOUD_CONFIG".to_string(), s("${file:config}"))]
                                 .into_iter()
                                 .collect(),
                         ),
@@ -932,7 +928,7 @@ mod tests {
             (
                 "oidc",
                 vec![s("github_actions")],
-                vec![("audience", s("sts.amazonaws.com"))],
+                vec![("audience", s("fixture-audience"))],
             ),
             (
                 "exec",
@@ -1002,11 +998,11 @@ mod tests {
         };
         let cases = vec![
             m(vec![("kind", s("env")), ("names", s("TOKEN"))]),
-            m(vec![("kind", s("exec")), ("run", s("gh-token"))]),
+            m(vec![("kind", s("exec")), ("run", s("ci-token"))]),
             m(vec![
                 ("kind", s("exec")),
-                ("run", list(&["gh", "auth", "token"])),
-                ("login", Value::List(vec![s("gh-login"), list(&["a", "b"])])),
+                ("run", list(&["ci", "auth", "token"])),
+                ("login", Value::List(vec![s("ci-login"), list(&["a", "b"])])),
             ]),
             m(vec![
                 ("kind", s("oidc")),
@@ -1016,8 +1012,8 @@ mod tests {
                     m(vec![(
                         "helper",
                         m(vec![
-                            ("presenter", s("oci.docker")),
-                            ("registries", s("ghcr.io")),
+                            ("presenter", s("fixture.registry")),
+                            ("registries", s("registry.example")),
                         ]),
                     )]),
                 ),
@@ -1028,7 +1024,7 @@ mod tests {
                 ("present", m(vec![("helper", s("aws"))])),
             ]),
             // A bare target address: the producer form.
-            s("//auth:vault"),
+            s("//auth:secrets"),
         ];
         let entry = source_entry_ty();
         for v in cases {
@@ -1056,15 +1052,15 @@ mod tests {
         let helper = field_ty(&presentation_ty(), "helper");
         assert_eq!(helper, helper_ty());
         for v in [
-            s("k8s.kubernetes"),
+            s("fixture.helper"),
             m(vec![
-                ("presenter", s("aws")),
-                ("profile", s("ecr")),
+                ("presenter", s("cloud")),
+                ("profile", s("registry")),
                 ("default", Value::Bool(true)),
             ]),
             m(vec![
-                ("presenter", s("gh.git")),
-                ("hosts", list(&["github.com"])),
+                ("presenter", s("fixture.git")),
+                ("hosts", list(&["git.example"])),
             ]),
         ] {
             assert!(helper.matches(&v), "{v:?}");
@@ -1113,10 +1109,10 @@ mod tests {
                 vec![("client_id", s("c")), ("tenant_id", s("t"))],
             ),
             ("github", vec![], vec![]),
-            ("docker", vec![list(&["ghcr.io"])], vec![]),
+            ("docker", vec![list(&["registry.example"])], vec![]),
             (
                 "docker",
-                vec![list(&["ghcr.io"])],
+                vec![list(&["registry.example"])],
                 vec![("username", s("x-access-token"))],
             ),
             ("git", vec![list(&["git.corp.example"])], vec![]),
@@ -1137,7 +1133,7 @@ mod tests {
     #[test]
     fn docker_sets_username_only_when_passed() {
         let helper = |named: &[(&str, Value)]| {
-            let v = call("docker", vec![list(&["ghcr.io"])], named).expect("call");
+            let v = call("docker", vec![list(&["registry.example"])], named).expect("call");
             let Value::Map(m) = v else {
                 panic!("a presentation is a dict")
             };
@@ -1367,7 +1363,7 @@ mod tests {
             &[
                 (
                     "paths",
-                    Value::Map([("c".to_string(), s("~/.aws"))].into_iter().collect()),
+                    Value::Map([("c".to_string(), s("~/.cloud"))].into_iter().collect()),
                 ),
                 (
                     "env",
@@ -1390,20 +1386,34 @@ mod tests {
         assert!(format!("{err:#}").contains("not both"), "{err:#}");
     }
 
+    /// O4: core (`heph.auth.*`) has no source preset for a product: a new
+    /// function is a reviewed change to this list. The presentation presets
+    /// on it (`aws_process` … `github`, `docker`) move to their plugins in
+    /// cred/4.
     #[test]
     fn there_is_no_source_preset_for_any_product() {
-        let names: Vec<&str> = definitions()
-            .iter()
-            .map(|d| d.name.clone())
-            .map(|n| Box::leak(n.into_boxed_str()) as &str)
-            .collect();
-        for banned in ["vault", "op", "onepassword", "aws_sso", "gcloud", "az"] {
-            assert!(
-                !names.contains(&banned),
-                "`heph.auth.{banned}` must not exist: a source preset is a workflow frozen into a \
-                 plugin, and the list has no end"
-            );
-        }
+        let mut names: Vec<String> = definitions().into_iter().map(|d| d.name).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "aws_process",
+                "aws_web_identity",
+                "azure_workload",
+                "docker",
+                "env",
+                "exec",
+                "file",
+                "gcp",
+                "git",
+                "github",
+                "literal",
+                "netrc",
+                "oidc",
+                "passthrough",
+            ],
+            "a source preset is a workflow frozen into a plugin, and the list has no end"
+        );
     }
 
     #[test]

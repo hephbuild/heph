@@ -12,7 +12,8 @@
 //!
 //! What it scans: the non-test code of [`GENERIC`], with the lexer
 //! `plugin_agnostic_gate` uses (comments may use a vendor as an example; test
-//! code may name one as a fixture). Three checks:
+//! code may name one as a fixture), except the builtin auth plugin. Four
+//! checks:
 //!
 //!   - no identifier segment (`MaterialKind::Aws`, `own_netrc`, `AmazonS3`)
 //!     and no word of a string literal (`"AWS_CONFIG_FILE"`, `"s3"`) is a
@@ -23,7 +24,11 @@
 //!     reason;
 //!   - no function, parameter, presenter or source the auth plugin registers
 //!     names a vendor ([`auth_surface_names_no_vendor`]), however the name is
-//!     spelled in the source.
+//!     spelled in the source;
+//!   - no line of the auth plugin's sources ([`AUTH_PLUGIN`]), its comments
+//!     and test code included, names a vendor
+//!     ([`auth_plugin_names_no_vendor_anywhere`]): it is where a vendor's
+//!     source would land first, so it does not even keep one as an example.
 //!
 //! Short words (`s3`, `az`, `r2`, `gh`, `sts`, `sso`, `oci`) are matched like
 //! every word: as a whole identifier segment or a whole word of a literal,
@@ -765,6 +770,62 @@ fn auth_surface_names_no_vendor() {
              registers it — drop it from ALLOWED_SURFACE"
         );
     }
+}
+
+/// The builtin auth plugin's sources, held to "no vendor" in comments and
+/// test code too.
+const AUTH_PLUGIN: &str = "crates/builtins/src/plugincredential";
+
+/// The words a line of [`AUTH_PLUGIN`] may name anywhere: the standards it
+/// implements and version control. Its code and literals are still pinned
+/// by [`ALLOWED`].
+const AUTH_STANDARDS: &[&str] = &["oidc", "netrc", "git"];
+
+/// Whether `file` may name `word` anywhere until cred/4: the `heph.auth.*`
+/// vendor presets and the CI markers still live in the auth plugin, and a
+/// preset's docs and tests name what it presets. It is the word [`ALLOWED`]
+/// pins in that file for [`CRED4`] or [`CRED4_CI`], so it goes when cred/4
+/// moves them to their plugins.
+fn until_cred4(file: &str, word: &str) -> bool {
+    ALLOWED
+        .iter()
+        .any(|(f, w, _, r)| *f == file && *w == word && (*r == CRED4 || *r == CRED4_CI))
+}
+
+/// The auth plugin is generic: a vendor is a plugin that registers a source
+/// or a presenter with it. Its comments and tests say "a CI provider" or
+/// "a plugin's source" rather than name one, so nothing there reads as a
+/// vendor it knows.
+#[test]
+fn auth_plugin_names_no_vendor_anywhere() {
+    let root = super::execrunner_gate::repo_root();
+    let mut files = Vec::new();
+    super::execrunner_gate::rust_files(&root.join(AUTH_PLUGIN), &mut files);
+    files.sort();
+    assert!(
+        files.len() > 5,
+        "found only {} files under {AUTH_PLUGIN} — the plugin moved and this \
+         check no longer covers it",
+        files.len()
+    );
+    let mut offenders = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
+        let text = std::fs::read_to_string(path).expect("read source");
+        for (i, line) in text.lines().enumerate() {
+            for w in named_words(line) {
+                if !AUTH_STANDARDS.contains(&w) && !until_cred4(&rel, w) {
+                    offenders.push(format!("{rel}:{}: names `{w}`: {}", i + 1, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the auth plugin names no vendor, not even in a comment or a test \
+         fixture: a vendor is a plugin that registers with it. These do:\n  {}",
+        offenders.join("\n  ")
+    );
 }
 
 /// The matching itself: what it must find, and what it must leave alone.

@@ -4,8 +4,8 @@
 //! Each is pure (D25): `present` returns what to write and the host writes it,
 //! after checking every name against the presenter's `declaration` (D20).
 //!
-//! The helper wire formats are their plugins' (D7): `aws`, `gcp`,
-//! `k8s.kubernetes`, `oci.docker` and `gh.git`. A helper presentation names
+//! The helper wire formats are their plugins' (D7): each plugin registers the
+//! presenters for the tools it knows. A helper presentation names
 //! the component; the template renderer they share is the SDK's
 //! (`hplugin::credential::kit`).
 
@@ -125,8 +125,8 @@ impl CredentialPresenter for Template {
         let mut paths = req.files.clone();
         let mut out = Rendered::default();
 
-        // A file's *content* may name another presented file — `heph.auth.gcp`'s
-        // `external_account` document points at `${file:token}` — so one pass in
+        // A file's *content* may name another presented file — e.g.
+        // a workload-identity document points at `${file:token}` — so one pass in
         // map order is not enough. Retry until a round makes no progress, then
         // report the error from the file that is still stuck.
         //

@@ -52,7 +52,7 @@ fn every_builtin_declaration_passes_the_host_check() {
     }
 }
 
-/// The shim a presenter's `shims` names (e.g. `oci.docker`'s) execs the
+/// The shim a presenter's `shims` names (e.g. a container tool's) execs the
 /// helper argv with the tool's own arguments.
 #[test]
 fn a_shim_execs_the_helper_argv() {
@@ -67,14 +67,14 @@ fn template_presenter_renders_files_that_name_each_other() {
     let m = material(&[("token", "tok")], None);
     let cfg = serde_json::json!({
         "files": {"a": "${file:b}", "b": "${token}"},
-        "env": {"KUBECONFIG": "${file:a}"},
+        "env": {"TOOL_CONFIG": "${file:a}"},
     });
     let r = Template
         .present(&present_req("//auth:k", cfg, &m))
         .expect("present");
     assert_eq!(r.files["b"], b"tok");
     assert_eq!(r.files["a"], b"/s/.heph/auth/c/b");
-    assert_eq!(r.env["KUBECONFIG"], "/s/.heph/auth/c/a");
+    assert_eq!(r.env["TOOL_CONFIG"], "/s/.heph/auth/c/a");
     // Templated: the host checks its names at render instead.
     check_rendered(TEMPLATE_COMPONENT, &Template.declaration(), &res(), &r).expect("in bounds");
 
@@ -95,7 +95,7 @@ fn template_presenter_renders_files_that_name_each_other() {
 const TEMPLATE_COMPONENT: &str = hplugin::credential::TEMPLATE_PRESENTER;
 
 // ---------------------------------------------------------------------------
-// Merges. The aws merge is the aws plugin's.
+// Merges. A plugin presenter's merge is its plugin's.
 // ---------------------------------------------------------------------------
 
 fn merge_req(parts: Vec<MergePart>) -> MergeRequest {
@@ -183,12 +183,9 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
     let files = BTreeMap::from([("kc".to_string(), PathBuf::from("/s/.heph/auth/a/kc"))]);
     let helper = HelperCall {
         command: PathBuf::from("/usr/local/bin/heph"),
-        args: vec!["__auth-helper".to_string(), "kubernetes".to_string()],
+        args: vec!["__auth-helper".to_string(), "fixture.helper".to_string()],
     };
-    let deferred = BTreeMap::from([(
-        "//infra:role-arn".to_string(),
-        "arn:aws:iam::1:role/deployer".to_string(),
-    )]);
+    let deferred = BTreeMap::from([("//infra:role".to_string(), "role:1/deployer".to_string())]);
     let pkg = PkgBuf::from("auth");
     let ctx = RenderCtx {
         material: &material,
@@ -200,11 +197,11 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
         render("Bearer ${token}", &ctx, &files).expect("render"),
         "Bearer tok"
     );
-    // A deferred value: config whose owner is the Terraform that created it,
-    // resolved by the host before the presentation is rendered.
+    // A deferred value: config whose owner is the infrastructure tool that
+    // created it, resolved by the host before the presentation is rendered.
     assert_eq!(
-        render("${read://infra:role-arn}", &ctx, &files).expect("render"),
-        "arn:aws:iam::1:role/deployer"
+        render("${read://infra:role}", &ctx, &files).expect("render"),
+        "role:1/deployer"
     );
     assert_eq!(
         render("${file:kc}", &ctx, &files).expect("render"),
@@ -222,7 +219,7 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
     );
     assert_eq!(
         render("${helper:args}", &with_dialect, &files).expect("render"),
-        r#"["__auth-helper","kubernetes"]"#
+        r#"["__auth-helper","fixture.helper"]"#
     );
     // An unknown field names what the source did yield, rather than
     // substituting an empty string.
@@ -291,9 +288,9 @@ fn shell_join_quotes_what_a_shell_would_otherwise_split() {
     assert_eq!(
         shell_join(
             Path::new("/Applications/My Tools/heph"),
-            &["//auth:aws".to_string()]
+            &["//auth:cloud".to_string()]
         ),
-        "'/Applications/My Tools/heph' //auth:aws"
+        "'/Applications/My Tools/heph' //auth:cloud"
     );
 }
 

@@ -61,7 +61,7 @@ fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
 
 /// Whether the text is read raw, as `${value}`: no field map names a JSON
 /// path and nothing names an expiry. Literals alone leave it raw (D21), so
-/// `fields = {"username": heph.auth.literal("AWS")}` over a command printing
+/// `fields = {"username": heph.auth.literal("deploy")}` over a command printing
 /// a bare token yields `value` and `username`.
 fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
     expires.is_none() && !fields.values().any(|r| matches!(r, FieldRef::Path(_)))
@@ -497,16 +497,16 @@ fn json_path<'a>(doc: &'a serde_json::Value, key: &str) -> Option<&'a serde_json
     key.split('.').try_fold(doc, |d, part| d.get(part))
 }
 
-/// An expiry, as vendors actually report them.
+/// An expiry, as tools actually report them.
 ///
-/// A number is a **duration in seconds** (Vault's `lease_duration`, OAuth's
-/// `expires_in`); a string is an absolute RFC 3339 timestamp (AWS's
-/// `Expiration`). Told apart by type, because vendors do both and a
+/// A number is a **duration in seconds** (OAuth's `expires_in`, a lease's
+/// duration); a string is an absolute RFC 3339 timestamp (a credential
+/// document's `expires_at`). Told apart by type, because tools do both and a
 /// declaration should not have to say which.
 ///
 /// No error quotes the value: an `expires` path that lands on the wrong field
-/// (AWS's `Credentials` rather than `Credentials.Expiration`) holds the
-/// source's material (I7). It names the JSON type instead.
+/// (`creds` rather than `creds.expires_at`) holds the source's material (I7).
+/// It names the JSON type instead.
 pub fn parse_expiry(v: &serde_json::Value) -> anyhow::Result<u64> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -564,20 +564,20 @@ mod tests {
     /// stays raw.
     #[test]
     fn a_literal_is_inserted_as_written() {
-        let fields = FieldMap::from([("username".to_string(), literal("AWS"))]);
+        let fields = FieldMap::from([("username".to_string(), literal("user"))]);
         let m = material_from_text("  tok-123\n", &fields, None).expect("parse");
         assert_eq!(m.fields.get("value").map(String::as_str), Some("tok-123"));
-        assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
+        assert_eq!(m.fields.get("username").map(String::as_str), Some("user"));
         assert_eq!(
             text_yield(&fields, None),
             Yield::Fields(BTreeSet::from(["username".into(), "value".into()]))
         );
 
         let mut fields = paths(&[("token", "Token")]);
-        fields.insert("username".to_string(), literal("AWS"));
+        fields.insert("username".to_string(), literal("user"));
         let m = material_from_text(r#"{"Token":"t"}"#, &fields, None).expect("parse");
         assert_eq!(m.fields.get("token").map(String::as_str), Some("t"));
-        assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
+        assert_eq!(m.fields.get("username").map(String::as_str), Some("user"));
         assert!(!m.fields.contains_key("value"), "{:?}", m.fields.keys());
     }
 
@@ -600,7 +600,7 @@ mod tests {
 
     #[test]
     fn a_number_is_a_duration_and_a_string_is_a_timestamp() {
-        // Vendors do both, so the type is what tells them apart.
+        // Tools do both, so the type is what tells them apart.
         let abs = parse_expiry(&serde_json::json!("2030-01-01T00:00:00Z")).expect("rfc3339");
         assert_eq!(abs, 1_893_456_000);
         let now = SystemTime::now()
@@ -612,13 +612,13 @@ mod tests {
     }
 
     /// An `expires` path that lands on the wrong field names its type, never
-    /// its content: AWS's `Credentials` object holds the secret (I7).
+    /// its content: the `creds` object holds the secret (I7).
     #[test]
     fn credential_expiry_error_names_type_only() {
-        let doc = r#"{"Credentials":{"SecretAccessKey":"s3cr3t-key","Expiration":"x"},
+        let doc = r#"{"creds":{"secret":"s3cr3t-key","expires_at":"x"},
                       "n":-1.5,"s":"s3cr3t-str"}"#;
         for (expires, wants) in [
-            ("Credentials", "the expiry is an object"),
+            ("creds", "the expiry is an object"),
             ("n", "a number that is not a whole number"),
             ("s", "a string that is neither Unix seconds nor an RFC 3339"),
         ] {
