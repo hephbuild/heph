@@ -217,7 +217,7 @@ fn dedup(it: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::{Config, Engine};
     use crate::pluginbuildfile;
@@ -226,9 +226,17 @@ mod tests {
 
     /// Build an engine with the `buildfile` provider rooted at `root`.
     fn engine_at(root: std::path::PathBuf) -> Arc<Engine> {
+        engine_with(root, &[])
+    }
+
+    /// [`engine_at`] with `plugins` applied after `buildfile`.
+    pub(crate) fn engine_with(
+        root: std::path::PathBuf,
+        plugins: &[crate::engine::config_yaml::PluginSpec],
+    ) -> Arc<Engine> {
         let mut e = Engine::new(Config {
             parallelism: None,
-            ..Config::for_tests(root)
+            ..Config::for_tests(root.clone())
         })
         .expect("engine");
 
@@ -247,9 +255,18 @@ mod tests {
             )
         })
         .expect("register buildfile");
+        crate::commands::bootstrap::test_host::register(&mut e).expect("register testhost");
 
-        e.apply_builtin("buildfile", &Default::default())
-            .expect("apply buildfile");
+        // `buildfile`, then `plugins`, applied the way a run applies them.
+        let mut specs: Vec<crate::engine::config_yaml::PluginSpec> =
+            serde_yaml::from_str::<crate::engine::config_yaml::ConfigYaml>(
+                "plugins: [{builtin: buildfile}]",
+            )
+            .expect("buildfile spec")
+            .plugins;
+        specs.extend_from_slice(plugins);
+        e.register_plugins_with(&specs, &crate::commands::bootstrap::test_host::load(&root))
+            .expect("apply plugins");
 
         Arc::new(e)
     }
