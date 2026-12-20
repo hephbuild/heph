@@ -35,6 +35,9 @@ hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["con
 # The content-addressed store manifest plugins' assets are fetched into and
 # held from (`plugin_host::TreeHold`).
 hplugin-store = { package = "plugin-store", path = "../plugin-store" }
+# `heph tool plugin pack` writes a `local` directory as a tar through the
+# same reproducible writer as `archive.create`.
+archive = { path = "../archive" }
 # `core.native` judges a manifest's `requires` with the load-time ABI
 # predicate (`load_stable::accepted_plugin_abi`, a `semver::VersionReq`).
 semver = "1"
