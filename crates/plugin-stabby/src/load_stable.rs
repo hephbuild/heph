@@ -1798,8 +1798,11 @@ mod tests {
     /// the load instead of reading as "no schema" (every driver key unknown).
     #[test]
     fn an_undecodable_schema_is_an_error_not_a_default() {
-        let string =
-            || convert::param_type_to_pb(&hcore::htvalue::signature::ParamType::String).into();
+        let string = || {
+            convert::param_type_to_pb(&hcore::htvalue::signature::ParamType::String)
+                .expect("encode")
+                .into()
+        };
         let unnamed_field = pb::Schema {
             fields: vec![pb::SchemaField {
                 ty: string(),
@@ -1876,6 +1879,7 @@ mod tests {
             variadic: None,
             returns: hcore::htvalue::signature::ParamType::String,
         })
+        .expect("encode")
     }
 
     /// D11: metadata the host cannot decode fails the plugin's load, naming the
