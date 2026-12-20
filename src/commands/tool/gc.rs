@@ -64,10 +64,21 @@ pub struct GcView {
     scratch_caches_removed: Option<usize>,
     /// Bytes those scratch caches held; `null` when the sweep failed.
     scratch_bytes_removed: Option<u64>,
+    /// Plugin store assets removed: referenced by no plugin this workspace
+    /// resolves and unused for 30 days; `null` when the sweep failed.
+    plugin_assets_removed: Option<usize>,
+    /// Plugin store assets left in place because a process holds them;
+    /// `null` when the sweep failed.
+    plugin_assets_skipped: Option<usize>,
 }
 
 impl GcView {
-    fn new(stats: &GcStats, failures: &FailureGcStats, scratch: Option<(usize, u64)>) -> Self {
+    fn new(
+        stats: &GcStats,
+        failures: &FailureGcStats,
+        scratch: Option<(usize, u64)>,
+        plugins: Option<&PluginSweep>,
+    ) -> Self {
         Self {
             orphan_targets_removed: stats.orphan_targets_removed,
             revisions_removed: stats.revisions_removed,
@@ -82,8 +93,62 @@ impl GcView {
             failure_log_bytes_removed: failures.bytes_removed,
             scratch_caches_removed: scratch.map(|(n, _)| n),
             scratch_bytes_removed: scratch.map(|(_, bytes)| bytes),
+            plugin_assets_removed: plugins.map(|p| p.removed),
+            plugin_assets_skipped: plugins.map(|p| p.skipped.len()),
         }
     }
+}
+
+/// What a plugin store removal (`tool gc`'s sweep, `resolve-plugins
+/// --force`) did: how many assets went, and one line per asset a process
+/// holds, naming the holder.
+#[derive(Debug, Default)]
+pub(super) struct PluginSweep {
+    pub removed: usize,
+    /// `<key>: skipped, <holder>`, one per held asset.
+    pub skipped: Vec<String>,
+}
+
+impl PluginSweep {
+    pub fn of(removal: &crate::engine::PluginStoreRemoval) -> Self {
+        Self {
+            removed: removal.removed.len(),
+            skipped: removal.skipped.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// The text report: the count, then each skipped asset on its own line.
+    pub fn write(&self, what: &str, out: &mut impl Write) -> std::io::Result<()> {
+        if self.removed > 0 || !self.skipped.is_empty() {
+            writeln!(out, "{what} {} plugin store asset(s).", self.removed)?;
+        }
+        for line in &self.skipped {
+            writeln!(out, "  {line}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The store sweep `tool gc` runs: every stored asset no plugin of this
+/// workspace references and unused for 30 days goes, then the URL-keyed dylib
+/// cache heph kept before the store. Resolving the referenced keys reads each
+/// manifest (a `url:` one from the store) and fetches nothing else.
+fn sweep_plugin_store(
+    load: &crate::engine::PluginLoad,
+    root: &std::path::Path,
+    plugins: &[crate::engine::config_yaml::PluginSpec],
+    now: std::time::SystemTime,
+) -> anyhow::Result<PluginSweep> {
+    let removal = load.gc(plugins, root, now)?;
+    // Nothing reads the old cache any more. Never fatal: reclaiming it is an
+    // optimization.
+    match crate::engine::remove_legacy_plugin_cache() {
+        Ok(removed) => tracing::debug!(removed, "removed the old plugin cache"),
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "removing the old plugin cache")
+        }
+    }
+    Ok(PluginSweep::of(&removal))
 }
 
 struct GcApp {
@@ -97,6 +162,8 @@ struct GcApp {
     scratch_max_age: Option<std::time::Duration>,
     /// Drop a failure log older than this; zero drops every one.
     failure_max_age: std::time::Duration,
+    /// The plugin store sweep; `None` when it failed (logged, never fatal).
+    plugins: Option<PluginSweep>,
 }
 
 #[async_trait]
@@ -157,14 +224,14 @@ impl App for GcApp {
             )
             .context("writing the scratch sweep")?;
         }
-        // The URL-keyed dylib cache heph kept before the plugin store: nothing
-        // reads it any more. Never fatal, for the same reason as above.
-        match crate::engine::remove_legacy_plugin_cache() {
-            Ok(removed) => tracing::debug!(removed, "removed the old plugin cache"),
-            Err(err) => {
-                tracing::warn!(error = %format!("{err:#}"), "removing the old plugin cache")
-            }
+        // The plugin store was swept before the TUI took the terminal (a
+        // `url:` manifest may be fetched); reported here, beside scratch.
+        if let Some(swept) = self.plugins.as_ref().filter(|_| !self.out.enabled()) {
+            swept
+                .write("Swept", &mut std::io::stdout().lock())
+                .context("writing the plugin store sweep")?;
         }
+        let plugins = self.plugins;
         // The progress view renders the sweep summary (TUI final line / CI finish);
         // no extra print here, which would duplicate it. Under the output flags
         // the record is the summary on stdout; the view's line stays on stderr.
@@ -174,7 +241,10 @@ impl App for GcApp {
             if !out.enabled() {
                 return Ok(());
             }
-            out.record(&GcView::new(&stats, &failures, scratch), &cancelled)
+            out.record(
+                &GcView::new(&stats, &failures, scratch, plugins.as_ref()),
+                &cancelled,
+            )
         })
         .await
     }
@@ -196,6 +266,17 @@ async fn execute_async(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
+    // Never fatal, like the scratch sweep: reclaiming the store is an
+    // optimization.
+    let plugins = bootstrap::workspace_plugins()
+        .and_then(|(root, plugins)| {
+            let load = crate::engine::PluginLoad::user()?;
+            sweep_plugin_store(&load, &root, &plugins, std::time::SystemTime::now())
+        })
+        .inspect_err(|err| {
+            tracing::warn!(error = %format!("{err:#}"), "sweeping the plugin store");
+        })
+        .ok();
     // Under the output flags stdout carries the record alone (I1).
     let interactive = tui::should_use_tui(global.no_tui) && !_args.out.enabled();
     let app = GcApp {
@@ -213,6 +294,7 @@ async fn execute_async(
         failure_max_age: std::time::Duration::from_secs(
             _args.failure_max_age_days.saturating_mul(24 * 60 * 60),
         ),
+        plugins,
     };
     tui::run_app(app, sink, session, interactive, shutdown).await
 }
@@ -227,6 +309,7 @@ mod tests {
             &GcStats::default(),
             &FailureGcStats::default(),
             Some((2, 1024)),
+            Some(&PluginSweep::default()),
         );
         assert_eq!(view.scratch_bytes_removed, Some(1024));
         output::check_keys(&view)

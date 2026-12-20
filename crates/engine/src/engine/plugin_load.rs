@@ -17,11 +17,12 @@
 //!
 //! A stored asset was verified when it was built and is never re-hashed.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use hfetch::progress::DownloadUi;
-use hplugin_store::Store;
+use hplugin_store::{Removal, Store, StoreKey};
 
 use super::Engine;
 use super::config_yaml;
@@ -33,7 +34,9 @@ pub mod manifest;
 #[cfg(test)]
 mod tests;
 
-use assets::{StoreFetch, read_url_manifest, user_store_root};
+use assets::{
+    StoreFetch, read_url_manifest, stored_variant, url_manifest_variant, user_store_root,
+};
 
 /// What loading manifest plugins needs beyond the engine: the plugin store,
 /// the platform whose variants are selected, and where download progress is
@@ -69,6 +72,76 @@ impl PluginLoad {
     pub fn with_downloads(mut self, downloads: DownloadUi) -> Self {
         self.downloads = downloads;
         self
+    }
+
+    /// Every store key the manifest entries of `plugins` resolve to on this
+    /// platform: each `url:` manifest's own key, and the selected variant of
+    /// each of its assets, start-up or lazy, that is stored rather than used
+    /// in place. Step 1 only: no asset is fetched and nothing is
+    /// instantiated, but a `url:` manifest missing from the store is fetched,
+    /// since its assets are known only from it. `root` anchors relative
+    /// `path:` entries. What `tool gc` keeps and `resolve-plugins --force`
+    /// removes.
+    pub fn referenced_keys(
+        &self,
+        plugins: &[config_yaml::PluginSpec],
+        root: &Path,
+    ) -> anyhow::Result<HashSet<StoreKey>> {
+        let mut keys = HashSet::new();
+        for spec in plugins {
+            if let config_yaml::PluginIdentifier::Url(url) = &spec.identifier
+                && let Some(checksum) = spec.checksum.as_deref()
+            {
+                keys.insert(url_manifest_variant(url, checksum)?.key());
+            }
+            if matches!(spec.identifier, config_yaml::PluginIdentifier::Builtin(_)) {
+                continue;
+            }
+            let pending = read_manifest(spec, root, self)?;
+            keys.extend(
+                pending
+                    .manifest
+                    .assets
+                    .values()
+                    .filter_map(|a| a.select(&self.platform))
+                    .filter_map(stored_variant)
+                    .map(|v| v.key()),
+            );
+        }
+        Ok(keys)
+    }
+
+    /// `tool gc`'s store sweep: every stored asset `plugins` does not
+    /// reference (see [`Self::referenced_keys`]) and unused for 30 days
+    /// before `now` goes; a held one is skipped and reported with its holder.
+    pub fn gc(
+        &self,
+        plugins: &[config_yaml::PluginSpec],
+        root: &Path,
+        now: std::time::SystemTime,
+    ) -> anyhow::Result<Removal> {
+        let referenced = self
+            .referenced_keys(plugins, root)
+            .context("resolving the plugin assets this workspace references")?;
+        self.store
+            .gc(&referenced, now)
+            .context("sweeping the plugin store")
+    }
+
+    /// `resolve-plugins --force`: removes every stored asset `plugins`
+    /// reference, whatever its age, and nothing else; a held one is skipped
+    /// and reported with its holder.
+    pub fn force(
+        &self,
+        plugins: &[config_yaml::PluginSpec],
+        root: &Path,
+    ) -> anyhow::Result<Removal> {
+        let referenced = self
+            .referenced_keys(plugins, root)
+            .context("resolving the plugin assets this workspace references")?;
+        self.store
+            .force(referenced)
+            .context("removing this workspace's plugin assets")
     }
 }
 

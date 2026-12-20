@@ -146,9 +146,10 @@ pub enum ToolCommands {
     BuildLsp(build_lsp::Args),
     /// Download + verify every configured plugin is loadable
     ///
-    /// Resolves each `plugins:` entry: built-ins are instantiated and each
-    /// `path:`/`url:` plugin's cdylib is fetched (to `~/.heph/plugins`) and
-    /// load-checked over the stable ABI. Fails if any plugin can't be loaded.
+    /// Resolves each `plugins:` entry: built-ins are instantiated, and each
+    /// `path:`/`url:` plugin's manifest is read, its start-up assets fetched
+    /// into the plugin store (`~/.heph/plugins/store`) and its hosts
+    /// instantiate it. Fails if any plugin can't be loaded.
     ///
     /// Example: `heph tool resolve-plugins --force`
     #[command(name = "resolve-plugins")]

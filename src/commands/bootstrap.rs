@@ -393,6 +393,15 @@ pub fn new_validate_engine_at(
     Ok((engine, trigger, shadowed))
 }
 
+/// The workspace root resolved from the cwd and its `plugins:` entries, read
+/// without building an engine: what `tool gc` and `resolve-plugins --force`
+/// resolve store keys from.
+pub fn workspace_plugins() -> anyhow::Result<(std::path::PathBuf, Vec<config_yaml::PluginSpec>)> {
+    let root = workspace_root()?;
+    let file = config_yaml::load_from_root(&root)?;
+    Ok((root, file.plugins))
+}
+
 /// The workspace root resolved from the cwd.
 fn workspace_root() -> anyhow::Result<std::path::PathBuf> {
     match engine::get_root() {
