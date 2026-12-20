@@ -120,6 +120,7 @@ mod runtime_read;
 mod sandbox_pool;
 mod scratch;
 mod source_location;
+mod starlark_plugins;
 mod suggestions;
 mod tool_env;
 mod validate;
