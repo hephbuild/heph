@@ -353,6 +353,25 @@ pub(crate) fn heph_globals(
         .build()
 }
 
+/// The global names every BUILD file and plugin module sees before its own
+/// bindings: Starlark's builtins, `typing`, the static builtins (`target`,
+/// `glob`, …) and `heph`. A Starlark plugin's exported function may not take
+/// one of them, since its def would shadow the builtin in the module.
+pub(crate) fn builtin_global_names() -> &'static HashSet<String> {
+    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let globals =
+            GlobalsBuilder::extended_by(&[starlark::environment::LibraryExtension::Typing])
+                .with(starlark_module)
+                .build();
+        globals
+            .names()
+            .map(|n| n.as_str().to_owned())
+            .chain(std::iter::once("heph".to_owned()))
+            .collect()
+    })
+}
+
 /// Whether a top-level name of a loaded module is exported: everything but a
 /// `_`-prefixed name. The one rule shared by evaluation's directory-load merge
 /// ([`merge_pkg_results`]) and the lint check's merge of the same files'

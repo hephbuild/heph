@@ -5,6 +5,8 @@ mod matrix;
 mod meta;
 mod provider;
 mod run_file;
+/// The `buildfile.starlark` host's engine-free half: Starlark plugins.
+pub mod scripted;
 mod source_index;
 #[cfg(test)]
 mod starlark_patch;

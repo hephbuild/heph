@@ -266,10 +266,13 @@ pub fn register_builtin_factories_with(
             },
             opts,
         )?;
-        Ok(parts.drivers.into_iter().fold(
+        let mut out = parts.drivers.into_iter().fold(
             PluginParts::default().with_provider(Box::new(parts.provider)),
             PluginParts::with_managed_driver,
-        ))
+        );
+        // `buildfile.starlark`: runs Starlark plugins' functions.
+        out.hosts.push(crate::starlark_host::host_def());
+        Ok(out)
     })?;
     // The exec and bash drivers take a closure rather than the path itself, so
     // `plugin-exec` — which most of the workspace links — does not have to
