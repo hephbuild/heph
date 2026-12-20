@@ -11,9 +11,13 @@ workspace = true
 # downloads). Opt-in so the plugin cdylibs that download through this crate do
 # not link libzstd for nothing.
 zstd = ["dep:zstd"]
+# `decompress`: decoding a gzip-compressed download, a plugin manifest's
+# `gzip` encoding beside `zstd`.
+gzip = ["dep:flate2"]
 
 [dependencies]
 zstd = { version = "0.14", optional = true }
+flate2 = { version = "1.1.11", optional = true }
 anyhow = "1.0.104"
 hcore = { package = "core", path = "../core" }
 # `Body::chunk`'s item: reqwest's own chunk type, already in reqwest's tree.
