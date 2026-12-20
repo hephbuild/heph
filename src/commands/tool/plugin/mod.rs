@@ -2,6 +2,7 @@
 //! plugins (D26). `heph tool plugins` is removed, with no alias (D46).
 
 pub mod list;
+pub mod pack;
 
 use crate::tui::session::SessionSlot;
 use clap::Subcommand;
@@ -30,6 +31,21 @@ pub enum PluginCommands {
     ///
     /// Example: `heph tool plugin list --json`
     List(list::Args),
+    /// Publish a development manifest's local assets beside a url manifest
+    ///
+    /// Reads the development manifest in `<dir>` (its one `plugin.json` or
+    /// `<name>-plugin.json`, or the file given) and writes, into `--out`
+    /// (default `dist` beside the manifest), every `local` asset under its
+    /// own name, `<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as
+    /// `tar+zstd` (`--encoding tar` for uncompressed), held to every tree
+    /// rule, a file as `zstd` with `executable` from its mode. Then the
+    /// published manifest, `<plugin>-plugin.json`, all-`url` with relative
+    /// urls (absolute under `--base-url`), and its checksum in
+    /// `<plugin>-plugin.json.sha256`. Nothing is written unless every check
+    /// passes. Upload the files together with the manifest.
+    ///
+    /// Example: `heph tool plugin pack plugins/node --json`
+    Pack(pack::Args),
 }
 
 impl PluginArgs {
@@ -41,6 +57,7 @@ impl PluginArgs {
     ) -> anyhow::Result<()> {
         match &self.command {
             PluginCommands::List(a) => list::execute(a, sink, session, global),
+            PluginCommands::Pack(a) => pack::execute(a),
         }
     }
 }

@@ -2,14 +2,15 @@
 //! of a loaded engine, and the publishing commands' files read back through
 //! the real loader.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use heph::commands::bootstrap;
-use heph::commands::tool::plugin::list;
+use heph::commands::tool::plugin::{list, pack};
 use heph::engine::config_yaml;
 use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
-use heph::engine::plugin_manifest::Platform;
+use heph::engine::plugin_manifest::{Encoding, Platform};
+use heph::engine::plugin_pack::{self, DirEncoding, PackOptions};
 use heph::engine::{
     ConfigYamlExt as _, Engine, OutputMatcher, PluginDriver, PluginInit, PluginLoad, PluginParts,
     ResultOptions,
@@ -350,5 +351,511 @@ async fn plugin_list_asset_states() {
         text.iter()
             .any(|l| l.starts_with("  asset      data  lazy, fetched")),
         "{text:#?}"
+    );
+}
+
+/// The dev manifest of a Starlark plugin `node` whose functions are in
+/// `src`, plus `assets`.
+fn dev_manifest(src: &str, entry: &str, assets: &Value) -> Value {
+    let mut all = assets.as_object().expect("assets").clone();
+    all.insert("src".to_owned(), json!([{"local": src}]));
+    json!({
+        "manifest": 1, "name": "node", "version": "1.0.0",
+        "host": {"name": "buildfile.starlark", "requires": 1},
+        "entries": {"functions": entry},
+        "assets": all,
+    })
+}
+
+fn pack_opts(out: PathBuf, dir_encoding: DirEncoding, base_url: Option<&str>) -> PackOptions {
+    PackOptions {
+        out,
+        dir_encoding,
+        base_url: base_url.map(str::to_owned),
+    }
+}
+
+/// The file names under `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read out dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).expect("read manifest")).expect("manifest json")
+}
+
+/// Every variant of the published manifest `m`: all-`url`, no `local`.
+fn variants(m: &Value) -> Vec<&Value> {
+    let vs: Vec<&Value> = m["assets"]
+        .as_object()
+        .expect("assets")
+        .values()
+        .flat_map(|v| v.as_array().expect("variants"))
+        .collect();
+    for v in &vs {
+        assert!(v.get("local").is_none(), "all-url: {v}");
+        assert!(v["url"].is_string(), "all-url: {v}");
+    }
+    vs
+}
+
+/// The paths in an uncompressed tar.
+fn tar_paths(bytes: &[u8]) -> Vec<String> {
+    let mut a = tar::Archive::new(bytes);
+    a.entries()
+        .expect("tar entries")
+        .map(|e| {
+            e.expect("tar entry")
+                .path()
+                .expect("tar path")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+/// A server for every file in `out`, at `/<name>`.
+fn serve_dir(out: &Path) -> server::Server {
+    let routes: Vec<(String, Vec<Resp>)> = names(out)
+        .into_iter()
+        .map(|n| {
+            let body = std::fs::read(out.join(&n)).expect("read packed file");
+            (format!("/{n}"), vec![Resp::Body(body)])
+        })
+        .collect();
+    server::serve(
+        routes
+            .iter()
+            .map(|(p, r)| (p.as_str(), r.clone()))
+            .collect(),
+    )
+}
+
+/// `.hephconfig` loading `node` from `url`, pinned by the `.sha256` `pack`
+/// wrote beside it.
+fn pin_url(ws: &Ws, url: &str, sidecar: &Path) {
+    let checksum = std::fs::read_to_string(sidecar).expect("read sidecar");
+    ws.write(
+        ".hephconfig",
+        &format!(
+            "plugins:\n  - builtin: buildfile\n  - url: {url}\n    checksum: {}\n\
+             telemetry:\n  enabled: false\n",
+            checksum.trim_end()
+        ),
+    );
+}
+
+fn functions_of(e: &Engine) -> Value {
+    row(&listing(e).0, "node")["functions"].clone()
+}
+
+/// `pack` of a `local` Starlark plugin whose `src` is `.`: `src` published
+/// under its own name (`tar+zstd`, or `tar` under `--encoding tar`) without
+/// the manifest or `pack`'s own output, `entries` unchanged, all-`url`; the
+/// published manifest loaded from a counting server gives the same
+/// functions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_pack_roundtrip() {
+    let ws = Ws::new(&[]);
+    let dev = dev_manifest(".", "src/src/functions.star", &json!({}));
+    ws.write_manifest(&dev);
+    let local = functions_of(&ws.engine());
+    assert_eq!(local, json!(["heph.node.app", "heph.node.use"]));
+
+    let node = ws.root.join("node");
+    let out = node.join("dist");
+    let manifest = plugin_pack::find_manifest(&node).expect("find manifest");
+    assert_eq!(manifest, node.join("plugin.json"));
+
+    // `--encoding tar`: the tree holds neither the manifest nor `dist/`, even
+    // on a second pack once `dist/` exists.
+    for _ in 0..2 {
+        let packed = plugin_pack::pack(&manifest, &pack_opts(out.clone(), DirEncoding::Tar, None))
+            .expect("pack --encoding tar");
+        assert_eq!(packed.manifest, out.join("node-plugin.json"));
+        let paths = tar_paths(&std::fs::read(out.join("node-src.tar")).expect("read tar"));
+        assert!(paths.iter().any(|p| p == "src/functions.star"), "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .all(|p| p != "plugin.json" && !p.starts_with("dist")),
+            "{paths:?}"
+        );
+        let published = read_json(&packed.manifest);
+        assert_eq!(variants(&published)[0]["encoding"], json!("tar"));
+    }
+    std::fs::remove_dir_all(&out).expect("clear dist");
+
+    let packed = plugin_pack::pack(
+        &manifest,
+        &pack_opts(out.clone(), DirEncoding::TarZstd, None),
+    )
+    .expect("pack");
+    assert_eq!(
+        names(&out),
+        [
+            "node-plugin.json",
+            "node-plugin.json.sha256",
+            "node-src.tar.zst"
+        ]
+    );
+    let published = read_json(&packed.manifest);
+    assert_eq!(published["entries"], dev["entries"], "entries unchanged");
+    assert_eq!(published["host"], dev["host"]);
+    let vs = variants(&published);
+    assert_eq!(vs.len(), 1);
+    assert_eq!(vs[0]["url"], json!("node-src.tar.zst"));
+    assert_eq!(vs[0]["encoding"], json!("tar+zstd"));
+    assert_eq!(
+        vs[0]["checksum"],
+        json!(sum(
+            &std::fs::read(out.join("node-src.tar.zst")).expect("read")
+        ))
+    );
+    assert_eq!(
+        packed.checksum,
+        sum(&std::fs::read(&packed.manifest).expect("read"))
+    );
+
+    let srv = serve_dir(&out);
+    pin_url(
+        &ws,
+        &srv.url("/node-plugin.json"),
+        &out.join("node-plugin.json.sha256"),
+    );
+    let e = ws.engine();
+    assert_eq!(functions_of(&e), local, "the same functions");
+    assert_eq!(srv.hits("/node-plugin.json"), 1);
+    assert_eq!(srv.hits("/node-src.tar.zst"), 1);
+}
+
+/// Per-platform variants are named `<plugin>-<asset>_<os>_<arch>.<ext>`,
+/// urls are relative to the manifest, `--base-url` makes them absolute, and
+/// the packed directory loads through `path:` (D44).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pack_writes_relative_urls() {
+    let platforms = [("linux", "amd64"), ("linux", "arm64"), ("darwin", "arm64")];
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut data = Vec::new();
+    for (os, arch) in platforms {
+        files.push((format!("node/data-{os}-{arch}.txt"), format!("{os}/{arch}")));
+        data.push(json!({"os": os, "arch": arch, "local": format!("data-{os}-{arch}.txt")}));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let ws = Ws::new(&files);
+    ws.write_manifest(&dev_manifest(
+        "src",
+        "src/functions.star",
+        &json!({"data": data}),
+    ));
+    let manifest = ws.root.join("node/plugin.json");
+    let out = ws.dir.path().join("rel");
+    let packed = plugin_pack::pack(
+        &manifest,
+        &pack_opts(out.clone(), DirEncoding::TarZstd, None),
+    )
+    .expect("pack");
+    assert_eq!(
+        names(&out),
+        [
+            "node-data_darwin_arm64.zst",
+            "node-data_linux_amd64.zst",
+            "node-data_linux_arm64.zst",
+            "node-plugin.json",
+            "node-plugin.json.sha256",
+            "node-src.tar.zst",
+        ]
+    );
+    let published = read_json(&packed.manifest);
+    let urls: Vec<&str> = variants(&published)
+        .iter()
+        .map(|v| v["url"].as_str().expect("url"))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "node-data_darwin_arm64.zst",
+            "node-data_linux_amd64.zst",
+            "node-data_linux_arm64.zst",
+            "node-src.tar.zst",
+        ]
+    );
+    assert_eq!(published["assets"]["data"][0]["os"], json!("darwin"));
+
+    // The packed directory loads through `path:`, and a lazy per-platform
+    // asset resolves beside it.
+    ws.write(
+        ".hephconfig",
+        &format!(
+            "plugins:\n  - builtin: buildfile\n  - path: {}\ntelemetry:\n  enabled: false\n",
+            packed.manifest.display()
+        ),
+    );
+    let e = ws.engine();
+    assert_eq!(functions_of(&e), json!(["heph.node.app", "heph.node.use"]));
+    let host = Platform::host();
+    assert_eq!(
+        run(&e, "//@heph/plugin/node:file@path=data")
+            .await
+            .expect("data"),
+        format!("{}/{}", host.os, host.arch)
+    );
+
+    // `--base-url` writes absolute urls, with or without a trailing slash.
+    for base in ["https://dl.example/v1", "https://dl.example/v1/"] {
+        let abs = ws.dir.path().join("abs");
+        let packed = plugin_pack::pack(
+            &manifest,
+            &pack_opts(abs.clone(), DirEncoding::TarZstd, Some(base)),
+        )
+        .expect("pack --base-url");
+        let published = read_json(&packed.manifest);
+        assert_eq!(
+            published["assets"]["src"][0]["url"],
+            json!("https://dl.example/v1/node-src.tar.zst")
+        );
+        assert_eq!(
+            published["assets"]["data"][1]["url"],
+            json!("https://dl.example/v1/node-data_linux_amd64.zst")
+        );
+    }
+}
+
+/// Two outputs with one file name are refused, naming both assets, and
+/// nothing is written; the extension follows the encoding; the manifest is
+/// `<plugin>-plugin.json` with `sha256:<hex>` in its `.sha256` sidecar.
+#[test]
+fn pack_output_name_collision() {
+    let ws = Ws::new(&[("node/b.txt", "b"), ("node/b2.txt", "b2")]);
+    ws.write_manifest(&dev_manifest(
+        "src",
+        "src/functions.star",
+        &json!({
+            "b": [{"os": "linux", "arch": "amd64", "local": "b.txt"}],
+            "b_linux_amd64": [{"local": "b2.txt"}],
+        }),
+    ));
+    let out = ws.dir.path().join("out");
+    let err = plugin_pack::pack(
+        &ws.root.join("node/plugin.json"),
+        &pack_opts(out.clone(), DirEncoding::TarZstd, None),
+    )
+    .expect_err("a collision");
+    assert_eq!(
+        format!("{err:#}"),
+        "pack: assets b and b_linux_amd64 both write node-b_linux_amd64.zst; rename one"
+    );
+    assert!(!out.exists(), "nothing written");
+
+    let linux = Platform {
+        os: "linux".to_owned(),
+        arch: "amd64".to_owned(),
+    };
+    for (encoding, platform, name) in [
+        (Encoding::Zstd, None, "p-a.zst"),
+        (Encoding::TarZstd, None, "p-a.tar.zst"),
+        (Encoding::Tar, None, "p-a.tar"),
+        (Encoding::Zstd, Some(&linux), "p-a_linux_amd64.zst"),
+        (Encoding::TarZstd, Some(&linux), "p-a_linux_amd64.tar.zst"),
+    ] {
+        assert_eq!(
+            plugin_pack::asset_file_name("p", "a", platform, encoding),
+            name
+        );
+    }
+    assert_eq!(plugin_pack::manifest_file_name("p"), "p-plugin.json");
+
+    ws.write_manifest(&dev_manifest("src", "src/functions.star", &json!({})));
+    let packed = plugin_pack::pack(
+        &ws.root.join("node/plugin.json"),
+        &pack_opts(out.clone(), DirEncoding::TarZstd, None),
+    )
+    .expect("pack");
+    let bytes = std::fs::read(out.join("node-plugin.json")).expect("read manifest");
+    assert_eq!(
+        std::fs::read_to_string(out.join("node-plugin.json.sha256")).expect("read sidecar"),
+        format!("{}\n", sum(&bytes))
+    );
+    assert_eq!(packed.checksum, sum(&bytes));
+
+    // What the command prints: every file, then the upload line; `--json`
+    // one record with the checksum to pin and each file's role.
+    let text = pack::render_text(&packed);
+    let shown = |name: &str| out.join(name).display().to_string();
+    assert_eq!(
+        text,
+        [
+            shown("node-src.tar.zst"),
+            shown("node-plugin.json"),
+            shown("node-plugin.json.sha256"),
+            "upload these together with the manifest".to_owned(),
+        ]
+    );
+    let report = serde_json::to_value(pack::PackReport::new(&packed)).expect("report");
+    assert_eq!(report["checksum"], json!(sum(&bytes)));
+    assert_eq!(report["manifest"], json!(shown("node-plugin.json")));
+    assert_eq!(
+        report["files"],
+        json!([
+            {"path": shown("node-src.tar.zst"), "kind": "asset", "asset": "src",
+             "platform": null, "encoding": "tar+zstd",
+             "checksum": sum(&std::fs::read(out.join("node-src.tar.zst")).expect("read"))},
+            {"path": shown("node-plugin.json"), "kind": "manifest", "asset": null,
+             "platform": null, "encoding": null, "checksum": sum(&bytes)},
+            {"path": shown("node-plugin.json.sha256"), "kind": "checksum", "asset": null,
+             "platform": null, "encoding": null, "checksum": null},
+        ])
+    );
+}
+
+/// Every regular file under `dir` whose bytes are `want`, with its mode.
+fn files_holding(dir: &Path, want: &[u8]) -> Vec<(PathBuf, u32)> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries {
+        let entry = entry.expect("entry");
+        let meta = std::fs::symlink_metadata(entry.path()).expect("stat");
+        if meta.is_dir() {
+            found.extend(files_holding(&entry.path(), want));
+        } else if meta.is_file() && std::fs::read(entry.path()).is_ok_and(|b| b == want) {
+            found.push((entry.path(), meta.permissions().mode() & 0o777));
+        }
+    }
+    found
+}
+
+/// A native dev manifest's `lib`, a `local` file of mode 0755, is published
+/// as `zstd` with `executable: true` and `entries` kept. DEVIATION: the
+/// spec's "loads through `core.native`" needs a real cdylib, which
+/// `crates/e2e` cannot build; here the published manifest loads up to
+/// `core.native`'s `dlopen` of the decoded library, which the store holds
+/// executable. `crates/bin-e2e`'s native tests `dlopen` a real one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_pack_native_lib() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ws = Ws::new(&[]);
+    let lib = b"not really a shared library".to_vec();
+    let lib_path = ws.root.join("native/libnative.so");
+    std::fs::create_dir_all(lib_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&lib_path, &lib).expect("write lib");
+    std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let dev = json!({
+        "manifest": 1, "name": "native", "version": "2.0.0",
+        "host": {"name": "core.native", "requires": hplugin_abi::ABI_SEMVER},
+        "entries": {"drivers": "lib", "functions": "lib"},
+        "assets": {"lib": [{"local": "libnative.so"}]},
+    });
+    ws.write("native/plugin.json", &dev.to_string());
+    let out = ws.dir.path().join("out");
+    let packed = plugin_pack::pack(
+        &ws.root.join("native/plugin.json"),
+        &pack_opts(out.clone(), DirEncoding::TarZstd, None),
+    )
+    .expect("pack");
+    let published = read_json(&packed.manifest);
+    assert_eq!(published["entries"], dev["entries"], "entries kept");
+    assert_eq!(published["host"], dev["host"]);
+    let lib_variant = &published["assets"]["lib"][0];
+    assert_eq!(lib_variant["encoding"], json!("zstd"));
+    assert_eq!(lib_variant["executable"], json!(true));
+    assert_eq!(lib_variant["url"], json!("native-lib.zst"));
+
+    // A file of mode 0644 publishes without `executable`.
+    std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let plain = plugin_pack::pack(
+        &ws.root.join("native/plugin.json"),
+        &pack_opts(ws.dir.path().join("plain"), DirEncoding::TarZstd, None),
+    )
+    .expect("pack 0644");
+    assert!(
+        read_json(&plain.manifest)["assets"]["lib"][0]
+            .get("executable")
+            .is_none()
+    );
+
+    let srv = serve_dir(&out);
+    ws.write(
+        ".hephconfig",
+        &format!(
+            "plugins:\n  - url: {}\n    checksum: {}\ntelemetry:\n  enabled: false\n",
+            srv.url("/native-plugin.json"),
+            packed.checksum
+        ),
+    );
+    let err = ws
+        .engine_with(|_| {})
+        .err()
+        .expect("not a real library: the load fails");
+    let msg = format!("{err:#}");
+    assert_eq!(srv.hits("/native-lib.zst"), 1, "fetched: {msg}");
+    let held = files_holding(&ws.store(), &lib);
+    assert_eq!(held.len(), 1, "the decoded library in the store: {held:?}");
+    assert_eq!(held[0].1, 0o555, "executable in the store");
+    // The failure is core.native's dlopen of that file, not anything before.
+    assert!(
+        msg.contains(&held[0].0.display().to_string()),
+        "dlopen of the stored library: {msg}"
+    );
+}
+
+/// A Starlark plugin with a `src` directory and a `local` file asset
+/// `tools` publishes both under their own names, all-`url`; the published
+/// plugin serves `tools` as a plugin file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_pack_local_extra_asset() {
+    let ws = Ws::new(&[("node/bin/tools.sh", "#!/bin/sh\necho tools\n")]);
+    ws.write_manifest(&dev_manifest(
+        "src",
+        "src/functions.star",
+        &json!({"tools": [{"local": "bin/tools.sh"}]}),
+    ));
+    let out = ws.dir.path().join("out");
+    let packed = plugin_pack::pack(
+        &ws.root.join("node/plugin.json"),
+        &pack_opts(out.clone(), DirEncoding::TarZstd, None),
+    )
+    .expect("pack");
+    assert_eq!(
+        names(&out),
+        [
+            "node-plugin.json",
+            "node-plugin.json.sha256",
+            "node-src.tar.zst",
+            "node-tools.zst"
+        ]
+    );
+    let published = read_json(&packed.manifest);
+    assert_eq!(variants(&published).len(), 2);
+    assert_eq!(
+        published["assets"]["tools"][0]["url"],
+        json!("node-tools.zst")
+    );
+    assert_eq!(published["assets"]["tools"][0]["encoding"], json!("zstd"));
+    assert_eq!(published["assets"]["src"][0]["encoding"], json!("tar+zstd"));
+
+    let srv = serve_dir(&out);
+    pin_url(
+        &ws,
+        &srv.url("/node-plugin.json"),
+        &out.join("node-plugin.json.sha256"),
+    );
+    let e = ws.engine();
+    assert_eq!(srv.hits("/node-tools.zst"), 0, "tools is lazy");
+    assert_eq!(
+        run(&e, "//@heph/plugin/node:file@path=tools")
+            .await
+            .expect("tools"),
+        "#!/bin/sh\necho tools\n"
     );
 }

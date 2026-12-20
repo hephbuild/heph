@@ -873,6 +873,18 @@ tool plugin list	runners	[string]	free	default
 tool plugin list	source	string	free	default
 tool plugin list	sources	[string]	free	default
 tool plugin list	version	string?	free	default
+tool plugin pack	checksum	string	free	default
+tool plugin pack	files	[object]	free	default
+tool plugin pack	files[].asset	string?	free	default
+tool plugin pack	files[].checksum	string?	free	default
+tool plugin pack	files[].encoding	string?	free	default
+tool plugin pack	files[].kind	string	free	default
+tool plugin pack	files[].path	string	free	default
+tool plugin pack	files[].platform	string?	free	default
+tool plugin pack	manifest	string	free	default
+tool plugin pack	name	string	free	default
+tool plugin pack	version	string	free	default
+tool plugin pack	warnings	[string]	free	default
 tool resolve-plugins	drivers	[string]	free	default
 tool resolve-plugins	held_assets	[string]	free	default
 tool resolve-plugins	providers	[string]	free	default
