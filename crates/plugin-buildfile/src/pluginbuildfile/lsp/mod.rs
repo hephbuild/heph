@@ -179,6 +179,14 @@ impl Explanation {
             let keys: Vec<&str> = keys.iter().filter_map(|k| k.as_str()).collect();
             out.push_str(&format!("\n  present keys: {}", keys.join(", ")));
         }
+        if let Some(call) = site.get("call_arg") {
+            let callee = call.get("callee").and_then(|c| c.as_str()).unwrap_or("");
+            let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+            out.push_str(&format!("\n  argument {index} of: {callee}"));
+            if let Some(keyword) = call.get("keyword").and_then(|k| k.as_str()) {
+                out.push_str(&format!(" (keyword {keyword})"));
+            }
+        }
         if reason.is_null() {
             out.push_str("\n  reason: none (heph answers here)");
         } else {
