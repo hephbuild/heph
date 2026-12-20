@@ -11,7 +11,7 @@
 //! offers only the total bound, so the blocking entry points ([`Fetcher::get`],
 //! [`get`], [`get_sha256`]) run that same future on a runtime of their own.
 
-#[cfg(feature = "zstd")]
+#[cfg(any(feature = "zstd", feature = "gzip"))]
 pub mod decompress;
 pub mod progress;
 
