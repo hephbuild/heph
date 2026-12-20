@@ -2,7 +2,9 @@
 //!
 //! Exports a single stabby `create` entry that wires the parts of
 //! `plugin-gh` into ABI-stable handles: the GitHub Actions reporting
-//! [`GhaHook`] (when the options say `hook: {enable: true}`), the
+//! [`GhaHook`] (when the options say `hook: {enable: true}`; an inert
+//! [`OffHook`] otherwise, since a plugin's kinds must not depend on its
+//! options), the
 //! `release_asset` function and the `asset_url` driver. No provider. The
 //! extract `release_asset` declares is the host's builtin `archive.extract`,
 //! named rather than called: `plugin-gh` does not request `archive`'s codec
@@ -18,7 +20,7 @@
 use std::sync::Arc;
 
 use hplugin::hook::Hook;
-use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, asset_url, credential, release};
+use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, OffHook, asset_url, credential, release};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedHook, PluginComponents};
 use plugin_sdk::stabby::{
     CreateConfig, create_entry, encode_credential_decl, make_dyn_hook, make_plugin_functions,
@@ -42,21 +44,20 @@ pub extern "C" fn heph_plugin_create(
 }
 
 fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
-    let hook: Option<Arc<dyn Hook>> = match GhOptions::decode(&cfg.options) {
-        Ok(opts) => opts
-            .hook
-            .enable
-            .then(|| Arc::new(GhaHook::new(opts.hook)) as Arc<dyn Hook>),
-        Err(e) => Some(Arc::new(ConfigErrorHook::new(&e))),
+    // Always a hook, whatever the options: the manifest's `entries` list the
+    // kinds this library creates and the engine holds the plugin to exactly
+    // those, so the kinds must not depend on the options.
+    let hook: Arc<dyn Hook> = match GhOptions::decode(&cfg.options) {
+        Ok(opts) if opts.hook.enable => Arc::new(GhaHook::new(opts.hook)),
+        Ok(_) => Arc::new(OffHook),
+        Err(e) => Arc::new(ConfigErrorHook::new(&e)),
     };
 
     let mut hooks = stabby::vec::Vec::new();
-    if let Some(hook) = hook {
-        hooks.push(NamedHook {
-            name: "gha".into(),
-            hook: make_dyn_hook(hook),
-        });
-    }
+    hooks.push(NamedHook {
+        name: "gha".into(),
+        hook: make_dyn_hook(hook),
+    });
 
     // `heph.<name>.release_asset`, declaring drivers under this plugin's
     // manifest name.

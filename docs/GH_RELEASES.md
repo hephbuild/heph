@@ -289,7 +289,9 @@ the same asset from two servers is two cache entries.
 
 The plugin's only options are its Actions hook's, under `hook:`, and the hook
 is built only with `hook: {enable: true}` (`docs/GHA_REPORTING.md` §12);
-enabling the plugin for release assets needs no `options:` and loads no hook.
+enabling the plugin for release assets needs no `options:`, and its `gha`
+hook is then one that does nothing. The library returns a hook either way,
+because its manifest's `entries` must list exactly the kinds it creates.
 
 ## Unpacking rules
 

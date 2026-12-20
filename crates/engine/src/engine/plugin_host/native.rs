@@ -158,17 +158,26 @@ pub struct NativeProbe {
 }
 
 impl crate::engine::Engine {
-    /// Loads `library` the way `core.native` does, with no options, and
-    /// reports its ABI version and component kinds. The library's `create`
-    /// runs; nothing is registered. `heph tool probe-native` (hidden) prints
-    /// this for `tools/pluginmanifest`.
-    pub fn probe_native_library(&self, library: &Path) -> anyhow::Result<NativeProbe> {
+    /// Loads `library` the way `core.native` does, with `options` as a
+    /// `.hephconfig` entry's, and reports its ABI version and component kinds.
+    /// The library's `create` runs; nothing is registered. `heph tool
+    /// probe-native` (hidden) prints this for `tools/pluginmanifest`.
+    ///
+    /// The options exist for a library whose `create` refuses to run without
+    /// one (the go plugin's required `gotool`). A library whose kinds depend
+    /// on its options cannot have a manifest (I14 holds a plugin to exactly
+    /// its `entries`), so they never change the answer.
+    pub fn probe_native_library(
+        &self,
+        library: &Path,
+        options: crate::engine::config_yaml::Options,
+    ) -> anyhow::Result<NativeProbe> {
         let name = library
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let init = self.plugin_init_payload(&name);
-        let (parts, abi) = load_library(&init, library, Default::default())?;
+        let (parts, abi) = load_library(&init, library, options)?;
         let kinds = super::returned_kinds(&parts)
             .into_iter()
             .map(ComponentKind::key)
