@@ -2155,6 +2155,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "core",
+ "flate2",
  "hex",
  "reqwest",
  "sha2 0.11.1",
@@ -5624,6 +5625,25 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "plugin-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "archive",
+ "core",
+ "fetch",
+ "flate2",
+ "hex",
+ "lock",
+ "plugin",
+ "sha2 0.11.1",
+ "tar",
+ "tracing",
+ "zip",
+ "zstd",
 ]
 
 [[package]]

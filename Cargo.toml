@@ -53,6 +53,7 @@ members = [
     "crates/plugin-k8s-cdylib",
     "crates/archive",
     "crates/plugin-archive",
+    "crates/plugin-store",
     "crates/plugin-oci-cdylib",
     "crates/plugin-entrypoint-test-cdylib",
     "crates/telemetry",
