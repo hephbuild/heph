@@ -71,9 +71,7 @@ r2d2 = "0.8"
 r2d2_sqlite = "0.37"
 rayon = "1.12.0"
 # Two jobs, one client crate:
-#  - `blocking`: downloading `url:` plugin manifests/cdylibs. Blocking runs on
-#    its own thread so it is safe to call from inside the async runtime (see
-#    plugin_load::download_plugin).
+#  - `blocking`: the credential chain's HTTP calls (see credential.rs).
 #  - `http2` + `stream`: the client we inject into object_store's store builders
 #    so cache transfers negotiate HTTP/2 via ALPN and fall back to HTTP/1.1,
 #    instead of object_store's HTTP/1.1-only default that storms connections

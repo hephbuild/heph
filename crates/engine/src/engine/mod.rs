@@ -28,7 +28,7 @@ pub use hconfig::{FuseConfig, FuseMode, get_cwd, get_root};
 pub mod plugin_host;
 mod plugin_load;
 pub use plugin_load::manifest as plugin_manifest;
-pub use plugin_load::{clear_plugin_cache, sweep_checksum_stamps};
+pub use plugin_load::{PluginLoad, remove_legacy_plugin_cache};
 pub mod approval;
 pub mod diag;
 pub mod execrunner_host;

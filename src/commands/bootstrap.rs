@@ -581,9 +581,9 @@ fn new_engine_at(
     register_builtin_factories_with(&mut e, &home_dir, shadowed)?;
 
     // Apply every `plugins:` entry: a `builtin:` instantiates the matching
-    // factory above; a `path:`/`url:` resolves a manifest, loads the cdylib, and
-    // registers the provider + drivers it exports. The engine owns the resolve +
-    // download + load machinery (see `engine::plugin_load`).
+    // factory above; a `path:`/`url:` reads a manifest, fetches its start-up
+    // assets into the plugin store, and has its hosts instantiate it. The
+    // engine owns that machinery (see `engine::plugin_load`).
     if warns_no_plugins(&file, bad_env) {
         tracing::warn!(
             root = %root.display(),

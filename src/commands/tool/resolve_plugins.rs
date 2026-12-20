@@ -42,13 +42,14 @@ async fn execute_async(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     if args.force {
-        crate::engine::clear_plugin_cache()?;
+        crate::engine::remove_legacy_plugin_cache()?;
     }
 
     // Building the engine resolves every `plugins:` entry end to end: built-ins
     // are instantiated, and each `path:`/`url:` plugin's manifest is read (a
-    // `url:` is downloaded to ~/.heph/plugins), the host dylib resolved, and the
-    // cdylib load-checked over the stable ABI (`create` runs). Reaching `Ok`
+    // `url:` one through the plugin store under ~/.heph/plugins/store), its
+    // start-up assets fetched, and its hosts instantiate it (a native library
+    // is load-checked over the stable ABI: `create` runs). Reaching `Ok`
     // here therefore means every configured plugin is present and loadable.
     let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
 

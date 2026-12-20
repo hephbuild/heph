@@ -114,9 +114,7 @@ pub const TOUCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(24
 /// own clock, while the mtime is whatever the writer set. Judged on mtime
 /// alone, a file `tar -x`, `cp -p` or `rsync -a` just wrote with an old mtime
 /// would be cached at once, and a second such write within the same ctime tick
-/// would then leave the whole key unchanged and the old hash served. The same
-/// rule as the plugin checksum stamps' (`stamp_refusal` in the engine's
-/// `plugin_load.rs`).
+/// would then leave the whole key unchanged and the old hash served.
 const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a read of an entry with `key`, whose stat came after the clock read

@@ -95,6 +95,10 @@ impl PluginHost for NativeHost {
             functions,
             hooks,
             runners,
+            presenters,
+            credential_decl,
+            sources,
+            cache_backends,
         } = hplugin_stabby::load_stable::load(
             &library,
             &hplugin_abi::convert::CreateConfig::new(
@@ -115,6 +119,14 @@ impl PluginHost for NativeHost {
                 .map(|(_, h)| Arc::new(h) as Arc<dyn crate::engine::hook::Hook>)
                 .collect(),
             runners,
+            // Registered exactly as a builtin's: the registry checks each
+            // declaration, and every render against it.
+            presenters,
+            credential_decl,
+            sources,
+            // Each behind the host wrapper; dispatched by scheme exactly
+            // as a builtin's.
+            cache_backends,
             ..Default::default()
         };
         for (_local, drv) in drivers {

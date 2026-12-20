@@ -1613,12 +1613,6 @@ impl Engine {
         &self.failure_slots
     }
 
-    /// This engine's function slot — what a cdylib's registry handle resolves
-    /// through.
-    pub(crate) fn function_slot(&self) -> Arc<FunctionSlot> {
-        Arc::clone(&self.function_slot)
-    }
-
     /// Refuses `name` if it breaks the naming rule, is reserved, or is already
     /// taken by a registered plugin or a pending builtin factory.
     pub(crate) fn check_plugin_name(&self, name: &str, source: &str) -> anyhow::Result<()> {

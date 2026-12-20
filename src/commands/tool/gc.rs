@@ -157,13 +157,12 @@ impl App for GcApp {
             )
             .context("writing the scratch sweep")?;
         }
-        // Plugin checksum stamps are keyed by the plugin's path, so a plugin
-        // that was removed or moved leaves its stamp behind. Tiny, but nothing
-        // else ever removes one. Never fatal, for the same reason as above.
-        match crate::engine::sweep_checksum_stamps() {
-            Ok(removed) => tracing::debug!(removed, "swept stale plugin checksum stamps"),
+        // The URL-keyed dylib cache heph kept before the plugin store: nothing
+        // reads it any more. Never fatal, for the same reason as above.
+        match crate::engine::remove_legacy_plugin_cache() {
+            Ok(removed) => tracing::debug!(removed, "removed the old plugin cache"),
             Err(err) => {
-                tracing::warn!(error = %format!("{err:#}"), "sweeping plugin checksum stamps")
+                tracing::warn!(error = %format!("{err:#}"), "removing the old plugin cache")
             }
         }
         // The progress view renders the sweep summary (TUI final line / CI finish);
