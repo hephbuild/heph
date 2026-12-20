@@ -267,10 +267,11 @@ skipped in silence.
   An `accepts` entry (an `AcceptedField`, also `PRESENTER_REQUIRES`'
   answer) may carry a `hint` (a serde default, absent when unset): what the
   declaration can set instead of yielding the field, which ends the kind
-  check's refusal. And `ParamType` gains `named` (7, a string beside `kind`): a type the
-  host defines by name once every plugin has registered (a presentation's
-  `helper` is `credential.helper`), standing for `kind` until then; a peer
-  that skips it reads `kind`, the same fallback. Source methods `SOURCE_YIELDS` (1,
+  check's refusal. And `ParamType.kind` gains `named` (7, a `Named` of
+  `name` and `fallback`, both required): a type the host defines by name
+  once every plugin has registered (a presentation's `helper` is
+  `credential.helper`), standing for `fallback` until then; a peer that
+  predates it sees no `kind` and fails the decode. Source methods `SOURCE_YIELDS` (1,
   synchronous, at parse), `SOURCE_PROBE` and `SOURCE_ACQUIRE` (2, 3), which
   get a `StableSourceContext` the host answers: `CONTEXT_ROOT`,
   `CONTEXT_ENV` (synchronous), `CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`
