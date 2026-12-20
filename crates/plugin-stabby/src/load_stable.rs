@@ -308,11 +308,16 @@ pub fn decode_functions(
 /// `functions` is the loading engine's function slot. The plugin's create entry
 /// gets a registry handle resolving through it — this instance's own, so two
 /// engines in one process never see each other's functions.
+///
+/// `assets` answers the plugin's `ctx.asset` calls through that same handle:
+/// `None` for a library loaded with no manifest, whose every `asset` call
+/// fails saying so.
 pub fn load(
     path: &std::path::Path,
     cfg: &convert::CreateConfig,
     runtime: tokio::runtime::Handle,
     functions: Arc<FunctionSlot>,
+    assets: Option<Arc<dyn crate::host::HostAssets>>,
 ) -> anyhow::Result<LoadedComponents> {
     use crate::abi::PluginComponents;
     use anyhow::Context;
@@ -385,7 +390,7 @@ pub fn load(
         // on this engine's runtime.
         create(
             cfg,
-            crate::host::HostFunctionRegistry::wrap(functions, runtime),
+            crate::host::HostFunctionRegistry::wrap_with_assets(functions, runtime, assets),
         )
     };
     // Keep the dylib mapped for the process lifetime (the returned trait objects'
