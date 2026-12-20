@@ -568,7 +568,7 @@ boxes are drawn, with `heph run --json`'s fields and their meanings:
 
 | Field | Meaning |
 |---|---|
-| `check` | the check that found it: `link` (resolving and linking every target in scope), `codegen_overlap`, `gitignore`, `listed_facts`, `shadowed_check` or `config` (see below). A failure several checks met is reported once, under the first |
+| `check` | the check that found it: `link` (resolving and linking every target in scope), `codegen_overlap`, `gitignore`, `listed_facts`, `shadowed_check`, `plugin` (a Starlark plugin's modules do not evaluate) or `config` (see below). A failure several checks met is reported once, under the first |
 | `addr` | the target it is about: a failure's culprit when that is a target, the target a finding names (for an overlap, the first of the two); null when it is about a file or names neither |
 | `file` | the workspace-relative file it is about: a source file that did not evaluate, or `.gitignore`; null otherwise |
 | `error` | what is wrong, on one line. Its wording is not contract |
