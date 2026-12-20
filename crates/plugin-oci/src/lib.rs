@@ -9,11 +9,13 @@
 //!
 //! Not compiled into the CLI: like the go plugin, this ships as a loadable
 //! cdylib (`crates/plugin-oci-cdylib`) published per os/arch with a
-//! `heph-oci-plugin.json` manifest, selected by a workspace with
+//! `heph-oci-plugin.json` manifest (`manifest: 1`), selected by a workspace
+//! with the manifest's url and the checksum that pins it:
 //!
 //! ```yaml
 //! plugins:
 //!   - url: https://…/heph-oci-plugin.json
+//!     checksum: sha256:…
 //! ```
 #![cfg_attr(
     test,
