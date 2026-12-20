@@ -652,7 +652,7 @@ fn jwt(claims: &str) -> String {
     format!("{}.{}.sig", b.encode("{}"), b.encode(claims))
 }
 
-/// The id_token shape `heph.gh.actions_id_token` declares, with a source
+/// The id_token shape a CI plugin's token function declares, with a source
 /// `ttl`, against `base`.
 fn jwt_http(base: &str) -> serde_json::Value {
     config_of(&[

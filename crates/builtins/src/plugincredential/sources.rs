@@ -478,9 +478,9 @@ impl CredentialSource for Oidc {
     }
 }
 
-/// The workload-identity token the CI provider left for heph. GitHub
-/// Actions' minting is the `gh` plugin's `actions_id_token`, an `http`
-/// source (D7, I16).
+/// The workload-identity token the CI provider left for heph. A CI
+/// provider whose token has to be minted is its plugin's, declared as an
+/// `http` source (D7, I16).
 fn mint_oidc_token(ctx: &dyn SourceContext, provider: &str) -> anyhow::Result<String> {
     match provider {
         // A token some other CI provider already put where heph can find it.
@@ -832,10 +832,10 @@ mod tests {
             assert_eq!(y.kind(kinds()), Some(kind), "{kind}");
         }
         // basic with a literal username: the text is the password.
-        let fields = FieldMap::from([("username".to_string(), literal("AWS"))]);
+        let fields = FieldMap::from([("username".to_string(), literal("user"))]);
         let m = material_from_text("pw\n", declared(&fields, "basic")).expect("parse");
         assert_eq!(m.fields.get("password").map(String::as_str), Some("pw"));
-        assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
+        assert_eq!(m.fields.get("username").map(String::as_str), Some("user"));
         assert!(!m.fields.contains_key("value"));
         // JSON paths that name the kind's field are read as JSON, as always.
         let fields = paths(&[("token", "t")]);
@@ -873,7 +873,7 @@ mod tests {
     /// stays raw.
     #[test]
     fn a_literal_is_inserted_as_written() {
-        let fields = FieldMap::from([("username".to_string(), literal("AWS"))]);
+        let fields = FieldMap::from([("username".to_string(), literal("user"))]);
         let m = material_from_text("  tok-123\n", shape(&fields, None)).expect("parse");
         assert_eq!(m.fields.get("value").map(String::as_str), Some("tok-123"));
         assert_eq!(m.fields.get("username").map(String::as_str), Some("user"));
@@ -883,7 +883,7 @@ mod tests {
         );
 
         let mut fields = paths(&[("token", "Token")]);
-        fields.insert("username".to_string(), literal("AWS"));
+        fields.insert("username".to_string(), literal("user"));
         let m = material_from_text(r#"{"Token":"t"}"#, shape(&fields, None)).expect("parse");
         assert_eq!(m.fields.get("token").map(String::as_str), Some("t"));
         assert_eq!(m.fields.get("username").map(String::as_str), Some("user"));
@@ -893,8 +893,8 @@ mod tests {
     #[test]
     fn a_field_map_picks_dotted_json_paths() {
         let m = material_from_text(
-            r#"{"data":{"token":"t"},"lease_duration":3600}"#,
-            shape(&paths(&[("token", "data.token")]), Some("lease_duration")),
+            r#"{"creds":{"token":"t"},"expires_in":3600}"#,
+            shape(&paths(&[("token", "creds.token")]), Some("expires_in")),
         )
         .expect("parse");
         assert_eq!(m.fields.get("token").map(String::as_str), Some("t"));
@@ -941,11 +941,11 @@ mod tests {
     #[test]
     fn a_missing_field_names_what_the_source_did_yield() {
         let err = material_from_text(
-            r#"{"AccessKeyId":"a"}"#,
-            shape(&paths(&[("secret", "SecretAccessKey")]), None),
+            r#"{"key_id":"a"}"#,
+            shape(&paths(&[("secret", "secret_key")]), None),
         )
         .expect_err("must fail");
-        assert!(format!("{err:#}").contains("SecretAccessKey"), "{err:#}");
+        assert!(format!("{err:#}").contains("secret_key"), "{err:#}");
     }
 
     /// A field map pointing at a subtree: the error names the subtree's JSON
@@ -987,10 +987,10 @@ mod tests {
     /// each. Anything but a usable `exp` is "no expiry", never an error that
     /// fails the acquire, and the reason names no byte of the token.
     #[test]
-    fn actions_id_token_exp_table() {
+    fn jwt_exp_table() {
         use base64::Engine as _;
         const NOW: u64 = 1_700_000_000;
-        let exp = |e: &str| jwt(&format!(r#"{{"sub":"repo:o/r","exp":{e}}}"#));
+        let exp = |e: &str| jwt(&format!(r#"{{"sub":"user","exp":{e}}}"#));
         let in_an_hour = NOW + 3600;
         let padded = format!(
             "{}.{}.sig",
@@ -1071,7 +1071,7 @@ mod tests {
             ),
             (
                 "missing exp",
-                jwt(r#"{"sub":"repo:o/r"}"#),
+                jwt(r#"{"sub":"user"}"#),
                 Err(NoJwtExp::NoExp),
             ),
             ("a null exp", exp("null"), Err(NoJwtExp::NoExp)),

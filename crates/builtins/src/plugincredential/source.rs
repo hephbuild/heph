@@ -30,7 +30,7 @@ pub const RAW_FIELD: &str = "value";
 
 /// Whether a text source reads its text raw: no field map names a JSON path
 /// and nothing names an expiry. Literals alone leave it raw (D21), so
-/// `fields = {"username": heph.auth.literal("AWS")}` over a command printing
+/// `fields = {"username": heph.auth.literal("deploy")}` over a command printing
 /// a bare token yields the token and `username`.
 pub fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
     expires.is_none() && !fields.values().any(|r| matches!(r, FieldRef::Path(_)))
@@ -204,8 +204,8 @@ fn parse_material_kind(v: &Value) -> anyhow::Result<String> {
     Ok(name)
 }
 
-/// The kinds the tests register: the auth plugin's own, and an `aws` key
-/// pair as a vendor plugin declares it.
+/// The kinds the tests register: the auth plugin's own, and a `keypair` as
+/// a plugin declares one.
 #[cfg(test)]
 pub(crate) fn test_kinds() -> Vec<MaterialKindDecl> {
     let mut kinds: Vec<MaterialKindDecl> = super::presenters::presenters()
@@ -213,8 +213,8 @@ pub(crate) fn test_kinds() -> Vec<MaterialKindDecl> {
         .flat_map(|p| p.declaration().kinds)
         .collect();
     kinds.push(MaterialKindDecl::new(
-        "aws",
-        &["access_key_id", "secret_access_key"],
+        "keypair",
+        &["key_id", "secret_key"],
         &["session_token"],
     ));
     kinds
@@ -1956,24 +1956,24 @@ mod tests {
     fn a_declared_kind_and_ttl_reach_the_key_only_when_set() {
         let d = SourceDecl::parse(&map(&[
             ("kind", s("exec")),
-            ("run", list(&["gh", "auth", "token"])),
+            ("run", list(&["ci", "auth", "token"])),
             ("yields", s("bearer")),
             ("ttl", s("45m")),
         ]))
         .expect("parse");
         assert_eq!(
             serde_json::to_string(&d.kind).expect("serialize"),
-            r#"{"Exec":{"run":["gh","auth","token"],"fields":{},"expires":null,"login":[],"runner":null,"yields":"bearer","ttl":2700}}"#
+            r#"{"Exec":{"run":["ci","auth","token"],"fields":{},"expires":null,"login":[],"runner":null,"yields":"bearer","ttl":2700}}"#
         );
         let e = SourceDecl::parse(&map(&[
             ("kind", s("env")),
-            ("names", list(&["GITHUB_TOKEN"])),
+            ("names", list(&["CI_TOKEN"])),
             ("yields", s("bearer")),
         ]))
         .expect("parse");
         assert_eq!(
             serde_json::to_string(&e.kind).expect("serialize"),
-            r#"{"Env":{"names":["GITHUB_TOKEN"],"yields":"bearer"}}"#
+            r#"{"Env":{"names":["CI_TOKEN"],"yields":"bearer"}}"#
         );
     }
 
@@ -2003,7 +2003,7 @@ mod tests {
         };
         let kinds = test_kinds();
         let k = |name: &str| Declared::find(Some(name), &kinds).expect("known");
-        let (aws, basic, bearer, id_token) = ("aws", "basic", "bearer", "id_token");
+        let (keypair, basic, bearer, id_token) = ("keypair", "basic", "bearer", "id_token");
         // Accepted, and where a raw text lands.
         for (kind, fields, is_raw, want) in [
             (bearer, raw.clone(), true, Some("token")),
@@ -2011,15 +2011,10 @@ mod tests {
             (basic, lit("username"), true, Some("password")),
             (basic, lit("password"), true, Some("username")),
             (bearer, path(&["token"]), false, None),
+            (keypair, path(&["key_id", "secret_key"]), false, None),
             (
-                aws,
-                path(&["access_key_id", "secret_access_key"]),
-                false,
-                None,
-            ),
-            (
-                aws,
-                path(&["access_key_id", "secret_access_key", "session_token"]),
+                keypair,
+                path(&["key_id", "secret_key", "session_token"]),
                 false,
                 None,
             ),
@@ -2035,7 +2030,7 @@ mod tests {
         // Refused, each naming what is wrong.
         for (kind, fields, is_raw, wants) in [
             (basic, raw.clone(), true, "needs username, password"),
-            (aws, raw.clone(), true, "access_key_id, secret_access_key"),
+            (keypair, raw.clone(), true, "key_id, secret_key"),
             (bearer, lit("token"), true, "nothing would read its output"),
             (
                 bearer,
@@ -2044,19 +2039,14 @@ mod tests {
                 "`id_token` is id_token's",
             ),
             (bearer, lit("password"), true, "`password` is basic's"),
-            (
-                aws,
-                path(&["access_key_id"]),
-                false,
-                "names no secret_access_key",
-            ),
+            (keypair, path(&["key_id"]), false, "names no secret_key"),
             // By name: the PascalCase spellings an undeclared source may use
             // are not the kind's fields.
             (
-                aws,
-                path(&["AccessKeyId", "SecretAccessKey"]),
+                keypair,
+                path(&["KeyId", "SecretKey"]),
                 false,
-                "names no access_key_id",
+                "names no key_id",
             ),
             (
                 hplugin::credential::source::FILES_KIND,
@@ -2106,14 +2096,14 @@ mod tests {
         );
         assert!(exec("files", None).contains("yields fields"));
         assert!(
-            exec("aws", Some(map(&[("token", s("t"))]))).contains("`token` is bearer's"),
+            exec("keypair", Some(map(&[("token", s("t"))]))).contains("`token` is bearer's"),
             "a JSON field of another kind"
         );
         // A kind on a source that reads no text is not a key it takes.
         assert!(
             parse_err(&[
                 ("kind", s("passthrough")),
-                ("paths", map(&[("c", s("~/.aws"))])),
+                ("paths", map(&[("c", s("~/.cloud"))])),
                 ("yields", s("bearer")),
             ])
             .contains("does not take `yields`")
@@ -2129,23 +2119,23 @@ mod tests {
         let k = |name: &str| Declared::find(Some(name), &kinds).expect("known");
         let names = |ns: &[&str]| ns.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
         assert_eq!(
-            env_fields(&names(&["GITHUB_TOKEN"]), k("bearer")).expect("one"),
+            env_fields(&names(&["CI_TOKEN"]), k("bearer")).expect("one"),
             ["token"]
         );
         assert_eq!(
             env_fields(
-                &names(&["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"]),
-                k("aws")
+                &names(&["KEY_ID", "SECRET_KEY", "SESSION_TOKEN"]),
+                k("keypair")
             )
             .expect("the kind's own names"),
-            ["access_key_id", "secret_access_key", "session_token"]
+            ["key_id", "secret_key", "session_token"]
         );
         for (ns, kind, wants) in [
-            // By name: `aws_access_key_id` is not the kind's field.
+            // By name: `cloud_key_id` is not the kind's field.
             (
-                &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"][..],
-                "aws",
-                "names no access_key_id, secret_access_key",
+                &["CLOUD_KEY_ID", "CLOUD_SECRET_KEY"][..],
+                "keypair",
+                "names no key_id, secret_key",
             ),
             (&["A", "B"][..], "bearer", "names no token"),
             (&["PASS"][..], "basic", "needs username, password"),
@@ -2358,15 +2348,15 @@ mod tests {
             SourceDecl::parse(&map(&[("kind", s("oidc")), ("provider", s(p))]))
                 .unwrap_or_else(|e| panic!("schema lists {p:?}, parser refuses it: {e:#}"));
         }
-        for near_miss in ["github", "GitHub_Actions", ""] {
+        for near_miss in ["Generic", "generics", "fixture_ci", ""] {
             SourceDecl::parse(&map(&[("kind", s("oidc")), ("provider", s(near_miss))]))
                 .expect_err("a near-miss provider must fail");
         }
     }
 
-    /// D7: an inline `oidc` dict cannot reach the `gh` plugin, so the legacy
-    /// provider (and the old default, no provider) is refused, pointing at
-    /// the function and the plugin entry.
+    /// D7: an inline `oidc` dict cannot reach the plugin that declares a
+    /// provider, so a plugin's provider (and the old default, no provider) is
+    /// refused, pointing at the function and the plugin entry.
     #[test]
     fn an_inline_oidc_with_a_plugin_provider_points_at_the_function() {
         for (pairs, named, call) in [
@@ -2405,14 +2395,14 @@ mod tests {
     }
 
     /// An `http` URL that starts with a host variable is the whole endpoint
-    /// from the host (`heph.gh.actions_id_token`'s): its scheme is checked
+    /// from the host (a CI provider's token request URL): its scheme is checked
     /// once expanded. A literal start must still be http or https, and a
     /// `$$` is a literal `$`, not a variable.
     #[test]
     fn an_http_url_may_start_with_a_host_variable() {
         let http = |url: &str| SourceDecl::parse(&map(&[("kind", s("http")), ("url", s(url))]));
         for ok in [
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=a",
+            "$CI_TOKEN_REQUEST_URL&audience=a",
             "$URL",
             "https://example.test/$PATH",
             "http://127.0.0.1:1/t",

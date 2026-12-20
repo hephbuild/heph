@@ -183,7 +183,7 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
     let files = BTreeMap::from([("kc".to_string(), PathBuf::from("/s/.heph/auth/a/kc"))]);
     let helper = HelperCall {
         command: PathBuf::from("/usr/local/bin/heph"),
-        args: vec!["__auth-helper".to_string(), "k8s.kubernetes".to_string()],
+        args: vec!["__auth-helper".to_string(), "fixture.helper".to_string()],
     };
     let deferred = BTreeMap::from([("//infra:role".to_string(), "role:1/deployer".to_string())]);
     let pkg = PkgBuf::from("auth");
@@ -219,7 +219,7 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
     );
     assert_eq!(
         render("${helper:args}", &with_helper, &files).expect("render"),
-        r#"["__auth-helper","k8s.kubernetes"]"#
+        r#"["__auth-helper","fixture.helper"]"#
     );
     // An unknown field names what the source did yield, rather than
     // substituting an empty string.

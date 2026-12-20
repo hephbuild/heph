@@ -7,7 +7,7 @@
 //!
 //! What they buy is real all the same. A wrong argument fails at BUILD
 //! evaluation instead of at run time, which a magic string like
-//! `present = "aws"` can never do; the LSP completes and documents them; and
+//! `present = "cloud"` can never do; the LSP completes and documents them; and
 //! `heph inspect functions` lists them. Above all, the *presentation* presets
 //! encode wire formats with exactly one correct spelling — a netrc entry — and
 //! hand-rolling those is how you get a subtly wrong one. A format a vendor
@@ -1091,12 +1091,12 @@ mod tests {
             (
                 "oidc",
                 vec![s(IDP_REF)],
-                vec![("audience", s("sts.amazonaws.com"))],
+                vec![("audience", s("fixture-audience"))],
             ),
             (
                 "exec",
-                vec![s("gh-token")],
-                vec![("login", list(&["gh", "auth", "login"]))],
+                vec![s("ci-token")],
+                vec![("login", list(&["ci", "auth", "login"]))],
             ),
             (
                 "http",
@@ -1105,7 +1105,7 @@ mod tests {
                     (
                         "headers",
                         Value::Map(
-                            [("Metadata-Flavor".to_string(), s("Google"))]
+                            [("X-Metadata".to_string(), s("true"))]
                                 .into_iter()
                                 .collect(),
                         ),
@@ -1217,12 +1217,12 @@ mod tests {
     /// positional. `generic` stays the builtin `oidc` source.
     #[test]
     fn oidc_calls_the_declared_provider_function_with_its_arguments() {
-        let want = s("$U&audience=sts.amazonaws.com&hint=h&when=ci");
+        let want = s("$U&audience=fixture-audience&hint=h&when=ci");
         let got = call(
             "oidc",
             vec![s(IDP_REF)],
             &[
-                ("audience", s("sts.amazonaws.com")),
+                ("audience", s("fixture-audience")),
                 ("when", s("ci")),
                 ("hint", s("h")),
                 ("credentials", Value::Null()),
@@ -1287,7 +1287,7 @@ mod tests {
     /// evaluation, pointing at the named form and listing the providers.
     #[test]
     fn a_bare_oidc_is_refused_listing_the_providers() {
-        let named = [("audience", s("sts.amazonaws.com"))];
+        let named = [("audience", s("fixture-audience"))];
         let msg = format!("{:#}", call("oidc", vec![], &named).expect_err("refused"));
         for want in [
             "heph.auth.oidc names no identity-token provider",
@@ -1336,10 +1336,10 @@ mod tests {
             m(vec![
                 ("kind", s("env")),
                 ("names", s("T")),
-                ("present", m(vec![("helper", s("aws"))])),
+                ("present", m(vec![("helper", s("cloud"))])),
             ]),
             // A bare target address: the producer form.
-            s("//auth:vault"),
+            s("//auth:secrets"),
             m(vec![
                 ("kind", s("http")),
                 ("url", s("https://h/t?k=$K")),
@@ -1580,22 +1580,34 @@ mod tests {
 
     /// O4: core (`heph.auth.*`) has no source preset for a product. This
     /// guards `auth` only: a vendor's convenience functions live in its own
-    /// plugin (`heph.aws.*`, `heph.gcp.*`, `heph.gh.*`), as pure expansions
-    /// to these generic sources.
+    /// plugin (`heph.<plugin>.*`), as pure expansions to these generic
+    /// sources. So `heph.auth` is exactly the generic kinds and formats, and
+    /// a new function is a reviewed change to this list. `azure_workload`
+    /// moves to its plugin in cred/5.
     #[test]
     fn there_is_no_source_preset_for_any_product() {
-        let names: Vec<&str> = definitions(FunctionSlot::new())
-            .iter()
-            .map(|d| d.name.clone())
-            .map(|n| Box::leak(n.into_boxed_str()) as &str)
+        let mut names: Vec<String> = definitions(FunctionSlot::new())
+            .into_iter()
+            .map(|d| d.name)
             .collect();
-        for banned in ["vault", "op", "onepassword", "aws_sso", "gcloud", "az"] {
-            assert!(
-                !names.contains(&banned),
-                "`heph.auth.{banned}` must not exist: core ships no source preset (the list has \
-                 no end); a vendor's function belongs to the vendor's plugin"
-            );
-        }
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "azure_workload",
+                "env",
+                "exec",
+                "file",
+                "http",
+                "literal",
+                "netrc",
+                "oidc",
+                "passthrough",
+                "socket",
+            ],
+            "core ships no source preset (the list has no end); a vendor's function \
+             belongs to the vendor's plugin"
+        );
     }
 
     #[test]

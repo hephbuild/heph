@@ -635,15 +635,15 @@ const AUTH_PLUGIN: &str = "crates/builtins/src/plugincredential";
 /// by [`ALLOWED`].
 const AUTH_STANDARDS: &[&str] = &["oidc", "netrc", "git"];
 
-/// Whether `file` may name `word` anywhere until cred/4: the `heph.auth.*`
-/// vendor presets and the CI markers still live in the auth plugin, and a
-/// preset's docs and tests name what it presets. It is the word [`ALLOWED`]
-/// pins in that file for [`CRED4`] or [`CRED4_CI`], so it goes when cred/4
-/// moves them to their plugins.
-fn until_cred4(file: &str, word: &str) -> bool {
+/// Whether `file` may name `word` anywhere until cred/5: the last vendor
+/// preset, `heph.auth.azure_workload`, still lives in the auth plugin, and
+/// its docs and tests name what it presets. It is the word [`ALLOWED`] pins
+/// in that file for [`CRED5_AZURE`], so it goes when cred/5 moves the
+/// preset to plugin-azure.
+fn until_cred5(file: &str, word: &str) -> bool {
     ALLOWED
         .iter()
-        .any(|(f, w, _, r)| *f == file && *w == word && (*r == CRED4 || *r == CRED4_CI))
+        .any(|(f, w, _, r)| *f == file && *w == word && *r == CRED5_AZURE)
 }
 
 /// The auth plugin is generic: a vendor is a plugin that registers a source
@@ -668,7 +668,7 @@ fn auth_plugin_names_no_vendor_anywhere() {
         let text = std::fs::read_to_string(path).expect("read source");
         for (i, line) in text.lines().enumerate() {
             for w in named_words(line) {
-                if !AUTH_STANDARDS.contains(&w) && !until_cred4(&rel, w) {
+                if !AUTH_STANDARDS.contains(&w) && !until_cred5(&rel, w) {
                     offenders.push(format!("{rel}:{}: names `{w}`: {}", i + 1, line.trim()));
                 }
             }
