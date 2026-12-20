@@ -185,7 +185,13 @@ fn main() -> ExitCode {
     // positively recognizes a real, non-`version` command: `version` must work
     // outside a workspace, and an unrecognized command (the forward-compat case)
     // falls through so the real parse can emit clap's canonical diagnostic.
-    match heph::selfupdate::maybe_self_upgrade() {
+    // A command in `NEVER_SELF_UPGRADE_COMMANDS` skips the upgrade entirely.
+    let upgrade = if never_self_upgrades(&soft_match) {
+        Ok(())
+    } else {
+        heph::selfupdate::maybe_self_upgrade()
+    };
+    match upgrade {
         Ok(()) => {}
         Err(heph::selfupdate::SelfUpgradeError::NoConfig) if no_config_tolerable(&soft_match) => {}
         Err(e) => {
@@ -609,6 +615,21 @@ const NO_CONFIG_COMMANDS: &[&[&str]] = &[
     &["tool", "completions"],
 ];
 
+/// Commands that never self-upgrade, inside a workspace or out of one. They
+/// answer for *this* binary, so handing over to a workspace's pin would answer
+/// for another: `tool probe-native` reports the plugin ABI this binary loads,
+/// which `tools/pluginmanifest` writes into a release manifest's `requires`.
+const NEVER_SELF_UPGRADE_COMMANDS: &[&[&str]] = &[&["tool", "probe-native"]];
+
+/// Whether the soft pre-parse names a command in `NEVER_SELF_UPGRADE_COMMANDS`.
+fn never_self_upgrades(soft_match: &Result<clap::ArgMatches, clap::Error>) -> bool {
+    soft_match.as_ref().is_ok_and(|m| {
+        NEVER_SELF_UPGRADE_COMMANDS
+            .iter()
+            .any(|path| names_command(m, path))
+    })
+}
+
 fn raw_requested(soft_match: &Result<clap::ArgMatches, clap::Error>) -> bool {
     soft_match.as_ref().is_ok_and(|m| {
         m.subcommand_matches("run")
@@ -861,6 +882,24 @@ mod tests {
                 "{shell}"
             );
         }
+    }
+
+    #[test]
+    fn probe_native_never_self_upgrades() {
+        // Release tooling runs it outside any workspace (no `.hephconfig`),
+        // and inside one it must still answer for this binary, not the pin.
+        assert!(never_self_upgrades(&soft(&[
+            "heph",
+            "tool",
+            "probe-native",
+            "--options",
+            r#"{"gotool":"host"}"#,
+            "lib.so",
+        ])));
+        // Only that command: the rest keep the upgrade.
+        assert!(!never_self_upgrades(&soft(&["heph", "tool", "gc"])));
+        assert!(!never_self_upgrades(&soft(&["heph", "version"])));
+        assert!(!never_self_upgrades(&soft(&["heph", "totally-new-cmd"])));
     }
 
     #[test]
