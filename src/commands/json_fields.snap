@@ -837,6 +837,8 @@ tool gc	failure_logs_removed	number	free	default
 tool gc	fswalk_rows_removed	number	free	default
 tool gc	invoke_sandboxes_removed	number	free	default
 tool gc	orphan_targets_removed	number	free	default
+tool gc	plugin_assets_removed	number?	free	default
+tool gc	plugin_assets_skipped	number?	free	default
 tool gc	revisions_kept	number	free	default
 tool gc	revisions_removed	number	free	default
 tool gc	run_log_dirs_removed	number	free	default
@@ -859,6 +861,7 @@ tool plugins	runners	[string]	free	default
 tool plugins	source	string	free	default
 tool plugins	sources	[string]	free	default
 tool resolve-plugins	drivers	[string]	free	default
+tool resolve-plugins	held_assets	[string]	free	default
 tool resolve-plugins	providers	[string]	free	default
 tool scratch head	addr	string	free	default
 tool scratch head	lineage	string	free	default
