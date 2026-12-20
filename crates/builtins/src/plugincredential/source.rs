@@ -1155,11 +1155,11 @@ mod tests {
         let plain = exec_with_run(&["cli", "get"], &["//t:cli"]).expect("parse");
         assert_eq!(plain.rendered_run(root).expect("render"), None);
         // Without tools, `run` is the host's command line, untouched.
-        let host = exec_with_run(&["aws", "${HOME}", "$x"], &[]).expect("parse");
+        let host = exec_with_run(&["cloud", "${HOME}", "$x"], &[]).expect("parse");
         assert_eq!(host.rendered_run(root).expect("render"), None);
         assert_eq!(
-            render_exec_run(&["aws".into(), "${HOME}".into()], &[], root).expect("render"),
-            ["aws", "${HOME}"]
+            render_exec_run(&["cloud".into(), "${HOME}".into()], &[], root).expect("render"),
+            ["cloud", "${HOME}"]
         );
 
         for (what, run, want) in [
@@ -1196,30 +1196,30 @@ mod tests {
     #[test]
     fn an_exec_source_parses_its_tools() {
         let exec = |extra: Vec<(&str, Value)>| {
-            let mut m = vec![("kind", s("exec")), ("run", list(&["aws"]))];
+            let mut m = vec![("kind", s("exec")), ("run", list(&["cloud"]))];
             m.extend(extra);
             SourceDecl::parse(&map(&m))
         };
-        let d = exec(vec![("tools", list(&["//tools:aws", ":gh|bin"]))]).expect("parse");
+        let d = exec(vec![("tools", list(&["//tools:cloud", ":ci|bin"]))]).expect("parse");
         let SourceKind::Exec { tools, .. } = &d.kind else {
             panic!("expected exec")
         };
-        assert_eq!(tools, &["//tools:aws".to_string(), ":gh|bin".to_string()]);
-        assert_eq!(d.label(), "exec(aws from //tools:aws,:gh|bin)");
+        assert_eq!(tools, &["//tools:cloud".to_string(), ":ci|bin".to_string()]);
+        assert_eq!(d.label(), "exec(cloud from //tools:cloud,:ci|bin)");
         assert_eq!(
             exec(vec![]).expect("no tools").label(),
-            "exec(aws)",
+            "exec(cloud)",
             "E1: a source without tools labels as before"
         );
         // `runner = "local"` is this host, not a runner: no conflict.
         exec(vec![
-            ("tools", list(&["//tools:aws"])),
+            ("tools", list(&["//tools:cloud"])),
             ("runner", s("local")),
         ])
         .expect("local runner");
 
         let err = exec(vec![
-            ("tools", list(&["//tools:aws"])),
+            ("tools", list(&["//tools:cloud"])),
             ("runner", s("//tools:devenv")),
         ])
         .expect_err("tools with a runner");
