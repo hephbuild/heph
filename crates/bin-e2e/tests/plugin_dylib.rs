@@ -2286,6 +2286,75 @@ fn native_plugin_reads_an_asset() {
     );
 }
 
+/// **`mixed_native_and_starlark`: one manifest, a real cdylib's drivers and
+/// Starlark functions.** The `core.native` host runs the `drivers` entry
+/// from the test cdylib (`dlopen`ed in place), and the `buildfile.starlark`
+/// host runs the `functions` entry; both assets are `local`. A BUILD file calls `heph.entrypoint_test.app(...)`, which declares
+/// a target on the cdylib's `allot` driver, and it runs there. Only a real
+/// `dlopen` proves the two hosts of one manifest meet: the Starlark
+/// function names a driver that exists only once the library is loaded.
+#[test]
+fn mixed_native_and_starlark() {
+    let dist = Dist::locate();
+    let lib = dist.test_plugin("entrypoint");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let ws = Workspace::new().expect("workspace");
+    let manifest = ws.root().join("test-entrypoint-plugin.json");
+    let file = common::place_beside(&manifest, &lib).expect("place the library");
+    ws.write(
+        "src/functions.star",
+        "def app(name):\n    target(name = name, driver = \"entrypoint_test.allot\")\n",
+    )
+    .expect("write functions");
+    let (os, arch) = common::host_os_arch();
+    // Every kind the library returns on core.native (I14), as the probe
+    // reports them; `functions` run on the Starlark host.
+    let mut entries: serde_json::Map<_, _> = probe
+        .kinds
+        .iter()
+        .map(|k| (k.clone(), serde_json::Value::from("lib")))
+        .collect();
+    assert!(
+        !entries.contains_key("functions"),
+        "the test cdylib returns functions; they would shadow the Starlark entry"
+    );
+    entries.insert(
+        "functions".to_owned(),
+        serde_json::json!({"host": {"name": "buildfile.starlark", "requires": 1},
+                           "path": "src/functions.star"}),
+    );
+    common::write_manifest_json(
+        &manifest,
+        &serde_json::json!({
+            "manifest": 1,
+            "name": "entrypoint_test",
+            "version": "e2e",
+            "host": {"name": "core.native", "requires": probe.abi},
+            "entries": entries,
+            "assets": {
+                // A manifest's assets are all `local` or all `url`.
+                "lib": [{"os": os, "arch": arch, "local": file}],
+                "src": [{"local": "src"}],
+            },
+        }),
+    )
+    .expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    ws.write("app/BUILD", "heph.entrypoint_test.app(name = \"t\")\n")
+        .expect("write BUILD");
+
+    let out = run_app(&ws, &dist, &["run", "//app:t", "--cat-out"], &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "cpu=1",
+        "the Starlark function's target did not run on the cdylib's driver: {}",
+        describe(&out)
+    );
+}
+
 /// How many lazy assets [`many_lazy_assets_held`]'s target depends on: more
 /// than the soft limit it starts heph under.
 const MANY: usize = 300;
