@@ -72,9 +72,11 @@ impl std::fmt::Display for EvalFailure {
 }
 
 /// A plugin that failed to evaluate, as its caller reports it: the plugin's
-/// fault, never the calling BUILD file's.
+/// fault, never the calling BUILD file's. The root of the error
+/// [`into_error`](Self::into_error) raises, so a reader finds it on the
+/// chain by its type ([`plugin`](Self::plugin), [`module`](Self::module)).
 #[derive(Debug)]
-pub(crate) struct PluginEvalFailed {
+pub struct PluginEvalFailed {
     pub(crate) plugin: String,
     pub(crate) version: String,
     pub(crate) failure: EvalFailure,
@@ -107,6 +109,20 @@ impl std::fmt::Display for PluginEvalFailed {
 impl std::error::Error for PluginEvalFailed {}
 
 impl PluginEvalFailed {
+    /// The plugin that did not evaluate.
+    pub fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
+    /// The module the evaluation failed in (`@<plugin>/<path>`); `None` for
+    /// a cancelled evaluation, which is no failure of the plugin's.
+    pub fn module(&self) -> Option<&str> {
+        match &self.failure {
+            EvalFailure::Cancelled => None,
+            EvalFailure::Failed { file, .. } => Some(file),
+        }
+    }
+
     /// The error a BUILD file's call reports.
     ///
     /// A cancellation is a [`CancelledError`](hplugin::error::CancelledError),
