@@ -29,6 +29,9 @@ const DYLIB_EXT: &str = if cfg!(target_os = "macos") {
 
 pub struct Dist {
     root: PathBuf,
+    /// The go plugin's manifest, written into `root` on first use: the probe
+    /// behind it spawns `heph`, which every rep need not pay again.
+    go_manifest: std::sync::OnceLock<PathBuf>,
 }
 
 impl Dist {
@@ -44,7 +47,10 @@ impl Dist {
         let root = dir
             .canonicalize()
             .with_context(|| format!("canonicalize {}", dir.display()))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            go_manifest: std::sync::OnceLock::new(),
+        })
     }
 
     fn heph(&self) -> PathBuf {
@@ -54,12 +60,6 @@ impl Dist {
     fn plugin(&self, name: &str) -> PathBuf {
         self.root.join(format!("heph-{name}-plugin.{DYLIB_EXT}"))
     }
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    use sha2::{Digest as _, Sha256};
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    Ok(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))))
 }
 
 fn host_os() -> &'static str {
@@ -78,34 +78,85 @@ fn host_arch() -> &'static str {
     }
 }
 
-/// Write the go-plugin manifest + a `.hephconfig` pointing at it, into
-/// `corpus` — a real config a real `heph` invocation loads, forcing the
-/// dlopen + ABI-negotiation + checksum-verify path. `corpus` must already be
-/// absolute (see `Dist::locate`'s comment for why).
-fn write_go_config(corpus: &Path, dist: &Dist) -> Result<()> {
+/// What `heph tool probe-native` prints: the `core.native` ABI the library
+/// requires and the component kinds its `create` returns.
+#[derive(serde::Deserialize)]
+struct NativeProbe {
+    abi: String,
+    kinds: Vec<String>,
+}
+
+/// Write the go plugin's `manifest: 1` beside its cdylib in the dist root
+/// (a `local` asset must sit beside its manifest) and return its path.
+/// `requires` and `entries` come from the dist's own `heph` probing the
+/// library, the same answer `tools/pluginmanifest` publishes, so each side
+/// of a comparison describes its own library.
+fn write_go_manifest(dist: &Dist) -> Result<PathBuf> {
+    let file = format!("heph-go-plugin.{DYLIB_EXT}");
     let dylib = dist.plugin("go");
     if !dylib.is_file() {
         bail!(
             "missing {} — the dist dir must contain the go plugin cdylib \
-             (heph-go-plugin.{DYLIB_EXT}), not just the `heph` binary",
+             ({file}), not just the `heph` binary",
             dylib.display()
         );
     }
-    let manifest_path = corpus.join("heph-go-plugin.json");
-    let sum = sha256_file(&dylib)?;
+    // Spawned directly rather than through `run_heph`: only stdout is the
+    // probe's answer, and `run_heph` merges stderr into it.
+    let out = Command::new(dist.heph())
+        .args(["tool", "probe-native", "--options", r#"{"gotool":"host"}"#])
+        .arg(&dylib)
+        .env("HEPH_NO_SELF_UPDATE", "1")
+        .env("HEPH_DISABLE_TELEMETRY", "1")
+        .stdin(Stdio::null())
+        .output()
+        .context("spawn heph tool probe-native")?;
+    if !out.status.success() {
+        bail!(
+            "heph tool probe-native {} failed: status {}\n{}",
+            dylib.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let probe: NativeProbe = serde_json::from_slice(&out.stdout).with_context(|| {
+        format!(
+            "reading the probe of {} (got {:?})",
+            dylib.display(),
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })?;
+    let entries: serde_json::Map<String, serde_json::Value> = probe
+        .kinds
+        .into_iter()
+        .map(|kind| (kind, "lib".into()))
+        .collect();
     let doc = serde_json::json!({
+        "manifest": 1,
         "name": "go",
         "version": "bench",
-        "artifacts": [{
-            "os": host_os(),
-            "arch": host_arch(),
-            "path": dylib,
-            "checksum": sum,
-        }],
+        "host": {"name": "core.native", "requires": probe.abi},
+        "entries": entries,
+        "assets": {"lib": [{"os": host_os(), "arch": host_arch(), "local": file}]},
     });
+    let manifest_path = dist.root.join("heph-go-plugin.json");
     std::fs::write(&manifest_path, serde_json::to_vec_pretty(&doc)?)
         .with_context(|| format!("write {}", manifest_path.display()))?;
+    Ok(manifest_path)
+}
 
+/// Write the go-plugin manifest + a `.hephconfig` pointing at it, into
+/// `corpus` — a real config a real `heph` invocation loads, forcing the
+/// dlopen + ABI-negotiation + store path. `corpus` must already be
+/// absolute (see `Dist::locate`'s comment for why).
+fn write_go_config(corpus: &Path, dist: &Dist) -> Result<()> {
+    let manifest_path = match dist.go_manifest.get() {
+        Some(path) => path.clone(),
+        None => {
+            let path = write_go_manifest(dist)?;
+            dist.go_manifest.get_or_init(|| path).clone()
+        }
+    };
     std::fs::write(corpus.join(".hephconfig"), go_config_yaml(&manifest_path))
         .context("write .hephconfig")
 }
@@ -467,9 +518,11 @@ mod tests {
         let corpus = tempfile::tempdir().expect("tempdir");
         let candidate = Dist {
             root: "/dists/candidate".into(),
+            go_manifest: std::sync::OnceLock::new(),
         };
         let baseline = Dist {
             root: "/dists/baseline".into(),
+            go_manifest: std::sync::OnceLock::new(),
         };
         assert_ne!(codegen_home(&candidate), codegen_home(&baseline));
         for dist in [&candidate, &baseline] {
