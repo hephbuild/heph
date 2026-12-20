@@ -1,6 +1,7 @@
 //! `heph tool plugin list|pack|add|check`: the one command group for
 //! plugins (D26). `heph tool plugins` is removed, with no alias (D46).
 
+pub mod check;
 pub mod list;
 pub mod pack;
 
@@ -46,6 +47,17 @@ pub enum PluginCommands {
     ///
     /// Example: `heph tool plugin pack plugins/node --json`
     Pack(pack::Args),
+    /// Check a plugin's manifest, then load it and evaluate every module
+    ///
+    /// Runs everything `pack` checks (the known `os`, `arch` and `encoding`
+    /// lists included) on a plugin directory, its manifest or a published
+    /// manifest's url, and lists the platforms each asset covers. Then loads
+    /// the plugin into an empty workspace, fetching a `url` manifest's
+    /// start-up assets and no other, and evaluates every module of a
+    /// Starlark plugin; the first error names its `@<name>/<relpath>:<line>`.
+    ///
+    /// Example: `heph tool plugin check plugins/node --json`
+    Check(check::Args),
 }
 
 impl PluginArgs {
@@ -58,6 +70,7 @@ impl PluginArgs {
         match &self.command {
             PluginCommands::List(a) => list::execute(a, sink, session, global),
             PluginCommands::Pack(a) => pack::execute(a),
+            PluginCommands::Check(a) => check::execute(a),
         }
     }
 }

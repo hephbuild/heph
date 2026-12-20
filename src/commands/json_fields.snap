@@ -845,6 +845,19 @@ tool gc	run_log_dirs_removed	number	free	default
 tool gc	scratch_bytes_removed	number?	free	default
 tool gc	scratch_caches_removed	number?	free	default
 tool gc	stage_entries_removed	number	free	default
+tool plugin check	assets	[object]	free	default
+tool plugin check	assets[].name	string	free	default
+tool plugin check	assets[].platforms	[string]	free	default
+tool plugin check	assets[].startup	bool	free	default
+tool plugin check	checksum	string?	free	default
+tool plugin check	error	object?	free	default
+tool plugin check	error.at	string?	free	default
+tool plugin check	error.message	string	free	default
+tool plugin check	error.module	string?	free	default
+tool plugin check	manifest	string	free	default
+tool plugin check	name	string	free	default
+tool plugin check	version	string	free	default
+tool plugin check	warnings	[string]	free	default
 tool plugin list	assets	[object]	free	default
 tool plugin list	assets[].fetched	bool?	free	default
 tool plugin list	assets[].name	string	free	default
