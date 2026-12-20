@@ -538,8 +538,12 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
     // ignores, so it keyed `github_actions` with audience `aud`
     // (5714be054c837ca6). It now passes it positionally and keys `generic`;
     // the reference became `auth.generic` without moving the key, since the
-    // declaration still names the builtin `generic`.
-    ("oidc_generic", "8af5a27e27625a2f"),
+    // declaration still named the builtin `generic` (8af5a27e27625a2f). It
+    // moved once more when an `oidc` source lost `provider`, which selected
+    // nothing: the material is derived from the job's environment and never
+    // persisted (D22), so no stored entry is orphaned and nothing
+    // re-acquires that would not have anyway.
+    ("oidc_generic", "9e421288a406be85"),
     ("target", "f263b37676e3ca98"),
 ];
 

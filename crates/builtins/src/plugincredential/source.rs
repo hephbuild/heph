@@ -507,8 +507,10 @@ pub enum SourceKind {
         paths: BTreeMap<String, String>,
         login: Vec<Vec<String>>,
     },
-    /// A CI provider's OIDC endpoint. Yields `${id_token}`.
-    Oidc { provider: String, audience: String },
+    /// A workload-identity token the job's environment carries, read from
+    /// `HEPH_OIDC_TOKEN` or the file `HEPH_OIDC_TOKEN_FILE` names. Yields
+    /// `${id_token}`.
+    Oidc { audience: String },
     /// One `GET` whose response is the credential, read as [`SourceKind::Exec`]
     /// reads stdout: a cloud metadata server, a local token endpoint.
     ///
@@ -744,15 +746,6 @@ impl InlineKind {
 /// build until Ctrl-C.
 pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-/// The `provider` spellings an `oidc` source accepts; the parser checks against
-/// this list. Each is the auth plugin's identity-token provider of that local
-/// name, `heph.auth.oidc("auth.<name>")`. Every other provider is a plugin's
-/// function (G8).
-pub(crate) const OIDC_PROVIDERS: &[&str] = &[GENERIC_OIDC_PROVIDER];
-
-/// The builtin `oidc` provider: a token named by variable or file.
-pub(crate) const GENERIC_OIDC_PROVIDER: &str = "generic";
-
 impl SourceKind {
     pub fn kind_name(&self) -> &'static str {
         match self {
@@ -926,7 +919,7 @@ impl SourceDecl {
                 names.sort_unstable();
                 format!("passthrough({})", names.join(","))
             }
-            SourceKind::Oidc { provider, .. } => format!("oidc({provider})"),
+            SourceKind::Oidc { .. } => "oidc".to_string(),
             // No query: a label is printed by status, explain and every
             // failure, and a query is where a URL carries a key.
             SourceKind::Http { url, .. } => {
@@ -992,9 +985,11 @@ impl SourceDecl {
                 ps.sort_unstable();
                 format!("sign in with the tool that writes {}", ps.join(", "))
             }
-            SourceKind::Oidc { provider, .. } => {
-                format!("no {provider} OIDC endpoint is present in this environment")
-            }
+            SourceKind::Oidc { .. } => format!(
+                "no OIDC token is present in this environment: set {} or {}",
+                super::sources::GENERIC_OIDC_TOKEN,
+                super::sources::GENERIC_OIDC_TOKEN_FILE
+            ),
             SourceKind::Http { .. } | SourceKind::Socket { .. } => {
                 let vars = super::requests::template_vars(self);
                 if vars.is_empty() {
@@ -1263,24 +1258,25 @@ impl SourceDecl {
                 SourceKind::Passthrough { paths, login }
             }
             InlineKind::Oidc => {
-                let provider = m
-                    .get("provider")
-                    .map(|v| string(v, "provider"))
-                    .transpose()?
-                    .unwrap_or_default();
-                // A provider a plugin registers is that plugin's function,
-                // which `heph.auth.oidc` calls; a hand-written dict cannot, so
-                // it is pointed at the function (G8).
-                if !OIDC_PROVIDERS.contains(&provider.as_str()) {
-                    let (named, call) = if provider.is_empty() {
-                        ("names none".to_owned(), "\"<provider>\"".to_owned())
-                    } else {
-                        (format!("not {provider:?}"), format!("{provider:?}"))
+                // An `oidc` source reads the token the environment carries; it
+                // selects nothing. A provider a plugin registers is that
+                // plugin's function, which `heph.auth.oidc` calls; a
+                // hand-written dict cannot, so one naming any provider is
+                // pointed at the function (G8, D7).
+                if let Some(v) = m.get("provider") {
+                    let named = match v {
+                        Value::String(p) if !p.is_empty() => format!(" (here {p:?})"),
+                        _ => String::new(),
                     };
                     anyhow::bail!(
-                        "an inline `oidc` source names `provider = \"generic\"` (a token named \
-                         by variable or file), {named}: a provider a plugin registers is its \
-                         function, which `heph.auth.oidc({call})` calls"
+                        "an inline `oidc` source takes no `provider`{named}: it reads the token \
+                         from {token}, else the file {token_file} names. An identity-token \
+                         provider is a function call: `heph.auth.oidc(\"<plugin>.<name>\")` for \
+                         a plugin's, `heph.auth.oidc(\"{generic}\")` for the token named by \
+                         variable or file",
+                        token = super::sources::GENERIC_OIDC_TOKEN,
+                        token_file = super::sources::GENERIC_OIDC_TOKEN_FILE,
+                        generic = super::functions::generic_oidc_reference(),
                     );
                 }
                 let audience = m
@@ -1290,18 +1286,10 @@ impl SourceDecl {
                     .unwrap_or_default();
                 reject(
                     m,
-                    &[
-                        "kind",
-                        "when",
-                        "credentials",
-                        "present",
-                        "hint",
-                        "provider",
-                        "audience",
-                    ],
+                    &["kind", "when", "credentials", "present", "hint", "audience"],
                     "oidc",
                 )?;
-                SourceKind::Oidc { provider, audience }
+                SourceKind::Oidc { audience }
             }
             InlineKind::Http => {
                 let url = string(
@@ -2342,56 +2330,53 @@ mod tests {
         }
     }
 
+    /// An `oidc` source reads the token from `HEPH_OIDC_TOKEN`, else the
+    /// file `HEPH_OIDC_TOKEN_FILE` names: there is nothing to select, so its
+    /// dict, its label and its config carry no provider.
     #[test]
-    fn every_listed_oidc_provider_parses_and_a_near_miss_does_not() {
-        for p in OIDC_PROVIDERS {
-            SourceDecl::parse(&map(&[("kind", s("oidc")), ("provider", s(p))]))
-                .unwrap_or_else(|e| panic!("schema lists {p:?}, parser refuses it: {e:#}"));
-        }
-        for near_miss in ["Generic", "generics", "fixture_ci", ""] {
-            SourceDecl::parse(&map(&[("kind", s("oidc")), ("provider", s(near_miss))]))
-                .expect_err("a near-miss provider must fail");
+    fn an_oidc_source_has_no_provider() {
+        for pairs in [
+            vec![("kind", s("oidc"))],
+            vec![("kind", s("oidc")), ("audience", s("a"))],
+        ] {
+            let decl = SourceDecl::parse(&map(&pairs)).unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(decl.label(), "oidc");
+            let config = decl.config().expect("config");
+            assert!(config.get("provider").is_none(), "{config}");
         }
     }
 
     /// D7: an inline `oidc` dict cannot reach the plugin that declares a
-    /// provider, so a plugin's provider (and the old default, no provider) is
-    /// refused, pointing at the function and the plugin entry.
+    /// provider, and the auth plugin's own needs no name, so a dict naming
+    /// any `provider` (the old `generic` included) is refused at parse,
+    /// pointing at the function for both.
     #[test]
     fn an_inline_oidc_with_a_plugin_provider_points_at_the_function() {
-        for (pairs, named, call) in [
-            (
-                vec![("kind", s("oidc")), ("provider", s("fixture_ci"))],
-                "not \"fixture_ci\"",
-                "heph.auth.oidc(\"fixture_ci\")",
-            ),
-            // No provider says so, rather than quoting an empty one.
-            (
-                vec![("kind", s("oidc"))],
-                "names none",
-                "heph.auth.oidc(\"<provider>\")",
-            ),
-            (
-                vec![("kind", s("oidc")), ("audience", s("a"))],
-                "names none",
-                "heph.auth.oidc(\"<provider>\")",
-            ),
+        for (provider, quoted) in [
+            (s("fixture_ci"), Some("\"fixture_ci\"")),
+            (s("generic"), Some("\"generic\"")),
+            (s("detect"), Some("\"detect\"")),
+            // An empty or non-string value is refused without quoting it.
+            (s(""), None),
+            (Value::Bool(true), None),
         ] {
-            let msg = parse_err(&pairs);
-            for want in [named, call, "provider = \"generic\""] {
-                assert!(msg.contains(want), "{want:?} missing from: {msg}");
+            for extra in [vec![], vec![("audience", s("a"))]] {
+                let mut pairs = vec![("kind", s("oidc")), ("provider", provider.clone())];
+                pairs.extend(extra);
+                let msg = parse_err(&pairs);
+                for want in [
+                    "an inline `oidc` source takes no `provider`",
+                    "heph.auth.oidc(\"<plugin>.<name>\")",
+                    "heph.auth.oidc(\"auth.generic\")",
+                ]
+                .into_iter()
+                .chain(quoted)
+                {
+                    assert!(msg.contains(want), "{want:?} missing from: {msg}");
+                }
+                assert!(!msg.contains("\"\""), "an empty name quoted: {msg}");
             }
-            assert!(!msg.contains("\"\""), "an empty name quoted: {msg}");
         }
-    }
-
-    /// The detecting dict a bare `heph.auth.oidc(...)` once wrote is gone:
-    /// `provider = "detect"` is refused like any provider but `generic`.
-    #[test]
-    fn a_detecting_oidc_dict_is_refused() {
-        let detect = map(&[("kind", s("oidc")), ("provider", s("detect"))]);
-        let msg = format!("{:#}", SourceDecl::parse(&detect).expect_err("refused"));
-        assert!(msg.contains("not \"detect\""), "{msg}");
     }
 
     /// An `http` URL that starts with a host variable is the whole endpoint
@@ -2563,7 +2548,6 @@ mod tests {
                 login: vec![],
             },
             SourceKind::Oidc {
-                provider: "generic".to_string(),
                 audience: "a".to_string(),
             },
             SourceKind::Target {

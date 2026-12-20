@@ -651,10 +651,10 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     // `auth.generic`, not `gh.actions`: that one is the `gh` plugin's
     // `actions_id_token` now (D7), which this workspace does not configure.
-    assert!(stdout.contains("oidc(generic)"), "{stdout}");
+    assert!(stdout.contains("oidc"), "{stdout}");
     assert!(stdout.contains("skipped:"), "{stdout}");
     assert!(
-        stdout.contains("no generic OIDC endpoint is present"),
+        stdout.contains("no OIDC token is present in this environment"),
         "the fix rides on the line that failed: {stdout}"
     );
 }

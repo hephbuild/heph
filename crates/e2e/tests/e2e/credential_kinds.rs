@@ -526,11 +526,7 @@ async fn vendor_kind_matching() -> anyhow::Result<()> {
             "oidc to aws_process",
             vec![oidc()],
             aws(),
-            Refused(
-                1,
-                "oidc(generic)",
-                vec!["access_key_id", "secret_access_key"],
-            ),
+            Refused(1, "oidc", vec!["access_key_id", "secret_access_key"]),
         ),
         (
             "oidc to aws_web_identity",
@@ -597,7 +593,7 @@ async fn vendor_kind_matching() -> anyhow::Result<()> {
             "an id_token to heph.gcp.token_env",
             vec![oidc()],
             gcp("token_env", &[]),
-            Refused(1, "oidc(generic)", vec!["token"]),
+            Refused(1, "oidc", vec!["token"]),
         ),
         (
             "a key pair to heph.gcp.token_env",

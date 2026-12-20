@@ -428,12 +428,10 @@ impl CredentialSource for Passthrough {
     }
 }
 
+/// The token the job's environment carries: `HEPH_OIDC_TOKEN`, else the file
+/// `HEPH_OIDC_TOKEN_FILE` names. An identity-token provider whose token has
+/// to be requested is a plugin's function, which returns its own source.
 struct Oidc;
-
-#[derive(Deserialize)]
-struct OidcConfig {
-    provider: String,
-}
 
 #[async_trait::async_trait]
 impl CredentialSource for Oidc {
@@ -448,26 +446,20 @@ impl CredentialSource for Oidc {
     async fn probe(
         &self,
         ctx: &dyn SourceContext,
-        config: &serde_json::Value,
+        _: &serde_json::Value,
     ) -> anyhow::Result<ProbeOutcome> {
-        let cfg: OidcConfig = self::config("oidc", config)?;
         let unset = |n: &str| ctx.env(n).is_none();
-        let reason = match cfg.provider.as_str() {
-            "generic" => (unset(GENERIC_OIDC_TOKEN) && unset(GENERIC_OIDC_TOKEN_FILE)).then(|| {
-                format!("neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set")
-            }),
-            other => Some(format!("unknown oidc provider {other:?}")),
-        };
+        let reason = (unset(GENERIC_OIDC_TOKEN) && unset(GENERIC_OIDC_TOKEN_FILE))
+            .then(|| format!("neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set"));
         Ok(reason.map_or(ProbeOutcome::Applies, ProbeOutcome::skip))
     }
 
     async fn acquire(
         &self,
         ctx: &dyn SourceContext,
-        config: &serde_json::Value,
+        _: &serde_json::Value,
     ) -> anyhow::Result<Acquired> {
-        let cfg: OidcConfig = self::config("oidc", config)?;
-        let token = mint_oidc_token(ctx, &cfg.provider)?;
+        let token = read_oidc_token(ctx)?;
         // Minted from the job's environment, so never persisted (D22).
         let env_digest = Some(env_digest([&token]));
         Ok(Acquired::Material(Material {
@@ -478,30 +470,20 @@ impl CredentialSource for Oidc {
     }
 }
 
-/// The workload-identity token the CI provider left for heph. A CI
-/// provider whose token has to be minted is its plugin's, declared as an
-/// `http` source (D7, I16).
-fn mint_oidc_token(ctx: &dyn SourceContext, provider: &str) -> anyhow::Result<String> {
-    match provider {
-        // A token some other CI provider already put where heph can find it.
-        // Deliberately generic: the alternative is a provider list with no end.
-        "generic" => {
-            if let Some(t) = ctx.env(GENERIC_OIDC_TOKEN) {
-                return Ok(t);
-            }
-            let path = ctx.env(GENERIC_OIDC_TOKEN_FILE).ok_or_else(|| {
-                anyhow::anyhow!("neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set")
-            })?;
-            std::fs::read_to_string(&path)
-                .map(|s| s.trim().to_string())
-                .with_context(|| format!("read {path}"))
-        }
-        other => anyhow::bail!(
-            "unknown oidc provider {other:?}: an `oidc` source mints only `generic`; a provider \
-             a plugin registers mints through its function, which `heph.auth.oidc({other:?})` \
-             calls"
-        ),
+/// The workload-identity token the environment already put where heph can
+/// find it: `HEPH_OIDC_TOKEN`, else the file `HEPH_OIDC_TOKEN_FILE` names,
+/// trimmed. Deliberately generic: a token that has to be requested is its
+/// plugin's, declared as an `http` source (D7, I16).
+fn read_oidc_token(ctx: &dyn SourceContext) -> anyhow::Result<String> {
+    if let Some(t) = ctx.env(GENERIC_OIDC_TOKEN) {
+        return Ok(t);
     }
+    let path = ctx.env(GENERIC_OIDC_TOKEN_FILE).ok_or_else(|| {
+        anyhow::anyhow!("neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set")
+    })?;
+    std::fs::read_to_string(&path)
+        .map(|s| s.trim().to_string())
+        .with_context(|| format!("read {path}"))
 }
 
 /// Build material from a source's stdout or a file's contents.

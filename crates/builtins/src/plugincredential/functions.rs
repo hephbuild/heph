@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::presenters::AUTH_PLUGIN;
-use super::source::{GENERIC_OIDC_PROVIDER, InlineKind, LITERAL_KEY, OIDC_PROVIDERS};
+use super::source::{InlineKind, LITERAL_KEY};
 use hplugin::function::component_name;
 
 // ---------------------------------------------------------------------------
@@ -64,30 +64,31 @@ fn field_map_ty() -> ParamType {
     ParamType::map(ParamType::union(vec![ParamType::String, literal_ty()]))
 }
 
-/// `heph.auth.oidc`: the function the builtin [`OIDC_PROVIDERS`] are
-/// declared under.
+/// `heph.auth.oidc`: the function [`GENERIC_PROVIDER`] is declared under.
 pub(crate) const OIDC_FN: &str = "oidc";
 
-/// What the auth plugin declares as a whole: its builtin identity-token
-/// providers, each minted by [`OIDC_FN`], declared like any plugin's, so
-/// `generic` is referenced as every component is, `auth.generic`
-/// (`heph.auth.oidc` answers it itself and never calls back into the
-/// registry for it).
-pub fn credential_decl() -> hplugin::credential::PluginCredentialDecl {
-    hplugin::credential::PluginCredentialDecl {
-        id_token_providers: OIDC_PROVIDERS
-            .iter()
-            .map(|p| hplugin::credential::IdTokenProvider::new(p, OIDC_FN))
-            .collect(),
-        ..hplugin::credential::PluginCredentialDecl::default()
-    }
+/// The auth plugin's one identity-token provider: the builtin `oidc`
+/// source, a token named by variable or file. Referenced as every component
+/// is, `auth.generic`.
+pub(crate) const GENERIC_PROVIDER: &str = "generic";
+
+/// How a BUILD file names [`GENERIC_PROVIDER`]: `auth.generic`.
+pub(crate) fn generic_oidc_reference() -> String {
+    component_name(AUTH_PLUGIN, GENERIC_PROVIDER)
 }
 
-/// `oidc`'s `provider` in a source dict: one of [`OIDC_PROVIDERS`], the
-/// list the parser checks. (A plugin's provider is that plugin's function,
-/// which returns its own source.)
-fn oidc_provider_ty() -> ParamType {
-    ParamType::one_of(OIDC_PROVIDERS.iter().copied())
+/// What the auth plugin declares as a whole: its identity-token provider,
+/// [`GENERIC_PROVIDER`], answered by [`OIDC_FN`], declared like any
+/// plugin's (`heph.auth.oidc` answers it itself and never calls back into
+/// the registry for it).
+pub fn credential_decl() -> hplugin::credential::PluginCredentialDecl {
+    hplugin::credential::PluginCredentialDecl {
+        id_token_providers: vec![hplugin::credential::IdTokenProvider::new(
+            GENERIC_PROVIDER,
+            OIDC_FN,
+        )],
+        ..hplugin::credential::PluginCredentialDecl::default()
+    }
 }
 
 /// `present.helper`: a presenter component, or a dict naming one under
@@ -158,7 +159,6 @@ pub(crate) fn source_ty() -> ParamType {
         ("yields", material_kind_ty()),
         ("ttl", ParamType::String),
         ("paths", str_map()),
-        ("provider", oidc_provider_ty()),
         ("audience", ParamType::String),
         ("url", ParamType::String),
         ("headers", str_map()),
@@ -369,7 +369,7 @@ impl PluginFn for Oidc {
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
         let Some(Value::String(reference)) = args.positional.first() else {
             let registry = self.functions.get()?;
-            let example = component_name(AUTH_PLUGIN, GENERIC_OIDC_PROVIDER);
+            let example = generic_oidc_reference();
             anyhow::bail!(
                 "heph.auth.oidc names no identity-token provider: name one, as in \
                  `heph.auth.oidc(\"{example}\", audience = …)`; the providers are {}. A \
@@ -383,20 +383,11 @@ impl PluginFn for Oidc {
 }
 
 /// The registered identity-token providers, for an error: the auth
-/// plugin's builtins first, then every plugin's, by reference.
+/// plugin's own first, then every plugin's, by reference.
 fn providers(registry: &hplugin::function::FunctionRegistry) -> String {
-    let builtins: Vec<String> = OIDC_PROVIDERS
-        .iter()
-        .map(|p| component_name(AUTH_PLUGIN, p))
-        .collect();
-    builtins
-        .iter()
-        .map(String::as_str)
-        .chain(
-            registry
-                .id_token_providers()
-                .filter(|r| !builtins.iter().any(|b| b == r)),
-        )
+    let generic = generic_oidc_reference();
+    std::iter::once(generic.as_str())
+        .chain(registry.id_token_providers().filter(|r| *r != generic))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -408,14 +399,8 @@ impl Oidc {
         reference: &str,
         args: &FnArgs,
     ) -> anyhow::Result<FnOutcome> {
-        if let Some(builtin) = OIDC_PROVIDERS
-            .iter()
-            .find(|p| component_name(AUTH_PLUGIN, p) == reference)
-        {
-            let mut out = HashMap::from([
-                ("kind".to_string(), s("oidc")),
-                ("provider".to_string(), s(*builtin)),
-            ]);
+        if reference == generic_oidc_reference() {
+            let mut out = HashMap::from([("kind".to_string(), s("oidc"))]);
             if let Some(a) = opt_str(args, "audience") {
                 out.insert("audience".to_string(), s(a));
             }
@@ -1186,9 +1171,15 @@ mod tests {
                 "socket"
             ])
         );
-        assert_eq!(
-            field_ty(&source, "provider"),
-            ParamType::one_of(["generic"])
+        // An `oidc` source selects nothing, so a source dict has no
+        // `provider` for the schema to offer.
+        let ParamType::Struct(fields) = &source else {
+            panic!("not a struct: {}", source.render());
+        };
+        assert!(
+            fields.iter().all(|f| f.name != "provider"),
+            "{}",
+            source.render()
         );
         // The helper names a presenter component: an open set, which the
         // registry checks, so the schema offers no literals for it.
@@ -1239,7 +1230,6 @@ mod tests {
             generic,
             Value::Map(HashMap::from([
                 ("kind".to_string(), s("oidc")),
-                ("provider".to_string(), s("generic")),
                 ("audience".to_string(), s("a")),
             ]))
         );
@@ -1321,7 +1311,6 @@ mod tests {
             ]),
             m(vec![
                 ("kind", s("oidc")),
-                ("provider", s("generic")),
                 (
                     "present",
                     m(vec![(

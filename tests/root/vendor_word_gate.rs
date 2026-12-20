@@ -184,19 +184,19 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "oidc",
-        25,
+        20,
         OIDC,
     ),
     (
         "crates/builtins/src/plugincredential/source.rs",
         "oidc",
-        24,
+        26,
         OIDC,
     ),
     (
         "crates/builtins/src/plugincredential/sources.rs",
         "oidc",
-        27,
+        18,
         OIDC,
     ),
     // `heph.auth.azure_workload` and its text.

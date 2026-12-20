@@ -639,15 +639,19 @@ plugins` lists the configured plugins
 ```
 
 The reference is the function's argument only: the source it returns
-declares what it acquires (`auth.generic` is `{"kind": "oidc", "provider":
-"generic"}`, labelled `oidc(generic)`; `gh.actions` is gh's `http` source), so
-nothing about the reference reaches a key.
+declares what it acquires (`auth.generic` is `{"kind": "oidc"}`, labelled
+`oidc`, which reads the token from `HEPH_OIDC_TOKEN`, else the file
+`HEPH_OIDC_TOKEN_FILE` names; `gh.actions` is gh's `http` source), so nothing
+about the reference reaches a key.
 
 <!-- tested: crates/builtins/src/plugincredential/functions.rs::{a_bare_oidc_is_refused_listing_the_providers, oidc_without_a_declaring_plugin_lists_the_providers}; crates/plugin/src/function.rs::an_id_token_provider_is_refused_unless_its_plugin_exports_it_once; crates/e2e/tests/credential.rs::{a_bare_oidc_is_refused_at_evaluation_naming_the_providers, a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it} -->
 
-A hand-written `{"kind": "oidc"}` dict cannot call a plugin, so one naming
-any provider but `generic`, or none, is refused at parse and pointed at
-`heph.auth.oidc(...)`.
+An `oidc` source dict has no `provider`: it selects nothing. A hand-written
+`{"kind": "oidc"}` dict cannot call a plugin, so one that names a `provider`
+(any value, `generic` included) is refused at parse and pointed at
+`heph.auth.oidc("<plugin>.<name>")` and `heph.auth.oidc("auth.generic")`.
+
+<!-- tested: crates/builtins/src/plugincredential/source.rs::{an_oidc_source_has_no_provider, an_inline_oidc_with_a_plugin_provider_points_at_the_function} -->
 
 ## Sources with dependencies
 
