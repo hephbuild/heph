@@ -3551,6 +3551,13 @@ pub(crate) fn check_function_refs(
                 return;
             }
             let at = ast.file_span(span);
+            // A plugin module's own handle (D37), never a BUILD file's.
+            if plugin == PLUGIN_NAMESPACE {
+                problem = Some(format!(
+                    "{at}: heph.{PLUGIN_NAMESPACE} is only defined inside a plugin module"
+                ));
+                return;
+            }
             let display = match func {
                 Some(f) => format!("heph.{plugin}.{f}"),
                 None => format!("heph.{plugin}"),
