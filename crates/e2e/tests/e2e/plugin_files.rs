@@ -1139,6 +1139,129 @@ async fn ctx_asset_cancelled() {
     );
 }
 
+/// The file the native plugin's target depends on.
+const DECL_PATH: &str = "src/scripts/build.sh";
+
+/// A host running `providers` entries: the plugin's provider answers one
+/// target, `//gen:c`, whose dep is the plugin's own file [`DECL_PATH`],
+/// addressed through the SDK as a native plugin addresses it.
+struct DeclHost;
+
+impl PluginHost for DeclHost {
+    fn check_requires(&self, _: &str, _: &serde_json::Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn components(&self) -> &[ComponentKind] {
+        &[ComponentKind::Providers]
+    }
+    fn requires_summary(&self) -> String {
+        "anything".to_owned()
+    }
+    fn instantiate(&self, init: &PluginInit, _: HostedSource) -> anyhow::Result<PluginParts> {
+        let dep = hplugin_sdk::plugin_file_in(&init.name, DECL_PATH)?;
+        let target = heph::pluginstatictarget::Target {
+            addr: "//gen:c".to_owned(),
+            driver: "bash".to_owned(),
+            run: Some("cat $SRC > $OUT".to_owned()),
+            out: std::collections::HashMap::from([(String::new(), vec!["c.txt".to_owned()])]),
+            deps: std::collections::HashMap::from([(String::new(), vec![dep.to_string()])]),
+            ..Default::default()
+        };
+        Ok(PluginParts {
+            provider: Some(Box::new(heph::pluginstatictarget::Provider::new(vec![
+                target,
+            ])?)),
+            ..Default::default()
+        })
+    }
+}
+
+/// `m` hosted by [`DeclHost`] (host `decl.q`, its `lib` a `providers`
+/// entry).
+fn decl_manifest(mut m: Value) -> Value {
+    let o = m.as_object_mut().expect("manifest object");
+    o.insert("host".to_owned(), json!({"name": "decl.q", "requires": 1}));
+    o.insert("entries".to_owned(), json!({"providers": "lib"}));
+    m
+}
+
+/// An engine loading `spec` with [`DeclHost`] registered.
+fn decl_engine(fx: &Fx, store: &Path, spec: PluginSpec) -> Arc<Engine> {
+    Arc::new(fx.engine_mut(None, store, &[spec], |e| {
+        e.register_plugin("decl", |_| {
+            Ok(PluginParts {
+                hosts: vec![HostDef {
+                    local: "q".to_owned(),
+                    host: Arc::new(DeclHost),
+                }],
+                ..Default::default()
+            })
+        })
+        .expect("decl host");
+    }))
+}
+
+/// A native plugin's dep built with `plugin_file` is the address a BUILD
+/// file names (what `heph.plugin.file` gives), and resolves to the asset's
+/// file. Its consumer's key moves with a `local` file's bytes and exec bit
+/// (I21), and with a `url` asset's checksum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_plugin_declares_asset_dep() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let want = heph::htaddr::parse_addr(&format!("{P}\"{DECL_PATH}\"")).expect("addr");
+    assert_eq!(
+        hplugin_sdk::plugin_file_in("p", DECL_PATH).expect("plugin_file"),
+        want
+    );
+
+    // `local`: the consumer runs, and its key follows the file.
+    let fx = Fx::new();
+    let (spec, dir) = local_spec(&fx, false);
+    let path = std::path::PathBuf::from(match &spec.identifier {
+        PluginIdentifier::Path(p) => p.clone(),
+        other => panic!("{other:?}"),
+    });
+    let m: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read manifest")).expect("json");
+    std::fs::write(&path, decl_manifest(m).to_string()).expect("write manifest");
+    let e = decl_engine(&fx, &fx.store(), spec);
+    assert_eq!(run(&e, "//gen:c").await.expect("c"), "build\n");
+    let key = hashin(&e, "//gen:c").await;
+    assert_eq!(hashin(&e, "//gen:c").await, key, "unedited, the same key");
+    let file = dir.join("tree").join(DECL_PATH.trim_start_matches("src/"));
+    std::fs::write(&file, b"build, edited\n").expect("edit");
+    let edited = hashin(&e, "//gen:c").await;
+    assert_ne!(edited, key, "the bytes move the key");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_ne!(
+        hashin(&e, "//gen:c").await,
+        edited,
+        "the exec bit moves the key"
+    );
+    assert_eq!(fx.server.total(), 0, "a local plugin fetches nothing");
+
+    // `url`: the same file in a release whose archive checksum moved.
+    let fx = Fx::new();
+    let base = fx.server.url("/");
+    let mut keys = Vec::new();
+    for (tar, extra) in [("src.tar", b"e1\n"), ("src2.tar", b"e2\n")] {
+        let mut m = decl_manifest(manifest(&base));
+        m.as_object_mut()
+            .and_then(|o| o.get_mut("assets"))
+            .and_then(Value::as_object_mut)
+            .expect("assets")
+            .insert(
+                "src".to_owned(),
+                json!([{"url": format!("{base}{tar}"), "encoding": "tar",
+                        "checksum": sum(&src_tar(extra))}]),
+            );
+        let e = decl_engine(&fx, &fx.store(), fx.spec("p", &m));
+        assert_eq!(run(&e, "//gen:c").await.expect("c"), "build\n");
+        keys.push(hashin(&e, "//gen:c").await);
+    }
+    assert_ne!(keys[0], keys[1], "the checksum moves the key");
+}
+
 /// A local HTTP/1.1 server: each path answers from its list in order, the
 /// last answer repeating; an unrouted path gets a 404. It records every
 /// request's path.
