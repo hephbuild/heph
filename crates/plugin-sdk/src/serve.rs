@@ -1140,6 +1140,11 @@ impl StablePluginFunctions for StablePluginFunctionsImpl {
 /// functions, never to a process-global, or a second engine in the process
 /// would call into the first one's functions.
 pub fn guest_functions(reg: DynFunctionRegistry) -> Arc<dyn FunctionCaller> {
+    guest_functions_shared(Arc::new(reg))
+}
+
+/// [`guest_functions`] over a handle shared with a [`PluginCtx`](crate::stabby::PluginCtx).
+pub(crate) fn guest_functions_shared(reg: Arc<DynFunctionRegistry>) -> Arc<dyn FunctionCaller> {
     Arc::new(GuestFunctions { reg })
 }
 
@@ -1308,7 +1313,7 @@ impl StableProvider for StableProviderImpl {
 /// Guest side of the engine's function registry: dispatches `call_registered`
 /// back over the host callback, decoding the returned outcome.
 struct GuestFunctions {
-    reg: DynFunctionRegistry,
+    reg: Arc<DynFunctionRegistry>,
 }
 
 #[async_trait::async_trait]

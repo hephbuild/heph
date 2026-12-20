@@ -17,13 +17,17 @@ static HOST_ENTRYPOINTS: AtomicBool = AtomicBool::new(false);
 static HOST_STATES_AT: AtomicBool = AtomicBool::new(false);
 
 /// Decode the config the host hands `heph_plugin_create`, and record its host
-/// capabilities for this plugin. `root`, `home` and `name` are required; the
+/// capabilities and the plugin's name ([`crate::plugin_name`], which
+/// [`crate::plugin_file`] builds addresses from) for this plugin. `root`,
+/// `home` and `name` are required; the
 /// `options` map is the plugin's `options:`, which authors read via
 /// [`hplugin::config::decode_opt`], exactly as in-process plugins do. The wire
 /// form stays inside the SDK.
 pub fn create_config_from_bytes(bytes: &[u8]) -> anyhow::Result<CreateConfig> {
     let cfg = convert::create_config_from_bytes(bytes)?;
     record(cfg.host_capabilities);
+    // Normative since 0.27.0: `plugin_file` builds addresses from it.
+    crate::files::record_plugin_name(&cfg.name);
     Ok(cfg)
 }
 
