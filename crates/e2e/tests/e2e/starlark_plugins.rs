@@ -353,8 +353,6 @@ async fn load_into_lazy_asset_refused() {
 /// is reported when its top level fails; one a BUILD file calls is reported
 /// once, not once by the link walk and again by the plugin check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red: validate reports a called broken plugin twice (gitignore walk + plugin check); \
-            dedupe_by_cause keys the re-evaluation's PluginEvalFailed as a new object"]
 async fn validate_evaluates_plugins() {
     let broken = "def app(name):\n    pass\nX = 1 // 0\n";
     let ws = Ws::new(broken, &[("a/BUILD", "heph.web.app(name = \"t\")\n")]);
@@ -388,11 +386,13 @@ async fn validate_evaluates_plugins() {
         panic!("node, which no BUILD file calls, once: {problems:#?}");
     };
     assert_eq!(node.check, heph::commands::validate::Check::Plugin);
-    assert_eq!(
-        about("web").len(),
-        1,
-        "web, which a BUILD file calls, once: {problems:#?}"
-    );
+    let web = about("web");
+    let [web] = web.as_slice() else {
+        panic!("web, which a BUILD file calls, once: {problems:#?}");
+    };
+    // Met first by another check's walk through `a/BUILD`, still the
+    // plugin check's problem.
+    assert_eq!(web.check, heph::commands::validate::Check::Plugin);
 }
 
 /// A host running `drivers` entries: a bash driver, whatever its asset

@@ -815,7 +815,7 @@ fn intern(name: &str) -> &'static str {
 }
 
 pub(crate) mod evaluate;
-pub use evaluate::{CancelCheck, evaluate_plugins};
+pub use evaluate::{CancelCheck, PluginEvalFailed, evaluate_plugins};
 
 #[cfg(test)]
 mod tests;
