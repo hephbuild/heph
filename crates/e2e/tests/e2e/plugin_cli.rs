@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use heph::commands::bootstrap;
+use heph::commands::inspect::functions as inspect_functions;
 use heph::commands::tool::plugin::{add, check, list, pack};
 use heph::engine::config_yaml;
 use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
@@ -1103,4 +1104,96 @@ async fn plugin_add_writes_pin() {
         );
     }
     assert_eq!(srv.hits("/v1/node-data"), 0, "never a lazy asset");
+}
+
+/// `inspect functions --json` of workspace `ws`.
+fn function_rows(ws: &Ws) -> Value {
+    serde_json::to_value(inspect_functions::rows(&ws.engine())).expect("rows serialize")
+}
+
+/// Each function carries `plugin`, `version`, `host`, `source` and `local`;
+/// rows are sorted by plugin, then name; the output is the same in two
+/// workspaces with their own roots and stores, and holds no path on disk.
+/// A builtin's function has no version, host or source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspect_functions_json() {
+    let local = |ws: &Ws| ws.write_manifest(&dev_manifest("src", "src/functions.star", &json!({})));
+    let (a, b) = (Ws::new(&[]), Ws::new(&[]));
+    local(&a);
+    local(&b);
+    let doc = function_rows(&a);
+    assert_eq!(doc, function_rows(&b), "same across workspaces and stores");
+    assert_eq!(doc, function_rows(&a), "same across runs");
+
+    let rows = doc.as_array().expect("rows");
+    let keys: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["plugin"].as_str().expect("plugin"),
+                r["name"].as_str().expect("name"),
+            )
+        })
+        .collect();
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
+    assert_eq!(keys, sorted);
+    let node: Vec<&Value> = rows.iter().filter(|r| r["plugin"] == "node").collect();
+    assert_eq!(
+        node,
+        [
+            &json!({"plugin": "node", "name": "app", "signature": "app(name: any) -> any",
+                    "version": "1.0.0", "host": "buildfile.starlark",
+                    "source": "@node/src/functions.star:1", "local": true}),
+            &json!({"plugin": "node", "name": "use", "signature": "use(name: any) -> any",
+                    "version": "1.0.0", "host": "buildfile.starlark",
+                    "source": "@node/src/functions.star:4", "local": true}),
+        ]
+    );
+    let builtin = rows
+        .iter()
+        .find(|r| r["plugin"] != "node")
+        .expect("a builtin function");
+    assert_eq!(
+        (
+            &builtin["version"],
+            &builtin["host"],
+            &builtin["source"],
+            &builtin["local"]
+        ),
+        (&Value::Null, &Value::Null, &Value::Null, &json!(false)),
+        "{builtin}"
+    );
+    let text = doc.to_string();
+    for dir in [a.dir.path(), b.dir.path()] {
+        let dir = dir.to_str().expect("utf-8");
+        assert!(!text.contains(dir), "no path on disk: {text}");
+    }
+
+    // The same plugin from a url pin: not local, otherwise the same.
+    let src = tar_of(&[("functions.star", 0o644, FUNCTIONS.as_bytes())]);
+    let srv = server::serve(vec![("/src.tar", vec![Resp::Body(src.clone())])]);
+    let published = json!({
+        "manifest": 1, "name": "node", "version": "1.0.0",
+        "host": {"name": "buildfile.starlark", "requires": 1},
+        "entries": {"functions": "src/functions.star"},
+        "assets": {"src": [{"url": srv.url("/src.tar"), "encoding": "tar", "checksum": sum(&src)}]},
+    });
+    let sidecar = a.dir.path().join("node-plugin.json.sha256");
+    std::fs::write(&sidecar, sum(published.to_string().as_bytes())).expect("write sidecar");
+    srv.set(
+        "/node-plugin.json",
+        vec![Resp::Body(published.to_string().into_bytes())],
+    );
+    pin_url(&a, &srv.url("/node-plugin.json"), &sidecar);
+    let served = function_rows(&a);
+    let flip = |mut d: Value| {
+        for r in d.as_array_mut().expect("rows") {
+            if r["plugin"] == "node" {
+                r["local"] = json!(false);
+            }
+        }
+        d
+    };
+    assert_eq!(served, flip(doc));
 }

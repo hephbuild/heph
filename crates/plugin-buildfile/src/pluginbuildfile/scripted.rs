@@ -298,6 +298,15 @@ pub(crate) fn plugin_of(rf: &RegisteredFn) -> Option<&Arc<ScriptedPlugin>> {
         .map(|f| &f.plugin)
 }
 
+/// Where the Starlark export `name` registered as `rf` is defined, as every
+/// message names it: `@node/src/functions.star:12`, never a path on disk;
+/// `None` for a function of any other plugin.
+pub fn function_source(rf: &RegisteredFn, name: &str) -> Option<String> {
+    let p = plugin_of(rf)?;
+    let line = p.exports.iter().find(|e| e.name == name)?.line;
+    Some(format!("{}:{line}", module_name(&p.name, &p.entry)))
+}
+
 /// Every Starlark plugin in `registry`, each once, in plugin-name order.
 pub fn plugins(registry: &FunctionRegistry) -> impl Iterator<Item = &Arc<ScriptedPlugin>> {
     registry

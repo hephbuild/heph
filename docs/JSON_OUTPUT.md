@@ -798,6 +798,7 @@ These have no output flags; `--json`, `--fields` or `--jq` on them exits 2.
 | `heph log` | its output is the log's bytes | `heph inspect failure --json` for the log's path |
 | `heph session attach` | a terminal UI | `heph session show --json` |
 | `heph inspect deps -i` | a terminal UI | `heph inspect deps --json` |
+| `heph tool plugin add` | its result is the `.hephconfig` entry it writes | `heph tool plugin list --json` shows the plugin after |
 | `heph tool completions` | its output is a shell script | |
 | `heph tool coreutils run` | its output is the applet's; after the applet's name every argument is the applet's | |
 | `heph tool build-lsp` (server) | it speaks JSON-RPC on stdio | `--explain … --json` |
