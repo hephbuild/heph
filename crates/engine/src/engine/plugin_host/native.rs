@@ -3,6 +3,7 @@
 //! (I3; `tests/root/load_stable_gate.rs`), with the library held by its
 //! [`TreeHold`](super::TreeHold) for the plugin's life.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -89,50 +90,90 @@ impl PluginHost for NativeHost {
                 entry.path.as_str()
             )
         })?;
-        let hplugin_stabby::load_stable::LoadedComponents {
-            provider,
-            drivers,
-            functions,
-            hooks,
-            runners,
-            presenters,
-            credential_decl,
-            sources,
-            cache_backends,
-        } = hplugin_stabby::load_stable::load(
-            &library,
-            &hplugin_abi::convert::CreateConfig::new(
-                init.root.clone(),
-                init.home.to_path_buf(),
-                init.name.clone(),
-                source.options,
-            ),
-            init.runtime.clone(),
-            Arc::clone(&init.functions),
-        )
-        .with_context(|| format!("load plugin library {}", library.display()))?;
-        let mut parts = PluginParts {
-            provider: provider.map(|p| Box::new(p) as Box<dyn crate::engine::provider::Provider>),
-            functions,
-            hooks: hooks
-                .into_iter()
-                .map(|(_, h)| Arc::new(h) as Arc<dyn crate::engine::hook::Hook>)
-                .collect(),
-            runners,
-            // Registered exactly as a builtin's: the registry checks each
-            // declaration, and every render against it.
-            presenters,
-            credential_decl,
-            sources,
-            // Each behind the host wrapper; dispatched by scheme exactly
-            // as a builtin's.
-            cache_backends,
-            ..Default::default()
-        };
-        for (_local, drv) in drivers {
-            parts = parts.with_managed_driver(Box::new(drv));
-        }
-        Ok(parts)
+        Ok(load_library(init, &library, source.options)?.0)
+    }
+}
+
+/// `dlopen`s `library` and has it create its components, with `options` as
+/// the `.hephconfig` entry's; returns them and the ABI version it exports.
+fn load_library(
+    init: &PluginInit,
+    library: &Path,
+    options: crate::engine::config_yaml::Options,
+) -> anyhow::Result<(PluginParts, String)> {
+    let hplugin_stabby::load_stable::LoadedComponents {
+        provider,
+        drivers,
+        functions,
+        hooks,
+        runners,
+        presenters,
+        credential_decl,
+        sources,
+        cache_backends,
+        abi,
+    } = hplugin_stabby::load_stable::load(
+        library,
+        &hplugin_abi::convert::CreateConfig::new(
+            init.root.clone(),
+            init.home.to_path_buf(),
+            init.name.clone(),
+            options,
+        ),
+        init.runtime.clone(),
+        Arc::clone(&init.functions),
+    )
+    .with_context(|| format!("load plugin library {}", library.display()))?;
+    let mut parts = PluginParts {
+        provider: provider.map(|p| Box::new(p) as Box<dyn crate::engine::provider::Provider>),
+        functions,
+        hooks: hooks
+            .into_iter()
+            .map(|(_, h)| Arc::new(h) as Arc<dyn crate::engine::hook::Hook>)
+            .collect(),
+        runners,
+        // Registered exactly as a builtin's: the registry checks each
+        // declaration, and every render against it.
+        presenters,
+        credential_decl,
+        sources,
+        // Each behind the host wrapper; dispatched by scheme exactly as a
+        // builtin's.
+        cache_backends,
+        ..Default::default()
+    };
+    for (_local, drv) in drivers {
+        parts = parts.with_managed_driver(Box::new(drv));
+    }
+    Ok((parts, abi))
+}
+
+/// What a built plugin library reports, for release tooling: the plugin ABI
+/// version it exports (its manifest's `core.native` `requires`) and the
+/// component kinds it creates (its manifest's `entries`), in kind order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NativeProbe {
+    pub abi: String,
+    pub kinds: Vec<&'static str>,
+}
+
+impl crate::engine::Engine {
+    /// Loads `library` the way `core.native` does, with no options, and
+    /// reports its ABI version and component kinds. The library's `create`
+    /// runs; nothing is registered. `heph tool probe-native` (hidden) prints
+    /// this for `tools/pluginmanifest`.
+    pub fn probe_native_library(&self, library: &Path) -> anyhow::Result<NativeProbe> {
+        let name = library
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let init = self.plugin_init_payload(&name);
+        let (parts, abi) = load_library(&init, library, Default::default())?;
+        let kinds = super::returned_kinds(&parts)
+            .into_iter()
+            .map(ComponentKind::key)
+            .collect();
+        Ok(NativeProbe { abi, kinds })
     }
 }
 

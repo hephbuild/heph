@@ -8,6 +8,7 @@ mod config_schema;
 mod coreutils;
 pub mod gc;
 pub mod plugins;
+mod probe_native;
 mod resolve_plugins;
 pub(crate) mod scratch;
 mod telemetry;
@@ -163,6 +164,10 @@ pub enum ToolCommands {
     ///
     /// Example: `heph tool plugins --json`
     Plugins(plugins::Args),
+    /// Print a built plugin library's ABI version and component kinds as
+    /// JSON (release tooling: `tools/pluginmanifest`).
+    #[command(name = "probe-native", hide = true)]
+    ProbeNative(probe_native::Args),
     /// Inspect anonymous usage telemetry
     ///
     /// What heph reports, and how to turn it off, is in docs/TELEMETRY.md.
@@ -209,6 +214,7 @@ impl ToolCommands {
                 resolve_plugins::execute(args, sink, session, global)
             }
             ToolCommands::Plugins(args) => plugins::execute(args, sink, session, global),
+            ToolCommands::ProbeNative(args) => probe_native::execute(args),
             ToolCommands::Telemetry(args) => args.execute(),
         }
     }

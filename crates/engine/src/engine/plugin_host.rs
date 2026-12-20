@@ -255,7 +255,7 @@ pub fn manifest_source(manifest: &Manifest) -> String {
 }
 
 /// The kinds `parts` holds, in kind order.
-fn returned_kinds(parts: &PluginParts) -> BTreeSet<ComponentKind> {
+pub(crate) fn returned_kinds(parts: &PluginParts) -> BTreeSet<ComponentKind> {
     [
         (ComponentKind::Providers, parts.provider.is_some()),
         (ComponentKind::Drivers, !parts.drivers.is_empty()),
@@ -506,6 +506,7 @@ fn instantiate_hosts(
 }
 
 mod native;
+pub use native::NativeProbe;
 
 #[cfg(test)]
 pub(crate) mod tests;
