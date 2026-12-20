@@ -2281,7 +2281,9 @@ impl Engine {
                 .inspect(|hit| redact_plugin_logs(&res.key, &hit.material))
                 .is_some()
         };
-        if has_tools(source) && !stored() {
+        // A memory-only credential's command runs whatever is stored (C
+        // does not read the store for it).
+        if has_tools(source) && (res.memory_only || !stored()) {
             self.source_sandbox(crs, addr, source).await?;
         }
         Ok(())
@@ -2406,6 +2408,7 @@ impl Engine {
                 kept: got.kept.clone(),
                 def: cred_def,
                 deferred,
+                memory_only: got.memory_only,
             });
             memory_only |= got.memory_only;
             inner = inner.with_key(got.key);
@@ -3432,10 +3435,13 @@ impl Engine {
         // before the sweep, which would remove a lapsed entry unseen; the
         // entry's stat only when the cell has nothing, off the runtime's
         // workers.
-        let lapsed = cell.current_under(&res.key) || {
-            let (store, key) = (self.credential_store(), res.key.clone());
-            hcore::blocking::run(move || store.entry_stamp(&key).is_some()).await
-        };
+        // A memory-only credential's entry is not its material (below), so it
+        // does not make this fetch a refresh either.
+        let lapsed = cell.current_under(&res.key)
+            || (!res.memory_only && {
+                let (store, key) = (self.credential_store(), res.key.clone());
+                hcore::blocking::run(move || store.entry_stamp(&key).is_some()).await
+            });
         self.sweep_credential_store_once();
         // The entry's own acquisition time rides back with it. Substituting `now`
         // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
@@ -3760,7 +3766,11 @@ impl Engine {
             return Ok(a);
         }
         let kept = cell.kept_under(&n.key).or_else(|| n.kept.clone());
-        if let Some(hit) = self.credential_store().get(&n.key, self.wall_clock.now()) {
+        // Memory-only material is never served from the store, whatever an
+        // entry written before `persist = False` was declared holds.
+        if !n.memory_only
+            && let Some(hit) = self.credential_store().get(&n.key, self.wall_clock.now())
+        {
             let a = stored(hit, n.index, &n.key, kept);
             cell.publish(a.clone());
             return Ok(a);
@@ -7090,6 +7100,9 @@ struct NestedDecl {
     kept: Option<Arc<Resolution>>,
     def: Arc<CredentialDef>,
     deferred: BTreeMap<String, String>,
+    /// Its [`Acquired::memory_only`]: a refresh of it neither reads the
+    /// store nor writes it.
+    memory_only: bool,
 }
 
 /// Where a delegation's or a producer's material came from, for
@@ -7771,7 +7784,14 @@ impl Engine {
             .credential_lock_guard(key)
             .await
             .with_context(|| format!("lock credential {addr}"))?;
-        if let Some(hit) = self.credential_store().get(key, self.wall_clock.now()) {
+        // Memory-only material is not served from the store, as C does not
+        // serve it: an entry written before `persist = False` was declared
+        // (the option is not in the key) must not outlive that declaration.
+        // `finish_acquired` neither promotes nor writes it, and marks it
+        // memory-only, so what is derived from it is too.
+        if !res.memory_only
+            && let Some(hit) = self.credential_store().get(key, self.wall_clock.now())
+        {
             return Ok(from_store(hit, res));
         }
         let acquired_at = self.wall_clock.now();

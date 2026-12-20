@@ -423,6 +423,7 @@ impl Harness {
             kept,
             def: Arc::clone(&self.def),
             deferred: BTreeMap::new(),
+            memory_only: false,
         }
     }
 }
@@ -648,6 +649,65 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
     .expect("refreshed from the kept resolution");
     assert_eq!(got.key, "k2");
     assert_eq!(h.runs(), 1);
+}
+
+/// `refresh_nested` serves a usable store entry under the nested key, unless
+/// the nested credential is memory-only: an entry written before `persist =
+/// False` was declared is not its material, so it is refreshed from its kept
+/// resolution instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_memory_only_nested_refresh_reads_no_store_entry() {
+    let token = hcore::hasync::StdCancellationToken::new();
+    let in_an_hour = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs()
+        + 3600;
+    for memory_only in [false, true] {
+        let h = Harness::new(Then::Material, &[]);
+        h.open();
+        let persisted = h
+            .engine
+            .credential_store()
+            .put(
+                "k2",
+                &h.addr.format(),
+                "exec",
+                &[],
+                &Material {
+                    expires_at: Some(in_an_hour),
+                    ..fake_material()
+                },
+                SystemTime::now(),
+            )
+            .expect("seed the entry");
+        assert!(persisted);
+        let mut res = Arc::into_inner(h.resolution("k2", h.component())).expect("sole owner");
+        res.memory_only = memory_only;
+        let nested = NestedDecl {
+            memory_only,
+            ..h.nested("k2", Some(Arc::new(res)))
+        };
+        let got = tokio::time::timeout(
+            NO_WAIT,
+            h.engine.refresh_nested(
+                &nested,
+                &token,
+                RefreshScrub::LogsOnly,
+                PermitClass::Exempt,
+                WaitBound::None,
+            ),
+        )
+        .await
+        .expect("the refresh ends")
+        .expect("material");
+        assert_eq!(got.from_disk, !memory_only, "memory_only = {memory_only}");
+        assert_eq!(
+            h.runs(),
+            usize::from(memory_only),
+            "memory_only = {memory_only}"
+        );
+    }
 }
 
 /// Board r5 cq-2: a flight its last waiter killed before its task first ran

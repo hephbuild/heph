@@ -3295,6 +3295,75 @@ async fn persist_false_ignores_an_entry_written_before_it() -> anyhow::Result<()
     Ok(())
 }
 
+/// A producer credential `kc` (its source a `cache = False` target) whose
+/// `persist` is `persist`, and `child`, persisted by default, whose source
+/// names it. Each run of the producer mints `kc-<n>`, `n` counting its runs
+/// in `runs`.
+fn producer_persist_build(persist: &str, runs: &std::path::Path) -> String {
+    format!(
+        r#"target(name = "mint", driver = "bash", cache = False,
+       out = {{"credential": "cred.json"}},
+       run = ["echo x >> '{r}'; printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$(($(wc -l < '{r}')))\" > cred.json"])
+target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"], persist = {persist},
+       present = {{"env": {{"KC": "${{token}}"}}}})
+target(name = "child", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"child-%s\"}}' \"$KC\""],
+           fields = {{"token": "token"}}, credentials = ["//auth:kc"])],
+       ttl = "10m",
+       present = {{"env": {{"CHILD": "${{token}}"}}}})
+"#,
+        r = runs.display()
+    )
+}
+
+/// A producer credential's entry written before it declared `persist =
+/// False` is not served after, as a command source's is not: its producer
+/// runs again, and the material is kept in memory only.
+#[tokio::test]
+async fn persist_false_on_a_producer_ignores_an_entry_written_before_it() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let runs = ws.dir.path().join("runs");
+    ws.write_build_file("auth", &producer_persist_build("True", &runs));
+    assert_eq!(
+        field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
+        "kc-1"
+    );
+    assert_eq!(store_keys_of(&ws, "//auth:kc")?.len(), 1);
+
+    ws.write_build_file("auth", &producer_persist_build("False", &runs));
+    let next = ws.reopen()?;
+    let got = acquire_on(&next, "//auth:kc").await?;
+    assert!(!got.from_disk, "the old entry is not served");
+    assert!(got.memory_only);
+    assert_eq!(field_of(&got, "token"), "kc-2", "the producer runs again");
+    assert_eq!(acquisitions(&runs), 2);
+    Ok(())
+}
+
+/// A credential derived from a `persist = False` producer credential is not
+/// written, even when the store still holds an entry the producer wrote
+/// before it declared `persist = False`.
+#[tokio::test]
+async fn what_is_derived_from_a_persist_false_producer_stays_off_disk() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let runs = ws.dir.path().join("runs");
+    ws.write_build_file("auth", &producer_persist_build("True", &runs));
+    acquire_on(&ws.engine, "//auth:kc").await?;
+    assert_eq!(store_keys_of(&ws, "//auth:kc")?.len(), 1);
+
+    ws.write_build_file("auth", &producer_persist_build("False", &runs));
+    let next = ws.reopen()?;
+    let got = acquire_on(&next, "//auth:child").await?;
+    assert!(
+        store_keys_of(&ws, "//auth:child")?.is_empty(),
+        "//auth:child is on disk"
+    );
+    assert!(store_files_holding(&ws, "child-kc").is_empty());
+    assert!(got.memory_only, "derived from memory-only material");
+    assert_eq!(field_of(&got, "token"), "child-kc-2");
+    Ok(())
+}
+
 /// Forgetting a credential (`heph auth logout <addr>`, `login --force`)
 /// drops what was derived under it too, in both tiers: a kubeconfig a
 /// producer target minted with `gcp`'s token, and a credential whose source
