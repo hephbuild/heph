@@ -88,6 +88,10 @@ pub struct HostedSource {
     pub options: Options,
     /// The manifest as messages name it.
     pub manifest: String,
+    /// The plugin's in-process asset reads (`ctx.asset`): its start-up assets
+    /// from `tree`, a lazy one fetched once per engine. Holds the engine's
+    /// state weakly, so a plugin keeping it past the engine keeps nothing.
+    pub assets: Arc<dyn hplugin_stabby::host::HostAssets>,
 }
 
 /// One entry a host runs: the kind and the plugin path serving it.
@@ -425,28 +429,42 @@ impl Engine {
             .iter()
             .map(|p| self.plugin_init_payload(&p.manifest.name))
             .collect();
+        // Shared by the plugin's `ctx.asset` reader, which a plugin may call
+        // during its create, and the plugin's file targets.
+        let shared: Vec<Arc<crate::engine::plugin_files::LoadedPlugin>> = pending
+            .iter()
+            .map(|p| {
+                Arc::new(crate::engine::plugin_files::LoadedPlugin {
+                    manifest: p.manifest.clone(),
+                    base: p.base.clone(),
+                    platform: platform.clone(),
+                })
+            })
+            .collect();
+        let plugin_files = &self.plugin_files;
         let loaded = pending
             .par_iter()
             .zip(selected.into_par_iter())
             .zip(inits.into_par_iter())
-            .map(|((p, selected), init)| -> anyhow::Result<_> {
+            .zip(shared.par_iter())
+            .map(|(((p, selected), init), shared)| -> anyhow::Result<_> {
                 let tree = Arc::new(fetch.fetch(&p.manifest, &selected)?);
-                let parts = instantiate_hosts(&hosts, &init, &p.manifest, &tree, &p.options)?;
+                let assets = Arc::new(crate::engine::plugin_files::PluginAssetReader::new(
+                    p.manifest.name.clone(),
+                    Arc::clone(shared),
+                    &tree,
+                    plugin_files,
+                ));
+                let parts =
+                    instantiate_hosts(&hosts, &init, &p.manifest, &tree, &p.options, assets)?;
                 Ok((parts, tree))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
-        for (p, (parts, tree)) in pending.into_iter().zip(loaded) {
+        for ((p, (parts, tree)), shared) in pending.into_iter().zip(loaded).zip(shared) {
             self.insert_plugin(&p.manifest.name, manifest_source(&p.manifest), parts)?;
             self.plugin_trees.insert(p.manifest.name.clone(), tree);
-            self.plugin_files.insert(
-                p.manifest.name.clone(),
-                crate::engine::plugin_files::LoadedPlugin {
-                    manifest: p.manifest,
-                    base: p.base,
-                    platform: platform.clone(),
-                },
-            );
+            self.plugin_files.insert(p.manifest.name, shared);
         }
         // Once every plugin is in: a failed load turns nothing off. Said once,
         // and only when a configured write is lost.
@@ -473,6 +491,7 @@ fn instantiate_hosts(
     m: &Manifest,
     tree: &Arc<PluginAssets>,
     options: &Options,
+    assets: Arc<dyn hplugin_stabby::host::HostAssets>,
 ) -> anyhow::Result<PluginParts> {
     let mut merged = PluginParts::default();
     for group in m.hosts() {
@@ -496,6 +515,7 @@ fn instantiate_hosts(
                 .collect(),
             options: options.clone(),
             manifest: m.src.clone(),
+            assets: Arc::clone(&assets),
         };
         let parts = host.instantiate(init, source).with_context(|| {
             format!(
