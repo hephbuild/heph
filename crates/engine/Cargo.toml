@@ -32,6 +32,9 @@ hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 hplugin-query = { package = "plugin-query", path = "../plugin-query" }
 hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
 hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["convert"] }
+# The content-addressed store manifest plugins' assets are fetched into and
+# held from (`plugin_host::TreeHold`).
+hplugin-store = { package = "plugin-store", path = "../plugin-store" }
 htelemetry = { package = "telemetry", path = "../telemetry" }
 # `derive(Record)` on `file_view::FileView`, the one `inspect file` document.
 # Named `output`, unaliased: the derive emits `::output::…` paths.
