@@ -277,10 +277,11 @@ fn registry() -> Arc<FunctionRegistry> {
 /// `src`, is this directory (a `local` tree).
 const NODE_PLUGIN_DIR: &str = "plugins/node";
 
-/// The `node` plugin's files: `src/functions.star` exports `app`, which loads
-/// a private helper from `src/lib/util.star` through `//` (the plugin root).
-const NODE_ENTRY: &str = "load(\"//src/lib/util.star\", \"_label\")\n\ndef app(name: str, port: int = 8080):\n    \"\"\"Declare a node app.\"\"\"\n    target(name = _label(name), driver = \"exec\", cmd = \"node\")\n";
-const NODE_UTIL: &str = "def _label(name):\n    return name + \"-app\"\n";
+/// The `node` plugin's files: `src/functions.star` exports `app` (its `def`
+/// on line 2, 0-based), which loads a helper from `src/lib/util.star`
+/// through `//` (the plugin root) under a private alias.
+const NODE_ENTRY: &str = "load(\"//src/lib/util.star\", _label = \"label\")\n\ndef app(name: str, port: int = 8080):\n    \"\"\"Declare a node app.\"\"\"\n    target(name = _label(name), driver = \"exec\", cmd = \"node\")\n";
+const NODE_UTIL: &str = "def label(name):\n    return name + \"-app\"\n";
 
 /// The `node` plugin's `src` asset over a directory, as the engine's held
 /// tree reads a `local` one.
@@ -301,6 +302,10 @@ impl PluginFiles for DirFiles {
             std::io::ErrorKind::NotFound => FileError::Missing,
             _ => FileError::Other(e.into()),
         })
+    }
+
+    fn locate(&self, path: &str) -> Option<PathBuf> {
+        self.file(path)
     }
 }
 
@@ -3382,6 +3387,63 @@ fn heph_plugin_refused_in_build() {
     );
     let doc = lsp.open("a/BUILD", "x = heph.pl│\n");
     assert_eq!(labels(&lsp.completion(&doc)), Vec::<String>::new());
+}
+
+/// A Starlark plugin's function answers like a native one: completion and
+/// hover from the registry (its annotations and docstring). Its definition
+/// is the `def` in the plugin's entry, from the host's record of where each
+/// module's file is; a native function has none. Inside the plugin's own
+/// module, `//` is the plugin root: a load path completes, and jumps, to the
+/// plugin's modules, and a loaded name jumps to its `def` there.
+#[test]
+fn hosted_function_lsp() {
+    let mut lsp = Lsp::with_node_plugin();
+    let entry = lsp.uri(&format!("{NODE_PLUGIN_DIR}/functions.star"));
+    let util = lsp.uri(&format!("{NODE_PLUGIN_DIR}/lib/util.star"));
+
+    let doc = lsp.open("BUILD", "heph.node.│\n");
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["app"]);
+
+    let doc = lsp.open("a/BUILD", "heph.node.a│pp(name = \"web\")\n");
+    let hover = hover_text(&lsp.hover(&doc));
+    assert!(
+        hover.contains("def app(name: str, port: int = 8080)"),
+        "{hover}"
+    );
+    assert!(hover.contains("Declare a node app."), "{hover}");
+    assert_eq!(targets(&lsp.definition(&doc)), vec![(entry.clone(), 2)]);
+
+    let doc = lsp.open("b/BUILD", "heph.fs.jo│in(\"a\", \"b\")\n");
+    assert_eq!(lsp.definition(&doc), json!([]), "a native function");
+
+    // The plugin's entry, opened in the editor.
+    let module = |cursor: &str| NODE_ENTRY.replacen("util.star", cursor, 1);
+    let rel = format!("{NODE_PLUGIN_DIR}/functions.star");
+    let doc = lsp.open(&rel, &module("util.s│tar"));
+    assert_eq!(targets(&lsp.definition(&doc)), vec![(util.clone(), 0)]);
+    let doc = lsp.change(
+        &doc,
+        &NODE_ENTRY.replacen("_label(name)", "_la│bel(name)", 1),
+    );
+    assert_eq!(targets(&lsp.definition(&doc)), vec![(util.clone(), 0)]);
+    let doc = lsp.change(
+        &doc,
+        &NODE_ENTRY.replacen("\"//src/lib/util.star\"", "\"//│\"", 1),
+    );
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["//src/lib/util.star"]);
+    let doc = lsp.change(&doc, &NODE_ENTRY.replacen("_label = \"label\"", "\"│\"", 1));
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["label"]);
+    // A load being typed reaches a module the parse never did, in the same
+    // asset.
+    lsp.write(
+        &format!("{NODE_PLUGIN_DIR}/lib/new.star"),
+        "def n():\n    pass\n",
+    );
+    let doc = lsp.change(&doc, &module("ne│w.star"));
+    assert_eq!(
+        targets(&lsp.definition(&doc)),
+        vec![(lsp.uri(&format!("{NODE_PLUGIN_DIR}/lib/new.star")), 0)]
+    );
 }
 
 #[test]

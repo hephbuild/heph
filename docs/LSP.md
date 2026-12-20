@@ -63,7 +63,7 @@ evaluated again and its diagnostics are republished, with no edit needed.
 | `state_key` | a keyword-name position inside `provider_state(` | `provider` + the selected provider's schema, minus keys present | the field's type and doc | — |
 | `arg_key` | a keyword-name position inside a call to any other plain-named function (`my_rule(`, `glob(`; not `x.f(`, not a `def`'s parameters) | the callee's unwritten parameters, each inserting `name = `, ranked first; then stock (see below) | stock | stock |
 | `plugin_namespace` | after `heph.` | plugins, `core` and `types` | — | — |
-| `plugin_member` | after `heph.<plugin>.`, or on the function name | the plugin's functions; under `heph.types.`, every type alias, then the driver namespaces; under `heph.types.<driver…>.`, `Kwargs` where the path names a driver, then the namespaces under it | the function's signature and doc; for an alias, its expansion; for `Kwargs`, its keys and their types, each key the driver requires marked `(required by the driver)` | — |
+| `plugin_member` | after `heph.<plugin>.`, or on the function name | the plugin's functions; under `heph.types.`, every type alias, then the driver namespaces; under `heph.types.<driver…>.`, `Kwargs` where the path names a driver, then the namespaces under it | the function's signature and doc; for an alias, its expansion; for `Kwargs`, its keys and their types, each key the driver requires marked `(required by the driver)` | a Starlark plugin's function: its `def` in the plugin's entry (see below); otherwise — |
 | `address` | a string starting `//` or `:`, inside a call or not | packages, then targets, both forms | — | the call that declared the target (see below), or the package's BUILD file |
 | `load_path` | the first argument of `load(` | package paths | — | the loaded file |
 | `load_symbol` | a later string argument of `load(` | the loaded file's exported `def`s | — | the `def` line, from the loaded file's AST |
@@ -80,6 +80,35 @@ the helper computes, and the `target(` call for a direct one. Evaluation
 only enriches the answer. In a package that does not evaluate, the
 definition falls back to the line of the target's `name = "…"`, read from the
 tokens, and then to the BUILD file.
+
+### Starlark plugins
+
+A Starlark plugin's functions (the `buildfile.starlark` host,
+`crates/plugin-buildfile/src/pluginbuildfile/scripted.rs`) are
+in the function registry like any other: `heph.<plugin>.` completes them and
+hovers their signature and docstring, from the annotations the host parsed.
+Their definition comes from the host, not from a scan: at instantiate it
+records each module's file on disk (`PluginFiles::locate`, kept beside the
+parsed module and never in a message, a module name or a hash), and
+`ScriptedPlugin::definition` answers with the entry's file and the `def`'s
+line. A native function has no definition.
+
+A document that is one of those modules (`scripted::module_at`: its path is
+a recorded module file) is a plugin module, whatever its directory. The
+sites are the same; the file's origin changes what a load means there:
+
+- `load_path` resolves inside the plugin, `//` its root and `./`/`../`
+  relative to the module, as the host resolves it at parse
+  (`ScriptedPlugin::load_file`). Completion offers the plugin's other
+  modules; a module the parse never reached (a load being typed) is looked
+  for in the same asset's directory.
+- `load_symbol` and a loaded name's definition read the file that resolves
+  to, and so does the vendored analysis (`LspContext::resolve_load`).
+- The document is parsed but not evaluated: its top level declares nothing,
+  and evaluated as a workspace file its loads would resolve against the
+  workspace.
+- It is served outside the workspace root too (a stored asset reached
+  through a go-to-definition), not answered `outside_root`.
 
 ## The merge policy
 

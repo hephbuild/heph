@@ -10,7 +10,9 @@
 use anyhow::Context;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
-use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+use hplugin::function::{
+    FnArgs, FnCallContext, FnOutcome, FunctionRegistry, PluginFn, PluginFnDef, RegisteredFn,
+};
 use starlark::codemap::Span;
 use starlark::syntax::AstModule;
 use starlark::syntax::ast::{
@@ -45,6 +47,13 @@ pub enum FileError {
 /// normalized). Implemented over the engine's held tree.
 pub trait PluginFiles {
     fn read(&self, path: &str) -> Result<String, FileError>;
+
+    /// Where the file `path` is on disk, for an editor to open (the LSP's
+    /// go-to-definition) and nothing else: a path on disk is never in a
+    /// message, a module name or a hash (I7). `None` when it has none.
+    fn locate(&self, _path: &str) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Accepts `requires` for `plugin` when it is an API level this host
@@ -89,6 +98,9 @@ pub(crate) struct PluginModule {
     /// Each `load()` of the module: the string as written and the plugin path
     /// it resolved to.
     pub(crate) loads: Vec<(String, String)>,
+    /// The module's file on disk ([`PluginFiles::locate`]), for the editor
+    /// only.
+    pub(crate) file: Option<std::path::PathBuf>,
 }
 
 /// One exported function: a public top-level def of the entry file.
@@ -193,6 +205,50 @@ impl ScriptedPlugin {
         self.modules.get(path).map(|m| m.loads.as_slice())
     }
 
+    /// Module `path`'s file on disk, for the editor alone
+    /// ([`PluginFiles::locate`]).
+    pub fn module_file(&self, path: &str) -> Option<&std::path::Path> {
+        self.modules.get(path)?.file.as_deref()
+    }
+
+    /// The plugin path of the module whose file on disk is `file`.
+    pub fn module_at(&self, file: &std::path::Path) -> Option<&str> {
+        self.modules
+            .iter()
+            .find(|(_, m)| m.file.as_deref() == Some(file))
+            .map(|(path, _)| path.as_str())
+    }
+
+    /// The file on disk `load(spec)` in module `current` reaches, for the
+    /// editor alone: `//` is the plugin root, `./` and `../` are relative to
+    /// `current`, exactly as at parse ([`resolve_plugin_load`]). A module
+    /// the parse reached answers from its record; one it did not (a load
+    /// being typed) is looked for in the same asset's directory as
+    /// `current`, and must exist.
+    pub fn load_file(&self, current: &str, spec: &str) -> Option<std::path::PathBuf> {
+        let target = resolve_plugin_load(current, spec).ok()?;
+        if let Some(file) = self.module_file(&target) {
+            return Some(file.to_path_buf());
+        }
+        let (asset, rel) = current.split_once('/')?;
+        let (target_asset, target_rel) = target.split_once('/')?;
+        if asset != target_asset {
+            return None;
+        }
+        let mut root = self.module_file(current)?;
+        for _ in rel.split('/') {
+            root = root.parent()?;
+        }
+        Some(root.join(target_rel)).filter(|f| f.is_file())
+    }
+
+    /// Where export `name` is defined: the entry's file on disk and the
+    /// 1-based line of its `def`, for the editor alone.
+    pub fn definition(&self, name: &str) -> Option<(&std::path::Path, usize)> {
+        let line = self.exports.iter().find(|e| e.name == name)?.line;
+        Some((self.module_file(&self.entry)?, line))
+    }
+
     /// One [`PluginFnDef`] per export, each calling back into this plugin.
     pub fn function_defs(self: &Arc<Self>) -> Vec<PluginFnDef> {
         self.exports
@@ -232,6 +288,34 @@ impl PluginFn for ScriptedFn {
     fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
         Some(self)
     }
+}
+
+/// The Starlark plugin a registered function belongs to, when it is one.
+pub(crate) fn plugin_of(rf: &RegisteredFn) -> Option<&Arc<ScriptedPlugin>> {
+    rf.func
+        .as_any()
+        .and_then(|a| a.downcast_ref::<ScriptedFn>())
+        .map(|f| &f.plugin)
+}
+
+/// Every Starlark plugin in `registry`, each once, in plugin-name order.
+pub fn plugins(registry: &FunctionRegistry) -> impl Iterator<Item = &Arc<ScriptedPlugin>> {
+    registry
+        .plugins()
+        .filter_map(|(_, fns)| fns.values().find_map(plugin_of))
+}
+
+/// The Starlark plugin module whose file on disk is `file`, with its plugin
+/// path: how the editor tells a plugin module from a workspace file. Module
+/// files are recorded canonical; `file` is canonicalized only when it does
+/// not match as given.
+pub fn module_at<'r>(
+    registry: &'r FunctionRegistry,
+    file: &std::path::Path,
+) -> Option<(&'r Arc<ScriptedPlugin>, &'r str)> {
+    plugins(registry).next()?;
+    let find = |f: &std::path::Path| plugins(registry).find_map(|p| Some((p, p.module_at(f)?)));
+    find(file).or_else(|| find(&std::fs::canonicalize(file).ok()?))
 }
 
 /// The name a module of plugin `plugin` is parsed under, which every span,
@@ -309,8 +393,13 @@ impl Parser<'_> {
             loads.push((spec.to_owned(), target));
         }
         self.stack.pop();
+        // Canonical, so the editor's path for the document compares equal.
+        let file = self
+            .files
+            .locate(path)
+            .map(|f| std::fs::canonicalize(&f).unwrap_or(f));
         self.modules
-            .insert(path.to_owned(), PluginModule { ast, loads });
+            .insert(path.to_owned(), PluginModule { ast, loads, file });
         Ok(())
     }
 

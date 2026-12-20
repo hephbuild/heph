@@ -805,7 +805,14 @@ impl Server<'_> {
         };
         let outside_root = match self.documents.get(&key) {
             Some(prev) => prev.outside_root,
-            None => matches!(&key, LspUri::File(p) if !self.root.contains(p)),
+            // A Starlark plugin's module (a stored asset, reached through a
+            // go-to-definition) is served wherever its file is.
+            None => matches!(&key, LspUri::File(p) if !self.root.contains(p)
+                && crate::pluginbuildfile::scripted::module_at(
+                    &self.shared.engine.function_registry(),
+                    p,
+                )
+                .is_none()),
         };
         if let LspUri::File(path) = &key
             && !self.is_starlark(path)

@@ -64,8 +64,9 @@ struct TreeFiles<'a> {
     tree: &'a PluginAssets,
 }
 
-impl PluginFiles for TreeFiles<'_> {
-    fn read(&self, path: &str) -> Result<String, FileError> {
+impl TreeFiles<'_> {
+    /// The file on disk plugin path `path` names, under the tree rules.
+    fn file(&self, path: &str) -> Result<PathBuf, FileError> {
         let parsed = PluginPath::parse(path).map_err(|e| FileError::Other(anyhow::anyhow!(e)))?;
         let hold = self
             .tree
@@ -73,12 +74,21 @@ impl PluginFiles for TreeFiles<'_> {
             .ok_or_else(|| FileError::NotStartup {
                 asset: parsed.asset().to_owned(),
             })?;
-        let file = match hold {
-            TreeHold::Stored(_) => hold.path_of(parsed.relpath()).ok_or(FileError::Missing)?,
-            TreeHold::Local(root) => local_file(root, parsed.relpath())?,
-        };
-        std::fs::read_to_string(&file)
+        match hold {
+            TreeHold::Stored(_) => hold.path_of(parsed.relpath()).ok_or(FileError::Missing),
+            TreeHold::Local(root) => local_file(root, parsed.relpath()),
+        }
+    }
+}
+
+impl PluginFiles for TreeFiles<'_> {
+    fn read(&self, path: &str) -> Result<String, FileError> {
+        std::fs::read_to_string(self.file(path)?)
             .map_err(|e| FileError::Other(anyhow::anyhow!("reading {path}: {e}")))
+    }
+
+    fn locate(&self, path: &str) -> Option<PathBuf> {
+        self.file(path).ok()
     }
 }
 
@@ -169,6 +179,17 @@ mod tests {
             let err = read(&tree, "src/link.star").unwrap_err();
             assert!(err.contains("is a symlink"), "{err}");
         }
+
+        // The editor alone learns where a module's file is.
+        let parsed = ScriptedPlugin::parse(
+            "node",
+            "0.1.0",
+            "src/functions.star",
+            &TreeFiles { tree: &tree },
+        )
+        .unwrap();
+        let file = dir.path().join("functions.star").canonicalize().unwrap();
+        assert_eq!(parsed.definition("app"), Some((file.as_path(), 1)));
 
         let entry = "load(\"//docs/x.star\", \"_x\")\ndef app():\n    pass\n";
         std::fs::write(dir.path().join("functions.star"), entry).unwrap();
