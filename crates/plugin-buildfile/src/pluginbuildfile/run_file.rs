@@ -468,18 +468,10 @@ impl<'v> starlark::values::StarlarkValue<'v> for PluginFileFn {
                 path.get_type()
             )));
         };
-        Ok(eval.heap().alloc(plugin_file_addr(&self.plugin, path)))
+        Ok(eval
+            .heap()
+            .alloc(htaddr::plugin_file_addr(&self.plugin, path).format()))
     }
-}
-
-/// `//@heph/plugin/<plugin>:file@path="<path>"`.
-pub(crate) fn plugin_file_addr(plugin: &str, path: &str) -> String {
-    htaddr::Addr::new(
-        PkgBuf::from(format!("@heph/plugin/{plugin}")),
-        "file".to_owned(),
-        std::collections::BTreeMap::from([("path".to_owned(), path.to_owned())]),
-    )
-    .format()
 }
 
 /// The globals every BUILD file sees: the static `starlark_module` builtins

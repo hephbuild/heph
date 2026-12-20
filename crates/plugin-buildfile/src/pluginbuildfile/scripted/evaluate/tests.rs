@@ -555,10 +555,7 @@ fn heph_plugin_file_address() {
     );
     assert_eq!(
         get("S"),
-        Some(crate::pluginbuildfile::run_file::plugin_file_addr(
-            "node",
-            "src/scripts/build.sh"
-        ))
+        Some(hmodel::htaddr::plugin_file_addr("node", "src/scripts/build.sh").format())
     );
     assert_eq!(
         get("Q").as_deref(),
