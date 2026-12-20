@@ -1268,7 +1268,7 @@ pub(crate) mod tests {
     fn samples(t: &ParamType) -> Vec<String> {
         match t {
             ParamType::String => vec!["\"//a:b\"".into()],
-            ParamType::Null => vec!["None".into()],
+            ParamType::Null | ParamType::Any => vec!["None".into()],
             ParamType::Bool => vec!["True".into()],
             ParamType::Int | ParamType::Uint => vec!["1".into()],
             ParamType::Float => vec!["1.5".into()],

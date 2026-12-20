@@ -374,6 +374,7 @@ pub(crate) fn param_type_to_ty(t: &ParamType) -> starlark::typing::Ty {
         ParamType::Int | ParamType::Uint => Ty::int(),
         ParamType::Float => Ty::float(),
         ParamType::Null => Ty::none(),
+        ParamType::Any => Ty::any(),
         ParamType::List(inner) => Ty::list(param_type_to_ty(inner)),
         ParamType::Map(value) => Ty::dict(Ty::string(), param_type_to_ty(value)),
         ParamType::Union(types) => Ty::unions(types.iter().map(param_type_to_ty).collect()),
