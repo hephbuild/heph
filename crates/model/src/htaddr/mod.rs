@@ -1,6 +1,11 @@
 mod addr;
 pub use addr::{Addr, AddrInner};
 
+mod plugin_file;
+pub use plugin_file::{
+    PLUGIN_FILE_ARG, PLUGIN_FILE_TARGET, PLUGIN_PKG_PREFIX, plugin_file_addr, plugin_of_package,
+};
+
 mod param;
 pub use param::{
     InvalidParamName, InvalidParamValue, MAX_PARAM_NAME_LEN, MAX_PARAM_VALUE_LEN, MAX_PARAMS,
