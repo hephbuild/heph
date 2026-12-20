@@ -2753,6 +2753,7 @@ dependencies = [
  "plugin-nix",
  "plugin-query",
  "plugin-stabby",
+ "plugin-store",
  "pprof",
  "proc",
  "proc-macro2",
