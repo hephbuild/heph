@@ -114,6 +114,15 @@ impl PluginEvalFailed {
         &self.plugin
     }
 
+    /// The failing statement, `@<plugin>/<path>:<line>`, when the error has
+    /// a span.
+    pub fn at(&self) -> Option<&str> {
+        match &self.failure {
+            EvalFailure::Cancelled => None,
+            EvalFailure::Failed { at, .. } => at.as_deref(),
+        }
+    }
+
     /// The module the evaluation failed in (`@<plugin>/<path>`); `None` for
     /// a cancelled evaluation, which is no failure of the plugin's.
     pub fn module(&self) -> Option<&str> {
