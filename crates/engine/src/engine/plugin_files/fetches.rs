@@ -33,7 +33,8 @@ type FetchResult = Result<Arc<HeldAsset>, SharedError>;
 #[derive(Default)]
 pub(crate) struct AssetFetches {
     slots: Mutex<HashMap<StoreKey, Slot>>,
-    /// How many fetches were started (each a `store.ensure`), for `Debug`.
+    /// How many fetches were started (each a `store.ensure`), for `Debug`
+    /// and the counter tests.
     started: AtomicUsize,
 }
 
@@ -84,6 +85,12 @@ impl Drop for Waiter {
 }
 
 impl AssetFetches {
+    /// How many fetches were started.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
     /// Holds `variant`'s store entry, fetching it from `source` unless this
     /// engine already holds it or another caller is fetching it. Drop the
     /// future to stop waiting.

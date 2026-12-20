@@ -3841,7 +3841,25 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        self.result_addr_impl(rs, addr, outputs, opts)
+        if rs.parent().is_some() {
+            return self.result_addr_impl(rs, addr, outputs, opts);
+        }
+        // A requested target's own outputs are what the caller reads or
+        // materializes, so they must be readable when it gets them: a plugin
+        // asset requested itself, or through a transparent group, is fetched
+        // here. A dependency's are fetched by its consumer's `execute`, on a
+        // miss only, so a consumer's cache hit fetches nothing.
+        Box::pin(async move {
+            let res = Arc::clone(&self)
+                .result_addr_impl(Arc::clone(&rs), addr, outputs, opts)
+                .await?;
+            use crate::engine::execute::{await_pending, pending_of};
+            let pending = pending_of(res.artifacts.iter().chain(&res.support_artifacts));
+            await_pending(&rs, pending, || format!("reading the outputs of {addr}"))
+                .await
+                .map_err(|e| surface_top(true, &rs, classify_failure(&rs, addr, e)))?;
+            Ok(res)
+        })
     }
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the

@@ -153,6 +153,8 @@ pub use log_api::{
     FollowStep, LogFollower, LogInfo, LogNotStreamed, LogOptions, LogSource, LogUnavailable,
     NoOutputYet, OpenLog,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use plugin_files::PluginFileCounters;
 pub mod output_listing;
 pub use output_listing::{FailureOutputs, ListedFile, ListedGroup, ListedKind, OutputListing};
 pub(crate) mod run_log;

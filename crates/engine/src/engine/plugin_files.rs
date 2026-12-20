@@ -219,6 +219,21 @@ pub(crate) struct PluginFiles {
     /// This engine's lazy fetches, holding each fetched asset until the
     /// engine ends (I5).
     fetches: Arc<AssetFetches>,
+    /// How many artifacts (and so hashouts) were built, for the counter
+    /// tests.
+    #[cfg(any(test, feature = "test-support"))]
+    built: std::sync::atomic::AtomicUsize,
+}
+
+/// What an engine did for plugin files so far; see
+/// [`crate::engine::Engine::plugin_file_counters`].
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginFileCounters {
+    /// Plugin file artifacts built, each computing one hashout.
+    pub artifacts: usize,
+    /// Lazy asset fetches started, each reaching the plugin store.
+    pub fetches: usize,
 }
 
 impl PluginFiles {
@@ -238,6 +253,14 @@ impl PluginFiles {
         self.plugins.read().ok()?.get(name).cloned()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn counters(&self) -> PluginFileCounters {
+        PluginFileCounters {
+            artifacts: self.built.load(std::sync::atomic::Ordering::SeqCst),
+            fetches: self.fetches.started(),
+        }
+    }
+
     /// The artifact of `plugin`'s file `path`, from the plugin's manifest
     /// alone: nothing is downloaded or read from the store here, so a
     /// consumer's key needs no download. A `url` asset's bytes are fetched
@@ -247,6 +270,8 @@ impl PluginFiles {
             .get(plugin)
             .with_context(|| format!("no plugin named {plugin:?} is loaded from a manifest"))?;
         let parsed = resolve_in(&loaded, plugin, path)?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let selected = loaded
             .manifest
             .select_asset(parsed.asset(), &loaded.platform, &loaded.base)

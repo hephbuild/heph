@@ -15,6 +15,41 @@ use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{Boundary, StageContext, with_stage};
 use std::sync::Arc;
 
+/// Awaits every artifact whose bytes are not readable yet
+/// ([`hcore::hartifactcontent::Content::pending`]: a plugin asset nothing
+/// fetched yet), one after another, until each is readable. Stops at once,
+/// with a bare [`hplugin::error::CancelledError`], when `rs` is cancelled;
+/// the dropped wait lets a fetch no one else waits on abort. A failed fetch
+/// carries `what` as its context. Cheap when nothing is pending: one call per
+/// artifact.
+///
+/// Takes the futures, collected by [`pending_of`] before the first await, so
+/// no borrow of the artifacts is held across it.
+pub(crate) async fn await_pending(
+    rs: &RequestState,
+    pending: Vec<futures::future::BoxFuture<'static, anyhow::Result<()>>>,
+    what: impl Fn() -> String,
+) -> anyhow::Result<()> {
+    use hcore::hasync::Cancellable as _;
+    for pending in pending {
+        tokio::select! {
+            biased;
+            () = rs.ctoken().cancelled() => {
+                return Err(anyhow::Error::new(hplugin::error::CancelledError));
+            }
+            done = pending => done.with_context(&what)?,
+        }
+    }
+    Ok(())
+}
+
+/// The waits [`await_pending`] takes: one per artifact not yet readable.
+pub(crate) fn pending_of<'a>(
+    contents: impl IntoIterator<Item = &'a Arc<dyn hcore::hartifactcontent::Content>>,
+) -> Vec<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
+    contents.into_iter().filter_map(|c| c.pending()).collect()
+}
+
 /// How [`Engine::execute`] runs a target, beyond the target itself.
 #[derive(Clone, Default)]
 pub(crate) struct ExecuteFlags {
@@ -117,18 +152,8 @@ impl Engine {
         // so a failed fetch fails this target with nothing cached, and a
         // cancelled request stops waiting at once.
         hcore::hmemoizer::set_phase("execute:pending_inputs");
-        for input in &deps_result {
-            if let Some(pending) = input.artifact.content.pending() {
-                use hcore::hasync::Cancellable as _;
-                tokio::select! {
-                    biased;
-                    () = rs.ctoken().cancelled() => {
-                        return Err(anyhow::Error::new(hplugin::error::CancelledError));
-                    }
-                    done = pending => done.with_context(|| format!("staging the inputs of {addr}"))?,
-                }
-            }
-        }
+        let pending = pending_of(deps_result.iter().map(|i| &i.artifact.content));
+        await_pending(&rs, pending, || format!("staging the inputs of {addr}")).await?;
 
         // Which scratch slots the run declares. They are taken in
         // `admit_with_credentials`, after the credentials and before the
