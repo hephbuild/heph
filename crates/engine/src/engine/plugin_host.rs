@@ -53,6 +53,21 @@ pub trait PluginHost: Send + Sync {
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts>;
 }
 
+/// A `requires` a host cannot read at all (a wrong JSON type, a malformed
+/// value), as opposed to one it reads and does not satisfy. The engine words
+/// it as a manifest error, `plugin "x" (manifest <src>): <message>`, with no
+/// version: the plugin's version is not what is wrong.
+#[derive(Debug)]
+pub struct RequiresShapeError(pub String);
+
+impl std::fmt::Display for RequiresShapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RequiresShapeError {}
+
 /// A host a plugin registers: reachable as `<plugin>.<local>`.
 pub struct HostDef {
     pub local: String,
@@ -155,6 +170,17 @@ pub(crate) struct HostRegistry {
 }
 
 impl HostRegistry {
+    /// The registry a new engine starts with: only the engine's own
+    /// `core.native`, which no plugin can register (`core` is reserved).
+    pub(crate) fn with_core() -> Self {
+        Self {
+            hosts: vec![(
+                CORE_NATIVE.to_owned(),
+                Arc::new(native::NativeHost) as Arc<dyn PluginHost>,
+            )],
+        }
+    }
+
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn PluginHost>> {
         self.hosts.iter().find(|(n, _)| n == name).map(|(_, h)| h)
     }
@@ -288,6 +314,9 @@ impl Engine {
                 continue;
             };
             if let Err(err) = host.check_requires(&m.name, &group.host.requires) {
+                if let Some(shape) = err.downcast_ref::<RequiresShapeError>() {
+                    anyhow::bail!("plugin {:?} (manifest {}): {shape}", m.name, m.src);
+                }
                 anyhow::bail!(
                     "plugin {:?} {} (manifest {}) {err:#}",
                     m.name,
@@ -430,6 +459,8 @@ fn instantiate_hosts(
     }
     Ok(merged)
 }
+
+mod native;
 
 #[cfg(test)]
 mod tests;
