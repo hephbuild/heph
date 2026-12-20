@@ -912,8 +912,26 @@ pub(crate) struct DeclSite {
 impl DeclSite {
     /// The declaring call: the innermost frame's, whose arguments are
     /// `args` (the `target()` builtin's own call, or a plugin function's).
+    ///
+    /// A call inside a Starlark plugin's def is not where a fix goes: the
+    /// site is the nearest frame outside the plugin's modules, the user's
+    /// call of `heph.<plugin>.<fn>` (D13), whose arguments are not
+    /// `target()`'s.
     fn capture(eval: &Evaluator, extra: &PackageEval, args: CallArgs) -> Self {
-        let span = eval.call_stack_top_location();
+        use crate::pluginbuildfile::scripted::is_module_name;
+        let mut span = eval.call_stack_top_location();
+        let mut args = args;
+        if span.as_ref().is_some_and(|s| is_module_name(s.filename())) {
+            // Past the plugin's frames, and the frame its def was called
+            // into from Rust (no location), to the user's call.
+            if let Some(user) = (1..eval.call_stack_count())
+                .filter_map(|n| eval.call_stack_nth_location(n))
+                .find(|s| !is_module_name(s.filename()))
+            {
+                span = Some(user);
+                args = CallArgs::Other;
+            }
+        }
         let source = span
             .as_ref()
             .and_then(|span| spec_source(extra, span, args));
@@ -925,7 +943,7 @@ impl DeclSite {
     }
 
     /// `p/BUILD:12 (cell go="1.23", race=True)`.
-    fn render(&self, root: &Path) -> String {
+    pub(crate) fn render(&self, root: &Path) -> String {
         let mut out = render_span(root, self.span.as_ref());
         if let Some(cell) = &self.cell {
             out.push_str(" (cell ");
@@ -3217,7 +3235,27 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
         }
     };
 
-    let at = se.span().map(|span| {
+    // An error inside a Starlark plugin's code is located at the user's call
+    // that led into it, where a fix goes (D13); the plugin's own site, named
+    // `@<plugin>/<path>` (I7), leads the message, and the traceback keeps
+    // every frame.
+    let is_plugin = |s: &starlark::codemap::FileSpan| {
+        crate::pluginbuildfile::scripted::is_module_name(s.filename())
+    };
+    let (span, plugin_site) = match se.span() {
+        Some(own) if is_plugin(own) => (
+            se.call_stack()
+                .frames
+                .iter()
+                .rev()
+                .filter_map(|f| f.location.as_ref())
+                .find(|l| !is_plugin(l))
+                .cloned(),
+            Some(format!("{}:{}", own.filename(), own.resolve_span().begin)),
+        ),
+        own => (own.cloned(), None),
+    };
+    let at = span.as_ref().map(|span| {
         let resolved = span.resolve_span();
         let line = |l: usize| u32::try_from(l + 1).unwrap_or(u32::MAX);
         let span_file = rel_display(root, Path::new(span.filename()));
@@ -3240,6 +3278,9 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
         }
         kind => format!("{kind:#}"),
     };
+    if let Some(site) = plugin_site {
+        message = format!("{site}: {message}");
+    }
     // Starlark's traceback, as it writes it, with each file workspace-relative:
     // the calls (a macro's, a matrix cell's) that led to the error.
     let frames = &se.call_stack().frames;
