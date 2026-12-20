@@ -22,7 +22,14 @@ fn files() -> PluginFiles {
     )
     .expect("manifest");
     let files = PluginFiles::default();
-    files.insert("p".to_owned(), LoadedPlugin { manifest });
+    files.insert(
+        "p".to_owned(),
+        LoadedPlugin {
+            manifest,
+            base: crate::engine::plugin_manifest::ManifestBase::Url("https://h/p.json".to_owned()),
+            platform: crate::engine::plugin_manifest::Platform::new("linux", "amd64"),
+        },
+    );
     files
 }
 
