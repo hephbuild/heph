@@ -170,6 +170,7 @@ inspect failure	fixes_not_written.cause	string	free	default
 inspect failure	fixes_not_written.detail	[string]?	free	default
 inspect failure	hashin	string?	free	default
 inspect failure	hints	[object]	free	default
+inspect failure	hints[].kind	"add_cache_plugin"	free	default
 inspect failure	hints[].kind	"credential_source"	free	default
 inspect failure	hints[].kind	"declare_tool"	free	default
 inspect failure	hints[].kind	"did_you_mean"	free	default
@@ -408,6 +409,7 @@ run	family_unbound.missing	[string]	free	default
 run	file	string?	free	default
 run	hashin	string?	built	opt-in
 run	hints	[object]	free	default
+run	hints[].kind	"add_cache_plugin"	free	default
 run	hints[].kind	"credential_source"	free	default
 run	hints[].kind	"declare_tool"	free	default
 run	hints[].kind	"did_you_mean"	free	default
@@ -801,6 +803,7 @@ validate	problems[].addr	string?	free	default
 validate	problems[].boundary	string?	free	default
 validate	problems[].causes	[string]	free	default
 validate	problems[].check	"codegen_overlap"	free	default
+validate	problems[].check	"config"	free	default
 validate	problems[].check	"gitignore"	free	default
 validate	problems[].check	"link"	free	default
 validate	problems[].check	"listed_facts"	free	default
@@ -809,6 +812,7 @@ validate	problems[].check	string	free	default
 validate	problems[].error	string	free	default
 validate	problems[].file	string?	free	default
 validate	problems[].hints	[object]	free	default
+validate	problems[].hints[].kind	"add_cache_plugin"	free	default
 validate	problems[].hints[].kind	"credential_source"	free	default
 validate	problems[].hints[].kind	"declare_tool"	free	default
 validate	problems[].hints[].kind	"did_you_mean"	free	default

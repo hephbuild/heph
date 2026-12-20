@@ -646,6 +646,7 @@ mod tests {
                 ("", "\"see_log\""),
                 ("", "\"credential_source\""),
                 ("", "\"fresh_invocation_id\""),
+                ("", "\"add_cache_plugin\""),
                 ("", "\"other\""),
             ]),
             _ => return None,

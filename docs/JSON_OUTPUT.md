@@ -268,7 +268,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `failure` | yes | `{log, out, not_kept, fixes, fixes_not_written}`, as `heph inspect failure`; null unless it failed running |
 | `stage` | yes | on a failed culprit (a target or a file record): the stage of the build that raised it, `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; null elsewhere |
 | `location` | yes | on a failed culprit: `{file, line, col, stale}`, where in a source file it was raised, `file` workspace-relative, `line` and `col` 1-based, `col` counted in chars; `line` and `col` are both null when it names the file alone (a file that failed as a whole). A `parse` or `link` failure points at the target's declaration: the option that caused it, else the call. `file` can be a `.bzl`/`.star` file, for a target a macro declared. `stale` is true when the file changed since it was evaluated: `line:col` is where the declaration was then, and the text there now may be something else (the message ends `(file changed since evaluation)`). A record written before `stale` existed reads it as false. Null when it names no place, and elsewhere (`docs/FAILURE_OUTPUTS.md`) |
-| `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log`, `credential_source` (one per skipped source of `credential_walk`, in chain order, the same text as that source's `hint`), `fresh_invocation_id` (an entrypoint's `--invocation` ID is held by a live invocation: pick a fresh one, or stop the holder) or `other`, and `text` is not contract. Empty elsewhere |
+| `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log`, `credential_source` (one per skipped source of `credential_walk`, in chain order, the same text as that source's `hint`), `fresh_invocation_id` (an entrypoint's `--invocation` ID is held by a live invocation: pick a fresh one, or stop the holder), `add_cache_plugin` (a remote cache's scheme is one no configured plugin provides: add that plugin to `plugins:` in `.hephconfig`, or remove the cache from `caches:`; only `heph validate --json` reports it, see below; added within contract 2) or `other`, and `text` is not contract. Empty elsewhere |
 | `causes` | yes | on a failed culprit: what its `error` rests on, each on one line, in order: an aggregate's members, or the frames under the failure's own diagnostic (a plugin's host-callback failure: what the host said), outermost first, never what failed after the process's exit (a `failure_out` not kept, fixes not written: see `docs/FAILURE_OUTPUTS.md`). Empty elsewhere. A cause's wording is not contract |
 | `truncated` | yes | on a failed culprit: a cap cut something from its record (the message, its causes, a source line); false elsewhere |
 | `log_replaced` | yes | on a failed culprit: a newer failed run filled its failure slot again, so the slot's log is no longer this failure's; false elsewhere |
@@ -564,13 +564,29 @@ boxes are drawn, with `heph run --json`'s fields and their meanings:
 
 | Field | Meaning |
 |---|---|
-| `check` | the check that found it: `link` (resolving and linking every target in scope), `codegen_overlap`, `gitignore`, `listed_facts` or `shadowed_check`. A failure several checks met is reported once, under the first |
+| `check` | the check that found it: `link` (resolving and linking every target in scope), `codegen_overlap`, `gitignore`, `listed_facts`, `shadowed_check` or `config` (see below). A failure several checks met is reported once, under the first |
 | `addr` | the target it is about: a failure's culprit when that is a target, the target a finding names (for an overlap, the first of the two); null when it is about a file or names neither |
 | `file` | the workspace-relative file it is about: a source file that did not evaluate, or `.gitignore`; null otherwise |
 | `error` | what is wrong, on one line. Its wording is not contract |
 | `stage` | as `run`'s; null for a check's own finding, which no stage raised |
 | `location` | as `run`'s; a shadowed check is located where it was declared |
 | `hints`, `causes`, `truncated`, `boundary` | as `run`'s; `boundary` is null for a finding |
+
+A remote cache whose scheme no configured plugin provides stops the engine
+before any check runs (`docs/CREDENTIALS.md`). `validate --json` still prints
+its record, with that refusal as its one problem: `check` and `stage`
+`config`, `addr` null, `file` `.hephconfig`, `error` naming the cache and
+its scheme, and one hint of kind `add_cache_plugin` whose `text` is the
+remedy. It exits 1, as any problem does. heph knows no plugin by the schemes
+it would serve, so the hint says where the plugin goes, never which one.
+Added within contract 2: an additive `check` and hint kind.
+
+```json
+{"check":"config","addr":null,"file":".hephconfig","error":"remote cache `shared` uses the scheme `s3://`, which no configured plugin provides","stage":"config","location":null,"hints":[{"kind":"add_cache_plugin","text":"add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (…), or remove the cache `shared` from `caches:` (…)"}],"causes":[],"truncated":false,"boundary":null}
+```
+
+The other commands print no record for it under `--json` (an early failure,
+above); its text is on stderr.
 
 ### `heph inspect failure`
 

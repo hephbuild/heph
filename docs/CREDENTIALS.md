@@ -1623,7 +1623,10 @@ The commands that use no remote cache leave such a cache out with a warning
 instead, and keep every other cache: `heph query`, every `heph auth` command,
 `heph inspect labels`, `path`, `revdeps`, `file` and `failure`, `heph log`,
 `heph tool plugins` and `heph tool build-lsp`. Every other command that builds
-an engine refuses to start (`heph validate` included). This leniency covers a
+an engine refuses to start (`heph validate` included). `heph validate --json`
+reports the refusal typed: one problem with `check` `config`, about
+`.hephconfig`, whose `add_cache_plugin` hint is the remedy (`docs/JSON_OUTPUT.md`).
+Every other command's `--json` prints nothing for it. This leniency covers a
 missing plugin only: a cache URI that does not parse, or a cloud host over
 `https://` (above), stops every one of them. The warning:
 

@@ -229,22 +229,42 @@ pub struct MissingCacheBackend {
 
 impl std::fmt::Display for MissingCacheBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "remote cache `{cache}` uses the scheme `{scheme}://`, which no configured plugin \
-             provides: add the plugin that provides `{scheme}://` to `plugins:` in \
-             `.hephconfig` (its environment variables are read by that plugin once it is \
-             configured), or remove the cache `{cache}` from `caches:` (`heph tool plugins` \
-             lists what each configured plugin provides; see {WHO_SERVES_A_SCHEME})",
-            cache = self.cache,
-            scheme = self.scheme,
-        )
+        write!(f, "{}: {}", self.headline(), self.remedy())
     }
 }
 
 impl std::error::Error for MissingCacheBackend {}
 
 impl MissingCacheBackend {
+    /// What is wrong, without the remedy.
+    pub fn headline(&self) -> String {
+        format!(
+            "remote cache `{cache}` uses the scheme `{scheme}://`, which no configured plugin \
+             provides",
+            cache = self.cache,
+            scheme = self.scheme,
+        )
+    }
+
+    /// The two ways out. The host knows no plugin by the schemes it would
+    /// serve, so it names where the plugin goes, never which plugin.
+    fn remedy(&self) -> String {
+        format!(
+            "add the plugin that provides `{scheme}://` to `plugins:` in `.hephconfig` (its \
+             environment variables are read by that plugin once it is configured), or remove \
+             the cache `{cache}` from `caches:` (`heph tool plugins` lists what each configured \
+             plugin provides; see {WHO_SERVES_A_SCHEME})",
+            cache = self.cache,
+            scheme = self.scheme,
+        )
+    }
+
+    /// The remedy as a typed hint (`add_cache_plugin`): a `--json` client
+    /// reads the kind, never the message.
+    pub fn hint(&self) -> hcore::diagnostic::Hint {
+        hcore::diagnostic::Hint::new(hcore::diagnostic::HintKind::AddCachePlugin, self.remedy())
+    }
+
     /// The short warning for a cache a lenient command leaves out: the
     /// remedy is the fatal message's, which the commands that need the
     /// cache print.
@@ -642,6 +662,12 @@ pub(crate) mod tests {
             ),
             "{msg}"
         );
+        // `heph validate --json`'s problem: the headline, and the remedy as
+        // its typed hint; together, the message.
+        let hint = e.hint();
+        assert_eq!(hint.kind, hcore::diagnostic::HintKind::AddCachePlugin);
+        assert_eq!(msg, format!("{}: {}", e.headline(), hint.text));
+        assert!(!e.headline().contains("`plugins:`"), "{}", e.headline());
         assert_eq!(
             e.skipped(),
             "remote cache `ci` (blob://) skipped: no configured plugin provides blob://"

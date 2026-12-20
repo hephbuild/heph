@@ -187,10 +187,13 @@ async fn a_plugin_backend_serves_a_custom_scheme_end_to_end() {
 }
 
 /// D23: the engine starts (`Engine::new` needs no plugin), and finishing its
-/// caches with no plugin for the scheme is a typed error naming it; lenient,
-/// the cache is left out and the engine still runs.
+/// caches with no plugin for the scheme is a typed error naming the cache and
+/// the scheme, and both ways out: the plugin in `.hephconfig`'s `plugins:`,
+/// or the cache out of `caches:`. The host knows no plugin by its schemes, so
+/// no literal plugin entry is printed. Lenient, the cache is left out and the
+/// engine still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_scheme_without_its_plugin_is_refused_when_the_engine_starts() {
+async fn a_scheme_without_its_plugin_names_it_and_carries_a_typed_kind() {
     let root = tempfile::tempdir().expect("root");
     write_random_target(root.path());
 
@@ -206,7 +209,16 @@ async fn a_scheme_without_its_plugin_is_refused_when_the_engine_starts() {
         (missing.cache.as_str(), missing.scheme.as_str()),
         ("shared", "blob")
     );
-    assert!(format!("{err:#}").contains("`plugins:`"), "{err:#}");
+    let msg = format!("{err:#}");
+    for part in [
+        "remote cache `shared`",
+        "`blob://`",
+        "`plugins:`",
+        "`.hephconfig`",
+        "remove the cache `shared` from `caches:`",
+    ] {
+        assert!(msg.contains(part), "{part:?} missing from: {msg}");
+    }
 
     let lenient = engine_with_blob_cache(root.path());
     lenient
@@ -288,6 +300,45 @@ async fn auth_and_query_engines_keep_uncredentialed_caches_and_skip_a_missing_ba
         out_first,
         "the second workspace re-executed instead of reading the kept cache"
     );
+}
+
+/// D23: `heph validate --json` reports the refusal as a problem of its own,
+/// typed: `check` and `stage` `config`, about `.hephconfig`, with an
+/// `add_cache_plugin` hint whose text is the remedy. The text the command
+/// prints names the cache, the scheme and both ways out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn validate_json_reports_a_scheme_without_its_plugin_typed() {
+    let remote = hcore::fsutil::tempdir().expect("remote");
+    let ws = workspace_with_a_missing_backend(remote.path());
+
+    let validated = heph::commands::validate::validate_workspace_at(ws.path())
+        .await
+        .expect("validate reports the missing backend as a problem");
+    let json = serde_json::to_value(&validated.view).expect("encode");
+    let problems = json["problems"].as_array().expect("problems");
+    assert_eq!(problems.len(), 1, "{json:#}");
+    let p = &problems[0];
+    assert_eq!(p["check"], "config", "{json:#}");
+    assert_eq!(p["stage"], "config", "{json:#}");
+    assert_eq!(p["file"], ".hephconfig", "{json:#}");
+    assert_eq!(p["addr"], serde_json::Value::Null, "{json:#}");
+    let error = p["error"].as_str().expect("error");
+    assert!(
+        error.contains("`missing`") && error.contains("`blob://`"),
+        "{error}"
+    );
+    let hints = p["hints"].as_array().expect("hints");
+    assert_eq!(hints.len(), 1, "{json:#}");
+    assert_eq!(hints[0]["kind"], "add_cache_plugin", "{json:#}");
+    let remedy = hints[0]["text"].as_str().expect("hint text");
+    for part in ["`plugins:`", "`.hephconfig`", "`caches:`", "`blob://`"] {
+        assert!(remedy.contains(part), "{part:?} missing from: {remedy}");
+    }
+
+    let text = validated.text.expect("the problem's text");
+    for part in ["`missing`", "`blob://`", "`plugins:`", "`caches:`"] {
+        assert!(text.contains(part), "{part:?} missing from: {text}");
+    }
 }
 
 /// Two plugins declaring one scheme: the second is refused, naming both.

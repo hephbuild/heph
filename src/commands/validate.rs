@@ -64,6 +64,9 @@ pub enum Check {
     ListedFacts,
     /// A target shadows a BUILD-file check target.
     ShadowedCheck,
+    /// The engine refused `.hephconfig` when it started: a remote cache
+    /// whose scheme no configured plugin provides. No other check ran.
+    Config,
 }
 
 /// One problem in `heph validate --json`: what its box says, in `heph run
@@ -300,6 +303,25 @@ impl App for ValidateApp {
         })
         .await
     }
+}
+
+/// The problem an engine that refused to start over `.hephconfig` is, when
+/// `e` is a refusal `--json` reports typed: a remote cache whose scheme no
+/// configured plugin provides (D23), with its remedy as an `add_cache_plugin`
+/// hint. `None` for any other failure, which stays a failure of the command.
+fn config_refused(e: &anyhow::Error) -> Option<Shown> {
+    let missing = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::engine::MissingCacheBackend>())?;
+    let mut rec = FailureRecord::new(
+        Diagnostic::new(Stage::Config, missing.headline()).with_hint(missing.hint()),
+    );
+    rec.file = Some(HEPHCONFIG.to_owned());
+    Some(Shown {
+        check: Check::Config,
+        stage: Some(Stage::Config),
+        what: What::Record(Box::new(rec)),
+    })
 }
 
 /// `Ok` when there are no `problems`, else the error that prints them.
@@ -568,6 +590,8 @@ impl Validate {
 
 /// The file the `.gitignore` check reads, workspace-relative.
 const GITIGNORE: &str = ".gitignore";
+/// The file a [`Check::Config`] problem is about.
+const HEPHCONFIG: &str = ".hephconfig";
 
 /// A check's own finding about `addr` or `file`: a record with `message`
 /// and nothing else, so its box is a header and the message.
@@ -958,7 +982,24 @@ pub struct Validated {
 /// For tests.
 pub async fn validate_workspace_at(root: &Path) -> anyhow::Result<Validated> {
     let (engine, _shutdown, shadowed) =
-        bootstrap::new_validate_engine_at(root, &GlobalOptions::default(), None)?;
+        match bootstrap::new_validate_engine_at(root, &GlobalOptions::default(), None) {
+            Ok(built) => built,
+            Err(e) => {
+                let problem = config_refused(&e).ok_or(e)?;
+                let rel = WorkspaceRel::workspace(root);
+                let problems = vec![problem];
+                return Ok(Validated {
+                    view: ValidateView::new(&problems, Vec::new(), &rel),
+                    text: Some(
+                        ValidationFailed {
+                            problems,
+                            root: root.to_path_buf(),
+                        }
+                        .render(false, &rel),
+                    ),
+                });
+            }
+        };
     validate_engine_at(engine, root, shadowed).await
 }
 
@@ -1021,7 +1062,21 @@ async fn execute_async(
     let root = get_root()?;
     let scoped = args.matcher.is_some();
     let matcher = package_matcher_or_all(args.matcher.as_deref())?;
-    let (engine, shutdown, shadowed) = bootstrap::new_validate_engine(&global, session)?;
+    let (engine, shutdown, shadowed) = match bootstrap::new_validate_engine(&global, session) {
+        Ok(built) => built,
+        // A refusal of `.hephconfig` `--json` reports typed is a problem
+        // like the checks' (exit 1, its box on stderr), and the document
+        // lists it; no check ran. Any other failure stays the command's.
+        Err(e) => {
+            let problem = config_refused(&e).ok_or(e)?;
+            let problems = vec![problem];
+            if args.out.enabled() {
+                let view = ValidateView::new(&problems, Vec::new(), &session.workspace_rel());
+                args.out.record(&view, &|| false)?;
+            }
+            return failed(problems, root);
+        }
+    };
     let app = ValidateApp {
         validate: Validate {
             engine,
