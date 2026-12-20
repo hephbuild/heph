@@ -241,6 +241,13 @@ pub(crate) fn module_name(plugin: &str, path: &str) -> String {
     format!("@{plugin}/{path}")
 }
 
+/// Whether a span's file name is a plugin module's ([`module_name`]): a
+/// workspace file is parsed under its absolute path, which never starts
+/// with `@`.
+pub(crate) fn is_module_name(file: &str) -> bool {
+    file.starts_with('@') && !std::path::Path::new(file).is_absolute()
+}
+
 /// `@node/src/functions.star:12`: where `span` of `ast` is.
 fn site(ast: &AstModule, span: Span) -> String {
     let fs = ast.file_span(span);

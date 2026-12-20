@@ -3,6 +3,7 @@ use crate::pluginbuildfile::run_file::tests::registry_loader;
 use crate::pluginbuildfile::scripted::tests::MemFiles;
 use hcore::htvalue;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+use hplugin::provider::CallArgs;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const ENTRY: &str = "src/functions.star";
@@ -293,6 +294,42 @@ fn failed_evaluation_retried() {
         .expect("the retry evaluates");
     p.evaluated(&reg, &kwargs, &never()).expect("kept");
     assert_eq!(p.evaluations(), 2);
+}
+
+/// An error inside a plugin's def names the plugin's frame as
+/// `@node/src/functions.star:<line>`, never a path on disk (I7); what a def
+/// declares is sited at the user's call of it (D13).
+#[test]
+fn plugin_traceback_and_decl_site() {
+    let p = plugin(
+        "def app(name):\n    target(name = name, driver = \"exec\")\n\ndef broken():\n    fail(\"boom\")\n",
+    );
+    let ws = workspace(&[
+        ("web/BUILD", "X = 1\nheph.node.app(name = \"web\")\n"),
+        ("bad/BUILD", "heph.node.broken()\n"),
+    ]);
+    let loader = registry_loader(ws.path().to_path_buf(), registry_of(&[&p]));
+    let res = loader.load_pkg("web").expect("web");
+    let site = &res.targets()[0].site;
+    let source = site
+        .source
+        .as_ref()
+        .unwrap_or_else(|| panic!("a site in the workspace: {:?}", site.span));
+    assert_eq!(source.file(), "web/BUILD");
+    assert_eq!(source.call().start_line, 2);
+    assert_eq!(source.evaluated().map(|e| e.args), Some(CallArgs::Other));
+    assert_eq!(site.render(ws.path()), "web/BUILD:2");
+
+    let err = loader.load_pkg("bad").expect_err("the def fails");
+    let text = format!("{err:#}");
+    assert!(text.contains("@node/src/functions.star:5"), "{text}");
+    assert!(text.contains("bad/BUILD:1"), "{text}");
+    let at = hplugin::diagnostic::find_diagnostic(&err)
+        .and_then(|d| d.location.as_ref())
+        .map(ToString::to_string);
+    assert_eq!(at.as_deref(), Some("bad/BUILD:1:1"), "{text}");
+    let root = ws.path().to_str().expect("utf-8");
+    assert!(!text.contains(root), "{text}");
 }
 
 /// Every package calling a plugin that does not evaluate fails with the
