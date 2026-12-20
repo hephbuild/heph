@@ -64,6 +64,8 @@ pub enum Check {
     ListedFacts,
     /// A target shadows a BUILD-file check target.
     ShadowedCheck,
+    /// A Starlark plugin's modules do not evaluate.
+    Plugin,
     /// The engine refused `.hephconfig` when it started: a remote cache
     /// whose scheme no configured plugin provides. No other check ran.
     Config,
@@ -447,6 +449,14 @@ impl Validate {
             }
             .await;
 
+            // 1b. Every Starlark plugin evaluates. Evaluation is lazy (a
+            //    broken plugin fails at its first call), so the link walk
+            //    met only the plugins its BUILD files call; this forces the
+            //    rest. Run after it, so a plugin a BUILD file called keeps
+            //    the module the provider evaluated, and its failure the
+            //    walk already met is one problem (same culprit module).
+            let plugin_res = plugin_problems(engine, rs).await;
+
             // 2. Detect overlapping `codegen = copy` outputs.
             let overlap_res = Arc::clone(engine)
                 .codegen_copy_overlaps(rs.clone(), &overlap_matcher, discovery.clone())
@@ -517,6 +527,7 @@ impl Validate {
                 (Check::Gitignore, gitignore_res),
                 (Check::ListedFacts, listed_facts_res),
                 (Check::ShadowedCheck, shadowed_res),
+                (Check::Plugin, plugin_res),
             ] {
                 match res {
                     Ok(found) => problems.extend(found),
@@ -607,6 +618,43 @@ fn finding(addr: Option<&Addr>, file: Option<&str>, message: String) -> FailureR
 /// [`finding`], found by `check`.
 fn found(check: Check, addr: Option<&Addr>, file: Option<&str>, message: String) -> Problem {
     Problem::Found(check, Box::new(finding(addr, file, message)))
+}
+
+/// Every Starlark plugin of `engine` evaluated ([`evaluate_plugins`]), off
+/// the runtime's workers: each one that does not is a problem, raised as
+/// its first call would raise it. Cancelled with `rs`.
+///
+/// [`evaluate_plugins`]: crate::pluginbuildfile::scripted::evaluate_plugins
+async fn plugin_problems(
+    engine: &Arc<Engine>,
+    rs: &Arc<RequestState>,
+) -> anyhow::Result<Vec<Problem>> {
+    let registry = engine.function_registry();
+    let schemas: hplugin::driver::DriverSchemas = engine
+        .driver_names()
+        .into_iter()
+        .filter_map(|name| Some((name.clone(), engine.driver_schema(&name)?)))
+        .collect();
+    let token = rs.ctoken().clone();
+    let errors = tokio::task::spawn_blocking(move || {
+        crate::pluginbuildfile::scripted::evaluate_plugins(
+            &registry,
+            &schemas,
+            Arc::new(move || token.is_cancelled()),
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("evaluating the Starlark plugins: {e}"))?;
+    Ok(errors
+        .into_iter()
+        .map(|error| {
+            Problem::Walked(Walked {
+                check: Check::Plugin,
+                at: None,
+                error,
+            })
+        })
+        .collect())
 }
 
 /// A check's walk failed: each member of an aggregate one problem.
