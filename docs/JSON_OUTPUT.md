@@ -221,7 +221,7 @@ meant to branch on, which each command's doc names.
 | Shape | Commands |
 |---|---|
 | list | `query`; `run` (below); `inspect packages`, `labels`, `hashout`, `deps`, `revdeps`, `path`, `states`, `functions`; `auth status`, `auth login`; `session list`; `tool plugin list`, `tool cache measure-latency`, `tool scratch ls`, `push`, `pull` |
-| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file`; `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
+| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file`; `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `plugin pack`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
 | always JSON, unstable | `inspect spec`, `inspect def` |
 | always JSON | `tool config-schema` |
 
