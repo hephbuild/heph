@@ -109,10 +109,12 @@ auth logout	state	string	free	default
 auth status	addr	string	free	default
 auth status	expires_at	string?	free	default
 auth status	login	[[string]]	free	default
+auth status	material	"depends_on_parent"	free	default
 auth status	material	"held"	free	default
 auth status	material	"not_checked"	free	default
 auth status	material	string?	free	default
 auth status	needs_plugin	string?	free	default
+auth status	parents	[string]	free	default
 auth status	reason	string?	free	default
 auth status	sign_in	object?	free	default
 auth status	sign_in.refreshable	bool	free	default

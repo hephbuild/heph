@@ -266,6 +266,12 @@ pub enum Checked {
     /// Nothing is held: the chosen source's probe passed, and `status` runs
     /// no source, so whether its session still works was not checked.
     NotChecked,
+    /// The credential store holds material for the credential, but not
+    /// under the key `status` computes for the chosen source, or that key
+    /// cannot be computed: it depends on [`Row::parents`], which `status`
+    /// does not acquire, so whether a run would be handed that material is
+    /// known only by acquiring them ([`StoreLookup::DependsOn`]).
+    DependsOnParent,
 }
 
 /// `heph auth status --json`: one element per credential, sorted by address.
@@ -286,12 +292,20 @@ pub struct Row {
     /// On `ok`, what the state rests on: `held` when the credential store
     /// holds material from `source` that a run would still be handed
     /// (`expires_at` says until when), `not_checked` when it holds none and
-    /// only the source's probe ran. Absent otherwise.
+    /// only the source's probe ran, `depends_on_parent` when it holds some
+    /// but whether a run would be handed it depends on the credentials in
+    /// `parents`, which `status` does not acquire. Absent otherwise.
     // `status` runs no source, so an `ok` that is `not_checked` says the
     // source applies here (its tool is installed), not that the session
     // behind it still works: a CLI whose login has ended reads `ok`.
     #[serde(skip_serializing_if = "Option::is_none")]
     material: Option<Checked>,
+    /// On `material: depends_on_parent`, what the key depends on: the
+    /// credentials the source names whose keys `status` cannot compute, or
+    /// that it computed and found nothing under, or the target the source
+    /// names, in declaration order; absent otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parents: Vec<String>,
     /// The sign-in commands to run, each an argv; absent when there is none.
     // Structured data rather than prose, so `--json` consumers and the
     // terminal render the same instruction.
@@ -720,6 +734,10 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
                 // The store refuses material with no expiry; said anyway.
                 (Some(Checked::Held), None) => "held".to_owned(),
                 (Some(Checked::NotChecked) | None, _) => "not checked".to_owned(),
+                (Some(Checked::DependsOnParent), _) => format!(
+                    "not checked: the key depends on {}, which `status` does not acquire",
+                    r.parents.join(", ")
+                ),
             },
             (None, State::NeedsSignIn, Some(reason)) => {
                 format!(
@@ -826,6 +844,7 @@ async fn row_for(
                 .map_or_else(|| "—".to_string(), |s| s.label()),
             expires_at: None,
             material: None,
+            parents: Vec::new(),
             login: Vec::new(),
             needs_plugin: err
                 .downcast_ref::<PresenterPluginMissing>()
@@ -848,6 +867,7 @@ async fn row_for(
                     .map_or_else(|| "—".to_string(), |t| t.source.clone()),
                 expires_at: None,
                 material: None,
+                parents: Vec::new(),
                 login: Vec::new(),
                 needs_plugin: None,
                 reason: None,
@@ -860,16 +880,28 @@ async fn row_for(
     match chosen {
         Some(step) => {
             let src = def.sources.get(step.index);
-            // Keyed as a run keys it. Status deliberately acquires nothing,
-            // so a source whose key is known only by acquiring (one that
-            // depends on what acquiring another credential yields, a target)
-            // reads as not checked rather than as a guessed hit.
-            let held = match src {
-                Some(s) => match cached_hit(engine, rs, addr, def, s).await {
-                    StoreLookup::Hit(hit) => Some(hit),
-                    StoreLookup::Nothing | StoreLookup::DependsOn { .. } => None,
-                },
-                None => None,
+            // Keyed as a run keys it, a parent's key computed from its
+            // declaration. Status deliberately acquires nothing, so material
+            // the store holds under another key, or under one known only by
+            // acquiring (a target source, a parent keyed on what acquiring
+            // it yields), reads as depending on those parents rather than as
+            // a guessed hit.
+            let found = match src {
+                Some(s) => cached_hit(engine, rs, addr, def, s).await,
+                None => StoreLookup::Nothing,
+            };
+            let (material, expires_at, parents) = match found {
+                StoreLookup::Hit(hit) => (
+                    Checked::Held,
+                    hit.material.expires_at.and_then(rfc3339),
+                    Vec::new(),
+                ),
+                StoreLookup::Nothing => (Checked::NotChecked, None, Vec::new()),
+                StoreLookup::DependsOn { parents } => (
+                    Checked::DependsOnParent,
+                    None,
+                    parents.iter().map(Addr::format).collect(),
+                ),
             };
             let (sign_in, sign_in_error) = match src {
                 Some(src) => sign_in_view(engine, rs, addr, src).await,
@@ -879,12 +911,9 @@ async fn row_for(
                 addr: addr.format(),
                 state: State::Ok,
                 source: step.label.clone(),
-                expires_at: held.as_ref().and_then(|h| rfc3339(h.material.expires_at?)),
-                material: Some(if held.is_some() {
-                    Checked::Held
-                } else {
-                    Checked::NotChecked
-                }),
+                expires_at,
+                material: Some(material),
+                parents,
                 login: Vec::new(),
                 needs_plugin: None,
                 reason: None,
@@ -910,6 +939,7 @@ async fn row_for(
                         source: step.label.clone(),
                         expires_at: None,
                         material: None,
+                        parents: Vec::new(),
                         login: source_login(src).to_vec(),
                         needs_plugin: None,
                         reason: step.skipped.clone(),
@@ -926,6 +956,7 @@ async fn row_for(
                         .unwrap_or_else(|| "—".to_string()),
                     expires_at: None,
                     material: None,
+                    parents: Vec::new(),
                     login: Vec::new(),
                     needs_plugin: None,
                     // `heph auth explain` gives every source's.
@@ -3141,6 +3172,24 @@ async fn credentials_matching(
     Ok(out)
 }
 
+/// `heph auth status`'s row for the credential at `addr`: its line of the
+/// table (with the note under it, when the row needs one) and its `--json`
+/// element. The command without its selection, terminal or exit code, for
+/// tests that drive an engine end to end.
+pub async fn status_row(
+    engine: &Arc<Engine>,
+    addr: &Addr,
+) -> anyhow::Result<(String, serde_json::Value)> {
+    let rs = engine.new_state();
+    let spec = Arc::clone(engine).get_spec(rs.clone(), addr).await?;
+    let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
+    let row = row_for(engine, &rs, addr, &def).await;
+    Ok((
+        render_status(std::slice::from_ref(&row), true)?,
+        serde_json::to_value(&row).context("serialize the status row")?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4309,6 +4358,7 @@ mod tests {
             source: source.to_string(),
             expires_at: None,
             material: None,
+            parents: Vec::new(),
             login: vec![],
             needs_plugin: None,
             reason: None,
@@ -4448,12 +4498,15 @@ mod tests {
         Ok(())
     }
 
-    /// A source whose key is known only by acquiring — one that needs
-    /// credentials of its own, or a target source — reads `not checked`
-    /// even when the store holds its material: status acquires nothing, so
-    /// it never guesses a hit.
+    /// A source that needs credentials of its own is keyed under their keys,
+    /// each computed from its declaration: its stored entry is found and
+    /// reads `held`. One whose key is known only by acquiring, a target
+    /// source, reads `depends_on_parent` with what it depends on, even when
+    /// the store holds its material: status acquires nothing, so it never
+    /// guesses a hit.
     #[tokio::test]
-    async fn status_never_guesses_a_hit_for_a_source_keyed_by_acquiring() -> anyhow::Result<()> {
+    async fn status_finds_a_derived_entry_and_never_guesses_one_keyed_by_acquiring()
+    -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let present = Value::Map(
             [(
@@ -4505,27 +4558,53 @@ mod tests {
             crate::engine::Discovery::KeepGoing(crate::engine::Gaps::new("//...")),
         )
         .await?;
-        let mut got = Vec::new();
+        let mut rows = Vec::new();
         for (addr, def) in &creds {
-            let row = row_for(&engine, &rs, addr, def).await;
-            got.push((row.addr, row.state, row.material));
+            rows.push(row_for(&engine, &rs, addr, def).await);
         }
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.addr.as_str(),
+                    r.state,
+                    r.material,
+                    r.expires_at.is_some(),
+                    r.parents.clone(),
+                )
+            })
+            .collect();
         assert_eq!(
             got,
             [
-                ("//auth:base".to_owned(), State::Ok, Some(Checked::Held)),
+                ("//auth:base", State::Ok, Some(Checked::Held), true, vec![]),
                 (
-                    "//auth:kube".to_owned(),
+                    "//auth:kube",
                     State::Ok,
-                    Some(Checked::NotChecked)
+                    Some(Checked::DependsOnParent),
+                    false,
+                    vec!["//auth:base".to_owned()]
                 ),
-                (
-                    "//auth:needs".to_owned(),
-                    State::Ok,
-                    Some(Checked::NotChecked)
-                ),
+                ("//auth:needs", State::Ok, Some(Checked::Held), true, vec![]),
             ]
         );
+        let kube = rows
+            .iter()
+            .find(|r| r.addr == "//auth:kube")
+            .expect("the kube row");
+        assert_eq!(
+            render_status(std::slice::from_ref(kube), true)?,
+            "//auth:kube  ok             target(//auth:base)      not checked: the key depends on \
+             //auth:base, which `status` does not acquire\n\
+             \n\
+             not checked: status does not run the source, so an ended session still reads ok\n\
+             `heph auth login <addr>` runs it, and signs in again if the session has ended\n"
+        );
+        let v = serde_json::to_value(kube)?;
+        assert_eq!(v["material"], "depends_on_parent", "{v}");
+        assert_eq!(v["parents"], serde_json::json!(["//auth:base"]), "{v}");
+        let needs = serde_json::to_value(rows.last().expect("rows"))?;
+        assert!(needs.get("parents").is_none(), "{needs}");
         Ok(())
     }
 
@@ -5059,6 +5138,7 @@ mod tests {
             source: "exec(aws)".to_string(),
             expires_at: None,
             material: None,
+            parents: Vec::new(),
             login: vec![vec![
                 "aws".to_string(),
                 "sso".to_string(),
@@ -5084,6 +5164,7 @@ mod tests {
             source: "exec(aws)".to_string(),
             expires_at: Some("2026-09-08T15:41:00+00:00".to_string()),
             material: Some(Checked::Held),
+            parents: Vec::new(),
             login: vec![],
             needs_plugin: None,
             reason: None,
