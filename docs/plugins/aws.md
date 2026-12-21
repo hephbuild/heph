@@ -28,7 +28,7 @@ It is not built into heph. `<version>` is a heph release, and the
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 
-`heph tool plugins` lists it once it loads, with its functions
+`heph tool plugin list` lists it once it loads, with its functions
 (`heph.aws.sso_profile`, …), and `heph inspect functions` prints each one's
 documentation.
 
@@ -760,7 +760,7 @@ Gateway (`*.execute-api.<region>.amazonaws.com`) or a load balancer
 plain HTTP cache, even a load balancer whose name starts with `s3-`.
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::another_service_under_a_claimed_suffix_stays_an_http_cache -->
 
-`heph tool plugins` shows the claimed hosts under `aws.s3`, one line per
+`heph tool plugin list` shows the claimed hosts under `aws.s3`, one line per
 suffix with the host patterns claimed under it (`--json`:
 `cache_backends[].https_hosts`).
 
@@ -995,7 +995,7 @@ fails are in
 - `heph auth status` says which credentials apply here; `heph auth explain
   //auth:aws` prints the whole chain: each source, why it was skipped, which
   won, and what it yields against what the `aws` presenter accepts.
-  `heph tool plugins` shows whether `aws` (and `gh`, for the CI half) loaded.
+  `heph tool plugin list` shows whether `aws` (and `gh`, for the CI half) loaded.
 - The plugin is not configured:
 
   ```
@@ -1031,7 +1031,7 @@ fails are in
 - An `s3://` cache without the plugin:
 
   ```
-  remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
+  remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugin list` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
   ```
   <!-- tested: crates/bin-e2e/tests/cache_backend.rs::a_missing_backend_plugin_does_not_block_commands_that_use_no_cache -->
 
