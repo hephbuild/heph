@@ -123,8 +123,11 @@ async fn canned_http_server(
                 seen.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&head).into_owned());
+                // An object's metadata on every answer, which a 200 to a read
+                // needs and a refusal ignores.
                 let resp = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\n\
+                     last-modified: Thu, 01 Jan 2026 00:00:00 GMT\r\netag: \"e\"\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -140,14 +143,14 @@ const AZURE_AUTH_FAILED: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Erro
     <Code>AuthenticationFailed</Code>\
     <Message>Server failed to authenticate the request.</Message></Error>";
 
-/// An `az://` cache pointed at `endpoint` with a static account key, from
-/// the `HEPH_AZURE_` namespace, as a user would configure it.
+/// An `az://` cache pointed at `endpoint`, located from the `HEPH_AZURE_`
+/// namespace, as a user would configure it. It names no credential, so its
+/// requests go out unsigned unless a test makes it credentialed.
 fn local_azure(endpoint: &str) -> OpenRequest {
     request(
         "az://container/repo",
         &[
             ("HEPH_AZURE_ACCOUNT_NAME", "account"),
-            ("HEPH_AZURE_ACCESS_KEY", "a2V5"),
             ("HEPH_AZURE_ENDPOINT", endpoint),
             ("HEPH_AZURE_ALLOW_HTTP", "true"),
         ],
@@ -222,77 +225,6 @@ fn every_declared_scheme_opens() {
         .err()
         .expect("an S3 uri is not this backend's");
     assert!(format!("{err:#}").contains("s3://bucket/prefix"), "{err:#}");
-}
-
-// ---------------------------------------------------------------- remedy
-
-/// `az login` renews only the Azure CLI's credential, which object_store
-/// uses when told to, or when asked to and nothing it prefers is configured.
-#[test]
-fn azure_cli_login_remedy_needs_the_cli_to_be_the_credential() {
-    let base = || MicrosoftAzureBuilder::new().with_account("a");
-    let cli = || base().with_config(AzureConfigKey::UseAzureCli, "yes");
-    assert_eq!(azure_cli_login_remedy(&cli()), Some("az login"));
-    assert_eq!(azure_cli_login_remedy(&base()), None, "managed identity");
-    let typed = |kind| base().with_config(AzureConfigKey::CredentialType, kind);
-    assert_eq!(
-        azure_cli_login_remedy(&typed("azure_cli")),
-        Some("az login")
-    );
-    assert_eq!(
-        azure_cli_login_remedy(&typed("auto").with_config(AzureConfigKey::UseAzureCli, "1")),
-        Some("az login")
-    );
-    assert_eq!(
-        azure_cli_login_remedy(
-            &typed("managed_identity").with_config(AzureConfigKey::UseAzureCli, "true")
-        ),
-        None,
-        "an explicit credential type wins over the CLI flag"
-    );
-    for (key, value) in [
-        (AzureConfigKey::AccessKey, "a2V5"),
-        // Present but empty is still taken, as object_store does.
-        (AzureConfigKey::AccessKey, ""),
-        (AzureConfigKey::Token, "bearer"),
-        (AzureConfigKey::ClientId, "id"),
-        (AzureConfigKey::SasKey, "sv=1"),
-        (AzureConfigKey::FabricSessionToken, "t"),
-        (AzureConfigKey::UseEmulator, "true"),
-        (AzureConfigKey::SkipSignature, "1"),
-    ] {
-        assert_eq!(
-            azure_cli_login_remedy(&cli().with_config(key, value)),
-            None,
-            "{key:?}={value:?} is taken before the CLI"
-        );
-    }
-}
-
-/// The remedy reaches the backend and the open reply, from the environment
-/// the host hands the plugin; a credentialed cache has none of its own.
-#[tokio::test]
-async fn open_carries_the_azure_cli_remedy() {
-    let req = |extra: &[(&str, &str)]| {
-        let mut vars = vec![("AZURE_STORAGE_ACCOUNT_NAME", "a")];
-        vars.extend_from_slice(extra);
-        request("az://c/repo", &vars)
-    };
-    let cli = req(&[("AZURE_USE_AZURE_CLI", "true")]);
-    assert_eq!(open(&cli).auth_remedy(), Some("az login"));
-    assert_eq!(open(&req(&[])).auth_remedy(), None);
-
-    let opened = Azure::default()
-        .open(no_ctx(), cli.clone())
-        .await
-        .expect("open");
-    assert_eq!(opened.remedy.as_deref(), Some("az login"));
-
-    let credentialed = OpenRequest {
-        credentialed: true,
-        ..cli
-    };
-    assert_eq!(open(&credentialed).auth_remedy(), None);
 }
 
 // ------------------------------------------------- store configuration
@@ -623,22 +555,130 @@ async fn an_auth_refusal_is_sent_once() {
 // ---------------------------------------------------- credentialed caches
 
 /// A credentialed cache signs with the host's bearer token and nothing else:
-/// an account key in the namespace does not sign it.
+/// an account key in the namespace (dropped, not refused, beside a
+/// credential) does not sign it.
 #[tokio::test]
 async fn a_credentialed_cache_signs_with_the_hosts_token() {
     let (endpoint, _, heads) = canned_http_server("404 Not Found", "").await;
     let ctx = FakeCtx::token("t0k3n");
-    let req = OpenRequest {
+    let mut req = OpenRequest {
         credentialed: true,
         ..local_azure(&endpoint)
     };
+    req.env.extend(env(&[
+        ("HEPH_AZURE_ACCESS_KEY", "a2V5"),
+        ("HEPH_AZURE_SAS_KEY", "sv=scoped"),
+    ]));
     let backend = open_backend(&req, ctx.clone()).expect("open");
     assert!(!backend.exists("k").await.expect("a 404 is absent"));
     let heads = heads.lock().unwrap();
     let head = heads.first().expect("one request").to_ascii_lowercase();
     assert!(head.contains("authorization: bearer t0k3n"), "{head}");
     assert!(!head.contains("sharedkey"), "{head}");
+    assert!(!head.contains("sv=scoped"), "{head}");
     assert!(ctx.asked.load(Ordering::Relaxed) >= 1);
+}
+
+// ------------------------------------- caches naming no credential
+
+/// Every setting that would have signed an Azure cache before it took only
+/// its credential: an account key, a SAS, a bearer token, a service
+/// principal, a federated token file and the Azure CLI. The location
+/// settings beside them are ambient too, so nothing heph-scoped drops the
+/// ambient environment: the signing settings are ignored one by one.
+fn ambient_azure(endpoint: &str) -> OpenRequest {
+    request(
+        "az://container/repo",
+        &[
+            ("AZURE_STORAGE_ACCOUNT_NAME", "account"),
+            ("AZURE_STORAGE_ENDPOINT", endpoint),
+            ("AZURE_ALLOW_HTTP", "true"),
+            ("AZURE_STORAGE_ACCOUNT_KEY", "a2V5"),
+            ("AZURE_STORAGE_SAS_KEY", "sv=ambient"),
+            ("AZURE_STORAGE_TOKEN", "ambient-token"),
+            ("AZURE_CLIENT_ID", "ambient-client"),
+            ("AZURE_CLIENT_SECRET", "ambient-secret"),
+            ("AZURE_TENANT_ID", "ambient-tenant"),
+            ("AZURE_FEDERATED_TOKEN_FILE", "/nonexistent/token"),
+            ("AZURE_USE_AZURE_CLI", "true"),
+        ],
+    )
+}
+
+/// No request head the server saw carries a signature: no `Authorization`
+/// header, no SAS in the query.
+fn assert_unsigned(heads: &Mutex<Vec<String>>) {
+    let heads = heads.lock().unwrap();
+    assert!(!heads.is_empty(), "the server saw the requests");
+    for head in heads.iter() {
+        let head = head.to_ascii_lowercase();
+        assert!(!head.contains("authorization:"), "{head}");
+        assert!(!head.contains("sig=") && !head.contains("sv="), "{head}");
+    }
+}
+
+/// A cache naming no credential sends every request unsigned, whatever the
+/// environment holds: no ambient key, SAS, token, service principal or CLI
+/// login signs it. A public container still reads.
+#[tokio::test]
+async fn an_uncredentialed_cache_sends_unsigned_requests_ignoring_ambient_credentials() {
+    let (endpoint, _, heads) = canned_http_server("200 OK", "public").await;
+    let opened = Azure::default()
+        .open(no_ctx(), ambient_azure(&endpoint))
+        .await
+        .expect("open");
+    assert_eq!(opened.remedy, None, "nothing to renew");
+    assert_eq!(
+        opened.backend.read_small("k").await.expect("public read"),
+        Some(b"public".to_vec())
+    );
+    assert_unsigned(&heads);
+}
+
+/// A private container refuses an unsigned cache; the refusal reaches the
+/// host as a refused credential, so the cache is turned off, not retried.
+#[tokio::test]
+async fn a_private_container_refusing_an_unsigned_cache_is_an_auth_failure() {
+    let (endpoint, _, heads) = canned_http_server("403 Forbidden", AZURE_AUTH_FAILED).await;
+    let backend = open(&ambient_azure(&endpoint));
+    let e = backend.read_small("k").await.expect_err("private");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
+    let e = backend.write_small("k", b"v").await.expect_err("private");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
+    assert_unsigned(&heads);
+}
+
+/// A setting in heph's own namespaces that would choose who signs is refused
+/// on a cache naming no credential, typed and as a refused credential,
+/// naming the variable and never its value.
+#[tokio::test]
+async fn a_heph_signing_setting_without_a_credential_is_refused() {
+    for name in [
+        "HEPH_AZURE_ACCESS_KEY",
+        "HEPH_AZURE_SAS_KEY",
+        "HEPH_AZURE_TOKEN",
+        "HEPH_AZURE_USE_AZURE_CLI",
+        "HEPH_CACHE_MAIN_CLIENT_SECRET",
+    ] {
+        let req = OpenRequest {
+            cache_env_prefix: "HEPH_CACHE_MAIN_".to_owned(),
+            ..request("az://container/repo", &[(name, "secret-value")])
+        };
+        let e = Azure::default()
+            .open(no_ctx(), req)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name} was not refused"));
+        assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{name}");
+        let refused = e
+            .chain()
+            .find_map(|l| l.downcast_ref::<cache_objstore::SigningSetting>())
+            .unwrap_or_else(|| panic!("{name}: typed: {e:#}"));
+        assert_eq!(refused.variable, name);
+        let msg = format!("{e:#}");
+        assert!(msg.contains("credential:"), "{msg}");
+        assert!(!msg.contains("secret-value"), "a value leaked: {msg}");
+    }
 }
 
 /// A refusal the host typed stays a refusal across the plugin's client, so

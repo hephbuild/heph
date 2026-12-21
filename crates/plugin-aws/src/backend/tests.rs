@@ -1,7 +1,7 @@
 use super::fake_s3::{BUCKET, FakeS3};
 use super::*;
-use cache_objstore::object_store::{CredentialProvider, RetryConfig};
-use cache_objstore::{REQUEST_TIMEOUT, auth_classifying, is_auth_chain, no_transient_source};
+use cache_objstore::object_store::RetryConfig;
+use cache_objstore::{REQUEST_TIMEOUT, SigningSetting, is_auth_chain};
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -450,47 +450,56 @@ fn opts_rank_scoped_over_transfer_defaults_over_ambient() {
     );
 }
 
-/// The reported bug, end to end: the shell holds real AWS credentials for the
-/// rules being built, and the cache lives in R2. The store must sign with the
-/// heph key — and must *not* carry the ambient session token, which would make
-/// every request fail a signature it never issued.
+/// A key pair in heph's namespace on a cache naming no credential is refused
+/// when the store is built, typed and as a refused credential, naming the
+/// first such variable: it was set for heph on purpose, and only
+/// `credential:` signs. The ambient keys beside it do not step in.
 #[test]
-fn s3_scoped_env_replaces_ambient_aws_credentials() {
-    let debug = store_debug(&request(&[
-        ("AWS_ACCESS_KEY_ID", "AMBIENTKEYID"),
-        ("AWS_SECRET_ACCESS_KEY", "ambient-secret"),
-        ("AWS_SESSION_TOKEN", "ambient-session-token"),
-        ("HEPH_S3_ACCESS_KEY_ID", "SCOPEDKEYID"),
-        ("HEPH_S3_SECRET_ACCESS_KEY", "scoped-secret"),
-    ]));
+fn s3_scoped_keys_without_a_credential_are_refused() {
+    let e = build(
+        &request(&[
+            ("AWS_ACCESS_KEY_ID", "AMBIENTKEYID"),
+            ("AWS_SECRET_ACCESS_KEY", "ambient-secret"),
+            ("AWS_SESSION_TOKEN", "ambient-session-token"),
+            ("HEPH_S3_ACCESS_KEY_ID", "SCOPEDKEYID"),
+            ("HEPH_S3_SECRET_ACCESS_KEY", "scoped-secret"),
+        ]),
+        None,
+    )
+    .err()
+    .expect("a heph signing setting without a credential");
+    assert!(is_auth(&e), "{e:#}");
+    let refused = e
+        .chain()
+        .find_map(|l| l.downcast_ref::<SigningSetting>())
+        .unwrap_or_else(|| panic!("typed: {e:#}"));
+    assert_eq!(refused.variable, "HEPH_S3_ACCESS_KEY_ID");
+    let msg = format!("{e:#}");
+    assert!(msg.contains("credential:"), "{msg}");
     assert!(
-        debug.contains("SCOPEDKEYID"),
-        "the HEPH_S3_ key id never reached the S3 client"
-    );
-    assert!(
-        !debug.contains("AMBIENTKEYID"),
-        "the ambient AWS key id must not survive a HEPH_S3_ override"
-    );
-    assert!(
-        debug.contains("token: None"),
-        "an ambient session token must not ride along with scoped static keys"
+        !msg.contains("SCOPEDKEYID") && !msg.contains("scoped-secret"),
+        "a value leaked: {msg}"
     );
 }
 
-/// Control for the above, and the release note's promise: with no `HEPH_S3_*`
-/// set, the ambient `AWS_*` environment the host hands the backend is still
-/// exactly what configures the store.
+/// The ambient `AWS_*` keys and session token the host hands the backend no
+/// longer reach the store: a cache naming no credential goes out unsigned.
 #[test]
-fn s3_ambient_aws_credentials_still_configure_the_store() {
+fn s3_ambient_aws_credentials_never_reach_the_store() {
     let debug = store_debug(&request(&[
         ("AWS_ACCESS_KEY_ID", "AMBIENTKEYID"),
         ("AWS_SECRET_ACCESS_KEY", "ambient-secret"),
         ("AWS_SESSION_TOKEN", "ambient-session-token"),
+        ("AWS_ENDPOINT_URL", "https://ambient-location.invalid"),
     ]));
-    assert!(debug.contains("AMBIENTKEYID"));
     assert!(
-        debug.contains("token: Some"),
-        "an ambient session token belongs to the ambient credential set"
+        !debug.contains("AMBIENTKEYID"),
+        "the ambient key id reached the store"
+    );
+    assert!(!debug.contains("ambient-session-token"));
+    assert!(
+        debug.contains("https://ambient-location.invalid/some-bucket"),
+        "an ambient location setting still applies"
     );
 }
 
@@ -536,61 +545,59 @@ fn with_cache_prefix(prefix: &str, vars: &[(&str, &str)]) -> OpenRequest {
     }
 }
 
-/// The whole point of the per-cache namespace: two `s3://` caches in two
-/// accounts, each signing with its own key, from one shell.
+/// The whole point of the per-cache namespace: two `s3://` caches on two
+/// services, each located by its own settings, from one shell.
 #[test]
 fn each_cache_reads_its_own_namespace() {
     let shell = [
-        ("AWS_ACCESS_KEY_ID", "AMBIENTKEYID"),
-        ("AWS_SECRET_ACCESS_KEY", "ambient-secret"),
-        ("HEPH_CACHE_R2_ACCESS_KEY_ID", "R2KEYID"),
-        ("HEPH_CACHE_R2_SECRET_ACCESS_KEY", "r2-secret"),
-        ("HEPH_CACHE_CORP_ACCESS_KEY_ID", "CORPKEYID"),
-        ("HEPH_CACHE_CORP_SECRET_ACCESS_KEY", "corp-secret"),
+        ("AWS_ENDPOINT_URL", "https://ambient.invalid"),
+        ("HEPH_CACHE_R2_ENDPOINT_URL", "https://r2.invalid"),
+        ("HEPH_CACHE_R2_REGION", "auto"),
+        ("HEPH_CACHE_CORP_ENDPOINT_URL", "https://corp.invalid"),
+        ("HEPH_CACHE_CORP_REGION", "eu-corp-1"),
     ];
     for (prefix, want, other) in [
-        ("HEPH_CACHE_R2_", "R2KEYID", "CORPKEYID"),
-        ("HEPH_CACHE_CORP_", "CORPKEYID", "R2KEYID"),
+        ("HEPH_CACHE_R2_", "https://r2.invalid", "corp.invalid"),
+        ("HEPH_CACHE_CORP_", "https://corp.invalid", "r2.invalid"),
     ] {
         let debug = store_debug(&with_cache_prefix(prefix, &shell));
         assert!(
-            debug.contains(want),
+            debug.contains(&format!("{want}/some-bucket")),
             "cache `{prefix}` did not read its own namespace"
         );
         assert!(
             !debug.contains(other),
-            "cache `{prefix}` read another cache's key"
+            "cache `{prefix}` read another cache's endpoint"
         );
-        assert!(!debug.contains("AMBIENTKEYID"));
+        assert!(!debug.contains("ambient.invalid"));
     }
 }
 
 /// Specificity decides, and only the winner applies: naming this cache beats
 /// naming its kind, which beats the ambient environment. The loser does not
-/// contribute leftovers — that is the same atomicity rule that keeps a session
-/// token from riding along with a static key pair.
+/// contribute leftovers: the kind's region does not ride along with the
+/// cache's endpoint.
 #[test]
 fn the_most_specific_namespace_takes_the_store_alone() {
     let debug = store_debug(&with_cache_prefix(
         "HEPH_CACHE_R2_",
         &[
-            ("AWS_ACCESS_KEY_ID", "AMBIENTKEYID"),
-            ("AWS_SESSION_TOKEN", "ambient-session-token"),
-            ("HEPH_S3_ACCESS_KEY_ID", "KINDKEYID"),
-            ("HEPH_S3_SESSION_TOKEN", "kind-session-token"),
-            ("HEPH_CACHE_R2_ACCESS_KEY_ID", "CACHEKEYID"),
-            ("HEPH_CACHE_R2_SECRET_ACCESS_KEY", "cache-secret"),
+            ("AWS_ENDPOINT_URL", "https://ambient.invalid"),
+            ("AWS_REGION", "eu-ambient-1"),
+            ("HEPH_S3_ENDPOINT_URL", "https://kind.invalid"),
+            ("HEPH_S3_REGION", "eu-kind-1"),
+            ("HEPH_CACHE_R2_ENDPOINT_URL", "https://cache.invalid"),
         ],
     ));
-    assert!(debug.contains("CACHEKEYID"));
+    assert!(debug.contains("https://cache.invalid/some-bucket"));
     assert!(
-        !debug.contains("KINDKEYID"),
+        !debug.contains("kind.invalid"),
         "the per-kind namespace must not outrank the cache's own"
     );
-    assert!(!debug.contains("AMBIENTKEYID"));
+    assert!(!debug.contains("ambient.invalid"));
     assert!(
-        debug.contains("token: None"),
-        "a session token from a namespace that lost must not survive"
+        !debug.contains("eu-kind-1") && !debug.contains("eu-ambient-1"),
+        "a region from a namespace that lost must not survive"
     );
 }
 
@@ -601,15 +608,16 @@ fn a_cache_without_its_own_namespace_falls_back_to_the_kind() {
     let debug = store_debug(&with_cache_prefix(
         "HEPH_CACHE_CORP_",
         &[
-            ("AWS_ACCESS_KEY_ID", "AMBIENTKEYID"),
-            ("HEPH_S3_ACCESS_KEY_ID", "KINDKEYID"),
-            ("HEPH_S3_SECRET_ACCESS_KEY", "kind-secret"),
-            ("HEPH_CACHE_R2_ACCESS_KEY_ID", "OTHERCACHEKEYID"),
+            ("AWS_ENDPOINT_URL", "https://ambient.invalid"),
+            ("HEPH_S3_ENDPOINT_URL", "https://kind.invalid"),
+            ("HEPH_S3_REGION", "eu-kind-1"),
+            ("HEPH_CACHE_R2_ENDPOINT_URL", "https://othercache.invalid"),
         ],
     ));
-    assert!(debug.contains("KINDKEYID"));
-    assert!(!debug.contains("OTHERCACHEKEYID"));
-    assert!(!debug.contains("AMBIENTKEYID"));
+    assert!(debug.contains("https://kind.invalid/some-bucket"));
+    assert!(debug.contains("eu-kind-1"));
+    assert!(!debug.contains("othercache.invalid"));
+    assert!(!debug.contains("ambient.invalid"));
 }
 
 /// The namespace is heph's whichever prefix it arrived under, so a typo in the
@@ -641,18 +649,6 @@ async fn an_s3_cache_has_no_remedy() {
 }
 
 // --- Credential refusals --------------------------------------------------
-
-/// Credential provider that always fails with `err`.
-#[derive(Debug)]
-struct FailingCredentials(fn() -> object_store::Error);
-
-#[async_trait::async_trait]
-impl CredentialProvider for FailingCredentials {
-    type Credential = AwsCredential;
-    async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-        Err((self.0)())
-    }
-}
 
 /// An HTTP server on loopback that answers every request with `status` and
 /// `body`, standing in for S3. Returns its base URL.
@@ -698,20 +694,15 @@ async fn counting_http_server(
     (format!("http://{addr}"), served)
 }
 
-/// An S3 backend pointed at `endpoint` with static credentials, behind the
-/// kit's auth classification and this backend's store-error classifier, as
-/// [`build`] assembles it.
-fn s3_backend(endpoint: &str, creds: Option<FailingCredentials>) -> ObjStoreBackend {
-    s3_backend_retrying(endpoint, creds, 0)
+/// An S3 backend pointed at `endpoint` with static credentials, behind this
+/// backend's store-error classifier, as [`build`] assembles it.
+fn s3_backend(endpoint: &str) -> ObjStoreBackend {
+    s3_backend_retrying(endpoint, 0)
 }
 
 /// [`s3_backend`], allowed `max_retries`.
-fn s3_backend_retrying(
-    endpoint: &str,
-    creds: Option<FailingCredentials>,
-    max_retries: usize,
-) -> ObjStoreBackend {
-    let mut builder = AmazonS3Builder::new()
+fn s3_backend_retrying(endpoint: &str, max_retries: usize) -> ObjStoreBackend {
+    let builder = AmazonS3Builder::new()
         .with_bucket_name("bucket")
         .with_region("us-east-1")
         .with_endpoint(endpoint)
@@ -722,10 +713,6 @@ fn s3_backend_retrying(
             max_retries,
             ..Default::default()
         });
-    if let Some(creds) = creds {
-        let creds: Arc<dyn CredentialProvider<Credential = AwsCredential>> = Arc::new(creds);
-        builder = builder.with_credentials(auth_classifying(&creds, no_transient_source));
-    }
     assemble(
         Box::new(builder.build().expect("build S3 store")),
         ObjPath::from("repo"),
@@ -750,7 +737,7 @@ macro_rules! s3_error_body {
 #[tokio::test]
 async fn an_expired_s3_session_token_is_an_auth_failure() {
     let endpoint = canned_http_server("400 Bad Request", s3_error_body!("ExpiredToken")).await;
-    let backend = s3_backend(&endpoint, None);
+    let backend = s3_backend(&endpoint);
     let e = backend.open_read("k").await.err().expect("400");
     assert!(is_auth(&e), "open_read: {e:#}");
     let e = backend.read_small("k").await.expect_err("400");
@@ -764,7 +751,7 @@ async fn an_expired_s3_session_token_is_an_auth_failure() {
 #[tokio::test]
 async fn another_s3_400_is_not_an_auth_failure() {
     let endpoint = canned_http_server("400 Bad Request", s3_error_body!("InvalidArgument")).await;
-    let backend = s3_backend(&endpoint, None);
+    let backend = s3_backend(&endpoint);
     let e = backend.open_read("k").await.err().expect("400");
     assert!(!is_auth(&e), "{e:#}");
 }
@@ -773,22 +760,8 @@ async fn another_s3_400_is_not_an_auth_failure() {
 #[tokio::test]
 async fn an_s3_403_is_an_auth_failure() {
     let endpoint = canned_http_server("403 Forbidden", s3_error_body!("InvalidAccessKeyId")).await;
-    let backend = s3_backend(&endpoint, None);
+    let backend = s3_backend(&endpoint);
     let e = backend.exists("k").await.expect_err("403");
-    assert!(is_auth(&e), "{e:#}");
-}
-
-/// A refused S3 credential fetch (an STS web-identity exchange, the metadata
-/// endpoint) is an auth failure.
-#[tokio::test]
-async fn a_refused_s3_credential_is_an_auth_failure() {
-    let creds = FailingCredentials(|| object_store::Error::Generic {
-        store: "S3",
-        source: "Error performing AssumeRoleWithWebIdentity: 400 InvalidIdentityToken".into(),
-    });
-    // Never reached: the credential is fetched before the request is sent.
-    let backend = s3_backend("http://127.0.0.1:9", Some(creds));
-    let e = backend.exists("k").await.expect_err("credential fails");
     assert!(is_auth(&e), "{e:#}");
 }
 
@@ -831,7 +804,7 @@ async fn an_auth_refusal_is_sent_once() {
         ("403 Forbidden", s3_error_body!("InvalidAccessKeyId")),
     ] {
         let (endpoint, served) = counting_http_server(status, body).await;
-        let e = s3_backend_retrying(&endpoint, None, 3)
+        let e = s3_backend_retrying(&endpoint, 3)
             .open_read("k")
             .await
             .err()
@@ -841,7 +814,7 @@ async fn an_auth_refusal_is_sent_once() {
     }
 
     let (endpoint, served) = counting_http_server("503 Service Unavailable", "").await;
-    let _unavailable = s3_backend_retrying(&endpoint, None, 3).open_read("k").await;
+    let _unavailable = s3_backend_retrying(&endpoint, 3).open_read("k").await;
     assert_eq!(served.load(Ordering::Relaxed), 4, "a 503 is retried");
 }
 
@@ -1180,4 +1153,175 @@ async fn the_backend_round_trips_across_the_seam() {
         .expect("open");
     let e = opened.backend.read_small("k").await.expect_err("403");
     assert!(is_auth(&e), "{e:#}");
+}
+
+// --- Caches naming no credential go out unsigned ---------------------------
+
+/// Every setting that would have signed an `s3://` cache before it took only
+/// its credential: the ambient `AWS_*` keys, session token and profile, and a
+/// shared credentials file where the AWS CLI writes it under the handed
+/// `HOME`. Its files live under `dir`.
+fn ambient_signing(dir: &Path) -> Vec<(String, String)> {
+    let home = dir.join("home");
+    let aws = home.join(".aws");
+    std::fs::create_dir_all(&aws).expect("mkdir");
+    let credentials = aws.join("credentials");
+    std::fs::write(
+        &credentials,
+        "[default]\naws_access_key_id = PROFILEKEYID\naws_secret_access_key = profile-secret\n",
+    )
+    .expect("write credentials");
+    std::fs::write(aws.join("config"), "[default]\nregion = us-east-1\n").expect("write config");
+    env(&[
+        ("AWS_ACCESS_KEY_ID", "AMBIENTKEYID"),
+        ("AWS_SECRET_ACCESS_KEY", "ambient-secret"),
+        ("AWS_SESSION_TOKEN", "ambient-session-token"),
+        ("AWS_PROFILE", "default"),
+        (
+            "AWS_SHARED_CREDENTIALS_FILE",
+            &credentials.to_string_lossy(),
+        ),
+        ("HOME", &home.to_string_lossy()),
+    ])
+}
+
+/// A cache over the fake naming no credential, its environment `vars`.
+fn uncredentialed_request(fake: &FakeS3, vars: Vec<(String, String)>) -> OpenRequest {
+    OpenRequest {
+        credentialed: false,
+        env: vars,
+        ..fake_request(fake, "s3", &[])
+    }
+}
+
+/// Nothing the fake was sent carried a signature: no `Authorization` header,
+/// no session token, no presigned query.
+fn assert_unsigned(fake: &FakeS3) {
+    let auths = fake.authorizations();
+    assert!(!auths.is_empty(), "the fake saw the requests");
+    assert!(
+        auths.iter().all(String::is_empty),
+        "a request carries an Authorization header: {auths:?}"
+    );
+    assert!(fake.security_tokens().iter().all(String::is_empty));
+    for req in fake.requests() {
+        assert!(
+            !req.contains("X-Amz-Signature") && !req.contains("X-Amz-Credential"),
+            "a presigned request: {req}"
+        );
+    }
+}
+
+/// A cache naming no credential sends every request unsigned, whatever the
+/// environment holds: no ambient key, session token, profile or shared
+/// credentials file under `HOME` signs it. A public bucket still reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncredentialed_cache_sends_unsigned_requests_ignoring_ambient_credentials() {
+    let fake = FakeS3::start().await;
+    fake.put_object("repo/k", b"public");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let opened = S3Backend
+        .open(
+            Arc::new(FixedCtx(None)),
+            uncredentialed_request(&fake, ambient_signing(dir.path())),
+        )
+        .await
+        .expect("open");
+    assert_eq!(opened.remedy, None, "nothing to renew");
+    assert_eq!(
+        opened.backend.read_small("k").await.expect("public read"),
+        Some(b"public".to_vec())
+    );
+    assert_unsigned(&fake);
+}
+
+/// A private bucket refuses an unsigned cache; the refusal reaches the host as
+/// a refused credential, so the cache is turned off, not retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_bucket_refusing_an_unsigned_cache_is_an_auth_failure() {
+    let fake = FakeS3::start().await;
+    fake.set_private();
+    let backend = S3Backend
+        .open(
+            Arc::new(FixedCtx(None)),
+            uncredentialed_request(&fake, Vec::new()),
+        )
+        .await
+        .expect("open")
+        .backend;
+    let e = backend.read_small("k").await.expect_err("private");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
+    let e = backend.write_small("k", b"v").await.expect_err("private");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
+    assert_unsigned(&fake);
+}
+
+/// A setting in heph's own namespaces that would choose who signs is refused
+/// on a cache naming no credential, typed and as a refused credential, naming
+/// the variable and never its value.
+#[tokio::test]
+async fn a_heph_signing_setting_without_a_credential_is_refused() {
+    for name in [
+        "HEPH_S3_ACCESS_KEY_ID",
+        "HEPH_S3_SECRET_ACCESS_KEY",
+        "HEPH_S3_SESSION_TOKEN",
+        "HEPH_CACHE_MAIN_ACCESS_KEY_ID",
+    ] {
+        let e = S3Backend
+            .open(
+                Arc::new(FixedCtx(None)),
+                with_cache_prefix("HEPH_CACHE_MAIN_", &[(name, "secret-value")]),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name} was not refused"));
+        assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{name}");
+        let refused = e
+            .chain()
+            .find_map(|l| l.downcast_ref::<SigningSetting>())
+            .unwrap_or_else(|| panic!("{name}: typed: {e:#}"));
+        assert_eq!(refused.variable, name);
+        let msg = format!("{e:#}");
+        assert!(msg.contains("credential:"), "{msg}");
+        assert!(!msg.contains("secret-value"), "a value leaked: {msg}");
+    }
+}
+
+/// With a credential, every request is signed with exactly its material, key
+/// id and session token, against a private bucket; no ambient key, profile or
+/// `HEPH_S3_*` key (dropped, not refused, beside a credential) signs one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credentialed_cache_signs_with_exactly_its_credential() {
+    let fake = FakeS3::start().await;
+    fake.set_private();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vars = ambient_signing(dir.path());
+    vars.extend(env(&[
+        ("HEPH_S3_ACCESS_KEY_ID", "ENVKEYID"),
+        ("HEPH_S3_SECRET_ACCESS_KEY", "env-secret"),
+    ]));
+    let req = OpenRequest {
+        env: vars,
+        ..fake_request(&fake, "s3", &[])
+    };
+    let opened = S3Backend
+        .open(aws_material("CTXKEYID"), req)
+        .await
+        .expect("open");
+    opened.backend.write_small("k", b"v").await.expect("write");
+    assert_eq!(
+        opened.backend.read_small("k").await.expect("read"),
+        Some(b"v".to_vec())
+    );
+    assert_signed_with(&fake, "CTXKEYID");
+    let tokens = fake.security_tokens();
+    assert!(
+        tokens.iter().all(|t| t == "ctx-token"),
+        "a request carried another session token: {tokens:?}"
+    );
+    for auth in fake.authorizations() {
+        for other in ["AMBIENTKEYID", "ENVKEYID", "PROFILEKEYID"] {
+            assert!(!auth.contains(other), "{other} signed: {auth}");
+        }
+    }
 }

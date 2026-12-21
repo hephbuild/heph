@@ -1,8 +1,10 @@
 //! A loopback S3 for the backend's round trips: path-style requests to one
 //! bucket, enough of the API for what object_store's S3 client sends a cache
 //! (GET, HEAD, PUT, a multipart upload, ListObjectsV2). It checks no
-//! signature; it records each request's `Authorization` header so a test can
-//! see which identity signed it.
+//! signature; it records each request's `Authorization` and
+//! `X-Amz-Security-Token` headers so a test can see which identity signed it,
+//! and a private bucket ([`FakeS3::set_private`]) refuses an unsigned
+//! request.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,13 @@ struct State {
     requests: Vec<String>,
     /// Every request's `Authorization` header (empty when it had none).
     authorizations: Vec<String>,
+    /// Every request's `X-Amz-Security-Token` header (empty when it had
+    /// none).
+    tokens: Vec<String>,
+    /// A private bucket: a request with no `Authorization` header and no
+    /// presigned `X-Amz-Signature` is answered 403, as S3 answers an
+    /// anonymous one.
+    private: bool,
 }
 
 /// A running fake. The server lives as long as the test's runtime.
@@ -58,12 +67,26 @@ impl FakeS3 {
         self.state().objects.get(key).cloned()
     }
 
+    /// Store `data` at `key` (bucket-relative), as an earlier upload would.
+    pub(super) fn put_object(&self, key: &str, data: &[u8]) {
+        self.state().objects.insert(key.to_owned(), data.to_vec());
+    }
+
     pub(super) fn requests(&self) -> Vec<String> {
         self.state().requests.clone()
     }
 
     pub(super) fn authorizations(&self) -> Vec<String> {
         self.state().authorizations.clone()
+    }
+
+    pub(super) fn security_tokens(&self) -> Vec<String> {
+        self.state().tokens.clone()
+    }
+
+    /// Make the bucket private: an unsigned request is refused.
+    pub(super) fn set_private(&self) {
+        self.state().private = true;
     }
 }
 
@@ -180,10 +203,23 @@ fn etag(data: &[u8]) -> String {
 fn handle(req: &Request, state: &Mutex<State>) -> Response {
     let mut st = state.lock().expect("fake s3 state");
     st.requests.push(format!("{} {}", req.method, req.target));
-    st.authorizations
-        .push(req.header("authorization").unwrap_or_default().to_owned());
+    let authorization = req.header("authorization").unwrap_or_default();
+    st.authorizations.push(authorization.to_owned());
+    st.tokens.push(
+        req.header("x-amz-security-token")
+            .unwrap_or_default()
+            .to_owned(),
+    );
     let url = url::Url::parse(&format!("http://fake{}", req.target)).expect("request target");
     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    if st.private && authorization.is_empty() && !query.contains_key("X-Amz-Signature") {
+        return xml(
+            "403 Forbidden",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code>\
+             <Message>Access Denied</Message></Error>"
+                .to_owned(),
+        );
+    }
     let path = url.path().trim_start_matches('/');
     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
     if bucket != BUCKET {
