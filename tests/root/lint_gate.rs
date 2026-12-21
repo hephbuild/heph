@@ -135,6 +135,10 @@ fn every_workspace_member_inherits_the_workspace_lints() {
 /// contain `cargo clippy` lines, and the invariant below is that they *agree* —
 /// which cannot be checked if the two are read as one pile.
 ///
+/// `${clippyExcludes}` is filled in from `clippyExcludeNames` (see
+/// [`clippy_excludes`]), so the flags below are checked as the shell runs them
+/// rather than as an interpolation hole that would select nothing here.
+///
 /// `expect`, not `panic!`: `clippy.toml`'s `allow-panic-in-tests` only covers
 /// `#[test]` bodies, and this is a free function.
 #[track_caller]
@@ -146,7 +150,45 @@ fn devenv_script(devenv: &str, name: &str) -> String {
     let closed = format!("`scripts.{name}.exec` block is closed");
     let (_, rest) = devenv.split_once(&marker).expect(&opened);
     let (body, _) = rest.split_once("'';").expect(&closed);
-    body.to_string()
+    body.replace("${clippyExcludes}", &clippy_excludes(devenv))
+}
+
+/// The quoted names of a `<name> = [ … ];` list in `devenv.nix`, one per line,
+/// comment lines skipped.
+#[track_caller]
+fn nix_list<'a>(devenv: &'a str, name: &str) -> Vec<&'a str> {
+    let marker = format!("{name} = [");
+    let opened = format!("devenv.nix defines `{name} = [ … ];`");
+    let closed = format!("the `{name}` list is closed");
+    let (_, after) = devenv.split_once(&marker).expect(&opened);
+    let (list, _) = after.split_once("];").expect(&closed);
+    list.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.trim_matches('"'))
+        .collect()
+}
+
+/// `clippyExcludes` as Nix renders it: `--exclude <name>` for each name in
+/// `clippyExcludeNames`, joined by spaces.
+///
+/// Only after checking `clippyExcludes` is still derived that way: a list read
+/// back from the file is only what the scripts select if the scripts' hole is
+/// built from it.
+#[track_caller]
+fn clippy_excludes(devenv: &str) -> String {
+    assert!(
+        devenv.contains(
+            "clippyExcludes = lib.concatMapStringsSep \" \" (c: \"--exclude ${c}\") clippyExcludeNames;"
+        ),
+        "`clippyExcludes` is no longer derived from `clippyExcludeNames`, so the \
+         list read here is not what the feature-off passes exclude"
+    );
+    nix_list(devenv, "clippyExcludeNames")
+        .iter()
+        .map(|name| format!("--exclude {name}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The `cargo clippy` invocations inside one script body, trimmed.
@@ -326,8 +368,8 @@ fn the_feature_off_pass_excludes_every_member_that_re_enables_fuse_sandbox() {
              features on, and cargo unifies features across the selection, so \
              `fuse-sandbox` is switched back on and the pass lints the feature-\
              *on* arm while reporting that it covered the off one.\n\
-             Add `--exclude <name>` for each, or give the member's `heph` \
-             dependency `default-features = false`."
+             Add each to `clippyExcludeNames` in devenv.nix, or give the \
+             member's `heph` dependency `default-features = false`."
         );
 
         // Equality, not just containment. An *extra* exclusion is the more
@@ -453,18 +495,7 @@ fn the_fmt_pass_covers_every_workspace_member() {
         "`qualityCrates` is no longer derived from `qualityCrateNames`, so the \
          list checked below is not what `cargo fmt` selects"
     );
-    let (_, after) = devenv
-        .split_once("qualityCrateNames = [")
-        .expect("devenv.nix defines qualityCrateNames");
-    let (quality_crates, _) = after
-        .split_once("];")
-        .expect("the qualityCrateNames list is closed");
-    let selected: Vec<&str> = quality_crates
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| line.trim_matches('"'))
-        .collect();
+    let selected = nix_list(&devenv, "qualityCrateNames");
 
     // The package name is the last path component for every member here; the
     // root package (`heph`) is not in `members` and is listed separately.

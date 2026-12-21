@@ -321,6 +321,22 @@ let
   ];
   qualityCrates = lib.concatMapStringsSep " " (c: "-p ${c}") qualityCrateNames;
 
+  # The members the `fuse-sandbox`-off passes leave out: `lint`'s `cargo tree
+  # -i fuser` probe and its `--no-default-features` clippy pass, and `fix`'s.
+  # Each depends on the root `heph` package with default features on, and
+  # cargo unifies features across the selection, so selecting any of them
+  # switches `fuse-sandbox` back on and the pass lints the feature-on arm (see
+  # the comment above `scripts.lint`). Exactly these and nothing more:
+  # `tests/root/lint_gate.rs` derives the set from the members' manifests and
+  # fails on a missing name or an extra one.
+  clippyExcludeNames = [
+    "e2e"
+    "plugingo-e2e"
+    "testkit"
+    "bench"
+  ];
+  clippyExcludes = lib.concatMapStringsSep " " (c: "--exclude ${c}") clippyExcludeNames;
+
   # Paths `rsync-to` leaves behind: build state, caches and VCS metadata.
   rsyncExcludes = [
     ".heph/"
@@ -637,10 +653,11 @@ in
   #     legs. Both axes are covered, so an `#[expect(clippy::…)]` that is
   #     unfulfilled only on `aarch64-unknown-linux-gnu` is caught there.
   #
-  # The flags are written out literally in both scripts rather than factored
-  # into a shared Nix variable on purpose: `tests/root/lint_gate.rs` guards them by
-  # reading this file, and a guard that reads back an interpolation hole rather
-  # than the flags guards nothing.
+  # The selection flags are written out in both scripts, except the feature-off
+  # passes' excludes, which come from `clippyExcludeNames` (`${clippyExcludes}`).
+  # `tests/root/lint_gate.rs` guards them by reading this file, and fills that
+  # hole from the list before checking, since a guard that reads back an
+  # interpolation hole rather than the flags guards nothing.
   scripts.lint.exec = ''
     set -euo pipefail
     echo '> clippy'
@@ -661,9 +678,9 @@ in
     # excluded members' default features would turn fuse-sandbox back on.
     unset __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS CARGO_UNSTABLE_FEATURE_UNIFICATION CARGO_RESOLVER_FEATURE_UNIFICATION
     echo '> checking --no-default-features really disables fuse-sandbox'
-    if fuser_tree=$(cargo tree --workspace --exclude e2e --exclude plugingo-e2e --exclude testkit --exclude bench --no-default-features --locked -i fuser 2>&1); then
+    if fuser_tree=$(cargo tree --workspace ${clippyExcludes} --no-default-features --locked -i fuser 2>&1); then
       echo "error: --no-default-features left 'fuser' in the dependency graph, so the pass below would lint the fuse-sandbox=on arm and the feature-off code is still covered by nothing." >&2
-      echo "       Some selected package pulls the root 'heph' package (or 'sandboxfuse') with default features on; exclude it here and in 'fix'." >&2
+      echo "       Some selected package pulls the root 'heph' package (or 'sandboxfuse') with default features on; add it to 'clippyExcludeNames' in devenv.nix." >&2
       printf '%s\n' "$fuser_tree" >&2
       exit 1
     elif ! printf '%s' "$fuser_tree" | grep -q 'did not match any packages'; then
@@ -680,7 +697,7 @@ in
       exit 1
     fi
     echo '> clippy --no-default-features'
-    cargo clippy --workspace --exclude e2e --exclude plugingo-e2e --exclude testkit --exclude bench --all-targets --no-default-features --locked -- -D warnings
+    cargo clippy --workspace ${clippyExcludes} --all-targets --no-default-features --locked -- -D warnings
     echo '> fmt'
     cargo fmt --check ${qualityCrates}
   '';
@@ -697,7 +714,7 @@ in
     cargo clippy --fix --workspace --all-targets --allow-dirty --allow-staged
     # Per-selection resolve for the feature-off arm, as in `lint`.
     unset __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS CARGO_UNSTABLE_FEATURE_UNIFICATION CARGO_RESOLVER_FEATURE_UNIFICATION
-    cargo clippy --fix --workspace --exclude e2e --exclude plugingo-e2e --exclude testkit --exclude bench --all-targets --no-default-features --allow-dirty --allow-staged
+    cargo clippy --fix --workspace ${clippyExcludes} --all-targets --no-default-features --allow-dirty --allow-staged
     cargo fmt ${qualityCrates}
   '';
   # Test everything. The default pass covers all crates with default features; the
