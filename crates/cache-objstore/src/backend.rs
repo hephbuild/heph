@@ -55,10 +55,7 @@ impl ObjStoreBackend {
     /// in-flight requests to the store via [`LimitStore`], so a wide build
     /// fan-out can't open thousands of simultaneous connections.
     pub fn new(store: Box<dyn ObjectStore>, prefix: ObjPath, max_concurrency: usize) -> Self {
-        Self::over(
-            Arc::new(LimitStore::new(store, max_concurrency)),
-            prefix,
-        )
+        Self::over(Arc::new(LimitStore::new(store, max_concurrency)), prefix)
     }
 
     /// [`new`](Self::new) over a store taken as is, with no request bound of

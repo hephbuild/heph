@@ -493,16 +493,17 @@ target(name = "check", driver = "bash", cache = False, out = [],
     }
 }
 
-/// The ambient identity object_store signs an uncredentialed cache's requests
-/// with: any key does, the fake checks no signature.
-fn signed(mut cmd: std::process::Command) -> std::process::Command {
-    cmd.env("AWS_ACCESS_KEY_ID", "heph-e2e")
+/// An ambient AWS identity in the command's environment. The plugin ignores
+/// it: a cache that names no credential sends unsigned requests, which
+/// `a_dlopened_backend_round_trips` checks.
+fn with_ambient_keys(mut cmd: std::process::Command) -> std::process::Command {
+    cmd.env("AWS_ACCESS_KEY_ID", "AKIDAMBIENTBINE2E")
         .env("AWS_SECRET_ACCESS_KEY", "heph-e2e");
     cmd
 }
 
 fn run(ws: &Workspace, dist: &Dist, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    let child = signed(ws.cmd(dist, args))
+    let child = with_ambient_keys(ws.cmd(dist, args))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -564,6 +565,13 @@ fn a_dlopened_backend_round_trips() -> anyhow::Result<()> {
             "the big blob is not stored whole\n{}",
             s3_report(&st)
         );
+        // The cache names no credential: its requests are unsigned, though
+        // the environment carries an AWS identity.
+        assert!(
+            st.authorizations.iter().all(String::is_empty),
+            "an uncredentialed cache signed: {:?}",
+            st.authorizations
+        );
     }
 
     // Exists: the latency probe is a HEAD.
@@ -597,7 +605,7 @@ fn a_dlopened_backend_round_trips() -> anyhow::Result<()> {
     // goes with it.
     s3.set_mode(Mode::Stall);
     let ws = shared.workspace(&dist, &s3.caches(""))?;
-    let child = signed(ws.cmd(&dist, &["run", "//p:check"]))
+    let child = with_ambient_keys(ws.cmd(&dist, &["run", "//p:check"]))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

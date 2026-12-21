@@ -129,7 +129,9 @@ impl CacheBackendFactory for Azure {
         let backend = match &self.source {
             StoreSource::Uri => open_backend(&req, ctx)?,
             #[cfg(test)]
-            StoreSource::Fixed(store) => ObjStoreBackend::over(Arc::clone(store), ObjPath::from("repo")),
+            StoreSource::Fixed(store) => {
+                ObjStoreBackend::over(Arc::clone(store), ObjPath::from("repo"))
+            }
         };
         // No remedy: a credentialed cache has the host's, and an unsigned
         // one has no credential to renew.

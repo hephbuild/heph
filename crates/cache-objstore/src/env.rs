@@ -252,7 +252,11 @@ mod tests {
     fn an_ambient_signing_setting_is_dropped() {
         for credentialed in [false, true] {
             let got = split(
-                &[("STORE_SECRET_KEY", "s"), ("STORE_REGION", "r"), ("PATH", "/bin")],
+                &[
+                    ("STORE_SECRET_KEY", "s"),
+                    ("STORE_REGION", "r"),
+                    ("PATH", "/bin"),
+                ],
                 credentialed,
             )
             .expect("split");
@@ -265,7 +269,11 @@ mod tests {
     /// naming no credential, and dropped on one that names one.
     #[test]
     fn a_heph_signing_setting_is_refused_without_a_credential() {
-        for name in ["HEPH_X_SECRET_KEY", "HEPH_CACHE_CI_SECRET_KEY", "heph_x_secret_key"] {
+        for name in [
+            "HEPH_X_SECRET_KEY",
+            "HEPH_CACHE_CI_SECRET_KEY",
+            "heph_x_secret_key",
+        ] {
             let Err(err) = split(&[(name, "s"), ("HEPH_X_REGION", "r")], false) else {
                 panic!("{name}: not refused");
             };

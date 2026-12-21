@@ -265,6 +265,7 @@ account key, SAS, client secret or bearer token (`AZURE_STORAGE_ACCOUNT_KEY`,
 `AZURE_STORAGE_SAS_KEY`, `AZURE_CLIENT_SECRET`, `AZURE_STORAGE_TOKEN`), not a
 federated token file (`AZURE_FEDERATED_TOKEN_FILE`), and not a managed
 identity. Such a variable in the environment is ignored.
+<!-- tested: crates/plugin-azure/src/tests.rs::an_uncredentialed_cache_sends_unsigned_requests_ignoring_ambient_credentials -->
 
 A cache with no `credential:` sends its requests unsigned. A container with
 public read access still reads; give that cache `write: false`, since an
@@ -274,6 +275,7 @@ refuses the first lookup, and the cache is off for the rest of the run:
 ```
 remote cache "shared": authentication failed (…); builds continue without it for the rest of this run. The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig
 ```
+<!-- tested: crates/plugin-azure/src/tests.rs::a_private_container_refusing_an_unsigned_cache_is_an_auth_failure -->
 <!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_plugin_refusal_names_credential_and_the_kinds -->
 
 Give the cache a credential, as in the next section.
@@ -301,7 +303,9 @@ set for heph on purpose, and heph does not read it. The cache is off from
 its first use, with a warning naming the variable (`` `HEPH_AZURE_USE_AZURE_CLI`
 would choose who signs this cache's requests, and heph does not read it:
 only the credential the cache names (`credential:`) signs them. Unset it ``).
+<!-- tested: crates/plugin-azure/src/tests.rs::a_heph_signing_setting_without_a_credential_is_refused -->
 On a cache with a `credential:`, such a setting is ignored.
+<!-- tested: crates/plugin-azure/src/tests.rs::a_credentialed_cache_signs_with_the_hosts_token -->
 
 ### Who signs: a credential
 
@@ -406,6 +410,7 @@ operation and the next target that misses locally fetches it again (see
 - `` `HEPH_AZURE_USE_AZURE_CLI` would choose who signs this cache's requests, and heph does not read it: only the credential the cache names (`credential:`) signs them. Unset it ``
   (or another signing setting under `HEPH_AZURE_` or `HEPH_CACHE_<NAME>_`):
   unset the variable, and give the cache a credential.
+  <!-- tested: crates/plugin-azure/src/tests.rs::a_heph_signing_setting_without_a_credential_is_refused -->
 - The cache reaches another account or endpoint than you expected: one
   `HEPH_AZURE_*` variable replaces the whole ambient `AZURE_*` environment,
   and `HEPH_CACHE_<NAME>_*` replaces both. Set everything the store needs in

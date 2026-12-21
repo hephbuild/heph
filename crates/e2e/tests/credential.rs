@@ -6119,14 +6119,14 @@ fn engine_with_cache(
 
 /// D23: `HEPH_S3_*` is the `aws` plugin's namespace, read by its backend from
 /// the environment the host hands it, and by nothing in core. With the plugin
-/// configured, an `s3://` cache signs with the namespace's key; without it the
-/// cache is refused at start (core does not serve `s3://` from those
-/// variables); and a core `http://` cache never signs with them.
+/// configured, an `s3://` cache that names no credential is refused from its
+/// first use when the namespace holds a key (only `credential:` signs), and
+/// otherwise reads the namespace's location settings and sends unsigned
+/// requests. Without the plugin the cache is refused at start (core does not
+/// serve `s3://` from those variables); and a core `http://` cache never signs
+/// with them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> {
-    const KEY_ID: &str = "AKIDHEPHNAMESPACE";
-    let _key = EnvVar::set("HEPH_S3_ACCESS_KEY_ID", KEY_ID);
-    let _secret = EnvVar::set("HEPH_S3_SECRET_ACCESS_KEY", "namespaced-secret");
     let _region = EnvVar::set("HEPH_S3_REGION", "us-east-1");
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("pkg"))?;
@@ -6134,8 +6134,32 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
         root.path().join("pkg").join("BUILD"),
         r#"target(name = "t", driver = "bash", run = "echo t > $OUT", out = "out.txt")"#,
     )?;
+    let local_cache = heph::engine::HomeDir::for_tests(root.path()).join("cache");
 
-    // The plugin reads the namespace: its requests carry the namespaced key.
+    // The plugin reads the namespace: a key there, on a cache with no
+    // credential, is refused before any request is sent.
+    {
+        let _key = EnvVar::set("HEPH_S3_ACCESS_KEY_ID", "AKIDHEPHNAMESPACE");
+        let _secret = EnvVar::set("HEPH_S3_SECRET_ACCESS_KEY", "namespaced-secret");
+        let (port, seen) = empty_cache_server()?;
+        let engine = engine_with_cache(
+            root.path(),
+            "s3://bucket/heph".to_owned(),
+            Some(format!("http://127.0.0.1:{port}")),
+            true,
+        )?;
+        common::run_drain(&engine, "//pkg:t").await;
+        drop(engine);
+        let seen = seen.lock().expect("seen").clone();
+        assert!(
+            seen.is_empty(),
+            "a cache refused for its HEPH_S3_ key still sent requests: {seen:?}"
+        );
+    }
+
+    // Without the key, the plugin still reads the namespace's location
+    // settings, and its requests are unsigned.
+    std::fs::remove_dir_all(&local_cache)?;
     let (port, seen) = empty_cache_server()?;
     let engine = engine_with_cache(
         root.path(),
@@ -6147,15 +6171,14 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
     drop(engine);
     let seen = seen.lock().expect("seen").clone();
     assert!(!seen.is_empty(), "the s3 cache was never read");
-    for auth in &seen {
-        assert!(
-            auth.as_deref()
-                .is_some_and(|a| a.contains(&format!("Credential={KEY_ID}/"))),
-            "signed with the HEPH_S3_ key: {auth:?}"
-        );
-    }
+    assert!(
+        seen.iter().all(Option::is_none),
+        "a cache with no credential signed: {seen:?}"
+    );
 
     // Core reads none of it: without the plugin, `s3://` is refused.
+    let _key = EnvVar::set("HEPH_S3_ACCESS_KEY_ID", "AKIDHEPHNAMESPACE");
+    let _secret = EnvVar::set("HEPH_S3_SECRET_ACCESS_KEY", "namespaced-secret");
     let err = engine_with_cache(root.path(), "s3://bucket/heph".to_owned(), None, false)
         .err()
         .context("no plugin provides s3://")?;
@@ -6166,7 +6189,7 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
     assert_eq!(missing.scheme, "s3");
 
     // Nor does core's own backend sign with it.
-    std::fs::remove_dir_all(heph::engine::HomeDir::for_tests(root.path()).join("cache"))?;
+    std::fs::remove_dir_all(&local_cache)?;
     let (port, seen) = empty_cache_server()?;
     let engine = engine_with_cache(
         root.path(),

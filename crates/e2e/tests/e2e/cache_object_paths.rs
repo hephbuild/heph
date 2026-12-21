@@ -68,7 +68,6 @@ fn object_paths_per_plugin_scheme_are_byte_identical_across_versions() {
     let env: Vec<(String, String)> = [
         ("AWS_REGION", "us-east-1"),
         ("AZURE_STORAGE_ACCOUNT_NAME", "a"),
-        ("HEPH_GCS_BEARER_TOKEN", "t"),
     ]
     .iter()
     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

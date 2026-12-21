@@ -777,7 +777,13 @@ impl ConfiguredCache {
                 crate::engine::remote_cache_credential::Accepts::http_for_tests(),
             )
         });
-        Self::with_credential(def, backend.into_backend(), Arc::default(), credential, None)
+        Self::with_credential(
+            def,
+            backend.into_backend(),
+            Arc::default(),
+            credential,
+            None,
+        )
     }
 
     /// A cache over `backend`, whose client reads `credential` (the cell made
@@ -3754,12 +3760,24 @@ mod tests {
             accepts: bearer.to_vec(),
         };
         for (def, accepts, want) in [
-            (cache("https://store.example/c", false), None, Unsigned::Https),
-            (cache("HTTPS://store.example/c", false), None, Unsigned::Https),
+            (
+                cache("https://store.example/c", false),
+                None,
+                Unsigned::Https,
+            ),
+            (
+                cache("HTTPS://store.example/c", false),
+                None,
+                Unsigned::Https,
+            ),
             (cache("https://store.example/c", true), None, Unsigned::No),
             (cache("http://store.example/c", false), None, Unsigned::No),
             (cache("memory:///c", false), None, Unsigned::No),
-            (cache("blob://c/p", false), Some(&bearer[..]), plugin.clone()),
+            (
+                cache("blob://c/p", false),
+                Some(&bearer[..]),
+                plugin.clone(),
+            ),
             (cache("blob://c/p", true), Some(&bearer[..]), Unsigned::No),
             // A backend that takes no credential: nothing to suggest.
             (cache("blob://c/p", false), Some(&[][..]), Unsigned::No),
@@ -3787,10 +3805,9 @@ mod tests {
         let two = Unsigned::Plugin {
             accepts: vec!["kv".to_owned(), "bearer".to_owned()],
         };
-        assert!(
-            auth_warning("master", &e, None, &two)
-                .ends_with("with `kv` or `bearer` material as `credential:` under the cache in .hephconfig"),
-        );
+        assert!(auth_warning("master", &e, None, &two).ends_with(
+            "with `kv` or `bearer` material as `credential:` under the cache in .hephconfig"
+        ),);
 
         // A signing setting refused at open, as the kit types it: the
         // variable, then the same hint.
@@ -3799,7 +3816,10 @@ mod tests {
         }))
         .context("open the cache backend `gcs` of plugin \"gcp\"");
         let msg = auth_warning("master", &refused, None, &one);
-        assert!(msg.contains("`HEPH_GCS_SERVICE_ACCOUNT_KEY` would choose who signs"), "{msg}");
+        assert!(
+            msg.contains("`HEPH_GCS_SERVICE_ACCOUNT_KEY` would choose who signs"),
+            "{msg}"
+        );
         assert!(!msg.contains('…'), "{msg}");
         assert!(
             msg.ends_with("with `bearer` material as `credential:` under the cache in .hephconfig"),

@@ -909,8 +909,6 @@ target(name = "tool", driver = "bash", entrypoint = True, deps = {"d": ":dep"},
         let mut child = ws
             .cmd(&dist, &["run", "//app:tool"])
             .env("HEPH_E2E_RAN", &ran)
-            .env("AWS_ACCESS_KEY_ID", "heph-e2e")
-            .env("AWS_SECRET_ACCESS_KEY", "heph-e2e")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

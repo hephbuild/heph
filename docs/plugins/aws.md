@@ -531,6 +531,9 @@ backend reads no identity of its own: not `AWS_ACCESS_KEY_ID`,
 the environment is ignored, so the identity
 `aws-actions/configure-aws-credentials` exports into a job does not sign the
 cache either.
+<!-- tested: crates/plugin-aws/src/backend/tests.rs::an_uncredentialed_cache_sends_unsigned_requests_ignoring_ambient_credentials -->
+<!-- tested: crates/plugin-aws/src/backend/tests.rs::s3_ambient_aws_credentials_never_reach_the_store -->
+<!-- tested: crates/bin-e2e/tests/cache_backend.rs::a_dlopened_backend_round_trips -->
 
 A cache with no `credential:` sends its requests unsigned. A public bucket
 still reads; give that cache `write: false`, since an unsigned upload is
@@ -540,6 +543,7 @@ and the cache is off for the rest of the run:
 ```
 remote cache "shared": authentication failed (…); builds continue without it for the rest of this run. The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `aws` material as `credential:` under the cache in .hephconfig
 ```
+<!-- tested: crates/plugin-aws/src/backend/tests.rs::a_private_bucket_refusing_an_unsigned_cache_is_an_auth_failure -->
 <!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_plugin_refusal_names_credential_and_the_kinds -->
 
 Give the cache a credential, as in the next section.
@@ -578,6 +582,10 @@ variable (`` `HEPH_S3_ACCESS_KEY_ID` would choose who signs this cache's
 requests, and heph does not read it: only the credential the cache names
 (`credential:`) signs them. Unset it ``). On a cache with a `credential:`,
 such a setting is ignored.
+<!-- tested: crates/plugin-aws/src/backend/tests.rs::a_heph_signing_setting_without_a_credential_is_refused -->
+<!-- tested: crates/plugin-aws/src/backend/tests.rs::s3_scoped_keys_without_a_credential_are_refused -->
+<!-- tested: crates/e2e/tests/credential.rs::env_namespaces_are_read_by_the_plugin_not_core -->
+<!-- tested: crates/plugin-aws/src/backend/tests.rs::a_credentialed_cache_signs_with_exactly_its_credential -->
 
 ### Who signs: a credential
 
@@ -728,6 +736,7 @@ place.
   (or another signing setting under `HEPH_S3_` or `HEPH_CACHE_<NAME>_`):
   unset the variable, and give the cache a credential, such as the `env`
   source for R2 keys in [Who signs: a credential](#who-signs-a-credential).
+  <!-- tested: crates/plugin-aws/src/backend/tests.rs::a_heph_signing_setting_without_a_credential_is_refused -->
 - A `400` with `ExpiredToken`: S3's answer to an expired session token. It
   turns the cache off for the run like any refused credential; the next run
   fetches the credential again.
