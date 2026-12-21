@@ -59,7 +59,6 @@ pub(crate) enum Phase {
     ScratchPrepare,
     CachePull,
     LocalCacheWrite,
-    RemoteCacheWrite,
 }
 
 impl Phase {
@@ -69,23 +68,7 @@ impl Phase {
             Phase::ScratchPrepare => "scratch prepare",
             Phase::CachePull => "cache pull",
             Phase::LocalCacheWrite => "cache write",
-            Phase::RemoteCacheWrite => "remote cache write",
         }
-    }
-
-    /// Runs on a background task *after* the build's critical path, so it is
-    /// never the reason a build feels stuck and must not appear in the live
-    /// "running longest" table.
-    ///
-    /// This matters more than it looks: `RemoteCacheWriteStart` is emitted
-    /// *before* the upload semaphore is acquired (deliberately — a queued push
-    /// should still render as in-flight, see
-    /// `crates/engine/src/engine/remote_cache.rs:1643`) and there are only
-    /// [16 slots](`MAX_CONCURRENT_UPLOADS`). At 20k targets that means ~20k
-    /// entries in flight with 16 actually uploading, so per-target rows would
-    /// flood the table with targets that are queued, not slow.
-    fn is_background(self) -> bool {
-        matches!(self, Phase::RemoteCacheWrite)
     }
 }
 
@@ -204,19 +187,25 @@ pub(crate) struct AdmissionWait {
 }
 
 impl AdmissionWait {
-    /// `//a:b waits for cpu 4 (2 free, 41s)`, the TUI's row text.
-    pub(crate) fn text(&self, now_ms: u64) -> String {
-        hcore::events::admission_wait_text(
-            &self.addr,
-            &self.pool,
-            self.unit,
-            self.need,
-            self.free,
-            self.yielding_to.as_ref().map(|(to, unit)| (to, *unit)),
-            self.removals_pending,
-            &hcore::units::human_duration(std::time::Duration::from_millis(
-                now_ms.saturating_sub(self.since_ms),
-            )),
+    /// ``` `//a:b` waits for cpu 4 (2 free, 41s) ```: the TUI's row, in the
+    /// same words, with the address as a code span.
+    pub(crate) fn markdown(&self, now_ms: u64) -> String {
+        let words = hcore::events::AdmissionWaitWords {
+            pool: &self.pool,
+            unit: self.unit,
+            need: self.need,
+            free: self.free,
+            yielding_to: self.yielding_to.as_ref().map(|(to, unit)| (to, *unit)),
+            removals_pending: self.removals_pending,
+        };
+        let waited = hcore::units::human_duration(std::time::Duration::from_millis(
+            now_ms.saturating_sub(self.since_ms),
+        ));
+        format!(
+            "`{}` waits for {} {}",
+            crate::render::addr_cell(&self.addr),
+            words.wants(),
+            words.detail(Some(&waited))
         )
     }
 }
@@ -296,9 +285,18 @@ pub(crate) struct Tally {
     /// Bounded by the admission queue.
     admission_waits: FxHashMap<Box<str>, AdmissionWait>,
 
-    /// In-flight background cache uploads, rendered as one aggregate row rather
-    /// than thousands of per-target ones. See [`Phase::is_background`].
-    background_ops: usize,
+    /// Remote cache uploads started and ended, rendered as one aggregate bar
+    /// rather than thousands of per-target rows.
+    ///
+    /// Counted from the events alone, never from a target's live record: an
+    /// upload is a background task that runs *after* the build's critical
+    /// path, so its target's `ResultEnd` (which drops the record) can arrive
+    /// between its Start and End. And `RemoteCacheWriteStart` is emitted
+    /// *before* the upload takes one of the engine's 16 upload slots, so at
+    /// 20k targets ~20k are started with 16 actually uploading: a per-target
+    /// row would list targets that are queued, not slow.
+    uploads_started: usize,
+    uploads_done: usize,
 
     counters: Counters,
     /// Folded from `CacheOutcome` / `CacheHitRebuilt` only.
@@ -316,7 +314,6 @@ pub(crate) struct Tally {
     /// Cache misses per package, for the rollup that replaces a per-target list.
     misses_by_pkg: FxHashMap<Box<str>, usize>,
 
-    max_workers: usize,
     /// Each pool's unit name, from `RequestConfig`, so a wait row shows its
     /// amounts the way the pool's are written.
     pool_units: std::collections::BTreeMap<String, String>,
@@ -389,14 +386,15 @@ impl Tally {
         // four of which this renderer wants.
         match &ev.kind {
             BuildEventKind::RequestConfig {
-                max_workers,
+                // Not rendered: a busy-worker count did not tell a reader
+                // anything the progress bar and the wait rows do not.
+                max_workers: _,
                 fail_fast,
                 scratch_disabled,
                 // Pool capacities; the report does not render them yet.
                 resources: _,
                 units,
             } => {
-                self.max_workers = *max_workers;
                 self.pool_units.clone_from(units);
                 self.fail_fast = *fail_fast;
                 self.scratch_disabled = *scratch_disabled;
@@ -518,12 +516,14 @@ impl Tally {
             BuildEventKind::LocalCacheWriteStart { addr } => {
                 self.start_phase(addr, Phase::LocalCacheWrite, ev.at_unix_ms);
             }
-            BuildEventKind::RemoteCacheWriteStart { addr } => {
-                self.start_phase(addr, Phase::RemoteCacheWrite, ev.at_unix_ms);
+            BuildEventKind::RemoteCacheWriteStart { .. } => {
+                self.uploads_started = self.uploads_started.saturating_add(1);
+            }
+            BuildEventKind::RemoteCacheWriteEnd { .. } => {
+                self.uploads_done = self.uploads_done.saturating_add(1);
             }
             BuildEventKind::RemoteCacheReadEnd { addr, .. }
-            | BuildEventKind::LocalCacheWriteEnd { addr, .. }
-            | BuildEventKind::RemoteCacheWriteEnd { addr, .. } => {
+            | BuildEventKind::LocalCacheWriteEnd { addr, .. } => {
                 self.clear_phase(addr);
             }
 
@@ -697,9 +697,6 @@ impl Tally {
     }
 
     fn start_phase(&mut self, addr: &str, phase: Phase, at: u64) {
-        if phase.is_background() {
-            self.background_ops = self.background_ops.saturating_add(1);
-        }
         self.ensure(addr, at);
         if let Some(rec) = self.live.get_mut(addr) {
             rec.phase = Some((phase, at));
@@ -707,11 +704,8 @@ impl Tally {
     }
 
     fn clear_phase(&mut self, addr: &str) {
-        if let Some(rec) = self.live.get_mut(addr)
-            && let Some((phase, _)) = rec.phase.take()
-            && phase.is_background()
-        {
-            self.background_ops = self.background_ops.saturating_sub(1);
+        if let Some(rec) = self.live.get_mut(addr) {
+            rec.phase = None;
         }
     }
 
@@ -858,10 +852,6 @@ impl Tally {
         &self.roots
     }
 
-    pub(crate) fn max_workers(&self) -> usize {
-        self.max_workers
-    }
-
     pub(crate) fn fail_fast(&self) -> bool {
         self.fail_fast
     }
@@ -898,18 +888,10 @@ impl Tally {
         v
     }
 
-    /// Targets currently inside a *foreground* phase — the denominator for
-    /// "workers busy". Background cache uploads are excluded; they are not
-    /// occupying a worker slot the build is waiting on.
-    pub(crate) fn active_foreground(&self) -> usize {
-        self.live
-            .values()
-            .filter(|r| r.phase.is_some_and(|(p, _)| !p.is_background()))
-            .count()
-    }
-
-    pub(crate) fn background_ops(&self) -> usize {
-        self.background_ops
+    /// Remote cache uploads as `(done, started)`. `started` grows while the
+    /// build runs: it counts every upload queued so far, not a final total.
+    pub(crate) fn uploads(&self) -> (usize, usize) {
+        (self.uploads_done, self.uploads_started)
     }
 
     /// `(done, total, total_is_final)` over the matched top-level set.
@@ -951,9 +933,6 @@ impl Tally {
             let Some((phase, since)) = rec.phase else {
                 continue;
             };
-            if phase.is_background() {
-                continue;
-            }
             let elapsed = now_ms.saturating_sub(since);
             if elapsed < threshold_ms {
                 continue;
@@ -1446,8 +1425,30 @@ mod tests {
         let (rows, total) = t.running_longest(600_000, 30_000, 6);
         assert!(rows.is_empty(), "background uploads are not slow targets");
         assert_eq!(total, 0);
-        assert_eq!(t.background_ops(), 5_000, "surfaced as one aggregate count");
-        assert_eq!(t.active_foreground(), 0, "not occupying worker slots");
+        assert_eq!(t.uploads(), (0, 5_000), "surfaced as one aggregate count");
+    }
+
+    /// The upload is a background task: the target's `ResultEnd` can arrive
+    /// between its upload's Start and End. The count must still come back
+    /// down when the upload ends.
+    #[test]
+    fn an_upload_that_outlives_its_target_is_still_counted_done() {
+        let mut t = Tally::default();
+        t.apply(&ev(
+            0,
+            BuildEventKind::RemoteCacheWriteStart {
+                addr: "//a:x".into(),
+            },
+        ));
+        exec(&mut t, "//a:x", 1, 2);
+        t.apply(&ev(
+            3,
+            BuildEventKind::RemoteCacheWriteEnd {
+                addr: "//a:x".into(),
+                error: None,
+            },
+        ));
+        assert_eq!(t.uploads(), (1, 1), "nothing is still uploading");
     }
 
     #[test]
@@ -1842,12 +1843,12 @@ mod tests {
         t.apply(&ev(5_000, start("//a:c", 500_000)));
         let (waits, total) = t.admission_waits(5);
         assert_eq!(total, 2);
-        let rows: Vec<String> = waits.iter().map(|w| w.text(42_000)).collect();
+        let rows: Vec<String> = waits.iter().map(|w| w.markdown(42_000)).collect();
         assert_eq!(
             rows,
             [
-                "//a:b waits for cpu 4 (2 free, 41s)",
-                "//a:c waits for cpu 0.5 (2 free, 37s)",
+                "`//a:b` waits for cpu 4 (2 free, 41s)",
+                "`//a:c` waits for cpu 0.5 (2 free, 37s)",
             ],
             "longest first"
         );
@@ -1900,8 +1901,8 @@ mod tests {
         ));
         let (waits, _) = t.admission_waits(5);
         assert_eq!(
-            waits.iter().map(|w| w.text(2_000)).collect::<Vec<_>>(),
-            ["//a:b waits for scratch_disk 4.0 GiB (1.0 GiB free, 1s)"]
+            waits.iter().map(|w| w.markdown(2_000)).collect::<Vec<_>>(),
+            ["`//a:b` waits for scratch_disk 4.0 GiB (1.0 GiB free, 1s)"]
         );
     }
 
@@ -1937,8 +1938,8 @@ mod tests {
         ));
         let (waits, _) = t.admission_waits(5);
         assert_eq!(
-            waits.iter().map(|w| w.text(2_000)).collect::<Vec<_>>(),
-            ["//a:b waits for cpu 1 (3 free, yielding to a scratch_disk 4.0 GiB run, 1s)"]
+            waits.iter().map(|w| w.markdown(2_000)).collect::<Vec<_>>(),
+            ["`//a:b` waits for cpu 1 (3 free, yielding to a scratch_disk 4.0 GiB run, 1s)"]
         );
     }
 

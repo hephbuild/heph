@@ -182,7 +182,7 @@ fn one_line(msg: &str, max: usize) -> String {
     truncate_chars(first.trim(), max)
 }
 
-fn addr_cell(addr: &str) -> String {
+pub(crate) fn addr_cell(addr: &str) -> String {
     truncate_chars(addr, MAX_ADDR_CHARS)
 }
 
@@ -199,18 +199,23 @@ fn fmt_count(n: usize) -> String {
     hcore::units::thousands(n)
 }
 
-/// A 20-cell progress bar. Unicode blocks rather than an image: a badge would be
-/// an external HTTP dependency inside a build report.
-fn progress_bar(done: usize, total: usize) -> String {
-    const CELLS: usize = 20;
+/// Cells in the build's progress bar.
+const PROGRESS_CELLS: usize = 20;
+/// Cells in the upload backlog's bar: half the build's, so it reads as
+/// secondary.
+const UPLOAD_CELLS: usize = 10;
+
+/// A progress bar of `cells` cells. Unicode blocks rather than an image: a
+/// badge would be an external HTTP dependency inside a build report.
+fn progress_bar(done: usize, total: usize, cells: usize) -> String {
     if total == 0 {
-        return "░".repeat(CELLS);
+        return "░".repeat(cells);
     }
-    let filled = (done.saturating_mul(CELLS))
+    let filled = (done.saturating_mul(cells))
         .saturating_div(total)
-        .min(CELLS);
-    let mut s = String::with_capacity(CELLS * 3);
-    for i in 0..CELLS {
+        .min(cells);
+    let mut s = String::with_capacity(cells.saturating_mul(3));
+    for i in 0..cells {
         s.push(if i < filled { '█' } else { '░' });
     }
     s
@@ -329,38 +334,31 @@ pub(crate) fn render_live(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> Stri
     b.finish()
 }
 
-/// The progress bar, busy workers, the freshness clock and background uploads.
+/// The progress bar, the freshness clock and the upload backlog.
 fn push_progress(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
     let (done, total, _) = t.progress();
-    let workers = if t.max_workers() > 0 {
-        format!(
-            " · {}/{} workers busy",
-            fmt_count(t.active_foreground().min(t.max_workers())),
-            fmt_count(t.max_workers())
-        )
-    } else {
-        String::new()
-    };
     let pct = if total > 0 {
         done.saturating_mul(100).saturating_div(total)
     } else {
         0
     };
     b.push(&format!(
-        "`{}` {}%{} · updated {}\n",
-        progress_bar(done, total),
+        "`{}` {}% · updated {}\n",
+        progress_bar(done, total, PROGRESS_CELLS),
         pct,
-        workers,
         fmt_clock(ctx.now_ms),
     ));
 
-    if t.background_ops() > 0 {
-        // One aggregate row, never per-target: `RemoteCacheWriteStart` fires
-        // before the upload semaphore is acquired, so at 20k targets this is
-        // ~20k entries with 16 actually uploading.
+    // A backlog of remote cache uploads gets its own, smaller bar: one
+    // aggregate line, never per-target rows (see `Tally::uploads`). Its total
+    // is the uploads queued so far, so it can move back as more are queued.
+    let (uploaded, queued) = t.uploads();
+    if uploaded < queued {
         b.push(&format!(
-            "↑ {} cache uploads in flight (background)\n",
-            fmt_count(t.background_ops())
+            "<sub>↑ cache uploads `{}` {} / {}</sub>\n",
+            progress_bar(uploaded, queued, UPLOAD_CELLS),
+            fmt_count(uploaded),
+            fmt_count(queued),
         ));
     }
 }
@@ -592,7 +590,7 @@ fn push_lock_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
 }
 
 /// Targets waiting for their resources to fit, as the TUI's `⧗` rows:
-/// `⧗ //a:b waits for cpu 4 (2 free, 41s)`. The engine announces only
+/// ``⧗ `//a:b` waits for cpu 4 (2 free, 41s)``. The engine announces only
 /// waits past its notice threshold, so every open one is shown (up to the cap).
 fn push_admission_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
     let (waits, total) = t.admission_waits(LIVE_LOCK_ROWS);
@@ -605,7 +603,7 @@ fn push_admission_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
         if total == 1 { "" } else { "s" }
     ));
     for w in &waits {
-        let row = format!("- ⧗ {}\n", w.text(ctx.now_ms));
+        let row = format!("- ⧗ {}\n", w.markdown(ctx.now_ms));
         if !b.push(&row) {
             break;
         }
@@ -1341,11 +1339,35 @@ mod tests {
             ));
         }
         let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
-        assert!(md.contains("↑ 5,000 cache uploads in flight"), "{md}");
         assert!(
-            !md.contains("remote cache write |"),
-            "never per-target rows: {md}"
+            md.contains("<sub>↑ cache uploads `░░░░░░░░░░` 0 / 5,000</sub>\n"),
+            "{md}"
         );
+        assert!(!md.contains("pkg:t"), "never per-target rows: {md}");
+
+        for i in 0..1_250 {
+            t.apply(&ev(
+                1,
+                BuildEventKind::RemoteCacheWriteEnd {
+                    addr: format!("//pkg:t{i}"),
+                    error: None,
+                },
+            ));
+        }
+        let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
+        assert!(md.contains("`██░░░░░░░░` 1,250 / 5,000</sub>"), "{md}");
+
+        for i in 1_250..5_000 {
+            t.apply(&ev(
+                2,
+                BuildEventKind::RemoteCacheWriteEnd {
+                    addr: format!("//pkg:t{i}"),
+                    error: None,
+                },
+            ));
+        }
+        let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
+        assert!(!md.contains("cache uploads"), "no backlog, no bar: {md}");
     }
 
     #[test]
@@ -1382,7 +1404,7 @@ mod tests {
         let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
         assert!(md.contains("1 target waiting for resources"), "{md}");
         assert!(
-            md.contains("- ⧗ //a:b waits for cpu 4 (2 free, 41s)\n"),
+            md.contains("- ⧗ `//a:b` waits for cpu 4 (2 free, 41s)\n"),
             "{md}"
         );
         t.apply(&ev(
@@ -1414,7 +1436,7 @@ mod tests {
         ));
         let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
         assert!(
-            md.contains("- ⧗ //a:b waits for cpu 4 (2 free, 41s)\n"),
+            md.contains("- ⧗ `//a:b` waits for cpu 4 (2 free, 41s)\n"),
             "{md}"
         );
         t.apply(&ev(
@@ -1613,20 +1635,25 @@ mod tests {
     fn a_closed_build_drops_everything_that_describes_work_in_progress() {
         // The comment's last write renders the live view of a closed tally. A
         // failure used to keep "still running" in it forever, and the progress
-        // bar, busy workers, the freshness clock and the running rows stayed
-        // whether the build failed or not.
+        // bar, the freshness clock, the upload backlog and the running rows
+        // stayed whether the build failed or not.
         let in_progress = [
             "still running",
             "Build continues",
             "% · ",
-            "workers busy",
             "updated ",
-            "cache uploads in flight",
+            "cache uploads",
             "Running longest",
             "slow:running",
         ];
         for failing in [0, 1] {
             let mut t = build(100, failing, 0);
+            t.apply(&ev(
+                0,
+                BuildEventKind::RemoteCacheWriteStart {
+                    addr: "//up:loading".into(),
+                },
+            ));
             t.apply(&ev(
                 0,
                 BuildEventKind::ExecuteStart {
@@ -1642,7 +1669,8 @@ mod tests {
                 },
             ));
             let open = render_live(&t, &ctx("heph run //...", 600_000), LIVE_SECTION_BUDGET);
-            assert!(open.contains("workers busy"), "{open}");
+            assert!(open.contains("updated "), "{open}");
+            assert!(open.contains("cache uploads"), "{open}");
             assert!(open.contains("slow:running"), "{open}");
             t.set_closed();
             let md = render_live(&t, &ctx("heph run //...", 600_000), LIVE_SECTION_BUDGET);
@@ -1719,10 +1747,62 @@ mod tests {
                 units: Default::default(),
             },
         ));
+        for i in 0..6_998 {
+            t.apply(&ev(
+                3,
+                BuildEventKind::RemoteCacheWriteStart {
+                    addr: format!("//up:t{i}"),
+                },
+            ));
+        }
+        for i in 0..1_203 {
+            t.apply(&ev(
+                4,
+                BuildEventKind::RemoteCacheWriteEnd {
+                    addr: format!("//up:t{i}"),
+                    error: None,
+                },
+            ));
+        }
+        t.apply(&ev(
+            5,
+            BuildEventKind::ScratchLockWaitStart {
+                addr: "//mgmt/fuse:node_modules".into(),
+                scratch: "//mgmt/fuse/txlinker:_node_modules_npm_cache".into(),
+                access: "exclusive".into(),
+                holder_pid: None,
+            },
+        ));
+        t.apply(&ev(
+            894_005,
+            BuildEventKind::ScratchLockWaitEnd {
+                addr: "//mgmt/fuse:node_modules".into(),
+                scratch: "//mgmt/fuse/txlinker:_node_modules_npm_cache".into(),
+            },
+        ));
+        t.apply(&ev(
+            341_000,
+            BuildEventKind::AdmissionWaitStart {
+                addr: "//mgmt/go/@heph/go/thirdparty/github.com/spf13/pflag@v1.0.10:_golist".into(),
+                pool: "cpu".into(),
+                need: 1_000_000,
+                free: 0,
+                ahead: 6,
+                removals_pending: None,
+                yielding_to: None,
+            },
+        ));
         println!("\n===== LIVE, healthy =====\n");
         println!(
             "{}",
-            render_live(&t, &ctx("run //...", 374_000), COMMENT_LIMIT)
+            render_live(
+                &t,
+                &ctx(
+                    "heph run -e `label(format-check) || label(lint-check) || label(test)`",
+                    374_000
+                ),
+                COMMENT_LIMIT
+            )
         );
 
         let t2 = build(20_000, 2, 4_117);
@@ -1809,7 +1889,7 @@ mod tests {
 
         let out = render_live(&t, &ctx("Build", 60_000), 100_000);
         assert!(out.contains("| `//build:gocache` | 1 |"), "{out}");
-        assert!(out.contains("workers busy"), "{out}");
+        assert!(out.contains("updated "), "{out}");
         assert_tables_closed(&out);
     }
 

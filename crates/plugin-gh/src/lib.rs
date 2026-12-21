@@ -187,8 +187,30 @@ const MAX_COMMAND_LABEL: usize = 120;
 ///   towards publishing a `--token hunter2`.
 ///
 /// Everything after `--` is an entrypoint's own arguments and is never shown.
-fn command_label() -> String {
-    command_label_from(std::env::args().skip(1))
+fn command_parts() -> Vec<LabelPart> {
+    command_parts_from(std::env::args().skip(1))
+}
+
+/// One shown piece of the heph command, kept apart so the heading can render
+/// each piece in its own way.
+#[derive(Debug)]
+enum LabelPart {
+    /// A subcommand name or a label.
+    Word(String),
+    /// A target selector, shown as code in the heading.
+    Selector(String),
+    /// A query expression, cleaned by [`clean_code`].
+    Expr(String),
+}
+
+impl LabelPart {
+    /// The part in the plain label: the comment's keys.
+    fn plain(&self) -> String {
+        match self {
+            LabelPart::Word(w) | LabelPart::Selector(w) => w.clone(),
+            LabelPart::Expr(e) => format!("-e `{e}`"),
+        }
+    }
 }
 
 /// A target selector: always safe to show, since a secret does not look like
@@ -208,21 +230,86 @@ fn is_word(arg: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-/// A query expression as a code span. Backticks and angle brackets are
-/// dropped: the first could close the span, the second open an HTML comment
-/// inside a body whose sections are delimited by HTML comments.
-fn expr_part(expr: &str) -> String {
-    let clean: String = expr
+/// Text for a code span. Backticks and angle brackets are dropped: the first
+/// could close the span, the second open an HTML comment inside a body whose
+/// sections are delimited by HTML comments.
+fn clean_code(text: &str) -> String {
+    let clean: String = text
         .chars()
         .filter(|c| !matches!(c, '`' | '<' | '>') && !c.is_control())
         .collect();
-    format!("-e `{}`", clean.trim())
+    clean.trim().to_string()
 }
 
-/// The filtering behind [`command_label`], over a supplied argument list so it
+/// The command as plain text, capped: what the comment and its sections are
+/// keyed on. Unchanged by the heading's markup, so a heph that renders the
+/// heading differently still finds the sections an older one wrote.
+fn plain_label(parts: &[LabelPart]) -> String {
+    let joined = parts
+        .iter()
+        .map(LabelPart::plain)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.chars().count() <= MAX_COMMAND_LABEL {
+        return joined;
+    }
+    joined
+        .chars()
+        .take(MAX_COMMAND_LABEL)
+        .chain(std::iter::once('…'))
+        .collect()
+}
+
+/// The command as markdown, for the heading: every target selector and the
+/// query expression are code spans. Capped at [`MAX_COMMAND_LABEL`]
+/// characters of text, and a part cut by the cap keeps its span closed.
+fn heading_label(parts: &[LabelPart]) -> String {
+    let mut out = String::new();
+    let mut left = MAX_COMMAND_LABEL;
+    for part in parts {
+        if !out.is_empty() {
+            if left == 0 {
+                out.push('…');
+                break;
+            }
+            out.push(' ');
+            left = left.saturating_sub(1);
+        }
+        let (prefix, text, code) = match part {
+            LabelPart::Word(w) => ("", w.clone(), false),
+            LabelPart::Selector(s) => ("", clean_code(s), true),
+            LabelPart::Expr(e) => ("-e ", e.clone(), true),
+        };
+        let budget = left.saturating_sub(prefix.len());
+        let cut = text.chars().count() > budget;
+        let shown: String = if cut {
+            text.chars()
+                .take(budget)
+                .chain(std::iter::once('…'))
+                .collect()
+        } else {
+            text
+        };
+        out.push_str(prefix);
+        if code {
+            out.push('`');
+            out.push_str(&shown);
+            out.push('`');
+        } else {
+            out.push_str(&shown);
+        }
+        if cut {
+            break;
+        }
+        left = budget.saturating_sub(shown.chars().count());
+    }
+    out
+}
+
+/// The filtering behind [`command_parts`], over a supplied argument list so it
 /// can be tested without depending on how the test harness was invoked.
-fn command_label_from(args: impl Iterator<Item = String>) -> String {
-    let mut parts: Vec<String> = Vec::new();
+fn command_parts_from(args: impl Iterator<Item = String>) -> Vec<LabelPart> {
+    let mut parts: Vec<LabelPart> = Vec::new();
     // The previous argument was a flag with no `=value`: this one may be its
     // value, so it is shown only if it is a selector.
     let mut after_flag = false;
@@ -233,7 +320,7 @@ fn command_label_from(args: impl Iterator<Item = String>) -> String {
             break;
         }
         if std::mem::take(&mut expr_next) {
-            parts.push(expr_part(&arg));
+            parts.push(LabelPart::Expr(clean_code(&arg)));
             continue;
         }
         if arg == "-e" || arg == "--expr" {
@@ -241,7 +328,7 @@ fn command_label_from(args: impl Iterator<Item = String>) -> String {
             continue;
         }
         if let Some(expr) = arg.strip_prefix("--expr=") {
-            parts.push(expr_part(expr));
+            parts.push(LabelPart::Expr(clean_code(expr)));
             after_flag = false;
             continue;
         }
@@ -250,19 +337,13 @@ fn command_label_from(args: impl Iterator<Item = String>) -> String {
             continue;
         }
         let maybe_flag_value = std::mem::take(&mut after_flag);
-        if is_selector(&arg) || (!maybe_flag_value && is_word(&arg)) {
-            parts.push(arg);
+        if is_selector(&arg) {
+            parts.push(LabelPart::Selector(arg));
+        } else if !maybe_flag_value && is_word(&arg) {
+            parts.push(LabelPart::Word(arg));
         }
     }
-    let joined = parts.join(" ");
-    if joined.chars().count() <= MAX_COMMAND_LABEL {
-        return joined;
-    }
-    joined
-        .chars()
-        .take(MAX_COMMAND_LABEL)
-        .chain(std::iter::once('…'))
-        .collect()
+    parts
 }
 
 /// A link to the current workflow run, when the Actions env provides one.
@@ -1268,8 +1349,10 @@ fn response_etag(resp: &reqwest::blocking::Response) -> Option<String> {
 
 struct Inner {
     tally: Mutex<Tally>,
-    /// The summary H2 + comment heading: `heph <command>`.
+    /// The summary H2 + comment heading: `heph <command>`, markdown.
     title: String,
+    /// `heph <command>` as plain text, for the JSON document.
+    command: String,
     /// Final step-summary path; `None` disables the end-of-run file write.
     summary_path: Option<PathBuf>,
     /// Live sticky-comment updater; `None` when not running under Actions (or no
@@ -1393,7 +1476,7 @@ impl Inner {
                 &t,
                 &counters,
                 elapsed,
-                &self.title,
+                &self.command,
                 json_path_str.as_deref(),
             );
             match serde_json::to_vec_pretty(&doc) {
@@ -1536,11 +1619,12 @@ impl GhaHook {
             );
         }
         // The plugin shares the heph process, so its args ARE the heph command.
-        let command = command_label();
-        let title = if command.is_empty() {
+        let parts = command_parts();
+        let command = plain_label(&parts);
+        let title = if parts.is_empty() {
             "heph".to_string()
         } else {
-            format!("heph {command}")
+            format!("heph {}", heading_label(&parts))
         };
         let run_url = run_url_from_env();
 
@@ -1564,6 +1648,11 @@ impl GhaHook {
         let inner = Arc::new(Inner {
             tally: Mutex::new(Tally::default()),
             title,
+            command: if command.is_empty() {
+                "heph".to_string()
+            } else {
+                format!("heph {command}")
+            },
             summary_path,
             comment,
             stop: AtomicBool::new(false),
@@ -2543,7 +2632,49 @@ mod tests {
     }
 
     fn label_from(args: &[&str]) -> String {
-        command_label_from(args.iter().map(|s| (*s).to_string()))
+        plain_label(&command_parts_from(args.iter().map(|s| (*s).to_string())))
+    }
+
+    fn heading_from(args: &[&str]) -> String {
+        heading_label(&command_parts_from(args.iter().map(|s| (*s).to_string())))
+    }
+
+    #[test]
+    fn the_heading_shows_every_target_as_code() {
+        assert_eq!(
+            heading_from(&["run", "test", "//a:b", "//c/..."]),
+            "run test `//a:b` `//c/...`"
+        );
+        assert_eq!(heading_from(&["query", "..."]), "query `...`");
+        assert_eq!(
+            heading_from(&["run", "-e", "label(test) || //a:b"]),
+            "run -e `label(test) || //a:b`"
+        );
+        // A selector cannot break out of its span.
+        assert_eq!(heading_from(&["run", "//a`b<c>"]), "run `//abc`");
+        // The keys stay on the plain label, so a heph that renders the heading
+        // this way still finds the sections an older one wrote.
+        assert_eq!(label_from(&["run", "test", "//a:b"]), "run test //a:b");
+    }
+
+    #[test]
+    fn a_capped_heading_keeps_its_code_spans_closed() {
+        let long: Vec<String> = (0..100).map(|i| format!("//pkg{i}:target")).collect();
+        let refs: Vec<&str> = long.iter().map(String::as_str).collect();
+        let out = heading_from(&refs);
+        assert_eq!(out.matches('`').count() % 2, 0, "unbalanced: {out}");
+        assert!(out.ends_with('`') || out.ends_with('…'), "{out}");
+        let text = out.replace('`', "");
+        assert!(
+            text.chars().count() <= MAX_COMMAND_LABEL + 1,
+            "capped: {out}"
+        );
+
+        let expr = "x".repeat(500);
+        let out = heading_from(&["run", "-e", &expr]);
+        assert!(out.starts_with("run -e `x"), "{out}");
+        assert!(out.ends_with("x…`"), "the span is closed: {out}");
+        assert!(out.chars().count() <= MAX_COMMAND_LABEL + 3, "{out}");
     }
 
     fn hook_with(summary: &std::path::Path, json: &std::path::Path) -> GhaHook {
