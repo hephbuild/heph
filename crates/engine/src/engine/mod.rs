@@ -33,6 +33,7 @@ pub mod credential;
 mod credential_claims;
 pub mod credential_flight;
 pub mod credential_presenter;
+pub(crate) mod credential_sandbox;
 pub mod credential_socket;
 pub mod credential_store;
 mod cwd;

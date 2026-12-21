@@ -2793,15 +2793,31 @@ JSON""")
     )
 }
 
+/// What another request's walk of the T1 credential queues behind the holder
+/// for.
+#[derive(Clone, Copy)]
+enum T1Blocker {
+    /// S0's probe builds the runner it probes under; S0 is then skipped.
+    Runner,
+    /// S0 runs from a tool that does not resolve until the other request
+    /// walks, so that walk picks S0 and its phase B builds S0's kept tool
+    /// sandbox.
+    ToolSandbox,
+}
+
+/// The CLI `//tools:cli` builds in the [`T1Blocker::ToolSandbox`] rows.
+const T1_TOOL_CLI: &str = "heph-t1-tool-cli";
+
 /// T1. A running target refreshes its credential while another request's
-/// first fetch of that credential waits for the slot the target holds, to
-/// build the runner its first source probes under.
+/// first fetch of that credential waits for the slot the target holds: to
+/// build the runner its first source probes under, or (phase B) to build
+/// the kept sandbox of its winner's tools.
 ///
 /// The refresh must not wait on that first fetch: it answers fresh material,
-/// the holder then ends, and the other request's build of the runner gets the
-/// slot.
+/// the holder then ends, and the other request's build gets the slot.
 async fn refresh_while_another_walk_waits_for_admission(
     ws: &htestkit::Workspace,
+    blocker: T1Blocker,
 ) -> anyhow::Result<()> {
     use heph::engine::credential::Chain;
     use heph::engine::{OutputMatcher, ResultOptions};
@@ -2811,18 +2827,35 @@ async fn refresh_while_another_walk_waits_for_admission(
     let gate = gates.path().join("open");
     let counter = gates.path().join("acquisitions");
     let expiry = gates.path().join("expiry");
-    ws.write_build_file("r", &wrap_runner("r", ""));
-    // S0 probes under `//r:r` for a program that is nowhere, so it is
-    // skipped, but only once the runner is built. S1 lives four seconds the
-    // first time and ten minutes after.
+    let s0 = match blocker {
+        // S0 probes under `//r:r` for a program that is nowhere, so it is
+        // skipped, but only once the runner is built.
+        T1Blocker::Runner => {
+            ws.write_build_file("r", &wrap_runner("r", ""));
+            r#"heph.auth.exec(["heph-t1-absent-program"], runner = "//r:r",
+                          fields = {"token": "token"})"#
+                .to_owned()
+        }
+        // S0's tool package fails to evaluate, so the holder's walk skips
+        // S0. It is fixed before the other request walks: an evaluated
+        // package is kept for the engine's life, a failed one is evaluated
+        // again by the next request.
+        T1Blocker::ToolSandbox => {
+            ws.write_build_file("tools", r#"fail("the tool is not there yet")"#);
+            format!(
+                r#"heph.auth.exec(["{T1_TOOL_CLI}"], tools = ["//tools:cli"],
+                          fields = {{"token": "token"}})"#
+            )
+        }
+    };
+    // S1 lives four seconds the first time and ten minutes after.
     ws.write_build_file(
         "auth",
         &format!(
             r#"
 target(name = "c", driver = "auth.credential",
        sources = [
-           heph.auth.exec(["heph-t1-absent-program"], runner = "//r:r",
-                          fields = {{"token": "token"}}),
+           {s0},
            heph.auth.exec(["sh", "-c",
                "echo x >> '{c}'; n=$(($(wc -l < '{c}'))); if [ \"$n\" = 1 ]; then e=$(($(date +%s)+4)); echo $e > '{e}'; printf '{{\"token\":\"v%s\",\"expires\":\"%s\"}}' \"$n\" \"$e\"; else printf '{{\"token\":\"v%s\",\"expires\":600}}' \"$n\"; fi"],
                fields = {{"token": "token"}}, expires = "expires"),
@@ -2865,9 +2898,22 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
         }
         anyhow::ensure!(acquisitions(&counter) == 1, "the holder acquired once");
         wait_past_expiry(&expiry).await?;
+        if let T1Blocker::ToolSandbox = blocker {
+            let script = gates.path().join("cli.sh");
+            std::fs::write(&script, "#!/bin/sh\nprintf '{\"token\":\"tool\"}'\n")?;
+            ws.write_build_file(
+                "tools",
+                &format!(
+                    r#"target(name = "cli", driver = "bash", out = "{T1_TOOL_CLI}",
+       run = "cp '{script}' $OUT && chmod +x $OUT")
+"#,
+                    script = script.display()
+                ),
+            );
+        }
 
-        // R2: a first fetch, which has to build the runner, so it queues
-        // behind the holder.
+        // R2: a first fetch, which has to build the runner, or its winner's
+        // tool sandbox, so it queues behind the holder.
         let walk = tokio::spawn({
             let (engine, cred) = (Arc::clone(&ws.engine), cred.clone());
             async move {
@@ -2877,10 +2923,10 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
             }
         });
         while queued(ws) == 0 {
-            anyhow::ensure!(
-                !walk.is_finished(),
-                "the first fetch ended without queueing for the runner"
-            );
+            if walk.is_finished() {
+                let got = walk.await?.map(|a| a.material.fields);
+                anyhow::bail!("the first fetch ended without queueing for its build: {got:?}");
+            }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
 
@@ -2913,8 +2959,15 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
 
         std::fs::write(&gate, "")?;
         holder.await??;
-        // The runner is built once the holder gives the slot back.
-        walk.await??;
+        // The build runs once the holder gives the slot back.
+        let walked = walk.await??;
+        if let T1Blocker::ToolSandbox = blocker {
+            anyhow::ensure!(
+                walked.material.fields.get("token").map(String::as_str) == Some("tool"),
+                "the other request's walk did not win through the tool: {:?}",
+                walked.material.fields.get("token")
+            );
+        }
         anyhow::Ok(())
     };
     tokio::time::timeout(NESTED_DEADLINE, scenario)
@@ -2927,14 +2980,38 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_j1() -> anyhow::Result<()>
 {
-    refresh_while_another_walk_waits_for_admission(&Workspace::with_parallelism(1)).await
+    refresh_while_another_walk_waits_for_admission(
+        &Workspace::with_parallelism(1),
+        T1Blocker::Runner,
+    )
+    .await
 }
 
 /// T1 with one `sandbox` slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_sandbox1()
 -> anyhow::Result<()> {
-    refresh_while_another_walk_waits_for_admission(&sandbox_pool_ws(1)?).await
+    refresh_while_another_walk_waits_for_admission(&sandbox_pool_ws(1)?, T1Blocker::Runner).await
+}
+
+/// T1 at `-j 1`, the other request's phase B building its tool sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_is_fresh_while_another_requests_walk_builds_its_tool_sandbox_j1()
+-> anyhow::Result<()> {
+    refresh_while_another_walk_waits_for_admission(
+        &Workspace::with_parallelism(1),
+        T1Blocker::ToolSandbox,
+    )
+    .await
+}
+
+/// T1 with one `sandbox` slot, the other request's phase B building its
+/// tool sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_is_fresh_while_another_requests_walk_builds_its_tool_sandbox_sandbox1()
+-> anyhow::Result<()> {
+    refresh_while_another_walk_waits_for_admission(&sandbox_pool_ws(1)?, T1Blocker::ToolSandbox)
+        .await
 }
 
 /// T3. A credential's runner that depends on the credential's consumer is a
