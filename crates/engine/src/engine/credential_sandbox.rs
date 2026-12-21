@@ -201,12 +201,18 @@ impl PidDirHold {
     /// on anything, so the wait is bounded.
     fn take_at(dir: PathBuf) -> anyhow::Result<Self> {
         let lock_path = dir.join(PID_LOCK);
+        // The last open a sweep failed, kept so that running out of attempts
+        // still shows the errno.
+        let mut swept_open = None;
         for _ in 0..HOLD_ATTEMPTS {
             create_pid_dir(&dir)?;
             let lock = match open_lock(&lock_path) {
                 Ok(f) => f,
                 // Swept between the mkdir and the open.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if removed_under_open(&e) => {
+                    swept_open = Some(e);
+                    continue;
+                }
                 Err(e) => {
                     return Err(e).with_context(|| format!("opening {}", lock_path.display()));
                 }
@@ -225,11 +231,30 @@ impl PidDirHold {
                 return Ok(Self { dir, _lock: lock });
             }
         }
-        anyhow::bail!(
+        let swept = anyhow::anyhow!(
             "holding {}: a sweep removed it {HOLD_ATTEMPTS} times in a row",
             dir.display()
-        )
+        );
+        Err(match swept_open {
+            Some(e) => anyhow::Error::new(e).context(swept),
+            None => swept,
+        })
     }
+}
+
+/// Whether opening, with `O_CREAT`, a file in a pid directory failed because a
+/// sweep removed the directory under the open: `ENOENT`, or `EINVAL`.
+///
+/// macOS (APFS) returns `EINVAL` when the open lands while `rmdir` removes the
+/// directory; an open after the `rmdir` returns `ENOENT`. Measured on macOS 27.2
+/// with a C reproduction of the race (holder threads `mkdir` + `open(O_CREAT)`,
+/// a sweeper thread renames the directory away): `EINVAL` came up only when the
+/// sweeper also `rmdir`ed the directory, never when it only renamed it or also
+/// unlinked the lock file. Linux returns `ENOENT` there; an `EINVAL` with another
+/// cause fails the hold once the attempts run out, with the errno in the error.
+fn removed_under_open(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+        || e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error())
 }
 
 /// Create the pid directory `dir` (`0700`) if it is missing, and its parent,
@@ -638,7 +663,7 @@ fn sweep_pid_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
     let lock = match open_lock(&lock_path) {
         Ok(f) => f,
         // Another sweep took it.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if removed_under_open(&e) => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("opening {}", lock_path.display())),
     };
     match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
@@ -662,8 +687,7 @@ fn sweep_pid_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
         match std::fs::rename(dir, &grave) {
             Ok(()) => {
                 drop(lock);
-                return hcore::fsutil::remove_dir_all(&grave)
-                    .with_context(|| format!("removing {}", grave.display()));
+                return remove_grave(&grave, hcore::fsutil::remove_dir_all);
             }
             // The name is a same-numbered process's sweep in another PID
             // namespace: take the next one.
@@ -683,6 +707,34 @@ fn sweep_pid_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
         dir.display(),
         root.display()
     )
+}
+
+/// How many times a sweep removes its renamed pid directory before giving up
+/// on it.
+const GRAVE_ATTEMPTS: usize = 8;
+
+/// Remove `grave`, a pid directory a sweep renamed away, with `remove`
+/// ([`hcore::fsutil::remove_dir_all`] outside tests).
+///
+/// A holder whose `open(O_CREAT)` of the lock file looked the directory up
+/// before the rename creates a fresh lock file in `grave` once the sweep has
+/// unlinked the old one, and the final `rmdir` fails `ENOTEMPTY`; the removal
+/// then starts over. Each holder adds at most one file: its hold check then
+/// fails, and its next attempt looks the name up afresh, never in `grave`
+/// again. So only holders in flight at the rename can add one, and the attempts
+/// are bounded; whatever is left after them is removed by a later sweep, as
+/// any `.sweep-*` is.
+fn remove_grave(
+    grave: &Path,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    for _ in 1..GRAVE_ATTEMPTS {
+        match remove(grave) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            other => return other.with_context(|| format!("removing {}", grave.display())),
+        }
+    }
+    remove(grave).with_context(|| format!("removing {}", grave.display()))
 }
 
 /// The engine's kept sandboxes, keyed by credential address and source config
@@ -1106,18 +1158,78 @@ mod tests {
         // Joined on a thread of its own, so a deadlock fails the test at the
         // timeout instead of hanging it.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        // Every thread is joined before the verdict: returning at the first
+        // failure would delete the tempdir under the threads still running,
+        // and their panics would hide the first one's cause.
         std::thread::spawn(move || {
-            let ok = std::iter::once(sweeper)
+            let failed = std::iter::once(sweeper)
                 .chain(holders)
                 .map(std::thread::JoinHandle::join)
-                .all(|r| r.is_ok());
+                .filter(Result::is_err)
+                .count();
             // The receiver is gone only if the test already timed out.
-            let _sent = done_tx.send(ok);
+            let _sent = done_tx.send(failed);
         });
-        let ok = done_rx
+        let failed = done_rx
             .recv_timeout(std::time::Duration::from_secs(120))
             .expect("the race finished: no deadlock");
-        assert!(ok, "a sweeper or holder thread failed");
+        assert_eq!(failed, 0, "sweeper or holder threads failed");
+    }
+
+    /// A grave that a late holder's lock file lands in while it is being
+    /// removed is still removed: the `rmdir` that fails `ENOTEMPTY` is the
+    /// real one, and the next attempt removes the new file.
+    #[test]
+    fn a_grave_that_gains_a_file_mid_removal_is_still_removed() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let grave = tmp.path().join(format!("{SWEEP_PREFIX}1-0"));
+        std::fs::create_dir(&grave).expect("mkdir");
+        let mut calls = 0;
+        remove_grave(&grave, |g| {
+            calls += 1;
+            if calls == 1 {
+                std::fs::write(g.join(PID_LOCK), b"").expect("the late holder's lock file");
+                return std::fs::remove_dir(g);
+            }
+            hcore::fsutil::remove_dir_all(g)
+        })
+        .expect("removed on the next attempt");
+        assert_eq!(calls, 2);
+        assert!(!grave.exists());
+    }
+
+    /// A grave that keeps gaining files is given up on after a bounded number
+    /// of attempts, with the error, instead of looping.
+    #[test]
+    fn a_grave_that_keeps_gaining_files_is_given_up_on() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let grave = tmp.path().join(format!("{SWEEP_PREFIX}1-0"));
+        std::fs::create_dir(&grave).expect("mkdir");
+        let mut calls = 0;
+        let err = remove_grave(&grave, |g| {
+            calls += 1;
+            std::fs::write(g.join(format!("lock-{calls}")), b"").expect("a late lock file");
+            std::fs::remove_dir(g)
+        })
+        .expect_err("never empty");
+        assert_eq!(calls, GRAVE_ATTEMPTS);
+        assert!(
+            err.chain()
+                .filter_map(|c| c.downcast_ref::<std::io::Error>())
+                .any(|e| e.kind() == std::io::ErrorKind::DirectoryNotEmpty),
+            "{err:#}"
+        );
+    }
+
+    /// `EINVAL` from the lock file's open counts as a sweep removing the
+    /// directory under the open, as `ENOENT` does; other errnos do not.
+    #[test]
+    fn an_open_racing_a_directorys_removal_reads_as_swept() {
+        let errno = |e: rustix::io::Errno| std::io::Error::from_raw_os_error(e.raw_os_error());
+        assert!(removed_under_open(&errno(rustix::io::Errno::NOENT)));
+        assert!(removed_under_open(&errno(rustix::io::Errno::INVAL)));
+        assert!(!removed_under_open(&errno(rustix::io::Errno::ACCESS)));
+        assert!(!removed_under_open(&errno(rustix::io::Errno::NOSPC)));
     }
 
     /// A pid directory that `mkdir` found taken but that a sweep renamed away
