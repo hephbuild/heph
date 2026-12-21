@@ -282,7 +282,7 @@ pub(crate) fn compact_as(
     // A process that ended with no diagnostic of its driver's has its end
     // said as every renderer's header says it (`exit status 3`, `killed by
     // signal 9 (SIGKILL)`, `timed out after 1s (its timeout)`), not as the
-    // chain's `process exited with status: …`. Only the engine's words are
+    // chain's `process exited with status …`. Only the engine's words are
     // replaced: a timeout, and a local child's status. A cdylib's failure
     // message is the plugin's own text (a Go test's `--- FAIL` lines), and
     // stays.

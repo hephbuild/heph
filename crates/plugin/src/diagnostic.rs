@@ -543,14 +543,13 @@ mod tests {
     #[test]
     fn rendered_messages_have_no_internal_frames() {
         let a = addr("//a:x");
-        let e = anyhow::anyhow!("process exited with status: exit status: 5")
-            .context(DriverCall("driver run"));
+        let e = anyhow::anyhow!("process exited with status 5").context(DriverCall("driver run"));
         let e = with_stage(e, Boundary::Run, &a);
         let e = with_stage(shared(e), Boundary::Execute, &a);
         let e = with_stage(with_stage(e, Boundary::Meta, &a), Boundary::Link, &a);
         let e = with_stage(e, Boundary::GetDef, &a);
         let frames = cause_frames(&e);
-        assert_eq!(frames, ["process exited with status: exit status: 5"]);
+        assert_eq!(frames, ["process exited with status 5"]);
         for f in &frames {
             for internal in ["get_def:", "link", "meta", "execute "] {
                 assert!(!f.starts_with(internal), "{f}");

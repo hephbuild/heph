@@ -1356,7 +1356,7 @@ mod tests {
         let captured = exit_failure(&output, true, "tool failed".to_string());
         assert_eq!(
             format!("{captured:#}"),
-            "tool failed: process exited with status: exit status: 1"
+            "tool failed: process exited with status 1"
         );
         assert!(
             captured

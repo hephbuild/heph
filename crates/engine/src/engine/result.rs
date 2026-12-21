@@ -14014,7 +14014,7 @@ mod tests {
 
         let e = hplugin::error::with_failure_artifacts(
             anyhow::Error::new(hplugin::error::RemoteProcessFailed::new(
-                "image build failed: process exited with status: exit status: 1".into(),
+                "image build failed: process exited with status 1".into(),
                 hplugin::error::Exit::Code(1),
             )),
             vec![hplugin::error::log_file_artifact(&log_path).expect("utf-8 path")],
