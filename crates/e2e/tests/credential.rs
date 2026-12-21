@@ -1683,6 +1683,70 @@ async fn gh_cli_token_has_no_expiry_and_stays_off_disk() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Held by every test that sets `CLOUDSDK_CONFIG`: on threads of one
+/// process, one test's value would be another's.
+static GCLOUD_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A fake `gcloud` at `//tools:gcloud` that answers the config helper with
+/// its own `$CLOUDSDK_CONFIG` as the access token, and a credential
+/// `//auth:t` over `heph.gcp.access_token` from it, with `extra` appended to
+/// the call. `//app:a` prints the presented token.
+fn write_gcloud_echoing_its_config(ws: &Workspace, extra: &str) {
+    ws.write_file(
+        "tools/gcloud.sh",
+        "#!/bin/sh\n\
+         if [ \"$*\" != 'config config-helper --format=json --min-expiry=15m' ]; then\n\
+         echo \"unexpected argv: $*\" >&2; exit 3; fi\n\
+         printf '{\"credential\":{\"access_token\":\"%s\",\
+         \"token_expiry\":\"2099-01-01T00:00:00Z\"}}' \"$CLOUDSDK_CONFIG\"\n",
+    );
+    ws.write_build_file(
+        "tools",
+        r#"target(name = "gcloud", driver = "bash", out = "gcloud",
+       deps = {"s": "//@heph/fs:file@f=tools/gcloud.sh"},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")"#,
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.gcp.access_token(tools = "//tools:gcloud",
+                                        present = {{"env": {{"T": "${{token}}"}}}}{extra})])"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+}
+
+/// `heph.gcp.access_token` with no `pass_env` hands gcloud the host's
+/// `CLOUDSDK_CONFIG` by default, so the configuration the user's shell
+/// selects is the one the command reads.
+#[tokio::test]
+async fn gcp_access_token_passes_the_hosts_gcloud_config_by_default() -> anyhow::Result<()> {
+    const DIR: &str = "/heph-e2e/selected-gcloud-config";
+    let _lock = GCLOUD_CONFIG.lock().await;
+    let _guard = EnvVar::set("CLOUDSDK_CONFIG", DIR);
+    let ws = Workspace::new();
+    write_gcloud_echoing_its_config(&ws, "");
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), DIR);
+    Ok(())
+}
+
+/// `pass_env = []` opts out: the host's `CLOUDSDK_CONFIG` never reaches
+/// gcloud, so the fake echoes an empty one as the token.
+#[tokio::test]
+async fn gcp_access_token_with_an_empty_pass_env_passes_nothing() -> anyhow::Result<()> {
+    let _lock = GCLOUD_CONFIG.lock().await;
+    let _guard = EnvVar::set("CLOUDSDK_CONFIG", "/heph-e2e/selected-gcloud-config");
+    let ws = Workspace::new();
+    write_gcloud_echoing_its_config(&ws, ", pass_env = []");
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), "");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The helper presentations
 // ---------------------------------------------------------------------------
