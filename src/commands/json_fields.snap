@@ -3,6 +3,16 @@
 # A line is never removed or changed within a contract (I3); `HEPH_UPDATE_FIELD_SNAPSHOT=1` only adds.
 # A contract bump may drop or change lines; docs/JSON_OUTPUT.md lists each change ("Migrating from contract N").
 auth explain	addr	string	free	default
+auth explain	caches	[object]	free	default
+auth explain	caches[].name	string	free	default
+auth explain	caches[].phase	string?	free	default
+auth explain	caches[].reason	string?	free	default
+auth explain	caches[].remedy	[string]	free	default
+auth explain	caches[].state	"disabled"	free	default
+auth explain	caches[].state	"enabled"	free	default
+auth explain	caches[].state	"fetching"	free	default
+auth explain	caches[].state	"not_bootstrapped"	free	default
+auth explain	caches[].state	string	free	default
 auth explain	sources	[object]	free	default
 auth explain	sources[].chosen	bool	free	default
 auth explain	sources[].hint	string	free	default

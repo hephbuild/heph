@@ -272,6 +272,7 @@ mod tests {
 
     fn result_start(addr: &str) -> BuildEvent {
         BuildEvent {
+            fetch: None,
             at_unix_ms: now_unix_ms(),
             kind: BuildEventKind::ResultStart {
                 addr: addr.to_string(),

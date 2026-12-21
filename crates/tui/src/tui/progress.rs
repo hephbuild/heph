@@ -247,6 +247,10 @@ pub struct BuildState {
     /// Families the selection skipped, unbuilt (`FamiliesSkipped`): the
     /// summary's `N families skipped`, absent at 0.
     families_skipped: usize,
+    /// Each remote cache that names a credential and was turned off or sat
+    /// out lookups (`RemoteCacheDisabled`, `RemoteCacheSkips`), by cache
+    /// name: what [`Self::cache_credential_lines`] names (D28).
+    cache_credentials: BTreeMap<String, CacheCredentialNote>,
     /// Server timestamp of the first event seen — the run's start anchor for the
     /// header's elapsed clock. `None` until any event lands.
     started_at_ms: Option<u64>,
@@ -314,6 +318,16 @@ struct StaleEntry {
 
 /// The stale entries past [`STALE_LINES_MAX`]: how many, and the first one,
 /// as the summary's tail line names it.
+/// What the run reported about one credentialed remote cache.
+#[derive(Debug, Clone, Default)]
+struct CacheCredentialNote {
+    credential: String,
+    /// The latest turn-off: its phase, reason and sign-in argv.
+    disabled: Option<(hcore::events::CacheDisablePhase, String, Vec<String>)>,
+    /// The latest skip counts by reason (each report is a running total).
+    skips: BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct StaleOmitted {
     count: usize,
@@ -847,6 +861,27 @@ impl BuildState {
             // The command prints what the invocation bound once the TUI is
             // down; it is not a build counter.
             BuildEventKind::InvocationStart { .. } => {}
+            // Named by the end-of-run summary (D28).
+            BuildEventKind::RemoteCacheDisabled {
+                cache,
+                credential,
+                phase,
+                reason,
+                remedy,
+            } => {
+                let note = self.cache_credentials.entry(cache.clone()).or_default();
+                note.credential.clone_from(credential);
+                note.disabled = Some((*phase, reason.clone(), remedy.clone()));
+            }
+            BuildEventKind::RemoteCacheSkips {
+                cache,
+                credential,
+                skips,
+            } => {
+                let note = self.cache_credentials.entry(cache.clone()).or_default();
+                note.credential.clone_from(credential);
+                note.skips.clone_from(skips);
+            }
             // Folded by `dash`: the gauges are the pool's own report.
             BuildEventKind::PoolUsage { .. } => {}
             // The Outputs tab's groups; nothing draws the tab yet.
@@ -1068,6 +1103,47 @@ impl BuildState {
             ));
         }
         lines
+    }
+
+    /// One line per remote cache that names a credential and was turned off
+    /// or sat out lookups this run, by cache name (D28): `remote cache
+    /// "shared" off: credential //auth:cache could not be acquired (…) ·
+    /// sign in: heph auth login //auth:cache · 12 lookups skipped (closure 3,
+    /// disabled 9)`. Empty when every such cache served.
+    pub fn cache_credential_lines(&self) -> Vec<String> {
+        self.cache_credentials
+            .iter()
+            .map(|(cache, note)| {
+                let mut line = match &note.disabled {
+                    Some((phase, reason, remedy)) => {
+                        let mut s = format!(
+                            "remote cache {cache:?} off: credential {} {reason}",
+                            note.credential
+                        );
+                        if phase.sign_in_helps() && !remedy.is_empty() {
+                            s.push_str(" · sign in: ");
+                            s.push_str(&remedy.join(" "));
+                        }
+                        s
+                    }
+                    None => format!("remote cache {cache:?} (credential {})", note.credential),
+                };
+                let total: u64 = note.skips.values().sum();
+                if total > 0 {
+                    let noun = if total == 1 { "lookup" } else { "lookups" };
+                    let by_reason: Vec<String> = note
+                        .skips
+                        .iter()
+                        .map(|(reason, n)| format!("{reason} {n}"))
+                        .collect();
+                    line.push_str(&format!(
+                        " · {total} {noun} skipped ({})",
+                        by_reason.join(", ")
+                    ));
+                }
+                line
+            })
+            .collect()
     }
 
     /// Every cache that serialized somebody this run, as
@@ -2820,6 +2896,9 @@ impl TUIAppView for TuiProgressView {
             for stale in self.state.stale_lines() {
                 drop(writeln!(err, "{stale}"));
             }
+            for cache in self.state.cache_credential_lines() {
+                drop(writeln!(err, "{cache}"));
+            }
             drop(writeln!(err, "{line}"));
         }
     }
@@ -3386,6 +3465,9 @@ impl CIAppView for CiProgressView {
         for line in self.core.state.stale_lines() {
             tracing::info!("{line}");
         }
+        for line in self.core.state.cache_credential_lines() {
+            tracing::info!("{line}");
+        }
         if summary {
             tracing::info!("{}", self.summary_line());
         }
@@ -3455,7 +3537,11 @@ mod tests {
     use hcore::events::CacheOutcomeKind;
 
     fn ev(at_unix_ms: u64, kind: BuildEventKind) -> BuildEvent {
-        BuildEvent { at_unix_ms, kind }
+        BuildEvent {
+            fetch: None,
+            at_unix_ms,
+            kind,
+        }
     }
 
     /// What the dashboard's blocked row and details say about `addr`'s wait.
@@ -4298,6 +4384,62 @@ mod tests {
                 .map(|id| s.dash.addr(id))
                 .collect::<Vec<_>>(),
             ["//a:c"]
+        );
+    }
+
+    /// D28: a credentialed cache that was turned off, or sat out lookups, is
+    /// named in the summary with its skips by reason; the latest skip report
+    /// is the total, and the sign-in command appears only where it helps.
+    #[test]
+    fn a_disabled_cache_is_named_in_the_summary() {
+        use hcore::events::CacheDisablePhase;
+        let mut s = BuildState::new();
+        assert!(s.cache_credential_lines().is_empty());
+        let skips = |pairs: &[(&str, u64)]| BuildEventKind::RemoteCacheSkips {
+            cache: "shared".into(),
+            credential: "//auth:cache".into(),
+            skips: pairs.iter().map(|(k, n)| ((*k).to_owned(), *n)).collect(),
+        };
+        s.apply(&ev(1, skips(&[("closure", 2)])));
+        assert_eq!(
+            s.cache_credential_lines(),
+            ["remote cache \"shared\" (credential //auth:cache) · 2 lookups skipped (closure 2)"]
+        );
+        s.apply(&ev(
+            2,
+            BuildEventKind::RemoteCacheDisabled {
+                cache: "shared".into(),
+                credential: "//auth:cache".into(),
+                phase: CacheDisablePhase::Acquire,
+                reason: "could not be acquired (exit status 3)".into(),
+                remedy: vec![
+                    "heph".into(),
+                    "auth".into(),
+                    "login".into(),
+                    "//auth:cache".into(),
+                ],
+            },
+        ));
+        s.apply(&ev(3, skips(&[("closure", 2), ("disabled", 5)])));
+        s.apply(&ev(
+            4,
+            BuildEventKind::RemoteCacheDisabled {
+                cache: "other".into(),
+                credential: "//auth:other".into(),
+                phase: CacheDisablePhase::Kind,
+                reason: "does not fit the cache: s3 takes aws".into(),
+                remedy: Vec::new(),
+            },
+        ));
+        assert_eq!(
+            s.cache_credential_lines(),
+            [
+                "remote cache \"other\" off: credential //auth:other does not fit the cache: s3 \
+                 takes aws",
+                "remote cache \"shared\" off: credential //auth:cache could not be acquired (exit \
+                 status 3) · sign in: heph auth login //auth:cache · 7 lookups skipped (closure \
+                 2, disabled 5)",
+            ]
         );
     }
 
@@ -7159,6 +7301,7 @@ mod tests {
         let mut ev = |kind: BuildEventKind| {
             t += 1;
             state(&BuildEvent {
+                fetch: None,
                 at_unix_ms: 1_700_000_000_000 + t,
                 kind,
             });
@@ -7333,6 +7476,7 @@ mod tests {
         let mut v = TuiProgressView::new("heph r build //p:...");
         let t0 = 1_700_000_000_000;
         let ev = |ms: u64, kind| BuildEvent {
+            fetch: None,
             at_unix_ms: t0 + ms,
             kind,
         };

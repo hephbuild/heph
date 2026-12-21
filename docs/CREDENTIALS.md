@@ -1068,6 +1068,221 @@ stays readable and writable by an older heph, but an entry an older heph writes
 or compacts has no write time, so going back to an older heph and forward again
 re-runs `max_age_local` targets early, once.
 
+## Remote caches
+
+A remote cache can name a credential. Its material then signs every request
+the cache's client makes, in place of the environment:
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: https://cache.example.com/heph
+    credential: //auth:cache
+```
+
+`credential` is the absolute address of an `auth.credential` target; a
+malformed address fails config load, like a bad `uri`. A profile can set or
+change it like any other cache field.
+
+**The fetch is lazy.** Nothing is acquired at startup. The credential is
+fetched at the first remote lookup of a target that missed locally, before
+that target takes its write lock, so a credential whose source builds tools
+builds them before anything waits on them. What never fetches it:
+
+- a run in which every target is a local hit;
+- a target that does not look in the remote cache: `cache = False`,
+  `cache = {"remote": False}`, or `max_age_local`.
+
+**The closure set.** Before the first fetch, each request walks the
+credential's closure once: every target the fetch can reach, over every
+source whether or not it wins on this machine (each source's tools, runner,
+target and nested credentials, and their inputs, transitively). The walk
+reads definitions; it builds nothing. It runs in a task of its own, never in
+the frame of the target that started it, and ends with the request. While it
+runs, a lookup waits for it, holding no lock, so a target outside the set
+still gets its remote hit. The wait has no time limit: a slow walk (a large
+package to evaluate, a provider doing network work in its `get`) delays the
+lookups for as long as it takes, and they then read the cache rather than
+rebuild what they could have downloaded. The wait ends when the walk ends,
+however it ends (finished, failed, cancelled). A lookup skips the cache
+instead (counted as `closure_pending`) only when waiting could deadlock:
+
+- the target is built by a provider's executor under the walk, which may be
+  waiting on it;
+- any provider is building a target through its executor, the one way the
+  walk can come to wait on a target's run (the wait ends the moment one
+  starts);
+- the request is cancelled.
+
+Why nothing else can deadlock: a waiting lookup holds no write lock, no
+resource slot and no upload permit, only its own unfinished result and reads
+on its dependencies, which only another target's run waits on. The walk
+reads definitions (a provider's `get`, a driver's `parse`), and the one way
+from there to a target's run is a provider building through its executor.
+
+That skip is the lookup's only. The target's upload, after its run, asks
+again: it waits for the walk whatever is building, again with no time limit
+(it holds no lock and nothing waits on it; the upload as a whole keeps its
+own deadline), and a target outside the set then fetches the credential and
+writes to the cache.
+
+Once it is done:
+
+- A target in the set skips the cache until the cache is enabled, since the
+  fetch may wait on it. A tool the credential's own source runs is therefore
+  never read from the cache that credential unlocks; it is built locally. A
+  target a provider builds while the walk runs joins the set. Its own
+  dependencies do not: a fetch that reaches one of them, waiting for that
+  fetch, is refused as a cycle in the request's graph, and the lookup or
+  upload skips the cache (counted as `closure`) without turning it off.
+- Every other target waits for the request's one fetch, holding no lock, and
+  then reads the enabled cache.
+- A closure that reaches the credential itself is a cycle. The cache is off
+  for the request, and one warning names every hop:
+  `//auth:cache → //tools:cli → //tools:dep → //auth:cache`. A hop through a
+  `${read://}` reads `//gen:src (a ${read://})`. A closure that cannot be
+  resolved, such as one naming a missing package, turns the cache off for
+  the request in the same way, naming the target the walk stopped at.
+
+Requests never wait on each other's fetch: each walks and fetches on its own
+edges, and a second fetch finds the material the first one stored, so the
+credential's command still runs once. A cancelled walk or fetch is not
+remembered, and the next lookup walks or fetches again.
+
+**Which material fits which cache.** The cache's scheme decides which
+[material kinds](#material-kinds-what-a-source-yields-meets-what-a-presenter-reads)
+its client takes, the same kinds a presenter accepts. A presenter is checked
+against its sources when the declaration is parsed. A cache's scheme lives in
+the config, not in the declaration, so a cache is checked at its first fetch,
+against the material the credential acquired, and on every refresh. The
+fields are read by name, a kind's canonical spelling first:
+
+| `uri` scheme | Takes | Fields |
+|---|---|---|
+| `s3://`, `s3a://` | aws | `access_key_id` and `secret_access_key` (or `AccessKeyId`, `SecretAccessKey`), optional `session_token` (`SessionToken`) |
+| `gs://` | bearer | `token` |
+| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | bearer | `token` |
+| `http://`, `https://` | bearer or basic | `token`, else `username` and `password` |
+| `file://`, `memory://`, any other | nothing | refused: this kind of cache takes no credential |
+
+With `credential:` set, the client reads no credential from the environment:
+neither the ambient one (`AWS_ACCESS_KEY_ID`, Application Default
+Credentials) nor heph's `HEPH_<KIND>_*` and `HEPH_CACHE_<NAME>_*` namespaces.
+`endpoint` and `region` still apply.
+
+**A credentialed cache is never latency-probed.** A probe would have to fetch
+the credential, or would fail without it. The caches without a credential are
+probed and ordered as usual; the credentialed ones are read after them, in
+config order, once enabled. Until then the cache is neither read nor written.
+
+**A failure disables the cache, never the build.** When the credential cannot
+be acquired, or its material does not fit the cache's scheme, the cache is
+skipped for the rest of the run and every target builds without it. The
+warning is logged once per run, however many targets missed, and names the
+command that signs in again:
+
+```
+remote cache "shared": credential //auth:cache could not be acquired (<reason>);
+builds continue without it for the rest of this run. To sign in again, run
+`heph auth login //auth:cache`
+```
+
+A kind mismatch reads `does not fit the cache: the cache takes bearer or basic
+material; the credential yielded fields [...]`: it names fields, never their
+values. The next invocation tries again. A request the cache refuses after it
+was enabled (an expired token, a 401 or 403) goes through the cache's usual
+error handling, and its remedy is the same `heph auth login` command.
+
+**Lapsed material is refreshed in place.** When the material lapses during
+the run (its `expires`, or the credential's `ttl`), the cache operation that
+finds it lapsed refreshes it: the source the first fetch chose runs again, in
+the fetch sandbox this process kept for its tools, under the credential lock,
+and the new material goes to the store. The refresh resolves nothing: no
+BUILD evaluation, no tool build, no other target's lock, because it can run
+while a target holds its write lock. One refresh runs at a time; an
+operation that finds one running waits for it and takes its material, for
+at most the cache client's bound (below).
+
+**How long a refresh waits.** Call the bound `W`: 20 seconds. It bounds two
+waits, and nothing else:
+
+- **Another process's credential lock.** A refresh (a target's, a helper
+  socket's, a nested one) whose flight is waiting for another process's
+  lock, such as a `heph auth login` waiting on a browser, waits at most `W`,
+  or the source's `timeout` when that is shorter. A flight that is running
+  its source in this process is waited for with no clock: the source's own
+  `timeout` bounds it. A first fetch is never bounded by `W`: it waits for
+  the other process as long as that takes.
+- **The cache client's whole refresh.** A cache operation waits at most `W`
+  for the refresh, however that time is spent, well under the client's
+  60-second timeout.
+
+A waiter that reaches its bound detaches: it answers busy (a helper call
+fails naming the credential, a cache operation skips as `credential_busy`),
+and the flight goes on for everyone else. The source runs to its end (or to
+its own `timeout`), and its material goes to the store, where the next
+operation finds it without running the source again. Only a cancel of every
+waiter still attached to it stops a flight.
+
+**When it cannot refresh, the operation skips the cache.** The cache sits out
+that one operation (a lookup finds nothing, an upload is dropped) and the
+target goes on without it. There are three reasons:
+
+| Reason | When | Then |
+|---|---|---|
+| `lapsed_under_lock` | The material came from the store, so this process kept no sandbox for the source's tools; or the source would have to resolve something to run again (a `target` source, a source naming credentials of its own, a runner). | The cache goes back to not fetched. The next target that misses locally fetches the credential again, before it takes its lock. |
+| `credential_busy` | The refresh had no material within `W` (20 seconds): another process held the credential lock (a `heph auth login` waiting on a browser), or the source is slow. | The cache stays enabled. The refresh goes on without the operation, and the next operation finds its material or tries again. |
+| `disabled` | The cache is disabled: its fetch or a refresh failed, or the material does not fit it. | Skipped for the rest of the run. |
+
+A skip is not a cache error: it never counts toward the breaker that turns a
+failing cache off for the run. Skips are counted per cache by reason: these
+three, and the closure set's `closure` (the target is in the set),
+`closure_pending` (the walk was running) and `closure_failed` (the closure has
+a cycle or could not be resolved).
+
+**A source's own failure is remembered.** When a source's command, run
+again by a refresh, fails, the cache is disabled like a failed fetch, with
+the same single warning, and the source does not run again for each
+operation that finds the material lapsed. The helper socket keeps the same
+memory for its calls. Only that failure is remembered, and nothing else
+that ends a refresh:
+
+- not a first fetch's failure (the cache client keeps its own record of a
+  failed fetch, above);
+- not a producer target's failure, nor a cycle, nor an approval refused;
+- not a cancel, when another request is the one that sees it;
+- not busy (the bound above), nor a runner the source names that its walk
+  did not prepare;
+- not the end of a command whose own request for another credential got no
+  material: the failure is that credential's, and the next refresh runs the
+  command again.
+
+In a process that serves
+several requests, the failure outlives the request: the credential is fetched
+again only once the material store has changed, which is what `heph auth
+login` does, and never in the request whose first fetch failed.
+
+**How a turned-off cache is reported.** Each turn-off is one typed
+`RemoteCacheDisabled` event on the run's event stream (sessions, hooks):
+`cache`, `credential`, `phase` (`acquire`, `kind`, `refresh` or `closure`),
+`reason` (one line for a person, never material) and `remedy`, the sign-in
+command as argv, empty for `kind` and `closure`, which signing in cannot fix.
+A program branches on `phase`, never on `reason`. At the end of each batch a
+`RemoteCacheSkips` event gives each credentialed cache's skips by reason
+(a running total: the latest is the count). The run's summary names each such
+cache on a line of its own:
+
+```text
+remote cache "shared" off: credential //auth:cache could not be acquired (exit status 3) · sign in: heph auth login //auth:cache · 7 lookups skipped (closure 2, disabled 5)
+```
+
+`heph auth explain` lists every cache that names the credential, `remote
+cache "shared": acquired lazily, at the cache's first remote lookup`; its
+`--json` gains `caches: [{name, state, phase, reason, remedy}]`, `state` being
+`not_bootstrapped`, `fetching`, `enabled` or `disabled`. `explain` runs no
+build, so it always reports `not_bootstrapped`.
+
 ## Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
 
 These speak the registry protocol in-process rather than spawning a tool, so
@@ -1323,7 +1538,7 @@ restores reproducibility, not access control.
 | Command | Does |
 |---|---|
 | `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin}` per credential (`expires_at`, `login` and `needs_plugin` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
-| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources}`, one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`); it exits 0 when nothing applies. |
+| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), and one per remote cache naming the credential (see "Remote caches"); it exits 0 when nothing applies. |
 | `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper <presenter>` | hidden. Forwards the calling tool's operation and stdin to the run, and prints the named presenter's answer, in whichever credential-helper protocol that presenter speaks; parsed before the argument parser, since its argv and stdin belong to the calling tool. |

@@ -348,6 +348,43 @@ pub struct RefreshCannot {
     pub why: CannotRefresh,
 }
 
+/// What [`Engine::rerun_without_engine`] came to.
+#[derive(Debug)]
+pub(crate) enum Rerun {
+    Acquired(Acquired),
+    /// The source cannot re-run from what is kept ([`RefreshCannot`]).
+    Cannot,
+    /// Its bound passed before the refresh had material: it detached, and the
+    /// flight runs on and publishes (D-W12).
+    Busy,
+}
+
+/// How long a waiter waits on a command flight before it detaches and
+/// answers [`CredentialLockBusy`] (D33, D-W5). Whatever the bound, a wait
+/// that ends on it detaches: the flight runs to its source's bound and
+/// publishes, so the material is there for a later operation (D-W12).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WaitBound {
+    /// A first fetch: as long as the flight takes. Every source run is
+    /// bounded by heph (D-W13), and another process's sign-in is what a first
+    /// fetch is there to wait for (T31).
+    None,
+    /// A refresh (D33): at most `W` — and at most the source's own `timeout`
+    /// — over the time its flight waits for another process's hold of the
+    /// credential lock (`AwaitingOtherProcess`). A flight that is running
+    /// its source is waited for with no clock.
+    OtherProcess(std::time::Duration),
+    /// The remote cache client's refresh (D-W5): one bound over its whole
+    /// wait, whatever the flight is doing.
+    Deadline(tokio::time::Instant),
+}
+
+impl WaitBound {
+    fn passed(self) -> bool {
+        matches!(self, Self::Deadline(d) if tokio::time::Instant::now() >= d)
+    }
+}
+
 /// The path check of a refresh: only a source component's command, run
 /// without a runner, re-runs from what is kept.
 fn refreshable(addr: &Addr, source: &SourceDecl) -> anyhow::Result<()> {
@@ -363,7 +400,10 @@ fn refreshable(addr: &Addr, source: &SourceDecl) -> anyhow::Result<()> {
 
 /// One entry of an `exec` source's `tools`, relative to the credential's
 /// package, as a target's tools are relative to the target's.
-fn parse_tool(raw: &str, credential: &Addr) -> anyhow::Result<hplugin::driver::TargetAddr> {
+pub(crate) fn parse_tool(
+    raw: &str,
+    credential: &Addr,
+) -> anyhow::Result<hplugin::driver::TargetAddr> {
     hplugin::driver::TargetAddr::parse(raw, &credential.package)
         .with_context(|| format!("credential {credential}: tool {raw:?} is not an address"))
 }
@@ -480,6 +520,9 @@ pub struct AuthRequiredError {
     pub addr: Addr,
     pub source: String,
     pub login: Vec<Vec<String>>,
+    /// I-W6's marker, as on [`AcquireFailed::remember`]: `addr`'s own source
+    /// answered that it needs a sign-in, in a flight a refresh started.
+    pub remember: bool,
 }
 
 impl std::fmt::Display for AuthRequiredError {
@@ -612,6 +655,12 @@ pub struct AcquireFailed {
     /// The source declares a `login` and its command ran and failed: what
     /// a lapsed sign-in looks like from here.
     pub sign_in: bool,
+    /// I-W6's marker: this is `addr`'s own source failing, in a command
+    /// flight a refresh started, not stopped by its own token unless heph's
+    /// bound on the source stopped it. Only then does the D37 memory (the
+    /// helper socket's, the remote cache client's) keep the failure. Set by
+    /// the flight, typed; see [`remembered_failure`].
+    pub remember: bool,
 }
 
 impl std::fmt::Display for AcquireFailed {
@@ -621,6 +670,31 @@ impl std::fmt::Display for AcquireFailed {
 }
 
 impl std::error::Error for AcquireFailed {}
+
+/// A bounded refresh ([`WaitBound`]) left its command flight at its bound:
+/// under D33, another process held the cross-process credential lock past
+/// `W` (likely a sign-in waiting on a browser); under the cache client's
+/// deadline, the flight had no material within `W`. The waiter detached, and
+/// the flight runs on and publishes. Never remembered: it does not say the
+/// source fails (I-W6).
+#[derive(Debug)]
+pub struct CredentialLockBusy {
+    pub addr: Addr,
+    pub waited: std::time::Duration,
+}
+
+impl std::fmt::Display for CredentialLockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another process held credential {}'s lock for more than {}s (a sign-in in progress?)",
+            self.addr,
+            self.waited.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for CredentialLockBusy {}
 
 impl AcquireFailed {
     /// What to run about it, when a sign-in may repair it.
@@ -1582,6 +1656,7 @@ impl Engine {
                     addr: addr.clone(),
                     source: first.label.clone(),
                     login,
+                    remember: false,
                 }
                 .context(NoApplicableSourceError {
                     addr: addr.clone(),
@@ -1678,6 +1753,7 @@ impl Engine {
                     addr: addr.clone(),
                     source: source.label(),
                     sign_in: false,
+                    remember: false,
                 })
             })
     }
@@ -1925,10 +2001,54 @@ impl Engine {
         };
         let scrub = RefreshScrub::Consumer(rs, chain);
         let fresh = self
-            .refresh_from(addr, &cell, &res, rs.ctoken(), scrub)
+            .refresh_from(addr, &cell, &res, rs.ctoken(), scrub, self.refresh_bound())
             .await?;
         scrub.scrub(&fresh);
         Ok(fresh.material)
+    }
+
+    /// Re-run the source a cache credential's first fetch chose, for a cache
+    /// client whose material lapsed mid-operation (D11, D29, D33).
+    ///
+    /// Refresh mode from the kept resolution `res` (the one the first fetch
+    /// produced the material with): no request state, no spec, no tool, no
+    /// result lock, no edge. A source that cannot re-run in place
+    /// ([`RefreshCannot`]: a target source, one under a runner, tools with no
+    /// kept sandbox here, a nested credential with nothing held) is
+    /// [`Rerun::Cannot`]. The whole wait is bounded by `lock_wait`
+    /// ([`WaitBound::Deadline`]): past it, the refresh **detaches** from the
+    /// flight it waits on and answers [`Rerun::Busy`]. The flight runs on to
+    /// its source's bound and publishes, so a later operation finds the
+    /// material (D-W12). A timeout around the wait would instead drop its
+    /// attachment as a cancel, and kill a flight this was the only waiter of.
+    pub(crate) async fn rerun_without_engine(
+        self: &Arc<Self>,
+        addr: &Addr,
+        res: &Arc<Resolution>,
+        lock_wait: std::time::Duration,
+    ) -> anyhow::Result<Rerun> {
+        // The first fetch walked under the root chain: its cell.
+        let cell = self
+            .credential_cache
+            .cell(&addr.format(), Chain::root().keys());
+        // No request: nothing cancels this wait but its bound.
+        let token = hcore::hasync::StdCancellationToken::new();
+        let bound = WaitBound::Deadline(tokio::time::Instant::now() + lock_wait);
+        match self
+            .refresh_from(addr, &cell, res, &token, RefreshScrub::LogsOnly, bound)
+            .await
+        {
+            Ok(acquired) => Ok(Rerun::Acquired(acquired)),
+            Err(e) if hcore::hmemoizer::find::<RefreshCannot>(&e).is_some() => Ok(Rerun::Cannot),
+            Err(e) if hcore::hmemoizer::find::<CredentialLockBusy>(&e).is_some() => Ok(Rerun::Busy),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// D33's bound on a refresh: `W`, over the time its flight waits on
+    /// another process.
+    fn refresh_bound(&self) -> WaitBound {
+        WaitBound::OtherProcess(self.lapse_lock_wait())
     }
 
     /// Run one sign-in command, in the environment its source runs in.
@@ -2547,8 +2667,18 @@ impl Engine {
                 if has_tools(source) {
                     self.source_sandbox(crs, addr, source).await?;
                 }
-                self.command_flight(cell, addr, res, nested, origin, crs.ctoken())
-                    .await
+                // Phase C of a fetch: no clock on another process's sign-in,
+                // which is what a first fetch waits for (T31).
+                self.command_flight(
+                    cell,
+                    addr,
+                    res,
+                    nested,
+                    origin,
+                    crs.ctoken(),
+                    WaitBound::None,
+                )
+                .await
             }
             SourceRun::Producer { .. } => self.join_producer_flight(crs, cell, addr, res).await,
         }
@@ -2556,7 +2686,12 @@ impl Engine {
 
     /// Join the command flight on `res`'s key, or create it with `nested`
     /// (what C took of the source's own credentials), and wait on it until
-    /// `token` is cancelled.
+    /// `token` is cancelled or `bound` passes (then it detaches).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a flight's identity (cell, addr, res), what it is seeded \
+                  with (nested, origin) and how this waiter waits (token, bound)"
+    )]
     async fn command_flight(
         self: &Arc<Self>,
         cell: &Arc<CredentialCell>,
@@ -2565,7 +2700,16 @@ impl Engine {
         nested: Vec<Acquired>,
         origin: Origin,
         token: &hcore::hasync::StdCancellationToken,
+        bound: WaitBound,
     ) -> anyhow::Result<Acquired> {
+        // D33: at most the source's own `timeout` too, so a short source
+        // gives up on another process's sign-in sooner.
+        let bound = match bound {
+            WaitBound::OtherProcess(w) => {
+                WaitBound::OtherProcess(w.min(source_timeout(res.source(addr)?)))
+            }
+            b => b,
+        };
         let fe = FlightEngine::of(self);
         let (id, owner, done) =
             cell.flights
@@ -2585,7 +2729,7 @@ impl Engine {
                     flight_future(handle, Arc::clone(cell), res.key.clone(), id)
                 });
         let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
-        await_flight(token, attached, done).await
+        await_flight(token, attached, done, bound, addr).await
     }
 
     /// Refresh mode: run `res` again, for material it produced that lapsed,
@@ -2597,7 +2741,10 @@ impl Engine {
     /// command flight on `res`'s key, joined or created. Only a source
     /// component's command without a runner runs this way; anything else is
     /// [`RefreshCannot`]. It takes no permit and holds nothing while it
-    /// waits but its attachment to the flight, which `token` ends.
+    /// waits but its attachment to a flight, which `token` ends as a cancel
+    /// and `bound` ends as a detach ([`CredentialLockBusy`]). Every wait in
+    /// it, nested refreshes included, is on such an attachment under the
+    /// same `bound`.
     #[async_recursion::async_recursion]
     pub(crate) async fn refresh_from<'a>(
         self: &'a Arc<Self>,
@@ -2606,6 +2753,7 @@ impl Engine {
         res: &'a Arc<Resolution>,
         token: &'a hcore::hasync::StdCancellationToken,
         scrub: RefreshScrub<'a>,
+        bound: WaitBound,
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
         refreshable(addr, source)?;
@@ -2639,10 +2787,19 @@ impl Engine {
             if let Some(a) = cell.usable_under(SystemTime::now(), &res.key) {
                 return Ok(a);
             }
+            // Going round again past the cache client's deadline: start no
+            // flight that nobody would wait on.
+            if bound.passed() {
+                return Err(CredentialLockBusy {
+                    addr: addr.clone(),
+                    waited: std::time::Duration::ZERO,
+                }
+                .into());
+            }
             let mut nested = Vec::with_capacity(res.nested.len());
             for n in &res.nested {
                 let got = self
-                    .refresh_nested(n, token, scrub)
+                    .refresh_nested(n, token, scrub, bound)
                     .await
                     .with_context(|| {
                         format!("{addr} source {} needs {}", source.label(), n.addr)
@@ -2658,7 +2815,7 @@ impl Engine {
                 return Ok(a);
             }
             match self
-                .command_flight(cell, addr, res, nested, Origin::Refresh, token)
+                .command_flight(cell, addr, res, nested, Origin::Refresh, token, bound)
                 .await
             {
                 Ok(a) => {
@@ -2692,6 +2849,7 @@ impl Engine {
         n: &NestedDecl,
         token: &hcore::hasync::StdCancellationToken,
         scrub: RefreshScrub<'_>,
+        bound: WaitBound,
     ) -> anyhow::Result<Acquired> {
         let cell = self.credential_cache.cell(&n.addr.format(), n.under.keys());
         if let Some(a) = cell.usable_under(SystemTime::now(), &n.key) {
@@ -2705,7 +2863,8 @@ impl Engine {
         }
         if let Some((id, done)) = cell.flights.join(&n.key, FlightKind::Command) {
             let attached = Attached::new(Arc::clone(&cell), n.key.clone(), id, false);
-            match await_flight(token, attached, done).await {
+            // A4: a nested refresh applies D33's bound too.
+            match await_flight(token, attached, done, bound, &n.addr).await {
                 Ok(a) => return Ok(a),
                 // Ended without material for anyone: refresh it here.
                 Err(e)
@@ -2721,7 +2880,8 @@ impl Engine {
             }
             .into());
         };
-        self.refresh_from(&n.addr, &cell, &res, token, scrub).await
+        self.refresh_from(&n.addr, &cell, &res, token, scrub, bound)
+            .await
     }
 
     /// Resolve an address written in a credential declaration.
@@ -2729,7 +2889,7 @@ impl Engine {
     /// Relative to the *declaring credential's* package, not the consumer's:
     /// a chain is written once and read from everywhere, so what `:vault` means
     /// must not depend on who asked.
-    fn parse_credential_addr(&self, raw: &str, from: &Addr) -> anyhow::Result<Addr> {
+    pub(crate) fn parse_credential_addr(&self, raw: &str, from: &Addr) -> anyhow::Result<Addr> {
         parse_credential_addr(raw, from)
     }
 
@@ -3218,6 +3378,7 @@ impl Engine {
                     &res,
                     rs.ctoken(),
                     RefreshScrub::Consumer(rs, &chain),
+                    self.refresh_bound(),
                 )
                 .await
                 .map_err(|e| stop_reads_as_one(rs, e))?;
@@ -3479,6 +3640,25 @@ impl Engine {
             .sum()
     }
 
+    /// `W` (D-W19): what a refresh waits on another process's credential
+    /// lock (D33), and the remote cache client's whole refresh wait.
+    pub(crate) fn lapse_lock_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.lapse_lock_wait
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Test-only: set this engine's `W` (D-W19), so a test shrinks the bound
+    /// rather than sleeping through 20s.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_lapse_lock_wait_for_test(&self, w: std::time::Duration) {
+        self.lapse_lock_wait.store(
+            u64::try_from(w.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// Test-only: the furthest phase of `addr`'s flights, if any is in the air.
     #[cfg(any(test, feature = "test-support"))]
     pub fn credential_phase_for_test(
@@ -3701,6 +3881,11 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
             }
         }
     }
+
+    fn store_stamp(&self) -> Option<SystemTime> {
+        let engine = self.engine.upgrade()?;
+        crate::engine::credential_store::store_stamp(&engine.home)
+    }
 }
 
 impl Engine {
@@ -3729,7 +3914,7 @@ impl Engine {
             .into());
         };
         let fresh = self
-            .refresh_from(credential, &cell, &res, token, scrub)
+            .refresh_from(credential, &cell, &res, token, scrub, self.refresh_bound())
             .await?;
         scrub.scrub(&fresh);
         Ok(fresh.material)
@@ -4436,7 +4621,22 @@ impl CommandFlight {
             }
             None => e,
         });
-        let material = match got.map_err(|e| acquire_failed(e, addr, source))? {
+        // I-W6: what the D37 memory may keep is decided here, typed, where
+        // the flight still knows who started it and why it ended: only the
+        // source's own failure, in a flight a refresh started, and not a
+        // stop of the flight's own token (a waiter's cancel), unless that
+        // stop was heph's bound on the source (D-W13).
+        let own = self.origin == Origin::Refresh
+            && (!self.seed.token.is_cancelled() || self.seed.token.timed_out());
+        let material = match got.map_err(|e| {
+            let remember = own
+                && hcore::hmemoizer::find::<crate::engine::credential_flight::NestedNotMaterial>(
+                    &e,
+                )
+                .is_none()
+                && hcore::hmemoizer::find::<RunnerNotResolved>(&e).is_none();
+            source_failed(e, addr, source, remember)
+        })? {
             SourceAcquired::Material(m) => m,
             // Typed, never text: the same refusal a stale session gets, so
             // `heph auth login` is what the error offers.
@@ -4445,6 +4645,7 @@ impl CommandFlight {
                     addr: addr.clone(),
                     source: source.label(),
                     login: argv,
+                    remember: own,
                 }
                 .into());
             }
@@ -4522,24 +4723,89 @@ impl SourceContext for FlightSourceCtx<'_> {
     }
 }
 
-/// Wait on a flight, attached; leaving by the request's cancel is a cancel
-/// (D-W12).
+/// Wait on a flight, attached; leaving by the request's cancel is a cancel,
+/// leaving on `bound` is a detach (D-W12): the flight runs on and publishes,
+/// and this waiter answers [`CredentialLockBusy`].
+///
+/// The wait holds nothing but the attachment. The phase it watches is a
+/// `watch` channel the flight writes without waiting, and the detach takes
+/// the flight map's lock for one update. So no bound can deadlock: it only
+/// ends a wait sooner.
 async fn await_flight(
     token: &hcore::hasync::StdCancellationToken,
     attached: Attached,
-    done: FlightFuture,
+    mut done: FlightFuture,
+    bound: WaitBound,
+    addr: &Addr,
 ) -> anyhow::Result<Acquired> {
-    tokio::select! {
-        biased;
-        () = hcore::hasync::Cancellable::cancelled(token) => {
-            drop(attached);
-            Err(hplugin::error::CancelledError.into())
-        }
-        r = done => {
-            attached.settle();
-            r.map_err(hcore::hmemoizer::unwrap_arc_err)
+    let started = tokio::time::Instant::now();
+    // D33 measures only the time the flight is seen waiting on another
+    // process; the other bounds need no phase.
+    let mut phase = match bound {
+        WaitBound::OtherProcess(_) => attached.phase().map(|p| p.watch()),
+        WaitBound::None | WaitBound::Deadline(_) => None,
+    };
+    let mut awaiting_since = None;
+    loop {
+        let deadline = match bound {
+            WaitBound::None => None,
+            WaitBound::Deadline(d) => Some(d),
+            WaitBound::OtherProcess(w) => {
+                let awaiting = phase
+                    .as_mut()
+                    .is_some_and(|p| *p.borrow_and_update() == Phase::AwaitingOtherProcess);
+                if awaiting {
+                    let since = *awaiting_since.get_or_insert_with(tokio::time::Instant::now);
+                    Some(since + w)
+                } else {
+                    awaiting_since = None;
+                    None
+                }
+            }
+        };
+        let expired = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        let changed = async {
+            // A flight gone from the map ends `done` too.
+            let gone = match phase.as_mut() {
+                Some(p) => p.changed().await.is_err(),
+                None => true,
+            };
+            if gone {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = hcore::hasync::Cancellable::cancelled(token) => {
+                drop(attached);
+                return Err(hplugin::error::CancelledError.into());
+            }
+            r = &mut done => {
+                attached.settle();
+                return r.map_err(hcore::hmemoizer::unwrap_arc_err);
+            }
+            () = expired => {
+                attached.detach();
+                return Err(CredentialLockBusy {
+                    addr: addr.clone(),
+                    waited: started.elapsed(),
+                }
+                .into());
+            }
+            () = changed => {}
         }
     }
+}
+
+/// A source's own `timeout`, which D33's bound never exceeds:
+/// [`SOURCE_DEFAULT_BOUND`] for a source that runs no command.
+fn source_timeout(source: &SourceDecl) -> std::time::Duration {
+    source.command_timeout().unwrap_or(SOURCE_DEFAULT_BOUND)
 }
 
 impl Engine {
@@ -4635,7 +4901,8 @@ impl Engine {
             },
         );
         let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
-        await_flight(crs.ctoken(), attached, done).await
+        // A producer flight has no detach (I-W5): nobody with a bound joins it.
+        await_flight(crs.ctoken(), attached, done, WaitBound::None, addr).await
     }
 
     async fn producer_flight(
@@ -4690,6 +4957,17 @@ fn stored(
 /// A source run's failure, naming the credential and its source, unless it
 /// is a loop, whose path names each hop already.
 fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow::Error {
+    source_failed(e, addr, source, false)
+}
+
+/// [`acquire_failed`], with I-W6's marker: `remember` when the command
+/// flight classified the failure as its source's own, in a refresh.
+fn source_failed(
+    e: anyhow::Error,
+    addr: &Addr,
+    source: &SourceDecl,
+    remember: bool,
+) -> anyhow::Error {
     if hcore::hmemoizer::find::<CredentialLoop>(&e).is_some() {
         return e;
     }
@@ -4699,7 +4977,21 @@ fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow:
         addr: addr.clone(),
         source: source.label(),
         sign_in,
+        remember,
     })
+}
+
+/// Whether the D37 memory keeps `e` for `credential` (I-W6): only when the
+/// command flight marked it as `credential`'s own source failing in a
+/// flight a refresh started. Found typed through the memo wrapper, as
+/// [`hcore::hmemoizer::find`] walks it; the outermost marker is the
+/// credential's own, so a nested credential's failure is not the outer
+/// one's. A cancel, a `Busy`, a first fetch, `InputsLapsed`,
+/// `NestedNotMaterial` and `RunnerNotResolved` carry no marker.
+pub(crate) fn remembered_failure(e: &anyhow::Error, credential: &Addr) -> bool {
+    hcore::hmemoizer::find::<AcquireFailed>(e).is_some_and(|f| f.remember && f.addr == *credential)
+        || hcore::hmemoizer::find::<AuthRequiredError>(e)
+            .is_some_and(|f| f.remember && f.addr == *credential)
 }
 
 /// A flight task's handle, as the future every waiter of flight `id` on

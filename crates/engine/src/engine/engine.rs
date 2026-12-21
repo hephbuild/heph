@@ -400,6 +400,13 @@ pub struct Engine {
     /// the engine drops: a flight no waiter is attached to (D-W12) still ends
     /// with the engine, and its command with it (§10 A2).
     pub(crate) credential_flights: hcore::hasync::StdCancellationToken,
+    /// `W`, in milliseconds: how long a refresh waits on a flight that waits
+    /// for another process's credential lock (D33), and the remote cache
+    /// client's whole refresh wait (D-W5). [`LAPSE_LOCK_WAIT`] unless a test
+    /// set it (D-W19); per engine, so parallel tests do not share it.
+    ///
+    /// [`LAPSE_LOCK_WAIT`]: crate::engine::cache_credential::LAPSE_LOCK_WAIT
+    pub(crate) lapse_lock_wait: std::sync::atomic::AtomicU64,
     /// Test-only: how many credential walks (phase B) ran.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) credential_walks: std::sync::atomic::AtomicUsize,
@@ -435,6 +442,10 @@ pub struct Engine {
     /// Ordered set of remote (shared) caches fronting the local cache. Empty
     /// (a cheap no-op on every path) unless `caches:` is configured.
     pub(crate) remote_caches: Arc<crate::engine::RemoteCacheSet>,
+
+    /// Builds a provider asked for through its executor, in flight: while
+    /// one runs, no target waits on a cache credential's closure walk (D36).
+    pub(crate) provider_builds: crate::engine::cache_credential::ProviderBuilds,
 
     /// Every plugin's functions, keyed `(plugin, fn)`. Built
     /// incrementally while plugins register (`Arc::get_mut`, so only while the
@@ -1021,9 +1032,12 @@ impl Engine {
 
         // Remote caches: backends are constructed synchronously here (no
         // network); latency ordering is measured lazily on first use.
-        let remote_caches =
-            crate::engine::RemoteCacheSet::new(&cfg.remote_caches, home.to_path_buf())
-                .context("configure remote caches")?;
+        let remote_caches = crate::engine::RemoteCacheSet::build(
+            &cfg.remote_caches,
+            home.to_path_buf(),
+            cfg.remote_cache_allow_http(),
+        )
+        .context("configure remote caches")?;
 
         // Shared cross-run filesystem-walk cache, handed to tree-walking plugins
         // via `PluginInit`. Its own sqlite db so it can be pruned independently.
@@ -1137,6 +1151,10 @@ impl Engine {
             scratch_lock,
             credential_cache: Default::default(),
             credential_flights: hcore::hasync::StdCancellationToken::new(),
+            lapse_lock_wait: std::sync::atomic::AtomicU64::new(
+                u64::try_from(crate::engine::cache_credential::LAPSE_LOCK_WAIT.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
             #[cfg(any(test, feature = "test-support"))]
             credential_walks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -1145,6 +1163,7 @@ impl Engine {
             credential_store_swept: std::sync::Once::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),
             remote_caches,
+            provider_builds: Default::default(),
             functions: Arc::new(FunctionRegistry::default()),
             function_slot: FunctionSlot::new(),
             driver_schema_slot: hplugin::driver::DriverSchemaSlot::new(),

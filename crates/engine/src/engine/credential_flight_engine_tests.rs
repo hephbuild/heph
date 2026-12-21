@@ -23,6 +23,8 @@ enum Then {
     Slow,
     /// Answer with [`SECRET`], long enough to be scrubbed.
     Secret,
+    /// Fail with [`RunnerNotResolved`]: a runner the walk did not prepare.
+    NoRunner,
 }
 
 /// The token [`Then::Secret`] answers with.
@@ -71,6 +73,11 @@ impl CredentialSource for Fake {
         match self.then {
             Then::Material => Ok(SourceAcquired::Material(fake_material())),
             Then::Fail => anyhow::bail!("the fake source failed"),
+            Then::NoRunner => Err(anyhow::Error::new(RunnerNotResolved {
+                credential: crate::engine::cache_test_support::addr("c"),
+                source: "exec(acme)".to_owned(),
+                runner: crate::engine::cache_test_support::addr("r"),
+            })),
             Then::Panic => panic!("the fake source panicked"),
             Then::Hang => std::future::pending().await,
             Then::Slow => {
@@ -373,6 +380,7 @@ async fn refresh_waits_past_20s_for_an_in_process_command() {
             &res,
             &hcore::hasync::StdCancellationToken::new(),
             RefreshScrub::LogsOnly,
+            WaitBound::None,
         )
         .await
         .expect("the refresh gets the running command's material");
@@ -418,8 +426,14 @@ async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
         let token = hcore::hasync::StdCancellationToken::new();
         let err = tokio::time::timeout(
             NO_WAIT,
-            h.engine
-                .refresh_from(&h.addr, &cell, &res, &token, RefreshScrub::LogsOnly),
+            h.engine.refresh_from(
+                &h.addr,
+                &cell,
+                &res,
+                &token,
+                RefreshScrub::LogsOnly,
+                WaitBound::None,
+            ),
         )
         .await
         .unwrap_or_else(|_| panic!("{row}: the refresh waited on the flight"))
@@ -447,8 +461,12 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         }
         let err = tokio::time::timeout(
             NO_WAIT,
-            h.engine
-                .refresh_nested(&h.nested("k", None), &token, RefreshScrub::LogsOnly),
+            h.engine.refresh_nested(
+                &h.nested("k", None),
+                &token,
+                RefreshScrub::LogsOnly,
+                WaitBound::None,
+            ),
         )
         .await
         .unwrap_or_else(|_| panic!("{seeded:?}: the nested refresh waited"))
@@ -478,8 +496,12 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         });
     let got = tokio::time::timeout(
         NO_WAIT,
-        h.engine
-            .refresh_nested(&h.nested("k", None), &token, RefreshScrub::LogsOnly),
+        h.engine.refresh_nested(
+            &h.nested("k", None),
+            &token,
+            RefreshScrub::LogsOnly,
+            WaitBound::None,
+        ),
     )
     .await
     .expect("a settled flight answers at once")
@@ -493,8 +515,12 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
     let res = h.resolution("k2", h.component());
     let got = tokio::time::timeout(
         NO_WAIT,
-        h.engine
-            .refresh_nested(&h.nested("k2", Some(res)), &token, RefreshScrub::LogsOnly),
+        h.engine.refresh_nested(
+            &h.nested("k2", Some(res)),
+            &token,
+            RefreshScrub::LogsOnly,
+            WaitBound::None,
+        ),
     )
     .await
     .expect("the refresh ends")
@@ -575,6 +601,7 @@ async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
             &parent,
             rs.ctoken(),
             RefreshScrub::Consumer(&rs, &chain),
+            WaitBound::None,
         ),
     )
     .await
@@ -602,6 +629,9 @@ struct AsksThenFails {
     nested: NestedDecl,
     nested_fake: Arc<Fake>,
     runs: AtomicUsize,
+    /// Exit 1 once the refresh has answered, rather than once its command
+    /// started (T33: an answer with no material).
+    until_answered: bool,
 }
 
 #[async_trait::async_trait]
@@ -639,6 +669,10 @@ impl CredentialSource for AsksThenFails {
             &self.nested.under,
             self.nested.kept.clone(),
         );
+        if self.until_answered {
+            anyhow::ensure!(refresh.await.is_err(), "the nested refresh answered");
+            anyhow::bail!("the source's command exited 1");
+        }
         tokio::select! {
             _ = refresh => anyhow::bail!("the nested refresh answered"),
             () = async {
@@ -666,6 +700,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
         nested: h.nested("n", Some(h.resolution("n", h.component()))),
         nested_fake: Arc::clone(&h.fake),
         runs: AtomicUsize::new(0),
+        until_answered: false,
     });
     let chain = Chain::for_consumer(&h.consumer);
     let parent_addr = crate::engine::cache_test_support::addr("parent");
@@ -727,6 +762,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
             &parent,
             &token,
             RefreshScrub::LogsOnly,
+            WaitBound::None,
         ),
     )
     .await
@@ -910,4 +946,217 @@ async fn a_flight_task_dropped_before_it_ran_leaves_no_entry() {
         "{err:#}"
     );
     assert_eq!(cell.flights.len(), 0, "the dead flight's entry is gone");
+}
+
+/// T19, I-W6: the D37 memory keeps only a refresh-started command's own
+/// source failure. A first fetch's failure, a refresh flight stopped by its
+/// own token (a cancel another request's waiter sees) and a
+/// `RunnerNotResolved` carry no marker; and the marker is the credential's
+/// own, not another credential's. (A producer's failure, a cycle and an
+/// approval refusal never pass through a command flight: no marker can be
+/// set on them; `credential::a_producer_failure_reaches_both_requests_and_is_not_kept`
+/// asserts it on the real path.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
+    // A refresh-started command's own failure: remembered, for this
+    // credential only.
+    let h = Harness::new(Then::Fail, &[]);
+    h.open();
+    let res = h.resolution("k", h.component());
+    let token = hcore::hasync::StdCancellationToken::new();
+    let err = tokio::time::timeout(
+        NO_WAIT,
+        h.engine.refresh_from(
+            &h.addr,
+            &h.cell(),
+            &res,
+            &token,
+            RefreshScrub::LogsOnly,
+            WaitBound::None,
+        ),
+    )
+    .await
+    .expect("the refresh ends")
+    .expect_err("the source failed");
+    assert!(remembered_failure(&err, &h.addr), "refresh: {err:#}");
+    assert!(
+        !remembered_failure(&err, &h.consumer),
+        "another credential's: {err:#}"
+    );
+
+    // A first fetch's failure: not remembered.
+    let h = Harness::new(Then::Fail, &[]);
+    h.open();
+    let err = h
+        .fetch()
+        .await
+        .expect("the fetch's task")
+        .expect_err("the source failed");
+    assert!(!remembered_failure(&err, &h.addr), "first fetch: {err:#}");
+
+    // A runner the walk did not prepare, in a refresh: not remembered.
+    let h = Harness::new(Then::NoRunner, &[]);
+    h.open();
+    let res = h.resolution("k", h.component());
+    let err = tokio::time::timeout(
+        NO_WAIT,
+        h.engine.refresh_from(
+            &h.addr,
+            &h.cell(),
+            &res,
+            &token,
+            RefreshScrub::LogsOnly,
+            WaitBound::None,
+        ),
+    )
+    .await
+    .expect("the refresh ends")
+    .expect_err("the source failed");
+    assert!(
+        hcore::hmemoizer::find::<RunnerNotResolved>(&err).is_some(),
+        "{err:#}"
+    );
+    assert!(!remembered_failure(&err, &h.addr), "runner: {err:#}");
+
+    // A refresh flight stopped by its own token: what every other waiter
+    // sees of one request's cancel. The fake ignores the token, so it fails
+    // once the gate opens, after the stop, as a command killed by the stop
+    // would. Not remembered.
+    let h = Harness::new(Then::Fail, &[]);
+    let flight_token = hcore::hasync::StdCancellationToken::new();
+    let flight = CommandFlight {
+        fe: FlightEngine::of(&h.engine),
+        cell: h.cell(),
+        addr: h.addr.clone(),
+        res: h.resolution("k", h.component()),
+        nested: Vec::new(),
+        answers: Arc::default(),
+        origin: Origin::Refresh,
+        seed: Seed {
+            id: u64::MAX,
+            token: flight_token.clone(),
+            phase: Arc::default(),
+        },
+    };
+    let run = tokio::spawn(flight.run());
+    while h.runs() == 0 {
+        tokio::task::yield_now().await;
+    }
+    flight_token.cancel();
+    h.open();
+    let err = tokio::time::timeout(NO_WAIT, run)
+        .await
+        .expect("the stopped flight ends")
+        .expect("the flight's task")
+        .expect_err("the flight was stopped");
+    assert!(!remembered_failure(&err, &h.addr), "cancel: {err:#}");
+}
+
+/// T33, D-W14 (cq r2 I-W6 a): C's command asks its helper to refresh N while
+/// another holder has N's credential lock, so the helper answers busy at `W`
+/// and the command exits 1. C's refresh-started flight ends
+/// `NestedNotMaterial { N, Busy }`, and nothing is remembered: once the lock
+/// is free, the next refresh runs C's command again and gets material. (A
+/// unit test rather than e2e: the fake stands in for the command's
+/// `heph __auth-helper` call, through the same `HelperHost::refresh`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_answer_that_is_not_material_is_not_remembered() {
+    let h = Harness::new(Then::Material, &[]);
+    h.open();
+    h.engine
+        .set_lapse_lock_wait_for_test(std::time::Duration::from_millis(500));
+    let answers = Arc::new(crate::engine::credential_flight::NestedAnswers::default());
+    let source = Arc::new(AsksThenFails {
+        engine: Arc::downgrade(&h.engine),
+        answers: Arc::clone(&answers),
+        nested: h.nested("n", Some(h.resolution("n", h.component()))),
+        nested_fake: Arc::clone(&h.fake),
+        runs: AtomicUsize::new(0),
+        until_answered: true,
+    });
+    let chain = Chain::for_consumer(&h.consumer);
+    let parent_addr = crate::engine::cache_test_support::addr("parent");
+    let parent_cell = h
+        .engine
+        .credential_cache
+        .cell(&parent_addr.format(), chain.keys());
+    let parent = Arc::new(Resolution {
+        def: Arc::clone(&h.def),
+        index: 0,
+        key: "p".to_owned(),
+        nested: Vec::new(),
+        runners: Arc::default(),
+        run: SourceRun::Component {
+            kind: Arc::clone(&source) as _,
+            config: serde_json::Value::Null,
+        },
+    });
+    // Another holder of N's lock: a sign-in in another terminal.
+    let held = h
+        .engine
+        .credential_lock
+        .write("n")
+        .await
+        .expect("the test takes N's lock");
+    let flight = CommandFlight {
+        fe: FlightEngine::of(&h.engine),
+        cell: Arc::clone(&parent_cell),
+        addr: parent_addr.clone(),
+        res: Arc::clone(&parent),
+        nested: Vec::new(),
+        answers,
+        origin: Origin::Refresh,
+        seed: Seed {
+            id: u64::MAX,
+            token: hcore::hasync::StdCancellationToken::new(),
+            phase: Arc::default(),
+        },
+    };
+    let err = tokio::time::timeout(NO_WAIT, flight.run())
+        .await
+        .expect("the flight ends")
+        .expect_err("the source failed");
+    let unmet = hcore::hmemoizer::find::<crate::engine::credential_flight::NestedNotMaterial>(&err)
+        .unwrap_or_else(|| panic!("a NestedNotMaterial, got: {err:#}"));
+    assert_eq!(unmet.credential, h.addr);
+    assert_eq!(
+        unmet.answer,
+        crate::engine::credential_flight::NestedAnswer::Busy
+    );
+    assert!(
+        !remembered_failure(&err, &parent_addr),
+        "not remembered: {err:#}"
+    );
+    assert_eq!(h.runs(), 0, "N's command never ran under the held lock");
+
+    drop(held);
+    let token = hcore::hasync::StdCancellationToken::new();
+    let got = tokio::time::timeout(
+        NO_WAIT,
+        h.engine.refresh_from(
+            &parent_addr,
+            &parent_cell,
+            &parent,
+            &token,
+            RefreshScrub::LogsOnly,
+            WaitBound::None,
+        ),
+    )
+    .await
+    .expect("the refresh ends")
+    .expect("C's command runs again and answers");
+    assert_eq!(got.key, "p");
+    assert_eq!(
+        source.runs.load(Ordering::SeqCst),
+        2,
+        "C's command ran again"
+    );
+    // N's detached flight takes the freed lock and ends.
+    tokio::time::timeout(NO_WAIT, async {
+        while h.engine.credential_flights_for_test() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("N's detached flight ends");
 }
