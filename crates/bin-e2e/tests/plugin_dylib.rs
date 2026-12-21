@@ -2061,6 +2061,252 @@ target(
     );
 }
 
+/// What the test cdylib's `templates/greeting.txt` holds.
+const GREETING: &str = "hello from a template\n";
+
+/// The `protoc` asset: a tool that announces itself.
+const PROTOC: &str = "#!/bin/sh\necho protoc-ran\n";
+
+/// A ustar archive of one regular file `name` (mode 0644) holding `data`:
+/// what a release would ship, written by hand since this crate links no tar
+/// writer and a host `tar` may add entries of its own (macOS's AppleDouble
+/// files).
+fn tar_one(name: &str, data: &[u8]) -> Vec<u8> {
+    fn put(h: &mut [u8], at: usize, field: &[u8]) {
+        if let Some(dst) = h.get_mut(at..at + field.len()) {
+            dst.copy_from_slice(field);
+        }
+    }
+    let mut h = [0u8; 512];
+    put(&mut h, 0, name.as_bytes());
+    put(&mut h, 100, b"0000644\0");
+    put(&mut h, 108, b"0000000\0");
+    put(&mut h, 116, b"0000000\0");
+    put(&mut h, 124, format!("{:011o}\0", data.len()).as_bytes());
+    put(&mut h, 136, b"00000000000\0");
+    put(&mut h, 148, b"        ");
+    put(&mut h, 156, b"0");
+    put(&mut h, 257, b"ustar\0");
+    put(&mut h, 263, b"00");
+    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+    put(&mut h, 148, format!("{sum:06o}\0 ").as_bytes());
+    let mut out = h.to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(512) * 512 + 1024, 0);
+    out
+}
+
+/// A workspace loading the test cdylib as `entrypoint_test` with two more
+/// assets beside its library, both lazy (fetched into the store on first
+/// use): `templates`, a tar holding `greeting.txt`, and `protoc`, an
+/// executable file. `app/BUILD` runs the `assets` driver.
+fn assets_workspace(dist: &Dist) -> Workspace {
+    let lib = dist.test_plugin("entrypoint");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let ws = Workspace::new().expect("workspace");
+    let manifest = ws.root().join("test-entrypoint-plugin.json");
+    let file = common::place_beside(&manifest, &lib).expect("place the library");
+    std::fs::write(
+        ws.root().join("templates.tar"),
+        tar_one("greeting.txt", GREETING.as_bytes()),
+    )
+    .expect("write the templates");
+    ws.write("protoc", PROTOC).expect("write protoc");
+    let (os, arch) = common::host_os_arch();
+    common::write_manifest_json(
+        &manifest,
+        &serde_json::json!({
+            "manifest": 1,
+            "name": "entrypoint_test",
+            "version": "e2e",
+            "host": {"name": "core.native", "requires": probe.abi},
+            // Every kind the library returns (I14), as the probe reports them.
+            "entries": probe.kinds.iter()
+                .map(|k| (k.clone(), serde_json::Value::from("lib")))
+                .collect::<serde_json::Map<_, _>>(),
+            "assets": {
+                "lib": [{"os": os, "arch": arch, "url": file,
+                         "checksum": sha256_file(&lib).expect("hash test cdylib")}],
+                "templates": [{"url": "templates.tar", "encoding": "tar",
+                               "checksum": sha256_file(&ws.root().join("templates.tar"))
+                                   .expect("hash templates")}],
+                "protoc": [{"url": "protoc", "executable": true,
+                            "checksum": sha256_file(&ws.root().join("protoc"))
+                                .expect("hash protoc")}],
+            },
+        }),
+    )
+    .expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    ws.write(
+        "app/BUILD",
+        "target(name = \"t\", driver = \"entrypoint_test.assets\")\n",
+    )
+    .expect("write BUILD");
+    ws
+}
+
+/// **A real cdylib reads its own files through `ctx.asset` (ABI 0.27.0).**
+///
+/// The test cdylib's `assets` driver asks the host for `templates` and
+/// `protoc` across the ABI, reads `greeting.txt` through the verified
+/// `PluginTree`, and runs `protoc` from its asset through `execrunner`. Its
+/// def hash folds the files' digests, never a path: two workspaces at other
+/// paths, with other homes (so other stores), give one `hashin`. A cdylib
+/// reporting 0.26.1, from before `ctx.asset`, is refused by the ABI check.
+#[test]
+fn native_plugin_reads_an_asset() {
+    let dist = Dist::locate();
+    let hashins: Vec<String> = (0..2)
+        .map(|_| {
+            let ws = assets_workspace(&dist);
+            let out = run_app(&ws, &dist, &["run", "//app:t", "--cat-out"], &[]);
+            assert!(out.status.success(), "{}", describe(&out));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("template={GREETING}protoc=protoc-ran\n"),
+                "{}",
+                describe(&out)
+            );
+            let out = run_app(&ws, &dist, &["inspect", "hashin", "//app:t"], &[]);
+            assert!(out.status.success(), "{}", describe(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        })
+        .collect();
+    assert!(!hashins[0].is_empty());
+    assert_eq!(
+        hashins[0], hashins[1],
+        "a path reached the def hash: the key moved with the workspace"
+    );
+
+    let ws = assets_workspace(&dist);
+    let out = run_app(
+        &ws,
+        &dist,
+        &["run", "//app:t"],
+        &[("HEPH_TEST_PLUGIN_ABI_0_26", "1")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert_contains_all(
+        &String::from_utf8_lossy(&out.stderr),
+        &[
+            "was built against a different heph ABI (plugin 0.26.1; host ",
+            ", which loads ^0.27.0)",
+        ],
+    );
+}
+
+/// How many lazy assets [`many_lazy_assets_held`]'s target depends on: more
+/// than the soft limit it starts heph under.
+const MANY: usize = 300;
+
+/// **A target holds hundreds of lazy assets under a low open-file limit.**
+///
+/// heph, started with a soft `RLIMIT_NOFILE` of 256 (macOS's default), runs
+/// a target depending on 300 distinct lazy assets of the test cdylib: every
+/// asset is fetched and held while the target is staged, and none fails
+/// with "Too many open files".
+#[test]
+fn many_lazy_assets_held() {
+    use std::os::unix::process::CommandExt as _;
+    let dist = Dist::locate();
+    let lib = dist.test_plugin("entrypoint");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let ws = Workspace::new().expect("workspace");
+    let manifest = ws.root().join("test-entrypoint-plugin.json");
+    let file = common::place_beside(&manifest, &lib).expect("place the library");
+    let (os, arch) = common::host_os_arch();
+    let mut assets = serde_json::Map::new();
+    assets.insert(
+        "lib".to_owned(),
+        serde_json::json!([{"os": os, "arch": arch, "url": file,
+                            "checksum": sha256_file(&lib).expect("hash test cdylib")}]),
+    );
+    let mut deps = Vec::with_capacity(MANY);
+    for i in 0..MANY {
+        let name = format!("a{i:03}");
+        ws.write(format!("lazy/{name}"), &format!("asset {i}\n"))
+            .expect("write asset");
+        let sum = sha256_file(&ws.root().join("lazy").join(&name)).expect("hash asset");
+        assets.insert(
+            name.clone(),
+            serde_json::json!([{"url": format!("lazy/{name}"), "checksum": sum}]),
+        );
+        deps.push(format!(
+            "\"//@heph/plugin/entrypoint_test:file@path=\\\"{name}\\\"\""
+        ));
+    }
+    common::write_manifest_json(
+        &manifest,
+        &serde_json::json!({
+            "manifest": 1,
+            "name": "entrypoint_test",
+            "version": "e2e",
+            "host": {"name": "core.native", "requires": probe.abi},
+            // Every kind the library returns (I14), as the probe reports them.
+            "entries": probe.kinds.iter()
+                .map(|k| (k.clone(), serde_json::Value::from("lib")))
+                .collect::<serde_json::Map<_, _>>(),
+            "assets": assets,
+        }),
+    )
+    .expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    ws.write(
+        "app/BUILD",
+        &format!(
+            "target(name = \"t\", driver = \"bash\", run = \"cat $SRC | wc -l > $OUT\", \
+             out = \"n.txt\", deps = [{}])\n",
+            deps.join(", ")
+        ),
+    )
+    .expect("write BUILD");
+
+    let mut cmd = ws.cmd(&dist, &["run", "//app:t", "--cat-out"]);
+    let low_soft_limit = || {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit/setrlimit on this process, with a valid pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        lim.rlim_cur = 256;
+        // SAFETY: as above.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: the closure only calls getrlimit(2)/setrlimit(2), which are
+    // async-signal-safe, between fork and exec.
+    unsafe { cmd.pre_exec(low_soft_limit) };
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heph");
+    let out = wait_output(child, RUN_DEADLINE).expect("heph run");
+    assert!(out.status.success(), "{}", describe(&out));
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("Too many open files"),
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        MANY.to_string(),
+        "{}",
+        describe(&out)
+    );
+}
+
 /// `heph run //app:t` on a target of the test cdylib's `fault` driver, with
 /// `HEPH_TEST_PLUGIN_FAULT=<call>` making that call panic.
 fn run_fault(call: &str) -> Output {
