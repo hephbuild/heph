@@ -2533,9 +2533,16 @@ impl Engine {
                 crate::engine::credential_store::resolution_key(&addr.format(), &config, &parents)
             }
             // The parents' keys, then the generation of a source that signs
-            // in itself: a source without one keys exactly as it always has.
-            SourceRun::Component { .. } => chain_key(addr, &config, inner.keys(), generation),
-            SourceRun::Producer { .. } => chain_key(addr, &config, inner.keys(), None),
+            // in itself, then the values an `exec` source passes through:
+            // a source with neither keys exactly as it always has.
+            SourceRun::Component { .. } => chain_key(
+                addr,
+                &config,
+                inner.keys(),
+                generation,
+                self.pass_env_parent(source),
+            ),
+            SourceRun::Producer { .. } => chain_key(addr, &config, inner.keys(), None, None),
         };
         Ok(Resolution {
             def: Arc::clone(def),
@@ -5299,6 +5306,19 @@ impl Engine {
         k::keyed_digest(key, digest)
     }
 
+    /// What a source passing host variables to its command (`pass_env`)
+    /// adds to its resolution key's parents: `pass-env:` and the digest of
+    /// the values it passes, keyed as an env digest is. So an entry filed
+    /// under one value (a profile, a config directory) is never served under
+    /// another, and set and unset differ. Unlike an env digest's material,
+    /// it is stored: the values select it, they are not it. `None` for a
+    /// source that passes none, whose key is what it always was.
+    pub(crate) fn pass_env_parent(&self, source: &SourceDecl) -> Option<String> {
+        source
+            .pass_env_digest(host_env)
+            .map(|digest| format!("pass-env:{}", self.keyed_env_digest(&digest)))
+    }
+
     /// The cross-process acquisition lock for one resolution key.
     ///
     /// Two concurrent `heph` invocations must not both drive an interactive
@@ -6882,22 +6902,25 @@ pub fn source_config_key_for_tests(source: &SourceDecl, root: &Path) -> anyhow::
 /// address, the source's configuration ([`source_config_key`]) and the keys
 /// of the chain it was acquired under, those of the credentials the source
 /// names last, in the order they were acquired, then the sign-in
-/// `generation` of a source that signs in itself (`None` for every other
-/// source, whose key is then what it always was). What acquisition files it
-/// under and what [`Engine::store_key_prediction`] computes, so the two
-/// cannot drift.
+/// `generation` of a source that signs in itself, then the `pass_env` parent
+/// of a source passing host variables to its command
+/// ([`Engine::pass_env_parent`]). A source with neither (`None`, `None`)
+/// keys as it always did. What acquisition files it under and what
+/// [`Engine::store_key_prediction`] computes, so the two cannot drift.
 fn chain_key(
     addr: &Addr,
     config: &str,
     chain_keys: &[String],
     generation: Option<String>,
+    pass_env: Option<String>,
 ) -> String {
-    let Some(generation) = generation else {
+    if generation.is_none() && pass_env.is_none() {
         return crate::engine::credential_store::resolution_key(&addr.format(), config, chain_keys);
-    };
-    let mut parents = Vec::with_capacity(chain_keys.len().saturating_add(1));
+    }
+    let mut parents = Vec::with_capacity(chain_keys.len().saturating_add(2));
     parents.extend_from_slice(chain_keys);
-    parents.push(generation);
+    parents.extend(generation);
+    parents.extend(pass_env);
     crate::engine::credential_store::resolution_key(&addr.format(), config, &parents)
 }
 
@@ -6972,7 +6995,9 @@ impl Engine {
     /// credential itself) and the chosen source's key computed the same way,
     /// under the keys of those named before it. A source that signs in
     /// itself, at any level, folds in its state's generation as a run reads
-    /// it. Nothing is acquired.
+    /// it, and one passing host variables to its command (`pass_env`), at
+    /// any level, what it passes from this environment
+    /// ([`pass_env_parent`](Self::pass_env_parent)). Nothing is acquired.
     ///
     /// Material a source derived from host environment values (D22) is never
     /// stored, so this key finds nothing for it, as a run's store lookup
@@ -7050,7 +7075,13 @@ impl Engine {
             .signed_in_generation(rs, addr, source, sign_in.as_ref())
             .await?;
         Ok(StoreKeyPrediction::Known {
-            key: chain_key(addr, &config, &keys, generation),
+            key: chain_key(
+                addr,
+                &config,
+                &keys,
+                generation,
+                self.pass_env_parent(source),
+            ),
             parents,
         })
     }
@@ -9568,6 +9599,7 @@ mod tests {
     fn a_source_key_holds_its_rendered_env() {
         let exec = |env: BTreeMap<String, String>| SourceDecl {
             kind: SourceKind::Exec {
+                pass_env: vec![],
                 run: vec!["cloud".to_string()],
                 fields: BTreeMap::new(),
                 expires: None,
@@ -9597,6 +9629,7 @@ mod tests {
             exec(BTreeMap::new()),
             SourceDecl {
                 kind: SourceKind::Env {
+                    fields: Default::default(),
                     names: vec!["TOKEN".to_string()],
                     yields: None,
                 },
@@ -9625,6 +9658,7 @@ mod tests {
     fn tools_do_not_move_the_resolution_key() {
         let exec = |tools: &[&str]| SourceDecl {
             kind: SourceKind::Exec {
+                pass_env: vec![],
                 run: vec!["cloud".to_string()],
                 fields: BTreeMap::new(),
                 expires: None,

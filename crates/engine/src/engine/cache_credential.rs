@@ -2239,6 +2239,7 @@ mod tests {
                 persist: true,
                 sources: vec![SourceDecl {
                     kind: SourceKind::Env {
+                        fields: Default::default(),
                         names: vec!["X".to_string()],
                         yields: None,
                     },

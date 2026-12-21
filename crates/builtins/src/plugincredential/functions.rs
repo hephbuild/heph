@@ -155,6 +155,7 @@ pub(crate) fn source_ty() -> ParamType {
         ("runner", ParamType::String),
         ("tools", strs()),
         ("env", str_map()),
+        ("pass_env", strs()),
         ("timeout", ParamType::String),
         ("yields", material_kind_ty()),
         ("ttl", ParamType::String),
@@ -501,23 +502,55 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
         // ---- source constructors ----
         source_def(
             "env",
-            vec![Param::required("names", strs())],
-            vec![Param::optional("kind", material_kind_ty(), Value::Null())],
+            // Optional here only so that a call with `fields` alone reaches
+            // the body, which wants exactly one of the two.
+            vec![Param::optional("names", strs(), Value::Null())],
+            vec![
+                Param::optional("fields", str_map(), Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+            ],
             "A source reading host environment variables. Probes that each is set. \
              Yields one material field per name, lowercased: `env([\"API_TOKEN\"])` \
              yields `${api_token}`. `kind` declares the material kind it yields \
              (a registered kind's name, e.g. bearer, id_token, basic), checked by \
              name against the presenter: one variable then lands in the kind's \
-             field, so `env([\"API_TOKEN\"], kind = \"bearer\")` yields `${token}`.",
+             field, so `env([\"API_TOKEN\"], kind = \"bearer\")` yields `${token}`. \
+             Instead of `names`, `fields` maps each material field to the variable \
+             it is read from, for variables not named after the field: \
+             `env(fields = {\"username\": \"CI_LOGIN\", \"password\": \"CI_SECRET\"}, \
+             kind = \"basic\")`. With a `kind`, `fields` must name every field the \
+             kind requires; each variable it names must be set. `names` and `fields` \
+             are exclusive.",
             |args| {
-                let names = positional_strings(args, "env", "`names`")?;
-                let mut out = HashMap::from([
-                    ("kind".to_string(), s("env")),
-                    (
-                        "names".to_string(),
-                        Value::List(names.into_iter().map(Value::String).collect()),
+                let names = args
+                    .positional
+                    .first()
+                    .filter(|v| !matches!(v, Value::Null()));
+                let fields = args
+                    .named
+                    .get("fields")
+                    .filter(|v| !matches!(v, Value::Null()));
+                let mut out = HashMap::from([("kind".to_string(), s("env"))]);
+                match (names, fields) {
+                    (Some(_), Some(_)) => anyhow::bail!(
+                        "heph.auth.env: pass the variables as `names` (each lands in its own \
+                         name, lowercased) or as `fields` (material field → variable), not both"
                     ),
-                ]);
+                    (None, None) => anyhow::bail!(
+                        "heph.auth.env: `names` is required, or `fields` mapping each material \
+                         field to a variable"
+                    ),
+                    (Some(_), None) => {
+                        let names = positional_strings(args, "env", "`names`")?;
+                        out.insert(
+                            "names".to_string(),
+                            Value::List(names.into_iter().map(Value::String).collect()),
+                        );
+                    }
+                    (None, Some(fields)) => {
+                        out.insert("fields".to_string(), fields.clone());
+                    }
+                }
                 apply_declared(&mut out, args, false);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
@@ -570,6 +603,7 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
                 Param::optional("runner", ParamType::String, Value::Null()),
                 Param::optional("tools", strs(), Value::Null()),
                 Param::optional("env", str_map(), Value::Null()),
+                Param::optional("pass_env", strs(), Value::Null()),
                 Param::optional("timeout", ParamType::String, Value::Null()),
                 Param::optional("kind", material_kind_ty(), Value::Null()),
                 Param::optional("ttl", ParamType::String, Value::Null()),
@@ -594,7 +628,13 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
              not a presentation — and `${workspace}` in a value is the workspace \
              root, so `env = {\"TOOL_CONFIG\": \"${workspace}/tool/config\"}` points \
              the tool at a config the repository commits. `PATH` is refused: the probe \
-             looks the program up on this host's. `timeout` (default `5m`) stops a \
+             looks the program up on this host's. `pass_env` (exact variable names) \
+             hands the command each named host variable as set where heph runs, \
+             under `env`, which wins a name: `pass_env = [\"CLOUD_PROFILE\"]` lets a \
+             CLI pick up the login that variable selects. Its values are part of \
+             the credential store's key, so material acquired under one value is \
+             never served under another; they reach no target's key. \
+             `timeout` (default `5m`) stops a \
              command that has not exited by then and fails the source with \
              \"`<program>` timed out after <timeout>\"; it reaches no key. `kind` \
              declares the material kind it yields (a registered kind's name, e.g. \
@@ -618,7 +658,7 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
                     ),
                 ]);
                 for k in [
-                    "fields", "expires", "login", "runner", "tools", "env", "timeout",
+                    "fields", "expires", "login", "runner", "tools", "env", "pass_env", "timeout",
                 ] {
                     if let Some(v) = args.named.get(k)
                         && !matches!(v, Value::Null())

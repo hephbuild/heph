@@ -9,7 +9,7 @@
 //!
 //! [`SourceDecl::config`]: super::SourceDecl::config
 
-use super::source::{Declared, env_fields, reads_raw, text_raw_field};
+use super::source::{Declared, env_field_pairs, env_vars, reads_raw, text_raw_field};
 use anyhow::Context as _;
 use hplugin::credential::source::{
     Acquired, CommandRequest, CredentialSource, FieldMap, FieldRef, MaterialKindDecl, ProbeOutcome,
@@ -134,15 +134,23 @@ struct Env;
 
 #[derive(Deserialize)]
 struct EnvConfig {
+    #[serde(default)]
     names: Vec<String>,
+    /// Material field → variable; empty for a `names` source.
+    #[serde(default)]
+    fields: BTreeMap<String, String>,
     yields: Option<String>,
 }
 
 impl EnvConfig {
-    /// The material field each variable lands in, its declared kind looked
-    /// up among `kinds`.
-    fn fields(&self, kinds: &[MaterialKindDecl]) -> anyhow::Result<Vec<String>> {
-        env_fields(&self.names, Declared::find(self.yields.as_deref(), kinds)?)
+    /// Each variable with the material field it lands in, its declared kind
+    /// looked up among `kinds`.
+    fn pairs(&self, kinds: &[MaterialKindDecl]) -> anyhow::Result<Vec<(String, String)>> {
+        env_field_pairs(
+            &self.names,
+            &self.fields,
+            Declared::find(self.yields.as_deref(), kinds)?,
+        )
     }
 }
 
@@ -158,7 +166,9 @@ impl CredentialSource for Env {
         kinds: &[MaterialKindDecl],
     ) -> anyhow::Result<Yield> {
         let cfg: EnvConfig = self::config("env", config)?;
-        Ok(Yield::Fields(cfg.fields(kinds)?.into_iter().collect()))
+        Ok(Yield::Fields(
+            cfg.pairs(kinds)?.into_iter().map(|(_, f)| f).collect(),
+        ))
     }
 
     async fn probe(
@@ -167,9 +177,8 @@ impl CredentialSource for Env {
         config: &serde_json::Value,
     ) -> anyhow::Result<ProbeOutcome> {
         let cfg: EnvConfig = self::config("env", config)?;
-        Ok(cfg
-            .names
-            .iter()
+        Ok(env_vars(&cfg.names, &cfg.fields)
+            .into_iter()
             .find(|n| ctx.env(n).is_none())
             .map_or(ProbeOutcome::Applies, |n| {
                 ProbeOutcome::skip(format!("{n} unset"))
@@ -183,9 +192,9 @@ impl CredentialSource for Env {
     ) -> anyhow::Result<Acquired> {
         let cfg: EnvConfig = self::config("env", config)?;
         let mut fields = BTreeMap::new();
-        for (n, field) in cfg.names.iter().zip(cfg.fields(ctx.kinds())?) {
+        for (n, field) in cfg.pairs(ctx.kinds())? {
             let v = ctx
-                .env(n)
+                .env(&n)
                 .ok_or_else(|| anyhow::anyhow!("{n} is unset — the probe said it was set"))?;
             fields.insert(field, v);
         }
@@ -276,6 +285,8 @@ struct ExecConfig {
     tools: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    pass_env: Vec<String>,
     timeout_ms: u64,
     yields: Option<String>,
     ttl: Option<u64>,
@@ -326,7 +337,16 @@ impl CredentialSource for Exec {
     ) -> anyhow::Result<Acquired> {
         let cfg: ExecConfig = self::config("exec", config)?;
         let program = cfg.run.first().cloned().unwrap_or_default();
-        let env = super::source::render_exec_env(&cfg.env, ctx.root())?;
+        // The host variables `pass_env` names, as set, under the source's own
+        // `env`, which wins a name; their values are in the resolution key
+        // the host filed this acquisition under
+        // ([`SourceDecl::pass_env_digest`](super::source::SourceDecl::pass_env_digest)).
+        let mut env: Vec<(String, String)> =
+            super::source::passed_env(&cfg.pass_env, &cfg.env, |n| ctx.env(n))
+                .into_iter()
+                .filter_map(|(n, v)| Some((n, v?)))
+                .collect();
+        env.extend(super::source::render_exec_env(&cfg.env, ctx.root())?);
         let argv = super::source::render_exec_run(&cfg.run, &cfg.tools, ctx.root())?;
         let out = ctx
             .run_command(CommandRequest {
