@@ -95,6 +95,25 @@
 //! was tested once. With more classes than that waiting, one that fits can
 //! wait a few events.
 //!
+//! # Re-admission
+//!
+//! Every request gets a place in arrival order, its *seq*, granted on arrival
+//! or not, and its grant carries it ([`Reservation::seq`]). A run that gives
+//! its grant back to try again later asks again in that place
+//! ([`ResourcePool::readmit`]): it is the request that arrived then, not a
+//! new one. Nothing is held while it waits, so it is an ordinary waiter:
+//!
+//! - Older than the head, it is judged as the head: it starts at once when
+//!   it fits, and otherwise becomes the head, with no debt of its own, and
+//!   the walk runs (the old head's protection held back what may now start
+//!   ahead of it).
+//! - Otherwise it is an arrival judged alone, behind an older waiter of its
+//!   own shape and ahead of a younger one.
+//! - The debt is the waiter's: a head displaced by an older re-admission
+//!   keeps what it was overtaken by, and is the head again with it. A head's
+//!   grant ends its debt, so a re-admission in the same place starts from
+//!   nothing.
+//!
 //! A grant that was split ([`Reservation::split_off`]: a managed run's cpu
 //! and its `sandbox` slot) is released in parts. Each part is offered to the
 //! shape the whole was admitted as. That waiter needs the other part too, so
@@ -214,6 +233,13 @@ pub struct ResourcePool {
     /// Index of the `cpu` pool in `names`; `None` if there is none.
     cpu_idx: Option<usize>,
     state: Mutex<State>,
+    /// The next request's seq. Taken under the state lock by a request that
+    /// may queue, so seqs enter the queue in increasing order; without it by
+    /// a grant that never queues ([`ResourcePool::grant_now`]). Relaxed: a
+    /// seq only has to be unique, and one a caller hands back to
+    /// [`ResourcePool::readmit`] came from a grant it received, so the
+    /// increment that issued it is visible to the load that checks it.
+    next_seq: AtomicU64,
     /// Live [`PendingRemoval`]s: grants a finished run still holds until its
     /// sandbox is removed. Diagnostic only; nothing is admitted by it.
     removals: AtomicU64,
@@ -243,7 +269,7 @@ impl ResourcePool {
                 held: vec![0; capacity.len()].into_boxed_slice(),
                 waiting: vec![0; capacity.len()].into_boxed_slice(),
                 waiters: BTreeMap::new(),
-                next_seq: 0,
+                displaced: BTreeMap::new(),
                 shapes: FxHashMap::default(),
                 classes: BTreeMap::new(),
                 next_class: 0,
@@ -257,6 +283,7 @@ impl ResourcePool {
             names: names.into_boxed_slice(),
             capacity: capacity.into_boxed_slice(),
             cpu_idx,
+            next_seq: AtomicU64::new(0),
             removals: AtomicU64::new(0),
             generation: AtomicU64::new(0),
         })
@@ -302,14 +329,47 @@ impl ResourcePool {
         request: &Demand,
         implicit: &[(PoolName, u64)],
     ) -> Result<Acquire, AcquireError> {
+        self.admit(request, implicit, None)
+    }
+
+    /// [`acquire`](Self::acquire) again, in the place `seq` of an earlier
+    /// grant ([`Reservation::seq`]): a run that gave its grant back to try
+    /// again later (see the module docs). Whatever it is granted carries the
+    /// same `seq`.
+    ///
+    /// A `seq` this pool never issued, or one that is waiting now, is not a
+    /// place: the request then queues as a new arrival.
+    pub fn readmit(self: &Arc<Self>, seq: u64, request: &Demand) -> Result<Acquire, AcquireError> {
+        self.readmit_with(seq, request, &[])
+    }
+
+    /// [`readmit`](Self::readmit) with `implicit` amounts, as
+    /// [`acquire_with`](Self::acquire_with).
+    pub fn readmit_with(
+        self: &Arc<Self>,
+        seq: u64,
+        request: &Demand,
+        implicit: &[(PoolName, u64)],
+    ) -> Result<Acquire, AcquireError> {
+        self.admit(request, implicit, Some(seq))
+    }
+
+    /// An arrival, new (`place` is `None`) or in the place of an earlier
+    /// grant.
+    fn admit(
+        self: &Arc<Self>,
+        request: &Demand,
+        implicit: &[(PoolName, u64)],
+        place: Option<u64>,
+    ) -> Result<Acquire, AcquireError> {
         let (need, clamped) = self.resolve(request, implicit)?;
         if self.frees_bounded(&need) {
-            return Ok(self.enqueue(need, clamped));
+            return Ok(self.enqueue(need, clamped, place));
         }
         // Nothing on a bounded pool: it always fits, so it is granted now,
         // past any queue, and nothing caps how many such grants are live.
         Ok(Acquire {
-            state: AcquireState::Ready(Some(self.grant_now(need.into(), clamped))),
+            state: AcquireState::Ready(Some(self.grant_now(need.into(), clamped, place))),
         })
     }
 
@@ -636,7 +696,8 @@ const WALK_CAP: usize = 64;
 pub enum Admitted {
     /// On arrival, with nobody waiting (a zero-cost request always is).
     Arrival,
-    /// As the oldest waiter.
+    /// As the oldest waiter, or on re-admission in a place older than every
+    /// waiter's ([`ResourcePool::readmit`]).
     Head,
     /// Ahead of an older waiter, in the slot a run of its own shape just
     /// released.
@@ -658,9 +719,15 @@ struct State {
     /// pass over the classes. Only the snapshot reads it.
     waiting: Box<[u64]>,
     /// The queue: arrival sequence → waiter. The first entry is the head;
-    /// removal is by key.
+    /// removal is by key. A re-admission enters at its earlier seq, which
+    /// can be ahead of the head.
     waiters: BTreeMap<u64, Waiter>,
-    next_seq: u64,
+    /// The debt of each waiter that was the head until an older
+    /// re-admission took its place, by seq, until it is the head again or
+    /// leaves. Kept beside the queue rather than on each [`Waiter`]: it is
+    /// empty unless a re-admission displaced a head, and a wider waiter
+    /// slows every walk over the queue.
+    displaced: BTreeMap<u64, Vec<u64>>,
     /// Shape → the id of its class. Looked up, never iterated: a hash map's
     /// order must not decide a grant.
     shapes: FxHashMap<Shape, u64>,
@@ -694,8 +761,10 @@ struct Class {
     waiters: BTreeSet<u64>,
 }
 
-/// What the head has been overtaken by. It belongs to one waiter: any other
-/// head starts from nothing ([`State::sync_head`]).
+/// What the head has been overtaken by. It belongs to one waiter: a waiter
+/// that was never the head starts from nothing, a head displaced by an older
+/// re-admission keeps its own (`State::displaced`), and a head that leaves the
+/// queue takes it along ([`State::sync_head`], [`State::remove`]).
 #[derive(Debug, Default)]
 struct Head {
     /// The oldest waiter's sequence and its need; `None` when nobody waits.
@@ -737,11 +806,13 @@ impl Head {
         })
     }
 
-    /// The admission rule, for a request of `need`: the waiter `seq`, or an
-    /// arrival that is not queued (`None`). The one place it is written:
-    /// an arrival, an offer and a waiter's report all ask here.
+    /// The admission rule, for a request of `need`: the waiter or arrival
+    /// `seq`, or an arrival not given one (`None`). The one place it is
+    /// written: an arrival, an offer and a waiter's report all ask here.
     ///
-    /// It must fit. The head is then granted; anything else is granted when
+    /// It must fit. The head is then granted, and so is a re-admission in a
+    /// place older than the head's, which would be the head; anything else
+    /// is granted when
     /// it leaves room for the head, charged when it does not and the head is
     /// not protected, and refused when the head is. `held` is before the
     /// grant. Decides only: the caller charges and takes.
@@ -757,7 +828,7 @@ impl Head {
         }
         let room = match &self.who {
             None => true,
-            Some((head, _)) if Some(*head) == seq => true,
+            Some((head, _)) if seq.is_some_and(|seq| seq <= *head) => true,
             Some((_, head)) => leaves_room(capacity, held, need, head),
         };
         if room {
@@ -810,8 +881,9 @@ enum Offer {
 }
 
 impl State {
-    /// Point `head` at the oldest waiter. A waiter that was not the head the
-    /// last time this ran starts with no debt.
+    /// Point `head` at the oldest waiter, with its own debt: none for a
+    /// waiter that was never the head. A head that still waits was displaced
+    /// by an older re-admission, and keeps its debt in `displaced`.
     fn sync_head(&mut self) {
         let first = self
             .waiters
@@ -820,13 +892,28 @@ impl State {
         if self.head.seq() == first.map(|(seq, _)| seq) {
             return;
         }
+        if let Some((old, _)) = self.head.who.take()
+            && self.waiters.contains_key(&old)
+        {
+            self.displaced
+                .insert(old, std::mem::take(&mut self.head.debt));
+        }
         self.head.who = first.and_then(|(seq, class)| {
             let class = self.classes.get(&class)?;
             Some((seq, Arc::clone(&class.need)))
         });
         let entries = self.head.need().map_or(0, <[_]>::len);
-        self.head.debt.clear();
-        self.head.debt.resize(entries, 0);
+        let kept = first
+            .filter(|_| !self.displaced.is_empty())
+            .and_then(|(seq, _)| self.displaced.remove(&seq))
+            .filter(|debt| debt.len() == entries);
+        match kept {
+            Some(debt) => self.head.debt = debt,
+            None => {
+                self.head.debt.clear();
+                self.head.debt.resize(entries, 0);
+            }
+        }
     }
 
     /// The class of the oldest waiter.
@@ -839,9 +926,19 @@ impl State {
     }
 
     /// Take a waiter out of the queue and of its class; its last waiter
-    /// takes the class with it.
+    /// takes the class with it. The head takes its debt with it, so `head`
+    /// only ever names a waiting waiter: a re-admission in its place later
+    /// is a new waiter, and starts from nothing. ([`State::sync_head`] before
+    /// every push would catch that too; this keeps it from depending on
+    /// call order.)
     fn remove(&mut self, seq: u64) -> Option<Waiter> {
         let waiter = self.waiters.remove(&seq)?;
+        if self.head.seq() == Some(seq) {
+            self.head.who = None;
+            self.head.debt.clear();
+        } else if !self.displaced.is_empty() {
+            self.displaced.remove(&seq);
+        }
         if let btree_map::Entry::Occupied(mut class) = self.classes.entry(waiter.class) {
             class.get_mut().waiters.remove(&seq);
             count_waiting(&mut self.waiting, &class.get().need, false);
@@ -853,19 +950,19 @@ impl State {
         Some(waiter)
     }
 
-    /// Queue a waiter of shape `need`, whose class is `class`: the id
-    /// `shapes` holds for `need`, or a fresh one. A fresh class is entered
-    /// here with its first waiter, in `classes` and in `shapes` together as
-    /// [`State::remove`] takes it out of both, so no waiter is without a
-    /// class and no class without the entry that finds it by shape.
+    /// Queue waiter `seq`, not already queued, of shape `need`, whose class
+    /// is `class`: the id `shapes` holds for `need`, or a fresh one. A fresh
+    /// class is entered here with its first waiter, in `classes` and in
+    /// `shapes` together as [`State::remove`] takes it out of both, so no
+    /// waiter is without a class and no class without the entry that finds
+    /// it by shape.
     fn push(
         &mut self,
+        seq: u64,
         class: u64,
         need: Shape,
         clamped: bool,
-    ) -> (u64, oneshot::Receiver<Reservation>) {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
+    ) -> oneshot::Receiver<Reservation> {
         let (tx, rx) = oneshot::channel();
         count_waiting(&mut self.waiting, &need, true);
         match self.classes.entry(class) {
@@ -889,7 +986,7 @@ impl State {
                 tx,
             },
         );
-        (seq, rx)
+        rx
     }
 
     /// Move up to [`WALK_CAP`] untested classes into `batch`, as `(oldest
@@ -971,12 +1068,14 @@ impl ResourcePool {
     /// releases it as the shape it was admitted as.
     fn reservation(
         self: &Arc<Self>,
+        seq: u64,
         granted: Shape,
         clamped: bool,
         admitted: Admitted,
     ) -> Reservation {
         Reservation {
             pool: Arc::clone(self),
+            seq,
             granted,
             origin: None,
             clamped,
@@ -985,13 +1084,27 @@ impl ResourcePool {
         }
     }
 
-    /// Grant `need` now, past the queue. Only for a need that always fits
-    /// (unbounded pools only, or nothing at all); an empty one takes no lock.
-    fn grant_now(self: &Arc<Self>, need: Shape, clamped: bool) -> Reservation {
+    /// A fresh seq.
+    fn next_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether `seq` is one this pool issued.
+    fn issued(&self, seq: u64) -> bool {
+        seq < self.next_seq.load(Ordering::Relaxed)
+    }
+
+    /// Grant `need` now, past the queue, in `place` or a fresh one. Only for
+    /// a need that always fits (unbounded pools only, or nothing at all); an
+    /// empty one takes no lock.
+    fn grant_now(self: &Arc<Self>, need: Shape, clamped: bool, place: Option<u64>) -> Reservation {
+        let seq = place
+            .filter(|&seq| self.issued(seq))
+            .unwrap_or_else(|| self.next_seq());
         if !need.is_empty() {
             take(&mut self.change().held, &need);
         }
-        self.reservation(need, clamped, Admitted::Arrival)
+        self.reservation(seq, need, clamped, Admitted::Arrival)
     }
 
     /// Whether `amounts` holds something of a bounded pool: the only thing a
@@ -1002,43 +1115,69 @@ impl ResourcePool {
             .any(|&(idx, _)| matches!(self.capacity.get(idx), Some(Limit::Bounded(_))))
     }
 
-    /// An arrival. Behind a waiter of its own shape it queues, so one shape
-    /// starts in arrival order. Otherwise it is judged alone, as the walk
-    /// would judge it: granted when it fits and nobody waits, or when it fits
-    /// and either the head is not protected or the grant leaves the head's
-    /// need.
-    fn enqueue(self: &Arc<Self>, need: Vec<(usize, u64)>, clamped: bool) -> Acquire {
+    /// An arrival, in `place` (a re-admission) or a fresh one. Behind an
+    /// older waiter of its own shape it queues, so one shape starts in
+    /// arrival order. Otherwise it is judged alone, as the walk would judge
+    /// it: granted when it fits and nobody waits or it is older than the
+    /// head, or when it fits and either the head is not protected or the
+    /// grant leaves the head's need. A re-admission that queues ahead of the
+    /// head is the new head, and the walk runs.
+    fn enqueue(
+        self: &Arc<Self>,
+        need: Vec<(usize, u64)>,
+        clamped: bool,
+        place: Option<u64>,
+    ) -> Acquire {
         let mut guard = self.change();
         let st = &mut *guard;
         // Older classes an unfinished pass has not reached go first.
         self.pass(st);
+        // A place that is waiting now is not one: two waiters cannot share a
+        // seq.
+        let seq = place
+            .filter(|&seq| self.issued(seq) && !st.waiters.contains_key(&seq))
+            .unwrap_or_else(|| self.next_seq());
+        st.sync_head();
+        let head = st.head.seq();
         let (class, need) = match st.shapes.get_key_value(need.as_slice()) {
-            Some((shape, &class)) => (class, Arc::clone(shape)),
-            None => {
-                let need: Shape = need.into();
-                st.sync_head();
-                if let Verdict::Grant { charged } =
-                    st.head.judge(&self.capacity, &st.held, &need, None)
-                {
-                    if charged {
-                        st.head.charge(&self.capacity, &st.held, &need);
-                    }
-                    let admitted = match st.head.who {
-                        Some(_) => Admitted::Pass,
-                        None => Admitted::Arrival,
-                    };
-                    take(&mut st.held, &need);
-                    drop(guard);
-                    return Acquire {
-                        state: AcquireState::Ready(Some(self.reservation(need, clamped, admitted))),
-                    };
-                }
-                let class = st.next_class;
-                st.next_class = st.next_class.wrapping_add(1);
-                (class, need)
-            }
+            Some((shape, &class)) => (Some(class), Arc::clone(shape)),
+            None => (None, need.into()),
         };
-        let (seq, rx) = st.push(class, need, clamped);
+        // A fresh seq is younger than every waiter, so only a re-admission
+        // can be judged here while its shape waits.
+        let behind = class
+            .and_then(|class| st.classes.get(&class))
+            .and_then(|c| c.waiters.first())
+            .is_some_and(|&oldest| oldest < seq);
+        if !behind
+            && let Verdict::Grant { charged } =
+                st.head.judge(&self.capacity, &st.held, &need, Some(seq))
+        {
+            if charged {
+                st.head.charge(&self.capacity, &st.held, &need);
+            }
+            let admitted = match head {
+                None => Admitted::Arrival,
+                Some(head) if seq < head => Admitted::Head,
+                Some(_) => Admitted::Pass,
+            };
+            take(&mut st.held, &need);
+            drop(guard);
+            return Acquire {
+                state: AcquireState::Ready(Some(self.reservation(seq, need, clamped, admitted))),
+            };
+        }
+        let class = class.unwrap_or_else(|| {
+            let class = st.next_class;
+            st.next_class = st.next_class.wrapping_add(1);
+            class
+        });
+        let rx = st.push(seq, class, need, clamped);
+        if head.is_some_and(|head| seq < head) {
+            // It displaced the head, whose protection may have held back
+            // what can start ahead of it now.
+            self.walk(st);
+        }
         drop(guard);
         Acquire {
             state: AcquireState::Waiting {
@@ -1082,7 +1221,7 @@ impl ResourcePool {
             return Offer::Refused;
         };
         let admitted = if is_head { Admitted::Head } else { how };
-        let reservation = self.reservation(Arc::clone(&need), waiter.clamped, admitted);
+        let reservation = self.reservation(seq, Arc::clone(&need), waiter.clamped, admitted);
         if let Err(mut unobserved) = waiter.tx.send(reservation) {
             unobserved.armed = false;
             return Offer::Gone;
@@ -1392,6 +1531,8 @@ fn give(capacity: &[Limit], held: &mut [u64], granted: &[(usize, u64)]) {
 #[derive(Debug)]
 pub struct Reservation {
     pool: Arc<ResourcePool>,
+    /// The request's place in arrival order ([`Reservation::seq`]).
+    seq: u64,
     /// Shared with the class it was granted from.
     granted: Shape,
     /// The shape this was admitted as, once `granted` is only a part of it
@@ -1406,6 +1547,13 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    /// The request's place in arrival order, whether it queued or not:
+    /// [`ResourcePool::readmit`] asks again in it. Both halves of a split
+    /// grant carry it.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
     /// Whether some amount was clamped to its pool's capacity.
     pub fn clamped(&self) -> bool {
         self.clamped
@@ -1450,6 +1598,7 @@ impl Reservation {
             .collect();
         Some(Reservation {
             pool: Arc::clone(&self.pool),
+            seq: self.seq,
             granted: Arc::from([part]),
             origin: Some(origin),
             clamped: false,
@@ -4030,6 +4179,251 @@ mod tests {
         assert_eq!(ahead(&queued(&p, &cpus(1))), 3, "the three older waiters");
     }
 
+    // ---- Re-admission -----------------------------------------------------
+
+    /// Re-admit `r` in `seq`'s place and expect to queue.
+    fn requeued(p: &Arc<ResourcePool>, seq: u64, r: &Demand) -> Acquire {
+        let mut a = p.readmit(seq, r).unwrap();
+        assert!((&mut a).now_or_never().is_none(), "must wait");
+        a
+    }
+
+    /// The seq a queued request waits at.
+    fn waits_at(a: &Acquire) -> u64 {
+        match &a.state {
+            AcquireState::Waiting { guard, .. } => guard.seq,
+            AcquireState::Ready(_) => panic!("must wait"),
+        }
+    }
+
+    #[test]
+    fn readmit_an_arrival_grant_gets_a_seq() {
+        let p = ResourcePool::new([
+            (name("cpu"), Limit::Bounded(4 * CPU)),
+            (name("tokens"), Limit::Unbounded),
+        ]);
+        let arrival = now(&p, &cpus(1));
+        let zero = now(&p, &req(&[("cpu", 0)]));
+        let unbounded = now(&p, &req(&[("cpu", 0), ("tokens", 3)]));
+        let _stays = now(&p, &cpus(2));
+        let head = queued(&p, &cpus(2));
+        let pass = now(&p, &cpus(1));
+        assert_eq!(arrival.admitted(), Admitted::Arrival);
+        assert_eq!(zero.admitted(), Admitted::Arrival);
+        assert_eq!(pass.admitted(), Admitted::Pass);
+        let seqs = [&arrival, &zero, &unbounded, &pass].map(Reservation::seq);
+        assert!(
+            seqs.is_sorted() && seqs.windows(2).all(|w| w[0] != w[1]),
+            "every request takes a place in arrival order: {seqs:?}"
+        );
+        assert!(seqs[2] < waits_at(&head) && waits_at(&head) < seqs[3]);
+
+        let mut run = pass;
+        let half = run.split_off("cpu").expect("it holds cpu");
+        assert_eq!(half.seq(), run.seq(), "both halves keep the place");
+    }
+
+    #[test]
+    fn readmit_a_seq_equal_to_a_stale_heads_starts_from_nothing() {
+        let p = pool(&[("cpu", 8 * CPU)]);
+        let one = now(&p, &cpus(1));
+        let _stays = now(&p, &cpus(6));
+        let mut head = queued(&p, &cpus(2));
+        assert_eq!(passes(&p, &cpus(1)), 32);
+        assert!(draining(&p));
+
+        drop(one);
+        let run = granted(&mut head).expect("the protected head");
+        assert_eq!(run.admitted(), Admitted::Head);
+        // Its attempt failed: it gives everything back, and something else
+        // takes a cpu before it asks again.
+        let seq = run.seq();
+        drop(run);
+        let _other = now(&p, &cpus(1));
+        let retry = requeued(&p, seq, &cpus(2));
+        assert_eq!(waits_at(&retry), seq, "the same place");
+        assert_eq!(
+            overtaken(&p, "cpu"),
+            (0, 32 * CPU),
+            "the head's grant ended its debt; this is a new waiter"
+        );
+        assert!(!draining(&p));
+        assert_eq!(passes(&p, &cpus(1)), 32, "overtaken as far as any head");
+    }
+
+    #[test]
+    fn readmit_ahead_of_the_head_drains_up_to_patience_from_zero() {
+        let p = pool(&[("cpu", 8 * CPU)]);
+        let first = now(&p, &cpus(2));
+        let _stays = now(&p, &cpus(5));
+        let mut head = queued(&p, &cpus(4));
+        for _ in 0..5 {
+            drop(now(&p, &cpus(1)));
+        }
+        assert_eq!(overtaken(&p, "cpu").0, 5 * CPU);
+
+        // The oldest request gives its grant back to retry; the head still
+        // does not fit, and a younger arrival is charged to it.
+        let seq = first.seq();
+        drop(first);
+        assert!(granted(&mut head).is_none());
+        let filler = now(&p, &cpus(2));
+        assert_eq!(filler.admitted(), Admitted::Pass);
+        assert_eq!(overtaken(&p, "cpu").0, 7 * CPU);
+
+        let mut retry = requeued(&p, seq, &cpus(2));
+        assert_eq!(
+            overtaken(&p, "cpu"),
+            (0, 32 * CPU),
+            "the retrier is the head, with no debt of its own"
+        );
+        let ahead = |a: &Acquire| a.wait_info().unwrap().ahead;
+        assert_eq!([&retry, &head].map(ahead), [0, 1]);
+        assert_eq!(passes(&p, &cpus(1)), 32, "16 × 2 from zero, as any head");
+        assert!(draining(&p));
+        assert!(settled(&p));
+
+        drop(filler);
+        let run = granted(&mut retry).expect("its pool drained for it");
+        assert_eq!(run.admitted(), Admitted::Head);
+        assert_eq!(run.seq(), seq, "the grant keeps the place");
+        assert_eq!(
+            overtaken(&p, "cpu"),
+            (7 * CPU, 32 * CPU),
+            "the displaced head is the head again, with its own debt"
+        );
+    }
+
+    #[test]
+    fn readmit_ahead_of_the_head_starts_at_once_when_it_fits() {
+        let p = pool(&[("cpu", 8 * CPU)]);
+        let first = now(&p, &cpus(3));
+        let _stays = now(&p, &cpus(5));
+        let _head = queued(&p, &cpus(6));
+        assert_eq!(passes(&p, &cpus(1)), 0, "nothing is free");
+        let seq = first.seq();
+        drop(first);
+        // A younger run takes what came back, charged to the head.
+        drop(now(&p, &cpus(3)));
+        assert_eq!(overtaken(&p, "cpu").0, 3 * CPU);
+
+        let run = now_readmitted(&p, seq, &cpus(3));
+        assert_eq!(run.admitted(), Admitted::Head, "as the oldest request");
+        assert_eq!(run.seq(), seq);
+        assert_eq!(
+            overtaken(&p, "cpu").0,
+            3 * CPU,
+            "an older request is not charged to the head"
+        );
+    }
+
+    #[test]
+    fn readmit_displacing_a_protected_head_starts_what_yielded_to_it() {
+        let p = pool(&[("cpu", 8 * CPU), ("docker", 1)]);
+        let first = now(&p, &req(&[("cpu", CPU), ("docker", 1)]));
+        let _stays = now(&p, &cpus(6));
+        let _head = queued(&p, &cpus(3));
+        assert_eq!(passes(&p, &cpus(1)), 32);
+        let seq = first.seq();
+        drop(first);
+        let mut held_back = queued(&p, &cpus(1));
+        assert!(
+            held_back.wait_info().unwrap().yielding_to.is_some(),
+            "2 cpu free, and the protected head needs 3"
+        );
+        let _docker = now(&p, &req(&[("cpu", 0), ("docker", 1)]));
+
+        let retry = requeued(&p, seq, &req(&[("cpu", CPU), ("docker", 1)]));
+        assert_eq!(retry.wait_info().unwrap().ahead, 0, "the head now");
+        let run = granted(&mut held_back).expect("the new head leaves it room");
+        assert_eq!(run.admitted(), Admitted::Pass);
+        assert_eq!(overtaken(&p, "cpu").0, 0, "it left the retrier's cpu");
+        assert!(settled(&p));
+    }
+
+    /// Re-admit and expect an immediate grant.
+    fn now_readmitted(p: &Arc<ResourcePool>, seq: u64, r: &Demand) -> Reservation {
+        p.readmit(seq, r)
+            .unwrap()
+            .now_or_never()
+            .expect("granted at once")
+            .unwrap()
+    }
+
+    #[test]
+    fn readmit_wait_info_ahead_counts_only_older_waiters() {
+        let p = pool(&[("cpu", 4 * CPU)]);
+        let first = now(&p, &cpus(1));
+        let _stays = now(&p, &cpus(3));
+        let older = queued(&p, &cpus(2));
+        let seq = first.seq();
+        drop(first);
+        // A younger run takes the cpu back before the retrier asks again.
+        let _young_run = now(&p, &cpus(1));
+        let younger = queued(&p, &cpus(3));
+        let youngest = queued(&p, &cpus(4));
+        let retry = requeued(&p, seq, &cpus(2));
+        let ahead = |a: &Acquire| a.wait_info().unwrap().ahead;
+        assert_eq!(ahead(&retry), 0, "older than every waiter");
+        assert_eq!([&older, &younger, &youngest].map(ahead), [1, 2, 3]);
+    }
+
+    #[test]
+    fn readmit_starts_ahead_of_younger_waiters_of_its_shape() {
+        let p = pool(&[("cpu", 4 * CPU)]);
+        let first = now(&p, &cpus(2));
+        let _stays = now(&p, &cpus(2));
+        let mut young = queued(&p, &cpus(2));
+        let mut younger = queued(&p, &cpus(2));
+        let seq = first.seq();
+        drop(first);
+        let run = granted(&mut young).expect("the head");
+        let mut retry = requeued(&p, seq, &cpus(2));
+        assert!(waits_at(&retry) < waits_at(&younger));
+
+        drop(run);
+        let retried = granted(&mut retry).expect("the oldest of the shape");
+        assert_eq!(retried.admitted(), Admitted::Head);
+        assert_eq!(retried.seq(), seq);
+        assert!(granted(&mut younger).is_none(), "it arrived later");
+    }
+
+    #[test]
+    fn readmit_behind_an_older_waiter_of_its_shape_queues() {
+        let p = pool(&[("cpu", 4 * CPU)]);
+        let _stays = now(&p, &cpus(3));
+        let _head = queued(&p, &cpus(4));
+        let older = queued(&p, &cpus(2));
+        let mut passer = p.acquire(&cpus(1)).unwrap();
+        let run = granted(&mut passer).expect("fits beside the unprotected head");
+        let seq = run.seq();
+        drop(run);
+        // A waiter of the same shape is older: the retrier keeps its place
+        // behind it, and its shape still starts in arrival order.
+        let mut shaped = requeued(&p, seq, &cpus(2));
+        assert!(waits_at(&older) < waits_at(&shaped));
+        assert_eq!(waits_at(&shaped), seq);
+        drop(older);
+        assert!(granted(&mut shaped).is_none(), "1 cpu free, it needs 2");
+        assert_eq!(shaped.wait_info().unwrap().ahead, 1, "only the head");
+    }
+
+    #[test]
+    fn readmit_a_seq_that_is_not_a_place_queues_as_a_new_arrival() {
+        let p = pool(&[("cpu", 2 * CPU)]);
+        let _stays = now(&p, &cpus(2));
+        let waiting = queued(&p, &cpus(1));
+        let unissued = requeued(&p, u64::MAX, &cpus(1));
+        let shared = requeued(&p, waits_at(&waiting), &cpus(1));
+        assert!(waits_at(&waiting) < waits_at(&unissued));
+        assert!(
+            waits_at(&unissued) < waits_at(&shared),
+            "a place that is waiting now is not given twice"
+        );
+        let fresh = queued(&p, &cpus(1));
+        assert!(waits_at(&shared) < waits_at(&fresh), "no seq repeats");
+    }
+
     // ---- Scripts ----------------------------------------------------------
 
     /// Where one request of a [`Script`] stands.
@@ -4078,6 +4472,26 @@ mod tests {
         peak_classes: usize,
         /// After how many events a pass was left unfinished.
         unfinished: usize,
+        /// Whether [`Script::run`] gives grants back and re-admits them in
+        /// their place, as a retried run does.
+        readmits: bool,
+        /// How many re-admissions were older than the head: started as it,
+        /// or displaced it.
+        readmit_heads: usize,
+    }
+
+    /// The place a request of a [`Script`] waits at, `None` once it is
+    /// granted and observed.
+    fn slot_seq(slot: &Slot) -> Option<u64> {
+        match slot {
+            Slot::Waiting(Acquire {
+                state: AcquireState::Waiting { guard, .. },
+            }) => Some(guard.seq),
+            Slot::Waiting(Acquire {
+                state: AcquireState::Ready(Some(run)),
+            }) => Some(run.seq()),
+            _ => None,
+        }
     }
 
     impl Script {
@@ -4119,7 +4533,53 @@ mod tests {
                 drained: None,
                 peak_classes: 0,
                 unfinished: 0,
+                readmits: false,
+                readmit_heads: 0,
             }
+        }
+
+        /// The waiting request in the oldest place: the head.
+        fn head_slot(&self) -> Option<usize> {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, s))| Some((slot_seq(s)?, i)))
+                .min()
+                .map(|(_, i)| i)
+        }
+
+        /// Give the `nth` live grant back and ask again in its place, as a
+        /// run does between two attempts: its `sandbox` half, if any, was
+        /// split off and is released by its own event.
+        fn readmit(&mut self, nth: usize) {
+            let (shape, slot) = self
+                .slots
+                .iter_mut()
+                .filter(|(_, s)| matches!(s, Slot::Held(_)))
+                .nth(nth)
+                .expect("a live grant");
+            let shape = *shape;
+            let Slot::Held(run) = std::mem::replace(slot, Slot::Over) else {
+                unreachable!("filtered on held");
+            };
+            let seq = run.seq();
+            drop(run);
+            self.observe();
+            self.check();
+            let head = self.head_slot().and_then(|h| slot_seq(&self.slots[h].1));
+            self.readmit_heads += usize::from(head.is_some_and(|head| seq < head));
+            let acquire = self
+                .pool
+                .readmit_with(
+                    seq,
+                    &self.shapes[shape],
+                    implicit(shape >= self.managed_from),
+                )
+                .unwrap();
+            let slot = Slot::Waiting(acquire);
+            assert_eq!(slot_seq(&slot), Some(seq), "re-admitted in its place");
+            self.slots.push((shape, slot));
+            self.observe();
         }
 
         fn count(&self, held: bool) -> usize {
@@ -4161,11 +4621,7 @@ mod tests {
                 if pass_done(&self.pool) {
                     break;
                 }
-                let Some(&(shape, _)) = self
-                    .slots
-                    .iter()
-                    .find(|(_, s)| matches!(s, Slot::Waiting(_)))
-                else {
+                let Some(shape) = self.head_slot().map(|h| self.slots[h].0) else {
                     break;
                 };
                 self.arrive(shape);
@@ -4196,27 +4652,38 @@ mod tests {
             self.observe();
         }
 
-        /// Note every waiter that was granted, oldest first, and check that
-        /// none started ahead of an older waiter of its shape (I4).
+        /// Note every waiter that was granted, oldest place first (a
+        /// re-admission's is older than its slot's), and check that none
+        /// started ahead of an older waiter of its shape (I4).
         fn observe(&mut self) {
-            for i in 0..self.slots.len() {
-                let (older, rest) = self.slots.split_at_mut(i);
-                let (shape, slot) = &mut rest[0];
+            let mut order: Vec<(u64, usize)> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, s))| Some((slot_seq(s)?, i)))
+                .collect();
+            order.sort_unstable();
+            for (seq, i) in order {
+                let (shape, slot) = &mut self.slots[i];
+                let shape = *shape;
                 let Slot::Waiting(acquire) = slot else {
                     continue;
                 };
                 let Some(mut run) = granted(acquire) else {
                     continue;
                 };
-                let alike = &self.resolved[*shape];
+                assert_eq!(run.seq(), seq, "a grant keeps its request's place");
+                let alike = &self.resolved[shape];
                 assert!(
-                    !older.iter().any(|(s, slot)| {
-                        matches!(slot, Slot::Waiting(_)) && &self.resolved[*s] == alike
+                    !self.slots.iter().any(|(s, slot)| {
+                        slot_seq(slot).is_some_and(|older| older < seq)
+                            && &self.resolved[*s] == alike
                     }),
                     "request {i} started ahead of an older one of its shape"
                 );
                 self.log.push((i, run.admitted()));
-                if *shape >= self.managed_from {
+                let slot = &mut self.slots[i].1;
+                if shape >= self.managed_from {
                     self.managed_handoffs += usize::from(run.admitted() == Admitted::Handoff);
                     let removal = run
                         .split_off(PoolName::SANDBOX)
@@ -4247,10 +4714,7 @@ mod tests {
                     assert!(pool.held <= capacity, "{} is over capacity", pool.pool);
                 }
             }
-            let head = self
-                .slots
-                .iter()
-                .position(|(_, s)| matches!(s, Slot::Waiting(_)));
+            let head = self.head_slot();
             let was = self.drained.take();
             if let Some((head, snap)) = head.zip(snap.head) {
                 for o in &snap.overtaken {
@@ -4295,6 +4759,7 @@ mod tests {
                     10..=11 if !self.removals.is_empty() => {
                         self.end_removal(rng.below(self.removals.len()));
                     }
+                    12..=13 if self.readmits && held > 0 => self.readmit(rng.below(held)),
                     _ => self.arrive(rng.below(self.shapes.len())),
                 }
                 self.check();
@@ -4321,6 +4786,36 @@ mod tests {
             }
             assert_eq!(classes(&self.pool), 0);
         }
+    }
+
+    /// Re-admissions in their earlier place among the random events: every
+    /// invariant still holds after each event (a re-admission older than
+    /// the head displaces it and walks), and grants keep their place.
+    #[test]
+    fn readmit_random_events_keep_the_invariants() {
+        let mut heads = 0;
+        for seed in 0..40 {
+            let pool = ResourcePool::new([
+                (name("cpu"), Limit::Bounded(8 * CPU)),
+                (name("docker"), Limit::Bounded(2)),
+                (name("sandbox"), Limit::Bounded(4)),
+            ]);
+            let shapes = vec![
+                req(&[("cpu", CPU / 2)]),
+                cpus(1),
+                cpus(2),
+                cpus(4),
+                cpus(8),
+                req(&[("cpu", 0), ("docker", 1)]),
+                req(&[("cpu", 2 * CPU), ("docker", 1)]),
+            ];
+            let managed = vec![cpus(1), req(&[("cpu", 0)])];
+            let mut script = Script::with_managed(pool, shapes, managed);
+            script.readmits = true;
+            script.run(seed, 600);
+            heads += script.readmit_heads;
+        }
+        assert!(heads > 0, "no re-admission was older than the head");
     }
 
     #[test]

@@ -931,6 +931,7 @@ mod tests {
             t.apply(&ev(
                 1_000,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -951,6 +952,7 @@ mod tests {
             t.apply(&ev(
                 2_000,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -1057,6 +1059,7 @@ mod tests {
             t.apply(&ev(
                 1_000,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -1097,6 +1100,7 @@ mod tests {
         t.apply(&ev(
             1_000,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -1125,6 +1129,7 @@ mod tests {
         t.apply(&ev(
             1_000,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -1176,6 +1181,7 @@ mod tests {
             t.apply(&ev(
                 2,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -1239,6 +1245,7 @@ mod tests {
         t.apply(&ev(
             252_000,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -1304,6 +1311,7 @@ mod tests {
         t.apply(&ev(
             5,
             BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 upstream_file: None,
@@ -1488,6 +1496,7 @@ mod tests {
             t.apply(&ev(
                 1_000,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,
@@ -1689,6 +1698,7 @@ mod tests {
             t.apply(&ev(
                 2,
                 BuildEventKind::ResultEnd {
+                    retry: None,
                     failure: None,
                     duplicate: false,
                     upstream_file: None,

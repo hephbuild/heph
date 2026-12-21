@@ -11,8 +11,8 @@ target(
 )
 ```
 
-`timeout` is a duration string (`"90s"`, `"10m"`, `"1h30m"`) or a whole
-number of seconds (`600`). It must be above zero; leave it out for no limit.
+`timeout` is a duration string (`"500ms"`, `"90s"`, `"10m"`, `"1h30m"`) or a
+whole number of seconds (`600`). It must be above zero; leave it out for no limit.
 Anything else (`"0s"`, `"soon"`, `1.5`, a `${read://…}` reference) fails the
 driver's parse, naming the target.
 
@@ -30,7 +30,13 @@ by ignoring it:
    job does). A process that left the group escapes it: a tool that calls
    `setsid` or daemonizes, or a job started under `set -m`. The same holds
    for a target under a session runner (`docs/EXEC_RUNNERS.md`): its agent
-   kills what is left of the target's group once the target exits.
+   kills what is left of the target's group once the target exits. `exec`
+   then waits up to about 5s more (the 2s cancel grace, 2s for the agent's
+   kill, 1s of slack) for the agent to report the group empty, because the
+   engine retries a timed-out attempt only once nothing it started is
+   running (`docs/RETRY.md`). A user's stop skips that wait, unless it lands
+   after the timeout has already cancelled the run: then it waits too, at
+   most those 5s.
 2. The run has a grace period (10s) to return. If it does not, the engine stops
    waiting and drops it.
 3. Either way the target fails:

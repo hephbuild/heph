@@ -25,8 +25,9 @@ use std::sync::Arc;
 
 /// Each driver's fixture: the options of a `target()` of that driver besides
 /// `name` and `driver`, one target that resolves to a def and a `hashin`
-/// without running anything. A driver missing here fails the test.
-fn fixture(driver: &str) -> Option<&'static str> {
+/// without running anything. A driver missing here fails the test (and
+/// `retry_hash`'s, which lays out the same fixtures).
+pub(crate) fn fixture(driver: &str) -> Option<&'static str> {
     Some(match driver {
         "archive.create" => r#"deps = ["//base:txt"], out = "a.tar""#,
         "archive.extract" => r#"src = "//base:txt""#,
@@ -94,12 +95,12 @@ fn fixture(driver: &str) -> Option<&'static str> {
 }
 
 /// What fixtures that need a target to point at point at.
-const BASE: &str = r#"target(name = "txt", driver = "textfile", text = "hi")
+pub(crate) const BASE: &str = r#"target(name = "txt", driver = "textfile", text = "hi")
 "#;
 
 /// The engine the next `heph` invocation over `root` builds, with every
 /// in-process plugin.
-fn engine(root: &std::path::Path) -> Arc<Engine> {
+pub(crate) fn engine(root: &std::path::Path) -> Arc<Engine> {
     let file = config_yaml::load_from_root(root).expect("load .hephconfig");
     let config = file.resolve(root).expect("resolve config");
     let home = config.home_dir.to_path_buf();
@@ -146,7 +147,7 @@ fn engine(root: &std::path::Path) -> Arc<Engine> {
 }
 
 /// The package a driver's fixture lives in.
-fn pkg(driver: &str) -> String {
+pub(crate) fn pkg(driver: &str) -> String {
     format!("d_{}", driver.replace(['.', '-'], "_"))
 }
 
@@ -162,7 +163,8 @@ enum Layout {
     Macro,
 }
 
-const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n";
+pub(crate) const CONFIG: &str =
+    "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n";
 
 /// The matrix fixture's cell: a target a plugin function's callback declares.
 const CELL: &str = r#"
@@ -171,7 +173,7 @@ def _cell(v):
     return ":m_" + v
 "#;
 
-fn write(root: &std::path::Path, rel: &str, content: &str) {
+pub(crate) fn write(root: &std::path::Path, rel: &str, content: &str) {
     let abs = root.join(rel);
     std::fs::create_dir_all(abs.parent().expect("parent")).expect("mkdir");
     std::fs::write(abs, content).expect("write");

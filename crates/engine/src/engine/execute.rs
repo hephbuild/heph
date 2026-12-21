@@ -2,10 +2,11 @@ use crate::engine::driver::inputartifact::{InputArtifact, Type};
 use crate::engine::driver::outputartifact::OutputArtifact;
 use crate::engine::driver::{RunInput, RunRequest, RunResponse};
 use crate::engine::error::SandboxFate;
+use crate::engine::execute_retry::{AttemptRecord, RetryOutcome, RetryState};
 use crate::engine::link::{self, LinkedTargetDef, LinkedTargetDefInput};
-use crate::engine::provider::TargetSpec;
 use crate::engine::request_state::RequestState;
 use crate::engine::result::{OutputMatcher, ResultOptions};
+use crate::engine::spec::EngineTargetSpec;
 use crate::engine::{Engine, InteractiveInner, InteractiveWrapper, TerminalUse};
 use anyhow::Context;
 use async_recursion::async_recursion;
@@ -45,6 +46,10 @@ pub(crate) struct Executed {
     /// its outputs, their host paths) carries it on its slot, so its box
     /// leaves out the tail the user already saw.
     pub streamed: bool,
+    /// What retrying did, when the run passed after a retry; `None` on a
+    /// first-try pass, which allocates nothing for it. A failure carries its
+    /// state on its error instead (`execute_retry::RetryState`).
+    pub retry: Option<Box<crate::engine::execute_retry::RetryState>>,
 }
 
 impl Engine {
@@ -57,7 +62,9 @@ impl Engine {
         self: Arc<Self>,
         rs: Arc<RequestState>,
         addr: &Addr,
-        spec: &TargetSpec,
+        // The engine's spec, not the driver's: its `retry` is the target's
+        // policy, which the `TargetSpec` a driver sees never carries (I1).
+        spec: &EngineTargetSpec,
         def: &LinkedTargetDef,
         hashin: &str,
         exec_wrapper: Option<InteractiveWrapper>,
@@ -86,35 +93,24 @@ impl Engine {
         }
 
         hcore::hmemoizer::set_phase("execute:inputs_result_exec");
-        let deps_result = self
-            .clone()
-            .inputs_result_exec(rs.clone(), &def.inputs)
-            .await?;
+        let dep_results = self.clone().inputs_results(rs.clone(), &def.inputs).await?;
 
-        // Scratch slots, between dep resolution and the worker permit — see
-        // `acquire_scratch` for why both sides of that sandwich are load-bearing.
-        // In short: after deps, or a dep needing the same slot could never get it;
-        // before the permit, so a target queued on a contended slot holds no
-        // worker, which also makes the wait provably bounded.
-        //
-        // The guards ride to the end of the run and drop with `_scratch_guards`.
-        hcore::hmemoizer::set_phase("execute:scratch_acquire");
+        // What every attempt shares, resolved once: which scratch slots and
+        // credentials the target names, and the deferred values' bytes. What
+        // is *acquired* from them lasts one attempt (engine-retry I2), in
+        // `acquire_attempt`.
         let resolved_scratch = self
             .resolve_scratch(&rs, addr, &def.target.inputs)
             .await
             .stage(Boundary::ResolveScratch, addr)?;
-        let (scratch_mounts, _scratch_guards) = self
-            .acquire_scratch(&rs, addr, &resolved_scratch, no_scratch)
-            .await
-            .stage(Boundary::AcquireScratch, addr)?;
 
         // Deferred option values. The producers are already built — they are
         // `hashed` inputs, so `hashin` waited on them — and what is left here is
         // reading their bytes. Inside `execute`, so a cache hit resolves nothing.
         hcore::hmemoizer::set_phase("execute:deferred_resolve");
         let deferred_refs = self.deferred_refs(spec, &spec.driver)?;
-        // Read now, substituted after admission: `${resource:…}` is this run's
-        // allotment, which exists only once the reservation does.
+        // Read now, substituted after each admission: `${resource:…}` is the
+        // attempt's allotment, which exists only once its reservation does.
         let deferred_reads = self
             .read_deferred(&rs, &def.target, &deferred_refs)
             .await
@@ -128,48 +124,41 @@ impl Engine {
             .await
             .stage(Boundary::ResolveCredentials, addr)?;
 
-        let Admitted {
-            credentials,
-            execute_guard,
-            reservation,
-            sandbox_slot,
-            queued_ms,
-        } = self
-            .admit_with_credentials(&rs, addr, &driver, def, resolved_credentials)
+        let held = self
+            .acquire_attempt(
+                &rs,
+                addr,
+                &driver,
+                def,
+                &resolved_scratch,
+                no_scratch,
+                resolved_credentials,
+                None,
+            )
             .await?;
-
-        // This target resolves again: its last failure no longer describes it.
-        // Under the execute lock, before the sandbox exists, so a failure of
-        // this run fills a slot nothing clears behind it.
-        rs.clear_failure(&self.failure_slots, addr).await;
-
-        // Counted once the reservation is actually in hand.
-        let _running = crate::engine::diag::RunningPermit::new();
-        let allotment = allotment_of(&reservation, |pool| self.pools.unit(pool));
-        let no_endpoints = hplugin::driver::EndpointBinding::default();
-        let deferred = Self::render_deferred(
-            &def.target,
-            &deferred_refs,
-            &deferred_reads,
-            hplugin::driver::RuntimeValues {
-                allotment: Some(&allotment),
-                // A build binds no endpoint (EP5).
-                endpoints: &no_endpoints,
-            },
-        )
-        .stage(Boundary::ResolveDeferred, addr)?;
+        // Whether a failed attempt could be run again at all, from the
+        // declarations alone: the policy itself is resolved only when a
+        // retryable failure needs it (I4). Decides whether an attempt's
+        // inputs are cloned for the next one, so a target that declares no
+        // policy pays nothing for retry.
+        let may_retry = !shell && (spec.retry.is_some() || def.target.retry.is_some());
+        let mut retry = crate::engine::execute_retry::RetryState {
+            seq: Some(held.admitted.reservation.seq()),
+            ..Default::default()
+        };
 
         let addr_str = addr.format();
-        // Telemetry: per-target execute wall time. This path runs only on a real
-        // execution (cache misses), so it captures exactly the executed targets.
-        let exec_started = std::time::Instant::now();
+        // Telemetry: per-target execute wall time, the attempts' runs only
+        // (D8). This path runs only on a real execution (cache misses), so it
+        // captures exactly the executed targets.
+        let mut run_ms: u64 = 0;
         let mut start = execute_start(
             addr_str.clone(),
             driver.name.clone(),
             def.target.cache.enabled,
             &def.target.demand,
-            &reservation,
-            queued_ms,
+            &held.admitted.reservation,
+            held.admitted.queued_ms,
             // Only an event reads them: a request nobody listens to pays no
             // allocation.
             if rs.has_listeners() {
@@ -187,9 +176,26 @@ impl Engine {
             // Diagnostics only: a reader's wording while no byte has arrived.
             *log_not_streamed = !driver.driver.streams_log();
         }
-        let mut reservation = Some(reservation);
         // What a `--fail-fast` stop finds running, until the run ends.
         let _open = rs.open_execute(&addr_str);
+        // Each attempt builds its inputs from the deps' results, which are
+        // kept (a count each) while another attempt may follow, and dropped
+        // with the attempt known to be the last. The wrapper is moved into
+        // that one, cloned for any other.
+        let mut dep_results = Some(dep_results);
+        let mut wrapper = exec_wrapper;
+        // A retried run's live log, from one attempt to the next (D9).
+        let mut live_log: Option<(
+            Arc<crate::engine::run_log::RunLog>,
+            crate::engine::run_log::LiveGuard,
+        )> = None;
+        // The attempt loop's state is this execute's, which
+        // `async_recursion` already keeps in a box: boxing the loop again
+        // would cost every run an allocation and save no stack.
+        #[expect(
+            clippy::large_futures,
+            reason = "inside execute's own boxed future; a second box would cost every run"
+        )]
         let res = crate::engine::event::emit_scope(
             &rs,
             start,
@@ -198,6 +204,70 @@ impl Engine {
                 error: error.map(crate::engine::event::ErrorDetail::into_message),
             },
             async {
+              let mut held = held;
+              loop {
+                // One attempt holds what it acquired, in the order it took
+                // it: scratch, credentials, the execute lock, the admission.
+                let Held {
+                    scratch_mounts,
+                    scratch_guards,
+                    admitted:
+                        Admitted {
+                            credentials,
+                            execute_guard,
+                            reservation,
+                            sandbox_slot,
+                            queued_ms,
+                        },
+                } = held;
+
+                // Counted once the reservation is actually in hand, for the
+                // attempt only: never through a backoff (D8).
+                let running = crate::engine::diag::RunningPermit::new();
+                let attempt_started = std::time::Instant::now();
+                let allotment = allotment_of(&reservation, |pool| self.pools.unit(pool));
+                let no_endpoints = hplugin::driver::EndpointBinding::default();
+                // Again for each attempt: `${resource:…}` is its own allotment.
+                let deferred = Self::render_deferred(
+                    &def.target,
+                    &deferred_refs,
+                    &deferred_reads,
+                    hplugin::driver::RuntimeValues {
+                        allotment: Some(&allotment),
+                        // A build binds no endpoint (EP5).
+                        endpoints: &no_endpoints,
+                    },
+                )
+                .stage(Boundary::ResolveDeferred, addr)?;
+                // The attempt's inputs, built afresh: a first-try pass copies
+                // nothing for a retry it never makes. The deps' results and
+                // the wrapper are kept while another attempt may follow.
+                // Before the first failure the policy is unknown, so any
+                // declaration keeps them.
+                let keep = may_retry
+                    && retry.policy.is_none_or(|p| {
+                        retry.attempts.len().saturating_add(1)
+                            < usize::try_from(p.max_attempts()).unwrap_or(usize::MAX)
+                    });
+                let Some(results) = dep_results.as_deref() else {
+                    anyhow::bail!(
+                        "bug: {addr}'s attempt {} has no inputs: an earlier attempt was taken \
+                         for the last",
+                        retry.attempts.len().saturating_add(1)
+                    );
+                };
+                let deps_result = run_inputs(&def.inputs, results);
+                let exec_wrapper = if keep {
+                    wrapper.clone()
+                } else {
+                    dep_results = None;
+                    wrapper.take()
+                };
+                let mut reservation = Some(reservation);
+                // Where this attempt starts in the run's log (D9).
+                let log_offset = (!shell && !outputs_are_material)
+                    .then(|| live_log.as_ref().map_or(0, |(log, _)| log.attempt_start()));
+                let attempted: anyhow::Result<Option<_>> = async {
                 // The run's live log (never on a cache hit). Its file is
                 // created by the run's first byte, so a run that writes
                 // nothing touches no file. Not for a `--shell`, which is the
@@ -205,14 +275,19 @@ impl Engine {
                 // whose output is material and whose log stays in its
                 // sandbox, as before. A file that cannot be created fails
                 // the run (`end_run_log`): its output would go nowhere.
-                let live = if shell || outputs_are_material {
-                    None
-                } else {
-                    Some(self.run_logs.create_for_driver(
+                // A retried run's next attempt goes on in the same log,
+                // registered again as the addr's newest (D9).
+                let live = match live_log.take() {
+                    Some(live) => {
+                        live.0.begin_attempt();
+                        Some(live)
+                    }
+                    None if shell || outputs_are_material => None,
+                    None => Some(self.run_logs.create_for_driver(
                         addr,
                         hashin,
                         driver.driver.streams_log(),
-                    ))
+                    )),
                 };
                 let sandbox_dir = {
                     let mut dir = self.home.join("sandbox");
@@ -282,12 +357,13 @@ impl Engine {
                         addr,
                         SandboxLease::per_addr(&sandbox_teardown),
                         SandboxRun {
-                            driver,
+                            // A count, not a copy: every attempt runs it.
+                            driver: Arc::clone(&driver),
                             target: Arc::clone(&def.target),
                             inputs: deps_result,
                             hashin: hashin.to_owned(),
                             scratch: scratch_mounts,
-                            credentials,
+                            credentials: &credentials,
                             deferred,
                             wrapper: exec_wrapper,
                             shell,
@@ -296,6 +372,16 @@ impl Engine {
                             // A build binds no endpoint (EP5).
                             endpoints: hplugin::driver::EndpointBinding::default(),
                             log: live.as_ref().map(|(log, _)| Arc::clone(log)),
+                            // No copy for a target that declares no policy.
+                            retry: may_retry.then(|| {
+                                crate::engine::execute_retry::RetryOutlook {
+                                    attempt: u32::try_from(retry.attempts.len())
+                                        .unwrap_or(u32::MAX)
+                                        .saturating_add(1),
+                                    policy: retry.policy,
+                                    target: spec.retry.clone(),
+                                }
+                            }),
                         },
                     )
                     .await;
@@ -310,7 +396,103 @@ impl Engine {
                 // The run itself failed: whether it was a stop was decided
                 // when it returned, and is on its error (CQ-3).
                 let stop_decided = matches!(&ran, Ok((Err(_), _)));
+                // Why the attempt is worth another, read off the driver's own
+                // run error only (I3): never off preparing the sandbox,
+                // presenting credentials or the wrapper, the outer `Err`.
+                let mark = match &ran {
+                    Ok((Err(e), _)) => run_mark(e),
+                    Ok((Ok(_), _)) | Err(_) => None,
+                };
                 let run = ran.and_then(|(ran, _)| ran.stage(Boundary::Run, addr));
+                use crate::engine::execute_retry::{Verdict, decide};
+                let decide_failed = |err: &anyhow::Error, retry: &mut RetryState| {
+                    // The run's wrapper was told the same (`RunEnd.retrying`).
+                    let failed =
+                        failed_attempt(err, stop_decided, rs.ctoken(), mark.as_ref(), shell);
+                    // Every attempt is recorded once one failed
+                    // retryably, or would have, so "attempt n of M" counts
+                    // them all. A stopped first attempt starts no record,
+                    // whatever its marks say: a driver marks a cancelled
+                    // run it cannot confirm gone `StillRunning`, and a
+                    // plain cancel is no retry (`verdict` resolves no
+                    // policy for it either).
+                    if !retry.attempts.is_empty()
+                        || (!failed.stopped
+                            && (mark.is_some() || failed.still_running || failed.abandoned))
+                    {
+                        retry.attempts.push(AttemptRecord {
+                            retryable: mark.clone(),
+                            still_running: failed
+                                .still_running
+                                .then(|| hplugin::error::still_running(err))
+                                .flatten()
+                                .map(|s| s.detail.clone()),
+                            duration_ms: elapsed_ms(attempt_started),
+                            backoff_ms: 0,
+                            queue_wait_ms: queued_ms,
+                            log_offset,
+                        });
+                    }
+                    decide(
+                        &failed,
+                        retry,
+                        || {
+                            hplugin::retry::RetryPolicy::resolve(
+                                spec.retry.as_ref(),
+                                def.target.retry.as_deref(),
+                            )
+                        },
+                    )
+                };
+                // Decided before the log ends: a retried attempt's log goes
+                // on into the next one, under its header (D9).
+                let decided = run.as_ref().err().map(|err| decide_failed(err, &mut retry));
+                if let (Some(Verdict::Retry), Err(err)) = (&decided, &run) {
+                    tracing::debug!(
+                        addr = %addr,
+                        attempt = retry.count(),
+                        max_attempts = retry.max_attempts(),
+                        error = %format_args!("{err:#}"),
+                        "attempt failed retryably; running it again"
+                    );
+                    // The run is over: its cpu and memory go back first, in
+                    // reverse acquisition order, so neither the log's end nor
+                    // a reclaim queued behind other removals holds them. The
+                    // execute lock stays held through the reclaim (I2).
+                    drop(reservation.take());
+                    if let Some((log, guard)) = live {
+                        let header = retry
+                            .attempts
+                            .last()
+                            .and_then(|a| a.retryable.as_ref())
+                            .map(|mark| {
+                                crate::engine::execute_retry::attempt_header(
+                                    retry.count(),
+                                    retry.max_attempts(),
+                                    mark,
+                                )
+                            })
+                            .unwrap_or_default();
+                        end_attempt_log(&log, err, header, self.sandbox_roots(&sandbox_dir))
+                            .await;
+                        live_log = Some((log, guard));
+                    }
+                    // A retried attempt keeps nothing but its log (I5): no
+                    // write-back, no failure slot. Its sandbox is
+                    // reclaimed, plain directory and FUSE upper alike,
+                    // and the removal has *run* before the execute
+                    // lock is released (I2): the generation check is
+                    // per process, so a removal still queued once
+                    // another process took the lock could delete
+                    // that process's live sandbox. A receiver error
+                    // is a removal dropped unrun: nothing is left to
+                    // run either way.
+                    hcore::hmemoizer::set_phase("execute:retry_reclaim");
+                    let removed =
+                        sandbox_teardown.reclaim_awaitable(self.fuse_upper(&sandbox_dir));
+                    drop(removed.await);
+                    return Ok(None);
+                }
                 // End the live log while the sandbox still exists: a log the
                 // driver returned as an artifact is read from it.
                 let (run, live) = match live {
@@ -326,6 +508,16 @@ impl Engine {
                 let res = match run {
                     Ok(res) => res,
                     Err(err) => {
+                        // A run that passed and failed writing its log was
+                        // not decided above.
+                        let verdict = match decided {
+                            Some(verdict) => verdict,
+                            None => decide_failed(&err, &mut retry),
+                        };
+                        retry.outcome = Some(match verdict {
+                            Verdict::Final(outcome) => outcome,
+                            Verdict::Stopped | Verdict::Retry => RetryOutcome::Cancelled,
+                        });
                         // The run is over: its capacity goes back before
                         // the engine keeps anything (D17). The managed layer
                         // already packed `failure_out` into a tar in the
@@ -398,10 +590,8 @@ impl Engine {
                         // A run that returned was decided as it returned
                         // (the same answer its wrapper's line got); heph's
                         // own failure around the run is judged here.
-                        let cancelled = hplugin::error::is_cancelled(&err)
-                            || (!stop_decided
-                                && crate::engine::run_timeout::stop_requested(rs.ctoken())
-                                && !crate::engine::run_timeout::is_timed_out(&err));
+                        // Decided above, by `attempt_stopped` (I7).
+                        let cancelled = verdict == Verdict::Stopped;
                         let kept = if cancelled {
                             None
                         } else {
@@ -427,8 +617,10 @@ impl Engine {
                             // descriptor; its guard unlinks it once the slot
                             // is in place, at the end of this arm.
                             let slot = match live {
-                                Some((_, _, file)) => {
-                                    self.failure_slots.fill_live(fill, file).await
+                                Some((log, _, file)) => {
+                                    self.failure_slots
+                                        .fill_live(fill, file, log.earlier_attempts())
+                                        .await
                                 }
                                 None => self.failure_slots.fill(fill).await,
                             }
@@ -449,6 +641,7 @@ impl Engine {
                             // CLI's exit) reads the type, not the token, and
                             // would record exec's bare "cancelled" as this
                             // target's failure.
+                            let err = with_retry(err, &mut retry);
                             if hplugin::error::is_cancelled(&err) {
                                 return Err(err);
                             }
@@ -459,6 +652,14 @@ impl Engine {
                         let err = Arc::clone(&self)
                             .reword_removed_generator(&rs, addr, err)
                             .await;
+                        // The record points into the log that outlives the
+                        // run: the slot's, which may have cut the earlier
+                        // attempts (D9).
+                        for (attempt, at) in retry.attempts.iter_mut().zip(&slot.attempt_offsets) {
+                            attempt.log_offset = Some(*at);
+                        }
+                        // After the rewording, which may rebuild the error.
+                        let err = with_retry(err, &mut retry);
                         let out_error = slot.out_error.clone();
                         let err = err.context(slot);
                         // I7: the keep failed, the failure did not.
@@ -501,11 +702,29 @@ impl Engine {
                         if !written {
                             Some(guard)
                         } else if def.target.cache.enabled {
+                            let kept = if log.attempt_start() == 0 {
+                                Some(live_log_artifact(log.path()))
+                            } else {
+                                // A retried run's entry keeps the passing
+                                // attempt's log only, copied out of the live
+                                // file (D9); none if it wrote nothing.
+                                let log = Arc::clone(&log);
+                                let copied = hcore::blocking::run(move || {
+                                    file.as_ref().map_or(Ok(None), |f| log.passing_attempt(f))
+                                })
+                                .await;
+                                match copied {
+                                    Ok(copy) => copy.map(|copy| live_log_artifact(&copy)),
+                                    Err(e) => Some(Err(anyhow::Error::new(e)
+                                        .context("copying the passing attempt's log"))),
+                                }
+                            };
                             // Diagnostics only: a log that cannot be named
                             // never fails a run that passed.
-                            match live_log_artifact(log.path()) {
-                                Ok(a) => artifacts.push(a),
-                                Err(e) => tracing::warn!(addr = %addr, error = %e, "keeping the run's log"),
+                            match kept {
+                                Some(Ok(a)) => artifacts.push(a),
+                                Some(Err(e)) => tracing::warn!(addr = %addr, error = %e, "keeping the run's log"),
+                                None => {}
                             }
                             Some(guard)
                         } else {
@@ -515,29 +734,247 @@ impl Engine {
                     }
                     None => None,
                 };
-                Ok((
+                Ok(Some((
                     artifacts,
                     res.host_paths,
                     sandbox_teardown,
                     res.sandbox_guards,
                     live,
                     streamed,
-                ))
+                )))
+                }
+                .await;
+                let duration_ms = elapsed_ms(attempt_started);
+                run_ms = run_ms.saturating_add(duration_ms);
+                drop(running);
+                match attempted {
+                    Ok(Some((artifacts, host_paths, teardown, sandbox_guards, live_log, streamed))) => {
+                        // Nothing for a first-try pass: no allocation.
+                        let retry = (!retry.attempts.is_empty()).then(|| {
+                            // A cached pass's log is its entry's, which holds
+                            // the passing attempt alone, from its start: the
+                            // live file the earlier offsets point into is
+                            // unlinked once the entry is written (D9).
+                            let log_offset = if def.target.cache.enabled {
+                                for earlier in &mut retry.attempts {
+                                    earlier.log_offset = None;
+                                }
+                                log_offset.map(|_| 0)
+                            } else {
+                                log_offset
+                            };
+                            retry.attempts.push(AttemptRecord {
+                                retryable: None,
+                                still_running: None,
+                                duration_ms,
+                                backoff_ms: 0,
+                                queue_wait_ms: queued_ms,
+                                log_offset,
+                            });
+                            retry.outcome = Some(RetryOutcome::PassedAfterRetry);
+                            Box::new(std::mem::take(&mut retry))
+                        });
+                        // The reservation leaves the scope with the run, and
+                        // is released only once its `ExecuteEnd` is out: a
+                        // waiter it admits must not start before this run
+                        // ends in the stream.
+                        return Ok((
+                            Executed {
+                                artifacts,
+                                host_paths,
+                                teardown,
+                                sandbox_guards,
+                                execute_guard,
+                                live_log,
+                                streamed,
+                                retry,
+                            },
+                            reservation,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                    Ok(None) => {}
+                }
+
+                // Another attempt. Its sandbox is reclaimed already, the
+                // removal run and its `sandbox` slot back; the rest goes back
+                // in reverse acquisition order, so the backoff holds nothing
+                // `execute` acquired (I2): the reservation, the execute lock,
+                // the credentials, the scratch slots. What stays held is the
+                // caller's: its revision write lock, which also means no other
+                // run can produce this revision meanwhile, so the next attempt
+                // checks no cache.
+                drop(reservation);
+                drop(execute_guard);
+                let resolved_credentials = credentials.into_resolved();
+                drop(scratch_guards);
+
+                let wait = self.retry_wait(&retry);
+                // Told once per retry, before its wait (D13): the attempt
+                // about to run and why the last one is worth it. Only a
+                // listener pays for its strings.
+                if rs.has_listeners() {
+                    let mark = retry.attempts.last().and_then(|a| a.retryable.as_ref());
+                    rs.emit(crate::engine::event::BuildEventKind::ExecuteRetry {
+                        addr: addr.format(),
+                        attempt: retry.count().saturating_add(1),
+                        max_attempts: retry.max_attempts(),
+                        kind: mark.map_or_else(String::new, |m| m.kind.as_str().to_owned()),
+                        // Scrubbed as every event's text is (I7), and within
+                        // the record's cap.
+                        detail: mark.map_or_else(String::new, |m| {
+                            hcore::diagnostic::bound_text(
+                                &rs.data.scrub_event_text(&m.detail),
+                                hcore::failure::ATTEMPT_DETAIL_CAP,
+                                &mut false,
+                            )
+                        }),
+                        backoff_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
+                hcore::hmemoizer::set_phase("execute:retry_backoff");
+                if let Err(err) = retry_backoff(&rs, wait).await {
+                    retry.outcome = Some(RetryOutcome::Cancelled);
+                    return Err(with_retry(err, &mut retry));
+                }
+                if let Some(last) = retry.attempts.last_mut() {
+                    last.backoff_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                }
+                // Re-entered from the top, in the one acquisition order, and
+                // admitted in the first attempt's queue place (D10). A
+                // failure to acquire is final: only a run is retried. Boxed:
+                // only a retry pays for its future.
+                held = match Box::pin(self.acquire_attempt(
+                        &rs,
+                        addr,
+                        &driver,
+                        def,
+                        &resolved_scratch,
+                        no_scratch,
+                        resolved_credentials,
+                        retry.seq,
+                    ))
+                    .await
+                {
+                    Ok(held) => held,
+                    Err(err) => {
+                        let cancelled = hplugin::error::is_cancelled(&err);
+                        retry.outcome = Some(if cancelled {
+                            RetryOutcome::Cancelled
+                        } else {
+                            RetryOutcome::NotRetryable
+                        });
+                        // The earlier attempts ran and wrote their log: the
+                        // failure keeps it in its slot, as a run's final
+                        // failure does, rather than losing it with the live
+                        // file's guard. A stop keeps nothing, as ever.
+                        let Some((log, _guard)) = live_log.take().filter(|_| !cancelled) else {
+                            return Err(with_retry(err, &mut retry));
+                        };
+                        let file = log.take_file();
+                        log.mark_ended();
+                        let slot = self
+                            .failure_slots
+                            .fill_live(
+                                crate::engine::failure_slot::Fill {
+                                    addr,
+                                    hashin,
+                                    // The last attempt's sandbox is reclaimed
+                                    // already: nothing to read a log from.
+                                    roots: Vec::new(),
+                                    err: &err,
+                                    lines: rs.log_tail_lines(),
+                                    material: outputs_are_material,
+                                    fixes: None,
+                                    keep_log: true,
+                                    scrub: rs.scrub_for(&[addr]),
+                                },
+                                file,
+                                log.earlier_attempts(),
+                            )
+                            .await;
+                        for (attempt, at) in retry.attempts.iter_mut().zip(&slot.attempt_offsets) {
+                            attempt.log_offset = Some(*at);
+                        }
+                        // The guard unlinks the live file once the slot is
+                        // in place, at the end of this arm.
+                        return Err(with_retry(err, &mut retry).context(slot));
+                    }
+                };
+              }
             },
         )
         .await;
-        htelemetry::telemetry::record_execute_ms(exec_started.elapsed().as_millis() as u64);
-        res.map(
-            |(artifacts, host_paths, teardown, sandbox_guards, live_log, streamed)| Executed {
-                artifacts,
-                host_paths,
-                teardown,
-                sandbox_guards,
-                execute_guard,
-                live_log,
-                streamed,
-            },
-        )
+        htelemetry::telemetry::record_execute_ms(run_ms);
+        // `ExecuteEnd` is out: the passing run's capacity goes back now.
+        res.map(|(executed, reservation)| {
+            drop(reservation);
+            executed
+        })
+    }
+
+    /// One attempt's acquisitions, in the one order that cannot deadlock
+    /// (engine-retry I2): its scratch slots, then what
+    /// [`admit_with_credentials`](Self::admit_with_credentials) takes —
+    /// credential material, the execute lock, the admission. Every attempt
+    /// runs it from the top; a retry passes the first attempt's queue place
+    /// as `seq` (D10).
+    ///
+    /// Scratch goes between dep resolution and the worker permit — see
+    /// `acquire_scratch` for why both sides of that sandwich are
+    /// load-bearing. In short: after deps, or a dep needing the same slot
+    /// could never get it; before the permit, so a target queued on a
+    /// contended slot holds no worker, which also makes the wait provably
+    /// bounded.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "everything an attempt acquires from, resolved once by `execute`"
+    )]
+    async fn acquire_attempt(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        driver: &crate::engine::engine::Driver,
+        def: &LinkedTargetDef,
+        scratch: &[crate::engine::scratch::ResolvedScratch],
+        no_scratch: bool,
+        credentials: Vec<crate::engine::ResolvedCredential>,
+        seq: Option<u64>,
+    ) -> anyhow::Result<Held> {
+        hcore::hmemoizer::set_phase("execute:scratch_acquire");
+        let (scratch_mounts, scratch_guards) = self
+            .acquire_scratch(rs, addr, scratch, no_scratch)
+            .await
+            .stage(Boundary::AcquireScratch, addr)?;
+        let admitted = self
+            .admit_with_credentials(rs, addr, driver, def, credentials, seq)
+            .await?;
+        // This target resolves again: its last failure no longer describes
+        // it. Under the execute lock, before the sandbox exists, so a failure
+        // of this attempt fills a slot nothing clears behind it.
+        rs.clear_failure(&self.failure_slots, addr).await;
+        Ok(Held {
+            scratch_mounts,
+            scratch_guards,
+            admitted,
+        })
+    }
+
+    /// The wait before the next attempt: the policy's backoff for this
+    /// retry, jittered. Under FUSE, at least the mount's entry TTL, so the
+    /// next attempt's `prepare()` starts no sooner than that after the
+    /// reclaim: the kernel may show the reclaimed attempt's files until then
+    /// (D8).
+    fn retry_wait(&self, retry: &crate::engine::execute_retry::RetryState) -> std::time::Duration {
+        let n = u32::try_from(retry.attempts.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        let backoff = retry
+            .policy
+            .map_or(std::time::Duration::ZERO, |p| p.backoff().delay(n));
+        if self.fuse.mount.is_some() {
+            backoff.max(hsandboxfuse::ENTRY_TTL)
+        } else {
+            backoff
+        }
     }
 
     /// End a run's live log, once its driver returned and while its sandbox
@@ -559,20 +996,11 @@ impl Engine {
         roots: Vec<std::path::PathBuf>,
     ) -> (anyhow::Result<RunResponse>, Option<std::fs::File>) {
         use crate::engine::driver::outputartifact::Type as ArtifactType;
-        use crate::engine::run_log::Returned;
         // Closed for writes now; `ended` only once the import is in place,
         // so a follower never finishes on the streamed file while the
         // returned one is renamed over it.
         let file = log.take_file();
-        let returned_of = |a: &OutputArtifact| match &a.content {
-            crate::engine::driver::outputartifact::Content::File(f) => {
-                Some(Returned::File(std::path::PathBuf::from(&f.source_path)))
-            }
-            crate::engine::driver::outputartifact::Content::Raw(r) => {
-                Some(Returned::Bytes(r.data.clone()))
-            }
-            _ => None,
-        };
+        let returned_of = returned_log;
         let returned = match &mut run {
             Ok(res) => {
                 let mut first = None;
@@ -599,6 +1027,75 @@ impl Engine {
     }
 }
 
+/// A run's inputs from its inputs' results ([`Engine::inputs_results`],
+/// one per input, in order): each result's artifacts as `Dep`, then its
+/// support artifacts as `Support`.
+fn run_inputs(
+    inputs: &[LinkedTargetDefInput],
+    results: &[Arc<crate::engine::result::EResult>],
+) -> Vec<RunInput> {
+    let len = results
+        .iter()
+        .map(|r| r.artifacts.len().saturating_add(r.support_artifacts.len()))
+        .sum();
+    let mut run_inputs = Vec::with_capacity(len);
+    for (input, res) in inputs.iter().zip(results) {
+        let dep_inputs = res.artifacts.iter().map(|art| RunInput {
+            artifact: InputArtifact {
+                r#type: Type::Dep,
+                origin_id: input.origin_id.clone(),
+                content: Arc::clone(art),
+            },
+            origin_id: input.origin_id.clone(),
+            source_addr: input.target.addr.clone(),
+            filters: input.filters.clone(),
+            annotations: input.annotations.clone(),
+        });
+        // Support artifacts share the dep's origin_id/source_addr/
+        // annotations but are routed as Type::Support so the managed
+        // bridge materializes them into the sandbox without a list
+        // file. Filters don't apply — support files are an all-or-
+        // nothing per-dep set.
+        let support_inputs = res.support_artifacts.iter().map(|art| RunInput {
+            artifact: InputArtifact {
+                r#type: Type::Support,
+                origin_id: input.origin_id.clone(),
+                content: Arc::clone(art),
+            },
+            origin_id: input.origin_id.clone(),
+            source_addr: input.target.addr.clone(),
+            filters: vec![],
+            annotations: input.annotations.clone(),
+        });
+        run_inputs.extend(dep_inputs.chain(support_inputs));
+    }
+    run_inputs
+}
+
+/// The log a run returned as `a`, if `a` holds one heph reads.
+fn returned_log(a: &OutputArtifact) -> Option<crate::engine::run_log::Returned> {
+    use crate::engine::driver::outputartifact::Content;
+    use crate::engine::run_log::Returned;
+    match &a.content {
+        Content::File(f) => Some(Returned::File(std::path::PathBuf::from(&f.source_path))),
+        Content::Raw(r) => Some(Returned::Bytes(r.data.clone())),
+        _ => None,
+    }
+}
+
+/// End one attempt of a retried run in its live log, off the async workers
+/// (D9): the log it returned with its failure appended, then `header`.
+async fn end_attempt_log(
+    log: &Arc<crate::engine::run_log::RunLog>,
+    err: &anyhow::Error,
+    header: String,
+    roots: Vec<std::path::PathBuf>,
+) {
+    let returned = hplugin::error::failure_log(err).and_then(returned_log);
+    let log = Arc::clone(log);
+    hcore::blocking::run(move || log.end_attempt(&header, returned, &roots)).await;
+}
+
 /// Import a log the run returned into its finalized live file, off the async
 /// workers. Creates the file when the run streamed nothing.
 async fn import_run_log(
@@ -613,7 +1110,7 @@ async fn import_run_log(
     let addr = addr.format();
     hcore::blocking::run(move || {
         match log.import(&mut file, source, &roots) {
-            Imported::Replaced | Imported::Abandoned => {}
+            Imported::Replaced | Imported::Appended | Imported::Abandoned => {}
             Imported::Unavailable => tracing::warn!(
                 addr,
                 "log unavailable: the run returned a log heph does not read (outside its \
@@ -769,7 +1266,7 @@ impl Engine {
         rs: &Arc<RequestState>,
         addr: &Addr,
         lease: SandboxLease<'_>,
-        run: SandboxRun,
+        run: SandboxRun<'_>,
     ) -> anyhow::Result<(anyhow::Result<RunResponse>, TerminalUse)> {
         let SandboxRun {
             driver,
@@ -785,6 +1282,7 @@ impl Engine {
             allotment,
             endpoints,
             log,
+            retry,
         } = run;
         // N6/N9: only an entrypoint's run is ever sent anything but the
         // default options, whichever path assembled them.
@@ -797,7 +1295,7 @@ impl Engine {
         let sandbox_dir = lease.dir().to_path_buf();
 
         hcore::hmemoizer::set_phase("execute:sandbox_remove");
-        lease.prepare().await?;
+        lease.prepare(self).await?;
 
         // Presented *inside* the sandbox lease, so the files land under a
         // directory this run owns and its teardown deletes them whatever the
@@ -807,7 +1305,7 @@ impl Engine {
         // the token. Only presented: the material was
         // acquired before the run took any pool (`acquire_credentials`).
         let (credential_mounts, _credential_teardown) = self
-            .present_credentials(rs, addr, &sandbox_dir, &credentials)
+            .present_credentials(rs, addr, &sandbox_dir, credentials)
             .await
             .stage(Boundary::Credentials, addr)?;
         // The log's needles, set before the run so its first byte is
@@ -957,11 +1455,26 @@ impl Engine {
                         }
                         res => res,
                     };
+                    // Whether the execute will run this failed attempt
+                    // again: what it decides next, from the same inputs
+                    // (`failed_attempt`). The wrapper then says nothing of it.
+                    let retrying = match (&res, &retry) {
+                        (Err(e), Some(outlook)) => {
+                            let mark = run_mark(e);
+                            outlook.retrying(
+                                &failed_attempt(e, true, rs.ctoken(), mark.as_ref(), shell),
+                                target.retry.as_deref(),
+                            )
+                        }
+                        _ => false,
+                    };
                     // What the wrapper may say of a failed process while it
-                    // still holds the terminal (D6.1c). A stop is not one.
+                    // still holds the terminal (D6.1c). A stop is not one,
+                    // nor an attempt that will be retried.
                     let end = crate::engine::RunEnd {
+                        retrying,
                         exec_failure: match &res {
-                            Err(e) if !hplugin::error::is_cancelled(e) => {
+                            Err(e) if !retrying && !hplugin::error::is_cancelled(e) => {
                                 crate::engine::failure_record::exec_failure(
                                     &target.addr,
                                     e,
@@ -993,6 +1506,19 @@ impl Engine {
         rc: Arc<RequestState>,
         inputs: &[LinkedTargetDefInput],
     ) -> anyhow::Result<Vec<RunInput>> {
+        let results = self.inputs_results(rc, inputs).await?;
+        Ok(run_inputs(inputs, &results))
+    }
+
+    /// Each input's result, in `inputs`' order, its tool outputs checked:
+    /// what [`run_inputs`] builds a run's inputs from. Held by a retried
+    /// run instead of a copy of its inputs, so a first-try pass copies
+    /// nothing and a retry builds its own.
+    async fn inputs_results(
+        self: Arc<Self>,
+        rc: Arc<RequestState>,
+        inputs: &[LinkedTargetDefInput],
+    ) -> anyhow::Result<Vec<Arc<crate::engine::result::EResult>>> {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
@@ -1013,40 +1539,11 @@ impl Engine {
                     })
                     .await?;
                 }
-                let dep_inputs = res.artifacts.iter().map(|art| RunInput {
-                    artifact: InputArtifact {
-                        r#type: Type::Dep,
-                        origin_id: input.origin_id.clone(),
-                        content: Arc::clone(art),
-                    },
-                    origin_id: input.origin_id.clone(),
-                    source_addr: input.target.addr.clone(),
-                    filters: input.filters.clone(),
-                    annotations: input.annotations.clone(),
-                });
-                // Support artifacts share the dep's origin_id/source_addr/
-                // annotations but are routed as Type::Support so the managed
-                // bridge materializes them into the sandbox without a list
-                // file. Filters don't apply — support files are an all-or-
-                // nothing per-dep set.
-                let support_inputs = res.support_artifacts.iter().map(|art| RunInput {
-                    artifact: InputArtifact {
-                        r#type: Type::Support,
-                        origin_id: input.origin_id.clone(),
-                        content: Arc::clone(art),
-                    },
-                    origin_id: input.origin_id.clone(),
-                    source_addr: input.target.addr.clone(),
-                    filters: vec![],
-                    annotations: input.annotations.clone(),
-                });
-                let run_inputs: Vec<RunInput> = dep_inputs.chain(support_inputs).collect();
-                anyhow::Ok(run_inputs)
+                anyhow::Ok(res)
             })
         });
 
-        let results = crate::engine::fanout::join_all_failable(futs, fail_fast).await?;
-        Ok(results.into_iter().flatten().collect())
+        crate::engine::fanout::join_all_failable(futs, fail_fast).await
     }
 
     /// Everything a run takes before its sandbox exists, in the one order
@@ -1082,6 +1579,9 @@ impl Engine {
     /// re-acquiring while holding it is the deadlock above. Bounded —
     /// material whose lifetime is shorter than the wait fails the run naming
     /// the credential instead of looping.
+    ///
+    /// `seq`: a retried attempt's place in the queue, the first attempt's
+    /// (D10); `None` queues as a new arrival.
     async fn admit_with_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1089,12 +1589,10 @@ impl Engine {
         driver: &crate::engine::engine::Driver,
         def: &LinkedTargetDef,
         resolved: Vec<crate::engine::ResolvedCredential>,
+        seq: Option<u64>,
     ) -> anyhow::Result<Admitted> {
         /// Acquisitions before a run whose material keeps lapsing fails.
         const MAX_CREDENTIAL_ROUNDS: usize = 3;
-        let elapsed_ms = |since: std::time::Instant| {
-            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
-        };
         let mut resolved = resolved;
         let mut round = 0;
         loop {
@@ -1127,7 +1625,7 @@ impl Engine {
             hcore::hmemoizer::set_phase("execute:semaphore_acquire");
             let admit_started = std::time::Instant::now();
             let mut reservation = self
-                .admit(rs, addr, &def.target.demand, driver.managed)
+                .admit(rs, addr, &def.target.demand, driver.managed, seq)
                 .await?;
             // On `ExecuteStart`, so a wait under the notice threshold (which
             // announces nothing) is still answerable from the stream.
@@ -1204,12 +1702,16 @@ impl Engine {
     /// `managed`: the run makes a sandbox, so the request carries `sandbox:
     /// 1` on top of what the target declares, granted atomically with it.
     /// The caller splits it off the grant (`Reservation::split_off`).
+    ///
+    /// `seq`: the queue place of an earlier grant (`ResourcePool::readmit_with`),
+    /// which a retried attempt keeps (D10); `None` is a new arrival.
     pub(crate) async fn admit(
         &self,
         rs: &Arc<RequestState>,
         addr: &Addr,
         resources: &hplugin::driver::Demand,
         managed: bool,
+        seq: Option<u64>,
     ) -> anyhow::Result<crate::engine::resource_pool::Reservation> {
         let pool = self.pools.get();
         // Observed *before* the acquire, so the stamp times the wait rather than
@@ -1228,9 +1730,11 @@ impl Engine {
         };
         // Before the acquire, so the sampler counts it as the first change.
         rs.sample_pool(pool);
-        let acquire = pool
-            .acquire_with(resources, implicit)
-            .map_err(|err| anyhow::anyhow!("{addr} {err}"))?;
+        let acquire = match seq {
+            None => pool.acquire_with(resources, implicit),
+            Some(seq) => pool.readmit_with(seq, resources, implicit),
+        }
+        .map_err(|err| anyhow::anyhow!("{addr} {err}"))?;
         tokio::pin!(acquire);
         // Raced against the request's cancellation: a `sandbox` slot comes
         // back only once a removal finishes, which a cancellation does not
@@ -1334,9 +1838,15 @@ impl<'l> SandboxLease<'l> {
         }
     }
 
-    async fn prepare(&self) -> anyhow::Result<()> {
+    async fn prepare(&self, engine: &Engine) -> anyhow::Result<()> {
         match *self {
             Self::PerAddr { dir, generation } => {
+                // The FUSE upper layer too, when the run goes through the
+                // mount: a predecessor's writes (a retried attempt's, one
+                // abandoned after its timeout) live there, and the mount
+                // would show them to this run. Under the same claim, so a
+                // stale one declines it (engine-retry D8).
+                let upper = engine.fuse_upper(dir);
                 // Stale cleanup only — the driver bridge owns the create step
                 // because it may redirect this path into a FUSE mount (v2
                 // single-mount mode). Creating here would waste an inode and
@@ -1349,7 +1859,11 @@ impl<'l> SandboxLease<'l> {
                 // successor's live sandbox.
                 let owned = dir.to_path_buf();
                 sync_fs_op_on_thread(move || {
-                    crate::engine::sandbox_cleaner::generation::remove_stale(&owned, generation)
+                    crate::engine::sandbox_cleaner::generation::remove_stale_with_upper(
+                        &owned,
+                        upper.as_deref(),
+                        generation,
+                    )
                 })
                 .await
                 .with_context(|| format!("remove stale sandbox dir {}", dir.display()))
@@ -1374,15 +1888,118 @@ struct Admitted {
     queued_ms: u64,
 }
 
+/// What one attempt of [`Engine::execute`] acquired, in the order it took it
+/// ([`Engine::acquire_attempt`]). Each lasts the attempt (engine-retry I2).
+struct Held {
+    scratch_mounts: Vec<crate::engine::driver::ScratchMount>,
+    /// Released after the credentials, the lock and the admission.
+    scratch_guards: Vec<crate::engine::scratch::ScratchGuard>,
+    admitted: Admitted,
+}
+
+/// The milliseconds since `since`, saturating.
+fn elapsed_ms(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether a failed attempt was stopped rather than failed (I7): what both
+/// the retry decision and the final failure path read, so they cannot
+/// disagree.
+///
+/// A driver may report a cancellation as an error of its own (exec's bare
+/// "cancelled", log attached so that a timeout keeps it), so the stop
+/// decides — the request's token, or this execute abandoned by fail-fast —
+/// except for a timeout, which is a failure even when the request was
+/// cancelled during its grace. A run that returned was decided as it
+/// returned (`stop_decided`, the same answer its wrapper's line got); heph's
+/// own failure around the run is judged here.
+fn attempt_stopped(
+    err: &anyhow::Error,
+    stop_decided: bool,
+    request: &hcore::hasync::StdCancellationToken,
+) -> bool {
+    hplugin::error::is_cancelled(err)
+        || (!stop_decided
+            && crate::engine::run_timeout::stop_requested(request)
+            && !crate::engine::run_timeout::is_timed_out(err))
+}
+
+/// What [`decide`](crate::engine::execute_retry::decide) knows of a failed
+/// attempt, read off its error: built the same way where the run's wrapper
+/// is told whether it will be retried and where the execute decides, so the
+/// two cannot disagree. `stop_decided`: `err` is the driver's own run error
+/// (see [`attempt_stopped`]); `mark` is [`run_mark`] of it.
+fn failed_attempt<'m>(
+    err: &anyhow::Error,
+    stop_decided: bool,
+    request: &hcore::hasync::StdCancellationToken,
+    mark: Option<&'m hplugin::error::Retryable>,
+    shell: bool,
+) -> crate::engine::execute_retry::Failed<'m> {
+    crate::engine::execute_retry::Failed {
+        stopped: attempt_stopped(err, stop_decided, request),
+        abandoned: crate::engine::run_timeout::is_abandoned(err),
+        // Read off the driver's own run error only (I6), as `mark` is.
+        still_running: stop_decided && hplugin::error::still_running(err).is_some(),
+        mark,
+        shell,
+    }
+}
+
+/// Why a run's own failure is worth another attempt: the driver's mark, or
+/// the engine's for a run that timed out and returned within its grace (I6).
+/// A run abandoned after its timeout gets none: its process may still be
+/// running, and is never retried.
+fn run_mark(e: &anyhow::Error) -> Option<hplugin::error::Retryable> {
+    if let Some(mark) = hplugin::error::retryable(e) {
+        return Some(mark.clone());
+    }
+    let timed_out = crate::engine::run_timeout::timed_out(e)?;
+    timed_out.abandoned_after.is_none().then(|| {
+        hplugin::error::Retryable::new(
+            hplugin::error::RetryableKind::Timeout,
+            timed_out.timeout.to_string(),
+        )
+    })
+}
+
+/// `err`, carrying `retry` when it says anything
+/// ([`RetryState::is_reportable`]): a context with no words, read typed.
+fn with_retry(err: anyhow::Error, retry: &mut RetryState) -> anyhow::Error {
+    if retry.is_reportable() {
+        err.context(std::mem::take(retry))
+    } else {
+        err
+    }
+}
+
+/// Wait `wait` before the next attempt, holding nothing. Any stop ends it at
+/// once, as a cancellation (I7): the request's token, the memo cell's
+/// abandonment, `--fail-fast` (which abandons it).
+async fn retry_backoff(rs: &RequestState, wait: std::time::Duration) -> anyhow::Result<()> {
+    use hcore::hasync::Cancellable as _;
+    let stop = crate::engine::run_timeout::RunStop::new(rs.ctoken()).await;
+    if stop.is_cancelled() {
+        return Err(anyhow::Error::new(hplugin::error::CancelledError));
+    }
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(anyhow::Error::new(hplugin::error::CancelledError)),
+        () = tokio::time::sleep(wait) => Ok(()),
+    }
+}
+
 /// Everything [`Engine::run_in_sandbox`] needs besides the lease.
-pub(crate) struct SandboxRun {
+pub(crate) struct SandboxRun<'c> {
     pub driver: Arc<crate::engine::engine::Driver>,
     pub target: Arc<crate::engine::driver::targetdef::TargetDef>,
     pub inputs: Vec<RunInput>,
     pub hashin: String,
     pub scratch: Vec<crate::engine::driver::ScratchMount>,
     /// Acquired before the run took any pool; presented by `run_in_sandbox`.
-    pub credentials: crate::engine::credential::HeldCredentials,
+    /// Borrowed: the caller holds them for the attempt and releases them in
+    /// its own order.
+    pub credentials: &'c crate::engine::credential::HeldCredentials,
     pub deferred: std::collections::BTreeMap<String, crate::engine::driver::DeferredValue>,
     pub wrapper: Option<InteractiveWrapper>,
     pub shell: bool,
@@ -1399,6 +2016,10 @@ pub(crate) struct SandboxRun {
     /// driver is told `log_capture`. `None` for an invocation, a `--shell`
     /// and a credential source (see [`Engine::execute`]).
     pub log: Option<Arc<crate::engine::run_log::RunLog>>,
+    /// What tells whether a failed attempt will be retried, so the wrapper
+    /// says nothing of it (`RunEnd.retrying`). `None` for a run that is never
+    /// retried: an invocation, a `--shell`, a target with no policy declared.
+    pub retry: Option<crate::engine::execute_retry::RetryOutlook>,
 }
 
 /// What a managed run is admitted with on top of what it declares: one
@@ -1965,13 +2586,14 @@ mod tests {
                 tokio::runtime::Handle::current(),
             );
         let body = enclose!((engine, rs, sandbox, addr) move || async move {
+            let credentials = crate::engine::credential::HeldCredentials::empty();
             let run = SandboxRun {
                 driver,
                 target,
                 inputs: Vec::new(),
                 hashin: String::new(),
                 scratch: Vec::new(),
-                credentials: crate::engine::credential::HeldCredentials::empty(),
+                credentials: &credentials,
                 deferred: std::collections::BTreeMap::new(),
                 wrapper: None,
                 shell: false,
@@ -1979,6 +2601,7 @@ mod tests {
                 allotment: None,
                 endpoints: hplugin::driver::EndpointBinding::default(),
                 log: None,
+                retry: None,
             };
             let _ran = engine
                 .run_in_sandbox(&rs, &addr, SandboxLease::Invocation { dir: &sandbox }, run)

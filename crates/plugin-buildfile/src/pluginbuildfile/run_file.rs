@@ -551,6 +551,12 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                 }
                 let transitive = sandbox_from(dt.transitive, &pkg)
                     .with_context(|| format!("target {:?} transitive", dt.name))?;
+                // The check `retry_from` runs on a `target()` call's.
+                if let Some(retry) = &dt.retry {
+                    retry
+                        .check()
+                        .with_context(|| format!("target {:?}", dt.name))?;
+                }
                 // The same check as `target()`'s keywords (I11).
                 let meta = meta::check(
                     &dt.name,
@@ -575,6 +581,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                     labels: dt.labels,
                     transitive,
                     approval: dt.approval,
+                    retry: dt.retry,
                     config: dt.config,
                     meta,
                     provenance: Vec::new(),
@@ -642,7 +649,14 @@ fn rust_to_starlark<'v>(heap: starlark::values::Heap<'v>, v: &htvalue::Value) ->
 
 /// The `target()` arguments it consumes itself rather than passing to the
 /// driver as config, besides the target's metadata.
-const TARGET_DECL_KEYS: &[&str] = &["name", "driver", "labels", "transitive", "approval"];
+const TARGET_DECL_KEYS: &[&str] = &[
+    "name",
+    "driver",
+    "labels",
+    "transitive",
+    "approval",
+    "retry",
+];
 
 /// Whether `key` is a `target()` argument, not a driver option: one of
 /// [`TARGET_DECL_KEYS`], or the target's metadata (`doc`, `params`, `attach`,
@@ -686,6 +700,9 @@ pub(crate) struct OnTargetPayload {
     pub labels: Vec<String>,
     pub transitive: Sandbox,
     pub approval: Approval,
+    /// `retry = …`, checked: the target's own retry policy, `None` when it
+    /// declares none. Engine-owned, never hashed nor handed to a driver (I1).
+    pub retry: Option<hplugin::provider::RetrySpec>,
     pub config: HashMap<String, htvalue::Value>,
     /// `doc`/`params`/`attach`/`debug`, checked. Returned beside the spec
     /// (`GetResponse.meta`) and never folded into it, so none of it reaches a
@@ -814,8 +831,8 @@ pub(crate) fn render_span(root: &Path, span: Option<&starlark::codemap::FileSpan
 }
 
 /// The fields two declarations of one name differ in, as the user wrote them
-/// (`driver`, `config.url`, `labels`, `transitive.deps`, `approval`, `doc`,
-/// `params`, `attach`, `debug`); empty
+/// (`driver`, `config.url`, `labels`, `transitive.deps`, `approval`, `retry`,
+/// `doc`, `params`, `attach`, `debug`); empty
 /// when they are identical. Compares the normalized fields that become the
 /// `TargetSpec`, never their `Debug` or serde output (whose map order would make
 /// one file pass one run and fail the next); provenance and site are not part
@@ -834,6 +851,7 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         labels: labels_a,
         transitive: transitive_a,
         approval: approval_a,
+        retry: retry_a,
         config: config_a,
         meta: meta_a,
         provenance: _,
@@ -845,6 +863,7 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         labels: labels_b,
         transitive: transitive_b,
         approval: approval_b,
+        retry: retry_b,
         config: config_b,
         meta: meta_b,
         provenance: _,
@@ -899,6 +918,9 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
     if required_a != required_b || notice_a != notice_b {
         out.push("approval".to_string());
     }
+    if !same_retry(retry_a.as_ref(), retry_b.as_ref()) {
+        out.push("retry".to_string());
+    }
     // The metadata is part of a declaration even though it never reaches the
     // spec: two declarations with different docs would make which one a
     // client shows depend on which was kept.
@@ -930,6 +952,36 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         out.push("endpoints".to_string());
     }
     out
+}
+
+/// Whether two declarations' `retry` are the same policy. Destructured
+/// without `..`, so a field added to the policy is decided here; the
+/// multiplier compares by bits, as config floats do.
+fn same_retry(
+    a: Option<&hplugin::provider::RetrySpec>,
+    b: Option<&hplugin::provider::RetrySpec>,
+) -> bool {
+    use hplugin::provider::{RetryBackoff, RetrySpec};
+    let parts = |s: &RetrySpec| {
+        let RetrySpec {
+            enabled,
+            max_retries,
+            backoff:
+                RetryBackoff {
+                    initial_ms,
+                    max_ms,
+                    multiplier,
+                },
+        } = *s;
+        (
+            enabled,
+            max_retries,
+            initial_ms,
+            max_ms,
+            multiplier.map(f64::to_bits),
+        )
+    };
+    a.map(parts) == b.map(parts)
 }
 
 /// Parse a BUILD-file `approval` value into an [`Approval`]. Two spellings:
@@ -969,6 +1021,196 @@ fn approval_from(v: htvalue::Value) -> anyhow::Result<Approval> {
         }
         other => anyhow::bail!("approval must be a bool or map, got {other:?}"),
     }
+}
+
+/// The keys a `retry` map takes, and its `backoff` map's.
+const RETRY_KEYS: &[&str] = &["enabled", "max_retries", "backoff"];
+const RETRY_BACKOFF_KEYS: &[&str] = &["initial", "max", "multiplier"];
+
+/// The refusal of a `retry` value of the wrong type.
+const RETRY_SHAPES: &str =
+    "retry must be True, False, an int, or a map {enabled, max_retries, backoff}";
+
+/// What kind of value `v` is, for an error that refuses it.
+fn value_kind(v: &htvalue::Value) -> &'static str {
+    match v {
+        htvalue::Value::Null() => "None",
+        htvalue::Value::String(_) => "a string",
+        htvalue::Value::Bool(_) => "a bool",
+        htvalue::Value::Int(_) | htvalue::Value::Uint(_) => "an int",
+        htvalue::Value::Float(_) => "a float",
+        htvalue::Value::List(_) => "a list",
+        htvalue::Value::Map(_) => "a map",
+    }
+}
+
+/// Parse a BUILD-file `retry` value into the target's own [`RetrySpec`]
+/// (D6), `None` when it declares none (`retry = None` is the field left out):
+/// - `retry = True` / `False`: on with every field inherited, or off even
+///   over a driver's default;
+/// - `retry = n`: `{"max_retries": n}`;
+/// - `retry = {"enabled": …, "max_retries": …, "backoff": {"initial": …,
+///   "max": …, "multiplier": …}}`: each key optional (a map that leaves out
+///   `enabled` is on). Durations take
+///   `timeout`'s grammar (`"30s"`, `"1h30m"`, a bare number of seconds) and
+///   are kept as whole milliseconds.
+///
+/// Unknown keys are refused by name (a typo must not silently keep the
+/// default), and the result goes through [`RetrySpec::check`], the check every
+/// declarer's policy passes.
+///
+/// [`RetrySpec`]: hplugin::provider::RetrySpec
+/// [`RetrySpec::check`]: hplugin::provider::RetrySpec::check
+fn retry_from(v: htvalue::Value) -> anyhow::Result<Option<hplugin::provider::RetrySpec>> {
+    use hplugin::provider::{RetryBackoff, RetrySpec};
+    let spec = match v {
+        htvalue::Value::Null() => return Ok(None),
+        htvalue::Value::Bool(true) => RetrySpec::on(),
+        htvalue::Value::Bool(false) => RetrySpec::off(),
+        n @ (htvalue::Value::Int(_) | htvalue::Value::Uint(_)) => {
+            RetrySpec::retries(retry_count(&n)?)
+        }
+        htvalue::Value::Map(mut m) => {
+            let enabled = match m.remove("enabled") {
+                None => None,
+                Some(htvalue::Value::Bool(b)) => Some(b),
+                Some(other) => anyhow::bail!(
+                    "retry: `enabled` must be True or False, got {}",
+                    value_kind(&other)
+                ),
+            };
+            let max_retries = m
+                .remove("max_retries")
+                .map(|n| retry_count(&n))
+                .transpose()?;
+            let backoff = m
+                .remove("backoff")
+                .map(retry_backoff_from)
+                .transpose()?
+                .unwrap_or_default();
+            if !m.is_empty() {
+                if m.contains_key("on_log") {
+                    anyhow::bail!(
+                        "retry: `on_log` is not a key of `retry`; write `retry_on_log = [...]` \
+                         on this exec/bash target"
+                    );
+                }
+                let mut keys: Vec<String> = m.into_keys().collect();
+                keys.sort_unstable();
+                return Err(anyhow::Error::new(hplugin::htspec::UnknownOptions {
+                    keys,
+                    known: RETRY_KEYS,
+                })
+                .context("retry"));
+            }
+            RetrySpec {
+                enabled,
+                max_retries,
+                backoff,
+            }
+        }
+        other => anyhow::bail!("{RETRY_SHAPES}, got {}", value_kind(&other)),
+    };
+    spec.check()?;
+    return Ok(Some(spec));
+
+    /// `max_retries`, or `retry = n`: a whole number, not negative.
+    fn retry_count(v: &htvalue::Value) -> anyhow::Result<u32> {
+        let too_many = |n: &dyn std::fmt::Display| {
+            anyhow::anyhow!(
+                "retry: `max_retries` must be at most {}, got {n}",
+                RetrySpec::MAX_RETRIES
+            )
+        };
+        match *v {
+            htvalue::Value::Int(n) if n < 0 => {
+                anyhow::bail!("retry: `max_retries` must not be negative, got {n}")
+            }
+            htvalue::Value::Int(n) => u32::try_from(n).map_err(|_overflow| too_many(&n)),
+            htvalue::Value::Uint(n) => u32::try_from(n).map_err(|_overflow| too_many(&n)),
+            ref other => anyhow::bail!(
+                "retry: `max_retries` must be an int, got {}",
+                value_kind(other)
+            ),
+        }
+    }
+
+    fn retry_backoff_from(v: htvalue::Value) -> anyhow::Result<RetryBackoff> {
+        let mut m = match v {
+            htvalue::Value::Map(m) => m,
+            other => anyhow::bail!(
+                "retry: `backoff` must be a map {{initial, max, multiplier}}, got {}",
+                value_kind(&other)
+            ),
+        };
+        let initial_ms = m
+            .remove("initial")
+            .map(|v| retry_duration_ms("initial", &v))
+            .transpose()?;
+        let max_ms = m
+            .remove("max")
+            .map(|v| retry_duration_ms("max", &v))
+            .transpose()?;
+        let multiplier = match m.remove("multiplier") {
+            None => None,
+            Some(htvalue::Value::Float(f)) => Some(f),
+            // An int is a float exactly enough for a multiplier, and `check`
+            // bounds it below by 1.
+            Some(htvalue::Value::Int(n)) => Some(n as f64),
+            Some(htvalue::Value::Uint(n)) => Some(n as f64),
+            Some(other) => anyhow::bail!(
+                "retry: `backoff.multiplier` must be a number, got {}",
+                value_kind(&other)
+            ),
+        };
+        if !m.is_empty() {
+            let mut keys: Vec<String> = m.into_keys().collect();
+            keys.sort_unstable();
+            return Err(anyhow::Error::new(hplugin::htspec::UnknownOptions {
+                keys,
+                known: RETRY_BACKOFF_KEYS,
+            })
+            .context("retry backoff"));
+        }
+        Ok(RetryBackoff {
+            initial_ms,
+            max_ms,
+            multiplier,
+        })
+    }
+
+    /// A `backoff` duration, read as `timeout` is ([`parse_duration`], or a
+    /// bare number of seconds), in whole milliseconds.
+    ///
+    /// [`parse_duration`]: hcore::units::parse_duration
+    fn retry_duration_ms(key: &str, v: &htvalue::Value) -> anyhow::Result<u64> {
+        let d = match *v {
+            htvalue::Value::String(ref s) => hcore::units::parse_duration(s)
+                .with_context(|| format!("retry: `backoff.{key}` {s:?}"))?,
+            htvalue::Value::Int(n) => {
+                std::time::Duration::from_secs(u64::try_from(n).map_err(|_negative| {
+                    anyhow::anyhow!("retry: `backoff.{key}` must not be negative, got {n}")
+                })?)
+            }
+            htvalue::Value::Uint(n) => std::time::Duration::from_secs(n),
+            ref other => anyhow::bail!(
+                "retry: `backoff.{key}` must be a duration such as \"1s\" or a number of \
+                 seconds, got {}",
+                value_kind(other)
+            ),
+        };
+        duration_whole_ms(d).with_context(|| format!("retry: `backoff.{key}`"))
+    }
+}
+
+/// `d` in whole milliseconds, any sub-millisecond remainder dropped. A
+/// non-zero duration under 1ms is refused rather than read as zero, which
+/// would mean "no wait".
+fn duration_whole_ms(d: std::time::Duration) -> anyhow::Result<u64> {
+    if !d.is_zero() && d < std::time::Duration::from_millis(1) {
+        anyhow::bail!("{d:?} is under 1ms; write 0 or at least 1ms");
+    }
+    u64::try_from(d.as_millis()).map_err(|_overflow| anyhow::anyhow!("{d:?} is too long"))
 }
 
 /// A parsed `{group: [dep]}` attribute, ordered by group name.
@@ -1430,6 +1672,39 @@ fn transitive_ty() -> ParamType {
     ])
 }
 
+/// The `retry` value, shape for shape what [`retry_from`] accepts: a bool, an
+/// int, or a map of [`RETRY_KEYS`] whose `backoff` is a map of
+/// [`RETRY_BACKOFF_KEYS`]; a duration is a string or a number of seconds.
+fn retry_ty() -> ParamType {
+    let duration = || ParamType::union(vec![ParamType::String, ParamType::Int]);
+    ParamType::union(vec![
+        ParamType::Bool,
+        ParamType::Int,
+        ParamType::strukt(vec![
+            ("enabled", ParamType::Bool),
+            ("max_retries", ParamType::Int),
+            (
+                "backoff",
+                ParamType::strukt(vec![
+                    ("initial", duration()),
+                    ("max", duration()),
+                    (
+                        "multiplier",
+                        ParamType::union(vec![ParamType::Int, ParamType::Float]),
+                    ),
+                ]),
+            ),
+        ]),
+    ])
+}
+
+const RETRY_DOC: &str = "Retry the run when its driver reports a retryable failure (a \
+     transient network error, a matched `retry_on_log` line, a timeout). `True` turns it on \
+     with the driver's or the engine's defaults (3 retries, backoff 1s doubling up to 30s), \
+     `False` turns a driver's default off, `n` allows `n` retries (at most 100), and \
+     `{enabled, max_retries, backoff: {initial, max, multiplier}}` sets each field, the rest \
+     inherited. Never reaches a hash.";
+
 /// The driver-independent keyword arguments the `target()` builtin always
 /// accepts, for BUILD-file LSP completion. Kept next to the `target()` builtin
 /// (below) so the two don't drift. Driver-specific config args come from the
@@ -1477,6 +1752,7 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
             "Require explicit approval before executing: `True`, or `{required, notice}` where `notice` lists input groups shown to the user.",
             false,
         ),
+        f("retry", retry_ty(), RETRY_DOC, false),
         // The metadata keywords. None of them reaches the driver or any hash.
         // `heph.core.param()` and `heph.core.attach(...)` values have no
         // `ParamType`; each is described by the shape of its arguments.
@@ -1532,7 +1808,10 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
     ///
     /// `name` is required. `driver` selects which driver builds it (falls back to
     /// the provider's `defaultDriver` when omitted). `labels` and `transitive`
-    /// (sandbox `deps`/`tools`/`env`) are recognized, and so are `doc`,
+    /// (sandbox `deps`/`tools`/`env`) are recognized, `approval` gates the run
+    /// on the user's approval, `retry` retries a failure the driver reports
+    /// as retryable (`True`, `False`, a number of retries, or
+    /// `{enabled, max_retries, backoff}`; never hashed), and so are `doc`,
     /// `params`, `attach` and `debug`, the target's metadata, which no driver
     /// receives; every other keyword argument becomes driver-specific config.
     /// Returns the target's `//pkg:name` address.
@@ -1561,6 +1840,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         let mut labels: Vec<String> = vec![];
         let mut transitive: Sandbox = Default::default();
         let mut approval: Approval = Default::default();
+        let mut retry = None;
         let mut transitive_raw = htvalue::Value::Null();
         // Parsed once the name is known, so every error names the target.
         let mut meta_values: [Option<Value>; 4] = [None; 4];
@@ -1605,6 +1885,8 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
                     approval =
                         approval_from(starlark_to_rust(value)?).with_context(|| "approval")?;
                 }
+                // Each error of `retry_from` names `retry` itself.
+                "retry" => retry = retry_from(starlark_to_rust(value)?)?,
                 "doc" => meta_values[0] = Some(*value),
                 "params" => meta_values[1] = Some(*value),
                 "attach" => meta_values[2] = Some(*value),
@@ -1647,6 +1929,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
             labels,
             transitive,
             approval,
+            retry,
             config,
             meta,
             provenance,
@@ -3373,6 +3656,7 @@ pub(crate) mod tests {
             labels: vec![],
             transitive: Sandbox::default(),
             approval: Approval::default(),
+            retry: None,
             config: HashMap::new(),
             meta: None,
             provenance: vec![],
@@ -7092,6 +7376,370 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
 
     fn no_declarations() -> FnOutcome {
         declared(vec![], vec![])
+    }
+
+    /// `target(name = "t", driver = "d", retry = <value>)`'s parsed policy.
+    fn parsed_retry(value: &str) -> anyhow::Result<Option<hplugin::provider::RetrySpec>> {
+        let build = format!("target(name = \"t\", driver = \"d\", retry = {value})\n");
+        let ok = run_declaring(&build, no_declarations)?;
+        let t = ok.target("t").context("no target t")?;
+        if t.config.contains_key("retry") {
+            anyhow::bail!("`retry` is the target's, never driver config");
+        }
+        Ok(t.retry.clone())
+    }
+
+    /// The error `retry = <value>` fails with.
+    fn retry_err(value: &str) -> String {
+        format!(
+            "{:#}",
+            parsed_retry(value).expect_err(&format!("retry = {value} is refused"))
+        )
+    }
+
+    /// D6: each accepted shape, as the policy it declares. A map that leaves
+    /// out `enabled` leaves it to resolution (on); `{}` is on with every field
+    /// inherited; `None` is no declaration at all.
+    #[test]
+    fn retry_accepts_true_false_int_and_map() {
+        use hplugin::provider::{RetryBackoff, RetrySpec};
+        assert_eq!(parsed_retry("True").expect("True"), Some(RetrySpec::on()));
+        assert_eq!(
+            parsed_retry("False").expect("False"),
+            Some(RetrySpec::off())
+        );
+        assert_eq!(parsed_retry("5").expect("5"), Some(RetrySpec::retries(5)));
+        assert_eq!(parsed_retry("0").expect("0"), Some(RetrySpec::retries(0)));
+        assert_eq!(
+            parsed_retry("100").expect("100"),
+            Some(RetrySpec::retries(100))
+        );
+        assert_eq!(parsed_retry("None").expect("None"), None);
+        assert_eq!(parsed_retry("{}").expect("{}"), Some(RetrySpec::default()));
+        assert_eq!(
+            parsed_retry(
+                r#"{"enabled": False, "max_retries": 3, "backoff": {"initial": "1s", "max": "1m", "multiplier": 2}}"#
+            )
+            .expect("full map"),
+            Some(RetrySpec {
+                enabled: Some(false),
+                max_retries: Some(3),
+                backoff: RetryBackoff {
+                    initial_ms: Some(1000),
+                    max_ms: Some(60_000),
+                    multiplier: Some(2.0),
+                },
+            })
+        );
+        // A zero initial wait; a bare number is seconds, as for `timeout`; a
+        // float multiplier.
+        let spec = parsed_retry(r#"{"backoff": {"initial": 0, "max": 90, "multiplier": 1.5}}"#)
+            .expect("numbers")
+            .expect("declared");
+        assert_eq!(spec.enabled, None, "a map leaves `enabled` to resolution");
+        assert_eq!(spec.backoff.initial_ms, Some(0));
+        assert_eq!(spec.backoff.max_ms, Some(90_000));
+        assert_eq!(
+            spec.backoff.multiplier.map(f64::to_bits),
+            Some(1.5f64.to_bits())
+        );
+        // Absent: no declaration.
+        let ok = run_declaring("target(name = \"t\", driver = \"d\")\n", no_declarations)
+            .expect("evaluates");
+        assert_eq!(ok.target("t").expect("t").retry, None);
+    }
+
+    /// D1's driver defaults are 500ms: a BUILD file writes the same in `ms`,
+    /// alone or in a compound, and `initial <= max` compares milliseconds.
+    #[test]
+    fn retry_backoff_takes_milliseconds() {
+        let spec = parsed_retry(r#"{"backoff": {"initial": "500ms", "max": "1s500ms"}}"#)
+            .expect("ms")
+            .expect("declared");
+        assert_eq!(spec.backoff.initial_ms, Some(500));
+        assert_eq!(spec.backoff.max_ms, Some(1_500));
+        let e = retry_err(r#"{"backoff": {"initial": "1500ms", "max": "1s"}}"#);
+        assert!(
+            e.contains("`backoff.initial` (1500ms) must not be longer than `backoff.max` (1000ms)"),
+            "{e}"
+        );
+    }
+
+    /// A value of the wrong type is refused with the shapes `retry` takes.
+    #[test]
+    fn retry_wrong_type_lists_the_shapes() {
+        for (value, kind) in [
+            ("\"yes\"", "a string"),
+            ("[1]", "a list"),
+            ("1.5", "a float"),
+        ] {
+            let e = retry_err(value);
+            assert!(
+                e.contains(&format!(
+                    "retry must be True, False, an int, or a map {{enabled, max_retries, \
+                     backoff}}, got {kind}"
+                )),
+                "{value}: {e}"
+            );
+        }
+        let e = retry_err(r#"{"enabled": 1}"#);
+        assert!(
+            e.contains("`enabled` must be True or False, got an int"),
+            "{e}"
+        );
+        let e = retry_err(r#"{"max_retries": "3"}"#);
+        assert!(
+            e.contains("`max_retries` must be an int, got a string"),
+            "{e}"
+        );
+        let e = retry_err(r#"{"backoff": "1s"}"#);
+        assert!(e.contains("`backoff` must be a map"), "{e}");
+        let e = retry_err(r#"{"backoff": {"multiplier": "2"}}"#);
+        assert!(e.contains("`backoff.multiplier` must be a number"), "{e}");
+    }
+
+    /// An unknown key is refused by name, in the map and in its `backoff`,
+    /// with the near name it was probably meant to be.
+    #[test]
+    fn retry_unknown_key_is_named() {
+        let e = retry_err(r#"{"max_retry": 3}"#);
+        assert!(e.contains("retry: unknown option `max_retry`"), "{e}");
+        let e = retry_err(r#"{"backoff": {"inital": "1s"}}"#);
+        assert!(e.contains("retry backoff: unknown option `inital`"), "{e}");
+    }
+
+    /// `on_log` belongs to exec, as `retry_on_log`: the refusal says where.
+    #[test]
+    fn retry_on_log_redirects_to_retry_on_log() {
+        let e = retry_err(r#"{"on_log": ["timeout"]}"#);
+        assert!(
+            e.contains("write `retry_on_log = [...]` on this exec/bash target"),
+            "{e}"
+        );
+    }
+
+    /// At most 100 retries (user), and never a negative count.
+    #[test]
+    fn retry_max_retries_101_refused() {
+        for value in ["101", r#"{"max_retries": 101}"#, "2147483647"] {
+            let e = retry_err(value);
+            assert!(
+                e.contains("`max_retries` must be at most 100"),
+                "{value}: {e}"
+            );
+        }
+        let e = retry_err("-1");
+        assert!(e.contains("`max_retries` must not be negative"), "{e}");
+    }
+
+    /// `initial` may not be longer than `max`; equal is fine.
+    #[test]
+    fn retry_initial_over_max_refused() {
+        let e = retry_err(r#"{"backoff": {"initial": "1m", "max": "30s"}}"#);
+        assert!(
+            e.contains(
+                "`backoff.initial` (60000ms) must not be longer than `backoff.max` (30000ms)"
+            ),
+            "{e}"
+        );
+        parsed_retry(r#"{"backoff": {"initial": "30s", "max": "30s"}}"#).expect("equal");
+    }
+
+    /// The multiplier is finite and at least 1; exactly 1 is a constant wait.
+    #[test]
+    fn retry_multiplier_must_be_finite_and_at_least_one() {
+        for value in ["float(\"inf\")", "float(\"nan\")", "0.5", "0"] {
+            let e = retry_err(&format!(r#"{{"backoff": {{"multiplier": {value}}}}}"#));
+            assert!(
+                e.contains("`backoff.multiplier` must be a finite number of at least 1"),
+                "{value}: {e}"
+            );
+        }
+        parsed_retry(r#"{"backoff": {"multiplier": 1}}"#).expect("1");
+    }
+
+    /// Durations take `timeout`'s grammar: anything it refuses, `retry`
+    /// refuses, naming the key.
+    #[test]
+    fn retry_bad_duration_refused() {
+        for (value, want) in [
+            (
+                r#"{"backoff": {"initial": "1.5s"}}"#,
+                "`backoff.initial` \"1.5s\"",
+            ),
+            (r#"{"backoff": {"max": "5y"}}"#, "`backoff.max` \"5y\""),
+            (r#"{"backoff": {"max": ""}}"#, "`backoff.max` \"\""),
+            (
+                r#"{"backoff": {"initial": -1}}"#,
+                "`backoff.initial` must not be negative",
+            ),
+            (
+                r#"{"backoff": {"initial": [1]}}"#,
+                "`backoff.initial` must be a duration",
+            ),
+        ] {
+            let e = retry_err(value);
+            assert!(e.contains(want), "{value}: {e}");
+        }
+    }
+
+    /// Whole milliseconds: a remainder is dropped, but a non-zero wait under
+    /// 1ms is refused rather than read as no wait. `parse_duration`'s finest
+    /// unit is `ms`, so it cannot produce one; the conversion holds anyway.
+    #[test]
+    fn retry_duration_under_a_millisecond_refused() {
+        use std::time::Duration;
+        assert_eq!(duration_whole_ms(Duration::ZERO).expect("zero"), 0);
+        assert_eq!(
+            duration_whole_ms(Duration::from_micros(1500)).expect("1.5ms"),
+            1
+        );
+        assert_eq!(duration_whole_ms(Duration::from_secs(2)).expect("2s"), 2000);
+        let e = format!(
+            "{:#}",
+            duration_whole_ms(Duration::from_micros(500)).unwrap_err()
+        );
+        assert!(e.contains("under 1ms"), "{e}");
+    }
+
+    /// `retry`'s schema, for the editor, takes what `retry_from` takes and
+    /// flags the unknown key it refuses.
+    #[test]
+    fn retry_schema_matches_what_retry_from_accepts() {
+        use htvalue::Value;
+        let ty = base_field_ty("retry");
+        let m = |pairs: Vec<(&str, Value)>| {
+            Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        };
+        let accepted = [
+            Value::Bool(true),
+            Value::Int(3),
+            m(vec![]),
+            m(vec![
+                ("enabled", Value::Bool(true)),
+                ("max_retries", Value::Int(2)),
+                (
+                    "backoff",
+                    m(vec![
+                        ("initial", Value::String("1s".to_string())),
+                        ("max", Value::Int(30)),
+                        ("multiplier", Value::Int(2)),
+                    ]),
+                ),
+            ]),
+            m(vec![(
+                "backoff",
+                m(vec![("multiplier", Value::Float(1.5))]),
+            )]),
+        ];
+        for v in accepted {
+            retry_from(v.clone()).unwrap_or_else(|e| panic!("{v:?}: {e:#}"));
+            assert!(
+                ty.matches(&v),
+                "{v:?} parses but {} refuses it",
+                ty.render()
+            );
+        }
+        for refused in [
+            m(vec![("max_retry", Value::Int(1))]),
+            m(vec![("backoff", m(vec![("inital", Value::Int(1))]))]),
+            Value::String("yes".to_string()),
+        ] {
+            retry_from(refused.clone()).expect_err("refused");
+            assert!(!ty.matches(&refused), "{refused:?}");
+        }
+    }
+
+    /// A plugin function's declared target carries its `retry` into the
+    /// package, as `target(retry = …)` does.
+    #[test]
+    fn declared_retry_is_carried() {
+        let ok = run_declaring("heph.codegen.rule(name = \"x\")\n", || {
+            declared(
+                vec![DeclaredTarget {
+                    retry: Some(hplugin::provider::RetrySpec::retries(2)),
+                    ..exec_target("x")
+                }],
+                vec![],
+            )
+        })
+        .expect("evaluates");
+        assert_eq!(
+            ok.target("x").expect("x").retry,
+            Some(hplugin::provider::RetrySpec::retries(2))
+        );
+    }
+
+    /// `retry` is a field of the declaration: a plugin function cannot pass
+    /// it as a driver option, and its policy goes through `target()`'s check.
+    #[test]
+    fn declared_retry_in_config_is_refused() {
+        let chain = declaring_err(|| {
+            let mut t = exec_target("x");
+            t.config
+                .insert("retry".to_string(), htvalue::Value::Bool(true));
+            declared(vec![t], vec![])
+        });
+        assert!(
+            chain.contains("`retry` is a field of the declaration, not a driver option"),
+            "{chain}"
+        );
+        let chain = declaring_err(|| {
+            declared(
+                vec![DeclaredTarget {
+                    retry: Some(hplugin::provider::RetrySpec::retries(101)),
+                    ..exec_target("x")
+                }],
+                vec![],
+            )
+        });
+        assert!(
+            chain.contains("`max_retries` must be at most 100"),
+            "{chain}"
+        );
+        assert!(chain.contains("\"x\""), "names the target: {chain}");
+    }
+
+    /// Two declarations of one name that differ only in `retry` diverge, and
+    /// the error names `retry`, a `target()` call against a plugin
+    /// function's declaration too; identical policies collapse.
+    #[test]
+    fn declared_retry_diverging_duplicate_names_retry() {
+        let err = |build: &str, f: fn() -> FnOutcome| {
+            format!("{:#}", run_declaring(build, f).unwrap_err())
+        };
+        for (a, b) in [
+            ("retry = True", "retry = 2"),
+            ("retry = True", ""),
+            ("retry = {\"max_retries\": 2}", "retry = 2"),
+            (
+                "retry = {\"backoff\": {\"multiplier\": 2}}",
+                "retry = {\"backoff\": {\"multiplier\": 3}}",
+            ),
+        ] {
+            let e = err(
+                &format!(
+                    "target(name = \"t\", driver = \"d\", {a})\ntarget(name = \"t\", driver = \"d\", {b})\n"
+                ),
+                no_declarations,
+            );
+            assert!(
+                e.contains("They differ in retry. If both"),
+                "{a} vs {b}: {e}"
+            );
+        }
+        let e = err(
+            "target(name = \"x\", driver = \"exec\", retry = True)\nheph.codegen.rule(name = \"x\")\n",
+            || declared(vec![exec_target("x")], vec![]),
+        );
+        assert!(e.contains("They differ in retry. If both"), "{e}");
+        let ok = run_declaring(
+            "target(name = \"t\", driver = \"d\", retry = {\"backoff\": {\"multiplier\": 2}})\n\
+             target(name = \"t\", driver = \"d\", retry = {\"backoff\": {\"multiplier\": 2.0}})\n",
+            no_declarations,
+        )
+        .expect("the same policy collapses");
+        assert_eq!(ok.targets.len(), 1);
     }
 
     /// The four metadata keywords become the target's checked `meta`, and

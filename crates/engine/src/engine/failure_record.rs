@@ -17,8 +17,8 @@ use crate::engine::credential::NoApplicableSourceError;
 use crate::engine::failure_slot::{FailureSlot, RunStreamed};
 use hcore::diagnostic::{FILE_CAP, HINT_CAP, Hint, HintKind, bound_text, one_line};
 use hcore::failure::{
-    CAUSE_CAP, CAUSES_CAP, CredentialSourceData, CredentialWalkData, ExitData, FailedIn,
-    FailureRecord, LogRef, RECORD_CAP, WALK_SOURCES_CAP,
+    ATTEMPT_DETAIL_CAP, CAUSE_CAP, CAUSES_CAP, CredentialSourceData, CredentialWalkData, ExitData,
+    FailedIn, FailureRecord, LogRef, RECORD_CAP, WALK_SOURCES_CAP,
 };
 use hcore::hmemoizer::{MultiError, downcast_chain_ref};
 use hdriver_support::redact::{Needles, Redactor};
@@ -260,6 +260,12 @@ pub(crate) fn compact_as(
     if let Some(u) = downcast_chain_ref::<crate::engine::invoke::InvocationInUse>(e) {
         diagnostic.hints.push(u.hint());
     }
+    // A retryable failure nothing asked to retry: how to (engine-retry I4).
+    if let Some(h) = downcast_chain_ref::<crate::engine::execute_retry::RetryState>(e)
+        .and_then(crate::engine::execute_retry::RetryState::hint)
+    {
+        diagnostic.hints.push(h);
+    }
     // A credential loop: how to break it.
     if let Some(l) = downcast_chain_ref::<crate::engine::credential::CredentialLoop>(e) {
         diagnostic.hints.push(l.hint());
@@ -311,6 +317,12 @@ pub(crate) fn compact_as(
         );
         rec.credential_walk = Some(walk_data(none));
     }
+    // What retrying did, when the failure was or would have been retryable
+    // (engine-retry D13); `scrubbed` cleans each attempt's detail and
+    // `bound` keeps it within the caps.
+    rec.retry = downcast_chain_ref::<crate::engine::execute_retry::RetryState>(e)
+        .filter(|s| s.is_reportable())
+        .map(crate::engine::execute_retry::RetryState::data);
 
     (rec.exit, rec.timed_out) = (exit, timed_out);
     let frozen = downcast_chain_ref::<FrozenCheckError>(e);
@@ -644,7 +656,15 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         exit,
         log,
         credential_walk,
+        retry,
     } = &mut rec;
+    // A retryable mark's detail is the driver's text (a failed request, a
+    // matched line): it may quote what the run printed.
+    if let Some(retry) = retry {
+        for a in &mut retry.attempts_detail {
+            a.detail = clean(&a.detail);
+        }
+    }
     // A source's label, why it was skipped and its fix are facts the probe
     // states (a variable's name, a path, a program), never a value; a probe
     // that errored says its error, so each is scrubbed all the same.
@@ -889,6 +909,12 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
             s.hint = bound_text(&one_line(&s.hint), HINT_CAP, &mut cut);
         }
     }
+    // One line per attempt's detail, within its cap, as a header shows it.
+    if let Some(retry) = &mut rec.retry {
+        for a in &mut retry.attempts_detail {
+            a.detail = bound_text(&one_line(&a.detail), ATTEMPT_DETAIL_CAP, &mut cut);
+        }
+    }
     if let Some(diff) = rec.frozen_diff.take() {
         rec.frozen_diff = Some(diff.bounded(&mut cut));
     }
@@ -904,6 +930,26 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
         }
     }
 
+    // The oldest attempts first, down to the last: `attempts` still counts
+    // them all, and the last says why the failure is final.
+    let mut over = rec.text_len().saturating_sub(RECORD_CAP);
+    if over > 0
+        && let Some(retry) = &mut rec.retry
+    {
+        let droppable = retry.attempts_detail.len().saturating_sub(1);
+        let mut dropped = 0;
+        for a in retry.attempts_detail.iter().take(droppable) {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(a.text_len());
+            dropped += 1;
+        }
+        if dropped > 0 {
+            retry.attempts_detail.drain(..dropped);
+            cut = true;
+        }
+    }
     while rec.text_len() > RECORD_CAP && rec.causes.pop().is_some() {
         rec.more_causes = rec.more_causes.saturating_add(1);
         cut = true;
@@ -2338,6 +2384,117 @@ mod tests {
                 .iter()
                 .all(|s| s.skipped.as_ref().is_some_and(|w| w.len() <= CAUSE_CAP))
         );
+    }
+
+    /// A retry state of `n` attempts, each marked with `detail(i)`, ended
+    /// `outcome`.
+    fn retried(
+        n: usize,
+        outcome: crate::engine::execute_retry::RetryOutcome,
+        detail: impl Fn(usize) -> String,
+    ) -> crate::engine::execute_retry::RetryState {
+        use crate::engine::execute_retry::{AttemptRecord, RetryState};
+        let spec = hplugin::provider::RetrySpec {
+            max_retries: Some(3),
+            ..Default::default()
+        };
+        RetryState {
+            policy: Some(hplugin::retry::RetryPolicy::resolve(Some(&spec), None)),
+            attempts: (0..n)
+                .map(|i| AttemptRecord {
+                    retryable: Some(hplugin::error::Retryable::new(
+                        hplugin::error::RetryableKind::HttpStatus,
+                        detail(i),
+                    )),
+                    still_running: None,
+                    duration_ms: 10,
+                    backoff_ms: 5,
+                    queue_wait_ms: 1,
+                    log_offset: None,
+                })
+                .collect(),
+            outcome: Some(outcome),
+            seq: None,
+        }
+    }
+
+    /// D13: the retry state riding a failure's chain becomes the record's
+    /// `retry`, each attempt's detail scrubbed; a state that decided nothing
+    /// retryable (no policy resolved) says nothing.
+    #[test]
+    fn retry_state_on_the_chain_is_the_records_retry() {
+        use crate::engine::execute_retry::{RetryOutcome, RetryState};
+        let state = retried(2, RetryOutcome::Exhausted, |i| {
+            format!("503 hunter2-hunter2 {i}")
+        });
+        let e = anyhow::anyhow!("boom").context(state);
+        let scrub = Scrub::new(["hunter2-hunter2".to_owned()]);
+        let rec = compact(&e, &target("//p:t"), &addr("//p:t"), &scrub);
+        let retry = rec.retry.as_ref().expect("retry");
+        assert_eq!(retry.outcome, "exhausted");
+        assert_eq!((retry.attempts, retry.max_attempts), (2, 4));
+        let details: Vec<_> = retry
+            .attempts_detail
+            .iter()
+            .map(|a| {
+                (
+                    a.kind.as_deref(),
+                    a.detail.as_str(),
+                    a.duration_ms,
+                    a.backoff_ms,
+                )
+            })
+            .collect();
+        assert_eq!(
+            details,
+            [
+                (Some("http_status"), "503 [redacted] 0", 10, 5),
+                (Some("http_status"), "503 [redacted] 1", 10, 5),
+            ]
+        );
+        assert_eq!(rec.diagnostic.message, "boom", "the state adds no words");
+
+        let silent = anyhow::anyhow!("boom").context(RetryState::default());
+        assert_eq!(of(&silent).retry, None);
+    }
+
+    /// D13: each attempt's detail is within [`ATTEMPT_DETAIL_CAP`], and a
+    /// record over [`RECORD_CAP`] drops the oldest attempts' details first,
+    /// down to the last, before any cause; `attempts` still counts them all.
+    #[test]
+    fn retry_attempts_are_bounded_oldest_first_before_causes() {
+        use crate::engine::execute_retry::RetryOutcome;
+        let n = 64;
+        let state = retried(n, RetryOutcome::Exhausted, |i| {
+            format!("{i}:{}", "x".repeat(ATTEMPT_DETAIL_CAP * 4))
+        });
+        let e = many(3, |i| format!("cause {i}")).context(state);
+        let rec = of(&e);
+        assert!(rec.text_len() <= RECORD_CAP, "{}", rec.text_len());
+        assert!(rec.diagnostic.truncated);
+        let retry = rec.retry.as_ref().expect("retry");
+        assert_eq!(retry.attempts, u32::try_from(n).expect("n"));
+        let kept = retry.attempts_detail.len();
+        assert!((1..n).contains(&kept), "{kept}");
+        assert!(
+            retry
+                .attempts_detail
+                .iter()
+                .all(|a| a.detail.len() <= ATTEMPT_DETAIL_CAP)
+        );
+        // The most recent are kept, the last one included.
+        let first_kept = n - kept;
+        assert!(
+            retry
+                .attempts_detail
+                .iter()
+                .zip(first_kept..)
+                .all(|(a, i)| a.detail.starts_with(&format!("{i}:"))),
+            "{:?}",
+            retry.attempts_detail.first()
+        );
+        assert_eq!(rec.causes.len(), 3, "no cause dropped: {:?}", rec.causes);
+        assert_eq!(rec.more_causes, 0);
     }
 
     /// Whether the location is the culprit file's own is decided from the

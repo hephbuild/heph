@@ -80,6 +80,17 @@ inspect failure	message_is_end	bool	free	default
 inspect failure	message_without_end	string?	free	default
 inspect failure	not_kept	[string]?	free	default
 inspect failure	out	string?	free	default
+inspect failure	retry	object?	free	default
+inspect failure	retry.attempts	number	free	default
+inspect failure	retry.attempts_detail	[object]	free	default
+inspect failure	retry.attempts_detail[].backoff_ms	number	free	default
+inspect failure	retry.attempts_detail[].detail	string	free	default
+inspect failure	retry.attempts_detail[].duration_ms	number	free	default
+inspect failure	retry.attempts_detail[].kind	string?	free	default
+inspect failure	retry.attempts_detail[].log_offset	number?	free	default
+inspect failure	retry.attempts_detail[].queue_wait_ms	number	free	default
+inspect failure	retry.max_attempts	number	free	default
+inspect failure	retry.outcome	string	free	default
 inspect failure	slot	string	free	default
 inspect failure	stage	"cache"	free	default
 inspect failure	stage	"cli"	free	default
@@ -167,6 +178,43 @@ inspect outputs	paths	[string]	free	default
 inspect outputs	support_paths	[string]	free	default
 inspect packages	package	string	free	default
 inspect path	addr	string	free	default
+inspect retry	addr	string	free	default
+inspect retry	backoff	object	free	default
+inspect retry	backoff.initial_ms	object	free	default
+inspect retry	backoff.initial_ms.source	"driver"	free	default
+inspect retry	backoff.initial_ms.source	"engine"	free	default
+inspect retry	backoff.initial_ms.source	"target"	free	default
+inspect retry	backoff.initial_ms.source	string	free	default
+inspect retry	backoff.initial_ms.value	number	free	default
+inspect retry	backoff.max_ms	object	free	default
+inspect retry	backoff.max_ms.source	"driver"	free	default
+inspect retry	backoff.max_ms.source	"engine"	free	default
+inspect retry	backoff.max_ms.source	"target"	free	default
+inspect retry	backoff.max_ms.source	string	free	default
+inspect retry	backoff.max_ms.value	number	free	default
+inspect retry	backoff.multiplier	object	free	default
+inspect retry	backoff.multiplier.source	"driver"	free	default
+inspect retry	backoff.multiplier.source	"engine"	free	default
+inspect retry	backoff.multiplier.source	"target"	free	default
+inspect retry	backoff.multiplier.source	string	free	default
+inspect retry	backoff.multiplier.value	number	free	default
+inspect retry	driver	string	free	default
+inspect retry	driver_default	bool	free	default
+inspect retry	enabled	object	free	default
+inspect retry	enabled.source	"driver"	free	default
+inspect retry	enabled.source	"engine"	free	default
+inspect retry	enabled.source	"target"	free	default
+inspect retry	enabled.source	string	free	default
+inspect retry	enabled.value	bool	free	default
+inspect retry	max_attempts	number	free	default
+inspect retry	max_retries	object	free	default
+inspect retry	max_retries.source	"driver"	free	default
+inspect retry	max_retries.source	"engine"	free	default
+inspect retry	max_retries.source	"target"	free	default
+inspect retry	max_retries.source	string	free	default
+inspect retry	max_retries.value	number	free	default
+inspect retry	note	string?	free	default
+inspect retry	state	string	free	default
 inspect revdeps	addr	string	free	default
 inspect states	package	string	free	default
 inspect states	states	[object]	free	default
@@ -262,6 +310,17 @@ run	outputs	[string]?	free	opt-in
 run	path	[string]?	free	default
 run	path_elided	number?	free	default
 run	remote	string?	free	default
+run	retry	object?	free	default
+run	retry.attempts	number	free	default
+run	retry.attempts_detail	[object]	free	default
+run	retry.attempts_detail[].backoff_ms	number	free	default
+run	retry.attempts_detail[].detail	string	free	default
+run	retry.attempts_detail[].duration_ms	number	free	default
+run	retry.attempts_detail[].kind	string?	free	default
+run	retry.attempts_detail[].log_offset	number?	free	default
+run	retry.attempts_detail[].queue_wait_ms	number	free	default
+run	retry.max_attempts	number	free	default
+run	retry.outcome	string	free	default
 run	root	string?	free	default
 run	root_file	string?	free	default
 run	selected	bool	free	default

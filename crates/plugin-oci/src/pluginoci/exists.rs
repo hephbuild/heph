@@ -156,6 +156,7 @@ impl ManagedDriver for Driver {
                         hplugin::driver::Resources::IO_CPU,
                     )
                     .context("oci.exists resources")?,
+                retry: Some(Arc::clone(&super::retry::DEFAULT)),
                 ..Default::default()
             },
         })
@@ -192,7 +193,7 @@ impl ManagedDriver for Driver {
             .await
             .map_err(|e| {
                 let context = creds.failure_context(format!("look up {reference}"), &e);
-                e.context(context)
+                super::retry::mark(e.context(context))
             })?;
         let pinned = match lookup {
             Lookup::Found(pinned) => pinned,
@@ -350,6 +351,23 @@ mod tests {
         req.request.credentials = credentials;
         let res = Driver::new().run(req, &StdCancellationToken::new()).await;
         (sbx, res)
+    }
+
+    /// The driver advertises the registry retry default (D1), and a missing
+    /// image (a 404) is a final answer, never marked retryable.
+    #[tokio::test]
+    async fn advertises_the_retry_default_and_a_missing_image_is_final() {
+        let def = parse(&[("ref", s("reg.io/app:1"))])
+            .await
+            .expect("parse")
+            .target_def;
+        let advertised = def.retry.expect("a default");
+        assert!(Arc::ptr_eq(&advertised, &crate::pluginoci::retry::DEFAULT));
+
+        let reg = MockRegistry::start(None);
+        let (_sbx, res) = run(&format!("{}/acme/app:nope", reg.host()), vec![], 0).await;
+        let err = res.err().expect("missing");
+        assert!(hplugin::error::retryable(&err).is_none(), "{err:#}");
     }
 
     /// Found: the output is the reference pinned to the digest the registry

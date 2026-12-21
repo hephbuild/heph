@@ -154,6 +154,8 @@ struct Registration {
     addr: hmodel::htaddr::Addr,
     hashin: String,
     me: std::sync::Weak<RunLog>,
+    /// The run's driver streams its log ([`StartedRun::not_streamed`]).
+    streams_log: bool,
 }
 
 impl std::fmt::Debug for RunLogs {
@@ -338,6 +340,7 @@ impl RunLogs {
                 addr: addr.clone(),
                 hashin: hashin.to_owned(),
                 me: me.clone(),
+                streams_log,
             });
             log
         });
@@ -514,6 +517,25 @@ struct State {
     write: WriteFn,
     /// Sent when the file is created, then gone: one record per run.
     announce: Option<Announce>,
+    /// The last byte appended was a line break, or none was: where an
+    /// attempt header can start without one of its own.
+    ends_line: bool,
+    /// The attempts that ended before the current one ([`RunLog::end_attempt`]),
+    /// in order. Empty for a run that was never retried.
+    earlier: Vec<AttemptSpan>,
+    /// The passing attempt's log, copied out of a retried run's live file
+    /// for the cache entry ([`RunLog::passing_attempt`]); unlinked with it.
+    attempt_copy: Option<PathBuf>,
+}
+
+/// Where one ended attempt lies in the live file (engine-retry D9): its
+/// output from `start`, then its header from `header` to `end`, where the
+/// next attempt starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttemptSpan {
+    pub(crate) start: u64,
+    pub(crate) header: u64,
+    pub(crate) end: u64,
 }
 
 /// A live file's announcement, waiting for the byte that creates the file.
@@ -555,6 +577,9 @@ impl RunLog {
                 error: None,
                 write: write_file,
                 announce,
+                ends_line: true,
+                earlier: Vec::new(),
+                attempt_copy: None,
             }),
             ended: AtomicBool::new(false),
             replaced: AtomicBool::new(false),
@@ -740,9 +765,179 @@ impl RunLog {
             }
         }
         match &mut st.file {
-            Live::Open(file) => (st.write)(file, bytes),
+            Live::Open(file) => {
+                (st.write)(file, bytes)?;
+                if let Some(last) = bytes.last() {
+                    st.ends_line = *last == b'\n';
+                }
+                Ok(())
+            }
             Live::Unopened | Live::Ended => Ok(()),
         }
+    }
+
+    /// Where the current attempt's output starts in the live file: 0 until
+    /// an attempt ended ([`Self::end_attempt`]).
+    pub(crate) fn attempt_start(&self) -> u64 {
+        self.state().earlier.last().map_or(0, |a| a.end)
+    }
+
+    /// The attempts that ended before the current one, in order.
+    pub(crate) fn earlier_attempts(&self) -> Vec<AttemptSpan> {
+        self.state().earlier.clone()
+    }
+
+    /// End one attempt of a run that is run again (engine-retry D9), keeping
+    /// the file open for the next: flush both streams' held-back bytes,
+    /// append the log the attempt returned, if any, scrubbed (never renamed
+    /// over the file, which holds the earlier attempts), then `header`,
+    /// unscrubbed, on a line of its own. Neither `ended` nor the file's
+    /// registration changes: a follower reads on into the next attempt,
+    /// which [`Self::begin_attempt`] registers again. Blocking: it may read
+    /// the returned file. A write that fails is the log's sticky error, as
+    /// any other is.
+    pub(crate) fn end_attempt(&self, header: &str, returned: Option<Returned>, roots: &[PathBuf]) {
+        let mut st = self.state();
+        let st = &mut *st;
+        if matches!(st.file, Live::Ended) {
+            return;
+        }
+        let tails = [st.out.as_mut(), st.err.as_mut()].map(|r| r.map(Redactor::finish));
+        for tail in tails.iter().flatten() {
+            if !tail.is_empty()
+                && st.error.is_none()
+                && let Err(e) = self.append(st, tail)
+            {
+                st.error = Some(e);
+            }
+        }
+        if let Some(source) = returned {
+            let mut redactor = st.needles.clone().map(Redactor::new);
+            let appended = read_returned(source, roots, |bytes| {
+                let bytes = match redactor.as_mut() {
+                    Some(r) => std::borrow::Cow::Owned(r.push(bytes)),
+                    None => std::borrow::Cow::Borrowed(bytes),
+                };
+                self.append(st, &bytes)
+            })
+            .and_then(|available| {
+                if let Some(tail) = redactor.as_mut().map(Redactor::finish)
+                    && !tail.is_empty()
+                {
+                    self.append(st, &tail)?;
+                }
+                Ok(available)
+            });
+            match appended {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(
+                    path = %self.path.display(),
+                    "log unavailable: an attempt returned a log heph does not read (outside its \
+                     sandbox, a symlink, or unreadable)"
+                ),
+                Err(e) => {
+                    tracing::warn!(path = %self.path.display(), error = %e, "appending the log an attempt returned");
+                }
+            }
+        }
+        let mut write_header = || -> io::Result<AttemptSpan> {
+            if !st.ends_line {
+                self.append(st, b"\n")?;
+            }
+            let header_at = self.len(st)?;
+            self.append(st, header.as_bytes())?;
+            Ok(AttemptSpan {
+                start: st.earlier.last().map_or(0, |a| a.end),
+                header: header_at,
+                end: self.len(st)?,
+            })
+        };
+        match write_header() {
+            Ok(span) => st.earlier.push(span),
+            Err(e) => {
+                if st.error.is_none() {
+                    st.error = Some(e);
+                }
+            }
+        }
+        // Fresh for the next attempt, which sets its own needles.
+        st.out = st.needles.clone().map(Redactor::new);
+        st.err = st.needles.clone().map(Redactor::new);
+    }
+
+    /// The live file's length, creating it as an append does.
+    fn len(&self, st: &mut State) -> io::Result<u64> {
+        if let Live::Unopened = st.file {
+            self.append(st, b"")?;
+        }
+        match &st.file {
+            Live::Open(file) => file.metadata().map(|m| m.len()),
+            Live::Unopened | Live::Ended => Ok(0),
+        }
+    }
+
+    /// Start the next attempt of a retried run: register the log again as
+    /// its address's newest, in the runs going on and, once its file
+    /// exists, in the live files. Another run of the address (another
+    /// hashin) may have registered in the gap between attempts, and `heph
+    /// log -f` would follow it instead of this attempt.
+    pub(crate) fn begin_attempt(&self) {
+        let Some(reg) = &self.registration else {
+            return;
+        };
+        reg.live.started_map().insert(
+            reg.addr.clone(),
+            StartedRun {
+                log: reg.me.clone(),
+                hashin: reg.hashin.clone(),
+                at_unix_ms: crate::engine::event::now_unix_ms(),
+                not_streamed: !reg.streams_log,
+            },
+        );
+        let created = self.state().created;
+        if created {
+            self.register();
+        }
+    }
+
+    /// The log a retried run's cache entry keeps (engine-retry D9): the
+    /// passing attempt's part of the live file, copied beside it and
+    /// unlinked with it, so no earlier attempt reaches the cache. `None`
+    /// when the passing attempt wrote nothing. `file` is the finalized live
+    /// file. Blocking.
+    ///
+    /// The copy is created under the state lock the guard's drop takes, and
+    /// not at all once the guard dropped: run on a blocking job that
+    /// outlives a cancelled caller, it would otherwise create the copy after
+    /// the guard's cleanup ran, and nothing would ever unlink it.
+    pub(crate) fn passing_attempt(&self, file: &File) -> io::Result<Option<PathBuf>> {
+        use std::io::{Read as _, Seek as _};
+        let start = self.attempt_start();
+        let len = file.metadata()?.len();
+        if len <= start {
+            return Ok(None);
+        }
+        let mut copy = self.path.clone().into_os_string();
+        copy.push(".attempt");
+        let copy = PathBuf::from(copy);
+        let mut to = {
+            let mut st = self.state();
+            if st.abandoned {
+                return Ok(None);
+            }
+            let to = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&copy)?;
+            // Recorded with the create, so the guard unlinks a partial copy
+            // too.
+            st.attempt_copy = Some(copy.clone());
+            to
+        };
+        let mut from = file;
+        from.seek(io::SeekFrom::Start(start))?;
+        io::copy(&mut from.take(len - start), &mut to)?;
+        Ok(Some(copy))
     }
 
     /// End the run's log: [`Self::take_file`], then [`Self::mark_ended`].
@@ -809,7 +1004,13 @@ impl RunLog {
         source: Returned,
         roots: &[PathBuf],
     ) -> Imported {
-        let needles = self.state().needles.clone();
+        let (needles, retried) = {
+            let st = self.state();
+            (st.needles.clone(), !st.earlier.is_empty())
+        };
+        if retried {
+            return append_returned(file.as_ref(), needles, source, roots);
+        }
         let mut redactor = needles.map(Redactor::new);
         let mut tmp = ImportFile {
             log: self,
@@ -952,6 +1153,67 @@ impl ImportFile<'_> {
     }
 }
 
+/// The final attempt of a retried run: its returned log is appended to the
+/// live file after what it streamed, scrubbed, never renamed over the file,
+/// which holds the earlier attempts (engine-retry D9).
+fn append_returned(
+    file: Option<&File>,
+    needles: Option<Arc<Needles>>,
+    source: Returned,
+    roots: &[PathBuf],
+) -> Imported {
+    // An ended attempt's header created the file.
+    let Some(mut file) = file else {
+        return Imported::Failed(io::Error::other("the retried run's log has no file"));
+    };
+    let mut redactor = needles.map(Redactor::new);
+    let appended = read_returned(source, roots, |bytes| match redactor.as_mut() {
+        Some(r) => file.write_all(&r.push(bytes)),
+        None => file.write_all(bytes),
+    })
+    .and_then(|available| {
+        if available && let Some(r) = redactor.as_mut() {
+            file.write_all(&r.finish())?;
+        }
+        Ok(available)
+    });
+    match appended {
+        Ok(true) => Imported::Appended,
+        Ok(false) => Imported::Unavailable,
+        Err(e) => Imported::Failed(e),
+    }
+}
+
+/// Feed a returned log's bytes to `write`, in chunks. `Ok(false)` for a
+/// file that is not a contained regular file ([`open_contained`]): nothing
+/// was read.
+fn read_returned(
+    source: Returned,
+    roots: &[PathBuf],
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut src = match source {
+        Returned::Bytes(bytes) => {
+            write(&bytes)?;
+            return Ok(true);
+        }
+        Returned::File(path) => match open_contained(&path, roots)? {
+            Some(src) => src,
+            None => return Ok(false),
+        },
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match io::Read::read(&mut src, &mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        write(buf.get(..n).unwrap_or_default())?;
+    }
+}
+
 /// A log a run returned itself: a driver that returns its log as an artifact
 /// at the end of the run instead of streaming it.
 #[derive(Debug)]
@@ -964,6 +1226,9 @@ pub(crate) enum Returned {
 #[derive(Debug)]
 pub(crate) enum Imported {
     Replaced,
+    /// The final attempt of a retried run: appended after the earlier
+    /// attempts ([`append_returned`]).
+    Appended,
     /// Outside the sandbox, a symlink, not a regular file, or unreadable:
     /// "log unavailable", and nothing imported.
     Unavailable,
@@ -1054,11 +1319,17 @@ impl Drop for LiveGuard {
         // Finalized, and marked abandoned under the lock an import renames
         // under: no later write or import creates the file, so `created` is
         // final.
-        let created = {
+        let (created, attempt_copy) = {
             let mut st = self.log.state();
             st.abandoned = true;
-            st.created
+            (st.created, st.attempt_copy.take())
         };
+        if let Some(copy) = attempt_copy
+            && let Err(e) = std::fs::remove_file(&copy)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %copy.display(), error = %e, "removing a passing attempt's log");
+        }
         let discarded = self.log.discarded();
         if discarded > 0 {
             tracing::warn!(
@@ -1734,6 +2005,134 @@ mod tests {
             second,
             "the log API finds the newer run"
         );
+    }
+
+    /// engine-retry D9: an attempt that is run again keeps its log open, and
+    /// the next attempt registers it again as the addr's newest, so a run of
+    /// the same addr at another hashin during the gap does not hide it from
+    /// `heph log -f`.
+    #[test]
+    fn end_attempt_reregisters() {
+        let (_home, logs) = logs();
+        let addr = hmodel::htaddr::parse_addr("//pkg:flaky").expect("addr");
+        let (log, guard) = logs.create_for(&addr, "h1");
+        log.write_chunk(Stream::Stdout, b"one", None);
+        log.end_attempt("── attempt 1 of 2: other ──\n", None, &[]);
+        assert!(!log.ended(), "a retried attempt does not end the log");
+        assert_eq!(
+            log.attempt_start(),
+            log.path().metadata().expect("meta").len()
+        );
+
+        // Another run of the addr, at another hashin, in the gap.
+        let (other, other_guard) = logs.create_for(&addr, "h2");
+        other.write_chunk(Stream::Stdout, b"other", None);
+        assert_eq!(logs.live().get(&addr).expect("live").hashin, "h2");
+        assert_eq!(logs.live().started(&addr).expect("started").hashin, "h2");
+
+        log.begin_attempt();
+        let live = logs.live().get(&addr).expect("live");
+        assert_eq!(live.hashin, "h1", "the next attempt is the newest again");
+        assert_eq!(live.path, log.path());
+        assert_eq!(logs.live().started(&addr).expect("started").hashin, "h1");
+
+        // The other run ending does not take this one's entry away.
+        drop(other.finalize());
+        drop(other_guard);
+        assert_eq!(logs.live().get(&addr).expect("live").hashin, "h1");
+
+        log.write_chunk(Stream::Stdout, b"two\n", None);
+        let file = log.finalize().expect("file");
+        assert_eq!(
+            read_all(&file).expect("read"),
+            "one\n── attempt 1 of 2: other ──\ntwo\n".as_bytes(),
+            "one file: the attempt, its header on a line of its own, the next"
+        );
+        assert_eq!(
+            log.earlier_attempts(),
+            vec![AttemptSpan {
+                start: 0,
+                header: 4,
+                end: 4 + "── attempt 1 of 2: other ──\n".len() as u64,
+            }]
+        );
+        drop(guard);
+        assert!(logs.live().get(&addr).is_none());
+    }
+
+    /// engine-retry D9: an attempt's held-back secret prefix is flushed
+    /// before its header, scrubbed, and a returned log is appended, never
+    /// renamed over the earlier attempts; the final attempt's returned log is
+    /// appended too.
+    #[test]
+    fn retried_attempts_append_returned_logs() {
+        const SECRET: &str = "s3cr3t-T0KEN-value";
+        let (home, logs) = logs();
+        let (log, guard) = logs.create();
+        log.set_needles(Needles::new([SECRET]));
+        log.write_chunk(Stream::Stdout, b"streamed s3cr", None);
+        log.end_attempt(
+            "── attempt 1 of 3: other ──\n",
+            Some(Returned::Bytes(format!("returned {SECRET}\n").into_bytes())),
+            &[],
+        );
+        log.set_needles(Needles::new([SECRET]));
+        log.end_attempt("── attempt 2 of 3: other ──\n", None, &[]);
+        log.set_needles(Needles::new([SECRET]));
+        let returned = home.path().join("final.log");
+        std::fs::write(&returned, format!("final {SECRET}\n")).expect("write");
+        let mut file = log.take_file();
+        let imported = log.import(
+            &mut file,
+            Returned::File(returned),
+            &[home.path().to_path_buf()],
+        );
+        assert!(matches!(imported, Imported::Appended), "{imported:?}");
+        log.mark_ended();
+        assert!(!log.replaced());
+        let text = String::from_utf8(read_all(&file.expect("file")).expect("read")).expect("utf8");
+        assert!(!text.contains(SECRET), "{text}");
+        assert_eq!(
+            text,
+            "streamed s3crreturned [redacted]\n── attempt 1 of 3: other ──\n\
+             ── attempt 2 of 3: other ──\nfinal [redacted]\n"
+        );
+        drop(guard);
+    }
+
+    /// A retried run's cache entry gets the passing attempt only, from a
+    /// copy the guard unlinks.
+    #[test]
+    fn passing_attempt_is_copied_out_and_unlinked() {
+        let (_home, logs) = logs();
+        let (log, guard) = logs.create();
+        log.write_chunk(Stream::Stdout, b"failed\n", None);
+        log.end_attempt("── attempt 1 of 2: other ──\n", None, &[]);
+        log.write_chunk(Stream::Stdout, b"passed\n", None);
+        let file = log.finalize().expect("file");
+        let copy = log.passing_attempt(&file).expect("copy").expect("written");
+        assert_eq!(std::fs::read(&copy).expect("read"), b"passed\n");
+        drop(guard);
+        assert!(!copy.exists(), "the guard unlinks the copy");
+        assert!(!log.path().exists());
+    }
+
+    /// A copy asked for once the guard dropped (the run cancelled while its
+    /// blocking job waited) is never made: nothing would unlink it.
+    #[test]
+    fn passing_attempt_after_the_guard_dropped_leaves_no_copy() {
+        let (_home, logs) = logs();
+        let (log, guard) = logs.create();
+        log.write_chunk(Stream::Stdout, b"failed\n", None);
+        log.end_attempt("── attempt 1 of 2: other ──\n", None, &[]);
+        log.write_chunk(Stream::Stdout, b"passed\n", None);
+        let file = log.take_file().expect("file");
+        drop(guard);
+        let copy = log.passing_attempt(&file).expect("no error");
+        assert_eq!(copy, None);
+        let mut path = log.path().to_path_buf().into_os_string();
+        path.push(".attempt");
+        assert!(!PathBuf::from(path).exists(), "no copy left behind");
     }
 
     /// A run dropped while its log is imported: the guard unlinked the live

@@ -273,16 +273,33 @@ pub mod generation {
     /// path — a queued job whose awaiter was cancelled must never delete the
     /// successor's live sandbox.
     pub fn remove_stale(dir: &Path, claimed: u64) -> io::Result<()> {
-        run_if_current(
-            dir,
-            claimed,
-            "stale sandbox removal",
-            || match super::remove_dir_all(dir) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err),
-            },
-        )
+        remove_stale_with_upper(dir, None, claimed)
+    }
+
+    /// [`remove_stale`], and `dir`'s FUSE upper layer `upper` with it, when
+    /// the run goes through the mount: a predecessor's writes live there, not
+    /// in `dir`. Removed directly, bypassing the mount, and under `dir`'s
+    /// generation check, so a stale claim declines the upper as it declines
+    /// the plain directory: a successor of this addr reuses the same upper
+    /// path (engine-retry D8). Both are attempted; the first error is the
+    /// removal's.
+    pub fn remove_stale_with_upper(
+        dir: &Path,
+        upper: Option<&Path>,
+        claimed: u64,
+    ) -> io::Result<()> {
+        run_if_current(dir, claimed, "stale sandbox removal", || {
+            let upper = upper.map_or(Ok(()), remove_if_present);
+            let plain = remove_if_present(dir);
+            upper.and(plain)
+        })
+    }
+
+    fn remove_if_present(dir: &Path) -> io::Result<()> {
+        match super::remove_dir_all(dir) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
     }
 
     /// Wrap a bridge-owned cleanup job so it runs only if `dir` still belongs
@@ -664,58 +681,102 @@ impl SandboxTeardown {
     /// mount, as the FUSE bridge's own cleanup job does for a passing run,
     /// and under the same generation check as `dir`: a successor of this addr
     /// reuses the same upper path.
-    pub fn reclaim(mut self, fuse_upper: Option<PathBuf>) {
+    pub fn reclaim(self, fuse_upper: Option<PathBuf>) {
+        self.reclaim_notifying(fuse_upper, None);
+    }
+
+    /// [`reclaim`](Self::reclaim), for a run that waits for it: the returned
+    /// receiver resolves once the removal has run (it removed, declined,
+    /// failed or panicked) and the `sandbox` slot it carried is back, or once
+    /// it is dropped unrun (a closed lane). Either way nothing of this
+    /// removal is left to run. Dropping the receiver does not stop the
+    /// removal.
+    ///
+    /// A retried attempt awaits it before it releases the execute lock
+    /// (engine-retry I2): the generation check is per process, so a removal
+    /// still queued when another process takes the lock could delete that
+    /// process's live sandbox.
+    pub fn reclaim_awaitable(
+        self,
+        fuse_upper: Option<PathBuf>,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, removed) = tokio::sync::oneshot::channel();
+        self.reclaim_notifying(fuse_upper, Some(done));
+        removed
+    }
+
+    fn reclaim_notifying(
+        mut self,
+        fuse_upper: Option<PathBuf>,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
         self.armed = false;
         self.job = None;
         let Some(upper) = fuse_upper else {
-            self.enqueue_reclaim();
+            self.enqueue_reclaim(done);
             return;
         };
-        let dir = self.dir.clone();
-        let remove = |p: &std::path::Path| match remove_dir_all(p) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        };
-        let job: SandboxCleanupJob = Box::new(move || {
-            // Both are attempted; the first error is the job's.
-            let upper = remove(&upper);
-            let plain = remove(&dir);
-            upper.and(plain)
-        });
+        let (dir, generation) = (self.dir.clone(), self.generation);
+        let job: SandboxCleanupJob =
+            Box::new(move || generation::remove_stale_with_upper(&dir, Some(&upper), generation));
         enqueue(
             Lane::Reclaim,
             format!("reclaim {}", self.dir.display()),
-            releasing(
-                generation::guarded(self.dir.clone(), self.generation, job),
-                self.slot.take(),
-                std::mem::take(&mut self.hold),
-                self.removals.take(),
+            notifying(
+                releasing(
+                    job,
+                    self.slot.take(),
+                    std::mem::take(&mut self.hold),
+                    self.removals.take(),
+                ),
+                done,
             ),
             Arc::clone(&self.pending),
         );
     }
 
-    fn enqueue_reclaim(&mut self) {
+    fn enqueue_reclaim(&mut self, done: Option<tokio::sync::oneshot::Sender<()>>) {
         let (dir, generation) = (self.dir.clone(), self.generation);
         let label = format!("reclaim {}", dir.display());
         enqueue(
             Lane::Reclaim,
             label,
-            releasing(
-                Box::new(move || generation::remove_stale(&dir, generation)),
-                self.slot.take(),
-                std::mem::take(&mut self.hold),
-                self.removals.take(),
+            notifying(
+                releasing(
+                    Box::new(move || generation::remove_stale(&dir, generation)),
+                    self.slot.take(),
+                    std::mem::take(&mut self.hold),
+                    self.removals.take(),
+                ),
+                done,
             ),
             Arc::clone(&self.pending),
         );
     }
 }
 
+/// `job`, telling `done` once it has run, the slot `releasing` gave it back
+/// included. An unwind or a job dropped unrun drops `done` instead, which its
+/// receiver reads as the same "nothing left to run".
+fn notifying(
+    job: SandboxCleanupJob,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+) -> SandboxCleanupJob {
+    let Some(done) = done else {
+        return job;
+    };
+    Box::new(move || {
+        let removed = job();
+        // The waiter may be gone (its execute was cancelled): nothing to tell.
+        let _unheard = done.send(());
+        removed
+    })
+}
+
 impl Drop for SandboxTeardown {
     fn drop(&mut self) {
         if self.armed {
-            self.enqueue_reclaim();
+            self.enqueue_reclaim(None);
         }
     }
 }
@@ -1275,6 +1336,47 @@ mod tests {
             "a superseded execute's pre-run removal must not delete the \
              successor's live sandbox"
         );
+    }
+
+    /// The pre-run removal of a run that goes through FUSE takes the upper
+    /// layer with the plain directory, where a predecessor's writes are
+    /// (engine-retry D8), and a superseded one declines both: the upper path
+    /// is the successor's as much as the plain one.
+    #[test]
+    fn pre_run_removal_takes_the_fuse_upper_and_a_superseded_one_declines_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sandbox = tmp.path().join("sandbox/p/__target_t");
+        let upper = tmp.path().join("sandboxfuse1/upper/p/__target_t");
+        let lay_out = || {
+            std::fs::create_dir_all(&sandbox).expect("mkdir");
+            std::fs::create_dir_all(upper.join("ws")).expect("mkdir upper");
+            std::fs::write(upper.join("ws/left-by-an-attempt"), b"x").expect("write");
+        };
+
+        lay_out();
+        let claim = generation::claim(&sandbox);
+        generation::remove_stale_with_upper(&sandbox, Some(&upper), claim).expect("removal");
+        assert!(
+            !upper.exists(),
+            "the upper layer holds the predecessor's writes"
+        );
+        assert!(!sandbox.exists());
+
+        // Neither there: nothing to remove is not an error.
+        let claim = generation::claim(&sandbox);
+        generation::remove_stale_with_upper(&sandbox, Some(&upper), claim)
+            .expect("a removal of nothing");
+
+        lay_out();
+        let stale = generation::claim(&sandbox);
+        let _successor = generation::claim(&sandbox);
+        generation::remove_stale_with_upper(&sandbox, Some(&upper), stale)
+            .expect("a superseded removal reports success without acting");
+        assert!(
+            upper.join("ws/left-by-an-attempt").exists(),
+            "a superseded removal must not delete the successor's upper layer"
+        );
+        assert!(sandbox.exists());
     }
 
     /// A cleanup job from a superseded execute must not touch the path.

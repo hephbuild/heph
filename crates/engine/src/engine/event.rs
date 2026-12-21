@@ -288,6 +288,7 @@ mod tests {
 
     fn end(error: Option<ErrorDetail>) -> BuildEventKind {
         BuildEventKind::ResultEnd {
+            retry: None,
             failure: None,
             duplicate: false,
             left_behind: None,

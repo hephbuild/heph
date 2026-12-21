@@ -30,6 +30,7 @@ pub(crate) fn end_of(
     upstream_of: Option<&str>,
 ) -> BuildEventKind {
     BuildEventKind::ResultEnd {
+        retry: None,
         failure: None,
         duplicate: false,
         upstream_file: None,

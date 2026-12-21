@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use xxhash_rust::xxh3::Xxh3Default;
 
 mod auth;
+mod retry;
 
 pub const DRIVER_NAME: &str = "http_fetch";
 
@@ -319,6 +320,8 @@ impl ManagedDriver for Driver {
                         hplugin::driver::Resources::IO_CPU,
                     )
                     .context("http resources")?,
+                // Not in `hash` either: the engine's attempts move no key.
+                retry: Some(Arc::clone(&retry::DEFAULT)),
                 ..Default::default()
             },
         })
@@ -393,18 +396,8 @@ impl ManagedDriver for Driver {
             ctoken,
         )
         .await;
-        let checked = fetched.map_err(|err| {
-            // Read off the library's error before a refusal replaces it.
-            let stale = stale_url_hint(&err, def.url.raw(), &def.refresh);
-            let err = match Refused::of(&err, selected.as_ref(), &url) {
-                Some(refused) => anyhow::Error::new(refused),
-                None => err,
-            };
-            match stale {
-                Some(hint) => err.context(hint),
-                None => err,
-            }
-        })?;
+        let checked = fetched
+            .map_err(|err| failure(err, selected.as_ref(), &url, def.url.raw(), &def.refresh))?;
         if let Some(got) =
             unverified_warning(&checked, req.request.target.cache.enabled, def.unpinned)
         {
@@ -588,6 +581,32 @@ fn stale_url_hint(err: &anyhow::Error, raw: &str, refresh: &[String]) -> Option<
              with {commands} and build again"
         )
     })
+}
+
+/// The error a failed fetch of `url` ends the run with: a refusal named as
+/// one ([`Refused`]), a 404 on a computed url led by where it came from
+/// ([`stale_url_hint`]), and a failure worth another attempt marked
+/// retryable for the engine ([`retry::mark`]). `raw` is the url as written,
+/// `selected` the credential the request carried.
+fn failure(
+    err: anyhow::Error,
+    selected: Option<&auth::Selected>,
+    url: &str,
+    raw: &str,
+    refresh: &[String],
+) -> anyhow::Error {
+    // Read off the library's error before a refusal replaces it.
+    let stale = stale_url_hint(&err, raw, refresh);
+    let transient = hfetch::transient(&err);
+    let err = match Refused::of(&err, selected, url) {
+        Some(refused) => anyhow::Error::new(refused),
+        None => err,
+    };
+    let err = match stale {
+        Some(hint) => err.context(hint),
+        None => err,
+    };
+    retry::mark(err, transient)
 }
 
 /// [`fetch`], abandoned the moment `ctoken` fires.
@@ -1618,6 +1637,106 @@ mod tests {
         let cache = resp.target_def.cache;
         assert!(cache.enabled, "local cache on by default");
         assert!(cache.remote_enabled, "remote cache on by default");
+    }
+
+    /// Every fetch advertises the one static retry default (D1): five
+    /// retries, 500ms rising to 8s. Shared, not built per target.
+    #[tokio::test]
+    async fn parse_advertises_the_default_retry() {
+        let config = HashMap::from([(
+            "url".to_string(),
+            Value::String("https://x/tool".to_string()),
+        )]);
+        let def = Driver
+            .parse(
+                parse_req("//tools/dl:tool", config),
+                &StdCancellationToken::new(),
+            )
+            .await
+            .expect("parse")
+            .target_def;
+        let advertised = def.retry.expect("http_fetch advertises a retry default");
+        assert!(Arc::ptr_eq(&advertised, &retry::DEFAULT));
+        assert_eq!(advertised.enabled, None);
+        assert_eq!(advertised.max_retries, Some(5));
+        assert_eq!(advertised.backoff.initial_ms, Some(500));
+        assert_eq!(advertised.backoff.max_ms, Some(8_000));
+        assert_eq!(advertised.backoff.multiplier, None);
+    }
+
+    /// The error a failed fetch ends the run with, as `run` builds it.
+    async fn failed_run(url: &str, raw: &str) -> anyhow::Error {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("tool");
+        let err = fetch_until_cancelled(
+            url,
+            Default::default(),
+            "",
+            false,
+            &dest,
+            &StdCancellationToken::new(),
+        )
+        .await
+        .expect_err("the fetch fails");
+        failure(err, None, url, raw, &[])
+    }
+
+    /// A 429 or any 5xx is marked `http_status` with its status line; a
+    /// 404 (a computed url's included) and a refusal are not marked.
+    #[tokio::test]
+    async fn a_failed_status_is_marked_retryable_only_when_transient() {
+        for (head, want) in [
+            ("429 Too Many Requests", "429 Too Many Requests"),
+            ("500 Internal Server Error", "500 Internal Server Error"),
+            ("503 Service Unavailable", "503 Service Unavailable"),
+            ("599 Whatever", "599"),
+        ] {
+            let url = serve(head, b"", 1);
+            let err = failed_run(&url, &url).await;
+            let r = hplugin::error::retryable(&err).unwrap_or_else(|| panic!("{head}: {err:#}"));
+            assert_eq!(r.kind, hplugin::error::RetryableKind::HttpStatus, "{head}");
+            assert_eq!(r.detail, want, "{head}");
+        }
+        for head in ["404 Not Found", "403 Forbidden", "401 Unauthorized"] {
+            let url = serve(head, b"", 1);
+            let err = failed_run(&url, &url).await;
+            assert!(hplugin::error::retryable(&err).is_none(), "{head}: {err:#}");
+        }
+        // A 404 on a url read from another target carries the stale hint,
+        // and still no mark.
+        let url = serve("404 Not Found", b"", 1);
+        let err = failed_run(&url, "${read://tools:url}").await;
+        assert!(format!("{err:#}").contains("//tools:url"), "{err:#}");
+        assert!(hplugin::error::retryable(&err).is_none(), "{err:#}");
+    }
+
+    /// A request that failed before any answer is marked `transport`, saying
+    /// how; a cancelled fetch is not marked.
+    #[tokio::test]
+    async fn a_connect_error_is_marked_transport() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/tool", listener.local_addr().expect("addr"));
+        drop(listener);
+        let err = failed_run(&url, &url).await;
+        let r = hplugin::error::retryable(&err).unwrap_or_else(|| panic!("{err:#}"));
+        assert_eq!(r.kind, hplugin::error::RetryableKind::Transport);
+        assert_eq!(r.detail, "connect failed");
+
+        let ctoken = StdCancellationToken::new();
+        ctoken.cancel();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = fetch_until_cancelled(
+            &serve_endless(0),
+            Default::default(),
+            "",
+            false,
+            &dir.path().join("tool"),
+            &ctoken,
+        )
+        .await
+        .expect_err("cancelled");
+        let err = failure(err, None, "http://x/tool", "http://x/tool", &[]);
+        assert!(hplugin::error::retryable(&err).is_none(), "{err:#}");
     }
 
     /// `unpinned` reaches the def and moves no key, and contradicts a `sha256`.

@@ -537,7 +537,7 @@ async fn eval_glob_reads_index_without_engine_call() -> anyhow::Result<()> {
         .get_spec(Arc::clone(&rs), &parse_addr("//p:t")?)
         .await?;
     common::drain(rs).await;
-    let srcs = format!("{:?}", spec.spec.config.get("srcs"));
+    let srcs = format!("{:?}", spec.config.get("srcs"));
     assert!(
         srcs.contains("a.txt") && !srcs.contains("gen.txt"),
         "{srcs}"

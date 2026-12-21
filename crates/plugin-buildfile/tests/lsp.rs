@@ -1194,7 +1194,7 @@ fn degraded_entry(explained: &Value, name: &str) -> Value {
 }
 
 /// The base `target(` keys.
-const TARGET_KEYS: [&str; 9] = [
+const TARGET_KEYS: [&str; 10] = [
     "approval",
     "attach",
     "doc",
@@ -1203,12 +1203,13 @@ const TARGET_KEYS: [&str; 9] = [
     "labels",
     "name",
     "params",
+    "retry",
     "transitive",
 ];
 
 /// The keys left in `target(name = "x", driver = "exec", │)`: `target`'s own
 /// and the `exec` driver's.
-const EXEC_MISSING_KEYS: [&str; 10] = [
+const EXEC_MISSING_KEYS: [&str; 11] = [
     "approval",
     "attach",
     "cmd",
@@ -1217,6 +1218,7 @@ const EXEC_MISSING_KEYS: [&str; 10] = [
     "env",
     "labels",
     "params",
+    "retry",
     "transitive",
     "workdir",
 ];
@@ -1335,6 +1337,42 @@ fn completion_in_target_call_offers_only_missing_keys() {
     let result = lsp.completion(&doc);
     assert!(has(&result, "MY_CMD"), "the local passes through: {result}");
     assert!(heph_items(&result).is_empty(), "no schema keys: {result}");
+}
+
+/// `retry` is a key of every `target(`, whatever its driver: typing its
+/// prefix completes it with the shapes it takes, the callee's hover lists
+/// it, and a written `retry` is not offered again.
+#[test]
+fn completion_and_hover_offer_retry_on_every_target() {
+    let mut lsp = Lsp::start();
+    for (i, driver) in ["exec", "go_binary", "nope"].iter().enumerate() {
+        let doc = lsp.open(
+            &format!("p{i}/BUILD"),
+            &format!("target(name = \"x\", driver = \"{driver}\", ret│)\n"),
+        );
+        let result = lsp.completion(&doc);
+        assert!(has(&result, "retry"), "{driver}: {result}");
+        let retry = item(&result, "retry");
+        let doc_text = retry["documentation"]["value"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            doc_text.contains("max_retries") && doc_text.contains("backoff"),
+            "{driver}: the doc says the shapes: {retry}"
+        );
+    }
+    let doc = lsp.open(
+        "written/BUILD",
+        "target(name = \"x\", driver = \"exec\", retry = True, │)\n",
+    );
+    assert!(!has(&lsp.completion(&doc), "retry"), "already written");
+    let doc = lsp.open(
+        "hover/BUILD",
+        "tar│get(name = \"x\", driver = \"exec\", retry = 3)\n",
+    );
+    let text = hover_text(&lsp.hover(&doc));
+    assert!(text.contains("retry"), "{text}");
 }
 
 #[test]

@@ -18,6 +18,7 @@
 
 use hcore::capacity::{Capacity, PoolSpec, Unit};
 use heph::engine::event::{BuildEvent, BuildEventKind, EventReceiver};
+use heph::engine::hook::Hook;
 use heph::engine::resource_pool::ResourceSnapshot;
 use heph::engine::{Config, Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
@@ -63,12 +64,25 @@ fn engine_with_notice(
     resources: BTreeMap<PoolName, PoolSpec>,
     notice: Option<Duration>,
 ) -> anyhow::Result<Arc<Engine>> {
+    engine_with(root, resources, notice, None)
+}
+
+/// [`engine_with_notice`] with `hook` registered, if any.
+fn engine_with(
+    root: &Path,
+    resources: BTreeMap<PoolName, PoolSpec>,
+    notice: Option<Duration>,
+    hook: Option<Arc<dyn Hook>>,
+) -> anyhow::Result<Arc<Engine>> {
     let mut e = Engine::new(Config {
         resources,
         ..Config::for_tests(root.to_path_buf())
     })?;
     if let Some(notice) = notice {
         e.set_admission_notice(notice);
+    }
+    if let Some(hook) = hook {
+        e.register_hook(hook)?;
     }
     let r = root.to_path_buf();
     e.register_provider(move |init| {
@@ -336,6 +350,83 @@ async fn custom_pool_of_one_serializes() -> anyhow::Result<()> {
         1,
     )
     .await
+}
+
+/// What the `memory` pool held at each `ExecuteEnd`, read by a hook as the
+/// event is emitted: hooks are called inline, so this is the pool's state at
+/// that instant.
+#[derive(Default)]
+struct HeldAtEnd {
+    engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
+    seen: std::sync::Mutex<Vec<(String, u64)>>,
+}
+
+impl Hook for HeldAtEnd {
+    fn name(&self) -> String {
+        "held-at-end".into()
+    }
+    fn on_event(&self, ev: &BuildEvent) {
+        let BuildEventKind::ExecuteEnd { addr, .. } = &ev.kind else {
+            return;
+        };
+        let held = self
+            .engine
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|e| e.resource_snapshot())
+            .map_or(0, |snap| held(&snap, "memory"));
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((addr.clone(), held));
+    }
+    fn on_close(&self) {}
+}
+
+/// A passing run holds its reservation until its `ExecuteEnd` is out: a
+/// waiter admitted on its release can only start after it. Released before
+/// the end event, the next execute's `ExecuteStart` could come first, and a
+/// reader of the stream (the TUI, a session, `two_memory_heavy_…` above) saw
+/// two whole-pool targets running at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passing_run_holds_its_reservation_through_its_end_event() -> anyhow::Result<()> {
+    let ws = tempfile::tempdir()?;
+    write_build(
+        ws.path(),
+        "p",
+        r#"
+target(
+    name = "a",
+    driver = "bash",
+    run = "echo a > $OUT",
+    out = "a.txt",
+    resources = {"memory": "768M"},
+)
+"#,
+    );
+    let hook = Arc::new(HeldAtEnd::default());
+    let engine = engine_with(
+        ws.path(),
+        caps(&[("cpu", 8 * MICROS), ("memory", 1 << 30)]),
+        None,
+        Some(Arc::clone(&hook) as Arc<dyn Hook>),
+    )?;
+    anyhow::ensure!(
+        hook.engine.set(Arc::downgrade(&engine)).is_ok(),
+        "engine set twice"
+    );
+    build(Arc::clone(&engine), vec!["//p:a".to_string()], None).await?;
+    let seen = hook
+        .seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        seen,
+        vec![("//p:a".to_string(), 768 << 20)],
+        "the reservation must still be held when ExecuteEnd is emitted"
+    );
+    Ok(())
 }
 
 /// An old plugin's def carries no `resources`: it reserves the default 1 cpu,

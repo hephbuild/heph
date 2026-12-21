@@ -713,6 +713,7 @@ mod tests {
             labels: Vec::new(),
             transitive: Default::default(),
             approval: Default::default(),
+            retry: None,
             source: None,
         }
     }

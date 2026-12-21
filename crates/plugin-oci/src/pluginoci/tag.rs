@@ -16,8 +16,9 @@
 //! failure partway leaves the earlier ones moved. The error names them, and a
 //! re-run moves the rest.
 //!
-//! A request the registry turns away for now (HTTP 429, 502, 503, 504) is
-//! retried with a growing, jittered wait (`retry.rs`). To keep many tag
+//! A run the registry turns away for now (HTTP 429, any 5xx) fails retryable,
+//! and the engine runs it again with a growing, jittered wait (`retry.rs`);
+//! the tags an earlier attempt moved are not written again. To keep many tag
 //! targets from tripping a registry's rate limit in the first place, give them
 //! a custom `resources` pool (e.g. `registry_write`) and cap it in
 //! `.hephconfig`.
@@ -43,7 +44,6 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use super::auth::RegistryCredentials;
 use super::{ref_output, registry, write_ref};
-use hcore::hasync::retry::Retry;
 
 /// Config for an `oci_tag` target.
 #[derive(Spec)]
@@ -185,28 +185,12 @@ fn resolved_tags(
 }
 
 /// Stateless: the registry client is built per run from the target's config.
-pub struct Driver {
-    retry: Retry,
-}
-
-impl Default for Driver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Default)]
+pub struct Driver;
 
 impl Driver {
     pub fn new() -> Self {
-        Driver {
-            retry: super::retry::REGISTRY,
-        }
-    }
-
-    /// A driver that retries as `retry` says: tests wait milliseconds, not
-    /// the seconds a real registry is given.
-    #[cfg(test)]
-    fn with_retry(retry: Retry) -> Self {
-        Driver { retry }
+        Driver
     }
 }
 
@@ -264,6 +248,7 @@ impl ManagedDriver for Driver {
                         hplugin::driver::Resources::IO_CPU,
                     )
                     .context("oci.tag resources")?,
+                retry: Some(Arc::clone(&super::retry::DEFAULT)),
                 ..Default::default()
             },
         })
@@ -297,12 +282,12 @@ impl ManagedDriver for Driver {
             &req.sandbox_dir,
             ctoken,
         )?;
-        let pinned = registry::tag(&reference, &tags, def.insecure, &creds, &self.retry, ctoken)
+        let pinned = registry::tag(&reference, &tags, def.insecure, &creds)
             .await
             .map_err(|e| {
                 let what = format!("tag {reference} as {}", tags.join(", "));
                 let context = creds.failure_context(what, &e);
-                e.context(context)
+                super::retry::mark(e.context(context))
             })?;
         tracing::debug!(target_addr = %req.request.target.addr.format(), %reference, ?tags, %pinned, "tagged");
 
@@ -620,18 +605,9 @@ mod tests {
                 )
             })
             .collect();
-        let res = Driver::with_retry(FAST_RETRY)
-            .run(req, &StdCancellationToken::new())
-            .await;
+        let res = Driver::new().run(req, &StdCancellationToken::new()).await;
         (sbx, res)
     }
-
-    /// Three attempts, a millisecond or two apart.
-    const FAST_RETRY: Retry = Retry {
-        attempts: 3,
-        first: std::time::Duration::from_millis(1),
-        max: std::time::Duration::from_millis(2),
-    };
 
     /// The `METHOD path` of every manifest request `reg` received for `tag`.
     fn manifest_requests(reg: &MockRegistry, method: &str, tag: &str) -> usize {
@@ -947,18 +923,27 @@ mod tests {
         assert_eq!(out, format!("{}/acme/app@{digest}", reg.host()));
     }
 
-    /// A write the registry rate-limits, or answers from an unavailable
-    /// gateway, is sent again and lands.
+    /// A write the registry rate-limits, or answers with a 5xx, fails the run
+    /// once, with no retry of the driver's own, marked retryable; the
+    /// engine's next attempt runs it again and it lands.
     #[tokio::test]
-    async fn a_write_turned_away_for_now_is_retried() {
+    async fn a_write_turned_away_for_now_fails_retryable_and_a_rerun_lands() {
         for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            let detail = status;
             let reg = MockRegistry::start(None);
             let digest = reg.put("acme/app", "build-1", &oci_manifest());
-            reg.turn_away_puts(&[status, status]);
-            let (_sbx, res) =
-                run(&format!("{}/acme/app:build-1", reg.host()), &["1"], vec![]).await;
+            reg.turn_away_puts(&[status]);
+            let source = format!("{}/acme/app:build-1", reg.host());
+            let (_sbx, res) = run(&source, &["1"], vec![]).await;
+            let err = res.err().expect("turned away");
+            let mark = hplugin::error::retryable(&err).unwrap_or_else(|| panic!("{err:#}"));
+            assert_eq!(mark.kind, hplugin::error::RetryableKind::HttpStatus);
+            assert_eq!(mark.detail, detail, "{status}");
+            assert_eq!(manifest_requests(&reg, "PUT", "1"), 1, "{status}");
+
+            let (_sbx, res) = run(&source, &["1"], vec![]).await;
             res.unwrap_or_else(|e| panic!("{status}: {e:#}"));
-            assert_eq!(manifest_requests(&reg, "PUT", "1"), 3, "{status}");
+            assert_eq!(manifest_requests(&reg, "PUT", "1"), 2, "{status}");
             let (_, bytes) = reg.get("acme/app", "1").expect("1");
             assert_eq!(
                 crate::pluginoci::registry::testreg::digest_of(&bytes),
@@ -967,24 +952,51 @@ mod tests {
         }
     }
 
-    /// A registry that rate-limits every attempt: the error leads with the
-    /// rate limit and its remedy, before the registry's raw answer, and the
-    /// write is tried exactly as often as the policy allows.
+    /// The engine's retry re-runs the whole target, and a tag an earlier run
+    /// already moved is checked, not written again: a retried run costs the
+    /// registry no repeated writes.
     #[tokio::test]
-    async fn a_write_rate_limited_on_every_attempt_says_so_first() {
+    async fn a_rerun_writes_only_the_tags_not_yet_moved() {
+        let reg = MockRegistry::start(None);
+        reg.put("acme/app", "build-1", &oci_manifest());
+        let source = format!("{}/acme/app:build-1", reg.host());
+        let (_sbx, res) = run(&source, &["1"], vec![]).await;
+        res.expect("1 moves");
+
+        // `1` already points at the image; the write of `2` is turned away.
+        reg.turn_away_puts(&["503 Service Unavailable"]);
+        let (_sbx, res) = run(&source, &["1", "2"], vec![]).await;
+        let err = res.err().expect("2 turned away");
+        assert!(hplugin::error::retryable(&err).is_some(), "{err:#}");
+        let (_sbx, res) = run(&source, &["1", "2"], vec![]).await;
+        res.expect("re-run");
+        assert_eq!(
+            manifest_requests(&reg, "PUT", "1"),
+            1,
+            "{:?}",
+            reg.requests()
+        );
+        assert_eq!(
+            manifest_requests(&reg, "PUT", "2"),
+            2,
+            "{:?}",
+            reg.requests()
+        );
+    }
+
+    /// A rate-limited write: the error leads with the rate limit and its
+    /// remedy, before the registry's raw answer, and the write was sent once.
+    #[tokio::test]
+    async fn a_rate_limited_write_says_so_first() {
         let reg = MockRegistry::start(None);
         reg.put("acme/app", "build-1", &oci_manifest());
         reg.turn_away_puts(&["429 Too Many Requests"; 10]);
         let (_sbx, res) = run(&format!("{}/acme/app:build-1", reg.host()), &["1"], vec![]).await;
         let err = format!("{:#}", res.err().expect("rate-limited"));
-        assert_eq!(
-            manifest_requests(&reg, "PUT", "1"),
-            FAST_RETRY.attempts as usize
-        );
+        assert_eq!(manifest_requests(&reg, "PUT", "1"), 1);
         let limited = err
-            .find("the registry rate-limited every attempt (HTTP 429)")
+            .find(crate::pluginoci::retry::RATE_LIMITED)
             .unwrap_or_else(|| panic!("{err}"));
-        assert!(err.contains("`resources` pool (3 attempts over "), "{err}");
         let raw = err.find("Rate exceeded").unwrap_or_else(|| panic!("{err}"));
         assert!(
             limited < raw,
@@ -995,17 +1007,44 @@ mod tests {
         assert!(!err.contains("already moved"), "{err}");
     }
 
-    /// A 500 is the registry failing on this request, not asking for a
-    /// retry: one attempt, then the error.
+    /// A 500 is retryable now (D1 widens #788's 429/502–504 to every 5xx):
+    /// the run fails once, marked, and the engine's policy decides.
     #[tokio::test]
-    async fn a_500_is_not_retried() {
+    async fn a_500_is_now_retryable() {
         let reg = MockRegistry::start(None);
         reg.put("acme/app", "build-1", &oci_manifest());
         reg.turn_away_puts(&["500 Internal Server Error"]);
         let (_sbx, res) = run(&format!("{}/acme/app:build-1", reg.host()), &["1"], vec![]).await;
-        let err = format!("{:#}", res.err().expect("500 fails"));
-        assert_eq!(manifest_requests(&reg, "PUT", "1"), 1, "{err}");
-        assert!(!err.contains("attempts"), "{err}");
+        let err = res.err().expect("500 fails");
+        assert_eq!(manifest_requests(&reg, "PUT", "1"), 1, "{err:#}");
+        let mark = hplugin::error::retryable(&err).unwrap_or_else(|| panic!("{err:#}"));
+        assert_eq!(mark.detail, "500 Internal Server Error");
+    }
+
+    /// A refused write (an immutable tag answers 4xx) is final: unmarked.
+    #[tokio::test]
+    async fn a_refused_write_is_not_retryable() {
+        let reg = MockRegistry::start(None);
+        reg.put("acme/app", "build-1", &oci_manifest());
+        reg.make_immutable("acme/app", "1");
+        let (_sbx, res) = run(&format!("{}/acme/app:build-1", reg.host()), &["1"], vec![]).await;
+        let err = res.err().expect("refused");
+        assert!(hplugin::error::retryable(&err).is_none(), "{err:#}");
+    }
+
+    /// The driver advertises the registry default, one `Arc` for every
+    /// target (D1).
+    #[tokio::test]
+    async fn the_def_advertises_the_registry_retry_default() {
+        let def = parse(&[("ref", s("reg.io/app:1")), ("tags", list(&["latest"]))])
+            .await
+            .expect("parse")
+            .target_def;
+        let advertised = def.retry.expect("a default");
+        assert!(Arc::ptr_eq(&advertised, &crate::pluginoci::retry::DEFAULT));
+        assert_eq!(advertised.max_retries, Some(5));
+        assert_eq!(advertised.backoff.initial_ms, Some(500));
+        assert_eq!(advertised.backoff.max_ms, Some(8_000));
     }
 
     /// A custom pool, e.g. one that caps registry writes across tag targets,

@@ -10,6 +10,7 @@ mod labels;
 mod outputs;
 mod packages;
 mod path;
+pub mod retry;
 mod revdeps;
 mod spec;
 pub(crate) mod states;
@@ -187,6 +188,28 @@ pub enum InspectCommands {
     ///
     /// `heph inspect failure //web:e2e --json`
     Failure(failure::Args),
+    /// Print a target's effective retry policy and where each field came from
+    ///
+    /// A target's retry policy is resolved field by field: its own `retry`,
+    /// then the default its driver advertises, then the engine's defaults.
+    /// This prints the result the engine would use after a retryable
+    /// failure, each field with its source (`target`, `driver` or
+    /// `engine`). Nothing is built.
+    ///
+    /// A policy that is enabled over a driver advertising no default gets a
+    /// note: such a driver marks none of the target's failures retryable,
+    /// so the policy never applies. docs/RETRY.md has the whole model.
+    ///
+    /// --json prints `{addr, state, enabled, max_retries, max_attempts,
+    /// backoff, driver, driver_default, note}`; each resolved field is
+    /// `{value, source}`.
+    ///
+    /// Examples:
+    ///
+    /// `heph inspect retry //deploy:push`
+    ///
+    /// `heph inspect retry //deploy:push --json`
+    Retry(retry::Args),
     /// List the targets attached to a file, and the command each one runs
     ///
     /// A target's `attach` entries place it on files, lines or pattern
@@ -286,6 +309,7 @@ impl InspectCommands {
             InspectCommands::Revdeps(args) => revdeps::execute(args, sink, session, global),
             InspectCommands::Path(args) => path::execute(args, sink, session, global),
             InspectCommands::Failure(args) => failure::execute(args, sink, session, global),
+            InspectCommands::Retry(args) => retry::execute(args, sink, session, global),
             InspectCommands::File(args) => file::execute(args, sink, session, global),
             InspectCommands::States(args) => states::execute(args, sink, session, global),
             InspectCommands::Functions(args) => functions::execute(args, sink, session, global),

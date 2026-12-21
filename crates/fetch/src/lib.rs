@@ -254,12 +254,51 @@ pub fn http_status(err: &anyhow::Error) -> Option<u16> {
 /// does a failure on our side (writing the body, building the client), which
 /// carries no transport error.
 pub fn is_transient(err: &anyhow::Error) -> bool {
+    transient(err).is_some()
+}
+
+/// Why a failed download is worth trying again ([`transient`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transient {
+    /// The server answered with this status: 5xx or 429.
+    Status(u16),
+    /// The request failed before any answer; says how.
+    Transport(&'static str),
+}
+
+/// [`is_transient`], saying why: the status the server answered, or how the
+/// request failed before an answer. `None` when the failure is final.
+pub fn transient(err: &anyhow::Error) -> Option<Transient> {
     err.chain()
         .filter_map(|e| e.downcast_ref::<reqwest::Error>())
-        .any(|e| match e.status() {
-            Some(s) => s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS,
-            None => e.is_connect() || e.is_timeout() || e.is_request() || e.is_body(),
+        .find_map(|e| match e.status() {
+            Some(s) => (s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                .then_some(Transient::Status(s.as_u16())),
+            None => if e.is_connect() {
+                Some("connect failed")
+            } else if e.is_timeout() {
+                Some("timed out")
+            } else if e.is_request() {
+                Some("request failed")
+            } else if e.is_body() {
+                Some("body cut short")
+            } else {
+                None
+            }
+            .map(Transient::Transport),
         })
+}
+
+/// `code` as a status line shows it, with its reason phrase when it has one:
+/// `503 Service Unavailable`.
+pub fn status_line(code: u16) -> String {
+    match reqwest::StatusCode::from_u16(code)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+    {
+        Some(reason) => format!("{code} {reason}"),
+        None => code.to_string(),
+    }
 }
 
 /// A username and password sent as HTTP basic auth. See [`Fetcher::open_with`].
@@ -656,7 +695,20 @@ mod tests {
         ] {
             let err = get(&serve_status(head), &mut Vec::new()).expect_err(head);
             assert_eq!(is_transient(&err), want, "{head}: {err:#}");
+            let code = http_status(&err).expect("a status");
+            assert_eq!(
+                transient(&err),
+                want.then_some(Transient::Status(code)),
+                "{head}"
+            );
         }
+    }
+
+    #[test]
+    fn status_line_names_the_reason_when_there_is_one() {
+        assert_eq!(status_line(429), "429 Too Many Requests");
+        assert_eq!(status_line(503), "503 Service Unavailable");
+        assert_eq!(status_line(599), "599");
     }
 
     /// A refused connection retries; a failure writing the body does not.
@@ -667,6 +719,11 @@ mod tests {
         drop(listener);
         let err = get(&format!("http://{addr}/x"), &mut Vec::new()).expect_err("refused");
         assert!(is_transient(&err), "{err:#}");
+        assert_eq!(
+            transient(&err),
+            Some(Transient::Transport("connect failed")),
+            "{err:#}"
+        );
 
         struct Full;
         impl Write for Full {
@@ -680,6 +737,7 @@ mod tests {
         let url = serve_dribble(4, b"body", Duration::ZERO, Duration::ZERO);
         let err = get(&url, &mut Full).expect_err("write fails");
         assert!(!is_transient(&err), "{err:#}");
+        assert_eq!(transient(&err), None, "{err:#}");
     }
 
     /// Batches written one after another hash as the whole body, and land in

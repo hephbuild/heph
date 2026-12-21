@@ -19,7 +19,8 @@ rustix = { version = "1.1", features = ["net", "fs", "process"] }
 libc = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+# The agent report file (`agent::AgentReport`): created exclusively, removed on drop.
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }

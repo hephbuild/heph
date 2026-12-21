@@ -18,7 +18,6 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
-use hcore::hasync::retry::Retry;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use hplugin::driver::{
@@ -196,21 +195,12 @@ fn render_ref(
 /// the push has succeeded.
 /// Stateless: the registry client is built per push from the target's own
 /// config, and there is no host binary left to point anywhere.
-pub struct Driver {
-    retry: Retry,
-}
-
-impl Default for Driver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Default)]
+pub struct Driver;
 
 impl Driver {
     pub fn new() -> Self {
-        Driver {
-            retry: super::retry::REGISTRY,
-        }
+        Driver
     }
 }
 
@@ -282,6 +272,7 @@ impl ManagedDriver for Driver {
                         hplugin::driver::Resources::IO_CPU,
                     )
                     .context("oci.push resources")?,
+                retry: Some(Arc::clone(&super::retry::DEFAULT)),
                 ..Default::default()
             },
         })
@@ -327,13 +318,12 @@ impl ManagedDriver for Driver {
             &req.sandbox_dir,
             ctoken,
         )?;
-        let digest =
-            registry::push_layout(&layout, &dest, def.insecure, &creds, &self.retry, ctoken)
-                .await
-                .map_err(|e| {
-                    let context = creds.failure_context(format!("push {dest}"), &e);
-                    e.context(context)
-                })?;
+        let digest = registry::push_layout(&layout, &dest, def.insecure, &creds)
+            .await
+            .map_err(|e| {
+                let context = creds.failure_context(format!("push {dest}"), &e);
+                super::retry::mark(e.context(context))
+            })?;
         tracing::debug!(target_addr = %req.request.target.addr.format(), reference = %dest, %digest, "pushed");
 
         write_ref(&req, &registry::full_ref(&dest)?).await?;
@@ -389,6 +379,9 @@ mod tests {
         )
         .await;
 
+        // The registry retry default, one `Arc` for every target (D1).
+        let advertised = resp.target_def.retry.as_ref().expect("a retry default");
+        assert!(Arc::ptr_eq(advertised, &super::super::retry::DEFAULT));
         assert_eq!(resp.target_def.inputs.len(), 1);
         // Pinned to the archive group "", not all groups.
         assert_eq!(resp.target_def.inputs[0].r#ref.output.as_deref(), Some(""));

@@ -48,6 +48,8 @@ pub use params::{ParamError, refusal};
 pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]
+pub mod fault_driver;
+#[cfg(any(test, feature = "test-support"))]
 pub mod fault_provider;
 mod result;
 pub use credential::{Acquired, CredentialTeardown, ResolvedCredential, WalkStep};
@@ -111,6 +113,7 @@ pub use hdriver_bridge::driver_managed_fuse;
 pub use hdriver_support::driver_managed;
 pub use hdriver_support::driver_managed_os;
 mod execute;
+pub mod execute_retry;
 pub mod failure_gc;
 pub(crate) mod failure_record;
 pub mod failure_slot;

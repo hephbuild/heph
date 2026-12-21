@@ -233,6 +233,20 @@ pub(crate) struct TargetSpec {
     /// engine, never hashed, never shown to the run: changing it does not
     /// rebuild. Not applied to `--shell`.
     pub timeout: Option<hplugin::driver::Timeout>,
+    /// Regular expressions matched against each line of the run's output,
+    /// e.g. `["(?i)connection reset by peer", "TOOMANYREQUESTS"]`. When a run
+    /// exits non-zero and a line of its stdout or stderr matched one, the
+    /// failure is retryable, and the target is retried under its `retry`
+    /// policy (the engine's defaults when it declares none). A run that exits
+    /// 0 is never retried.
+    ///
+    /// Matched on what the process wrote, before redaction, one line at a
+    /// time: a pattern never spans lines, and one holding a newline is
+    /// refused. A line longer than 64 KiB is matched on its first 64 KiB.
+    /// The first line to match decides, and the lowest-numbered pattern when
+    /// several match it. Never hashed: changing it does not rebuild. Refused
+    /// on an entrypoint, whose output is not captured.
+    pub retry_on_log: Vec<String>,
 }
 
 /// `failure_out` resolved against the target's package, one entry per group in
@@ -368,6 +382,7 @@ mod tests {
             "entrypoint",
             "args",
             "workdir",
+            "retry_on_log",
         ] {
             assert!(by_name.contains_key(key), "schema missing field `{key}`");
         }

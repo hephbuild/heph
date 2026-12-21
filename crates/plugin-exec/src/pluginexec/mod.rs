@@ -1,5 +1,6 @@
 mod entrypoint_mode;
 mod filterenv;
+mod log_scan;
 mod not_found;
 mod spec;
 
@@ -137,7 +138,22 @@ struct TargetDef {
     /// exec or bash def moves (pinned by `exec_def_hash_golden_populated`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<entrypoint_mode::EntrypointMode>,
+    /// `retry_on_log`, compiled at parse. **Absent from `Hash`** (I1): how
+    /// often a run is tried does not change what a passing run produces, as
+    /// with `timeout` and `resources`. Skipped when `None`, so no other def's
+    /// serialized form moves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_on_log: Option<Arc<log_scan::LogPatterns>>,
 }
+
+/// What `exec` and `bash` advertise for a target with `retry_on_log` (D1):
+/// on, every field from the engine's defaults. One `Arc` for every such def.
+static RETRY_ON_LOG_DEFAULT: std::sync::LazyLock<Arc<hplugin::provider::RetrySpec>> =
+    std::sync::LazyLock::new(|| Arc::new(hplugin::provider::RetrySpec::on()));
+
+/// How long a failed run's leftover processes get to die once `SIGKILL`ed,
+/// before the failure is reported without its retryable mark (I6).
+const LEFTOVER_KILL_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Hash for TargetDef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -1305,9 +1321,15 @@ impl SinkLoss {
 ///
 /// `log` is `None` under `log_capture`: the sinks *are* the log then, and the
 /// host scrubs them, so `needles` is `None` too.
+///
+/// `scan` is `retry_on_log`'s line scanner, fed the raw chunks before
+/// redaction (E2): one `Option` check per chunk when the option is unset.
+/// The tee only feeds it: the caller finishes the scanner once the run is
+/// over, whether this future ended or was dropped on a drain timeout, so the
+/// partial last line counts either way.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one tee over both streams: two sinks, two counters, and redaction"
+    reason = "one tee over both streams: two sinks, two counters, redaction and the log scan"
 )]
 async fn tee_output<'io>(
     reader: Option<proc_exec::OutputReader>,
@@ -1320,6 +1342,7 @@ async fn tee_output<'io>(
     stdout_bytes: &std::sync::atomic::AtomicUsize,
     stderr_bytes: &std::sync::atomic::AtomicUsize,
     needles: Option<Arc<redact::Needles>>,
+    mut scan: Option<&mut log_scan::LogScan>,
 ) {
     use tokio::io::AsyncWriteExt;
     let Some(mut reader) = reader else { return };
@@ -1365,6 +1388,16 @@ async fn tee_output<'io>(
             proc_exec::StreamId::Stderr => stderr_bytes,
         };
         bytes_counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+        // Matched on what the process wrote, before it is scrubbed (E2).
+        if let Some(scan) = scan.as_deref_mut() {
+            scan.push(
+                match stream {
+                    proc_exec::StreamId::Stdout => log_scan::Stream::Out,
+                    proc_exec::StreamId::Stderr => log_scan::Stream::Err,
+                },
+                &chunk,
+            );
+        }
         // Scrubbed before the log write — see `tee_stream`.
         let redactor = match stream {
             proc_exec::StreamId::Stdout => red_out.as_mut(),
@@ -1861,6 +1894,21 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             origin: InputOrigin::Runner,
         });
 
+        // Compiled once here, never per run; refused on an entrypoint above.
+        let retry_on_log =
+            log_scan::LogPatterns::compile(spec.retry_on_log).with_context(|| {
+                format!(
+                    "the `{}` target {}",
+                    self.name,
+                    req.target_spec.addr.format()
+                )
+            })?;
+        // Advertised only with patterns: nothing else in a run marks a failure
+        // retryable, so a default without them would only mislead (D1).
+        let retry = retry_on_log
+            .is_some()
+            .then(|| Arc::clone(&RETRY_ON_LOG_DEFAULT));
+
         let def = TargetDef {
             run: spec.run,
             dep_group_inputs,
@@ -1877,6 +1925,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                 args: spec.args,
                 workdir: spec.workdir,
             }),
+            retry_on_log,
         };
 
         let hash = self.def_hash(&def, || {
@@ -1930,6 +1979,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                 resources: spec.resources,
                 // Same: the engine enforces it, and no hash sees it.
                 timeout: spec.timeout,
+                retry,
                 ..Default::default()
             },
         })
@@ -2656,6 +2706,16 @@ impl Driver {
         // driver writes and returns none of its own.
         let captured = !shell && matches!(options.stdio, hplugin::driver::RunStdio::Captured);
         let writes_log = captured && !log_capture;
+        // Never silently off (D7): parse refuses it on an entrypoint, and any
+        // other run whose output goes past the tee fails here, before it runs.
+        // A `--shell` is the user's own session and is not scanned.
+        if def.retry_on_log.is_some() && !shell && !captured {
+            anyhow::bail!(
+                "{} sets `retry_on_log`, but this run's output is not captured (it goes to the \
+                 caller's terminal), so there is nothing to match the patterns against",
+                rreq.target.addr.format()
+            );
+        }
         let output_log_path = req.sandbox_dir.join("log.txt");
         let output_log = writes_log
             .then(|| std::fs::File::create(&output_log_path).with_context(|| "create log file"))
@@ -2977,6 +3037,17 @@ impl Driver {
         let addr_str = rreq.target.addr.format();
         let stdout_bytes = std::sync::atomic::AtomicUsize::new(0);
         let stderr_bytes = std::sync::atomic::AtomicUsize::new(0);
+        // `retry_on_log`'s scanner, out here so it outlives the tee: a drain
+        // that times out drops the tee, and the scanner is finished below.
+        // A `--shell` is the user's own session, never retried: not scanned.
+        let mut log_scan = def
+            .retry_on_log
+            .as_ref()
+            .filter(|_| !shell)
+            .map(|p| log_scan::LogScan::new(Arc::clone(p)));
+        // The group the target leads (`setsid`): what a failed exit about to be
+        // marked retryable kills first (I6).
+        let pgid = handle.pid();
 
         let io_futures: IoFutures<'_> = if let Some(master) = pty_master {
             let read_fd = master.try_clone().context("dup pty master for read")?;
@@ -3028,6 +3099,7 @@ impl Driver {
                 &stdout_bytes,
                 &stderr_bytes,
                 needles.clone(),
+                log_scan.as_mut(),
             ));
             let stdin_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
                 match (rreq.stdin, stdin_pump) {
@@ -3070,7 +3142,9 @@ impl Driver {
         // drain residual IO before checking status; on cancellation
         // `wait_or_cancel` has already reaped the child, so we skip the drain
         // (the runtime may be tearing down) and surface `cancelled` below.
-        let wait_res = match io_futures {
+        // Moved into a value the match drops at its end, so the tee's borrow
+        // of `log_scan` ends here rather than at the end of the function.
+        let wait_res = match std::convert::identity(io_futures) {
             IoFutures::Pty { stdin, stdout } => {
                 let io = async {
                     tokio::join!(stdin, stdout);
@@ -3162,6 +3236,16 @@ impl Driver {
         // cancellation skips the failure slot, so it costs nothing there. Best
         // effort — a log path that cannot be described does not replace the
         // cancellation.
+        //
+        // The engine retries a run that timed out (I6 case a), and only once
+        // nothing it started is still running: the same confirmation a
+        // `retry_on_log` match needs, so the same witness gives it, and a
+        // run it cannot confirm is marked `StillRunning`. A real
+        // cancellation (Ctrl-C, `--fail-fast`) is never retried and would
+        // ignore the mark, so it skips the check: waiting up to the agent's
+        // report there only delays the stop. The token tells them apart, its
+        // first cancel deciding. A `--shell` is never retried either, and is
+        // the user's to end.
         if ctoken.is_cancelled() {
             let log = if writes_log {
                 log_response(&output_log_path)
@@ -3170,10 +3254,27 @@ impl Driver {
             } else {
                 vec![]
             };
-            return Err(hplugin::error::with_failure_artifacts(
-                anyhow::anyhow!("cancelled"),
-                log,
-            ));
+            let mut cancelled = anyhow::anyhow!("cancelled");
+            if !shell && ctoken.timed_out() {
+                let witness = GroupWitness::of(def.runner.is_some(), &spawned_as);
+                // The agent's client was killed after its grace, while the
+                // agent may still be giving the target its own and then
+                // confirming the group: its report gets as long.
+                let wait = proc_exec::CANCEL_GRACE + LEFTOVER_KILL_WITHIN + AGENT_REPORT_SLACK;
+                if let Some(why) = unconfirmed_group(pgid, witness, wait).await {
+                    tracing::debug!(
+                        addr = addr_str.as_str(),
+                        why = why.as_str(),
+                        "the run was stopped, and heph could not confirm that every process \
+                         it started has exited"
+                    );
+                    cancelled = hplugin::error::StillRunning::new(format!(
+                        "the run was stopped, but {why}"
+                    ))
+                    .mark(cancelled);
+                }
+            }
+            return Err(hplugin::error::with_failure_artifacts(cancelled, log));
         }
         let status = wait_res
             .context("wait task panicked")?
@@ -3185,7 +3286,16 @@ impl Driver {
             // read — a failed target's sandbox is reclaimed only at its next
             // run. A `--shell` session wrote none, and printed everything it
             // had to say.
-            let failed = anyhow::Error::new(hplugin::error::ProcessFailed::from_status(status));
+            let mut failed = anyhow::Error::new(hplugin::error::ProcessFailed::from_status(status));
+            // The tee is gone by now, dropped on a drain timeout or ended:
+            // `finish` matches the partial last line either way.
+            if let Some(scan) = log_scan.as_mut()
+                && let Some(index) = scan.finish()
+            {
+                let pattern = scan.patterns().source(index).to_string();
+                let witness = GroupWitness::of(def.runner.is_some(), &spawned_as);
+                failed = mark_log_match(failed, pattern, pgid, witness, &addr_str).await;
+            }
             let log = if writes_log {
                 log_response(&output_log_path)?.artifacts
             } else {
@@ -3199,6 +3309,128 @@ impl Driver {
             log_response(&output_log_path)
         } else {
             Ok(ManagedRunResponse::default())
+        }
+    }
+}
+
+/// `failed`, marked `Retryable { log_match, pattern }` once nothing the run
+/// started is still running (I6 case b): what is left of the group `pgid` is
+/// `SIGKILL`ed and the group is confirmed empty first, because the engine
+/// releases the execute lock before the next attempt, and another run may
+/// take it. Unconfirmed, the failure stays final, marked
+/// [`StillRunning`](hplugin::error::StillRunning) with the pattern and why, so
+/// the engine reports `still_running` rather than `not_retryable`.
+///
+/// Under a runner the target may not be in `pgid` at all, which is then only
+/// the group of the process this driver spawned in its place: what
+/// [`GroupWitness`] says. `pgid` is killed either way, since this process
+/// spawned it; its being empty confirms nothing on its own under a runner.
+async fn mark_log_match(
+    failed: anyhow::Error,
+    pattern: String,
+    pgid: i32,
+    witness: GroupWitness,
+    addr: &str,
+) -> anyhow::Error {
+    // The client exited of its own accord, after the agent reported: nothing
+    // to wait for.
+    let Some(why) = unconfirmed_group(pgid, witness, std::time::Duration::ZERO).await else {
+        return hplugin::error::Retryable::new(hplugin::error::RetryableKind::LogMatch, pattern)
+            .mark(failed);
+    };
+    tracing::warn!(
+        addr,
+        pattern = pattern.as_str(),
+        why = why.as_str(),
+        "the output matched `retry_on_log`, but heph could not confirm that every process the \
+         run started has exited, so the failure is not retried"
+    );
+    hplugin::error::StillRunning::new(format!("`retry_on_log` matched `{pattern}`, but {why}"))
+        .mark(failed)
+}
+
+/// Margin on top of the agent's own cancel grace and group kill, for a
+/// cancelled run's report to land.
+const AGENT_REPORT_SLACK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Why nothing confirms that the run's processes have all exited, or `None`
+/// once something has (engine-retry I6). `SIGKILL`s what is left of the group
+/// `pgid` first, which this driver spawned, whatever the witness: under a
+/// runner its being empty confirms nothing on its own.
+///
+/// `report_wait` is how long an agent's report may take to say so: zero when
+/// the client exited of its own accord, after the agent wrote it.
+async fn unconfirmed_group(
+    pgid: i32,
+    witness: GroupWitness,
+    report_wait: std::time::Duration,
+) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let local_gone =
+            hproc::process_supervisor::kill_group_until_empty(pgid, LEFTOVER_KILL_WITHIN);
+        match witness {
+            GroupWitness::Local if local_gone => None,
+            GroupWitness::Local => Some(format!(
+                "the run's process group was not empty {}s after SIGKILL",
+                LEFTOVER_KILL_WITHIN.as_secs()
+            )),
+            GroupWitness::Agent(report)
+                if local_gone && report.wait_group_confirmed_empty(report_wait) =>
+            {
+                None
+            }
+            GroupWitness::Agent(_) => Some(
+                "the runner's agent did not confirm the target's process group empty".to_string(),
+            ),
+            GroupWitness::AgentUnreported(e) => Some(format!(
+                "heph could not create the file the runner's agent reports the target's \
+                 process group in: {e}"
+            )),
+            // The remedy rides the detail: the engine's hint quotes it, and
+            // knows nothing of runners.
+            GroupWitness::Runner => Some(
+                "the runner does not report whether the target's processes have exited: use a \
+                 session runner, which does, or drop the runner"
+                    .to_string(),
+            ),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Some(format!(
+            "checking that the run's processes exited failed: {e}"
+        ))
+    })
+}
+
+/// Who can confirm that nothing a failed run started is still running
+/// (engine-retry I6).
+enum GroupWitness {
+    /// No runner: the target leads the group this driver spawned it into.
+    Local,
+    /// An agent runner: the target's group is the agent's, and the agent
+    /// reports whether it confirmed it empty.
+    Agent(Arc<hexecrunner::agent::AgentReport>),
+    /// An agent runner whose report file could not be created (why): the
+    /// agent cannot say.
+    AgentUnreported(String),
+    /// Any other runner. Its target may live where no group of this process
+    /// reaches (a container, another host), and nothing reports on it.
+    Runner,
+}
+
+impl GroupWitness {
+    /// The witness for a run spawned as `spawned_as`, under a runner or not.
+    fn of(under_runner: bool, spawned_as: &hexecrunner::SpawnedAs) -> Self {
+        match (under_runner, &spawned_as.agent) {
+            (false, _) => Self::Local,
+            (true, Some(hexecrunner::AgentClient::Reported(report))) => {
+                Self::Agent(Arc::clone(report))
+            }
+            (true, Some(hexecrunner::AgentClient::Unreported(e))) => {
+                Self::AgentUnreported(e.clone())
+            }
+            (true, None) => Self::Runner,
         }
     }
 }
@@ -3337,6 +3569,9 @@ mod tests {
     /// `RunOptions` (cwd, base env, args, inherited stdio) and `--shell`'s args
     /// mode.
     mod run_options;
+
+    /// `retry_on_log`: the option, the mark, and the group kill before it.
+    mod retry_on_log;
 
     /// Captures `tracing` events emitted on the calling OS thread while the
     /// returned guard is alive. `#[tokio::test]`'s default `current_thread`
@@ -5314,6 +5549,11 @@ mod tests {
             ),
             ("support_files".to_string(), list(&["testdata/*.json"])),
             ("runner".to_string(), s("//tools/devenv:runner")),
+            // Never hashed (I1): set here, the goldens below prove it.
+            (
+                "retry_on_log".to_string(),
+                list(&["(?i)connection reset by peer", "TOOMANYREQUESTS"]),
+            ),
             // Named but unset, so the golden does not depend on the host env;
             // a set `pass_env` reaches the hash through the transitive literal
             // below instead.

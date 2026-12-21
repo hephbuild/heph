@@ -105,6 +105,123 @@ pub struct Approval {
     pub notice: Vec<String>,
 }
 
+/// A retry policy as one source declares it: a target's `retry = …`, or the
+/// default a driver advertises ([`TargetDef::retry`](crate::driver::TargetDef::retry)).
+/// Every field is optional so the effective policy is resolved field by field
+/// (target, then driver, then the engine's defaults;
+/// [`RetryPolicy::resolve`](crate::retry::RetryPolicy::resolve)).
+///
+/// Owned by the engine, like [`Approval`]: **never part of a def hash, never
+/// in a run**, and never in the parse request a driver receives (the host
+/// leaves it out of the `ParseRequest` it sends a cdylib, as it leaves out
+/// [`SpecSource`]). Crosses the plugin ABI as `TargetSpec.retry` (8),
+/// `DeclaredTarget.retry` (12) and `TargetDef.retry` (15), since 0.24.1;
+/// absent is no retry.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetrySpec {
+    /// `None` in a present spec reads as on: a map that leaves it out, and a
+    /// driver that advertises a default, both turn retrying on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Retries after the first attempt: 0 never retries. At most
+    /// [`RetrySpec::MAX_RETRIES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "RetryBackoff::is_empty")]
+    pub backoff: RetryBackoff,
+}
+
+/// The waits between attempts, as one source declares them. Durations are
+/// whole milliseconds, exactly what crosses the plugin ABI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RetryBackoff {
+    /// The wait before the first retry. Zero is allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ms: Option<u64>,
+    /// The longest any wait may be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ms: Option<u64>,
+    /// What each wait is multiplied by: finite and at least 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<f64>,
+}
+
+impl RetryBackoff {
+    /// Whether no field is declared.
+    pub fn is_empty(&self) -> bool {
+        self.initial_ms.is_none() && self.max_ms.is_none() && self.multiplier.is_none()
+    }
+
+    pub fn initial(&self) -> Option<std::time::Duration> {
+        self.initial_ms.map(std::time::Duration::from_millis)
+    }
+
+    pub fn max(&self) -> Option<std::time::Duration> {
+        self.max_ms.map(std::time::Duration::from_millis)
+    }
+}
+
+impl RetrySpec {
+    /// The most retries a policy may ask for (D6).
+    pub const MAX_RETRIES: u32 = 100;
+
+    /// `retry = True`: on, every other field inherited.
+    pub fn on() -> Self {
+        Self {
+            enabled: Some(true),
+            ..Self::default()
+        }
+    }
+
+    /// `retry = False`: off, even over a driver's default.
+    pub fn off() -> Self {
+        Self {
+            enabled: Some(false),
+            ..Self::default()
+        }
+    }
+
+    /// `retry = n`, shorthand for `{"max_retries": n}`.
+    pub fn retries(n: u32) -> Self {
+        Self {
+            enabled: Some(true),
+            max_retries: Some(n),
+            ..Self::default()
+        }
+    }
+
+    /// The checks every declaration goes through, whoever declared it (a
+    /// BUILD file, a plugin function, a cdylib provider or driver):
+    /// `max_retries` at most [`MAX_RETRIES`](Self::MAX_RETRIES), a finite
+    /// `multiplier` of at least 1, and `initial` no longer than `max` when
+    /// both are declared.
+    pub fn check(&self) -> anyhow::Result<()> {
+        if let Some(n) = self.max_retries
+            && n > Self::MAX_RETRIES
+        {
+            anyhow::bail!(
+                "retry: `max_retries` must be at most {}, got {n}",
+                Self::MAX_RETRIES
+            );
+        }
+        if let Some(m) = self.backoff.multiplier
+            && !(m.is_finite() && m >= 1.0)
+        {
+            anyhow::bail!(
+                "retry: `backoff.multiplier` must be a finite number of at least 1, got {m}"
+            );
+        }
+        if let (Some(initial), Some(max)) = (self.backoff.initial_ms, self.backoff.max_ms)
+            && initial > max
+        {
+            anyhow::bail!(
+                "retry: `backoff.initial` ({initial}ms) must not be longer than `backoff.max` ({max}ms)"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct TargetSpec {
     pub addr: Addr,
@@ -113,6 +230,15 @@ pub struct TargetSpec {
     pub labels: Vec<String>,
     pub transitive: Sandbox,
     pub approval: Approval,
+    /// `target(retry = …)`: the target's own retry policy, `None` when it
+    /// declares none. See [`RetrySpec`]: engine-owned, never hashed, never
+    /// sent to a driver. The engine moves it out of the provider's spec
+    /// before sharing it, so the spec an in-process driver's `parse` gets
+    /// has `None` here, and the host leaves it out of a cdylib's
+    /// `ParseRequest`. Serialized only when present, so `inspect spec
+    /// --json` of every other target is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetrySpec>,
     /// Where the provider declared the target, when it knows (e.g. the
     /// buildfile provider's `target()` call in `p/BUILD`).
     ///

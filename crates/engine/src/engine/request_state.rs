@@ -941,6 +941,10 @@ pub struct RequestStateData {
     /// the targets whose `ResultEnd` named it as `upstream_of`. Read by the
     /// interactive failure report's `took down:` row.
     took_down: Mutex<FxHashMap<String, TookDown>>,
+    /// What retrying did to each target that passed after a retry, read by
+    /// its `ResultEnd` (engine-retry D13). Unset while nothing passed after
+    /// a retry, so every other end pays one atomic load and no lock.
+    retried: std::sync::OnceLock<Mutex<FxHashMap<Addr, Box<hcore::failure::RetryData>>>>,
     /// The targets whose failing `ResultEnd` was a stop, not a failure
     /// ([`RequestState::end_is_cancelled`]), by formatted addr: roots and
     /// what they took down. The report leaves them out.
@@ -1679,7 +1683,7 @@ impl RequestState {
         field: Option<&str>,
     ) -> Option<hplugin::provider::DeclAt> {
         let spec = self.resolved_spec(addr)?;
-        let source = spec.spec.source.as_ref()?;
+        let source = spec.source.as_ref()?;
         let located = self
             .source_index(&spec.provider, source.file_arc())
             .map_or(hplugin::provider::Located::Call, |index| {
@@ -1716,7 +1720,7 @@ impl RequestState {
         let Some(spec) = self.resolved_spec(addr) else {
             return;
         };
-        let Some(source) = spec.spec.source.as_ref() else {
+        let Some(source) = spec.source.as_ref() else {
             return;
         };
         let cell = Arc::clone(
@@ -1988,6 +1992,31 @@ impl RequestState {
         if entry.named.len() < TookDown::NAMED {
             entry.named.push(addr.to_owned());
         }
+    }
+
+    /// Note that `addr` passed after a retry, for its `ResultEnd`. Only a
+    /// request someone listens to keeps it: the event is its only reader.
+    pub(crate) fn record_retried(
+        &self,
+        addr: &Addr,
+        retry: &crate::engine::execute_retry::RetryState,
+    ) {
+        if !self.has_listeners() {
+            return;
+        }
+        self.data
+            .retried
+            .get_or_init(Mutex::default)
+            .lock()
+            .insert(addr.clone(), Box::new(retry.data()));
+    }
+
+    /// What retrying did to `addr`, when it passed after a retry
+    /// ([`record_retried`](Self::record_retried)). Taken: the first
+    /// `ResultEnd` after the run reports it, and a later one in the request
+    /// (a cache hit of the same addr) carries nothing stale.
+    pub(crate) fn take_retried(&self, addr: &Addr) -> Option<Box<hcore::failure::RetryData>> {
+        self.data.retried.get()?.lock().remove(addr)
     }
 
     /// What `root` took down, as [`record_took_down`](Self::record_took_down)
@@ -2762,6 +2791,7 @@ impl Engine {
             report_passes: std::sync::atomic::AtomicUsize::new(0),
             path_passes: std::sync::atomic::AtomicUsize::new(0),
             took_down: Mutex::new(FxHashMap::default()),
+            retried: std::sync::OnceLock::new(),
             cancelled: Mutex::new(FxHashSet::default()),
             fail_fast_log: Mutex::default(),
             approval,
@@ -3527,6 +3557,31 @@ mod tests {
         Ok(())
     }
 
+    /// An addr's retry data goes to the first `ResultEnd` that asks for it: a
+    /// second end of the same addr in the request (a cache hit after the
+    /// retried run) carries none, and another addr's data is untouched.
+    #[tokio::test]
+    async fn retry_data_is_taken_by_the_first_result_end() -> anyhow::Result<()> {
+        use crate::engine::execute_retry::{RetryOutcome, RetryState};
+        let (_tmp, engine) = test_engine()?;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let rs = engine.new_state_with_events(true, Some(tx));
+        let retry = RetryState {
+            policy: Some(hplugin::retry::RetryPolicy::resolve(None, None)),
+            outcome: Some(RetryOutcome::PassedAfterRetry),
+            ..RetryState::default()
+        };
+        let (a, b) = (addr("a"), addr("b"));
+        rs.record_retried(&a, &retry);
+        rs.record_retried(&b, &retry);
+
+        let first = rs.take_retried(&a).expect("the first end reports it");
+        assert_eq!(first.outcome, "passed_after_retry");
+        assert_eq!(rs.take_retried(&a), None, "a later end of the same addr");
+        assert!(rs.take_retried(&b).is_some(), "another addr's data stays");
+        Ok(())
+    }
+
     /// A failure recorded while the graph was still growing is handed out
     /// with the complete graph's shortest path, not the one known when it
     /// was recorded (CQ-M3): a shorter edge resolving later moves it, so
@@ -3848,6 +3903,7 @@ mod tests {
                 addr: "//a:b".into(),
             },
             |error: Option<crate::engine::event::ErrorDetail>| BuildEventKind::ResultEnd {
+                retry: None,
                 failure: None,
                 duplicate: false,
                 left_behind: None,

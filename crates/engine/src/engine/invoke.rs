@@ -944,7 +944,7 @@ impl Engine {
             &target.demand,
             |pool| self.pools.unit(pool),
         );
-        let deferred_refs = self.deferred_refs(&spec.spec, &spec.driver)?;
+        let deferred_refs = self.deferred_refs(spec.spec(), &spec.driver)?;
         let deferred = self
             .resolve_deferred(
                 rs,
@@ -1088,7 +1088,7 @@ impl Engine {
                     inputs,
                     hashin: String::new(),
                     scratch,
-                    credentials,
+                    credentials: &credentials,
                     deferred,
                     wrapper: req.wrapper,
                     shell: req.shell,
@@ -1097,6 +1097,8 @@ impl Engine {
                     endpoints,
                     // An entrypoint's run is never logged (R22).
                     log: None,
+                    // Nor retried: retrying is a build's.
+                    retry: None,
                 },
             )
             .await;

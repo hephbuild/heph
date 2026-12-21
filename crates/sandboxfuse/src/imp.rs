@@ -43,7 +43,7 @@ struct InvalEntry {
     name: OsString,
 }
 
-const TTL: Duration = Duration::from_secs(1);
+const TTL: Duration = crate::ENTRY_TTL;
 const BLOCK_SIZE: u32 = 4096;
 /// Physical mode for files in the upper layer. Always FUSE-process-writable
 /// so subsequent FUSE write ops can reopen the file with `O_WRONLY`
@@ -278,11 +278,27 @@ impl LayeredFs {
     /// slot when out of scope. The caller must hold an `Arc<LayeredFs>`
     /// so the guard can deregister even after the mount thread takes
     /// ownership of the FS.
+    ///
+    /// **A new slot starts clean.** The whiteouts and mode overrides a
+    /// previous slot at the same prefix left (an earlier attempt of the
+    /// same target, or an earlier run: the prefix is stable per addr) are
+    /// dropped before the new layers become visible. Otherwise a staged
+    /// input the previous run unlinked, `rmdir`'d or renamed away would stay
+    /// hidden from this one, which could then cache an output missing it.
+    /// They are cleared here rather than on unregister, so the state a
+    /// sandbox reports through the mount holds for as long as anything
+    /// reads it, and every slot starts clean however the previous one
+    /// ended.
     pub fn register_slot(
         self: &std::sync::Arc<Self>,
         prefix: PathBuf,
         layers: Vec<std::sync::Arc<Layer>>,
     ) -> SlotGuard {
+        {
+            let mut state = self.state.lock();
+            state.deleted.retain(|p| !p.starts_with(&prefix));
+            state.mode_overrides.retain(|p, _| !p.starts_with(&prefix));
+        }
         self.slots.write().insert(prefix.clone(), Slot { layers });
         SlotGuard {
             fs: std::sync::Arc::clone(self),
@@ -2035,6 +2051,49 @@ mod tests {
         fs.copy_up(Path::new("f.bin")).expect("copy_up");
         let bytes = std::fs::read(upper.path().join("f.bin")).expect("read upper");
         assert_eq!(bytes, content);
+    }
+
+    /// A slot registered at a prefix an earlier slot used (the next attempt
+    /// of a retried target, or the next run: the prefix is stable per addr)
+    /// sees none of the earlier slot's whiteouts or mode overrides, so a
+    /// staged input the earlier run deleted is back. Another sandbox's
+    /// state, including one whose prefix only shares a name prefix, stays.
+    #[test]
+    fn register_slot_starts_clean_at_a_reused_prefix() {
+        let upper = tempfile::tempdir().expect("upper");
+        let fs = std::sync::Arc::new(LayeredFs::new_empty(upper.path().to_path_buf()));
+        let layer = || layer_from_tar(pack(&[("in.txt", b"input"), ("d/f.txt", b"f")]));
+        let rel = |s: &str| PathBuf::from(s);
+
+        let first = fs.register_slot(rel("p/ws"), vec![layer()]);
+        let _other = fs.register_slot(rel("p/wsx"), vec![layer()]);
+        fs.mark_deleted(rel("p/ws/in.txt"));
+        fs.mark_deleted(rel("p/ws/d"));
+        fs.set_mode_override(rel("p/ws/d/f.txt"), 0o444);
+        fs.mark_deleted(rel("p/wsx/in.txt"));
+        fs.set_mode_override(rel("p/wsx/d/f.txt"), 0o444);
+        assert!(fs.stat_path(Path::new("p/ws/in.txt")).is_none());
+        assert!(fs.stat_path(Path::new("p/ws/d")).is_none());
+        drop(first);
+
+        let _second = fs.register_slot(rel("p/ws"), vec![layer()]);
+        assert!(
+            fs.stat_path(Path::new("p/ws/in.txt")).is_some(),
+            "a file the earlier attempt unlinked is visible again"
+        );
+        assert!(
+            fs.stat_path(Path::new("p/ws/d")).is_some(),
+            "a dir the earlier attempt removed is visible again"
+        );
+        assert_eq!(fs.get_mode_override(Path::new("p/ws/d/f.txt")), None);
+        assert!(
+            fs.stat_path(Path::new("p/wsx/in.txt")).is_none(),
+            "another sandbox's whiteout stays"
+        );
+        assert_eq!(
+            fs.get_mode_override(Path::new("p/wsx/d/f.txt")),
+            Some(0o444)
+        );
     }
 
     /// `find_slot` picks the deepest slot whose prefix is a whole-component

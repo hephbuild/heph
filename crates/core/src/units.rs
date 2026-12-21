@@ -244,7 +244,8 @@ mod tests {
     }
 }
 
-/// Parse a human duration (`55m`, `6h`, `90s`, `1h30m`) into a [`Duration`].
+/// Parse a human duration (`55m`, `6h`, `90s`, `1h30m`, `500ms`) into a
+/// [`Duration`].
 ///
 /// Same shape as [`parse_size`] and for the same reason: a credential's `ttl` and
 /// a config timeout must not come to mean two things depending on which surface
@@ -252,8 +253,10 @@ mod tests {
 ///
 /// A bare number is **seconds**, matching every vendor API that reports a lease
 /// in them (`lease_duration`, `expires_in`). Fractions are deliberately not
-/// accepted: a credential lifetime measured to the millisecond is a false
-/// precision, and rejecting `1.5h` is cheaper than deciding what it rounds to.
+/// accepted: rejecting `1.5h` is cheaper than deciding what it rounds to. A
+/// sub-second value is written in `ms` (`500ms`, `1s500ms`), the finest unit; a
+/// caller to whom that is false precision (a credential's `ttl`) refuses the
+/// remainder itself.
 ///
 /// [`Duration`]: std::time::Duration
 pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
@@ -261,7 +264,10 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
     if t.is_empty() {
         anyhow::bail!("empty duration; try 30s, 55m, 6h, 1h30m");
     }
+    // Seconds and milliseconds apart, so a value with no `ms` adds up exactly
+    // as it did before the unit existed (its seconds saturate the same way).
     let mut total = 0u64;
+    let mut millis = 0u64;
     let mut rest = t;
     let mut any = false;
     while !rest.is_empty() {
@@ -280,12 +286,22 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
             .unwrap_or(tail.len());
         let (unit, next) = tail.split_at(unit_len);
         let mult = match unit.trim().to_ascii_lowercase().as_str() {
+            "ms" => {
+                millis = millis
+                    .checked_add(n)
+                    .ok_or_else(|| anyhow::anyhow!("duration {s:?} overflows"))?;
+                any = true;
+                rest = next;
+                continue;
+            }
             // Bare number => seconds. See the doc comment.
             "" | "s" | "sec" | "secs" => 1,
             "m" | "min" | "mins" => 60,
             "h" | "hr" | "hrs" => 3600,
             "d" => 86400,
-            other => anyhow::bail!("unknown duration unit {other:?} in {s:?}; try 30s, 55m, 6h"),
+            other => {
+                anyhow::bail!("unknown duration unit {other:?} in {s:?}; try 500ms, 30s, 55m, 6h")
+            }
         };
         total = total
             .checked_add(n.saturating_mul(mult))
@@ -296,17 +312,18 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
     if !any {
         anyhow::bail!("{s:?} is not a duration; try 30s, 55m, 6h, 1h30m");
     }
-    Ok(std::time::Duration::from_secs(total))
+    std::time::Duration::from_secs(total)
+        .checked_add(std::time::Duration::from_millis(millis))
+        .ok_or_else(|| anyhow::anyhow!("duration {s:?} overflows"))
 }
 
 /// Format a duration exactly, for a value someone *declared* (a timeout, a
 /// ttl) rather than one that elapsed: every non-zero unit, unpadded —
 /// `0s`, `90s` → `1m30s`, `10m`, `1h5s`, `1d2h3m4s`.
 ///
-/// A whole number of seconds parses back with [`parse_duration`] to the same
-/// value. A sub-second remainder is kept as `ms` (`1s500ms`, `500ms`), which
-/// [`parse_duration`] does not read: only a value that came from somewhere
-/// finer than the BUILD-file grammar has one.
+/// A whole number of milliseconds parses back with [`parse_duration`] to the
+/// same value: a sub-second remainder is kept as `ms` (`1s500ms`, `500ms`). A
+/// sub-millisecond remainder is dropped.
 ///
 /// For an elapsed time shown to a person, where precision is noise, use
 /// [`human_duration`].
@@ -451,6 +468,59 @@ mod duration_tests {
     #[test]
     fn a_fraction_is_rejected_rather_than_rounded() {
         assert!(parse_duration("1.5h").is_err());
+    }
+
+    /// `ms`, the finest unit: alone, in a compound, in any case, and never
+    /// mistaken for `m` (minutes) followed by something.
+    #[test]
+    fn milliseconds() {
+        let ok: &[(&str, Duration)] = &[
+            ("500ms", Duration::from_millis(500)),
+            ("0ms", Duration::ZERO),
+            ("1s500ms", Duration::from_millis(1_500)),
+            ("1m500ms", Duration::from_millis(60_500)),
+            ("5m", Duration::from_secs(300)),
+            ("1500ms", Duration::from_millis(1_500)),
+            ("500MS", Duration::from_millis(500)),
+            ("500 ms", Duration::from_millis(500)),
+            ("250ms250ms", Duration::from_millis(500)),
+            ("1ms30", Duration::from_millis(30_001)),
+        ];
+        for (s, want) in ok {
+            assert_eq!(
+                parse_duration(s).unwrap_or_else(|e| panic!("{s:?}: {e:#}")),
+                *want,
+                "{s:?}"
+            );
+        }
+        for bad in ["ms", "1.5ms", "500msec", "500mss", "-500ms", "1us"] {
+            assert!(parse_duration(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(parse_duration("18446744073709551615ms18446744073709551615ms").is_err());
+    }
+
+    /// A value with a sub-second part reads back exactly from its own
+    /// format: `format_duration`'s `ms` is now a unit `parse_duration` reads.
+    #[test]
+    fn format_duration_parses_back_with_millis() {
+        for ms in [1, 500, 999, 1_500, 60_001, 3_600_250] {
+            let d = Duration::from_millis(ms);
+            assert_eq!(
+                parse_duration(&format_duration(d)).expect("parse"),
+                d,
+                "{ms}"
+            );
+        }
+    }
+
+    /// The seconds side is unchanged by `ms`: a value too large for `u64`
+    /// seconds saturates exactly as it did before.
+    #[test]
+    fn seconds_saturate_as_before() {
+        assert_eq!(
+            parse_duration("99999999999999999d").expect("parse"),
+            Duration::from_secs(u64::MAX)
+        );
     }
 
     #[test]
