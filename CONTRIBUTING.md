@@ -13,6 +13,42 @@ Contributions are welcome, from individuals and from companies.
 All contributions are made in public, through pull requests on GitHub. Patches
 sent privately are not accepted.
 
+## Using AI
+
+AI-assisted contributions are welcome. AI slop isn't. heph is itself built with a
+lot of AI help, so the question is never which tool you used, but whether you
+stand behind the result.
+
+Slop is output that nobody checked before asking someone else to: code its author
+can't explain, a fix for a bug nobody reproduced, or a wall of text around one
+sentence of substance. It takes a minute to generate and an hour to review. A
+contribution should be worth more to heph than the time it takes to review.
+
+If you use AI:
+
+- **Own it.** Read, understand and test every line before you open the pull
+  request. You are its author, and you should be able to explain any part of it
+  without asking the AI.
+- **Say so.** Name the tool in the pull request, and what you used it for.
+  Autocomplete, spelling fixes and translation don't need a mention.
+- **Verify what it finds.** Reproduce a bug or security issue yourself before
+  reporting it, and include the steps.
+- **Speak for yourself.** Write descriptions and replies in your own words, and
+  keep them short. Don't paste a reviewer's question into a chatbot and its answer
+  back. Translating your own words is fine.
+- **Stay in the loop.** Don't let an agent open issues, pull requests or comments
+  without you reviewing each one first.
+
+Pull requests and issues that ignore this may be closed without a detailed review,
+and repeat offenders may be blocked. If you're learning, you're welcome here: start
+small and ask questions.
+
+These rules draw on the policies of [LLVM](https://llvm.org/docs/AIToolPolicy.html),
+[Ghostty](https://github.com/ghostty-org/ghostty/blob/main/AI_POLICY.md),
+[the Linux kernel](https://docs.kernel.org/process/generated-content.html),
+[curl](https://curl.se/dev/contribute.html) and
+[Astral](https://github.com/astral-sh/.github/blob/main/AI_POLICY.md).
+
 ## Development environment
 
 [Install devenv](https://devenv.sh/getting-started/), then:
