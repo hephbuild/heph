@@ -311,8 +311,9 @@ already there, or when the role can be named in the BUILD file. Otherwise
 [`sso_account`](#hephawssso_account) does without one.
 
 **`heph.aws.sso_profile(profile, tools, bin = "aws", ttl = None, login = None,
-env = None)`**: an AWS SSO (IAM Identity Center) profile. With
-`profile = "main"`, `tools = "//tools:aws"`:
+env = None, pass_env = ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"])`**:
+an AWS SSO (IAM Identity Center) profile. With `profile = "main"`,
+`tools = "//tools:aws"`:
 
 ```python
 heph.auth.exec(
@@ -323,6 +324,7 @@ heph.auth.exec(
     kind    = "aws",
     login   = [["aws", "sso", "login", "--profile", "main"]],
     tools   = ["//tools:aws"],
+    pass_env = ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"],
     present = heph.aws.process(profile = "main"),  # unless `present` is given
 )
 ```
@@ -332,9 +334,9 @@ The `aws` the command runs must be a file one of them provides, and so must
 each login argv[0], so a login script goes there too: the script as a tool
 target, or its interpreter.
 
-Two optional arguments go straight to that exec, for a sign-in that does
-more than `aws sso login --profile <profile>`. Each is written only when it
-is set, so a call without them expands, and keys, as above.
+Three optional arguments go straight to that exec, for a sign-in that does
+more than `aws sso login --profile <profile>`. `login` and `env` are written
+only when they are set, so a call without them expands, and keys, as above.
 
 - **`login`** replaces the default login. It takes what `heph.auth.exec`'s
   `login` takes: one argv, or a list of argvs that `heph auth login` runs in
@@ -342,6 +344,14 @@ is set, so a call without them expands, and keys, as above.
 - **`env`** sets variables for the command and its `login`, as
   `heph.auth.exec`'s `env` does. `${workspace}` in a value is the workspace
   root. `PATH` is refused.
+- **`pass_env`** hands host variables to the command by name, as
+  `heph.auth.exec`'s `pass_env` does. The default is the two that choose
+  which files the CLI reads the profile from, `AWS_CONFIG_FILE` and
+  `AWS_SHARED_CREDENTIALS_FILE`. So the files your shell selects are the
+  ones heph reads, and their values key the stored session. `AWS_PROFILE` is
+  left out: the command passes `--profile`, which wins over it. No variable
+  holding a key or a token is passed. A list replaces the default, and
+  `pass_env = []` passes none. `env` wins a name both set.
 
 A workspace that commits its AWS config, with a script that writes the
 `sso-session` and the profile into it and picks the role on first login:
@@ -358,7 +368,8 @@ heph.aws.sso_profile(
 
 ### `heph.aws.ecr_login`
 
-**`heph.aws.ecr_login(tools, registry = None, bin = "aws", ttl = "11h")`**:
+**`heph.aws.ecr_login(tools, registry = None, bin = "aws", ttl = "11h",
+pass_env = [])`**:
 Amazon ECR's registry password. The token lives 12 hours and the CLI reports
 no expiry, so the ttl re-acquires an hour early. `registry`
 (`<account>.dkr.ecr.<region>.amazonaws.com`) supplies `--region`; any other
@@ -376,6 +387,15 @@ heph.auth.exec(
     tools  = ["//tools:aws"],
 )
 ```
+
+- **`pass_env`** hands host variables to the command by name, as
+  `heph.auth.exec`'s `pass_env` does. Unlike `sso_profile`'s, its default is
+  `[]`: the identity the command runs as is the credential in `credentials`,
+  whose `aws` presentation sets `AWS_CONFIG_FILE` and `AWS_PROFILE` for it. A
+  host value passed for either would shadow that presentation, so heph
+  refuses a `pass_env` naming a variable the credential presents, when the
+  host sets it to another value. A list names what to pass; `env` wins a
+  name both set.
 
 ### `heph.aws.process` and `heph.aws.web_identity`
 

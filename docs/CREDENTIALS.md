@@ -2555,26 +2555,16 @@ target(
     name    = "cache",
     driver  = "auth.credential",
     sources = [
-        heph.auth.exec(
-            ["gcloud", "config", "config-helper", "--format=json", "--min-expiry=15m"],
-            fields   = {"token": "credential.access_token"},
-            expires  = "credential.token_expiry",
-            kind     = "bearer",
-            ttl      = "45m",
-            login    = [["gcloud", "auth", "login"]],
-            # The variables that pick gcloud's configuration, as your shell sets them.
-            pass_env = ["CLOUDSDK_CONFIG", "CLOUDSDK_ACTIVE_CONFIG_NAME"],
-        ),
+        heph.gcp.access_token(tools = "//@heph/bin:gcloud", present = heph.gcp.token_env()),
     ],
-    present = heph.gcp.token_env(),
 )
 ```
 
-This is the source
-[`heph.gcp.access_token`](plugins/gcp.md#hephgcpaccess_token) declares,
-written out with `pass_env` and without `tools`, so it runs the `gcloud` on
-heph's `PATH`. `heph.gcp.access_token` takes no `pass_env`; use it once
-gcloud's state no longer depends on a variable. The source reads gcloud's
+[`heph.gcp.access_token`](plugins/gcp.md#hephgcpaccess_token) runs the
+`gcloud` on heph's `PATH` (`//@heph/bin:gcloud`, heph's host-binary target)
+and, by default, passes it the variables that pick gcloud's configuration
+and account (`CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`,
+`CLOUDSDK_CORE_ACCOUNT`) as your shell sets them. The source reads gcloud's
 user login (`gcloud auth login`) in the configuration those variables select,
 and `heph auth login //auth:cache` runs that login. Its token's expiry comes
 from gcloud (`config-helper`), so heph fetches a new one before it ends.
@@ -2749,8 +2739,10 @@ self-hosted machine with a managed identity runs `az login --identity` once.
 
 A source with no `tools` runs the CLI that heph's `PATH` finds, as the old
 backend used whatever was installed. `heph auth explain //auth:cache` says
-so: `exec(aws) from host PATH`. Add `tools` later to pin the CLI (see
-[`exec` with `tools`](#exec-with-tools)).
+so: `exec(aws) from host PATH`. A source whose tool is a host-binary target
+(`//@heph/bin:gcloud`, as the GCS example uses) runs that same CLI: nothing
+is pinned, and each machine runs the version it has. Point `tools` at a
+pinned target later to pin the CLI (see [`exec` with `tools`](#exec-with-tools)).
 
 Its environment is not heph's. It gets `PATH`, `HOME`, `TMPDIR`, `LANG`,
 `LC_ALL` and `TERM`, then the host variables its `pass_env` names, then the
@@ -2760,10 +2752,12 @@ source's own `env` (see [The security boundary](#the-security-boundary) and
 - A login kept under `HOME` is found: `~/.config/gcloud`, `~/.aws`,
   `~/.azure`.
 - A login or setting held in a variable is found only when `pass_env` names
-  it, as the examples above name `AWS_PROFILE`, `CLOUDSDK_CONFIG` and
-  `AZURE_CONFIG_DIR`. Add any other your machines rely on, such as
-  `CLOUDSDK_CORE_ACCOUNT`. A variable that is unset where heph runs is not
-  passed, and the CLI falls back to its default.
+  it, as the examples above name `AWS_PROFILE` and `AZURE_CONFIG_DIR`. Add
+  any other your machines rely on. `heph.gcp.access_token` passes
+  `CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME` and
+  `CLOUDSDK_CORE_ACCOUNT` by default; its own `pass_env` replaces that list.
+  A variable that is unset where heph runs is not passed, and the CLI falls
+  back to its default.
 - The values `pass_env` passes key the stored material: switching
   `AWS_PROFILE` from `dev` to `prod` fetches fresh material for `prod`
   rather than serving `dev`'s, and switching back reuses `dev`'s entry. No
@@ -2776,10 +2770,10 @@ source's own `env` (see [The security boundary](#the-security-boundary) and
   S3 example does, not passed to a command: material an `env` source reads
   is never stored.
 
-A source with no `tools`, `runner` or `credentials` is run again in place
-when its material lapses during a run, so a token's hour does not bound a
-long build, as all three examples are; see "Lapsed material is refreshed in
-place", above.
+A source with no `runner` is run again in place when its material lapses
+during a run (with `tools`, in the fetch sandbox heph kept for them), so a
+token's hour does not bound a long build, as all three examples are; see
+"Lapsed material is refreshed in place", above.
 
 A job with no login at all, such as a pull request from a fork, cannot
 acquire the credential. Its cache is off for that run and the build goes on

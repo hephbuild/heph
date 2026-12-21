@@ -133,7 +133,7 @@ stands for:
 
 | Function | Expands to | Yields | Applies |
 |---|---|---|---|
-| `heph.gh.cli_token(tools, bin = "gh", hostname = None)` | `heph.auth.exec([bin, "auth", "token"], tools = tools)` (one address or a list, in order), `login` `gh auth login`; `--hostname` on both when given | `bearer`, no expiry: never written to disk | wherever `bin` runs |
+| `heph.gh.cli_token(tools, bin = "gh", hostname = None, pass_env = ["GH_CONFIG_DIR", "GH_HOST"])` | `heph.auth.exec([bin, "auth", "token"], tools = tools, pass_env = pass_env)` (one address or a list, in order), `login` `gh auth login`; `--hostname` on both when given | `bearer`, no expiry: never written to disk | wherever `bin` runs |
 | `heph.gh.job_token()` | `heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")` | `bearer` | `when = "env:GITHUB_ACTIONS"` |
 | `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"}, expires = {"jwt_exp": "value"})` | `id_token`, read from the job's environment: never written to disk. It expires at the JWT's `exp` | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
 | `heph.gh.present(hosts = "github.com")` | a presentation: `GH_TOKEN` and the `git` helper | — | — |
@@ -141,6 +141,17 @@ stands for:
 
 `heph.gh.present` replaced `heph.auth.github` and returns the presentation it
 returned, so a key made with the old spelling is the key the new one makes.
+
+`heph.gh.cli_token`'s `pass_env` hands host variables to `gh` by name, as
+`heph.auth.exec`'s `pass_env` does. The default is the two that choose which
+login `gh auth token` prints: `GH_CONFIG_DIR`, the directory gh keeps its
+logins in, and `GH_HOST`, the server when `hostname` is not given (with
+`hostname`, the flag wins). So the login your shell selects is the one heph
+reads. `GH_TOKEN` and `GH_ENTERPRISE_TOKEN` hold a token and are never
+passed by default: read a token from a variable with `heph.auth.env`. A list
+replaces the default, and `pass_env = []` passes none. The function takes no
+`env`; a `heph.auth.exec` written out with both lets `env` win a name both
+set.
 
 `heph.gh.actions_id_token` is the `http` source's
 [`expires = {"jwt_exp": …}`](../CREDENTIALS.md#http-and-socket-one-request-whose-response-is-the-credential):
