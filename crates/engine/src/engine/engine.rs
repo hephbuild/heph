@@ -208,7 +208,7 @@ pub type PluginFactory =
     Box<dyn FnOnce(&PluginInit, &Options) -> anyhow::Result<PluginParts> + Send + Sync>;
 
 /// One registered plugin and the full name of each component it contributed —
-/// what `heph tool plugins` lists.
+/// what `heph tool plugin list` lists.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PluginInfo {
     pub name: String,
@@ -227,7 +227,6 @@ pub struct PluginInfo {
     /// The full name of each credential source it contributed.
     pub sources: Vec<String>,
     /// The hosts it registered, as manifests name them: `<plugin>.<local>`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
 }
 
@@ -1950,7 +1949,7 @@ impl Engine {
     }
 
     /// Every registered plugin with the full names of its components, sorted
-    /// by plugin name. Surfaced via `heph tool plugins`.
+    /// by plugin name. Surfaced via `heph tool plugin list`.
     pub fn plugins(&self) -> Vec<&PluginInfo> {
         let mut plugins: Vec<&PluginInfo> = self.plugins.values().collect();
         plugins.sort_by(|a, b| a.name.cmp(&b.name));
