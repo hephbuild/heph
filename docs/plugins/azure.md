@@ -257,48 +257,51 @@ that says the cache has no `credential:` and points at the plugin's scheme.
 Configure the plugin, or write the cache as `az://`.
 <!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_https_refusal_hints_at_a_plugin_scheme -->
 
-### Who signs: the environment
+### Who signs: nobody, without a credential
 
-With no `credential:` on the cache, the backend reads object_store's Azure
-settings from heph's environment, the most specific namespace that sets
-anything taking the store alone: `HEPH_CACHE_SHARED_*` (this cache only),
-then `HEPH_AZURE_*` (every Azure cache), then the ambient `AZURE_*`. The
-suffix is one of object_store's names for the setting, the short ones
-without `AZURE_STORAGE_`: `HEPH_AZURE_ACCOUNT_NAME`, `HEPH_AZURE_ACCOUNT_KEY`,
-`HEPH_AZURE_SAS_KEY`, `HEPH_AZURE_CLIENT_ID`, `HEPH_AZURE_USE_AZURE_CLI`
-(`HEPH_AZURE_AZURE_STORAGE_ACCOUNT_NAME` works too; `HEPH_AZURE_STORAGE_ACCOUNT_NAME`
-does not). A name under `HEPH_AZURE_` that is no setting is refused, not
-ignored. One variable in a namespace replaces everything below it, so a
-scoped account key never mixes with an ambient client secret.
+A cache's `credential:` is the only thing that signs its requests. The
+backend reads no identity of its own: not the `az` CLI's login, not an
+account key, SAS, client secret or bearer token (`AZURE_STORAGE_ACCOUNT_KEY`,
+`AZURE_STORAGE_SAS_KEY`, `AZURE_CLIENT_SECRET`, `AZURE_STORAGE_TOKEN`), not a
+federated token file (`AZURE_FEDERATED_TOKEN_FILE`), and not a managed
+identity. Such a variable in the environment is ignored.
 
-On a laptop, the simplest is the developer's own CLI login:
+A cache with no `credential:` sends its requests unsigned. A container with
+public read access still reads; give that cache `write: false`, since an
+unsigned upload is refused like any other request. A private container
+refuses the first lookup, and the cache is off for the rest of the run:
 
-```sh
-az login
-export HEPH_AZURE_USE_AZURE_CLI=true     # in the shell heph runs from
-heph run //...
 ```
-
-The backend then asks `az account get-access-token` for each token, and a
-refused login disables the cache with the remedy `az login`. On GitHub
-Actions, `azure/login@v2` (OIDC) logs the runner's `az` in, and the same
-variable makes the cache use it:
-
-```yaml
-permissions:
-  id-token: write
-  contents: read
-steps:
-  - uses: actions/checkout@v4
-  - uses: azure/login@v2
-    with:
-      client-id: ${{ vars.AZURE_CLIENT_ID }}
-      tenant-id: ${{ vars.AZURE_TENANT_ID }}
-      allow-no-subscriptions: true
-  - run: heph run //...
-    env:
-      HEPH_AZURE_USE_AZURE_CLI: "true"
+remote cache "shared": authentication failed (…); builds continue without it for the rest of this run. The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig
 ```
+<!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_plugin_refusal_names_credential_and_the_kinds -->
+
+Give the cache a credential, as in the next section.
+
+### Where the store is: the environment
+
+The backend reads where the account and container are and how to reach them
+from heph's environment, the most specific namespace that sets anything
+taking the store alone: `HEPH_CACHE_SHARED_*` (this cache only), then
+`HEPH_AZURE_*` (every Azure cache), then the ambient `AZURE_*`. The suffix
+is one of object_store's names for the setting, the short ones without
+`AZURE_STORAGE_`. The settings it reads are `ACCOUNT_NAME`, `ENDPOINT`,
+`USE_EMULATOR`, `USE_FABRIC_ENDPOINT`, `CONTAINER_NAME`, `SKIP_SIGNATURE`,
+`DISABLE_TAGGING`, `ENCRYPTION_KEY`, and object_store's HTTP client options
+(`PROXY_URL`, `TIMEOUT` and the like): `HEPH_AZURE_ACCOUNT_NAME` is
+`AZURE_STORAGE_ACCOUNT_NAME` (`HEPH_AZURE_AZURE_STORAGE_ACCOUNT_NAME` works
+too; `HEPH_AZURE_STORAGE_ACCOUNT_NAME` does not). A name under `HEPH_AZURE_`
+that is no setting is refused, not ignored.
+
+A setting that would choose who signs is refused in heph's namespaces on a
+cache with no `credential:`: `HEPH_AZURE_ACCOUNT_KEY`, `HEPH_AZURE_SAS_KEY`,
+`HEPH_AZURE_CLIENT_ID`, `HEPH_AZURE_CLIENT_SECRET`, `HEPH_AZURE_TOKEN`,
+`HEPH_AZURE_USE_AZURE_CLI`, or the same under `HEPH_CACHE_<NAME>_`. It was
+set for heph on purpose, and heph does not read it. The cache is off from
+its first use, with a warning naming the variable (`` `HEPH_AZURE_USE_AZURE_CLI`
+would choose who signs this cache's requests, and heph does not read it:
+only the credential the cache names (`credential:`) signs them. Unset it ``).
+On a cache with a `credential:`, such a setting is ignored.
 
 ### Who signs: a credential
 
@@ -394,14 +397,19 @@ operation and the next target that misses locally fetches it again (see
   and an unknown argument named in the error: `workload` takes `client_id`
   and `tenant_id` only.
   <!-- tested: crates/plugin-azure/src/functions/tests.rs::bad_arguments_are_refused_naming_the_function -->
-- A cache turned off for the run with the remedy `az login`: the backend
-  signs with the CLI's login (`HEPH_AZURE_USE_AZURE_CLI`), and the CLI
-  refused. Run `az login`.
-  <!-- tested: crates/plugin-azure/src/tests.rs::open_carries_the_azure_cli_remedy -->
-- The cache reaches Azure unsigned, or with an identity you did not expect:
-  one `HEPH_AZURE_*` variable replaces the whole ambient `AZURE_*`
-  environment, and `HEPH_CACHE_<NAME>_*` replaces both. Set everything the
-  store needs in the one namespace.
+- `` remote cache "shared": authentication failed (…); … The cache has no `credential:`, so its requests are unsigned: … ``:
+  the container is private and the cache names no credential, so its
+  requests went out unsigned. An `az login`, an account key, a SAS and a
+  managed identity do not sign a cache. Give it a credential, as in
+  [Who signs: a credential](#who-signs-a-credential).
+  <!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_plugin_refusal_names_credential_and_the_kinds -->
+- `` `HEPH_AZURE_USE_AZURE_CLI` would choose who signs this cache's requests, and heph does not read it: only the credential the cache names (`credential:`) signs them. Unset it ``
+  (or another signing setting under `HEPH_AZURE_` or `HEPH_CACHE_<NAME>_`):
+  unset the variable, and give the cache a credential.
+- The cache reaches another account or endpoint than you expected: one
+  `HEPH_AZURE_*` variable replaces the whole ambient `AZURE_*` environment,
+  and `HEPH_CACHE_<NAME>_*` replaces both. Set everything the store needs in
+  the one namespace.
 - `No matching federated identity record found for presented assertion …`
   (an `AADSTS` error from Entra ID, not heph): the federated credential's
   `issuer`, `subject` or `audiences` do not match the token. The subject is

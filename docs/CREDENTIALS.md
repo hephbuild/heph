@@ -1538,7 +1538,7 @@ re-runs `max_age_local` targets early, once.
 ## Remote caches
 
 A remote cache can name a credential. Its material then signs every request
-the cache's client makes, in place of the environment:
+the cache's client makes:
 
 ```yaml
 # .hephconfig
@@ -1551,6 +1551,24 @@ caches:
 `credential` is the absolute address of an `auth.credential` target; a
 malformed address fails config load, like a bad `uri`. A profile can set or
 change it like any other cache field.
+
+**A cloud cache is signed by its credential or not at all.** A cache on a
+plugin's scheme (`gs://`, `s3://`, the Azure schemes) with no `credential:`
+sends its requests unsigned. heph reads no ambient identity for it: no
+Application Default Credentials or metadata server, no `~/.aws` profile, web
+identity or instance role, no `az login` or managed identity, and no
+`GOOGLE_*`, `AWS_*` or `AZURE_*` variable that would sign. A public bucket
+still reads. A private one refuses the first request, and the cache is off
+for the rest of the run with a warning that ends:
+
+```
+The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig
+```
+<!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_plugin_refusal_names_credential_and_the_kinds -->
+
+The kinds it names are the ones the cache's backend accepts (see "Which
+material fits which cache", below).
+Each plugin's page has a laptop and a CI credential for its caches.
 
 ### Who serves a cache's scheme
 
@@ -1638,15 +1656,17 @@ remote cache `shared` (s3://) skipped: no configured plugin provides s3://
 each cache to its plugin. The backend reads the cache's URI, `endpoint`,
 `region` and environment when the first remote lookup or write reaches the
 cache, so a configuration the plugin rejects (a malformed bucket, a bad
-region, an `external_account` file on a `gs://` cache) disables that cache
+region, a signing setting in heph's namespaces on a cache with no
+`credential:`) disables that cache
 with a warning at that point, and the build goes on without it, as a failed
 credential does (below). The command does not fail, and a command that never
 touches the cache never sees the problem.
 
 **The environment a backend reads.** heph hands each backend its own
-environment, and the plugin reads from it the store's settings and its
-ambient identity; heph's core reads none of them. A cache whose ambient
-environment belongs to something else (the build's own cloud identity) can
+environment, and the plugin reads from it where the store is and how to
+reach it (a bucket, an endpoint, a region, HTTP client options), never who
+signs; heph's core reads none of it. A cache whose ambient environment
+belongs to something else (the build's own cloud project or account) can
 take its settings from heph's namespaces instead, read by the plugin too: the
 one its backend declares for every cache of its scheme (`HEPH_<KIND>_*`, e.g.
 `HEPH_S3_*`), and `HEPH_CACHE_<NAME>_*` (whose prefix the host hands the
@@ -1655,11 +1675,17 @@ configures the store alone. Without the plugin configured, none of them is
 read. The core caches read `HEPH_HTTP_*` and `HEPH_CACHE_<NAME>_*` themselves.
 Each plugin's page names its variables.
 
-A `gs://` cache does not exchange an `external_account` credential file
-(workload identity federation): the `gcp` backend refuses one at its first
-use, pointing here. Name a `credential:` on the cache instead, whose source
-yields a Cloud Storage access token as bearer material (`token`): see
-[the `gcp` plugin's remote cache](plugins/gcp.md#who-signs-a-credential).
+A setting that would choose who signs is never read from any of them. In
+the ambient environment (`GOOGLE_APPLICATION_CREDENTIALS`,
+`AWS_ACCESS_KEY_ID`, `AZURE_STORAGE_ACCOUNT_KEY`) it is ignored. In heph's
+namespaces (`HEPH_GCS_BEARER_TOKEN`, `HEPH_S3_ACCESS_KEY_ID`,
+`HEPH_CACHE_<NAME>_SERVICE_ACCOUNT`) it was set for heph on purpose, so on a
+cache with no `credential:` it is refused: the cache is off from its first
+use, with a warning naming the variable (`` `HEPH_GCS_BEARER_TOKEN` would
+choose who signs this cache's requests, and heph does not read it: only the
+credential the cache names (`credential:`) signs them. Unset it ``). On a
+cache with a `credential:` it is ignored.
+<!-- tested: crates/cache-objstore/src/env.rs::an_ambient_signing_setting_is_dropped, crates/cache-objstore/src/env.rs::a_heph_signing_setting_is_refused_without_a_credential -->
 
 **The fetch is lazy.** Nothing is acquired at startup. The credential is
 fetched at the first remote lookup of a target that missed locally, before
@@ -1748,9 +1774,10 @@ first. What the shipped backends declare:
 A plugin backend that declares no kind takes no credential either, and a
 credential on its cache is refused the same way.
 
-With `credential:` set, the client reads no credential from the environment:
-neither the ambient one its plugin would read nor heph's `HEPH_<KIND>_*` and
-`HEPH_CACHE_<NAME>_*` namespaces. `endpoint` and `region` still apply.
+With `credential:` set, the credential is the client's only identity: a
+signing setting in the environment, in heph's `HEPH_<KIND>_*` and
+`HEPH_CACHE_<NAME>_*` namespaces included, is ignored. `endpoint` and
+`region` still apply.
 
 **A credentialed cache is never latency-probed.** A probe would have to fetch
 the credential, or would fail without it. The caches without a credential are
