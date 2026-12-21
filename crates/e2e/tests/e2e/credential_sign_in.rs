@@ -1794,8 +1794,9 @@ async fn login_drives_component_source_through_the_seam() -> anyhow::Result<()> 
 
 /// `Engine::stored_key`, what `heph auth status` and `explain` read the
 /// store with, is the key acquisition files under: for a source that signs
-/// in itself, the generation folded in. A source naming `credentials`, and a
-/// target source, have none to give without acquiring.
+/// in itself, the generation folded in; for a source naming one, its key,
+/// generation included, folded in. A target source has none to give without
+/// acquiring.
 #[tokio::test]
 async fn stored_key_is_the_key_acquisition_files_under() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1833,7 +1834,15 @@ target(name = "alias", driver = "auth.credential", sources = ["//auth:a"],
     assert_ne!(again.key, got.key, "the generation moved the key");
     assert_eq!(first_source(addr("a")).await?, Some(again.key));
 
-    assert_eq!(first_source(parse_addr("//derived:d")?).await?, None);
+    // A source naming a credential that signs in itself: keyed under that
+    // one's key, the generation folded in, computed without acquiring it.
+    let derived = parse_addr("//derived:d")?;
+    let rs = ws.engine.new_state();
+    let d = ws
+        .engine
+        .acquire_credential(&rs, &derived, &Chain::root())
+        .await?;
+    assert_eq!(first_source(derived).await?, Some(d.key));
     assert_eq!(
         first_source(parse_addr("//derived:alias")?).await?,
         None,
