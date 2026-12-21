@@ -239,6 +239,41 @@ pub fn encode_stdlib(import_path: &str, vref: &VariantRef) -> Addr {
     )
 }
 
+/// Whether `addr` is a std package's lib, as [`encode_stdlib`] encodes it.
+pub fn is_stdlib(addr: &Addr) -> bool {
+    addr.package.as_str().starts_with(STD_PREFIX)
+}
+
+/// A lib's output group holding its link archive: object code, plus the
+/// export data when the compile is not split. Every lib has it, std included.
+pub const LIB_ARCHIVE_GROUP: &str = "a";
+
+/// A compiled lib's output group holding its export data alone (`<pkg>.x`,
+/// `go tool compile -o`, with the object code in [`LIB_ARCHIVE_GROUP`] through
+/// `-linkobj`). Std's archives come from `go install std` and have none.
+pub const LIB_EXPORT_GROUP: &str = "export";
+
+/// What a consumer reads from a lib it depends on (go-early-export I4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibUse {
+    /// A compile or a lint: type information only. A non-std lib's export
+    /// data, and std's archive, since std has no export-only group.
+    Types,
+    /// A link: object code, so every lib's archive.
+    Link,
+}
+
+/// The dep ref a consumer that reads `lib` for `use_` names it by. Always
+/// qualified with the group it reads, never the bare address: a compile that
+/// read a whole lib would be keyed on its object code too, and wait for it.
+pub fn lib_dep_ref(lib: &Addr, use_: LibUse) -> String {
+    let group = match use_ {
+        LibUse::Types if !is_stdlib(lib) => LIB_EXPORT_GROUP,
+        LibUse::Types | LibUse::Link => LIB_ARCHIVE_GROUP,
+    };
+    format!("{}|{group}", lib.format())
+}
+
 /// Encode a third-party package as a heph Addr for build_lib.
 /// `base_pkg` is the module-root path relative to the workspace root
 /// (e.g. "" for a root go.mod, "go" for go/go.mod).
@@ -658,6 +693,50 @@ mod tests {
             import_path_to_dep_group("github.com/foo-bar/baz"),
             "lib_github_com_foo_bar_baz"
         );
+    }
+
+    /// I4: a compile or lint reads a non-std lib's export data and a std
+    /// lib's archive; a link reads every archive. Every ref names its group.
+    #[test]
+    fn lib_dep_ref_selects_by_consumer() {
+        let vref = VariantRef::new("host", "");
+        let std = encode_stdlib("crypto/sha256", &vref);
+        let first = encode_firstparty(Path::new("/ws/lib"), Path::new("/ws"), &vref);
+        let third = encode_thirdparty("golang.org/x/sys", "v0.5.0", "unix", "go", &vref);
+        // Near misses of the std prefix are not std.
+        let near = [
+            Addr::new(
+                PkgBuf::from("@heph/go/stdlib/fmt"),
+                "build_lib".to_string(),
+                vref.to_args(),
+            ),
+            Addr::new(
+                PkgBuf::from("go/@heph/go/std/fmt"),
+                "build_lib".to_string(),
+                vref.to_args(),
+            ),
+        ];
+
+        assert!(is_stdlib(&std));
+        assert_eq!(
+            lib_dep_ref(&std, LibUse::Types),
+            format!("{}|a", std.format())
+        );
+        assert_eq!(
+            lib_dep_ref(&std, LibUse::Link),
+            format!("{}|a", std.format())
+        );
+        for lib in [&first, &third].into_iter().chain(&near) {
+            assert!(!is_stdlib(lib), "{}", lib.format());
+            assert_eq!(
+                lib_dep_ref(lib, LibUse::Types),
+                format!("{}|export", lib.format())
+            );
+            assert_eq!(
+                lib_dep_ref(lib, LibUse::Link),
+                format!("{}|a", lib.format())
+            );
+        }
     }
 
     #[test]
