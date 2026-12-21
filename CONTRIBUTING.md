@@ -43,7 +43,10 @@ Pull requests and issues that ignore this may be closed without a detailed revie
 and repeat offenders may be blocked. If you're learning, you're welcome here: start
 small and ask questions.
 
-These rules draw on the policies of [LLVM](https://llvm.org/docs/AIToolPolicy.html),
+These rules are for outside contributors. heph's maintainers are exempt and use AI
+at their own discretion.
+
+They draw on the policies of [LLVM](https://llvm.org/docs/AIToolPolicy.html),
 [Ghostty](https://github.com/ghostty-org/ghostty/blob/main/AI_POLICY.md),
 [the Linux kernel](https://docs.kernel.org/process/generated-content.html),
 [curl](https://curl.se/dev/contribute.html) and
@@ -72,8 +75,7 @@ Run `devenv build`, then point RustRover at:
 
 ## Licensing of contributions
 
-heph is published under the [PolyForm Shield License 1.0.0](LICENSE.md), and
-commercial licenses are available separately. The CLA lets your work be part of
+heph is published under the [heph License 1.0.0](LICENSE.md), and commercial licenses are available separately. The CLA lets your work be part of
 both. You keep the copyright in what you contribute.
 
 A pull request can't be merged until its author has accepted the CLA. If you

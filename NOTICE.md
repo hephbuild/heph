@@ -4,8 +4,8 @@ Required Notice: Copyright 2022-2026 Raphaël Vigée (https://github.com/hephbui
 
 Licensor Line of Business: heph build system (https://github.com/hephbuild/heph)
 
-heph is licensed under the [PolyForm Shield License 1.0.0](LICENSE.md). The
-licensor is Raphaël Vigée.
+heph is licensed under the [heph License 1.0.0](LICENSE.md). The
+licensor is Raphaël Vigée, who owns the copyright and isn't bound by its limits.
 
 ## Third-party code
 
