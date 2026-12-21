@@ -16,7 +16,7 @@ use hplugin::diagnostic::{Boundary, StageContext, with_stage};
 use std::sync::Arc;
 
 /// How [`Engine::execute`] runs a target, beyond the target itself.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ExecuteFlags {
     /// An interactive `--shell` in the target's sandbox, not its command.
     pub shell: bool,
@@ -25,6 +25,23 @@ pub(crate) struct ExecuteFlags {
     /// This target's outputs are credential material. The one thing it
     /// changes is the failure path — see the `Err` arm in `execute`.
     pub outputs_are_material: bool,
+    /// A stop of the caller's own, heard by the run as its request's token
+    /// is ([`RunStop`](crate::engine::run_timeout::RunStop)): a credential
+    /// producer flight's token, which its owner leaving cancels. A caller
+    /// that is not a memo cell has no abandonment, and a run that holds its
+    /// thread (exec's output park on macOS) never sees its future dropped.
+    pub stop: Option<hcore::hasync::StdCancellationToken>,
+}
+
+impl std::fmt::Debug for ExecuteFlags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecuteFlags")
+            .field("shell", &self.shell)
+            .field("no_scratch", &self.no_scratch)
+            .field("outputs_are_material", &self.outputs_are_material)
+            .field("stop", &self.stop.is_some())
+            .finish()
+    }
 }
 
 /// What one run of [`Engine::execute`] produced, and the guards its caller
@@ -63,10 +80,12 @@ impl Engine {
         exec_wrapper: Option<InteractiveWrapper>,
         flags: ExecuteFlags,
     ) -> anyhow::Result<Executed> {
+        crate::engine::credential_flight::debug_assert_no_producer_flight("execute", addr);
         let ExecuteFlags {
             shell,
             no_scratch,
             outputs_are_material,
+            stop,
         } = flags;
         let driver = self
             .drivers_by_name
@@ -91,22 +110,13 @@ impl Engine {
             .inputs_result_exec(rs.clone(), &def.inputs)
             .await?;
 
-        // Scratch slots, between dep resolution and the worker permit — see
-        // `acquire_scratch` for why both sides of that sandwich are load-bearing.
-        // In short: after deps, or a dep needing the same slot could never get it;
-        // before the permit, so a target queued on a contended slot holds no
-        // worker, which also makes the wait provably bounded.
-        //
-        // The guards ride to the end of the run and drop with `_scratch_guards`.
-        hcore::hmemoizer::set_phase("execute:scratch_acquire");
+        // Which scratch slots the run declares. They are taken in
+        // `admit_with_credentials`, after the credentials and before the
+        // worker permit.
         let resolved_scratch = self
             .resolve_scratch(&rs, addr, &def.target.inputs)
             .await
             .stage(Boundary::ResolveScratch, addr)?;
-        let (scratch_mounts, _scratch_guards) = self
-            .acquire_scratch(&rs, addr, &resolved_scratch, no_scratch)
-            .await
-            .stage(Boundary::AcquireScratch, addr)?;
 
         // Deferred option values. The producers are already built — they are
         // `hashed` inputs, so `hashin` waited on them — and what is left here is
@@ -130,12 +140,24 @@ impl Engine {
 
         let Admitted {
             credentials,
+            scratch_mounts,
+            scratch_guards: _scratch_guards,
             execute_guard,
             reservation,
             sandbox_slot,
             queued_ms,
         } = self
-            .admit_with_credentials(&rs, addr, &driver, def, resolved_credentials)
+            .admit_with_credentials(
+                &rs,
+                addr,
+                &driver,
+                def,
+                resolved_credentials,
+                RunScratch {
+                    resolved: &resolved_scratch,
+                    no_scratch,
+                },
+            )
             .await?;
 
         // This target resolves again: its last failure no longer describes it.
@@ -296,6 +318,7 @@ impl Engine {
                             // A build binds no endpoint (EP5).
                             endpoints: hplugin::driver::EndpointBinding::default(),
                             log: live.as_ref().map(|(log, _)| Arc::clone(log)),
+                            stop: stop.clone(),
                         },
                     )
                     .await;
@@ -400,7 +423,10 @@ impl Engine {
                         // own failure around the run is judged here.
                         let cancelled = hplugin::error::is_cancelled(&err)
                             || (!stop_decided
-                                && crate::engine::run_timeout::stop_requested(rs.ctoken())
+                                && crate::engine::run_timeout::stop_requested(
+                                    rs.ctoken(),
+                                    stop.as_ref(),
+                                )
                                 && !crate::engine::run_timeout::is_timed_out(&err));
                         let kept = if cancelled {
                             None
@@ -785,6 +811,7 @@ impl Engine {
             allotment,
             endpoints,
             log,
+            stop: caller_stop,
         } = run;
         // N6/N9: only an entrypoint's run is ever sent anything but the
         // default options, whichever path assembled them.
@@ -847,7 +874,8 @@ impl Engine {
         // anywhere, and only this task can see the memo cell it would be
         // abandoned through. Taking it moves the rest of the execute off its
         // caller's stack, whatever was ready before (see `RunStop::new`).
-        let stop = crate::engine::run_timeout::RunStop::new(rs.ctoken()).await;
+        let stop =
+            crate::engine::run_timeout::RunStop::new(rs.ctoken(), caller_stop.as_ref()).await;
         let inner: InteractiveInner = Box::new(enclose!(
             (rs, self => engine, sandbox_dir)
             move |stdin, stdout, stderr, winsize| {
@@ -1050,8 +1078,8 @@ impl Engine {
     }
 
     /// Everything a run takes before its sandbox exists, in the one order
-    /// that cannot deadlock: credential material, the execute lock, then
-    /// admission — whose request, for a managed driver, carries the run's
+    /// that cannot deadlock: credential material, the scratch slots, the
+    /// execute lock, then admission — whose request, for a managed driver, carries the run's
     /// `sandbox` slot beside its cpu (see `resource_pool`'s module docs).
     ///
     /// **Material before both.** Acquiring can build — a producer source is
@@ -1059,8 +1087,9 @@ impl Engine {
     /// execute lock, and its own admission (cpu and a sandbox slot) — so a run
     /// holding any of its own while it acquires can wait on itself:
     ///
-    /// - the execute lock is a leaf (`ResultLock::lock_execute`): nothing is
-    ///   acquired under it, and a producer's gateway would be;
+    /// - the execute lock is a leaf (`ResultLock::lock_execute`): nothing of
+    ///   the target graph is acquired under it (an in-place refresh, below,
+    ///   takes none), and a producer's gateway would be;
     /// - the producer, or a dep of it, waits for the sandbox slot or the cpu
     ///   its consumer holds — at once with `--resource sandbox=1`, or at
     ///   `-j 1`;
@@ -1068,9 +1097,13 @@ impl Engine {
     ///   waits for a slot the consumer holds, and the consumer waits for
     ///   that gateway.
     ///
+    /// - a producer that declares one of the consumer's scratch slots waits
+    ///   for the consumer to give it back, at any `-j`.
+    ///
     /// Acquiring first, the consumer holds only what its caller does (its
-    /// result lock, its scratch slots), none of which a producer's build
-    /// takes.
+    /// result lock, its deps' riding reads), none of which a producer's
+    /// build takes. A round that finds material lapsed gives the scratch
+    /// slots back with everything else.
     ///
     /// **One admission for cpu and sandbox**, atomic: a run waiting
     /// for cleanup holds no cpu, and a run waiting for cpu holds no slot for
@@ -1078,10 +1111,18 @@ impl Engine {
     /// waits on nothing, so the wait ends.
     ///
     /// **Material that lapsed while the run waited** (expired, or inside its
-    /// skew margin) is acquired again with everything handed back first:
-    /// re-acquiring while holding it is the deadlock above. Bounded —
-    /// material whose lifetime is shorter than the wait fails the run naming
-    /// the credential instead of looping.
+    /// skew margin) is refreshed in place, keeping everything held (D-W17):
+    /// a refresh ([`Engine::refresh_lapsed`]) re-runs the source component's
+    /// command from the resolution that produced the material. It walks
+    /// nothing, builds nothing, takes no permit and no lock of the target
+    /// graph; its waits are on other refreshes and command flights, which
+    /// wait on nothing a run holds. So it is not the deadlock above.
+    /// A source that cannot re-run in place (a producer, a delegation, a
+    /// command under a runner) answers `RefreshCannot`, and only then is
+    /// everything handed back and the material acquired again. Any other
+    /// refresh error fails the run: its command already ran once and failed.
+    /// Bounded — material whose lifetime is shorter than the wait fails the
+    /// run naming the credential instead of looping.
     async fn admit_with_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1089,6 +1130,7 @@ impl Engine {
         driver: &crate::engine::engine::Driver,
         def: &LinkedTargetDef,
         resolved: Vec<crate::engine::ResolvedCredential>,
+        scratch: RunScratch<'_>,
     ) -> anyhow::Result<Admitted> {
         /// Acquisitions before a run whose material keeps lapsing fails.
         const MAX_CREDENTIAL_ROUNDS: usize = 3;
@@ -1104,6 +1146,19 @@ impl Engine {
                 .acquire_credentials(rs, addr, resolved)
                 .await
                 .stage(Boundary::Credentials, addr)?;
+
+            // Scratch slots, after the credentials and before the worker
+            // permit — see `acquire_scratch` for why the permit side is
+            // load-bearing. After the credentials, because a credential's
+            // producer may declare the same slot: acquiring it while holding
+            // the slot would wait on itself, at any `-j`.
+            //
+            // The guards ride to the end of the run in `Admitted`.
+            hcore::hmemoizer::set_phase("execute:scratch_acquire");
+            let (scratch_mounts, scratch_guards) = self
+                .acquire_scratch(rs, addr, scratch.resolved, scratch.no_scratch)
+                .await
+                .stage(Boundary::AcquireScratch, addr)?;
 
             // One run of this target at a time, in any process: its sandbox
             // is per addr. After deps and credentials (holding it across a
@@ -1137,32 +1192,67 @@ impl Engine {
             // grant, so it is never part of the allotment or `reserved`.
             let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
 
-            let Some(lapsed) = credentials.lapsed(std::time::SystemTime::now()) else {
-                return Ok(Admitted {
-                    credentials,
-                    execute_guard,
-                    reservation,
-                    sandbox_slot,
-                    queued_ms,
-                });
-            };
-            if round >= MAX_CREDENTIAL_ROUNDS {
-                anyhow::bail!(
-                    "credential {lapsed} expired while {addr} waited to start, {round} times in a \
-                     row: its material lives shorter than the wait for a sandbox and cpu. Give it \
-                     a longer lifetime (`ttl`, or what its source reports), or build fewer \
-                     targets at once"
+            let mut credentials = credentials;
+            loop {
+                let Some(lapsed) = credentials.lapsed(std::time::SystemTime::now()).cloned() else {
+                    return Ok(Admitted {
+                        credentials,
+                        scratch_mounts,
+                        scratch_guards,
+                        execute_guard,
+                        reservation,
+                        sandbox_slot,
+                        queued_ms,
+                    });
+                };
+                if round >= MAX_CREDENTIAL_ROUNDS {
+                    anyhow::bail!(
+                        "credential {lapsed} expired while {addr} waited to start, {round} times \
+                         in a row: its material lives shorter than the wait for a sandbox and \
+                         cpu. Give it a longer lifetime (`ttl`, or what its source reports), or \
+                         build fewer targets at once"
+                    );
+                }
+                tracing::debug!(
+                    addr = %addr,
+                    credential = %lapsed,
+                    round,
+                    "credential material lapsed while the run waited to start; refreshing it \
+                     in place"
                 );
+                // In place, keeping the slots, the execute lock and the
+                // admission (D-W17): a refresh walks nothing and builds
+                // nothing, so nothing it waits on waits for what is held
+                // here. Only a refresh that cannot run in place hands it all
+                // back; any other error is the source's, and the run fails
+                // rather than running a failing command a second time.
+                hcore::hmemoizer::set_phase("execute:credential_refresh");
+                match self.refresh_lapsed(rs, addr, &mut credentials).await {
+                    // A refresh is an acquisition, and counts as a round.
+                    Ok(()) => round += 1,
+                    Err(e)
+                        if hcore::hmemoizer::find::<crate::engine::credential::RefreshCannot>(
+                            &e,
+                        )
+                        .is_some() =>
+                    {
+                        tracing::debug!(
+                            addr = %addr,
+                            credential = %lapsed,
+                            error = %e,
+                            "credential cannot be refreshed in place; acquiring it again with \
+                             everything handed back"
+                        );
+                        break;
+                    }
+                    Err(e) => return Err(e).stage(Boundary::Credentials, addr),
+                }
             }
-            tracing::debug!(
-                addr = %addr,
-                credential = %lapsed,
-                round,
-                "credential material lapsed while the run waited to start; acquiring it again"
-            );
             drop(reservation);
             drop(sandbox_slot);
             drop(execute_guard);
+            drop(scratch_guards);
+            drop(scratch_mounts);
             resolved = credentials.into_resolved();
         }
     }
@@ -1359,10 +1449,22 @@ impl<'l> SandboxLease<'l> {
     }
 }
 
+/// The scratch slots a run declares, which [`Engine::admit_with_credentials`]
+/// takes after its credentials.
+#[derive(Clone, Copy)]
+struct RunScratch<'a> {
+    resolved: &'a [crate::engine::scratch::ResolvedScratch],
+    /// `--no-scratch`: see [`ExecuteFlags::no_scratch`].
+    no_scratch: bool,
+}
+
 /// What [`Engine::admit_with_credentials`] took for one run, in the order it
 /// took them.
 struct Admitted {
     credentials: crate::engine::credential::HeldCredentials,
+    /// The run's scratch mounts, and the slot guards that ride to its end.
+    scratch_mounts: Vec<crate::engine::driver::ScratchMount>,
+    scratch_guards: Vec<crate::engine::scratch::ScratchGuard>,
     execute_guard: crate::engine::result_lock::ExecuteGuard,
     /// Everything granted but the sandbox slot: released when the run ends.
     reservation: crate::engine::resource_pool::Reservation,
@@ -1399,6 +1501,8 @@ pub(crate) struct SandboxRun {
     /// driver is told `log_capture`. `None` for an invocation, a `--shell`
     /// and a credential source (see [`Engine::execute`]).
     pub log: Option<Arc<crate::engine::run_log::RunLog>>,
+    /// [`ExecuteFlags::stop`]: `None` but for a credential producer's run.
+    pub stop: Option<hcore::hasync::StdCancellationToken>,
 }
 
 /// What a managed run is admitted with on top of what it declares: one
@@ -1979,6 +2083,7 @@ mod tests {
                 allotment: None,
                 endpoints: hplugin::driver::EndpointBinding::default(),
                 log: None,
+                stop: None,
             };
             let _ran = engine
                 .run_in_sandbox(&rs, &addr, SandboxLease::Invocation { dir: &sandbox }, run)

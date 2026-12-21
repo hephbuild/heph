@@ -327,7 +327,8 @@ fn literal_value(expr: &AstExpr) -> Option<Value> {
 /// field, since Starlark has a single integer literal kind.
 fn value_matches(ty: &ParamType, v: &Value) -> bool {
     match (ty, v) {
-        (ParamType::Union(types), _) => types.iter().any(|t| value_matches(t, v)),
+        (ParamType::Union(types), _) => ParamType::judges(types, v).any(|t| value_matches(t, v)),
+        (ParamType::Named { fallback, .. }, _) => value_matches(fallback, v),
         (ParamType::Uint, Value::Int(i)) => *i >= 0,
         (ParamType::Float, Value::Int(_)) => true,
         (ParamType::List(inner), Value::List(items)) => {
@@ -412,6 +413,22 @@ mod tests {
                                 "buildmode",
                                 ParamType::one_of(["exe", "pie"]),
                             )])),
+                            doc: String::new(),
+                            required: false,
+                            deferred: false,
+                        },
+                        // A union of structs told apart by `kind`, beside a
+                        // member taking any dict, like a presentation's
+                        // `helper`.
+                        DriverField {
+                            name: "tagged".to_string(),
+                            ty: ParamType::union(vec![
+                                ParamType::strukt(vec![
+                                    ("kind", ParamType::literal("a")),
+                                    ("hosts", ParamType::list(ParamType::String)),
+                                ]),
+                                ParamType::map(ParamType::String),
+                            ]),
                             doc: String::new(),
                             required: false,
                             deferred: false,
@@ -559,6 +576,24 @@ mod tests {
             "{msgs:?}"
         );
         assert!(messages(&src(r#"{"v": {"buildmode": "pie"}}"#)).is_empty());
+    }
+
+    /// A dict naming a union member by its tag is judged by that member, as
+    /// evaluation judges it: the member taking any dict does not hide a key
+    /// the named member lacks. A dict naming no member goes to that one.
+    #[test]
+    fn a_dict_naming_a_tagged_member_is_judged_by_it() {
+        let src = |v: &str| {
+            format!("target(name = \"t\", driver = \"exec\", cmd = \"c\", tagged = {v})\n")
+        };
+        let msgs = messages(&src(r#"{"kind": "a", "bogus": "x"}"#));
+        assert!(
+            msgs.iter().any(|m| m.starts_with("`tagged` expects")
+                && m.ends_with("got map (`bogus`: unknown field)")),
+            "{msgs:?}"
+        );
+        assert!(messages(&src(r#"{"kind": "a", "hosts": ["h"]}"#)).is_empty());
+        assert!(messages(&src(r#"{"kind": "b", "bogus": "x"}"#)).is_empty());
     }
 
     #[test]

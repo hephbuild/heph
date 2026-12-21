@@ -52,6 +52,8 @@ shlex = "2"
 bollard = "0.21"
 
 [dev-dependencies]
+# The presenter fixtures (`hplugin::credential::kit::testing`).
+hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
 tempfile = "3"
 # Bounds the cancellation tests: a regression must fail them, not hang them.
 tokio = { version = "1.54.1", features = ["time"] }

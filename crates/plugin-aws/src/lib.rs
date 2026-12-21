@@ -1,0 +1,521 @@
+//! The aws plugin's credential presenter: the AWS credential-process contract,
+//! or a web identity, as one section of the consumer's one generated AWS config
+//! (D5: the per-consumer merge is this presenter's).
+//!
+//! A credential presents it with `helper = {"presenter": "aws", ...}` (or
+//! `heph.auth.aws_process(...)`); the rest of that dict is this presenter's
+//! config, which it checks itself. A workspace that does not configure the
+//! `aws` plugin is refused at parse, naming the component.
+
+use anyhow::Context as _;
+use hmodel::htpkg::PkgBuf;
+use hplugin::credential::kit::{
+    RenderCtx, accepts, check_template, decode_config, exact, helper_call, helper_fields,
+    json_line, no_deferred, path_string, render, require, rfc3339, shell_join, strings,
+    template_requires,
+};
+use hplugin::credential::source::MaterialKindDecl;
+use hplugin::credential::{
+    AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, EnvClaim, HelperField,
+    HelperFieldType, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// This plugin's name: its presenter is the component `aws`.
+pub const PLUGIN: &str = "aws";
+
+/// Every presenter this plugin provides.
+pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
+    vec![Arc::new(Aws)]
+}
+
+/// The section a credential presented with no `profile` claims.
+pub const AWS_DEFAULT_PROFILE: &str = "default";
+
+/// The presented file a web identity (`role`) reads its token from:
+/// `files = {"token": …}`, which `heph.auth.aws_web_identity` writes.
+pub const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "token";
+
+/// The file name of a consumer's generated AWS config, directly under its
+/// credential directory. A credential's own directory is its sanitized address,
+/// which always starts with `__` (`//` sanitized), so the two cannot collide.
+pub const AWS_CONFIG_NAME: &str = "aws-config";
+/// The empty shared-credentials file beside [`AWS_CONFIG_NAME`], by the same
+/// rule.
+pub const AWS_CREDENTIALS_NAME: &str = "aws-credentials";
+
+/// `AWS_PROFILE` on a target with several AWS credentials, none of them
+/// `[default]`.
+///
+/// A name no section can have (a profile name cannot hold `:`), so a tool
+/// that names no profile fails with "profile (heph:no-default) could not be
+/// found" instead of falling through the SDK's chain to an identity nothing
+/// declared.
+pub const AWS_NO_DEFAULT_PROFILE: &str = "heph:no-default";
+
+/// The AWS config keys this presenter's sections may carry.
+const AWS_KEYS: &[&str] = &[
+    "credential_process",
+    "role_arn",
+    "web_identity_token_file",
+    "role_session_name",
+];
+
+// The material spellings accepted, first present wins: `AccessKeyId` from
+// the AWS CLI, `access_key_id` from a `fields` map an author wrote.
+const AWS_ACCESS_KEY_ID: &[&str] = &["access_key_id", "AccessKeyId"];
+const AWS_SECRET_ACCESS_KEY: &[&str] = &["secret_access_key", "SecretAccessKey"];
+const AWS_SESSION_TOKEN: &[&str] = &["session_token", "SessionToken"];
+
+/// The helper fields this presenter reads (the auth plugin's `helper`
+/// presentation, minus its `presenter`). An unknown key is refused.
+#[derive(Debug, Default, serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(default, deny_unknown_fields)]
+struct AwsConfig {
+    profile: Option<String>,
+    default: bool,
+    role: Option<String>,
+    session_name: Option<String>,
+}
+
+/// [`AwsConfig`]'s fields, as the declaration types them for a BUILD file.
+fn aws_helper_fields() -> Vec<HelperField> {
+    use HelperFieldType as T;
+    helper_fields(&[
+        ("profile", T::String),
+        ("default", T::Bool),
+        ("role", T::String),
+        ("session_name", T::String),
+    ])
+}
+
+impl AwsConfig {
+    /// The AWS config sections it claims: its `profile` (or `default`), plus
+    /// `default` when `default` is set.
+    fn aws_profiles(&self) -> Vec<String> {
+        let named = self.profile.as_deref().unwrap_or(AWS_DEFAULT_PROFILE);
+        let mut out = vec![named.to_string()];
+        if self.profile.is_some() && self.default {
+            out.push(AWS_DEFAULT_PROFILE.to_string());
+        }
+        out
+    }
+}
+
+/// A profile name as it may appear in a `[profile <name>]` header. The parse
+/// check ([`validate_profile_name`]) applies the same rule; this is the check
+/// where the name becomes a header, since nothing else stops it closing one.
+fn check_profile_header(name: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        anyhow::bail!(
+            "AWS profile name {name:?} must be non-empty letters, digits, `-`, `_` or `.` — it \
+             becomes a `[profile {name}]` section header in the config heph generates"
+        );
+    }
+    Ok(())
+}
+
+/// A `profile` as declared: [`check_profile_header`]'s rule, and not
+/// `default`, because `[profile default]` and `[default]` are two spellings
+/// SDKs disagree about; the credential means `[default]`, which is what
+/// leaving `profile` out (or `default = True`) says.
+fn validate_profile_name(name: &str) -> anyhow::Result<()> {
+    check_profile_header(name)?;
+    if name == AWS_DEFAULT_PROFILE {
+        anyhow::bail!(
+            "AWS profile name `default`: leave `profile` out to present the credential as \
+             `[default]`, or pass `default = True` beside a named profile"
+        );
+    }
+    Ok(())
+}
+
+/// A web-identity session name, as STS accepts it: 2 to 64 ASCII letters,
+/// digits and `_+=,.@-`. Checked on the declaration, so a bad one is reported
+/// where it was written rather than by `AssumeRoleWithWebIdentity` inside a
+/// target.
+fn validate_session_name(name: &str) -> anyhow::Result<()> {
+    let ok = (2..=64).contains(&name.len())
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '=' | ',' | '.' | '@' | '-')
+        });
+    if !ok {
+        anyhow::bail!(
+            "the aws helper's `session_name` {name:?} must be 2 to 64 letters, digits or \
+             `_+=,.@-` — STS refuses any other role session name"
+        );
+    }
+    Ok(())
+}
+
+/// The variables through which an AWS SDK picks an identity, or the files it
+/// finds one in.
+///
+/// A presentation whose `env` sets one presents an AWS identity as surely as
+/// this presenter does, and it counts as `[default]`: SDKs read
+/// `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` before any profile, so
+/// `aws --profile ecr` beside one still assumes the variables' role.
+pub const AWS_IDENTITY_ENV: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+];
+
+/// Variables that pick the region an AWS tool works in: content, not
+/// material (E7), so no presenter may present one and a consumer sets them
+/// as ordinary hashed inputs.
+const AWS_CONTENT_SELECTORS: &[&str] = &["AWS_REGION", "AWS_DEFAULT_REGION"];
+
+/// The material kind this plugin defines: an access key pair, and the
+/// session token of temporary credentials.
+pub const AWS_KIND: &str = "aws";
+
+/// The claim of one AWS config section: two credentials of one consumer may
+/// not present one.
+fn profile_claim(name: &str) -> Claim {
+    Claim {
+        key: name.to_string(),
+        label: name.to_string(),
+        clash: aws_profile_clash(name),
+    }
+}
+
+/// The AWS credential-process contract, or a web identity: one section of
+/// the consumer's one generated AWS config.
+#[derive(Debug)]
+pub struct Aws;
+
+/// Why two credentials may not both present one AWS section, for a message.
+pub fn aws_profile_clash(name: &str) -> String {
+    if name == AWS_DEFAULT_PROFILE {
+        "both present as `[default]` (a credential with no `profile`, one with `default = True`, \
+         or one presenting AWS_* variables) — give one of them a `profile`"
+            .to_string()
+    } else {
+        format!("both present the AWS profile `{name}` — give one of them another `profile`")
+    }
+}
+
+/// One `key = value` line of an AWS config section.
+///
+/// A value that could end the line is refused: everything here is either
+/// heph's own (a path, the helper argv) or a role ARN, and an ARN with a line
+/// break in it is a mistake, or an attempt to add a key nobody declared.
+fn ini_line(key: &str, value: &str) -> anyhow::Result<String> {
+    if value.contains(['\n', '\r']) {
+        anyhow::bail!("the AWS config value for `{key}` contains a line break");
+    }
+    Ok(format!("{key} = {value}\n"))
+}
+
+/// The parts that contribute a section, one per credential, so a merge can
+/// tell one credential from several.
+fn contributing_credentials(
+    parts: &[hplugin::credential::MergePart],
+) -> Vec<&hplugin::credential::MergePart> {
+    let mut out: Vec<&hplugin::credential::MergePart> = Vec::new();
+    for p in parts.iter().filter(|p| !p.sections.is_empty()) {
+        if !out.iter().any(|o| o.credential == p.credential) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn ini_entry(key: &str, value: String) -> anyhow::Result<(String, String)> {
+    ini_line(key, &value)?;
+    Ok((key.to_string(), value))
+}
+
+impl CredentialPresenter for Aws {
+    fn name(&self) -> &str {
+        "aws"
+    }
+
+    fn declaration(&self) -> PresenterDecl {
+        PresenterDecl {
+            env: exact(&[
+                "AWS_CONFIG_FILE",
+                "AWS_SHARED_CREDENTIALS_FILE",
+                "AWS_PROFILE",
+            ]),
+            config_keys: strings(AWS_KEYS),
+            merged_files: strings(&[AWS_CONFIG_NAME, AWS_CREDENTIALS_NAME]),
+            accepts: vec![
+                accepts("access_key_id", AWS_ACCESS_KEY_ID, true),
+                accepts("secret_access_key", AWS_SECRET_ACCESS_KEY, true),
+                accepts("session_token", AWS_SESSION_TOKEN, false),
+            ],
+            responds: true,
+            kinds: vec![MaterialKindDecl::new(
+                AWS_KIND,
+                &["access_key_id", "secret_access_key"],
+                &["session_token"],
+            )],
+            content_selectors: strings(AWS_CONTENT_SELECTORS),
+            // A target reaches whichever profile the winning source
+            // presented, so every source presents the same ones.
+            uniform_claims: true,
+            env_claim: Some(EnvClaim {
+                names: strings(AWS_IDENTITY_ENV),
+                claim: Some(profile_claim(AWS_DEFAULT_PROFILE)),
+                why: "an AWS SDK reads it before (or instead of) any section of the AWS config \
+                      heph generates, so a tool selecting a profile would still use the \
+                      variable's identity. Present every AWS credential of a target as a named \
+                      profile — `profile = …` on each — rather than through AWS_* variables"
+                    .to_string(),
+            }),
+            helper_fields: aws_helper_fields(),
+            ..PresenterDecl::default()
+        }
+    }
+
+    /// The declaration's own rules, and the AWS config sections it claims:
+    /// its `profile` (or `[default]`), plus `[default]` with `default`.
+    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        let cfg: AwsConfig = decode_config(PLUGIN, &req.config)?;
+        // `role` is the one field rendered as a template; a deferred value
+        // anywhere else would reach the presenter unresolved.
+        no_deferred(PLUGIN, &req.config, &["role"])?;
+        if let Some(role) = &cfg.role {
+            check_template("helper.role", role)?;
+        }
+        if let Some(name) = &cfg.profile {
+            validate_profile_name(name)?;
+        } else if cfg.default {
+            anyhow::bail!(
+                "the aws helper's `default = True` needs a `profile`: without one the credential \
+                 is already presented as `[default]`"
+            );
+        }
+        if let Some(session) = &cfg.session_name {
+            if cfg.role.is_none() {
+                anyhow::bail!(
+                    "the aws helper's `session_name` names a web-identity session, so it needs a \
+                     `role`"
+                );
+            }
+            validate_session_name(session)?;
+        }
+        if cfg.role.is_some() && !req.files.contains_key(AWS_WEB_IDENTITY_TOKEN_FILE) {
+            anyhow::bail!(
+                "an aws web-identity helper (`role`) reads its token from the presented file \
+                 `{AWS_WEB_IDENTITY_TOKEN_FILE}` — add `files = {{\"{AWS_WEB_IDENTITY_TOKEN_FILE}\": \
+                 \"${{id_token}}\"}}`, or use `heph.auth.aws_web_identity`"
+            );
+        }
+        Ok(cfg
+            .aws_profiles()
+            .iter()
+            .map(String::as_str)
+            .map(profile_claim)
+            .collect())
+    }
+
+    /// A web identity (`role`) reads no key pair: the SDK reads the token file
+    /// the presentation's templates write, and only `role`'s own references.
+    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        let cfg: AwsConfig = decode_config(PLUGIN, config)?;
+        match &cfg.role {
+            Some(role) => template_requires([role.as_str()]),
+            None => Ok(self.declaration().accepts),
+        }
+    }
+
+    /// A section, not a file: the consumer's other AWS credentials go in the
+    /// same document, which [`merge`](Self::merge) writes.
+    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+        let cfg: AwsConfig = decode_config(PLUGIN, &req.config)?;
+        let entries = match &cfg.role {
+            None => {
+                let call = helper_call(req, "aws")?;
+                vec![ini_entry(
+                    "credential_process",
+                    shell_join(&call.command, &call.args),
+                )?]
+            }
+            // A web identity: the SDK assumes the role with the token file
+            // itself, and re-reads it on refresh.
+            Some(role) => {
+                let pkg = PkgBuf::from(req.package.as_str());
+                let ctx = RenderCtx {
+                    material: &req.material,
+                    helper: req.helper.as_ref(),
+                    deferred: &req.deferred,
+                    pkg: &pkg,
+                };
+                let role = render(role, &ctx, &req.files)
+                    .with_context(|| format!("credential {}: the aws `role`", req.credential))?;
+                let token = req.files.get(AWS_WEB_IDENTITY_TOKEN_FILE).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "credential {}: an aws web identity needs the presented file \
+                         `{AWS_WEB_IDENTITY_TOKEN_FILE}`",
+                        req.credential
+                    )
+                })?;
+                let token = token.to_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "credential {}: the token file path {} is not UTF-8",
+                        req.credential,
+                        token.display()
+                    )
+                })?;
+                let session = cfg.session_name.as_deref().unwrap_or("heph");
+                vec![
+                    ini_entry("role_arn", role)?,
+                    ini_entry("web_identity_token_file", token.to_string())?,
+                    ini_entry("role_session_name", session.to_string())?,
+                ]
+            }
+        };
+        Ok(Rendered {
+            sections: vec![ConfigSection {
+                claims: cfg.aws_profiles(),
+                entries,
+            }],
+            ..Rendered::default()
+        })
+    }
+
+    /// Write the AWS sections of one consumer's credentials into the one config
+    /// it sees, and point every AWS credential at it.
+    ///
+    /// One file, because `AWS_CONFIG_FILE` names one file and AWS config has no
+    /// include. Every contributing credential carries the same three values:
+    ///
+    /// - `AWS_CONFIG_FILE`, the generated config, each section under a comment
+    ///   naming its credential;
+    /// - `AWS_SHARED_CREDENTIALS_FILE`, an empty file beside it, so the user's
+    ///   `~/.aws/credentials` (found through the passwd entry even without
+    ///   `HOME`) cannot shadow a section;
+    /// - `AWS_PROFILE`: `default` when some credential is `[default]` or the
+    ///   consumer has one AWS credential (which is then `[default]` as well as
+    ///   its own profile), and [`AWS_NO_DEFAULT_PROFILE`] otherwise, so a tool
+    ///   that selects no profile fails rather than reach an ambient identity.
+    ///
+    /// Two sections claiming one profile are refused, naming both credentials.
+    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+        let mut by_name: BTreeMap<&str, (&str, &ConfigSection)> = BTreeMap::new();
+        for part in &req.parts {
+            for s in &part.sections {
+                for name in &s.claims {
+                    if let Some((other, _)) = by_name.insert(name, (part.credential.as_str(), s)) {
+                        anyhow::bail!(
+                            "{other} and {} {}",
+                            part.credential,
+                            aws_profile_clash(name)
+                        );
+                    }
+                }
+            }
+        }
+        if by_name.is_empty() {
+            return Ok(Merged::default());
+        }
+        // A consumer's one AWS credential is its default as well: a tool that
+        // names no profile (`aws ecr get-login-password`, a kubeconfig's
+        // `aws eks get-token`) has one identity to mean. With several, only the
+        // one a declaration made `[default]` is.
+        if !by_name.contains_key(AWS_DEFAULT_PROFILE)
+            && let [only] = contributing_credentials(&req.parts)[..]
+            && let Some(s) = only.sections.first()
+        {
+            by_name.insert(AWS_DEFAULT_PROFILE, (only.credential.as_str(), s));
+        }
+        // `[default]` first, then the named profiles in name order: the file is a
+        // function of the declarations, whatever order the credentials came in.
+        let has_default = by_name.contains_key(AWS_DEFAULT_PROFILE);
+        let mut doc = String::new();
+        for (name, (credential, s)) in by_name
+            .get_key_value(AWS_DEFAULT_PROFILE)
+            .into_iter()
+            .chain(by_name.iter().filter(|(n, _)| **n != AWS_DEFAULT_PROFILE))
+        {
+            if credential.contains(['\n', '\r']) {
+                anyhow::bail!(
+                    "credential address {credential:?} cannot be one AWS config comment line"
+                );
+            }
+            doc.push_str("# ");
+            doc.push_str(credential);
+            doc.push('\n');
+            if *name == AWS_DEFAULT_PROFILE {
+                doc.push_str("[default]\n");
+            } else {
+                // Checked on the declaration already; checked again where it
+                // becomes a header, since nothing else stops it closing one.
+                check_profile_header(name)?;
+                doc.push_str("[profile ");
+                doc.push_str(name);
+                doc.push_str("]\n");
+            }
+            for (key, value) in &s.entries {
+                doc.push_str(&ini_line(key, value)?);
+            }
+        }
+        let profile = if has_default {
+            AWS_DEFAULT_PROFILE
+        } else {
+            AWS_NO_DEFAULT_PROFILE
+        };
+        Ok(Merged {
+            files: BTreeMap::from([
+                (AWS_CONFIG_NAME.to_string(), doc.into_bytes()),
+                (AWS_CREDENTIALS_NAME.to_string(), Vec::new()),
+            ]),
+            env: BTreeMap::from([
+                (
+                    "AWS_CONFIG_FILE".to_string(),
+                    path_string(&req.dir.join(AWS_CONFIG_NAME)),
+                ),
+                (
+                    "AWS_SHARED_CREDENTIALS_FILE".to_string(),
+                    path_string(&req.dir.join(AWS_CREDENTIALS_NAME)),
+                ),
+                ("AWS_PROFILE".to_string(), profile.to_string()),
+            ]),
+        })
+    }
+
+    /// The AWS credential-process contract.
+    ///
+    /// `Version` must be `1` — the SDKs reject anything else outright — and
+    /// `Expiration` is RFC 3339, which is what the SDK re-invokes against.
+    fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+        let m = &req.material;
+        let mut doc = serde_json::json!({
+            "Version": 1,
+            "AccessKeyId": require(m, AWS_ACCESS_KEY_ID, "access key id")?,
+            "SecretAccessKey": require(m, AWS_SECRET_ACCESS_KEY, "secret access key")?,
+        });
+        if let Some(t) = m.field(AWS_SESSION_TOKEN)
+            && let Some(o) = doc.as_object_mut()
+        {
+            o.insert(
+                "SessionToken".to_string(),
+                serde_json::Value::String(t.to_string()),
+            );
+        }
+        if let Some(at) = m.expires_at.and_then(rfc3339)
+            && let Some(o) = doc.as_object_mut()
+        {
+            o.insert("Expiration".to_string(), serde_json::Value::String(at));
+        }
+        Ok(json_line(&doc))
+    }
+}
+
+#[cfg(test)]
+mod tests;

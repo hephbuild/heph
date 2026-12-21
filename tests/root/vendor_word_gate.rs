@@ -1,0 +1,875 @@
+//! The generic crates name no vendor, structurally.
+//!
+//! A vendor's knowledge lives in its plugin: plugin-aws knows AWS, plugin-gh
+//! knows git and GitHub. The engine, the SDK, the ABI, the config, the
+//! builtins and the binary talk to registered components (a
+//! `CredentialSource`, a `CredentialPresenter`, a material kind) and know
+//! none of them by name. A branch on `aws`, a literal `AWS_CONFIG_FILE`, or a
+//! vendor preset in a builtin plugin is a generic crate growing knowledge of
+//! one vendor again, and nothing else in the tree would notice: every
+//! credential test runs with the vendor plugins registered, so the coupling
+//! always holds there.
+//!
+//! What it scans: the non-test code of [`GENERIC`], with the lexer
+//! `plugin_agnostic_gate` uses (comments may use a vendor as an example; test
+//! code may name one as a fixture), except the builtin auth plugin. Four
+//! checks:
+//!
+//!   - no identifier segment (`MaterialKind::Aws`, `own_netrc`, `AmazonS3`)
+//!     and no word of a string literal (`"AWS_CONFIG_FILE"`, `"s3"`) is a
+//!     word of [`WORDS`], and no code or literal contains a [`PHRASES`]
+//!     entry, unless [`ALLOWED`] lists that word in that file with a reason;
+//!   - every item the engine names under `plugincredential::` (the builtin
+//!     auth plugin's internals) is on [`ALLOWED_IMPORTS`], each with its
+//!     reason;
+//!   - no function, parameter, presenter or source the auth plugin registers
+//!     names a vendor ([`auth_surface_names_no_vendor`]), however the name is
+//!     spelled in the source;
+//!   - no line of the auth plugin's sources ([`AUTH_PLUGIN`]), its comments
+//!     and test code included, names a vendor
+//!     ([`auth_plugin_names_no_vendor_anywhere`]): it is where a vendor's
+//!     source would land first, so it does not even keep one as an example.
+//!
+//! Short words (`s3`, `az`, `r2`, `gh`, `sts`, `sso`, `oci`) are matched like
+//! every word: as a whole identifier segment or a whole word of a literal,
+//! never inside a longer one (`s3cr3t`, `gitignore`, `digital` pass).
+//!
+//! The generic kinds `env`, `file`, `exec` and `passthrough` are not in
+//! [`WORDS`]: they are ordinary words all over the tree. `oidc` and `netrc`
+//! are: they are standards rather than vendors, but the engine dispatches on
+//! no kind, so outside the auth plugin and the seam that carries them each
+//! occurrence needs its reason.
+//!
+//! Cheap on purpose: a directory walk and a small lexer, no build (the
+//! surface check builds the auth plugin's tables in-process).
+
+use super::plugin_agnostic_gate::{non_test_sources, scan};
+
+/// The crates that know no vendor. `""` is the root package's `src/`.
+const GENERIC: &[&str] = &[
+    "crates/engine",
+    "crates/core",
+    "crates/model",
+    "crates/plugin",
+    "crates/plugin-sdk",
+    "crates/plugin-abi",
+    "crates/plugin-stabby",
+    "crates/config",
+    "crates/builtins",
+    "crates/fetch",
+    "",
+];
+
+/// Files outside this gate for now, each with the stage that brings it in.
+const NOT_YET: &[(&str, &str)] = &[(
+    "crates/engine/src/engine/remote_cache",
+    "remote cache backends leave core in cred/5, which extends this gate to \
+     remote_cache*.rs",
+)];
+
+/// Vendors, vendor products and the kinds named after them (compared in lower
+/// case, as whole words or identifier segments).
+const WORDS: &[&str] = &[
+    // kinds and formats
+    "oidc",
+    "netrc",
+    // AWS
+    "aws",
+    "amazon",
+    "amazonaws",
+    "s3",
+    "ecr",
+    "sts",
+    "sso",
+    // Cloudflare
+    "cloudflare",
+    "r2",
+    // Google
+    "gcp",
+    "gcloud",
+    "gcs",
+    "google",
+    "googleapis",
+    "cloudsdk",
+    // Azure
+    "azure",
+    "az",
+    // containers
+    "docker",
+    "oci",
+    "kubernetes",
+    "k8s",
+    "kubeconfig",
+    "kubectl",
+    // forges and CI
+    "git",
+    "github",
+    "githubusercontent",
+    "gh",
+    "ghcr",
+    "gitlab",
+    "buildkite",
+    "circleci",
+    "jenkins",
+    // secret stores
+    "vault",
+];
+
+/// Vendor names that hide inside one identifier segment (compared in lower
+/// case, as substrings of code and literals).
+const PHRASES: &[&str] = &["github_actions", "actions_id_token"];
+
+/// `netrc` is a generic HTTP credential file format the auth plugin renders
+/// and the driver seam mounts (G6).
+const NETRC: &str = "netrc: generic format";
+/// `git` the version control system: `${git:branch}`, the `.git` walk skip,
+/// the codegen `.gitignore`.
+const VCS: &str = "VCS, not a credential vendor";
+const LOG_TARGET: &str = "a dependency's tracing target in the log filter, not a vendor dispatch";
+/// OpenID Connect is a standard; `oidc` is the auth plugin's generic source.
+const OIDC: &str = "OIDC: a standard, the auth plugin's generic source";
+/// The `heph.auth.*` vendor presets: vendor plugins cannot export BUILD
+/// functions before cred/4, which moves each to its plugin.
+const CRED4: &str = "moves to its plugin in cred/4";
+/// CI detection and the CI OIDC providers become components a plugin
+/// registers in cred/4 (plugin-gh's `github_actions`); the markers with no
+/// plugin home go.
+const CRED4_CI: &str = "CI markers and the CI OIDC provider: registered components in cred/4";
+
+/// Mentions that stay, by file and word: `(file, word, mentions, reason)`.
+///
+/// `mentions` pins how many times the file names the word (each identifier
+/// segment, each word of a literal, each phrase; see [`mentions`]), so one
+/// reviewed mention does not exempt every later one in the file. More is a
+/// new mention nobody reviewed; fewer is a stale pin. Either fails, with the
+/// count found.
+const ALLOWED: &[(&str, &str, usize, &str)] = &[
+    // netrc: the auth plugin renders it, the seam carries the merged file to
+    // the driver, which exports `NETRC`.
+    ("crates/engine/src/engine/credential.rs", "netrc", 6, NETRC),
+    (
+        "crates/engine/src/engine/credential_presenter.rs",
+        "netrc",
+        3,
+        NETRC,
+    ),
+    ("crates/plugin/src/credential.rs", "netrc", 3, NETRC),
+    ("crates/plugin/src/credential/kit.rs", "netrc", 12, NETRC),
+    ("crates/plugin/src/driver.rs", "netrc", 1, NETRC),
+    ("crates/plugin-abi/src/convert.rs", "netrc", 4, NETRC),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "netrc",
+        15,
+        NETRC,
+    ),
+    (
+        "crates/builtins/src/plugincredential/present.rs",
+        "netrc",
+        41,
+        NETRC,
+    ),
+    (
+        "crates/builtins/src/plugincredential/presenters.rs",
+        "netrc",
+        43,
+        NETRC,
+    ),
+    // git the version control system.
+    ("crates/engine/src/engine/config.rs", "git", 7, VCS),
+    ("crates/engine/src/engine/engine.rs", "git", 1, VCS),
+    ("crates/config/src/config_yaml.rs", "git", 2, VCS),
+    ("src/commands/tool/codegen/keep.rs", "git", 5, VCS),
+    // `oci_client=error` in the default log filter: a third-party crate's
+    // tracing target, quieted like `fuser` and `object_store`.
+    ("src/log.rs", "oci", 2, LOG_TARGET),
+    // The auth plugin's generic OIDC source.
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "oidc",
+        10,
+        OIDC,
+    ),
+    (
+        "crates/builtins/src/plugincredential/source.rs",
+        "oidc",
+        22,
+        OIDC,
+    ),
+    (
+        "crates/builtins/src/plugincredential/sources.rs",
+        "oidc",
+        39,
+        OIDC,
+    ),
+    // The `heph.auth.*` vendor presets (aws_process, aws_web_identity, gcp,
+    // azure_workload, github, docker, git) and their texts.
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "aws",
+        29,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "ecr",
+        3,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "gcp",
+        4,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "gcloud",
+        1,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "cloudsdk",
+        2,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "google",
+        3,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "googleapis",
+        3,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "sts",
+        1,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "kubectl",
+        1,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "azure",
+        11,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "github",
+        6,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "gh",
+        5,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "git",
+        12,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "docker",
+        7,
+        CRED4,
+    ),
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "oci",
+        1,
+        CRED4,
+    ),
+    // `oidc("github_actions")` and `when = "ci:<provider>"`.
+    (
+        "crates/builtins/src/plugincredential/functions.rs",
+        "github_actions",
+        3,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/source.rs",
+        "github",
+        6,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/source.rs",
+        "github_actions",
+        6,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/source.rs",
+        "gitlab",
+        2,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/source.rs",
+        "buildkite",
+        2,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/source.rs",
+        "circleci",
+        2,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/source.rs",
+        "jenkins",
+        2,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/sources.rs",
+        "github",
+        2,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/sources.rs",
+        "github_actions",
+        2,
+        CRED4_CI,
+    ),
+    (
+        "crates/builtins/src/plugincredential/sources.rs",
+        "actions_id_token",
+        2,
+        CRED4_CI,
+    ),
+];
+
+/// What the engine may name under `hbuiltins::plugincredential::`.
+const ALLOWED_IMPORTS: &[(&str, &str)] = &[
+    (
+        "Driver",
+        "registering the builtin auth plugin (engine.rs); registration is the \
+         engine's job",
+    ),
+    (
+        "functions::definitions",
+        "registering the builtin auth plugin",
+    ),
+    (
+        "presenters::presenters",
+        "registering the builtin auth plugin",
+    ),
+    ("sources::sources", "registering the builtin auth plugin"),
+    (
+        "DRIVER_NAME",
+        "`auth.credential` is the one driver the engine resolves `credentials = [..]` \
+         against; it names no kind",
+    ),
+    (
+        "CredentialDef",
+        "the parsed credential declaration (identity, ordered sources, presentation) \
+         the engine walks; its kind- and presenter-specific parts are opaque config \
+         the engine hands to the registered source and presenter",
+    ),
+    (
+        "SourceDecl",
+        "one source of a `CredentialDef`: the component name and its config, plus \
+         the generic `when`/`login`/`runner`/`target` the engine runs",
+    ),
+    (
+        "parse_declaration",
+        "turns an `auth.credential` spec into its `CredentialDef`; the declaration \
+         format is the auth plugin's, and a seam-neutral declaration type is a \
+         later move (it would rewrite every walk in credential.rs)",
+    ),
+    (
+        "Presentation",
+        "the declaration's `present`, which the engine only turns into presenter \
+         calls (`Presentation::calls`); each call names a registered presenter \
+         and carries its config opaquely",
+    ),
+    (
+        "presenters::shim_script",
+        "the script the host writes for a presenter's declared helper shim; the \
+         host owns the shim, the script's text is the auth plugin's",
+    ),
+    (
+        "present::validate_file_name",
+        "the presentation-file name rule the host applies to a producer target's \
+         output groups, shared with the presenters so the two cannot disagree",
+    ),
+    (
+        "sources::parse_expiry",
+        "a producer target's `expires_at` field, parsed by the same function the \
+         auth sources use so a target and an exec source agree on the format",
+    ),
+];
+
+/// An identifier's segments in lower case: split on `_`, on a lower-to-upper
+/// case change (`own_netrc` → own, netrc; `AmazonS3` → amazon, s3), and
+/// before the last capital of a leading acronym (`OIDCProvider` → oidc,
+/// provider).
+fn segments(ident: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in ident.split('_') {
+        let mut cur = String::new();
+        let mut prev_lower = false;
+        let mut prev_upper = false;
+        let mut chars = part.chars().peekable();
+        while let Some(c) = chars.next() {
+            let acronym_end = prev_upper && chars.peek().is_some_and(char::is_ascii_lowercase);
+            if c.is_ascii_uppercase() && (prev_lower || acronym_end) && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur).to_ascii_lowercase());
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            prev_upper = c.is_ascii_uppercase();
+            cur.push(c);
+        }
+        if !cur.is_empty() {
+            out.push(cur.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// The vendor words `text` names: each run of identifier characters, split
+/// into segments, then each phrase it contains.
+fn named_words(text: &str) -> Vec<&'static str> {
+    let mut hits = Vec::new();
+    for ident in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        for seg in segments(ident) {
+            if let Some(w) = WORDS.iter().find(|w| **w == seg)
+                && !hits.contains(w)
+            {
+                hits.push(*w);
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for p in PHRASES {
+        if lower.contains(p) && !hits.contains(p) {
+            hits.push(*p);
+        }
+    }
+    hits
+}
+
+/// How many times `text` names `word`, a [`named_words`] hit: each identifier
+/// segment that is it, or, for a [`PHRASES`] entry, each (non-overlapping)
+/// place it occurs.
+fn mentions(text: &str, word: &str) -> usize {
+    if PHRASES.contains(&word) {
+        return text.to_ascii_lowercase().matches(word).count();
+    }
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .flat_map(segments)
+        .filter(|seg| seg == word)
+        .count()
+}
+
+/// Every [`ALLOWED`]-shaped pin whose count differs from `counted`, the
+/// mentions found by `(file, word)`, as a message saying which way.
+fn pin_mismatches(
+    pins: &[(&str, &str, usize, &str)],
+    counted: &std::collections::BTreeMap<(String, &str), usize>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (file, word, pinned, reason) in pins {
+        if reason.trim().is_empty() {
+            out.push(format!("`{word}` in {file} is allowed without a reason"));
+        }
+        let found = counted
+            .get(&((*file).to_owned(), *word))
+            .copied()
+            .unwrap_or(0);
+        if found == *pinned {
+            continue;
+        }
+        out.push(if found == 0 {
+            format!(
+                "`{word}` in {file} is allowed but no longer named there — drop it from ALLOWED"
+            )
+        } else if found > *pinned {
+            format!(
+                "{file} names `{word}` {found} times, ALLOWED pins {pinned}: review the new \
+                 mention, then pin {found}"
+            )
+        } else {
+            format!(
+                "{file} names `{word}` {found} times, ALLOWED pins {pinned}: the pin is stale, \
+                 pin {found}"
+            )
+        });
+    }
+    out
+}
+
+/// Every item named under `plugincredential::` in `code`: a path's tail
+/// (`presenters::shim_script`) or each member of a `{..}` group.
+fn credential_imports(code: &str) -> Vec<String> {
+    const ANCHOR: &str = "plugincredential::";
+    let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+    let mut out = Vec::new();
+    for (i, _) in code.match_indices(ANCHOR) {
+        let rest = code.get(i + ANCHOR.len()..).unwrap_or_default();
+        if let Some(group) = rest.strip_prefix('{') {
+            let end = group.find('}').unwrap_or(group.len());
+            for item in group.get(..end).unwrap_or_default().split(',') {
+                let item: String = item.chars().filter(|c| !c.is_whitespace()).collect();
+                if !item.is_empty() {
+                    out.push(item);
+                }
+            }
+        } else {
+            let end = rest.find(|c| !path_char(c)).unwrap_or(rest.len());
+            let path = rest.get(..end).unwrap_or_default().trim_end_matches(':');
+            if !path.is_empty() {
+                out.push(path.to_owned());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn generic_crates_name_no_vendor() {
+    let found = non_test_sources(GENERIC);
+    let mut offenders = Vec::new();
+    let mut used_words = std::collections::BTreeMap::new();
+    let mut used_imports = Vec::new();
+    let mut scanned = 0;
+    for (rel, file) in &found {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        if NOT_YET.iter().any(|(p, _)| rel_s.starts_with(p)) {
+            continue;
+        }
+        scanned += 1;
+        let mut check = |n: usize, what: &str, text: &str| {
+            for w in named_words(text) {
+                if ALLOWED.iter().any(|(f, a, ..)| *f == rel_s && *a == w) {
+                    *used_words.entry((rel_s.clone(), w)).or_default() += mentions(text, w);
+                    continue;
+                }
+                offenders.push(format!("{rel_s}:{n}: {what} names `{w}`: {text:?}"));
+            }
+        };
+        for (n, code) in &file.code {
+            check(*n, "code", code);
+        }
+        for (n, s) in &file.strings {
+            check(*n, "literal", s);
+        }
+        if !rel_s.starts_with("crates/engine/") {
+            continue;
+        }
+        // A `use` group spans lines: read the file's code as one text.
+        let code = file
+            .code
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for item in credential_imports(&code) {
+            if ALLOWED_IMPORTS.iter().any(|(a, _)| *a == item) {
+                used_imports.push(item);
+            } else {
+                offenders.push(format!(
+                    "{rel_s}: names `plugincredential::{item}`, an auth plugin internal"
+                ));
+            }
+        }
+    }
+    assert!(
+        scanned > 200,
+        "scanned only {scanned} files — the crate layout changed and this gate \
+         now covers almost nothing"
+    );
+    for krate in GENERIC {
+        let src = if krate.is_empty() {
+            "src/".to_owned()
+        } else {
+            format!("{krate}/src/")
+        };
+        assert!(
+            found
+                .iter()
+                .any(|(rel, _)| rel.to_string_lossy().starts_with(&src)),
+            "no source scanned under {src} — the crate moved and this gate no \
+             longer covers it"
+        );
+    }
+    assert!(
+        offenders.is_empty(),
+        "the generic crates must name no vendor (docs/CREDENTIALS.md). These \
+         do:\n  {}\n\nA kind, a presenter and a source are registered \
+         components: ask the registry, and let wording that needs a vendor's \
+         vocabulary come from its plugin. A comment may use one as an example.",
+        offenders.join("\n  ")
+    );
+    // The allowlists must not rot into lists of things that merely used to
+    // be there, nor grow mentions nobody reviewed.
+    let pins = pin_mismatches(ALLOWED, &used_words);
+    assert!(
+        pins.is_empty(),
+        "ALLOWED pins each allowed word's mentions per file:\n  {}",
+        pins.join("\n  ")
+    );
+    for (item, _) in ALLOWED_IMPORTS {
+        assert!(
+            used_imports.iter().any(|i| i == item),
+            "`plugincredential::{item}` is allowed but the engine no longer names \
+             it — drop it from ALLOWED_IMPORTS"
+        );
+    }
+}
+
+/// The pin counts every mention: twice on one line is two, a longer word or
+/// a comment is none, another file's mention is not this file's; and a pin
+/// off by one either way fails, saying which way.
+#[test]
+fn allowlist_pins_count_every_mention() {
+    // Mentions of one word in one text.
+    assert_eq!(mentions("netrc_path(netrc)", "netrc"), 2);
+    assert_eq!(mentions("own_netrc NetrcFile NETRC", "netrc"), 3);
+    assert_eq!(mentions("netrcs subnetrc", "netrc"), 0);
+    assert_eq!(mentions("", "netrc"), 0);
+    assert_eq!(mentions("gitignore .git git2 Git", "git"), 2);
+    // A phrase is counted where it occurs, beside its words' own segments.
+    let ci = "GITHUB_ACTIONS github_actions_x";
+    assert_eq!(mentions(ci, "github_actions"), 2);
+    assert_eq!(mentions(ci, "github"), 2);
+    assert_eq!(
+        mentions("ACTIONS_ID_TOKENACTIONS_ID_TOKEN", "actions_id_token"),
+        2
+    );
+
+    // What the gate adds up for a file: code and literals, never comments.
+    let s = scan(
+        "fn f() { let netrc = own_netrc(); } // netrc netrc\n\
+         const N: &str = \"netrc, then netrc\";\n/* netrc */\n",
+    );
+    let total: usize = s
+        .code
+        .iter()
+        .chain(&s.strings)
+        .map(|(_, t)| mentions(t, "netrc"))
+        .sum();
+    assert_eq!(total, 4);
+
+    let file = "crates/x/src/lib.rs";
+    let counted = std::collections::BTreeMap::from([
+        ((file.to_owned(), "netrc"), 4),
+        (("crates/y/src/lib.rs".to_owned(), "git"), 1),
+    ]);
+    let check = |pins: &[(&str, &str, usize, &str)]| pin_mismatches(pins, &counted);
+    assert!(check(&[(file, "netrc", 4, NETRC)]).is_empty());
+    // A new mention beside a reviewed one.
+    let more = check(&[(file, "netrc", 3, NETRC)]);
+    assert_eq!(more.len(), 1, "{more:?}");
+    assert!(
+        more[0].contains("4 times, ALLOWED pins 3: review the new mention"),
+        "{more:?}"
+    );
+    // A mention gone.
+    let fewer = check(&[(file, "netrc", 5, NETRC)]);
+    assert!(
+        fewer[0].contains("4 times, ALLOWED pins 5: the pin is stale"),
+        "{fewer:?}"
+    );
+    // Every mention gone, and a word another file names.
+    let gone = check(&[(file, "git", 1, VCS)]);
+    assert!(gone[0].contains("no longer named there"), "{gone:?}");
+    let blank = check(&[(file, "netrc", 4, " ")]);
+    assert!(blank[0].contains("without a reason"), "{blank:?}");
+}
+
+/// Surface items of the auth plugin that may name a word, each with its
+/// reason: `(item, word, reason)`, the item spelled as the check prints it.
+const ALLOWED_SURFACE: &[(&str, &str, &str)] = &[
+    ("function `netrc`", "netrc", NETRC),
+    ("presenter `netrc`", "netrc", NETRC),
+    ("function `oidc`", "oidc", OIDC),
+    ("source `oidc`", "oidc", OIDC),
+    ("function `aws_process`", "aws", CRED4),
+    ("function `aws_web_identity`", "aws", CRED4),
+    ("function `gcp`", "gcp", CRED4),
+    ("function `azure_workload`", "azure", CRED4),
+    ("function `github`", "github", CRED4),
+    ("function `docker`", "docker", CRED4),
+    ("function `git`", "git", CRED4),
+];
+
+/// What the auth plugin registers, by name: its functions and their
+/// parameters, its presenters and the material kinds they define, its
+/// sources. The source text spells a name however it likes (a constant, a
+/// `format!`); this reads the registered tables.
+#[test]
+fn auth_surface_names_no_vendor() {
+    use hbuiltins::plugincredential::{functions, presenters, sources};
+
+    let mut items = Vec::new();
+    for f in functions::definitions() {
+        let sig = &f.signature;
+        for p in sig.positional.iter().chain(&sig.named).chain(&sig.variadic) {
+            items.push(format!("parameter `{}` of `{}`", p.name, f.name));
+        }
+        items.push(format!("function `{}`", f.name));
+    }
+    for p in presenters::presenters() {
+        for k in p.declaration().kinds {
+            items.push(format!("kind `{}` of presenter `{}`", k.name, p.name()));
+        }
+        items.push(format!("presenter `{}`", p.name()));
+    }
+    for s in sources::sources() {
+        items.push(format!("source `{}`", s.name()));
+    }
+    assert!(items.len() > 20, "read only {} items", items.len());
+
+    let mut offenders = Vec::new();
+    let mut used = Vec::new();
+    for item in &items {
+        // The name alone: the item's last backquoted part is its owner, the
+        // first its own name.
+        let name = item.split('`').nth(1).unwrap_or_default();
+        for w in named_words(name) {
+            if ALLOWED_SURFACE.iter().any(|(i, a, _)| i == item && *a == w) {
+                used.push((item.as_str(), w));
+            } else {
+                offenders.push(format!("{item} names `{w}`"));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the auth plugin must register nothing named after a vendor: a \
+         vendor's function, presenter or kind is its plugin's. These do:\n  {}",
+        offenders.join("\n  ")
+    );
+    for (item, word, reason) in ALLOWED_SURFACE {
+        assert!(
+            !reason.trim().is_empty(),
+            "`{word}` in {item} is allowed without a reason"
+        );
+        assert!(
+            used.iter().any(|(i, w)| i == item && w == word),
+            "`{word}` in {item} is allowed but the auth plugin no longer \
+             registers it — drop it from ALLOWED_SURFACE"
+        );
+    }
+}
+
+/// The builtin auth plugin's sources, held to "no vendor" in comments and
+/// test code too.
+const AUTH_PLUGIN: &str = "crates/builtins/src/plugincredential";
+
+/// The words a line of [`AUTH_PLUGIN`] may name anywhere: the standards it
+/// implements and version control. Its code and literals are still pinned
+/// by [`ALLOWED`].
+const AUTH_STANDARDS: &[&str] = &["oidc", "netrc", "git"];
+
+/// Whether `file` may name `word` anywhere until cred/4: the `heph.auth.*`
+/// vendor presets and the CI markers still live in the auth plugin, and a
+/// preset's docs and tests name what it presets. It is the word [`ALLOWED`]
+/// pins in that file for [`CRED4`] or [`CRED4_CI`], so it goes when cred/4
+/// moves them to their plugins.
+fn until_cred4(file: &str, word: &str) -> bool {
+    ALLOWED
+        .iter()
+        .any(|(f, w, _, r)| *f == file && *w == word && (*r == CRED4 || *r == CRED4_CI))
+}
+
+/// The auth plugin is generic: a vendor is a plugin that registers a source
+/// or a presenter with it. Its comments and tests say "a CI provider" or
+/// "a plugin's source" rather than name one, so nothing there reads as a
+/// vendor it knows.
+#[test]
+fn auth_plugin_names_no_vendor_anywhere() {
+    let root = super::execrunner_gate::repo_root();
+    let mut files = Vec::new();
+    super::execrunner_gate::rust_files(&root.join(AUTH_PLUGIN), &mut files);
+    files.sort();
+    assert!(
+        files.len() > 5,
+        "found only {} files under {AUTH_PLUGIN} — the plugin moved and this \
+         check no longer covers it",
+        files.len()
+    );
+    let mut offenders = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
+        let text = std::fs::read_to_string(path).expect("read source");
+        for (i, line) in text.lines().enumerate() {
+            for w in named_words(line) {
+                if !AUTH_STANDARDS.contains(&w) && !until_cred4(&rel, w) {
+                    offenders.push(format!("{rel}:{}: names `{w}`: {}", i + 1, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the auth plugin names no vendor, not even in a comment or a test \
+         fixture: a vendor is a plugin that registers with it. These do:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
+/// The matching itself: what it must find, and what it must leave alone.
+#[test]
+fn vendor_words_and_imports_are_found() {
+    assert_eq!(named_words("MaterialKind::Aws"), ["aws"]);
+    assert_eq!(named_words("let own_netrc = x;"), ["netrc"]);
+    assert_eq!(named_words("AWS_CONFIG_FILE"), ["aws"]);
+    assert_eq!(named_words("exec(oidc) then git"), ["oidc", "git"]);
+    assert_eq!(named_words("PresenterGcp k8s"), ["gcp", "k8s"]);
+    assert_eq!(named_words("AmazonS3"), ["amazon", "s3"]);
+    // A leading acronym is its own segment.
+    assert_eq!(named_words("AWSRegion"), ["aws"]);
+    assert_eq!(named_words("S3Client"), ["s3"]);
+    assert_eq!(named_words("OIDCProvider"), ["oidc"]);
+    assert_eq!(named_words("NewGCPToken"), ["gcp"]);
+    assert_eq!(named_words("s3.amazonaws.com"), ["s3", "amazonaws"]);
+    assert_eq!(named_words("\"az\" r2 gh.git"), ["az", "r2", "gh", "git"]);
+    assert_eq!(
+        named_words("GHA_OIDC_URL ACTIONS_ID_TOKEN_REQUEST_URL"),
+        ["oidc", "actions_id_token"]
+    );
+    // Longer words that merely contain one are not it.
+    assert!(named_words("gitignore digital awsome s3cr3t lazy ghost").is_empty());
+    assert!(named_words("env file exec").is_empty());
+
+    let s = scan(
+        "use hbuiltins::plugincredential::{\n    CredentialDef, Presentation,\n    \
+         presenters::shim_script,\n};\nfn f() { \
+         hbuiltins::plugincredential::present::validate_file_name(x); }\n",
+    );
+    let code = s
+        .code
+        .iter()
+        .map(|(_, c)| c.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        credential_imports(&code),
+        [
+            "CredentialDef",
+            "Presentation",
+            "presenters::shim_script",
+            "present::validate_file_name"
+        ]
+    );
+}

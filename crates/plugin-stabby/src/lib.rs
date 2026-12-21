@@ -26,9 +26,12 @@
 )]
 
 pub mod abi;
+pub mod credential_wire;
 pub mod seam;
 pub mod vtable;
 
+#[cfg(feature = "host")]
+pub mod credential;
 #[cfg(feature = "host")]
 pub mod host;
 #[cfg(feature = "host")]

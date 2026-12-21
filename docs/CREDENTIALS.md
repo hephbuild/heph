@@ -90,10 +90,14 @@ carry `cache = False` whether or not they use this feature.
 | **presentation** | how material reaches the sandbox: environment variables, files, or a callback helper. |
 | **reference** | `credentials = ["//auth:aws"]` on a consumer. An `Input` with `hashed: false, runtime: false` plus an annotation. |
 
-All of it is the builtin `auth` plugin: the `auth.credential` driver plus the
-`heph.auth.*` functions, and no provider. The functions are the plugin's (see
+The declaration is the builtin `auth` plugin's: the `auth.credential` driver,
+the `heph.auth.*` functions, the generic source kinds and the generic
+presenters, and no provider. The functions are the plugin's (see
 `docs/PLUGIN_FUNCTIONS.md`), so nothing stands in for a provider to carry them;
-`auth` appears in no provider listing and takes no `provider_state`.
+`auth` appears in no provider listing and takes no `provider_state`. A
+presentation in a vendor's format belongs to that vendor's plugin, and the
+engine itself knows no source kind and no format (see "Sources and presenters
+are plugin components").
 
 Why a target rather than a field on the consumer: identical reasoning to
 `scratch`. Settings live in exactly one place, so two consumers cannot disagree
@@ -289,10 +293,88 @@ language: `ci`, `ci:<provider>`, `interactive`, `env:NAME`, `os:linux`,
 `os:darwin`. The moment it becomes a language, BUILD files start containing
 credential-selection programs that nobody can audit.
 
+**A probe has 30 seconds.** One that has not answered by then fails the
+credential: "the probe of source `<label>` (`<component>`) did not answer within
+30s". The walk does not go on to the next source. A slow probe says nothing
+about whether its source applies, and choosing the next one would switch
+identity because a tool was slow, which is the fall-through the chain exists
+to prevent. A run that needs the credential fails, `heph auth explain` fails,
+and `heph auth status` reports the credential
+unavailable, naming that source. The bound is that long because a probe under
+a `runner` pays for the runner's first preparation in the request (a devenv
+shell evaluating, say). Dropping a probe at the bound stops a command the host
+ran for it; `exec`'s `timeout` bounds the acquire, not the probe.
+
+### Material kinds: what a source yields meets what a presenter reads
+
+Every source **yields** a known set of material fields, and every presentation
+**reads** one. The two are checked against each other when the declaration is
+parsed, so a source that could never feed its presenter fails on every
+machine, not only on the one where that source happens to win.
+
+A kind is **registered**, not built in: each presenter declares the kinds it
+defines (a name, the fields material of that kind always holds, the fields it
+may also hold), and a kind name is defined once across every registered
+presenter. `auth` defines the generic ones: `bearer` (`token`), `id_token`
+(`id_token`), `basic` (`username`, `password`) and `files` (named files a
+presentation reads as `${file:<name>}`). A vendor's kind is its plugin's: the
+`aws` plugin defines `aws` (`access_key_id`, `secret_access_key`, optional
+`session_token`). The parse-time check below asks the registry, so it knows a
+vendor's kind exactly when the workspace configures that plugin. A source
+yields:
+
+| Kind | Fields |
+|---|---|
+| `env` | one per variable, named in lower case: `env(["GH_TOKEN"])` yields `gh_token` |
+| `file`, `exec` | the keys of `fields`; with no field map naming a JSON path and no `expires`, the raw text as `value` |
+| `oidc` | `id_token` |
+| `passthrough`, *an address* | not known until it is acquired |
+
+A presenter reads the fields its presentation names: a template's `${<field>}`
+tokens, the fields a helper presenter declares it reads (the `aws` presenter
+reads `access_key_id` and `secret_access_key`, each also accepted under the
+AWS CLI's spelling), the fields a netrc's `login` and `password` name. When a
+source lacks one, parsing the credential fails, naming the source by index and
+label, what it yields, the fields missing and the kinds the presenter accepts:
+
+```
+credential //auth:gh: source 1 (env(GITHUB_TOKEN)) yields no single kind (fields: github_token),
+but `gh.git` needs `password` (spelled token or password or value); it accepts basic, bearer
+```
+
+What a presenter reads can depend on its config, and so can the kinds it
+accepts: `oci.docker` reads a `username` from the material unless the
+presentation sets one (see "Registry drivers"), so a token-only source
+fits it only with `username`. A field a presenter could take from its config
+carries a hint, and the refusal ends with it (`… it accepts basic. A registry
+takes a token as the password of basic auth, under a username of its own
+convention: pass it as `username = "…"` …`).
+
+This is a **hard break**: a declaration whose fallback source never matched its
+presenter used to work wherever an earlier source won, and now fails
+everywhere. Fix the source (a field map that names what the presenter reads) or
+the presentation.
+
+A source whose material is known only once it is acquired, a `passthrough` or a
+target, is checked then, before anything is presented: a mismatch fails the
+consumer and writes nothing into its sandbox.
+
+**Literals.** A field map entry may be a fixed value instead of a path into
+the output: `fields = {"username": heph.auth.literal("AWS"), "password":
+"Token"}`. A literal is not material. It is not redacted, and it is part of the
+source's resolution key, tagged so that a literal `"token"` and a path `token`
+never share a key. A field map holding only literals and no `expires` still
+reads the raw text, as `value`, beside them.
+
+`heph auth explain` shows both sides of the check under each source: `yields
+<kind>` (or the fields, when they make no single kind, or "a kind known at
+acquire"), then one line per presenter, `presented by <component>, which
+accepts <kinds>`.
+
 ### Why `exec` has exactly one output format
 
 The temptation is `format = "aws_process" | "gcp_executable" | "az_token"`. That
-is cloud-specific parsing code living in the engine. One generic JSON field map
+is cloud-specific parsing code living in heph. One generic JSON field map
 expresses all three, and it is deliberately spellable — a tool heph has never
 heard of is a BUILD file away rather than a pull request away.
 
@@ -426,7 +508,7 @@ outcome — a failed target's sandbox can be kept for inspection with
 target whose outputs are credential material has its failed sandbox removed even
 under that flag.
 
-### The callback is pinned, not re-derived
+### The callback asks the run, not the chain
 
 A helper runs **inside the target's sandbox**, where the environment is cleared,
 `PATH` is the sandbox's, and there is no `HOME`. A callback that re-walked the
@@ -437,39 +519,170 @@ source* — on a GitHub Actions runner, concretely: the host wins on
 happened to have. That is the exact accident the chain exists to prevent, arriving
 by the back door.
 
-So the host writes a **pin** next to the presented files — the material, the
-workspace, and the index of the source it chose — and every generated config
-points the callback at it:
+So the helper decides nothing. `heph __auth-helper` is a thin client: it loads no
+engine, no plugin and no workspace, reads no `HOME`, and holds no material. It
+forwards the calling tool's operation and stdin to the heph process running the
+target, and passes the answer to stdout byte for byte. Every generated config
+names it like this:
 
 ```
-heph __auth-helper <dialect> --pin <sandbox>/.heph/auth/<addr>/pin.json
+heph __auth-helper <presenter> --socket /tmp/heph-<uid>/cred-<pid>-<n>.sock --token <token> [<op>]
 ```
 
-Two things follow. The common path is a file read: no engine, no workspace parse,
-no probe, and nothing that depends on this process's environment — which matters
-because a tool re-invokes its helper on every refresh, every fetch, every registry
-operation. And a refresh, when the pinned material has genuinely lapsed, may use
-**only that source**; if it cannot run there, heph says so, naming the sandbox as
-the reason, rather than quietly acquiring something else.
+`<presenter>` is the presenter component (`gh.git`, `oci.docker`, `aws`, …)
+that rendered the presentation and answers for it; `<op>` is whatever the
+calling tool appended (`get`, `store`, `erase`, …). The client forwards every
+operation as it came: it does not know which protocol it is speaking, nor
+which operations write.
 
-The pin is `0600`, lives inside the run's sandbox, and is deleted with it.
+**The socket.** Each running target that presents at least one credential
+through a helper gets one Unix socket from the main heph process, however many
+such credentials it presents. It lives in `/tmp/heph-<uid>/`, a `0700` directory
+of this user (vetted on every use: a symlink, or a directory someone else owns or
+can enter, is refused). `/tmp` rather than `$TMPDIR` because a socket path must
+fit `sun_path` — 104 bytes on macOS, 108 on Linux, the smaller is the budget on
+both — and a path that would not fit is refused, naming the limit, never
+truncated. The socket is closed and unlinked when the target's run ends: it
+exits, is cancelled, or is abandoned on a timeout. A stale file left at the same
+name by a process that died is replaced.
 
-### The dialects the helper speaks
+**Who may ask.** The host checks the connecting process's uid against its own
+(as the kernel reports it, before reading anything), then the token. A token
+names one credential of one target and is compared in constant time; another
+target's token is unknown to this socket, which serves only its own. The token
+is not material: it is worthless once the run ends. A socket serves at most 32
+connections at once, so a target cannot make heph hold unbounded descriptors,
+and a connection that says nothing for 10 seconds is dropped.
 
-One hidden subcommand wearing five protocol hats. Each is a third-party grammar
-heph must produce byte-exactly, so each has a pinned conformance test.
+**What it answers with.** The current material: the credential's in-memory cell,
+when it holds usable material from the source the host chose, else what was
+presented to the target, else a **refresh** from that source and **only that
+source**, run by the host in its own environment, one at a time per credential.
 
-| Dialect | How it is presented | Wire shape |
+A refresh starts from the resolution that produced the presented material,
+which the material keeps: the same source, the same key, the same credentials
+the source needs. It walks nothing, probes nothing and resolves nothing, so it
+never picks another source and never waits on a target. It reads and writes the
+store entry the first acquire did, with the declaration's `ttl` for material
+that reports no expiry. The credentials the source needs come from their own
+cells, the store, a fetch of them already running, or their own kept
+resolutions, in that order, again with no walk. It holds nothing while it
+waits, takes no permit, and uses no clock of its own. It joins the fetch of that source
+already running in the process, if there is one, rather than starting a
+second: a refresh that arrives while a walk runs that source answers with
+what the walk stored.
+
+Only an inline source's command, without a `runner`, refreshes this way. A
+target source, a credential delegating to another, a command under a runner,
+or material with nothing kept for it (or for a credential its source needs)
+is refused with a typed `RefreshCannot` naming the credential. Running those
+again needs a new walk, which only a new run makes. When a source's command
+fails while a refresh it asked for through its own helper could not answer
+(refused so, or still pending when the command ended), the failure is a typed
+`NestedNotMaterial` naming that credential. Reading the cell never waits on
+another frame's fetch, so valid material is served while a fetch runs. The
+presenter the helper names renders
+the answer and matches the request (the git host, the Docker registry)
+against the declaration; a socket refuses a helper naming any other
+presenter than the one the credential is presented through.
+
+**Nothing on disk.** No file anywhere — sandbox, workspace, `<home>` — holds
+material for a helper presentation. What the helper prints goes to the calling
+tool's stdout and nowhere else.
+
+**When it fails.** A helper that cannot be answered exits 1 with the reason on
+stderr and nothing on stdout, because every one of these protocols reads stdout
+as a document and an empty one as "no credential". Called after its target has
+finished, it says the socket answers only while that target runs — a write
+operation included. Called with no `--socket`, it says so. `--pin`, which an
+older heph wrote into the configs it generated, is refused: re-run the target.
+
+**Writes are the presenter's.** A tool also tells its helper about a
+credential it stored or found rejected (git's `store` and `erase`, Docker's
+`store` and `erase`). Those reach the presenter like any request, and it
+answers them: `gh.git` and `oci.docker` answer with nothing and change
+nothing, since the material is the chain's, not the tool's. A write may
+refresh lapsed material first, as a read does.
+
+**Containers.** A tool running inside a container cannot reach the socket on
+the host, so a helper presentation does not work there. It never did: the
+generated configs name the host's heph binary, which a container does not have.
+Present a container's credentials as `files` or `env`.
+
+### Writing a helper presentation
+
+`helper` names the presenter component that renders it and answers the
+callback. A dict names it under `presenter`, and the rest of the dict is that
+presenter's config; a string is the shorthand for a presenter that takes no
+config:
+
+```python
+present = {"helper": {"presenter": "gh.git", "hosts": ["github.com"]}}
+present = {"helper": {"presenter": "aws", "profile": "ecr"}}
+present = {"helper": "k8s.kubernetes", "files": {"kubeconfig": "..."}}
+```
+
+`auth` reads nothing but `presenter`: the config is opaque to it, goes to the
+presenter as written, and is part of the source's resolution key in canonical
+(sorted) form.
+
+The config is typed all the same, from the presenters themselves. Each
+presenter declares the settings a helper naming it takes, each with its type
+(`PresenterDecl::helper_fields`: a string, a bool, an int, a list of strings,
+or one of a set of strings), and the engine types `helper` — in every
+signature and driver schema holding one — as one shorthand and one dict per
+registered presenter, the dict holding exactly that presenter's settings. So
+a key the named presenter does not take, or a value of the wrong type, fails
+evaluation naming the argument and the key (``argument `present` expected
+…, got map (`helper.bogus`: unknown field)``), and the editor flags it as it
+is typed. The `presenter` key picks the dict that judges the rest. A helper
+naming a component no registered plugin has is left open, so that resolving
+the credential can name the plugin to configure.
+
+The presenter still checks its own config when the credential is parsed, so
+a missing setting or a value it cannot render fails there, in the
+presenter's words, on every machine. `heph tool plugins` lists the
+presenters a workspace has. Errors name what to write instead:
+
+- no `presenter` key, an empty one, or a value that is neither a string nor a
+  dict;
+- a `dialect` key, the spelling before presenters were named: name the
+  component instead;
+- a presenter no configured plugin provides (see "A presentation needs its
+  plugin configured");
+- `auth.template` or `auth.netrc`, which are what `env`/`files` and a
+  `netrc` render through, not helpers.
+
+The `heph.auth.*` presets below write these dicts for you, and are the usual
+way to spell one.
+
+### The helper presenters
+
+One hidden subcommand, answering for whichever presenter the presentation
+names. Each protocol is a third-party grammar heph must produce byte-exactly,
+so each presenter has a pinned conformance test.
+
+| Presenter | How it is presented | Wire shape |
 |---|---|---|
 | `aws` | one config file per target, one section per AWS credential (`[default]`, or `[profile <name>]` with `profile`) naming the helper as its `credential_process`, plus `AWS_CONFIG_FILE`. With `role`, the section is a web identity instead and nothing calls back | JSON on stdout: `Version` (must be 1), `AccessKeyId`, `SecretAccessKey`, `SessionToken`, RFC 3339 `Expiration` |
 | `gcp` | an `external_account` file whose `credential_source.executable` names the helper, plus `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1` | JSON on stdout: `version`, `success`, `token_type`, the token, `expiration_time` |
-| `docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at a `docker-credential-heph` shim | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = `<token>` for an identity token |
-| `git` | `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, so no gitconfig is written and the developer's own is never touched | `key=value` lines terminated by a blank line, including `password_expiry_utc` |
-| `kubernetes` | heph writes no document: the author templates the kubeconfig and places the argv with `${helper:command}` and `${helper:args}` | the client-go `ExecCredential` object |
+| `oci.docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at a `docker-credential-heph` shim | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = the material's own, else the helper's `username` |
+| `gh.git` | `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, so no gitconfig is written and the developer's own is never touched | `key=value` lines terminated by a blank line, including `password_expiry_utc` |
+| `k8s.kubernetes` | heph writes no document: the author templates the kubeconfig and places the argv with `${helper:command}` and `${helper:args}` | the client-go `ExecCredential` object |
 
-Two wrinkles worth knowing before they surprise someone: the **Docker** dialect is
-the only presentation that touches `PATH`, because Docker resolves a helper by
-executable name; and the **git** dialect deliberately writes no file.
+Each presenter belongs to the plugin that owns its format, and needs that
+plugin in `.hephconfig` (see "Sources and presenters are plugin components").
+The same presenter renders the files a target is given and answers the helper,
+so the two cannot disagree. Before presenters were named, a helper named a
+*dialect* (`"dialect": "docker"`); the dialects are gone, and the old
+shorthands are now the components above: `"docker"` is `"oci.docker"`,
+`"git"` is `"gh.git"`, `"kubernetes"` is `"k8s.kubernetes"`.
+
+Two wrinkles worth knowing before they surprise someone: `oci.docker` is the
+only presentation that touches `PATH`, because Docker resolves a helper by
+executable name — its shim directory comes right after the target's own tools,
+so a declared tool of the same name wins; and `gh.git` deliberately writes no
+file.
 
 The `gcp` variable is not optional decoration — no Google SDK will run an
 executable credential source without it, and forgetting it by hand produces an
@@ -483,11 +696,127 @@ error from inside the SDK rather than from heph.
 | `${netrc:<field>}` | a material field as one netrc token: refused when it is empty, holds whitespace or starts with `"`, naming the field and never the value |
 | `${file:<name>}` | the absolute path of a presented file |
 | `${helper:command}` | absolute path of the heph binary |
-| `${helper:args}` | the argv tail selecting a dialect and this credential |
+| `${helper:args}` | the argv tail naming the presenter and this credential (needs a `helper` on the presentation) |
 | `$$` | a literal `$` |
 
 Substitution is single-pass, so material containing `${` is never re-interpreted.
 An unknown name is a loud error naming the credential and the field.
+
+## Sources and presenters are plugin components
+
+A source kind and a presenter are components of a plugin, registered and named
+like its drivers (`<plugin>.<local>`). The engine walks the chain, keeps the
+material, writes what a presenter rendered and answers the helper, but it
+reads no format and spawns nothing itself: a source runs its commands through
+the host's exec runner, and a presenter returns bytes the host writes.
+`tests/root/vendor_word_gate.rs` fails the build when an identifier or string
+in a generic crate (the engine, the SDK, the ABI, the config, the builtins,
+the binary) names a vendor, or when the `auth` plugin registers a function,
+parameter, presenter, kind or source named after one, outside a short
+allowlist that gives each entry's reason.
+
+**Sources.** `auth` registers the generic kinds as `auth.env`, `auth.file`,
+`auth.exec`, `auth.passthrough` and `auth.oidc`. Minting a CI OIDC token is
+`auth.oidc`'s, not the engine's. The BUILD surface is unchanged:
+`heph.auth.exec(...)` is still how a source is written, and a source's
+resolution key keeps its bytes (a golden test pins every kind and preset).
+The one exception: a presentation with a `helper` (`aws_process`, `github`,
+`docker`, `git`, a kubeconfig template) moved its key once when a helper
+started naming its presenter component, so those credentials re-acquire once
+after the upgrade.
+
+**Presenters.** Each wire format belongs to the plugin that owns the format:
+
+| Presenter | Plugin | Presents |
+|---|---|---|
+| `auth.template` | `auth` (builtin) | `env` and `files` templates |
+| `auth.netrc` | `auth` (builtin) | `heph.auth.netrc`'s merged netrc |
+| `gh.git` | `gh` | the git credential helper, `heph.auth.git`, and the helper half of `heph.auth.github` |
+| `aws` | `aws` | the AWS credential process, `heph.auth.aws_process` and `aws_web_identity`, and the per-consumer merge of every AWS credential into one config |
+| `gcp` | `gcp` | the executable credential source of an `external_account` file |
+| `k8s.kubernetes` | `k8s` | the client-go `ExecCredential` |
+| `oci.docker` | `oci` | the Docker credential helper, `heph.auth.docker` |
+
+`auth` keeps only the two generic presenters. `heph.auth.git` and
+`heph.auth.github` (a `GH_TOKEN` template plus `gh.git`) now need the `gh`
+plugin configured, like the `oci`, `aws`, `gcp` and `k8s` presets need
+theirs. The `heph.auth.*` vendor presets themselves stay in `auth` for now:
+they write `{"presenter": "<component>", …}` and nothing else of the vendor.
+
+**A presenter checks its own config.** `check` runs on each presentation's
+slice of a declaration when the credential is parsed, before anything is
+acquired: it refuses a config the presenter cannot render (an unknown key, a
+`${read://…}` where a literal is needed, a template naming nothing it holds),
+in its own words. It also returns the **claims** that presentation makes on a
+consumer — keys such as an AWS profile name — and the host enforces them
+without knowing what they mean:
+
+- two credentials of one consumer may not claim one key of one presenter; the
+  presenter supplies the sentence that says why;
+- a presenter that declares `uniform_claims` needs every source of one
+  credential to make the same claims, so a tool does not select a different
+  identity depending on which source won;
+- a presenter that declares an `env_claim` names the environment variables
+  through which a tool reads its identity without it: a presentation setting
+  one in `env` counts as presenting through that presenter (making the claim
+  the declaration names, if any), and may not sit beside a presentation
+  through it, in the same presentation or on another credential of the
+  consumer.
+
+The AWS rules under "Two AWS accounts on one target" are the `aws` plugin's
+claims; nothing in the host or in `auth` knows them.
+
+**A presentation needs its plugin configured.** The host does not link the
+vendor presenters. `aws`, `gcp` and `k8s` ship as cdylibs of their own
+(`heph-aws-plugin`, `heph-gcp-plugin`, `heph-k8s-plugin`, beside the
+`heph-oci-plugin` and `heph-gh-plugin` assets), and the `oci` cdylib carries
+`oci.docker` beside its drivers. A workspace that presents through one adds
+that plugin's entry to `plugins:` in `.hephconfig`. Without it, a consumer of
+the credential is refused before anything is probed or acquired, naming the
+plugin:
+
+```
+credential //auth:ghcr presents through `oci.docker`, the `oci` plugin's presenter, and this
+workspace does not configure the `oci` plugin: add its entry (`path:` or `url:` of its
+manifest) to `plugins:` in `.hephconfig`
+```
+
+`heph run`, `heph auth explain` and `heph auth login` refuse it with that
+message (`PresenterPluginMissing`, typed); `heph auth status` reports the
+credential `unavailable` and names the plugin in `needs_plugin`. A configured
+plugin that has no such presenter is a different error: the presenter is
+unknown.
+
+**A presenter is held to its declaration.** Each presenter declares, once,
+every environment variable, file, shim and config section it can produce and
+the material fields it reads. The host checks the declaration at registration
+(a reserved name such as `PATH`, `HOME`, `LD_*` or `DYLD_*` is refused there,
+naming the presenter; so is a file name with `/` or `..`, or one of the host's
+own, `bin` and `pin.json`) and every render against it. A plugin's presenter,
+a third party's included, is checked exactly as `auth`'s are. What it does
+with the material inside those names is trusted, not enforced: a presenter
+could write material to disk itself or log it (see "Redaction" for what the
+host scrubs).
+
+**Reservations are declared, not listed in the host.** Beyond the names it
+produces, a presenter declares what it owns and what nobody may carry:
+
+- `env_prefixes`: environment name prefixes it owns exclusively (`gh.git`
+  owns `GIT_CONFIG_`). No other presenter may produce a name under one, and
+  an indexed family (`GIT_CONFIG_KEY_n`) must be under one.
+- `owned_names`: names in a presentation directory it owns (`oci.docker`'s
+  `docker`, `auth.netrc`'s `netrc`). No other presenter may name one, in any
+  case.
+- `content_selectors`: environment names that select content rather than
+  carry material (a region, a project): no presenter may declare one, its
+  own declarer included (see "The rule that is easiest to get wrong"). The
+  host checks what a presenter declares; an `env` template an author writes
+  stays a convention.
+
+A prefix or a name two presenters claim is refused at registration; the host
+refuses the union of every registered declaration. None of
+these lists lives in the host or the SDK: a plugin that is not configured
+reserves nothing.
 
 ## Where it enters a run
 
@@ -496,11 +825,12 @@ result(addr)
   → cache probe            ← a HIT leaves the timeline here, having acquired nothing
   → execute
       → dep resolution
-      → scratch acquire
       → credential resolve  (which declaration, is the set coherent?)
       → credential acquire  ← material in memory; a producer source builds here
+      → scratch acquire     ← after: a producer may declare the same slot
       → execute lock → admission (cpu and a sandbox slot, at once)
-      → (material lapsed while waiting? hand both back, acquire again)
+      → (material lapsed while waiting? refresh it in place; if it cannot be,
+         hand everything back and acquire again)
       → sandbox claim
       → credential present  ← files written 0600, beside the workspace dir
       → driver run
@@ -523,9 +853,15 @@ it waits for the slot the consumer held. Only
 *presenting* happens inside the sandbox. Two costs follow: an approval prompt for
 a producer comes before the consumer's queue wait rather than after it, and
 material can lapse during that wait. Lapsed material (expired, or inside its skew
-margin) is never presented: the run hands back its lock, cpu and sandbox slot and
-acquires again, and fails naming the credential after three rounds rather than
-looping when the material lives shorter than the wait.
+margin) is never presented. The run refreshes it in place, keeping its scratch
+slots, lock, cpu and sandbox slot: a refresh re-runs the source's command from
+the resolution that produced the material, walks nothing and builds nothing, so
+it waits on nothing the run holds. A source that cannot re-run in place (a
+producer, a delegation, a command under a runner) is the one case where the run
+hands everything back and acquires again. A refresh whose command fails fails the
+run, so a failing command never runs twice. Either way the run fails naming the
+credential after three acquisitions rather than looping when the material lives
+shorter than the wait.
 
 ## Caching acquired material
 
@@ -536,7 +872,8 @@ looping when the material lives shorter than the wait.
   hour earlier.
 - **Across processes**, under `<home>/auth/` at mode `0700` with entries at
   `0600`, keyed by a resolution key over the address, the chosen source's whole
-  declaration (`when` included), and the resolution keys of the credentials that
+  declaration (`when` included; for a producer, its definition hash too), and
+  the resolution keys of the credentials that
   led there. Mechanically this is what `~/.aws/cli/cache` already is — heph is not
   inventing a mechanism, only owning one — with one difference worth stating:
   `<home>` is the *workspace's* home (`.heph` unless `homeDir` says
@@ -550,6 +887,16 @@ command reads are not keyed: a committed `tools/aws/config` that changes keeps
 the cached material, as an edited `~/.aws/config` always has. That is an
 accepted exemption. To recover, run `heph auth login --force <addr>`, which
 forgets the cached material, or wait for it to expire.
+
+A producer source's material is keyed by the declaration that names the
+producer `P` and by `P`'s *definition* hash, as an `exec` source's is by its
+command: edit `P`'s definition (its command, its role argument) and the next
+`heph` fetches again. `P`'s input hash is not in the key, so editing `P`'s
+sources, or anything else `P` reads, keeps the cached material, and the
+identity it carries, until it expires or `heph auth login --force <addr>`
+forgets it. This is the same accepted exemption as an `exec` source's files.
+The definition joined the key in one release, so every stored producer entry
+was fetched once more after that upgrade.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so material derived under two different tokens that arrived
@@ -568,6 +915,32 @@ whether they have an expiry. They are staged under `<home>/auth/files/live/<pid>
 only once the material has earned the right to outlive the process. An unbounded
 producer credential works for the whole run; what it does not do is leave a
 `0600` secret behind that only `heph auth logout` would collect.
+
+**Every entry is written under a key some later run reads.** A key is derived
+from the declarations alone, along the chain the credential was reached by,
+and a credential a source names is presented to that source's command under
+the chain it was first fetched with, so it is fetched once and filed once.
+The same declarations therefore ask, on the next run, for every key this one
+wrote. (An earlier `heph` re-fetched it when presenting it, under a chain that
+already held its own key: its source ran twice, and the second entry was never
+read again.)
+
+An entry nothing asks for again — its declaration changed, so its key did, or
+an earlier `heph` filed it as such a second fetch — would otherwise stay until
+`heph auth logout`. The store cannot tell which
+keys a workspace can still produce (a key is a digest, and an entry records no
+parents), so it sweeps what no process could be *served* instead. The first
+time an engine reaches the disk tier, it starts a sweep off the build that
+removes every entry `get` would refuse at that moment (lapsed, inside its skew
+margin, or with no expiry) with its files; every `files/<key>` whose entry is
+gone; and the staged files of dead processes. It keeps a usable entry, an entry
+that does not parse (a write may be in flight), an entry in another store
+format, and any name that is not a resolution key. Each key is removed only
+under its acquisition lock, taken without waiting — a key whose lock is held
+is skipped — and only after its entry is read again under that lock, so an
+acquisition's fresh write is never taken for the stale entry it replaced. An
+orphan therefore lasts until the first `heph` process to acquire a credential
+after it lapses, not until logout.
 
 ## Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
 
@@ -648,11 +1021,26 @@ consumer.
 The answer is sent as basic auth, which is how a registry takes a token: as the
 password, under a username the registry chooses. ghcr.io and GitLab accept any
 name, Google Artifact Registry wants `oauth2accesstoken`, ECR wants `AWS`, and
-Docker Hub wants your account name. **Material with no `username` is refused.**
-The helper answers it with the docker CLI's `<token>` marker, which means an
-OAuth refresh token to exchange. Sent as-is, it would be a raw bearer token that
+Docker Hub wants your account name. A token source cannot know that name, so
+the presentation supplies it: `heph.auth.docker(registries, username = None)`.
+The material's own `username` wins, since it is the identity's; `username`
+stands in for one the material lacks:
+
+```python
+# Artifact Registry: a gcloud access token, under `oauth2accesstoken`.
+present = heph.auth.docker(["europe-docker.pkg.dev"], username = "oauth2accesstoken")
+# ghcr.io: a GitHub token, under any name.
+present = heph.auth.docker(["ghcr.io"], username = "x-access-token")
+```
+
+**Without `username`, the presentation accepts only `basic` material** (a
+`username` and a password or token), so a token-only (`bearer`) source is
+refused at parse by the kind check, and the refusal says to pass `username`.
+A source whose yield is known only at acquire is refused there, before
+anything is presented. The docker CLI's `<token>` marker (an OAuth refresh
+token to exchange) is never answered implicitly: sent as-is, a bearer token
 skips the registry's token exchange, which registries reject for a personal
-access token. The error names the missing field.
+access token. Ask for it with `username = "<token>"`.
 
 The declared path always authenticates with basic auth. `ambient_credentials`
 turns a Docker `identitytoken` into a bearer token, as the ambient lookup always
@@ -808,11 +1196,11 @@ restores reproducibility, not access control.
 
 | Command | Does |
 |---|---|
-| `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. `--json` is an array, one `{addr, state, source, expires_at, login}` per credential; the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
-| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won. `--json` is `{addr, sources}`, one entry per source in chain order; it exits 0 when nothing applies. |
+| `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin}` per credential (`expires_at`, `login` and `needs_plugin` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
+| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources}`, one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`); it exits 0 when nothing applies. |
 | `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
-| `heph __auth-helper` | hidden. Speaks one callback dialect; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
+| `heph __auth-helper <presenter>` | hidden. Forwards the calling tool's operation and stdin to the run, and prints the named presenter's answer, in whichever credential-helper protocol that presenter speaks; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
 
 **A build never signs anyone in.** It fails with the exact command to run, and a
 human runs `heph auth login`, where heph owns the terminal because it is the only
@@ -845,9 +1233,9 @@ material is held: its credentials' and the credentials their sources need
 was handed is recorded scrubbed. The consumer's run log is scrubbed of the same
 set, not only of the values presented to it: a presented token minted from a
 source's own credential can carry that credential, and a run that prints a part
-of it is scrubbed too. A refresh a credential helper calls back from
-inside the sandbox has no consumer in hand, and its material does not reach that
-scrub yet.
+of it is scrubbed too. A refresh the helper socket runs for a lapsed
+credential has no consumer in hand, and its material does not reach that scrub
+yet.
 
 A source command that fails has its **stderr recorded**: the failure keeps its
 last 20 lines (at most 4 KiB, saying how many earlier lines are not shown), and
@@ -862,6 +1250,21 @@ on the producer) are scrubbed from the producer's own records and log, not from
 the consumer's. A consumer whose failure or log quotes the producer's
 credentials shows them unscrubbed. The producer's material, what the credential
 presents, is scrubbed as usual; only the producer's own identity is not.
+
+**A plugin's log lines are scrubbed too.** A cdylib plugin's `tracing` reaches
+the host through its log sink, and a presenter, a source or a driver in one
+could log material it was handed. The host scrubs every event a plugin
+forwards (its message, which carries the plugin's fields as rendered, and its
+target) against a live redaction set before it is emitted. The engine adds a
+material's values to that set as the material enters the process: a store
+hit, an acquire (a chain walk's winner and a helper refresh alike) and every
+hand-out to a consumer. The set is process-wide, because another engine in the
+same process may hold the same material, and bounded at 1,024 values, dropping
+the oldest: a long-lived process that keeps refreshing tokens drops the one
+replaced longest ago. It is as best-effort as the rest of this section, and
+then some: each event is scrubbed whole, so a value split across two events
+passes, and so does one logged before the host had it, such as a source
+logging what it is about to return.
 
 The scrubber holds back `len(longest secret) - 1` bytes across every read
 boundary, because a token can arrive split across two chunks with nothing wrong
@@ -913,11 +1316,13 @@ more than is true:
   to the durable local cache above its per-entry cap. `cache = False` keeps them
   off the shared remote — the exposure that crosses machines — but not off this
   disk. heph cannot detect the mistake.
-- **A helper refresh runs inside the target's sandbox.** The host pins which
-  source it chose, so a callback can never *silently* pick a different identity —
-  but a source that needs `$HOME`, a vendor session or a CI OIDC endpoint cannot
-  re-acquire there, and says so rather than guessing. A credential that must
-  survive expiry mid-run needs a source that can be re-run from nothing.
+- **A helper refresh uses only the source the host chose.** It runs in the
+  host, not in the sandbox, and re-runs the resolution that produced the
+  material, so a callback can never *silently* pick a different identity. If
+  that source no longer works when the material lapses (a vendor session that
+  ended, a CI OIDC endpoint gone), the refresh fails with that source's error
+  rather than falling through to the next source. A source only a walk can run
+  again is refused as `RefreshCannot`.
 - **An acquire subprocess gets a fixed environment**: `PATH`, `HOME`, `TMPDIR`,
   `LANG`, `LC_ALL`, `TERM`, plus its source's own `env` and whatever its own
   `credentials` present. Not the
@@ -977,6 +1382,24 @@ runs its target with no identity, which either fails much later with a message
 from someone else's SDK or succeeds against whatever ambient identity the host
 had. Nothing is silently wrong in the *cache* — a credential contributes nothing
 to any hash in either direction — what is lost is the identity itself.
+
+`ABI_SEMVER` 0.24.0 → 0.25.0, a break: presenters and source kinds cross the
+seam. `PluginComponents` gained `presenters` and `sources`, so
+`MIN_PLUGIN_ABI` rose with it and every cdylib must be rebuilt. A call is a
+frozen `invoke(method, bytes)`: the request is the `hplugin::credential` type
+as JSON and the reply an envelope of the JSON answer or a `plugin.v1.Error`
+(`plugin_stabby::credential_wire`), so a later method is a new id, not a layout
+change. A presenter is synchronous and its declaration is read once, at load.
+A source's probe and acquire get a context the host answers (the workspace
+root, an environment lookup, a program lookup, a command run through the
+host's exec runner), so a cdylib source neither spawns a process nor reads the
+process environment. `crates/plugin-stabby/ABI_VERSIONING.md` has the entry.
+
+Within 0.25.0, a presenter gained `check` (method 6: its parse-time config
+check and the claims it makes), and its declaration the kinds it defines, the
+content selectors, env prefixes and names it reserves, `uniform_claims` and
+`env_claim`; all are JSON with defaults, so a presenter that declares none
+reads as declaring nothing and checking nothing.
 
 `example/credential/` is a worked package: a two-source chain, a credential whose
 source is a target, and a build step that leaks its own token so the redaction is

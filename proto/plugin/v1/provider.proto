@@ -177,8 +177,8 @@ message ProbeResponse {
 
 // Mirrors hcore::htvalue::signature::ParamType (recursive). Shared by function
 // signatures (function.proto) and schemas (below). `kind` is required, and a
-// scalar is never SCALAR_UNSPECIFIED; a struct field's `name` and `ty` are
-// required.
+// scalar is never SCALAR_UNSPECIFIED; a struct field's `name` and `ty`, and a
+// named type's `name` and `fallback`, are required.
 message ParamType {
   enum Scalar {
     SCALAR_UNSPECIFIED = 0;
@@ -201,6 +201,13 @@ message ParamType {
     }
     repeated Field fields = 1;
   }
+  // A type the host defines under `name` once every plugin has registered
+  // (`ParamType::Named`), standing for `fallback` until then. Both fields are
+  // required.
+  message Named {
+    string name = 1;
+    ParamType fallback = 2;
+  }
   oneof kind {
     Scalar scalar = 1;
     ParamType list = 2; // homogeneous list element type
@@ -213,6 +220,9 @@ message ParamType {
     // Since ABI 0.20.0: a peer that predates it sees no `kind` and fails the
     // decode, which is why it was a minor bump.
     string literal = 6;
+    // Since ABI 0.25.0: a peer that predates it sees no `kind` and fails the
+    // decode.
+    Named named = 7;
   }
 }
 

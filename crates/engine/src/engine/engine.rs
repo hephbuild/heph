@@ -111,9 +111,29 @@ pub struct PluginParts {
     pub functions: Vec<PluginFnDef>,
     pub hooks: Vec<Arc<dyn SDKHook>>,
     pub runners: Vec<Arc<dyn hexecrunner::registry::ExecRunner>>,
+    /// Credential presenters, each reachable as `<plugin>.<local>`.
+    pub presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
+    /// Credential source kinds, each reachable as `<plugin>.<local>`.
+    pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
 }
 
 impl PluginParts {
+    pub fn with_sources(
+        mut self,
+        sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
+    ) -> Self {
+        self.sources.extend(sources);
+        self
+    }
+
+    pub fn with_presenters(
+        mut self,
+        presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
+    ) -> Self {
+        self.presenters.extend(presenters);
+        self
+    }
+
     pub fn with_functions(mut self, functions: Vec<PluginFnDef>) -> Self {
         self.functions.extend(functions);
         self
@@ -267,6 +287,14 @@ pub struct Engine {
     /// only observed. Usually empty (a cheap no-op on the emit hot path).
     pub(crate) hooks: Vec<Arc<dyn SDKHook>>,
 
+    /// Credential presenters, by component (`<plugin>.<local>`), each with the
+    /// declaration it gave at registration, already checked.
+    pub(crate) presenters: crate::engine::credential_presenter::PresenterRegistry,
+
+    /// Credential source kinds, by component (`<plugin>.<local>`).
+    pub(crate) credential_sources:
+        HashMap<String, Arc<dyn hplugin::credential::source::CredentialSource>>,
+
     /// Live root requests by id. Shared (`Arc`) with the fs plugin's codegen
     /// reporter, which routes an event to its request without holding the
     /// engine (see `EngineCodegenReport`).
@@ -365,10 +393,27 @@ pub struct Engine {
     /// expires, and a memoized cell is computed once and kept forever. See
     /// [`CredentialCache`](crate::engine::credential::CredentialCache).
     pub(crate) credential_cache: crate::engine::credential::CredentialCache,
+    /// The parent of every credential command flight's token, cancelled when
+    /// the engine drops: a flight no waiter is attached to (D-W12) still ends
+    /// with the engine, and its command with it (§10 A2).
+    pub(crate) credential_flights: hcore::hasync::StdCancellationToken,
+    /// Test-only: how many credential walks (phase B) ran.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) credential_walks: std::sync::atomic::AtomicUsize,
+    /// Test-only: run inside a producer flight, after `lock_target(P)` and
+    /// before `execute(P)` (I-W1's T10).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) producer_flight_hook:
+        parking_lot::Mutex<Option<crate::engine::credential::ProducerFlightHook>>,
     /// Serializes acquisition across processes, per resolution key. Two
     /// concurrent `heph` invocations must not both drive an interactive vendor
     /// CLI for the same credential.
-    pub(crate) credential_lock: crate::engine::credential::CredentialLock,
+    /// Shared with the store's sweep, which runs off the build in a blocking
+    /// task and must not keep the engine alive.
+    pub(crate) credential_lock: Arc<crate::engine::credential::CredentialLock>,
+    /// The credential store's sweep runs once per engine, at its first
+    /// acquisition (`Engine::sweep_credential_store_once`).
+    pub(crate) credential_store_swept: std::sync::Once,
 
     /// Deferred option values, keyed on the *producer's* `hashin`.
     ///
@@ -546,6 +591,9 @@ impl EngineFuse {
 /// reading heph's output to EOF.
 impl Drop for Engine {
     fn drop(&mut self) {
+        // Before the runners' sessions go: a detached credential flight's
+        // command may be running in one.
+        self.credential_flights.cancel();
         self.exec_runners.shutdown_all();
     }
 }
@@ -954,8 +1002,10 @@ impl Engine {
         let credential_lock_dir = lock_dir.join("auth");
         std::fs::create_dir_all(&credential_lock_dir)
             .with_context(|| format!("create credential lock dir {credential_lock_dir:?}"))?;
-        let credential_lock =
-            crate::engine::credential::CredentialLock::new(cfg.lock_backend, credential_lock_dir);
+        let credential_lock = Arc::new(crate::engine::credential::CredentialLock::new(
+            cfg.lock_backend,
+            credential_lock_dir,
+        ));
 
         // Remote caches: backends are constructed synchronously here (no
         // network); latency ordering is measured lazily on first use.
@@ -1023,6 +1073,8 @@ impl Engine {
             drivers: vec![],
             drivers_by_name: HashMap::new(),
             hooks: vec![],
+            presenters: Default::default(),
+            credential_sources: HashMap::new(),
             requests: Arc::new(Mutex::new(HashMap::new())),
             request_ctokens: Mutex::new(HashMap::new()),
             exec_runners: Arc::new({
@@ -1071,7 +1123,13 @@ impl Engine {
             result_lock,
             scratch_lock,
             credential_cache: Default::default(),
+            credential_flights: hcore::hasync::StdCancellationToken::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            credential_walks: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            producer_flight_hook: Default::default(),
             credential_lock,
+            credential_store_swept: std::sync::Once::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),
             remote_caches,
             functions: Arc::new(FunctionRegistry::default()),
@@ -1096,7 +1154,9 @@ impl Engine {
         engine.register_plugin("auth", |_| {
             Ok(PluginParts::default()
                 .with_driver(Box::new(hbuiltins::plugincredential::Driver))
-                .with_functions(hbuiltins::plugincredential::functions::definitions()))
+                .with_functions(hbuiltins::plugincredential::functions::definitions())
+                .with_presenters(hbuiltins::plugincredential::presenters::presenters())
+                .with_sources(hbuiltins::plugincredential::sources::sources()))
         })?;
         engine.register_plugin("query", |_| {
             Ok(
@@ -1203,8 +1263,8 @@ impl Engine {
         // buildfile plugin's `heph.types.<driver>.Kwargs` read them.
         self.driver_schema_slot.seal_with(|| {
             self.drivers_by_name
-                .iter()
-                .map(|(name, d)| (name.clone(), d.driver.schema()))
+                .keys()
+                .filter_map(|name| Some((name.clone(), self.driver_schema(name)?)))
                 .collect()
         });
     }
@@ -1213,9 +1273,16 @@ impl Engine {
     /// language server (e.g. the buildfile plugin's BUILD-file LSP) to complete
     /// and document a target's driver-specific config fields. Returns
     /// `None` only for an unknown driver name; a known config-less driver returns
-    /// `Some(DriverSchema::default())` (no fields).
+    /// `Some(DriverSchema::default())` (no fields). A field's named type
+    /// ([`ParamType::Named`](hcore::htvalue::signature::ParamType::Named)) is
+    /// resolved as the functions' are, so a schema and a signature typing the
+    /// same value agree.
     pub fn driver_schema(&self, name: &str) -> Option<crate::engine::driver::DriverSchema> {
-        self.drivers_by_name.get(name).map(|d| d.driver.schema())
+        let mut schema = self.drivers_by_name.get(name)?.driver.schema();
+        for f in &mut schema.fields {
+            self.functions.resolve_type(&mut f.ty);
+        }
+        Some(schema)
     }
 
     /// Names of all registered drivers, sorted. Used by a plugin's language
@@ -1409,7 +1476,29 @@ impl Engine {
             functions,
             hooks,
             runners,
+            presenters,
+            sources,
         } = parts;
+        let presenters = self
+            .presenters
+            .prepare(name, presenters, |local| {
+                resolve_component_name(name, local, "credential presenter")
+            })
+            .with_context(|| format!("registering the credential presenters of {source}"))?;
+        let mut credential_sources = Vec::with_capacity(sources.len());
+        for s in sources {
+            let component = resolve_component_name(name, s.name(), "credential source")
+                .with_context(|| format!("registering the credential sources of {source}"))?;
+            if self.credential_sources.contains_key(&component)
+                || credential_sources.iter().any(|(c, _)| *c == component)
+            {
+                anyhow::bail!(
+                    "plugin {name:?} registers the credential source `{component}`, which is \
+                     already registered"
+                );
+            }
+            credential_sources.push((component, s));
+        }
 
         let provider = match provider {
             Some(provider) => {
@@ -1504,14 +1593,20 @@ impl Engine {
 
         // All or nothing, and refused before any other part lands. `get_mut`
         // fails only once the registry has been handed out, which sealing does.
-        Arc::get_mut(&mut self.functions)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{source} registered after the engine handed out its function registry"
-                )
-            })?
+        let registry = Arc::get_mut(&mut self.functions).ok_or_else(|| {
+            anyhow::anyhow!("{source} registered after the engine handed out its function registry")
+        })?;
+        registry
             .insert(name, functions)
             .with_context(|| format!("registering the functions of {source}"))?;
+        // A presentation's `helper` is typed by every registered presenter's
+        // settings, so each plugin adding presenters redefines it.
+        if !presenters.is_empty() {
+            registry.define_type(
+                hplugin::credential::HELPER_TYPE,
+                self.presenters.helper_ty_with(&presenters),
+            );
+        }
 
         for runner in runners {
             self.register_exec_runner(runner)
@@ -1527,6 +1622,8 @@ impl Engine {
             self.drivers_by_name.insert(driver.name.clone(), driver);
         }
         self.hooks.extend(hooks);
+        self.presenters.insert(presenters);
+        self.credential_sources.extend(credential_sources);
         self.plugins.insert(name.to_string(), info);
         Ok(())
     }
@@ -2399,6 +2496,114 @@ mod tests {
                 let registered = e.driver_schema(name).expect("registered");
                 assert_eq!(format!("{schema:?}"), format!("{registered:?}"), "{name}");
             }
+        }
+
+        /// A presentation's `helper`, wherever a signature or a driver schema
+        /// holds it, is one shorthand and one helper dict per registered
+        /// presenter, each dict exactly that presenter's declared settings —
+        /// a plugin registered after the one whose functions hold it
+        /// included.
+        #[tokio::test]
+        async fn the_helper_type_has_one_member_per_presenter_with_exactly_its_fields() {
+            use hcore::htvalue::signature::ParamType;
+            use hplugin::credential::{
+                CredentialPresenter, HelperField, HelperFieldType, PresentRequest, PresenterDecl,
+                Rendered,
+            };
+            struct Fixture(&'static str, Vec<HelperField>);
+            impl CredentialPresenter for Fixture {
+                fn name(&self) -> &str {
+                    self.0
+                }
+                fn declaration(&self) -> PresenterDecl {
+                    PresenterDecl {
+                        helper_fields: self.1.clone(),
+                        ..PresenterDecl::default()
+                    }
+                }
+                fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
+                    Ok(Rendered::default())
+                }
+            }
+            fn field(ty: &ParamType, name: &str) -> ParamType {
+                let ParamType::Struct(fields) = ty else {
+                    panic!("{} is no struct", ty.render());
+                };
+                fields
+                    .iter()
+                    .find(|f| f.name == name)
+                    .unwrap_or_else(|| panic!("no field {name}"))
+                    .ty
+                    .clone()
+            }
+
+            let (_root, mut e) = engine();
+            e.register_plugin("late", |_| {
+                Ok(PluginParts::default().with_presenters(vec![
+                    Arc::new(Fixture(
+                        "b",
+                        vec![HelperField::new("hosts", HelperFieldType::Strings)],
+                    )),
+                    Arc::new(Fixture("a", vec![])),
+                ]))
+            })
+            .expect("register");
+            e.seal_functions();
+
+            let expected =
+                hplugin::credential::helper_union(e.presenter_components().into_iter().map(|c| {
+                    let decl = e.presenter(c).expect("registered").declaration();
+                    (c, decl.helper_fields.as_slice())
+                }));
+            for component in ["late.a", "late.b"] {
+                assert!(expected.literals().contains(&component), "{component}");
+            }
+            assert!(
+                expected.matches(&hcore::htvalue::Value::Map(
+                    [
+                        (
+                            "presenter".to_string(),
+                            hcore::htvalue::Value::String("late.b".into())
+                        ),
+                        ("hosts".to_string(), hcore::htvalue::Value::List(vec![])),
+                    ]
+                    .into()
+                ))
+            );
+
+            let registry = e.function_registry();
+            let env = registry.get("auth", "env").expect("auth.env");
+            let present = env
+                .signature
+                .named
+                .iter()
+                .find(|p| p.name == "present")
+                .expect("present");
+            assert_eq!(field(&present.ty, "helper"), expected);
+            assert_eq!(field(&env.signature.returns, "present"), present.ty);
+            assert!(!env.signature.has_named());
+
+            let schema = e.driver_schema("auth.credential").expect("auth.credential");
+            let field_ty = |name: &str| {
+                schema
+                    .fields
+                    .iter()
+                    .find(|f| f.name == name)
+                    .unwrap_or_else(|| panic!("no schema field {name}"))
+                    .ty
+                    .clone()
+            };
+            assert_eq!(field(&field_ty("present"), "helper"), expected);
+            assert!(!field_ty("sources").has_named());
+            let sealed = e.sealed_driver_schemas();
+            assert_eq!(
+                sealed["auth.credential"]
+                    .fields
+                    .iter()
+                    .map(|f| &f.ty)
+                    .collect::<Vec<_>>(),
+                schema.fields.iter().map(|f| &f.ty).collect::<Vec<_>>()
+            );
         }
 
         /// D6: once the registry is sealed, registering a plugin is an error

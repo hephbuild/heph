@@ -123,15 +123,18 @@ result(addr)
   → get_def                  a scratch is an Input; no artifact
   → inputs_result_exec       dependencies resolved
   → resolve_scratch          specs read, overlaps checked
+  → acquire_credentials      material in memory; a producer source builds here
   → acquire_scratch          locks taken, lineage resolved, remote pulled if cold
   → worker permit            <- after the lock, deliberately
   → driver.run               mounts and env injected, past the ABI seam
   → guards dropped           the lock is held for the whole run
 ```
 
-Locks are taken **after** dependency resolution and **before** the worker permit.
-After deps, because a dependency needing the same slot could otherwise never get
-it. Before the permit, so a target queued on a contended slot holds no worker —
+Locks are taken **after** dependency resolution and credential acquisition, and
+**before** the worker permit. After deps, because a dependency needing the same
+slot could otherwise never get it. After credential acquisition for the same
+reason: a credential's producer source is a build, which may declare the same
+slot (see `docs/CREDENTIALS.md`). Before the permit, so a target queued on a contended slot holds no worker —
 which also makes the wait provably bounded.
 
 ### Crossing the plugin ABI

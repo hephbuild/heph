@@ -107,7 +107,7 @@ impl StableArtifactContent for HostArtifactContent {
 /// plugin's module path, which the event keeps on the host (see `hostlog`).
 pub struct HostLogSink;
 
-pub use crate::hostlog::set_plugin_log_filter;
+pub use crate::hostlog::{add_log_redaction, set_plugin_log_filter};
 
 impl HostLogSink {
     /// Wrap as an ABI-stable [`DynLogSink`] to pass over the seam.

@@ -199,9 +199,14 @@ pub fn value_from_pb(v: pb::Value) -> anyhow::Result<Value> {
 use hcore::htvalue::signature::{FnSignature, Param, ParamType, StructField};
 
 pub fn param_type_to_pb(t: &ParamType) -> pb::ParamType {
-    use pb::param_type::{Kind, Scalar, Struct, Union, r#struct};
+    use pb::param_type::{Kind, Named, Scalar, Struct, Union, r#struct};
     let scalar = |s: Scalar| Kind::Scalar(EnumValue::from(s));
     let kind = match t {
+        ParamType::Named { name, fallback } => Kind::from(Named {
+            name: Some(name.clone()),
+            fallback: param_type_to_pb(fallback).into(),
+            ..Default::default()
+        }),
         ParamType::String => scalar(Scalar::String),
         ParamType::Literal(l) => Kind::Literal(l.clone()),
         ParamType::Bool => scalar(Scalar::Bool),
@@ -240,6 +245,13 @@ pub fn param_type_from_pb(t: pb::ParamType) -> anyhow::Result<ParamType> {
     use pb::param_type::{Kind, Scalar};
     let kind = required(t.kind, "ParamType.kind")?;
     Ok(match kind {
+        Kind::Named(n) => ParamType::Named {
+            name: required(n.name, "ParamType.Named.name")?,
+            fallback: Box::new(param_type_from_pb(required_msg(
+                n.fallback,
+                "ParamType.Named.fallback",
+            )?)?),
+        },
         Kind::Literal(l) => ParamType::Literal(l),
         Kind::Scalar(s) => match known_enum(s, "ParamType.scalar")? {
             Scalar::String => ParamType::String,
@@ -3541,6 +3553,48 @@ mod tests {
             param_type_to_pb(&ParamType::literal("")).kind,
             Some(pb::param_type::Kind::Literal(String::new()))
         );
+    }
+
+    /// A named type is a kind of its own, carrying its name and its fallback,
+    /// nested anywhere.
+    #[test]
+    fn param_type_named_roundtrips() {
+        let fallback = ParamType::union(vec![ParamType::String, ParamType::map(ParamType::Int)]);
+        let named = ParamType::named("the.type", fallback);
+        let ty = ParamType::strukt(vec![("field", named.clone())]);
+        for ty in [named, ty] {
+            let wire = param_type_to_pb(&ty).encode_to_vec();
+            let back =
+                param_type_from_pb(crate::decode(&wire).expect("wire decode")).expect("decode");
+            assert_eq!(back, ty, "{}", ty.render());
+        }
+    }
+
+    /// A named type with no name or no fallback is malformed: reading it as
+    /// its fallback alone, or as a name standing for nothing, would type-check
+    /// against a type the sender never declared.
+    #[test]
+    fn param_type_named_without_its_name_or_fallback_is_refused() {
+        use pb::param_type::Kind;
+        let named = param_type_to_pb(&ParamType::named("the.type", ParamType::Int));
+        let Some(Kind::Named(whole)) = named.kind else {
+            panic!("a named type crosses as the named kind");
+        };
+        let mut no_name = whole.clone();
+        no_name.name = None;
+        let mut no_fallback = whole;
+        no_fallback.fallback = Default::default();
+        for (field, broken) in [("name", no_name), ("fallback", no_fallback)] {
+            let err = param_type_from_pb(pb::ParamType {
+                kind: Some(Kind::Named(broken)),
+                ..Default::default()
+            })
+            .expect_err("a named type missing a field must not decode");
+            assert!(
+                format!("{err:#}").contains(&format!("missing field ParamType.Named.{field}")),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

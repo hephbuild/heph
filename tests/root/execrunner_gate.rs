@@ -120,6 +120,82 @@ fn no_workspace_member_spawns_outside_the_exec_runner_seam() {
     );
 }
 
+/// A credential source starts no process itself (D25): it asks the
+/// `SourceContext` it is handed, whose `run_command` the engine implements
+/// over `hexecrunner`. The member scan above already refuses a direct spawn in
+/// any crate; this holds the stronger rule for the sources, which no other
+/// process API (std, tokio, the runner seam itself) may reach either, and
+/// checks the engine's side of the context still goes through the seam.
+#[test]
+fn run_command_goes_through_execrunner() {
+    let root = repo_root();
+    const SPAWNS: &[&str] = &[
+        "proc_exec::",
+        "hexecrunner::",
+        "std::process",
+        "tokio::process",
+        "Command::new(",
+    ];
+    let sources = root.join("crates/builtins/src/plugincredential/sources.rs");
+    let text = std::fs::read_to_string(&sources).expect("read the auth plugin's sources");
+    let code: String = text
+        .lines()
+        .map(|l| l.split_once("//").map_or(l, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let spawns: Vec<&&str> = SPAWNS.iter().filter(|p| code.contains(**p)).collect();
+    assert!(
+        spawns.is_empty(),
+        "crates/builtins/src/plugincredential/sources.rs reaches a process API \
+         ({spawns:?}); a source runs its command through `SourceContext::run_command`"
+    );
+    assert!(
+        code.contains(".run_command("),
+        "the exec source no longer asks `run_command`; this check now proves nothing"
+    );
+
+    // The engine's `SourceContext::run_command` runs the command it is asked
+    // for through the seam, with the source's runner: the command flight's
+    // context hands it to `run_flight_command`, which calls the seam. (The
+    // probe's context refuses to run a command at all.)
+    let engine = std::fs::read_to_string(root.join("crates/engine/src/engine/credential.rs"))
+        .expect("read the engine's credential module");
+    // The body of the item that starts at `marker`, up to the closing brace
+    // at `indent`.
+    let body_of = |marker: &str, indent: &str| -> Option<String> {
+        let (_, rest) = engine.split_once(marker)?;
+        let end = format!("\n{indent}}}\n");
+        Some(
+            rest.split_once(end.as_str())
+                .map_or(rest, |(b, _)| b)
+                .to_owned(),
+        )
+    };
+    let ctx = body_of("impl SourceContext for FlightSourceCtx", "").expect(
+        "crates/engine/src/engine/credential.rs has no `impl SourceContext for \
+         FlightSourceCtx`: the context a source runs its command in was renamed or \
+         moved; point this gate at its successor",
+    );
+    let run_command = ctx
+        .split_once("async fn run_command(")
+        .map(|(_, rest)| rest.split_once("\n    }\n").map_or(rest, |(b, _)| b))
+        .expect("FlightSourceCtx implements `run_command`");
+    assert!(
+        run_command.contains("run_flight_command("),
+        "FlightSourceCtx::run_command no longer calls `run_flight_command`; point \
+         this gate at the function that now carries the command to hexecrunner"
+    );
+    let body = body_of("async fn run_flight_command(", "    ").expect(
+        "the engine's `run_flight_command` was renamed or moved; point this gate \
+         at the function behind FlightSourceCtx::run_command",
+    );
+    assert!(
+        body.contains("hexecrunner::output(") && body.contains("RunnerRef::"),
+        "run_flight_command, behind the sources' `run_command`, no longer goes \
+         through hexecrunner with the source's runner"
+    );
+}
+
 /// The allowlist must not rot into a list of crates that merely happen to
 /// mention `proc_exec`. Both entries exist for a stated reason; if one stops
 /// spawning, it should leave the list.
