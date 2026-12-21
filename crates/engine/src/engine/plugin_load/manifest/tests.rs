@@ -577,6 +577,34 @@ fn native_entries_one_asset() {
     );
 }
 
+/// Every component kind a plugin can return is an `entries` key, the
+/// credential and cache-backend kinds included, so a library that serves
+/// them can list exactly what it returns.
+#[test]
+fn entries_every_component_kind() {
+    let mut v = native();
+    v["entries"] = json!({
+        "cache_backends": "lib",
+        "sources": "lib",
+        "presenters": "lib",
+        "runners": "lib",
+        "hooks": "lib",
+        "functions": "lib",
+        "drivers": "lib",
+        "providers": "lib"
+    });
+    let m = parse(&v).expect("every kind parses");
+    let kinds: Vec<EntryKind> = m.entries.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, EntryKind::ALL);
+    for kind in EntryKind::ALL {
+        assert_eq!(EntryKind::from_key(kind.key()), Some(kind));
+    }
+    assert_eq!(
+        EntryKind::ALL.map(EntryKind::key)[5..],
+        ["presenters", "sources", "cache_backends"]
+    );
+}
+
 #[test]
 fn plugin_name_reserved() {
     for name in ["plugin", "core"] {
