@@ -453,8 +453,8 @@ pub fn new_engine(
 
 /// [`new_engine`] for a command that must work while a remote cache's
 /// backend plugin is missing: one that uses no cache (`heph auth`, `heph
-/// query`, the graph `inspect`s, `heph log`, `heph tool plugin list`, the
-/// LSP).
+/// query`, the graph `inspect`s, `heph log`, `heph tool plugin list` and
+/// `add`, the LSP).
 /// Such a cache is left out with a warning instead of refusing to start
 /// (D23). Every other cache is kept, so signing in still fetches tools
 /// through them (D13).

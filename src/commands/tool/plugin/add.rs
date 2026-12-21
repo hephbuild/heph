@@ -224,7 +224,10 @@ async fn execute_async(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     let (root, _) = bootstrap::workspace_plugins()?;
-    let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
+    // Reads and writes no remote cache, and may be adding the very plugin
+    // that serves a configured cache's scheme: a missing backend must not
+    // stop it (D23).
+    let (engine, _shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     let added = add(&engine, &root, &args.url).await?;
     let mut out = std::io::stdout().lock();
     for line in render_text(&added) {
