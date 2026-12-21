@@ -1886,7 +1886,7 @@ fn native_plugin_from_store() {
         ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
             .expect("write config");
 
-        let out = ws.run(&dist, &["tool", "plugins"]).expect("run");
+        let out = ws.run(&dist, &["tool", "plugin", "list"]).expect("run");
         assert!(
             out.status.success(),
             "encoded={encoded}: {}",
@@ -1924,7 +1924,7 @@ fn native_plugin_from_store() {
         .expect("write manifest");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
         .expect("write config");
-    let out = ws.run(&dist, &["tool", "plugins"]).expect("run");
+    let out = ws.run(&dist, &["tool", "plugin", "list"]).expect("run");
     assert!(
         !out.status.success(),
         "loaded a plugin returning {dropped}, which its entries do not list: {}",
