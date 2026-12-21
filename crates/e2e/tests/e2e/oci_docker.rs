@@ -1125,11 +1125,12 @@ target(name = "load_other", driver = "oci.load", image = ":other_img", tag = "{t
 }
 
 /// Removes a test's tag, and the untagged images it names, from the shared
-/// daemon when the test ends — passed, failed or panicked.
-struct DaemonCleanup {
-    tag: String,
+/// daemon when the test ends — passed, failed or panicked. `oci_runner.rs`
+/// uses it for its own per-test tags.
+pub(crate) struct DaemonCleanup {
+    pub(crate) tag: String,
     /// Removed without `-f`, so an image some other name still holds stays.
-    images: Vec<String>,
+    pub(crate) images: Vec<String>,
 }
 
 impl Drop for DaemonCleanup {
