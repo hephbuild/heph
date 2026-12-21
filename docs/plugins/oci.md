@@ -25,7 +25,7 @@ It is not built into heph. `<version>` is a heph release, and the
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 
-`heph tool plugins` lists it once it loads, with `heph.oci.docker`, and
+`heph tool plugin list` lists it once it loads, with `heph.oci.docker`, and
 `heph inspect functions` prints the function's documentation.
 
 Without it, a consumer of a credential presenting through `oci.docker` is
