@@ -44,8 +44,6 @@ pub type StoreErrorClassifier = fn(object_store::Error) -> object_store::Error;
 pub struct ObjStoreBackend {
     store: Arc<dyn ObjectStore>,
     prefix: ObjPath,
-    /// See [`ObjStoreBackend::auth_remedy`].
-    remedy: Option<&'static str>,
     /// See [`ObjStoreBackend::with_store_error_classifier`].
     classify: StoreErrorClassifier,
     /// See [`ObjStoreBackend::with_read_counter`].
@@ -55,32 +53,20 @@ pub struct ObjStoreBackend {
 impl ObjStoreBackend {
     /// A backend over `store`, its keys under `prefix`. `max_concurrency` caps
     /// in-flight requests to the store via [`LimitStore`], so a wide build
-    /// fan-out can't open thousands of simultaneous connections. `remedy`: see
-    /// [`ObjStoreBackend::auth_remedy`].
-    pub fn new(
-        store: Box<dyn ObjectStore>,
-        prefix: ObjPath,
-        remedy: Option<&'static str>,
-        max_concurrency: usize,
-    ) -> Self {
+    /// fan-out can't open thousands of simultaneous connections.
+    pub fn new(store: Box<dyn ObjectStore>, prefix: ObjPath, max_concurrency: usize) -> Self {
         Self::over(
             Arc::new(LimitStore::new(store, max_concurrency)),
             prefix,
-            remedy,
         )
     }
 
     /// [`new`](Self::new) over a store taken as is, with no request bound of
     /// its own.
-    pub fn over(
-        store: Arc<dyn ObjectStore>,
-        prefix: ObjPath,
-        remedy: Option<&'static str>,
-    ) -> Self {
+    pub fn over(store: Arc<dyn ObjectStore>, prefix: ObjPath) -> Self {
         Self {
             store,
             prefix,
-            remedy,
             classify: std::convert::identity,
             read_counter: None,
         }
@@ -278,14 +264,6 @@ where
 }
 
 impl ObjStoreBackend {
-    /// The command that renews this backend's credential (`az login`), shown
-    /// when it is refused. Only for a credential with a known way to renew it
-    /// — a CLI login — and `None` otherwise: a remedy that is a guess sends the
-    /// user the wrong way.
-    pub fn auth_remedy(&self) -> Option<&'static str> {
-        self.remedy
-    }
-
     /// `key`'s object as a stream bounded by [`INACTIVITY_TIMEOUT`], with its
     /// size; `None` when there is no such object. The open is bounded by
     /// [`OPEN_TIMEOUT`].

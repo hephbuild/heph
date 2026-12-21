@@ -174,7 +174,6 @@ pub fn build(req: &OpenRequest, ctx: Arc<dyn BackendContext>) -> anyhow::Result<
     Ok(ObjStoreBackend::new(
         Box::new(store),
         prefix,
-        None,
         req.concurrency.max(1),
     ))
 }

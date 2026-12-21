@@ -507,17 +507,17 @@ fn elapsed_ms() -> u64 {
 /// chain: it is the kind, not a cause, and the backend's own words say the
 /// same thing.
 ///
-/// An `https://` cache with no `credential:` ([`unsigned_https`]) is sent
-/// unsigned, so a refusal may be a store that wants signing: the warning
-/// ends with [`UNSIGNED_HTTPS_HINT`]. A plugin that claims its store's hosts
-/// refuses such a URI at startup, but only once it is configured.
+/// A cache with no `credential:` is sent unsigned, so a refusal may be a
+/// store that wants signing: the warning ends with what `unsigned` says
+/// about it ([`Unsigned`]). The hint comes after the error text, which alone
+/// is cut to [`WARNING_DETAIL_MAX_CHARS`], so a long error never cuts it.
 ///
 /// [`auth_remedy`]: ConfiguredCache::auth_remedy
 pub(crate) fn auth_warning(
     cache: &str,
     e: &anyhow::Error,
     remedy: Option<&str>,
-    unsigned_https: bool,
+    unsigned: &Unsigned,
 ) -> String {
     let (reason, condensed) = match refusal_reason(e) {
         Some(reason) => (reason, true),
@@ -536,20 +536,68 @@ pub(crate) fn auth_warning(
         msg.push_str(remedy);
         msg.push('`');
     }
-    if unsigned_https {
-        msg.push_str(UNSIGNED_HTTPS_HINT);
+    match unsigned {
+        Unsigned::No => {}
+        Unsigned::Https => msg.push_str(UNSIGNED_HTTPS_HINT),
+        Unsigned::Plugin { accepts } => {
+            msg.push_str(UNSIGNED_PLUGIN_HINT);
+            for (i, kind) in accepts.iter().enumerate() {
+                if i > 0 {
+                    msg.push_str(" or ");
+                }
+                msg.push('`');
+                msg.push_str(kind);
+                msg.push('`');
+            }
+            msg.push_str(" material as `credential:` under the cache in .hephconfig");
+        }
     }
     msg
 }
 
-/// Whether `def`'s requests go out unsigned over `https://`: core's own HTTP
-/// backend with no `credential:`.
-fn unsigned_https(def: &RemoteCacheDef) -> bool {
-    def.credential.is_none()
-        && def
-            .uri
-            .get(..8)
-            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+/// Whether a cache's requests go out unsigned, and so what the end of its
+/// [`auth_warning`] says about signing them. Worked out once, when the cache
+/// is configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unsigned {
+    /// Signed with the cache's credential, or a store with nothing to sign
+    /// (`file://`, `memory://`, plain `http://`): no hint.
+    No,
+    /// Core's HTTP backend over `https://` with no `credential:`: the host
+    /// may be a cloud object store whose plugin is not configured (one that
+    /// is refuses such a URI at startup).
+    Https,
+    /// A plugin's backend with no `credential:`. The backend sends it
+    /// unsigned ([`OpenRequest::credentialed`]); `accepts` are the material
+    /// kinds it takes from a credential, in its order of preference.
+    ///
+    /// [`OpenRequest::credentialed`]: hplugin::cache_backend::OpenRequest::credentialed
+    Plugin { accepts: Vec<String> },
+}
+
+impl Unsigned {
+    /// What `def` sends unsigned. `accepts`: the material kinds of the plugin
+    /// backend serving it, `None` for core's own backend.
+    fn of(def: &RemoteCacheDef, accepts: Option<&[String]>) -> Self {
+        if def.credential.is_some() {
+            return Self::No;
+        }
+        match accepts {
+            // A backend that takes no credential has nothing to suggest.
+            Some([]) => Self::No,
+            Some(accepts) => Self::Plugin {
+                accepts: accepts.to_vec(),
+            },
+            None if def
+                .uri
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://")) =>
+            {
+                Self::Https
+            }
+            None => Self::No,
+        }
+    }
 }
 
 /// The end of [`auth_warning`] for an `https://` cache sent unsigned.
@@ -557,6 +605,11 @@ const UNSIGNED_HTTPS_HINT: &str = " The cache has no `credential:`, so its reque
     unsigned: if its host is a cloud object store, write the URI on the scheme the store's \
     plugin serves and add that plugin to `plugins:` (`heph tool plugins` lists the schemes \
     each configured plugin serves)";
+
+/// The start of [`auth_warning`]'s end for a plugin cache sent unsigned;
+/// the kinds the backend accepts follow.
+const UNSIGNED_PLUGIN_HINT: &str = " The cache has no `credential:`, so its requests are \
+    unsigned: to sign them, name an `auth.credential` target with ";
 
 /// Longest error text a warning carries, in chars. A response body the
 /// reason parser does not recognize (a proxy's HTML page) can be kilobytes.
@@ -707,6 +760,8 @@ struct ConfiguredCache {
     /// Set when the cache names a credential: the cache is skipped until the
     /// credential's first fetch enables it.
     credential: Option<Arc<CacheCredentialCell>>,
+    /// Whether its requests go out unsigned, for its auth warning.
+    unsigned: Unsigned,
 }
 
 impl ConfiguredCache {
@@ -722,19 +777,22 @@ impl ConfiguredCache {
                 crate::engine::remote_cache_credential::Accepts::http_for_tests(),
             )
         });
-        Self::with_credential(def, backend.into_backend(), Arc::default(), credential)
+        Self::with_credential(def, backend.into_backend(), Arc::default(), credential, None)
     }
 
     /// A cache over `backend`, whose client reads `credential` (the cell made
     /// by [`CacheCredentialCell::for_def`] for `def`), with the backend's
-    /// sign-in `remedy`.
+    /// sign-in `remedy`. `accepts`: the material kinds of the plugin backend
+    /// serving it, `None` for core's own.
     fn with_credential(
         def: RemoteCacheDef,
         backend: Arc<dyn CacheBackend>,
         remedy: Arc<std::sync::OnceLock<String>>,
         credential: Option<Arc<CacheCredentialCell>>,
+        accepts: Option<&[String]>,
     ) -> Self {
         let (reserve, shared) = split_request_budget(def.concurrency);
+        let unsigned = Unsigned::of(&def, accepts);
         Self {
             def,
             backend,
@@ -743,6 +801,7 @@ impl ConfiguredCache {
             meta_reserve: Semaphore::new(reserve),
             shared_slots: Semaphore::new(shared),
             credential,
+            unsigned,
         }
     }
 
@@ -875,12 +934,7 @@ impl ConfiguredCache {
                     cache = %self.def.name,
                     op,
                     "{}",
-                    auth_warning(
-                        &self.def.name,
-                        e,
-                        self.auth_remedy(),
-                        unsigned_https(&self.def)
-                    ),
+                    auth_warning(&self.def.name, e, self.auth_remedy(), &self.unsigned),
                 );
                 debug!(
                     cache = %self.def.name,
@@ -1324,6 +1378,7 @@ impl RemoteCacheSet {
                         Arc::new(backend),
                         remedy,
                         credential,
+                        Some(&registered.decl.accepts),
                     ));
                     kept.push(def.clone());
                     continue;
@@ -1372,17 +1427,14 @@ impl RemoteCacheSet {
                 },
             )
             .with_context(|| format!("configure remote cache `{}`", def.name))?;
-            let remedy = Arc::new(
-                backend
-                    .auth_remedy()
-                    .map(|r| std::sync::OnceLock::from(r.to_owned()))
-                    .unwrap_or_default(),
-            );
+            // Core's own backend has no sign-in of its own to suggest: a
+            // credentialed cache's remedy is its credential's.
             caches.push(ConfiguredCache::with_credential(
                 def.clone(),
                 Arc::new(backend),
-                remedy,
+                Arc::default(),
                 credential,
+                None,
             ));
             kept.push(def.clone());
         }
@@ -3399,6 +3451,7 @@ mod tests {
             stub::IntoBackend::into_backend(Arc::new(FailBackend)),
             Arc::default(),
             Some(Arc::clone(&cell)),
+            None,
         );
         for reason in CacheSkipReason::ALL {
             for _ in 0..FAILURE_THRESHOLD * 2 {
@@ -3517,6 +3570,7 @@ mod tests {
             Arc::new(backend),
             remedy,
             Some(Arc::clone(&cell)),
+            None,
         );
         // Each op straight at the backend: past the first skip the cell is
         // not enabled, and the cache's own entry points would skip it
@@ -3636,13 +3690,13 @@ mod tests {
         )
         .context("open remote object k");
         assert_eq!(
-            auth_warning("main", &e, None, false),
+            auth_warning("main", &e, None, &Unsigned::No),
             "remote cache \"main\": authentication failed (open remote object k: \
              authentication failed: token file unreadable); builds continue without it \
              for the rest of this run.",
         );
         assert_eq!(
-            auth_warning("main", &e, Some("az login"), false),
+            auth_warning("main", &e, Some("az login"), &Unsigned::No),
             "remote cache \"main\": authentication failed (open remote object k: \
              authentication failed: token file unreadable); builds continue without it \
              for the rest of this run. To sign in again, run `az login`",
@@ -3653,7 +3707,7 @@ mod tests {
         let page = format!("<html>\n<body>{}</body>\n</html>", "denied ".repeat(100));
         let e = BackendFailure::auth(anyhow::anyhow!(page).context("authentication failed"))
             .context("open remote object k");
-        let msg = auth_warning("main", &e, None, false);
+        let msg = auth_warning("main", &e, None, &Unsigned::No);
         assert!(!msg.contains('\n'), "{msg}");
         assert!(msg.contains("…); builds continue"), "{msg}");
         assert!(
@@ -3669,7 +3723,7 @@ mod tests {
     fn an_unsigned_https_refusal_hints_at_a_plugin_scheme() {
         let e =
             BackendFailure::auth(anyhow::anyhow!("403 Forbidden")).context("open remote object k");
-        let msg = auth_warning("main", &e, None, true);
+        let msg = auth_warning("main", &e, None, &Unsigned::Https);
         assert!(
             msg.starts_with("remote cache \"main\": authentication failed ("),
             "{msg}"
@@ -3683,22 +3737,83 @@ mod tests {
             ),
             "{msg}"
         );
-        assert!(!auth_warning("main", &e, None, false).contains("credential:"));
+        assert!(!auth_warning("main", &e, None, &Unsigned::No).contains("credential:"));
+    }
 
-        // Only core's HTTP backend over `https://`, with no credential.
+    /// Which caches go out unsigned, and the hint each one's warning ends
+    /// with: core's HTTP backend only over `https://`, a plugin's backend
+    /// whenever the cache names no credential and the backend takes one.
+    #[test]
+    fn unsigned_is_worked_out_from_the_credential_and_the_backend() {
         let cache = |uri: &str, credential: bool| RemoteCacheDef {
             credential: credential.then(|| hmodel::htaddr::parse_addr("//auth:c").expect("addr")),
             ..def("main", uri, true, false)
         };
-        for (def, want) in [
-            (cache("https://store.example/c", false), true),
-            (cache("HTTPS://store.example/c", false), true),
-            (cache("https://store.example/c", true), false),
-            (cache("http://store.example/c", false), false),
-            (cache("blob://c/p", false), false),
+        let bearer = ["bearer".to_owned()];
+        let plugin = Unsigned::Plugin {
+            accepts: bearer.to_vec(),
+        };
+        for (def, accepts, want) in [
+            (cache("https://store.example/c", false), None, Unsigned::Https),
+            (cache("HTTPS://store.example/c", false), None, Unsigned::Https),
+            (cache("https://store.example/c", true), None, Unsigned::No),
+            (cache("http://store.example/c", false), None, Unsigned::No),
+            (cache("memory:///c", false), None, Unsigned::No),
+            (cache("blob://c/p", false), Some(&bearer[..]), plugin.clone()),
+            (cache("blob://c/p", true), Some(&bearer[..]), Unsigned::No),
+            // A backend that takes no credential: nothing to suggest.
+            (cache("blob://c/p", false), Some(&[][..]), Unsigned::No),
         ] {
-            assert_eq!(unsigned_https(&def), want, "{}", def.uri);
+            assert_eq!(Unsigned::of(&def, accepts), want, "{}", def.uri);
         }
+    }
+
+    /// A plugin cache sent unsigned and refused: the warning ends by naming
+    /// `credential:` and the material kinds its backend takes, after the
+    /// error text and whatever its cut left of it.
+    #[test]
+    fn an_unsigned_plugin_refusal_names_credential_and_the_kinds() {
+        let e = BackendFailure::auth(anyhow::anyhow!("403 Forbidden")).context("get k");
+        let one = Unsigned::Plugin {
+            accepts: vec!["bearer".to_owned()],
+        };
+        assert_eq!(
+            auth_warning("master", &e, None, &one),
+            "remote cache \"master\": authentication failed (get k: 403 Forbidden); builds \
+             continue without it for the rest of this run. The cache has no `credential:`, \
+             so its requests are unsigned: to sign them, name an `auth.credential` target \
+             with `bearer` material as `credential:` under the cache in .hephconfig",
+        );
+        let two = Unsigned::Plugin {
+            accepts: vec!["kv".to_owned(), "bearer".to_owned()],
+        };
+        assert!(
+            auth_warning("master", &e, None, &two)
+                .ends_with("with `kv` or `bearer` material as `credential:` under the cache in .hephconfig"),
+        );
+
+        // A signing setting refused at open, as the kit types it: the
+        // variable, then the same hint.
+        let refused = BackendFailure::auth(anyhow::Error::new(cache_objstore::SigningSetting {
+            variable: "HEPH_GCS_SERVICE_ACCOUNT_KEY".to_owned(),
+        }))
+        .context("open the cache backend `gcs` of plugin \"gcp\"");
+        let msg = auth_warning("master", &refused, None, &one);
+        assert!(msg.contains("`HEPH_GCS_SERVICE_ACCOUNT_KEY` would choose who signs"), "{msg}");
+        assert!(!msg.contains('…'), "{msg}");
+        assert!(
+            msg.ends_with("with `bearer` material as `credential:` under the cache in .hephconfig"),
+            "{msg}"
+        );
+
+        // An error long enough to be cut keeps the hint whole.
+        let long = BackendFailure::auth(anyhow::anyhow!("x ".repeat(1000))).context("get k");
+        let msg = auth_warning("master", &long, None, &one);
+        assert!(msg.contains("…); builds continue"), "{msg}");
+        assert!(
+            msg.ends_with("as `credential:` under the cache in .hephconfig"),
+            "{msg}"
+        );
     }
 
     #[test]

@@ -252,7 +252,7 @@ pub fn assemble(
     concurrency: usize,
 ) -> ObjStoreBackend {
     // A bound of 0 would wait forever on the first request.
-    ObjStoreBackend::new(store, prefix, None, concurrency.max(1))
+    ObjStoreBackend::new(store, prefix, concurrency.max(1))
         .with_store_error_classifier(classify_store_error)
 }
 

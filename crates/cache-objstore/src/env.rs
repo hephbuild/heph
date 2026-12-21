@@ -199,3 +199,86 @@ fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let (head, rest) = s.split_at_checked(prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then_some(rest)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hplugin::cache_backend::FailureKind;
+
+    /// A store's settings, as a test needs them: one that signs, one that
+    /// does not.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Key {
+        SecretKey,
+        Region,
+    }
+
+    impl std::str::FromStr for Key {
+        type Err = ();
+        fn from_str(s: &str) -> Result<Self, ()> {
+            match s {
+                "secret_key" | "store_secret_key" => Ok(Self::SecretKey),
+                "region" | "store_region" => Ok(Self::Region),
+                _ => Err(()),
+            }
+        }
+    }
+
+    fn signs(key: &Key) -> bool {
+        *key == Key::SecretKey
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn split(pairs: &[(&str, &str)], credentialed: bool) -> anyhow::Result<SchemeEnv> {
+        SchemeEnv::split_signing::<Key>(
+            &["HEPH_CACHE_CI_", "HEPH_X_"],
+            env(pairs),
+            Signing {
+                signs,
+                credentialed,
+            },
+        )
+    }
+
+    /// An ambient signing setting is dropped whether or not the cache names
+    /// a credential; where the store is keeps its place.
+    #[test]
+    fn an_ambient_signing_setting_is_dropped() {
+        for credentialed in [false, true] {
+            let got = split(
+                &[("STORE_SECRET_KEY", "s"), ("STORE_REGION", "r"), ("PATH", "/bin")],
+                credentialed,
+            )
+            .expect("split");
+            assert_eq!(got.ambient, env(&[("STORE_REGION", "r"), ("PATH", "/bin")]));
+            assert!(got.scoped.is_empty());
+        }
+    }
+
+    /// In heph's namespaces a signing setting is refused, typed, on a cache
+    /// naming no credential, and dropped on one that names one.
+    #[test]
+    fn a_heph_signing_setting_is_refused_without_a_credential() {
+        for name in ["HEPH_X_SECRET_KEY", "HEPH_CACHE_CI_SECRET_KEY", "heph_x_secret_key"] {
+            let Err(err) = split(&[(name, "s"), ("HEPH_X_REGION", "r")], false) else {
+                panic!("{name}: not refused");
+            };
+            assert_eq!(BackendFailure::kind_of(&err), FailureKind::Auth, "{name}");
+            let refused = err
+                .chain()
+                .find_map(|e| e.downcast_ref::<SigningSetting>())
+                .expect("typed");
+            assert_eq!(refused.variable, name);
+            assert!(format!("{err:#}").contains("`credential:`"), "{err:#}");
+        }
+        let got = split(&[("HEPH_X_SECRET_KEY", "s"), ("HEPH_X_REGION", "r")], true)
+            .expect("credentialed");
+        assert_eq!(got.scoped, env(&[("region", "r")]));
+    }
+}

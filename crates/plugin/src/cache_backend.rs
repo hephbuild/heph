@@ -73,7 +73,10 @@ pub struct OpenRequest {
     /// non-UTF-8 pairs left out, so it may hold secrets of anything.
     pub env: Vec<(String, String)>,
     /// Whether the cache names a credential. When it does, the backend gets
-    /// its material from the context and nowhere else.
+    /// its material from the context and nowhere else. When it does not, the
+    /// backend sends the cache's requests unsigned: it resolves no identity
+    /// of its own from `env`, a file or an endpoint. The host's warning on a
+    /// refused unsigned cache says to name a credential.
     pub credentialed: bool,
 }
 
@@ -127,6 +130,10 @@ pub struct Opened {
     /// The command that renews the credential this cache uses (`az login`),
     /// shown when it is refused. Only for a credential with a known way to
     /// renew it; a remedy that is a guess sends the user the wrong way.
+    ///
+    /// No backend in this tree sets it: a credentialed cache's remedy is its
+    /// credential's, and an unsigned one has nothing to renew. Kept for
+    /// compatibility with backends built against it.
     pub remedy: Option<String>,
 }
 

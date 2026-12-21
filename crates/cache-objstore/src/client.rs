@@ -126,18 +126,6 @@ pub fn transfer_opts(scheme: &str) -> Vec<(String, String)> {
     }
 }
 
-/// Whether a boolean option held as written reads as true. A flag set from the
-/// environment keeps its spelling; these are the ones object_store's own
-/// parser (`config.rs`) accepts as true.
-pub fn config_on(value: Option<String>) -> bool {
-    value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes" | "y"
-        )
-    })
-}
-
 /// Install the ring rustls crypto provider as the process-wide default, once.
 /// A reqwest built with `rustls-no-provider` (`google-cloud-auth`'s is) panics
 /// on its first TLS handshake unless a default provider is installed. "Process"

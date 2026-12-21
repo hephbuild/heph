@@ -13,6 +13,8 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct OpenReply {
     pub id: u64,
+    /// [`Opened::remedy`](super::Opened::remedy) across the seam: unused by
+    /// this tree's backends, kept so the wire shape does not change.
     pub remedy: Option<String>,
 }
 

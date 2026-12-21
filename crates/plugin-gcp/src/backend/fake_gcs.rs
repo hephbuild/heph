@@ -1,7 +1,8 @@
 //! A GCS XML API on loopback, in memory: enough of it for object_store's GCS
 //! client to get, head, put, list and multipart-upload objects. One request per
 //! connection (`connection: close`), no signatures checked; the
-//! `Authorization` header of each request is recorded.
+//! `Authorization` header of each request is recorded, and a private bucket
+//! ([`State::private`]) refuses a request without one.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,9 @@ pub(super) struct State {
     pub parts: usize,
     /// Each request's `Authorization` header, empty when absent.
     pub auth: Vec<String>,
+    /// A private bucket: a request with no `Authorization` header is
+    /// answered 401, as GCS answers an anonymous one.
+    pub private: bool,
 }
 
 /// A running fake: its base URL, to set as the store's `base_url`.
@@ -153,6 +157,11 @@ fn object_headers(size: usize) -> Vec<(&'static str, String)> {
 fn respond(req: &Request, bucket: &str, state: &Mutex<State>) -> Response {
     let mut st = state.lock().expect("fake gcs state");
     st.auth.push(req.auth.clone());
+    if st.private && req.auth.is_empty() {
+        let body = "<Error><Code>AccessDenied</Code><Message>Anonymous caller does not have \
+                    storage.objects.get access.</Message></Error>";
+        return ("401 Unauthorized", Vec::new(), body.as_bytes().to_vec());
+    }
     let bucket_root = format!("/{bucket}");
     if req.path == bucket_root && req.method == "GET" {
         return list(&st, req.query.get("prefix").map_or("", String::as_str));

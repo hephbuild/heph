@@ -145,7 +145,6 @@ async fn a_multipart_upload_takes_one_store_request_at_a_time() {
             peak: Arc::clone(&peak),
         }),
         ObjPath::from("repo"),
-        None,
     );
 
     // Several parts' worth: `BufWriter`'s default part size is 10 MiB, and
@@ -235,9 +234,9 @@ fn auth_failure_is_recognized_through_wrappers() {
 }
 
 /// D33 across the seam: the host's skip, as a backend's credential provider
-/// reports it (a store `Generic` around the context's failure), is neither
-/// made a refusal by the credential classifier nor by [`mark`], under any
-/// wrapper an op puts around it: the host reads it back as a skip.
+/// reports it (a store `Generic` around the context's failure), is not made
+/// a refusal by [`mark`], under any wrapper an op puts around it: the host
+/// reads it back as a skip.
 #[test]
 fn a_host_skip_stays_a_skip_through_the_classifiers() {
     // The SDK's shape: the marker under a link of its own, so it survives
@@ -248,17 +247,15 @@ fn a_host_skip_stays_a_skip_through_the_classifiers() {
             .context("the host's answer to material")
             .into(),
     };
-    let classified = classify_credential_error(from_ctx(), no_transient_source);
-    let classified = anyhow::Error::new(classified);
-    assert!(!is_auth_chain(&classified), "{classified:#}");
-    let marked = mark(classified.context("read remote manifest"));
+    let reported = anyhow::Error::new(from_ctx());
+    assert!(!is_auth_chain(&reported), "{reported:#}");
+    let marked = mark(reported.context("read remote manifest"));
     assert_eq!(BackendFailure::kind_of(&marked), FailureKind::Skip);
 
-    // Behind an io::Error, as `BufWriter` reports a failed upload; the
-    // classifier wrapped it as a refusal had the skip check missed it.
-    let io = std::io::Error::other(classify_credential_error(from_ctx(), no_transient_source));
+    // Behind an io::Error, as `BufWriter` reports a failed upload.
+    let io = std::io::Error::other(from_ctx());
     let marked = mark(anyhow::Error::new(io).context("upload blob"));
-    assert!(!is_auth_failure(&marked), "{marked:#}");
+    assert_eq!(BackendFailure::kind_of(&marked), FailureKind::Skip);
 
     // Even a chain some store marked as a refusal stays the host's skip.
     let both = object_store::Error::Generic {
@@ -532,7 +529,6 @@ fn hooked(hook: Hook) -> ObjStoreBackend {
             hook,
         }),
         ObjPath::from("repo"),
-        None,
     )
 }
 
@@ -570,7 +566,6 @@ async fn a_download_never_creates_its_destination() {
     let backend = ObjStoreBackend::over(
         Arc::new(object_store::memory::InMemory::new()),
         ObjPath::from("repo"),
-        None,
     );
     let src = dir.path().join("src");
     std::fs::write(&src, b"blob bytes").expect("write src");

@@ -227,4 +227,17 @@ mod tests {
             assert!(crate::is_auth_chain(&anyhow::Error::new(err)));
         }
     }
+
+    /// An unsigned cache's provider yields no credential, ever: asked (it
+    /// should not be, while the store skips signing), it refuses as a
+    /// refused credential, so a store that asked anyway disables the cache
+    /// instead of signing with something.
+    #[tokio::test]
+    async fn no_credential_refuses_as_auth() {
+        let provider = NoCredential::<String>::new("X");
+        let err = provider.get_credential().await.expect_err("never signs");
+        let err = crate::mark(anyhow::Error::new(err));
+        assert_eq!(BackendFailure::kind_of(&err), FailureKind::Auth);
+        assert!(format!("{err:#}").contains("sent unsigned"), "{err:#}");
+    }
 }

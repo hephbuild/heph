@@ -200,7 +200,7 @@ pub(super) fn from_uri_with_env(
     };
     // Read bytes are counted by the host for every backend (`watch_growth`),
     // so this one counts none of its own.
-    Ok(ObjStoreBackend::new(store, path, None, max_concurrency))
+    Ok(ObjStoreBackend::new(store, path, max_concurrency))
 }
 
 /// What an `http(s)://` cache's store is built from, typed so a test reads

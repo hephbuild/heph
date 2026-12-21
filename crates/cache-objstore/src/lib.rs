@@ -13,8 +13,7 @@
 //!   [`BackendFailure::auth`](hplugin::cache_backend::BackendFailure::auth).
 //! - The stall bounds: [`InactivityReader`] on a read, a per-write bound on an
 //!   upload, and a bound on opening an object.
-//! - The auth classifier: [`AuthError`], [`mark`], and [`auth_classifying`] for
-//!   a store's credential provider.
+//! - The auth classifier: [`AuthError`], [`is_auth_chain`] and [`mark`].
 //! - The client every networked store shares: [`NegotiatingConnector`],
 //!   [`retry_config`], [`transfer_opts`], [`build_with_opts!`].
 //! - [`SchemeEnv`]: how a store's environment is split between heph's own
@@ -34,14 +33,11 @@ mod client;
 mod env;
 mod plugin_support;
 
-pub use auth::{
-    AuthError, TransientCheck, auth_classifying, classify_credential_error, is_auth_chain, mark,
-    no_transient_source,
-};
+pub use auth::{AuthError, is_auth_chain, mark};
 pub use backend::{InactivityReader, ObjStoreBackend, ReadCounter, StoreErrorClassifier};
 pub use client::{
-    INACTIVITY_TIMEOUT, NegotiatingConnector, REQUEST_TIMEOUT, config_on,
-    ensure_rustls_provider_installed, retry_config, transfer_opts,
+    INACTIVITY_TIMEOUT, NegotiatingConnector, REQUEST_TIMEOUT, ensure_rustls_provider_installed,
+    retry_config, transfer_opts,
 };
 pub use env::{SchemeEnv, Signing, SigningSetting};
 pub use object_store;
