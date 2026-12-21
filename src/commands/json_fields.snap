@@ -107,6 +107,7 @@ auth logout	credentials[].signed_out[].source	string	free	default
 auth logout	credentials[].signed_out[].state	string	free	default
 auth logout	state	string	free	default
 auth status	addr	string	free	default
+auth status	derived	bool	free	default
 auth status	expires_at	string?	free	default
 auth status	login	[[string]]	free	default
 auth status	material	"depends_on_parent"	free	default

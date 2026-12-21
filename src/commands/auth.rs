@@ -54,11 +54,15 @@ pub struct AuthArgs {
 
 #[derive(Subcommand)]
 pub enum AuthCommands {
-    /// One row per declared credential: is it available here, from where, and
+    /// One row per root credential: is it available here, from where, and
     /// until when
     ///
-    /// The preflight. Exits non-zero unless every row is `ok`, so a caller can
-    /// branch without parsing and then parse to learn what to run.
+    /// The preflight. Exits non-zero unless every credential is `ok`, so a
+    /// caller can branch without parsing and then parse to learn what to run.
+    ///
+    /// A derived credential (a source of it names another credential) is
+    /// listed only under `--all` or when named by its address; a line under
+    /// the table counts those left out, and its exit still counts them.
     ///
     /// Probes each chain; it does not acquire anything, so it runs no vendor CLI
     /// and signs nobody in. An `ok` row says `held` with its expiry when heph
@@ -70,6 +74,8 @@ pub enum AuthCommands {
     /// `heph auth status`
     ///
     /// `heph auth status //auth/... --json`
+    ///
+    /// `heph auth status --all` — derived credentials too
     Status(StatusArgs),
     /// The whole chain walk: every source, why each was skipped, which won
     ///
@@ -86,6 +92,9 @@ pub enum AuthCommands {
     /// so an expired session behind an installed tool shows up here. `--force`
     /// signs in to the chosen source regardless.
     ///
+    /// With no address, only root credentials are checked, as `heph auth
+    /// status` lists them; `--all` checks derived ones too, after the roots.
+    ///
     /// Never requires a terminal: it runs the vendor's own command with this
     /// process's stdio attached, so a browser flow works interactively and an
     /// agent sees the URL and code on its own output.
@@ -97,7 +106,9 @@ pub enum AuthCommands {
     ///
     /// Examples:
     ///
-    /// `heph auth login` — everything that has gone stale
+    /// `heph auth login` — every root credential that has gone stale
+    ///
+    /// `heph auth login --all` — derived credentials too, after the roots
     ///
     /// `heph auth login //auth:aws` — one credential
     ///
@@ -142,6 +153,16 @@ pub struct StatusArgs {
     /// whole workspace.
     #[arg(value_name = "PACKAGE_MATCHER")]
     pub matcher: Option<String>,
+    /// List derived credentials too
+    ///
+    /// A derived credential is one a source of which names another
+    /// credential: `credentials = [...]` on the source, or a target source
+    /// naming a credential or a target that uses one. Without `--all`, only
+    /// the others (root credentials) are listed, and a line under the table
+    /// counts the rest; a credential named by its address is always listed.
+    /// The exit status counts every credential, listed or not.
+    #[arg(long)]
+    pub all: bool,
     #[command(flatten)]
     pub dashboard: DashboardArgs,
     #[command(flatten)]
@@ -161,9 +182,19 @@ pub struct ExplainArgs {
 
 #[derive(Args, Clone)]
 pub struct LoginArgs {
-    /// Credential to sign in to. Defaults to every one that has gone stale.
+    /// Credential to sign in to. Defaults to every root credential that has
+    /// gone stale (`--all`: every credential).
     #[arg(value_name = "TARGET_ADDRESS")]
     pub addr: Option<String>,
+    /// With no address, sign in to stale derived credentials too
+    ///
+    /// A derived credential is one a source of which names another
+    /// credential, as `heph auth status` lists them. Without `--all`, only
+    /// root credentials are checked: signing in to a root usually repairs
+    /// what is derived from it. With it, root credentials are signed in to
+    /// first.
+    #[arg(long, conflicts_with = "addr")]
+    pub all: bool,
     /// Sign in again even where the session still works, forgetting what heph cached for the credential
     ///
     /// To switch accounts, or when a session is broken in a way heph cannot see.
@@ -283,6 +314,11 @@ pub struct Row {
     state: State,
     /// The winning source, or the first one that could be repaired.
     source: String,
+    /// Whether the credential is derived: a source of it names another
+    /// credential ([`credential_is_derived`]). Without `--all`, `status`
+    /// lists only the credentials for which this is false, and those named
+    /// by their address.
+    derived: bool,
     /// When the cached material expires, RFC 3339; absent when unknown.
     // Absolute, never a relative `expires_in` — which is only true at the
     // moment it was emitted, and a caller that stores the answer would be
@@ -661,21 +697,25 @@ async fn status_body(
     let gaps = crate::engine::Gaps::new(args.matcher.as_deref().unwrap_or("//..."));
     let discovery = crate::engine::Discovery::keep_going_unless(fail_fast, &gaps);
     let creds = credentials_matching(&engine, &rs, &m, discovery).await?;
-
-    let mut rows = Vec::with_capacity(creds.len());
-    for (addr, def) in &creds {
-        rows.push(row_for(&engine, &rs, addr, def).await);
-    }
-    link_shared_sessions(&mut rows);
+    let listing = status_rows(&engine, &rs, &creds, &m, args.all).await;
 
     if args.out.enabled() {
-        // The TUI is off: the document goes straight to stdout.
+        // The TUI is off: the document goes straight to stdout, and the line
+        // counting what it leaves out to stderr.
         let cancelled = || rs.ctoken().is_cancelled();
-        status_json(args.out.printer(), &rows, gaps.is_empty(), &cancelled)?;
+        status_json(
+            args.out.printer(),
+            &listing.shown,
+            gaps.is_empty(),
+            &cancelled,
+        )?;
+        if let Some(note) = hidden_note(&listing.hidden) {
+            ctx.sink().write_diagnostic(&note);
+        }
     } else {
         // Rendered whole, then printed with the TUI paused: the table must not
         // land inside a live frame.
-        let out = render_status(&rows, gaps.is_empty())?;
+        let out = render_listing(&listing, gaps.is_empty())?;
         if !out.is_empty() {
             tui::paused!(ctx, { std::io::stdout().write_all(out.as_bytes()) })
                 .context("writing the credential table")?;
@@ -685,7 +725,124 @@ async fn status_body(
     // A credential the walk could not reach is not in the table at all, which
     // is worse than one that is not ok.
     crate::commands::errors::require_complete_selection(&gaps)?;
-    status_verdict(&rows)
+    // Every row, listed or not: a derived credential that is not ok still
+    // fails the exit, and the line under the table says which.
+    status_verdict(&listing)
+}
+
+/// `status`'s rows: the ones it lists, and the derived ones it leaves out
+/// without `--all`. Both are judged by [`status_verdict`].
+#[derive(Debug, Default)]
+struct Listing {
+    /// Root credentials, and derived ones under `--all` or named by address.
+    shown: Vec<Row>,
+    /// Derived credentials neither `--all` nor an address asked for.
+    hidden: Vec<Row>,
+}
+
+impl Listing {
+    /// Every row, listed or not.
+    fn all(&self) -> impl Iterator<Item = &Row> {
+        self.shown.iter().chain(&self.hidden)
+    }
+}
+
+/// The rows of `creds` (sorted by address), split as [`Listing`] says: a
+/// derived credential is listed under `all`, or when `m` names its address.
+async fn status_rows(
+    engine: &Arc<Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
+    creds: &[(Addr, CredentialDef)],
+    m: &Matcher,
+    all: bool,
+) -> Listing {
+    let mut rows = Vec::with_capacity(creds.len());
+    let mut listed = Vec::with_capacity(creds.len());
+    for (addr, def) in creds {
+        let row = row_for(engine, rs, addr, def).await;
+        listed.push(all || !row.derived || names_address(m, addr));
+        rows.push(row);
+    }
+    let mut listing = Listing::default();
+    for (row, listed) in rows.into_iter().zip(listed) {
+        if listed {
+            listing.shown.push(row);
+        } else {
+            listing.hidden.push(row);
+        }
+    }
+    // `shared_with` and `used by` are "in this listing": the listed rows.
+    link_shared_sessions(&mut listing.shown);
+    listing
+}
+
+/// Whether `m` names `addr` by its address, alone or among others: `heph
+/// auth status //auth:child` lists `//auth:child` derived or not, where a
+/// package matcher lists only the roots under it.
+fn names_address(m: &Matcher, addr: &Addr) -> bool {
+    match m {
+        Matcher::Addr(a) => a == addr,
+        Matcher::Or(ms) => ms.iter().any(|m| names_address(m, addr)),
+        _ => false,
+    }
+}
+
+/// The line under `status`'s table counting the derived credentials it left
+/// out, and naming those that are not ok (the exit counts them); `None`
+/// when it left none out.
+fn hidden_note(hidden: &[Row]) -> Option<String> {
+    let n = hidden.len();
+    if n == 0 {
+        return None;
+    }
+    let not_ok: Vec<&str> = hidden
+        .iter()
+        .filter(|r| r.state != State::Ok)
+        .map(|r| r.addr.as_str())
+        .collect();
+    let (noun, them) = if n == 1 {
+        ("credential", "it")
+    } else {
+        ("credentials", "them")
+    };
+    let failing = if not_ok.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} not ok: {})", not_ok.len(), not_ok.join(", "))
+    };
+    Some(format!(
+        "{n} derived {noun} not shown{failing}; `--all` lists {them}\n"
+    ))
+}
+
+/// `login`'s line, without `--all`, counting the derived credentials it did
+/// not check (it cannot say which are stale without checking them); `None`
+/// when there were none.
+fn skipped_note(skipped: usize) -> Option<String> {
+    let (noun, them) = match skipped {
+        0 => return None,
+        1 => ("credential", "it"),
+        _ => ("credentials", "them"),
+    };
+    Some(format!(
+        "{skipped} derived {noun} not checked; `--all` signs in to {them} too"
+    ))
+}
+
+/// What `status` prints on stdout: [`render_status`] of the listed rows,
+/// then [`hidden_note`].
+fn render_listing(listing: &Listing, complete: bool) -> anyhow::Result<String> {
+    let Some(note) = hidden_note(&listing.hidden) else {
+        return render_status(&listing.shown, complete);
+    };
+    // Nothing listed is not "no credentials here": the note says what is.
+    if listing.shown.is_empty() {
+        return Ok(note);
+    }
+    let mut out = render_status(&listing.shown, complete)?;
+    out.push('\n');
+    out.push_str(&note);
+    Ok(out)
 }
 
 /// `status --json`: the rows, closed only when the walk reached the whole
@@ -813,19 +970,80 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
 }
 
 /// The exit of `status`: non-zero unless every row is ok, so a caller can
-/// branch on the exit status and only then parse to learn what to run.
-fn status_verdict(rows: &[Row]) -> anyhow::Result<()> {
-    if rows.iter().any(|r| r.state != State::Ok) {
+/// branch on the exit status and only then parse to learn what to run. Every
+/// row counts, the ones `--all` would add included.
+fn status_verdict(listing: &Listing) -> anyhow::Result<()> {
+    let not_ok = listing.all().filter(|r| r.state != State::Ok).count();
+    if not_ok > 0 {
         anyhow::bail!(
-            "{} of {} credentials are not available here — `heph auth explain <addr>` says why",
-            rows.iter().filter(|r| r.state != State::Ok).count(),
-            rows.len()
+            "{not_ok} of {} credentials are not available here — `heph auth explain <addr>` says \
+             why",
+            listing.shown.len() + listing.hidden.len()
         );
     }
     Ok(())
 }
 
+/// The credential's row, [`Row::derived`] included.
 async fn row_for(
+    engine: &Arc<Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
+    addr: &Addr,
+    def: &CredentialDef,
+) -> Row {
+    let mut row = row_state(engine, rs, addr, def).await;
+    row.derived = credential_is_derived(engine, rs, addr, def).await;
+    row
+}
+
+/// Whether the credential at `addr` is **derived**: some source of it names
+/// another credential — its own `credentials = [...]`, or a target source
+/// naming a credential (delegation) or a producer target whose dependency
+/// closure uses credentials (the ones its key folds in). A credential that
+/// is not derived is a **root**: `heph auth status` and `heph auth login`
+/// without `--all` handle only roots.
+///
+/// *Any* source, not the one the chain would choose: which source applies is
+/// decided per host when a run walks the chain, and what is listed must not
+/// depend on it. Judged from the declarations, never from the credential
+/// store, and nothing is acquired. A producer whose closure cannot be
+/// resolved counts as not derived: a credential is never hidden because it
+/// could not be judged.
+async fn credential_is_derived(
+    engine: &Arc<Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
+    addr: &Addr,
+    def: &CredentialDef,
+) -> bool {
+    for src in &def.sources {
+        if !src.credentials.is_empty() {
+            return true;
+        }
+        let Some(target) = src
+            .target()
+            .and_then(|t| hmodel::htaddr::parse_addr_with_base(t, &addr.package).ok())
+        else {
+            continue;
+        };
+        if matches!(
+            Arc::clone(engine).get_spec(rs.clone(), &target).await,
+            Ok(s) if s.driver == DRIVER_NAME
+        ) {
+            return true;
+        }
+        match engine.producer_closure_credentials(rs, &target).await {
+            Ok(refs) if !refs.is_empty() => return true,
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(%addr, producer = %target, error = %format!("{err:#}"), "the producer's credentials could not be listed; counted as not derived");
+            }
+        }
+    }
+    false
+}
+
+/// The credential's row, with `derived` false: [`row_for`] sets it.
+async fn row_state(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
     addr: &Addr,
@@ -837,6 +1055,7 @@ async fn row_for(
     if let Err(err) = engine.check_presenter_plugins(addr, def) {
         return Row {
             addr: addr.format(),
+            derived: false,
             state: State::Unavailable,
             source: def
                 .sources
@@ -861,6 +1080,7 @@ async fn row_for(
         Err(err) => {
             return Row {
                 addr: addr.format(),
+                derived: false,
                 state: State::Unavailable,
                 source: err
                     .downcast_ref::<crate::engine::credential::ProbeTimedOut>()
@@ -909,6 +1129,7 @@ async fn row_for(
             };
             Row {
                 addr: addr.format(),
+                derived: false,
                 state: State::Ok,
                 source: step.label.clone(),
                 expires_at,
@@ -935,6 +1156,7 @@ async fn row_for(
                     let (sign_in, sign_in_error) = sign_in_view(engine, rs, addr, src).await;
                     Row {
                         addr: addr.format(),
+                        derived: false,
                         state: State::NeedsSignIn,
                         source: step.label.clone(),
                         expires_at: None,
@@ -949,6 +1171,7 @@ async fn row_for(
                 }
                 None => Row {
                     addr: addr.format(),
+                    derived: false,
                     state: State::Unavailable,
                     source: walk
                         .first()
@@ -1773,6 +1996,7 @@ async fn login(
             force: args.force,
             rechoose: args.rechoose,
         },
+        with_derived: args.all,
         fail_fast: global.fail_fast,
         out: args.out.clone(),
     };
@@ -1802,6 +2026,9 @@ struct LoginFlags {
 struct LoginJob {
     wanted: Wanted,
     flags: LoginFlags,
+    /// `--all`: under [`Wanted::All`], derived credentials too
+    /// ([`credential_is_derived`]), after the roots. Without it, only roots.
+    with_derived: bool,
     fail_fast: bool,
     out: output::JsonArgs<LoginRecord>,
 }
@@ -1990,12 +2217,15 @@ async fn login_body(
     let LoginJob {
         wanted,
         flags,
+        with_derived,
         fail_fast,
         out,
     } = job;
     let terminal = terminal.unwrap_or_else(|| Arc::new(CliTerminal::new(&ctx)));
     let rs = request_state(&engine, &ctx);
     let gaps = crate::engine::Gaps::new("//...");
+    // Derived credentials left out without `--all`.
+    let mut skipped_derived = 0usize;
     let creds = match wanted {
         Wanted::One(addr) => {
             let spec = Arc::clone(&engine).get_spec(rs.clone(), &addr).await?;
@@ -2008,7 +2238,25 @@ async fn login_body(
         }
         Wanted::All(m) => {
             let discovery = crate::engine::Discovery::keep_going_unless(fail_fast, &gaps);
-            credentials_matching(&engine, &rs, &m, discovery).await?
+            let all = credentials_matching(&engine, &rs, &m, discovery).await?;
+            // Roots first, each group by address: a derived credential's
+            // sign-in check acquires its parents, so it is judged once they
+            // were signed in to.
+            let mut roots = Vec::with_capacity(all.len());
+            let mut derived = Vec::new();
+            for (addr, def) in all {
+                if credential_is_derived(&engine, &rs, &addr, &def).await {
+                    derived.push((addr, def));
+                } else {
+                    roots.push((addr, def));
+                }
+            }
+            if with_derived {
+                roots.extend(derived);
+            } else {
+                skipped_derived = derived.len();
+            }
+            roots
         }
     };
 
@@ -2274,12 +2522,23 @@ async fn login_body(
         }
     }
     if ran == 0 && unavailable.is_empty() && gaps.is_empty() {
+        let which = if skipped_derived == 0 {
+            "declared"
+        } else {
+            "root"
+        };
         say(
             &ctx,
             json,
-            "checked every declared credential: each works here, so there is nothing to sign in to",
+            &format!(
+                "checked every {which} credential: each works here, so there is nothing to sign \
+                 in to"
+            ),
         )
         .await?;
+    }
+    if let Some(note) = skipped_note(skipped_derived) {
+        say(&ctx, json, &note).await?;
     }
     // Closed only when every credential was tried (D10): a walk with gaps,
     // or a `--fail-fast` stop, leaves it open.
@@ -3425,9 +3684,15 @@ mod tests {
     /// The status body under the line backend an agent gets — the path the
     /// command takes with no tty.
     async fn run_status(engine: Arc<Engine>, json: bool) -> anyhow::Result<()> {
+        run_status_with(engine, json, false).await
+    }
+
+    /// [`run_status`], with `--all` when `all`.
+    async fn run_status_with(engine: Arc<Engine>, json: bool, all: bool) -> anyhow::Result<()> {
         let (shutdown, _rx) = hcore::shutdown::ShutdownTrigger::new();
         let args = StatusArgs {
             matcher: None,
+            all,
             dashboard: DashboardArgs::default(),
             out: json_args(json),
         };
@@ -3702,6 +3967,7 @@ mod tests {
         LoginJob {
             wanted,
             flags,
+            with_derived: false,
             fail_fast: false,
             out: json_args(json),
         }
@@ -3956,6 +4222,203 @@ mod tests {
             hints.iter().all(|h| h.text != again),
             "no sign-in of {addr} again: {hints:?}"
         );
+    }
+
+    /// `login --all` is its own flag on `login`, and naming a credential
+    /// with it is clap's conflict; `status --all` parses beside a matcher.
+    #[test]
+    fn login_all_conflicts_with_an_address() {
+        #[derive(clap::Parser)]
+        struct Login {
+            #[command(flatten)]
+            login: LoginArgs,
+        }
+        #[derive(clap::Parser)]
+        struct Status {
+            #[command(flatten)]
+            status: StatusArgs,
+        }
+        let login = |argv: &[&str]| <Login as clap::Parser>::try_parse_from(argv).map(|c| c.login);
+        let e = login(&["login", "--all", "//x:y"])
+            .err()
+            .expect("an address and --all");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{e}");
+        let all = login(&["login", "--all"]).expect("--all alone");
+        assert!(all.all && all.addr.is_none());
+        assert!(!login(&["login"]).expect("bare").all);
+        let status = <Status as clap::Parser>::try_parse_from(["status", "--all", "//auth/..."])
+            .expect("--all and a matcher")
+            .status;
+        assert!(status.all);
+        assert_eq!(status.matcher.as_deref(), Some("//auth/..."));
+    }
+
+    /// Which credentials are derived, from their declarations: a source
+    /// naming credentials, a target source delegating to a credential, a
+    /// producer whose closure uses one; and which are roots: a plain source,
+    /// a producer using none. Any source counts, not only the first.
+    #[tokio::test]
+    async fn derived_is_any_source_naming_another_credential() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = consumers_engine_with(
+            root.path(),
+            vec![
+                ("//auth:plain", vec![env_source("VALUE")]),
+                (
+                    "//auth:needs",
+                    vec![env_source_needing("VALUE", "//auth:plain")],
+                ),
+                (
+                    "//auth:second",
+                    vec![
+                        env_source("VALUE"),
+                        env_source_needing("VALUE", "//auth:plain"),
+                    ],
+                ),
+                ("//auth:delegates", vec![s("//auth:plain")]),
+                ("//auth:delegates_rel", vec![s(":plain")]),
+                ("//auth:made", vec![s("//tools:_made")]),
+                ("//auth:made_deep", vec![s("//tools:_outer")]),
+                ("//auth:made_plain", vec![s("//tools:_plain")]),
+            ],
+            &[
+                ("//tools:_made", &["//auth:plain"]),
+                ("//tools:_outer", &[]),
+                ("//tools:_plain", &[]),
+            ],
+            &[("//tools:_outer", &["//tools:_made"])],
+        )?;
+        let rs = engine.new_state();
+        let creds = credentials_matching(
+            &engine,
+            &rs,
+            &Matcher::PackagePrefix(PkgBuf::from("")),
+            crate::engine::Discovery::KeepGoing(crate::engine::Gaps::new("//...")),
+        )
+        .await?;
+        let mut got = Vec::new();
+        for (addr, def) in &creds {
+            got.push((
+                addr.format(),
+                credential_is_derived(&engine, &rs, addr, def).await,
+            ));
+        }
+        let want = [
+            ("//auth:delegates", true),
+            ("//auth:delegates_rel", true),
+            ("//auth:made", true),
+            ("//auth:made_deep", true),
+            ("//auth:made_plain", false),
+            ("//auth:needs", true),
+            ("//auth:plain", false),
+            ("//auth:second", true),
+        ];
+        let got: Vec<(&str, bool)> = got.iter().map(|(a, d)| (a.as_str(), *d)).collect();
+        assert_eq!(got, want);
+        Ok(())
+    }
+
+    /// The parent/child/control workspace for `login`: each one's source is
+    /// stale until its sign-in leaves its marker, and the child's names the
+    /// parent. Returns the engine and the markers, in that order.
+    fn stale_family(
+        root: &std::path::Path,
+    ) -> anyhow::Result<(Arc<Engine>, [std::path::PathBuf; 3])> {
+        let marker = |name: &str| root.join(format!("{name}-signed-in"));
+        let markers = [marker("parent"), marker("child"), marker("control")];
+        let stale_until = |m: &std::path::Path| {
+            let run = format!(
+                r#"if [ -e '{m}' ]; then echo '{{"t":"tok"}}'; else echo 'session expired' >&2; exit 1; fi"#,
+                m = m.display()
+            );
+            installed_exec_source(&run, m)
+        };
+        let [parent, child, control] = &markers;
+        let child_source = match stale_until(child) {
+            Value::Map(mut m) => {
+                m.insert(
+                    "credentials".to_string(),
+                    Value::List(vec![s("//auth:parent")]),
+                );
+                Value::Map(m)
+            }
+            other => other,
+        };
+        let engine = credentials_engine(
+            root,
+            vec![
+                ("//auth:parent", vec![stale_until(parent)]),
+                ("//auth:child", vec![child_source]),
+                ("//auth:control", vec![stale_until(control)]),
+            ],
+        )?;
+        Ok((engine, markers))
+    }
+
+    async fn login_everything(engine: Arc<Engine>, with_derived: bool) -> anyhow::Result<()> {
+        let mut job = login_job(
+            Wanted::All(Matcher::PackagePrefix(PkgBuf::from(""))),
+            LoginFlags::default(),
+            false,
+        );
+        job.with_derived = with_derived;
+        let (shutdown, _rx) = hcore::shutdown::ShutdownTrigger::new();
+        let session = Arc::new(SessionSlot::new());
+        let sink = LogSink::new_direct_with(Arc::clone(&session));
+        run_with_progress("t", sink, &session, true, false, shutdown, move |ctx| {
+            login_body(engine, job, ctx, None)
+        })
+        .await
+    }
+
+    /// The user's ask, for `login`: with no address it signs in to stale
+    /// root credentials only, and says how many derived ones it did not
+    /// check; `--all` signs in to the derived ones too, after the roots, so
+    /// the child is judged once its parent works.
+    #[tokio::test]
+    async fn login_signs_in_to_root_credentials_unless_all() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (engine, [parent, child, control]) = stale_family(root.path())?;
+        login_everything(engine, false).await?;
+        assert!(parent.exists(), "the stale root //auth:parent signed in");
+        assert!(control.exists(), "the stale root //auth:control signed in");
+        assert!(!child.exists(), "the derived //auth:child was not checked");
+        assert_eq!(
+            skipped_note(1).as_deref(),
+            Some("1 derived credential not checked; `--all` signs in to it too")
+        );
+        assert_eq!(
+            skipped_note(2).as_deref(),
+            Some("2 derived credentials not checked; `--all` signs in to them too")
+        );
+        assert_eq!(skipped_note(0), None);
+
+        let root = tempfile::tempdir()?;
+        let (engine, markers) = stale_family(root.path())?;
+        login_everything(engine, true).await?;
+        for m in &markers {
+            assert!(m.exists(), "{} signed in", m.display());
+        }
+
+        // Named, a derived credential is signed in to without `--all`.
+        let root = tempfile::tempdir()?;
+        let (engine, [parent, child, control]) = stale_family(root.path())?;
+        std::fs::write(&parent, "")?;
+        let job = login_job(
+            Wanted::One(hmodel::htaddr::parse_addr("//auth:child")?),
+            LoginFlags::default(),
+            false,
+        );
+        let (shutdown, _rx) = hcore::shutdown::ShutdownTrigger::new();
+        let session = Arc::new(SessionSlot::new());
+        let sink = LogSink::new_direct_with(Arc::clone(&session));
+        run_with_progress("t", sink, &session, true, false, shutdown, move |ctx| {
+            login_body(engine, job, ctx, None)
+        })
+        .await?;
+        assert!(child.exists(), "the named derived credential signed in");
+        assert!(!control.exists(), "only the one named");
+        Ok(())
     }
 
     /// A credential its sign-in did not repair does not stop `login`: the
@@ -4354,6 +4817,7 @@ mod tests {
     fn row(addr: &str, state: State, source: &str) -> Row {
         Row {
             addr: addr.to_string(),
+            derived: false,
             state,
             source: source.to_string(),
             expires_at: None,
@@ -4393,9 +4857,9 @@ mod tests {
         assert_eq!(
             status_json_text(&rows, true),
             "[\n\
-             {\"addr\":\"//auth:aws\",\"state\":\"needs_sign_in\",\"source\":\"exec(aws)\",\"login\":[[\"aws\",\"sso\",\"login\"]]},\n\
-             {\"addr\":\"//auth:gh\",\"state\":\"ok\",\"source\":\"env(GH_TOKEN)\",\"expires_at\":\"2026-09-08T15:41:00+00:00\",\"material\":\"held\"},\n\
-             {\"addr\":\"//ci:x\",\"state\":\"unavailable\",\"source\":\"oidc(gh.actions)\"}\n\
+             {\"addr\":\"//auth:aws\",\"state\":\"needs_sign_in\",\"source\":\"exec(aws)\",\"derived\":false,\"login\":[[\"aws\",\"sso\",\"login\"]]},\n\
+             {\"addr\":\"//auth:gh\",\"state\":\"ok\",\"source\":\"env(GH_TOKEN)\",\"derived\":false,\"expires_at\":\"2026-09-08T15:41:00+00:00\",\"material\":\"held\"},\n\
+             {\"addr\":\"//ci:x\",\"state\":\"unavailable\",\"source\":\"oidc(gh.actions)\",\"derived\":false}\n\
              ]\n"
         );
         Ok(())
@@ -4605,6 +5069,182 @@ mod tests {
         assert_eq!(v["parents"], serde_json::json!(["//auth:base"]), "{v}");
         let needs = serde_json::to_value(rows.last().expect("rows"))?;
         assert!(needs.get("parents").is_none(), "{needs}");
+        Ok(())
+    }
+
+    /// An `env(var)` source that names `cred`: what makes its credential
+    /// derived.
+    fn env_source_needing(var: &str, cred: &str) -> Value {
+        Value::Map(
+            [
+                ("kind".to_string(), s("env")),
+                ("names".to_string(), Value::List(vec![s(var)])),
+                ("credentials".to_string(), Value::List(vec![s(cred)])),
+            ]
+            .into(),
+        )
+    }
+
+    /// `status`'s listing of every credential in `engine` under `m`.
+    async fn listing_of(engine: &Arc<Engine>, m: &Matcher, all: bool) -> anyhow::Result<Listing> {
+        let rs = engine.new_state();
+        let creds = credentials_matching(
+            engine,
+            &rs,
+            m,
+            crate::engine::Discovery::KeepGoing(crate::engine::Gaps::new("//...")),
+        )
+        .await?;
+        Ok(status_rows(engine, &rs, &creds, m, all).await)
+    }
+
+    fn addrs(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|r| r.addr.as_str()).collect()
+    }
+
+    /// The user's ask: `status` lists root credentials, and a line under the
+    /// table counts the derived ones it leaves out; `--all` lists every one,
+    /// each saying in `--json` whether it is derived; a credential named by
+    /// its address is listed derived or not.
+    #[tokio::test]
+    async fn status_lists_root_credentials_unless_all() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let engine = credentials_engine(
+            root.path(),
+            vec![
+                ("//auth:parent", vec![env_source("PATH")]),
+                (
+                    "//auth:child",
+                    vec![env_source_needing("PATH", "//auth:parent")],
+                ),
+                ("//auth:control", vec![env_source("PATH")]),
+            ],
+        )?;
+        let everything = Matcher::PackagePrefix(PkgBuf::from(""));
+
+        let listing = listing_of(&engine, &everything, false).await?;
+        assert_eq!(addrs(&listing.shown), ["//auth:control", "//auth:parent"]);
+        assert_eq!(addrs(&listing.hidden), ["//auth:child"]);
+        assert_eq!(
+            render_listing(&listing, true)?,
+            "//auth:control  ok             env(PATH)                not checked\n\
+             //auth:parent   ok             env(PATH)                not checked\n\
+             \n\
+             not checked: status does not run the source, so an ended session still reads ok\n\
+             `heph auth login <addr>` runs it, and signs in again if the session has ended\n\
+             \n\
+             1 derived credential not shown; `--all` lists it\n"
+        );
+        status_verdict(&listing)?;
+        run_status(Arc::clone(&engine), false).await?;
+
+        let listing = listing_of(&engine, &everything, true).await?;
+        assert_eq!(
+            addrs(&listing.shown),
+            ["//auth:child", "//auth:control", "//auth:parent"]
+        );
+        assert!(listing.hidden.is_empty());
+        assert!(!render_listing(&listing, true)?.contains("not shown"));
+        let derived: Vec<(String, serde_json::Value)> = listing
+            .shown
+            .iter()
+            .map(|r| Ok((r.addr.clone(), serde_json::to_value(r)?["derived"].clone())))
+            .collect::<anyhow::Result<_>>()?;
+        assert_eq!(
+            derived,
+            [
+                ("//auth:child".to_owned(), serde_json::json!(true)),
+                ("//auth:control".to_owned(), serde_json::json!(false)),
+                ("//auth:parent".to_owned(), serde_json::json!(false)),
+            ]
+        );
+
+        // Named by its address, through the command line's own matcher: the
+        // derived credential is listed without `--all`.
+        let named = crate::commands::utils::resolve_matcher(
+            &Some("//auth:child".to_owned()),
+            &None,
+            &None,
+            &PkgBuf::from(""),
+            true,
+        )?;
+        let listing = listing_of(&engine, &named, false).await?;
+        assert_eq!(addrs(&listing.shown), ["//auth:child"]);
+        assert!(listing.hidden.is_empty());
+        Ok(())
+    }
+
+    /// A derived credential that is not ok still fails the exit when it is
+    /// not listed, and the line under the table names it: otherwise a broken
+    /// derived credential would be silent.
+    #[tokio::test]
+    async fn status_names_a_hidden_derived_credential_that_is_not_ok() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let make = || {
+            credentials_engine(
+                root.path(),
+                vec![
+                    ("//auth:parent", vec![env_source("PATH")]),
+                    (
+                        "//auth:child",
+                        vec![env_source_needing(
+                            "HEPH_AUTH_TEST_CERTAINLY_UNSET_TOKEN",
+                            "//auth:parent",
+                        )],
+                    ),
+                    ("//auth:control", vec![env_source("PATH")]),
+                ],
+            )
+        };
+        let listing =
+            listing_of(&make()?, &Matcher::PackagePrefix(PkgBuf::from("")), false).await?;
+        assert_eq!(addrs(&listing.hidden), ["//auth:child"]);
+        assert_eq!(
+            listing.hidden.first().map(|r| r.state),
+            Some(State::Unavailable)
+        );
+        assert!(
+            render_listing(&listing, true)?.ends_with(
+                "\n1 derived credential not shown (1 not ok: //auth:child); `--all` lists it\n"
+            ),
+            "{}",
+            render_listing(&listing, true)?
+        );
+        for json in [false, true] {
+            let err = run_status(make()?, json)
+                .await
+                .expect_err("the hidden credential is not ok");
+            assert!(
+                err.to_string().contains("1 of 3 credentials"),
+                "json={json}: {err:#}"
+            );
+            run_status_with(make()?, json, true)
+                .await
+                .expect_err("listed, it still fails");
+        }
+        Ok(())
+    }
+
+    /// Only derived credentials under the matcher: nothing listed is not
+    /// "no credentials here", and the counts read in the plural.
+    #[test]
+    fn status_with_only_derived_credentials_says_so() -> anyhow::Result<()> {
+        let mut a = row("//auth:a", State::Ok, "env(A)");
+        a.derived = true;
+        let mut b = row("//auth:b", State::NeedsSignIn, "exec(b)");
+        b.derived = true;
+        let listing = Listing {
+            shown: Vec::new(),
+            hidden: vec![a, b],
+        };
+        assert_eq!(
+            render_listing(&listing, true)?,
+            "2 derived credentials not shown (1 not ok: //auth:b); `--all` lists them\n"
+        );
+        assert_eq!(
+            render_listing(&Listing::default(), true)?,
+            "no `credential` targets in this workspace\n"
+        );
         Ok(())
     }
 
@@ -5134,6 +5774,7 @@ mod tests {
     fn a_status_row_serializes_the_fix_as_data_not_prose() {
         let row = Row {
             addr: "//auth:aws".to_string(),
+            derived: false,
             state: State::NeedsSignIn,
             source: "exec(aws)".to_string(),
             expires_at: None,
@@ -5160,6 +5801,7 @@ mod tests {
     fn an_ok_row_carries_an_absolute_expiry() {
         let row = Row {
             addr: "//auth:aws".to_string(),
+            derived: false,
             state: State::Ok,
             source: "exec(aws)".to_string(),
             expires_at: Some("2026-09-08T15:41:00+00:00".to_string()),
