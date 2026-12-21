@@ -1442,6 +1442,7 @@ mod tests {
                     BadEnv::Refuse,
                     None,
                     pluginbuildfile::ShadowedChecks::default(),
+                    engine::MissingBackend::Fail,
                 )
                 .expect("production engine");
                 test_host::sees_hello(&e)
