@@ -1045,10 +1045,29 @@ fn build_target_shell_forwards_resize() {
     tool_follows_the_terminal(&mut session, "none");
 }
 
-/// The image the oci `--shell` test runs in. Built here, not pulled: a real
-/// base (the tool is bash and needs `stty`) with the marker baked into the
-/// image's environment, which a `docker exec` inherits.
-const OCI_SHELL_IMAGE: &str = "heph-bin-e2e-oci-shell:latest";
+/// The image the oci `--shell` test runs in, untagged when the test ends.
+/// Built here, not pulled: a real base (the tool is bash and needs `stty`)
+/// with the marker baked into the image's environment, which a `docker exec`
+/// inherits.
+///
+/// The tag carries the process id: the daemon can be shared with another run
+/// of this suite (two checkouts on one machine), and a build that moves a
+/// shared tag can remove the image id the other run's runner resolved before
+/// it starts its container. Removed by tag, never by id, so an image another
+/// name also holds stays.
+struct OciShellImage {
+    tag: String,
+}
+
+impl Drop for OciShellImage {
+    fn drop(&mut self) {
+        drop(
+            std::process::Command::new("docker")
+                .args(["rmi", "-f", &self.tag])
+                .output(),
+        );
+    }
+}
 
 /// A daemon that answers, not merely a `docker` on PATH — the question
 /// `crates/e2e`'s oci tests ask before running.
@@ -1060,24 +1079,29 @@ fn docker_ready() -> bool {
         .unwrap_or(false)
 }
 
-/// Build [`OCI_SHELL_IMAGE`]. A failure is the build's stderr: once a daemon
+/// Build [`OciShellImage`]. A failure is the build's stderr: once a daemon
 /// answers, a build that fails (a registry rate limit, a network blip) must
 /// fail the test rather than skip it, or the one test that runs this fix
 /// against real docker would read as a pass.
-fn build_oci_shell_image() -> Result<(), String> {
+fn build_oci_shell_image() -> Result<OciShellImage, String> {
     let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     std::fs::write(
         dir.path().join("Dockerfile"),
         "FROM debian:stable-slim\nENV XR_MARK=container\n",
     )
     .map_err(|e| format!("write Dockerfile: {e}"))?;
+    // The guard exists before the build, so a build that tagged and then
+    // failed is cleaned up too.
+    let image = OciShellImage {
+        tag: format!("heph-bin-e2e-oci-shell:{}", std::process::id()),
+    };
     let out = std::process::Command::new("docker")
-        .args(["build", "-t", OCI_SHELL_IMAGE, "."])
+        .args(["build", "-t", &image.tag, "."])
         .current_dir(dir.path())
         .output()
         .map_err(|e| format!("run docker build: {e}"))?;
     if out.status.success() {
-        Ok(())
+        Ok(image)
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
@@ -1127,10 +1151,10 @@ fn oci_runner_shell_follows_the_terminal() {
         return;
     }
     let dist = Dist::locate();
-    if let Err(stderr) = build_oci_shell_image() {
-        panic!("a docker daemon answers, but the fixture image did not build:\n{stderr}");
-    }
-    let ws = oci_workspace(&dist, OCI_SHELL_IMAGE, "");
+    let image = build_oci_shell_image().unwrap_or_else(|stderr| {
+        panic!("a docker daemon answers, but the fixture image did not build:\n{stderr}")
+    });
+    let ws = oci_workspace(&dist, &image.tag, "");
 
     let mut session = ShellSession::spawn(&dist, ws.root(), &["run", "--shell", "//pkg:tool"]);
     tool_follows_the_terminal(&mut session, "container");
