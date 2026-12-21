@@ -1563,6 +1563,59 @@ target(name = "nocred", driver = "bash", entrypoint = True, credentials = ["//au
     Ok(())
 }
 
+/// An invocation is handed no lapsed material, as a build's run is not:
+/// material its source hands back already expired fails the invocation in
+/// its credentials stage, before its tool runs or its sandbox exists, after
+/// one acquisition (acquiring again hands back the same), typed and naming
+/// the credential's source.
+#[tokio::test]
+async fn an_entrypoint_is_handed_no_lapsed_material() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("acquisitions");
+    // `"1"` is a unix timestamp in 1970: lapsed the moment it is acquired.
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{c}'; printf '{{\"token\":\"stale\",\"expires\":\"1\"}}'"],
+           fields = {{"token": "token"}}, expires = "expires")],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            c = counter.display()
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "ep", driver = "bash", entrypoint = True, credentials = ["//auth:t"],
+       run = "printf '%s' \"$T\" > \"$HEPH_TEST_OUT\"")
+"#,
+    );
+    let out = ws.dir.path().join("out.txt");
+    let err = failed(invoke(&ws.engine, request("//app:ep", ws.dir.path(), &[], &out)?).await);
+    let lapsed = hcore::hmemoizer::find::<heph::engine::credential::CredentialLapsed>(&err)
+        .with_context(|| format!("a typed lapse: {err:#}"))?;
+    assert_eq!(
+        lapsed.cause,
+        heph::engine::credential::LapseCause::LapsedWhenGot
+    );
+    assert_eq!(
+        format!("{err:#}"),
+        "credentials for //app:ep: credential //auth:t: source 1 (exec(sh)) handed back \
+         material that had already expired"
+    );
+    assert!(!out.exists(), "the tool never ran with lapsed material");
+    assert_eq!(
+        std::fs::read_to_string(&counter)?.lines().count(),
+        1,
+        "acquiring again would not help"
+    );
+    assert!(invoke_sandboxes(&ws.engine, "app", "ep").is_empty());
+    Ok(())
+}
+
 /// Refresh ahead reaches an invocation as it does a build (R-I2): a tool
 /// holding a 20 s credential presented as a file sees the file rewritten
 /// with a fresh token while it runs, before the first one expired. The

@@ -41,6 +41,7 @@ fn env_def() -> CredentialDef {
         }],
         present: None,
         ttl: None,
+        persist: true,
     }
 }
 
@@ -60,6 +61,7 @@ fn login_def() -> CredentialDef {
         }],
         present: None,
         ttl: None,
+        persist: true,
     }
 }
 
@@ -84,6 +86,7 @@ fn token(clock: &Clock, value: &str, life: Duration) -> Material {
 /// `material`, acquired `ago` before the clock's now.
 fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acquired {
     Acquired {
+        memory_only: false,
         material,
         source: "env(X)".to_string(),
         source_index: 0,
@@ -93,6 +96,7 @@ fn acquired(clock: &Clock, material: Material, key: &str, ago: Duration) -> Acqu
         from_disk: false,
         env_derived: false,
         kept: None,
+        derived_from: Vec::new().into(),
     }
 }
 

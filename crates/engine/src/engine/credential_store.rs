@@ -13,6 +13,14 @@
 //! No daemon. Same reasoning as the local build cache: a disk store plus the
 //! vendor CLIs' own caches already deliver the property people want.
 //!
+//! A credential declaring `persist = False` never reaches the disk tier, in
+//! either direction: its material, and what is derived from it
+//! (`Acquired::memory_only`), is neither written here nor read from here, so
+//! each process acquires it again. The caller decides that; this store only
+//! sees the `put`s it is handed. The root carries a `CACHEDIR.TAG` for the
+//! backup tools that honour one, and on macOS is excluded from Time Machine
+//! ([`exclude_from_backup`]). See "What is on disk" in `docs/CREDENTIALS.md`.
+//!
 //! # Two rules about what is written
 //!
 //! **Material with no expiry is never written to disk.** A one-hour session token
@@ -30,9 +38,20 @@ use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// On-disk layout version. Bumping it orphans old entries rather than
-/// misreading them.
-const STORE_FORMAT: u32 = 1;
+/// On-disk entry version. Bumping it orphans old entries rather than
+/// misreading them: [`get`](CredentialStore::get) serves only this format,
+/// and the next `put` under the key replaces the old entry.
+///
+/// 2: an entry records `derived_from`. A format-1 entry does not, so serving
+/// it would serve material derived under a credential since forgotten.
+const STORE_FORMAT: u32 = 2;
+
+/// The version folded into every [`resolution_key`]. Held apart from
+/// [`STORE_FORMAT`] so that a change to what an entry records does not move
+/// every key (`credential_keys_golden.rs` pins them): a moved key is a
+/// forced re-acquire, and a format bump already forces one by refusing the
+/// old entries.
+const KEY_FORMAT: u32 = 1;
 
 /// Material and its skew margin are the presenter seam's types: a presenter
 /// plugin reads the same `Material` the store writes.
@@ -49,6 +68,8 @@ pub struct Hit {
     /// The winning source's label, for `heph auth explain`.
     pub source: String,
     pub acquired_at: SystemTime,
+    /// The entry's `derived_from`, as it was written.
+    pub derived_from: Vec<String>,
 }
 
 /// A credential's entry as it sits on disk.
@@ -62,6 +83,22 @@ struct Entry {
     /// Unix seconds.
     acquired_at: u64,
     material: Material,
+    /// The addresses of every credential this material was derived under,
+    /// transitively, sorted: what [`CredentialStore::forget`] drops it with.
+    /// Defaulted only so `forget` still reads an older entry's `addr`; `get`
+    /// never serves one (see [`STORE_FORMAT`]).
+    #[serde(default)]
+    derived_from: Vec<String>,
+}
+
+/// What [`CredentialStore::forget`] removed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Forgotten {
+    /// Entries recorded under the credential's own address.
+    pub entries: usize,
+    /// Entries of other credentials derived under it, directly or through
+    /// another, counted by address, in address order.
+    pub derived: std::collections::BTreeMap<String, usize>,
 }
 
 /// The resolution key an entry is stored under.
@@ -74,7 +111,7 @@ struct Entry {
 pub fn resolution_key(addr: &str, source_config: &str, parents: &[String]) -> String {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = xxhash_rust::xxh3::Xxh3Default::new();
-    STORE_FORMAT.hash(&mut h);
+    KEY_FORMAT.hash(&mut h);
     addr.hash(&mut h);
     source_config.hash(&mut h);
     for p in parents {
@@ -175,6 +212,7 @@ impl CredentialStore {
     /// Called only once the material is known to carry an expiry — which is the
     /// point at which it is allowed to outlive this process.
     pub fn promote_staged(&self, key: &str) -> anyhow::Result<PathBuf> {
+        self.ensure_root()?;
         let from = self.staged_files_dir(key);
         let to = self.files_dir(key);
         drop(std::fs::remove_dir_all(&to));
@@ -192,8 +230,36 @@ impl CredentialStore {
     /// Tightening rather than trusting: a directory created by an older heph, or
     /// by a `mkdir -p` in someone's setup script, would otherwise be world-readable
     /// and nothing would ever say so.
+    ///
+    /// It also carries a `CACHEDIR.TAG` ([`write_cachedir_tag`]), on every
+    /// OS, which borg, restic and GNU tar's `--exclude-caches` skip; and on
+    /// macOS it is marked so Time Machine, which ignores the tag, skips it
+    /// ([`exclude_from_backup`]). Both on every call: a root an older heph
+    /// made is marked the first time this one writes to it.
+    ///
+    /// Both go through one descriptor of the root, opened without following
+    /// a link: a root that is a link is used, but not marked.
     pub fn ensure_root(&self) -> anyhow::Result<()> {
-        ensure_private_dir(&self.root)
+        ensure_private_dir(&self.root)?;
+        match rustix::fs::open(
+            &self.root,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => {
+                write_cachedir_tag(&fd, &self.root);
+                exclude_from_backup(&fd, &self.root);
+            }
+            Err(e) => tracing::warn!(
+                dir = %self.root.display(),
+                error = %e,
+                "could not open the credential store to exclude it from backups"
+            ),
+        }
+        Ok(())
     }
 
     /// Read a cached entry, if one exists and is still usable.
@@ -225,7 +291,31 @@ impl CredentialStore {
             material: entry.material,
             source: entry.source,
             acquired_at,
+            derived_from: entry.derived_from,
         })
+    }
+
+    /// Whether any entry recorded under `addr`, under whichever key, is
+    /// usable at `now`, as [`get`](Self::get) would judge it. Removes
+    /// nothing. For `heph auth status` and `explain`, which say the store
+    /// holds a credential's material when they cannot compute the key a run
+    /// would read it under; never for choosing an entry to serve.
+    pub fn holds_usable(&self, addr: &str, now: SystemTime) -> bool {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return false;
+        };
+        entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| read_entry(&p))
+            .any(|e| {
+                e.addr == addr
+                    && e.material.expires_at.is_some()
+                    && UNIX_EPOCH
+                        .checked_add(Duration::from_secs(e.acquired_at))
+                        .is_some_and(|at| e.material.usable_at(now, at))
+            })
     }
 
     /// Read an entry only while it is before its **own** refresh point (R-D5):
@@ -260,12 +350,17 @@ impl CredentialStore {
     /// the earlier of the two acquisition times, and is not rewritten when that
     /// is its own (R-D5): the same token re-published must neither look newer
     /// than it is, which would move its refresh point later, nor move the
-    /// entry's stamp.
+    /// entry's stamp. A changed `derived_from` is written, under the earlier
+    /// time: forgetting follows what the material was last derived under.
+    ///
+    /// `derived_from` is the addresses of every credential the material was
+    /// derived under, transitively, sorted and without duplicates.
     pub fn put(
         &self,
         key: &str,
         addr: &str,
         source: &str,
+        derived_from: &[String],
         material: &Material,
         acquired_at: SystemTime,
     ) -> anyhow::Result<bool> {
@@ -274,15 +369,17 @@ impl CredentialStore {
         }
         self.ensure_root()?;
         let path = self.entry_path(key);
-        let acquired_at = unix_secs(acquired_at);
-        // Identical and at least as old: already what would be written.
-        if read_entry(&path).is_some_and(|old| {
-            old.acquired_at <= acquired_at
-                && old.addr == addr
-                && old.source == source
-                && same_material(&old.material, material)
+        let mut acquired_at = unix_secs(acquired_at);
+        // The same material from the same source keeps the earlier time; the
+        // entry is rewritten only when that, or what it was derived under,
+        // moves.
+        if let Some(old) = read_entry(&path).filter(|old| {
+            old.addr == addr && old.source == source && same_material(&old.material, material)
         }) {
-            return Ok(true);
+            if old.acquired_at <= acquired_at && old.derived_from == derived_from {
+                return Ok(true);
+            }
+            acquired_at = acquired_at.min(old.acquired_at);
         }
         let entry = Entry {
             format: STORE_FORMAT,
@@ -290,6 +387,7 @@ impl CredentialStore {
             source: source.to_string(),
             acquired_at,
             material: material.clone(),
+            derived_from: derived_from.to_vec(),
         };
         let body = serde_json::to_vec(&entry).context("serialize credential entry")?;
         write_private_file(&path, &body)?;
@@ -298,14 +396,21 @@ impl CredentialStore {
 
     /// Drop every cached entry for one credential, under any source or parent
     /// identity. `heph auth login --force`, so the next build acquires from the
-    /// session it just signed in to rather than serving what the old one minted.
+    /// session it just signed in to rather than serving what the old one minted,
+    /// and `heph auth logout <addr>`. Returns what it removed.
     ///
     /// By the `addr` each entry records, because the key is a digest that also
     /// covers the source and the parents, and every one of those is stale.
-    pub fn forget(&self, addr: &str) -> anyhow::Result<()> {
+    /// Material derived *under* this credential (another credential whose
+    /// source, or whose source's producer target, consumed it, directly or
+    /// through another) goes too, by the `derived_from` its entry records: it
+    /// was minted from what is being forgotten. One pass, since `derived_from`
+    /// is already transitive.
+    pub fn forget(&self, addr: &str) -> anyhow::Result<Forgotten> {
+        let mut forgotten = Forgotten::default();
         let entries = match std::fs::read_dir(&self.root) {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(forgotten),
             Err(e) => return Err(e).with_context(|| format!("list {}", self.root.display())),
         };
         for entry in entries {
@@ -327,17 +432,19 @@ impl CredentialStore {
             else {
                 continue;
             };
-            if e.addr != addr {
+            let own = e.addr == addr;
+            if !own && !e.derived_from.iter().any(|p| p == addr) {
                 continue;
             }
             match std::fs::remove_file(&path) {
-                Ok(()) => {}
+                Ok(()) if own => forgotten.entries += 1,
+                Ok(()) => *forgotten.derived.entry(e.addr).or_default() += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
             }
             drop(std::fs::remove_dir_all(self.files_dir(key)));
         }
-        Ok(())
+        Ok(forgotten)
     }
 
     /// Drop every cached entry. `heph auth logout`.
@@ -359,6 +466,8 @@ impl CredentialStore {
     /// - an entry in this format that [`get`](Self::get) would refuse at `now`
     ///   (expired, inside its skew margin, or with no expiry), with its files;
     /// - a key's files whose entry is gone, which `get` can never reach;
+    /// - a temporary file a crash left in the root ([`TEMP_PREFIX`]), once it
+    ///   is older than any write in flight could make it;
     /// - the staged files of processes that are gone
     ///   ([`sweep_dead_staged`](Self::sweep_dead_staged)).
     ///
@@ -417,6 +526,7 @@ impl CredentialStore {
             }
             drop(guard);
         }
+        swept.temps = sweep_stale_temps(&self.root, now);
         self.sweep_dead_staged();
         swept
     }
@@ -455,6 +565,8 @@ pub struct Swept {
     pub entries: usize,
     /// Keys' files whose entry was already gone.
     pub orphan_files: usize,
+    /// Temporary files a crash left in the root ([`TEMP_PREFIX`]).
+    pub temps: usize,
 }
 
 /// The resolution keys `dir` holds names for, through `key_of`; any name that
@@ -500,6 +612,191 @@ pub(crate) fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs()
+}
+
+/// The extended attribute Time Machine reads to skip an item, and survives a
+/// move or a restore with: what `tmutil addexclusion` (without `-p`) sets.
+#[cfg(target_os = "macos")]
+const BACKUP_EXCLUDE_XATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+
+/// Its value: the binary property list of the string `com.apple.backupd`,
+/// byte for byte what `tmutil addexclusion` writes (`xattr -px` of a directory
+/// it marked). Header `bplist00`; one ASCII string object of 17 bytes
+/// (`0x5f 0x10 0x11`); the offset table, one entry (8); the 32-byte trailer:
+/// 1-byte offsets and refs, one object, top object 0, table at 28.
+#[cfg(target_os = "macos")]
+const BACKUP_EXCLUDE_VALUE: &[u8] = b"bplist00\x5f\x10\x11com.apple.backupd\x08\
+    \0\0\0\0\0\0\x01\x01\
+    \0\0\0\0\0\0\0\x01\
+    \0\0\0\0\0\0\0\0\
+    \0\0\0\0\0\0\0\x1c";
+
+/// Mark the directory open at `dir` (shown as `path`) so Time Machine leaves
+/// it out of backups, unless it already is: credential material, and the
+/// vendor sign-in files beside it, must not be copied to a backup disk that
+/// outlives their expiry. Best-effort: a filesystem without extended
+/// attributes, or a refusal, is a warning, never a failure.
+#[cfg(target_os = "macos")]
+pub fn exclude_from_backup(dir: &impl std::os::fd::AsFd, path: &Path) {
+    let mut held = [0u8; 64];
+    if let Ok(n) = rustix::fs::fgetxattr(dir, BACKUP_EXCLUDE_XATTR, &mut held[..])
+        && held.get(..n) == Some(BACKUP_EXCLUDE_VALUE)
+    {
+        return;
+    }
+    if let Err(e) = rustix::fs::fsetxattr(
+        dir,
+        BACKUP_EXCLUDE_XATTR,
+        BACKUP_EXCLUDE_VALUE,
+        rustix::fs::XattrFlags::empty(),
+    ) {
+        tracing::warn!(
+            dir = %path.display(),
+            error = %e,
+            "could not exclude a credential directory from Time Machine backups"
+        );
+    }
+}
+
+/// Time Machine is macOS's; elsewhere the store root's `CACHEDIR.TAG`
+/// ([`write_cachedir_tag`]) is the only marker. See "What is on disk" in
+/// `docs/CREDENTIALS.md`.
+#[cfg(not(target_os = "macos"))]
+pub fn exclude_from_backup(_dir: &impl std::os::fd::AsFd, _path: &Path) {}
+
+/// The Cache Directory Tagging Specification's file name
+/// (<https://bford.info/cachedir/>).
+const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+
+/// What a tool honouring the specification reads: a tag is a file named
+/// [`CACHEDIR_TAG`] whose first 43 bytes are exactly these.
+const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// The whole tag heph writes: the signature, then the specification's
+/// comment.
+const CACHEDIR_TAG_BODY: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by heph.\n\
+# For information about cache directory tags, see:\n\
+#\thttps://bford.info/cachedir/\n";
+
+/// What a temporary file in a credential root is named: this, then 32 random
+/// hex digits. The tag's write uses it; the store's sweep
+/// ([`CredentialStore::sweep`]) removes one a crash left.
+pub(crate) const TEMP_PREFIX: &str = ".heph-tmp-";
+
+/// How old a [`TEMP_PREFIX`] file must be before the sweep removes it: a
+/// write in flight in another `heph` holds one for microseconds, so only one
+/// a crash left is this old.
+const STALE_TEMP: Duration = Duration::from_secs(60);
+
+/// Put a `CACHEDIR.TAG` in the directory open at `root` (shown as `path`)
+/// unless one is there already, so borg, restic, GNU tar's
+/// `--exclude-caches` and the other tools that honour the specification leave
+/// it out of backups, on every OS.
+///
+/// All through `root`'s descriptor, never through a path: the caller opened
+/// it without following a link, and nothing here follows one either. An
+/// existing file that starts with the signature is left alone, whatever
+/// follows it: it already does its job, and rewriting it would move the
+/// store's stamp ([`store_stamp`]) on every write. It is opened without
+/// following a link and without blocking, so a FIFO in its place cannot hang
+/// the caller. Anything else (a link included: the rename replaces the link,
+/// not what it points at) is replaced atomically by a `0600` temporary named
+/// [`TEMP_PREFIX`]`<random>`, so a reader never sees a partial tag.
+/// Best-effort: the tag only keeps a copy off a backup, so failing to write
+/// it never fails the caller; a temporary it could not rename is removed, and
+/// one a crash left is swept.
+pub(crate) fn write_cachedir_tag(root: &impl std::os::fd::AsFd, path: &Path) {
+    if let Err(e) = write_cachedir_tag_at(root.as_fd()) {
+        tracing::debug!(
+            dir = %path.display(),
+            error = %e,
+            "could not write a credential root's cache directory tag"
+        );
+    }
+}
+
+fn write_cachedir_tag_at(root: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::io::{Read as _, Write as _};
+    let read = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::openat(root, CACHEDIR_TAG, read, Mode::empty()) {
+        Ok(fd) => {
+            let mut head = Vec::with_capacity(CACHEDIR_TAG_SIGNATURE.len());
+            // A FIFO opened without blocking reads as empty, or as
+            // `EAGAIN`: either way not a tag, so it is replaced.
+            let read = std::fs::File::from(fd)
+                .take(CACHEDIR_TAG_SIGNATURE.len() as u64)
+                .read_to_end(&mut head);
+            if read.is_ok() && head == CACHEDIR_TAG_SIGNATURE {
+                return Ok(());
+            }
+        }
+        // Missing, or a link in its place (`ELOOP` under `O_NOFOLLOW`; some
+        // kernels say `EMLINK`): replaced below without being followed.
+        Err(Errno::NOENT | Errno::LOOP | Errno::MLINK) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let tmp = format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    let fd = rustix::fs::openat(
+        root,
+        tmp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let written = std::fs::File::from(fd)
+        .write_all(CACHEDIR_TAG_BODY)
+        .and_then(|()| {
+            rustix::fs::renameat(root, tmp.as_str(), root, CACHEDIR_TAG).map_err(Into::into)
+        });
+    if written.is_err()
+        && let Err(e) = rustix::fs::unlinkat(root, tmp.as_str(), AtFlags::empty())
+    {
+        tracing::debug!(error = %e, "removing the cache directory tag's temporary file");
+    }
+    written
+}
+
+/// Remove the [`TEMP_PREFIX`] files in the directory at `root` older than
+/// [`STALE_TEMP`] at `now`: what a crash between a tag write's create and its
+/// rename leaves. Never follows a link (`unlinkat` removes the name), and a
+/// directory of that name is left alone. Best-effort; returns how many it
+/// removed.
+fn sweep_stale_temps(root: &Path, now: SystemTime) -> usize {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(fd) = rustix::fs::open(root, flags, Mode::empty()) else {
+        return 0;
+    };
+    let names: Vec<std::ffi::CString> = match rustix::fs::Dir::read_from(&fd) {
+        Ok(mut dir) => std::iter::from_fn(|| dir.read())
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_bytes().starts_with(TEMP_PREFIX.as_bytes()))
+            .map(|e| e.file_name().to_owned())
+            .collect(),
+        Err(err) => {
+            tracing::debug!(error = %err, "credential store sweep: list the root");
+            return 0;
+        }
+    };
+    let cutoff = unix_secs(now.checked_sub(STALE_TEMP).unwrap_or(UNIX_EPOCH));
+    let mut removed = 0;
+    for name in names {
+        let Ok(stat) = rustix::fs::statat(&fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+            || u64::try_from(stat.st_mtime).unwrap_or(0) > cutoff
+        {
+            continue;
+        }
+        match rustix::fs::unlinkat(&fd, name.as_c_str(), AtFlags::empty()) {
+            Ok(()) => removed += 1,
+            Err(err) => tracing::debug!(error = %err, "credential store sweep: temporary"),
+        }
+    }
+    removed
 }
 
 /// Create (or tighten) a directory to `0700`.
@@ -667,7 +964,7 @@ mod tests {
         let store = CredentialStore::new(dir.path());
         let now = SystemTime::now();
         let wrote = store
-            .put("k", "//auth:a", "env(T)", &material(None, now), now)
+            .put("k", "//auth:a", "env(T)", &[], &material(None, now), now)
             .expect("put");
         assert!(!wrote, "an unbounded secret must not be left at rest");
         assert!(store.get("k", now).is_none());
@@ -684,6 +981,7 @@ mod tests {
                     "k",
                     "//auth:a",
                     "exec(aws)",
+                    &[],
                     &material(Some(3600), now),
                     now
                 )
@@ -711,11 +1009,15 @@ mod tests {
         let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
         let m = material(Some(3600), t0);
         let later = t0 + Duration::from_secs(600);
-        assert!(store.put("k", "//auth:a", "exec(x)", &m, t0).expect("put"));
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &[], &m, t0)
+                .expect("put")
+        );
         let stamp = store.entry_stamp("k");
         assert!(
             store
-                .put("k", "//auth:a", "exec(x)", &m, later)
+                .put("k", "//auth:a", "exec(x)", &[], &m, later)
                 .expect("put")
         );
         assert_eq!(store.get("k", t0).expect("hit").acquired_at, t0);
@@ -729,7 +1031,7 @@ mod tests {
         let earlier = t0 - Duration::from_secs(60);
         assert!(
             store
-                .put("k", "//auth:a", "exec(x)", &m, earlier)
+                .put("k", "//auth:a", "exec(x)", &[], &m, earlier)
                 .expect("put")
         );
         assert_eq!(store.get("k", t0).expect("hit").acquired_at, earlier);
@@ -741,7 +1043,7 @@ mod tests {
         };
         assert!(
             store
-                .put("k", "//auth:a", "exec(x)", &other, later)
+                .put("k", "//auth:a", "exec(x)", &[], &other, later)
                 .expect("put")
         );
         let hit = store.get("k", later).expect("hit");
@@ -750,6 +1052,38 @@ mod tests {
             hit.material.fields.get("token").map(String::as_str),
             Some("n3w")
         );
+    }
+
+    /// The same material re-put derived under other credentials records
+    /// them, so forgetting follows it, and keeps its earlier time: what it
+    /// was derived under moving does not make the token newer.
+    #[test]
+    fn put_of_identical_material_under_new_parents_records_them_at_the_earliest_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
+        let m = material(Some(3600), t0);
+        let later = t0 + Duration::from_secs(600);
+        let gcp = ["//auth:gcp".to_string()];
+        assert!(
+            store
+                .put("k", "//auth:kc", "target(//auth:mint)", &gcp, &m, t0)
+                .expect("put")
+        );
+        let both = ["//auth:gcp".to_string(), "//auth:job".to_string()];
+        assert!(
+            store
+                .put("k", "//auth:kc", "target(//auth:mint)", &both, &m, later)
+                .expect("put")
+        );
+        let hit = store.get("k", t0).expect("hit");
+        assert_eq!(hit.derived_from, both, "the new parents are recorded");
+        assert_eq!(hit.acquired_at, t0, "under the earlier time");
+
+        // Forgetting the parent only the re-put named takes the entry.
+        let forgotten = store.forget("//auth:job").expect("forget");
+        assert_eq!(forgotten.derived.get("//auth:kc"), Some(&1));
+        assert!(store.get("k", t0).is_none());
     }
 
     /// R-D5, R-I13: an entry another process refreshed is taken while it is
@@ -762,7 +1096,11 @@ mod tests {
         let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
         // A one-hour token: point at 54 minutes, usable until 59.
         let m = material(Some(3600), t0);
-        assert!(store.put("k", "//auth:a", "exec(x)", &m, t0).expect("put"));
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &[], &m, t0)
+                .expect("put")
+        );
 
         let hit = store
             .get_fresher("k", t0 + Duration::from_secs(60))
@@ -796,14 +1134,28 @@ mod tests {
         assert_eq!(store.entry_stamp("a"), None);
         assert!(
             store
-                .put("a", "//auth:a", "exec(x)", &material(Some(3600), now), now)
+                .put(
+                    "a",
+                    "//auth:a",
+                    "exec(x)",
+                    &[],
+                    &material(Some(3600), now),
+                    now
+                )
                 .expect("put")
         );
         let stamp = store.entry_stamp("a");
         assert!(stamp.is_some());
         assert!(
             store
-                .put("b", "//auth:b", "exec(x)", &material(Some(3600), now), now)
+                .put(
+                    "b",
+                    "//auth:b",
+                    "exec(x)",
+                    &[],
+                    &material(Some(3600), now),
+                    now
+                )
                 .expect("put")
         );
         assert_eq!(store.entry_stamp("a"), stamp, "another entry's write");
@@ -819,15 +1171,25 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = CredentialStore::new(dir.path());
         // Nothing stored yet is not an error.
-        store.forget("//auth:a").expect("forget on an empty store");
+        assert_eq!(
+            store.forget("//auth:a").expect("forget on an empty store"),
+            Forgotten::default()
+        );
         let now = SystemTime::now();
         let m = material(Some(3600), now);
         for (key, addr) in [("k1", "//auth:a"), ("k2", "//auth:a"), ("k3", "//auth:ab")] {
-            assert!(store.put(key, addr, "exec(x)", &m, now).expect("put"));
+            assert!(store.put(key, addr, "exec(x)", &[], &m, now).expect("put"));
         }
         std::fs::create_dir_all(store.files_dir("k1")).expect("files dir");
 
-        store.forget("//auth:a").expect("forget");
+        assert_eq!(
+            store.forget("//auth:a").expect("forget"),
+            Forgotten {
+                entries: 2,
+                derived: BTreeMap::new()
+            },
+            "both keys"
+        );
 
         assert!(store.get("k1", now).is_none());
         assert!(store.get("k2", now).is_none());
@@ -838,6 +1200,325 @@ mod tests {
         );
     }
 
+    /// Forgetting a credential drops what was derived under it, directly or
+    /// through another, with its files; a credential derived under another,
+    /// or under a near-miss address, is kept.
+    #[test]
+    fn forget_drops_what_was_derived_under_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let m = material(Some(3600), now);
+        let gcp = "//auth:gcp".to_string();
+        let kc = "//auth:kc".to_string();
+        for (key, addr, derived_from) in [
+            ("gcp", "//auth:gcp", vec![]),
+            ("kc", "//auth:kc", vec![gcp.clone()]),
+            ("kc-2", "//auth:kc", vec![gcp.clone()]),
+            ("deep", "//auth:deep", vec![gcp.clone(), kc.clone()]),
+            ("aws", "//auth:aws", vec![]),
+            ("other", "//auth:other", vec!["//auth:aws".to_string()]),
+            ("near", "//auth:near", vec!["//auth:gcp2".to_string()]),
+        ] {
+            assert!(
+                store
+                    .put(key, addr, "exec(x)", &derived_from, &m, now)
+                    .expect("put")
+            );
+        }
+        std::fs::create_dir_all(store.files_dir("deep")).expect("files dir");
+
+        assert_eq!(
+            store.forget("//auth:gcp").expect("forget"),
+            Forgotten {
+                entries: 1,
+                derived: BTreeMap::from([("//auth:deep".to_string(), 1), (kc, 2)]),
+            }
+        );
+        for gone in ["gcp", "kc", "kc-2", "deep"] {
+            assert!(store.get(gone, now).is_none(), "{gone} is forgotten");
+        }
+        assert!(!store.files_dir("deep").exists(), "its files go with it");
+        for kept in ["aws", "other", "near"] {
+            assert!(store.get(kept, now).is_some(), "{kept} is kept");
+        }
+        assert_eq!(
+            store.get("other", now).expect("hit").derived_from,
+            ["//auth:aws"],
+            "what an entry was derived under rides back with a hit"
+        );
+
+        // Forgetting a credential in the middle keeps what it was derived
+        // under.
+        assert!(
+            store
+                .put(
+                    "kc",
+                    "//auth:kc",
+                    "exec(x)",
+                    std::slice::from_ref(&gcp),
+                    &m,
+                    now
+                )
+                .expect("put")
+        );
+        assert!(
+            store
+                .put("gcp", "//auth:gcp", "exec(x)", &[], &m, now)
+                .expect("put")
+        );
+        assert_eq!(store.forget("//auth:kc").expect("forget").entries, 1);
+        assert!(store.get("gcp", now).is_some(), "a parent is kept");
+    }
+
+    /// An entry of the previous format records no `derived_from`: it is never
+    /// served, since what it was derived under is unknown, and the next `put`
+    /// under its key replaces it. `forget` still drops one filed under the
+    /// address it forgets.
+    #[test]
+    fn an_entry_of_the_previous_format_is_never_served() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        let m = material(Some(3600), now);
+        let old = serde_json::json!({
+            "format": 1,
+            "addr": "//auth:kc",
+            "source": "target(//auth:fetch)",
+            "acquired_at": unix_secs(now),
+            "material": m,
+        });
+        store.ensure_root().expect("root");
+        let write_old = || {
+            write_private_file(
+                &store.entry_path("k"),
+                &serde_json::to_vec(&old).expect("json"),
+            )
+            .expect("write");
+        };
+        write_old();
+        assert!(store.get("k", now).is_none(), "a format-1 entry is a miss");
+
+        assert!(
+            store
+                .put("k", "//auth:kc", "exec(x)", &[], &m, now)
+                .expect("put")
+        );
+        assert!(store.get("k", now).is_some(), "the put replaced it");
+
+        write_old();
+        assert_eq!(store.forget("//auth:kc").expect("forget").entries, 1);
+        assert!(!store.entry_path("k").exists());
+    }
+
+    /// The store root carries Time Machine's exclusion, `tmutil addexclusion`'s
+    /// bytes exactly, whether heph made it or an older heph (or a `mkdir`) did.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_store_root_is_excluded_from_time_machine() {
+        let made = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(made.path());
+        store.ensure_root().expect("root");
+        let read = |root: &Path| xattr::get(root, BACKUP_EXCLUDE_XATTR).expect("getxattr");
+        assert_eq!(read(store.root()).as_deref(), Some(BACKUP_EXCLUDE_VALUE));
+
+        let older = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(older.path());
+        std::fs::create_dir_all(store.root()).expect("mkdir");
+        xattr::set(store.root(), BACKUP_EXCLUDE_XATTR, b"other").expect("setxattr");
+        store.ensure_root().expect("root");
+        assert_eq!(read(store.root()).as_deref(), Some(BACKUP_EXCLUDE_VALUE));
+    }
+
+    /// The store root carries a `CACHEDIR.TAG` on every OS, with the
+    /// specification's signature, written once: a second open leaves the
+    /// same file (same inode), a tag someone else wrote with the signature is
+    /// kept as it is, and a file without it is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn the_store_root_carries_a_cachedir_tag() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let tag = store.root().join(CACHEDIR_TAG);
+        let ino = || std::fs::metadata(&tag).expect("stat tag").ino();
+
+        store.ensure_root().expect("root");
+        let body = std::fs::read(&tag).expect("read tag");
+        assert_eq!(body, CACHEDIR_TAG_BODY);
+        assert_eq!(
+            body.get(..43),
+            Some(&b"Signature: 8a477f597d28d172789f06886806bc55"[..]),
+            "a tool reads exactly the first 43 bytes"
+        );
+
+        let first = ino();
+        store.ensure_root().expect("root again");
+        assert_eq!(ino(), first, "an existing tag is not rewritten");
+
+        let theirs = b"Signature: 8a477f597d28d172789f06886806bc55\n# made by hand\n";
+        std::fs::write(&tag, theirs).expect("write their tag");
+        store.ensure_root().expect("root");
+        assert_eq!(std::fs::read(&tag).expect("read"), theirs);
+
+        std::fs::write(&tag, b"Signature: not this one\n").expect("write a wrong tag");
+        store.ensure_root().expect("root");
+        assert_eq!(std::fs::read(&tag).expect("read"), CACHEDIR_TAG_BODY);
+        assert_eq!(
+            std::fs::read_dir(store.root()).expect("ls").count(),
+            1,
+            "the replacement leaves no temporary file behind"
+        );
+    }
+
+    /// The tag is written through the root's descriptor and follows no link:
+    /// a link in the tag's place is replaced by a real tag, and the file it
+    /// points at is untouched, whether or not that file starts with the
+    /// signature.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_cachedir_tag_is_replaced_not_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        store.ensure_root().expect("root");
+        let tag = store.root().join(CACHEDIR_TAG);
+        for outside_body in [&b"not a tag\n"[..], CACHEDIR_TAG_BODY] {
+            let outside = dir.path().join("outside");
+            std::fs::write(&outside, outside_body).expect("write outside");
+            std::fs::remove_file(&tag).expect("remove tag");
+            std::os::unix::fs::symlink(&outside, &tag).expect("link the tag");
+
+            store.ensure_root().expect("root");
+
+            let meta = std::fs::symlink_metadata(&tag).expect("lstat tag");
+            assert!(meta.file_type().is_file(), "the link was replaced");
+            assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
+            assert_eq!(
+                std::fs::read(&outside).expect("read outside"),
+                outside_body,
+                "the link's target is not written"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(store.root()).expect("ls").count(),
+            1,
+            "no temporary file is left behind"
+        );
+    }
+
+    /// A store root that is itself a link is used, but nothing is written
+    /// through the link: the directory it points at gets no tag.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_root_that_is_a_link_is_not_tagged_through_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("mkdir elsewhere");
+        let root = store_root(dir.path());
+        std::fs::create_dir_all(root.parent().expect("root has a parent")).expect("mkdir");
+        std::os::unix::fs::symlink(&elsewhere, &root).expect("link the root");
+
+        CredentialStore::new(dir.path())
+            .ensure_root()
+            .expect("a linked root is still usable");
+        assert!(
+            !elsewhere.join(CACHEDIR_TAG).exists(),
+            "no tag is written through the link"
+        );
+    }
+
+    /// A FIFO in the tag's place cannot hang the open that checks it: it is
+    /// opened without blocking, read as not a tag, and replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_the_cachedir_tag_does_not_hang() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        store.ensure_root().expect("root");
+        let tag = store.root().join(CACHEDIR_TAG);
+        std::fs::remove_file(&tag).expect("remove tag");
+        let c = std::ffi::CString::new(tag.as_os_str().as_bytes()).expect("cstring");
+        // SAFETY: `c` is a valid NUL-terminated path for the call's duration.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            tx.send(CredentialStore::new(&root).ensure_root().is_ok())
+                .expect("the test is waiting");
+        });
+        let ok = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("ensure_root hung on a FIFO in the tag's place");
+        assert!(ok);
+        assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
+    }
+
+    /// The sweep removes a tag write's temporary a crash left, once it is
+    /// older than a write in flight could make it; a fresh one, a directory
+    /// of that name and the tag itself stay.
+    #[test]
+    fn the_sweep_removes_a_stale_tag_temporary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        store.ensure_root().expect("root");
+        let stray = store
+            .root()
+            .join(format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef"));
+        std::fs::write(&stray, b"Signature").expect("write stray");
+        let named_dir = store.root().join(format!("{TEMP_PREFIX}dir"));
+        std::fs::create_dir(&named_dir).expect("mkdir");
+
+        let now = SystemTime::now();
+        assert_eq!(store.sweep(now, free).temps, 0, "a fresh one may be live");
+        assert!(stray.exists());
+
+        let later = now + STALE_TEMP + Duration::from_secs(5);
+        assert_eq!(store.sweep(later, free).temps, 1);
+        assert!(!stray.exists(), "the stale temporary is swept");
+        assert!(named_dir.is_dir(), "a directory of that name is left alone");
+        assert_eq!(
+            std::fs::read(store.root().join(CACHEDIR_TAG)).expect("read tag"),
+            CACHEDIR_TAG_BODY,
+            "the tag stays"
+        );
+    }
+
+    /// The store's own walks leave the tag alone: `forget` is not confused by
+    /// it and does not remove it, and a `logout` (which removes the root)
+    /// gets it back on the next write.
+    #[test]
+    fn the_cachedir_tag_survives_forget_and_returns_after_logout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let tag = store.root().join(CACHEDIR_TAG);
+        let now = SystemTime::now();
+        let put = |key: &str| {
+            store
+                .put(
+                    key,
+                    "//auth:a",
+                    "env(T)",
+                    &[],
+                    &material(Some(60), now),
+                    now,
+                )
+                .expect("put");
+        };
+        put("k");
+        assert!(tag.is_file(), "a put opens the root, which tags it");
+
+        let forgotten = store.forget("//auth:a").expect("forget");
+        assert_eq!(forgotten.entries, 1);
+        assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
+
+        store.clear().expect("logout");
+        assert!(!store.root().exists(), "logout removes the whole root");
+        put("k");
+        assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_store_is_private_on_disk() {
@@ -846,7 +1527,14 @@ mod tests {
         let store = CredentialStore::new(dir.path());
         let now = SystemTime::now();
         store
-            .put("k", "//auth:a", "env(T)", &material(Some(60), now), now)
+            .put(
+                "k",
+                "//auth:a",
+                "env(T)",
+                &[],
+                &material(Some(60), now),
+                now,
+            )
             .expect("put");
         let dmode = std::fs::metadata(store.root())
             .expect("stat root")
@@ -904,6 +1592,7 @@ mod tests {
     /// it, which `put` would refuse to write.
     fn write_raw(store: &CredentialStore, key: &str, format: u32, m: &Material, at: SystemTime) {
         let entry = Entry {
+            derived_from: Vec::new(),
             format,
             addr: "//auth:a".to_string(),
             source: "exec(x)".to_string(),
@@ -937,7 +1626,7 @@ mod tests {
         let now = SystemTime::now();
         let (old, at) = lapsed(now);
         store
-            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .put(&key(1), "//auth:a", "exec(x)", &[], &old, at)
             .expect("put");
         let lapsed_files = files_for(&store, &key(1));
         write_raw(&store, &key(2), STORE_FORMAT, &material(None, now), now);
@@ -946,6 +1635,7 @@ mod tests {
                 &key(3),
                 "//auth:a",
                 "exec(x)",
+                &[],
                 &material(Some(3600), now),
                 now,
             )
@@ -959,7 +1649,8 @@ mod tests {
             swept,
             Swept {
                 entries: 2,
-                orphan_files: 1
+                orphan_files: 1,
+                temps: 0,
             }
         );
         assert!(!store.entry_path(&key(1)).exists(), "a lapsed entry");
@@ -983,7 +1674,7 @@ mod tests {
             ..material(None, now)
         };
         store
-            .put(&key(1), "//auth:a", "exec(x)", &m, acquired)
+            .put(&key(1), "//auth:a", "exec(x)", &[], &m, acquired)
             .expect("put");
         assert_eq!(store.sweep(now, free).entries, 1);
         assert!(!store.entry_path(&key(1)).exists());
@@ -1029,10 +1720,10 @@ mod tests {
         let now = SystemTime::now();
         let (old, at) = lapsed(now);
         store
-            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .put(&key(1), "//auth:a", "exec(x)", &[], &old, at)
             .expect("put");
         store
-            .put(&key(2), "//auth:a", "exec(x)", &old, at)
+            .put(&key(2), "//auth:a", "exec(x)", &[], &old, at)
             .expect("put");
         let orphan = files_for(&store, &key(3));
 
@@ -1059,7 +1750,7 @@ mod tests {
         let now = SystemTime::now();
         let (old, at) = lapsed(now);
         store
-            .put(&key(1), "//auth:a", "exec(x)", &old, at)
+            .put(&key(1), "//auth:a", "exec(x)", &[], &old, at)
             .expect("put");
         // Files with no entry yet: an acquisition promoted them and is about
         // to write the entry.
@@ -1068,7 +1759,14 @@ mod tests {
         let swept = store.sweep(now, |k| {
             // The acquisition holding the lock finishes, then releases it.
             store
-                .put(k, "//auth:a", "exec(x)", &material(Some(3600), now), now)
+                .put(
+                    k,
+                    "//auth:a",
+                    "exec(x)",
+                    &[],
+                    &material(Some(3600), now),
+                    now,
+                )
                 .expect("put");
             files_for(&store, k);
             Ok(Some(()))

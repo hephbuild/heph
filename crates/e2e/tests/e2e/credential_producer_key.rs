@@ -1,7 +1,7 @@
 //! A producer-sourced credential's store key folds in the producer's
-//! definition hash: editing the producer's definition re-fetches, while a
-//! file it reads changing does not (the exemption an `exec` source's files
-//! have, `docs/CREDENTIALS.md`).
+//! definition hash and what its hashed inputs hold: editing the producer's
+//! definition re-fetches, and so does a file it reads changing (unlike an
+//! `exec` source's files, `docs/CREDENTIALS.md`).
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -71,13 +71,14 @@ async fn editing_the_producer_definition_refetches_and_a_file_it_reads_does_not(
     assert_eq!(second.material.fields["token"], "admin:one");
     assert_eq!(used, "admin:one");
 
-    // A file the producer reads changes, its definition does not: the stored
-    // entry is served, as an `exec` source's files are (the exemption).
+    // A file the producer reads changes, its definition does not: what its
+    // hashed inputs hold is in the key too (`producer-inputs:<digest>`), so
+    // the producer runs again rather than serving the old file's material.
     ws.write_file("auth/role.txt", "two");
     let (third, used) = acquire_and_use(&ws.reopen()?).await?;
-    assert!(third.from_disk, "a file the producer reads is not keyed");
-    assert_eq!(third.key, second.key);
-    assert_eq!(third.material.fields["token"], "admin:one");
-    assert_eq!(used, "admin:one");
+    assert!(!third.from_disk, "a file the producer reads is keyed");
+    assert_ne!(third.key, second.key);
+    assert_eq!(third.material.fields["token"], "admin:two");
+    assert_eq!(used, "admin:two");
     Ok(())
 }

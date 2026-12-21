@@ -1707,6 +1707,7 @@ impl Engine {
             kept.def().clone(),
             kept.index(),
             Some(kept),
+            acquired.memory_only,
         ))
     }
 }
@@ -2235,6 +2236,7 @@ mod tests {
 
         fn env_def() -> CredentialDef {
             CredentialDef {
+                persist: true,
                 sources: vec![SourceDecl {
                     kind: SourceKind::Env {
                         names: vec!["X".to_string()],
@@ -2253,6 +2255,8 @@ mod tests {
         /// `{token}` under `key`, expiring at `expires_at`.
         fn acquired(token: &str, key: &str, expires_at: u64) -> Acquired {
             Acquired {
+                memory_only: false,
+                derived_from: Vec::new().into(),
                 material: Material {
                     expires_at: Some(expires_at),
                     ..material(&[("token", token)])
@@ -2430,6 +2434,7 @@ mod tests {
                     "another-key",
                     "//auth:other",
                     "env(Y)",
+                    &[],
                     &entry,
                     SystemTime::now(),
                 )
@@ -2439,7 +2444,7 @@ mod tests {
                 "another credential's write does not re-arm it"
             );
             store
-                .put(key, "//auth:c", "env(X)", &entry, SystemTime::now())
+                .put(key, "//auth:c", "env(X)", &[], &entry, SystemTime::now())
                 .expect("put");
             assert!(
                 cache.claim("r2", home.path()).is_some(),
@@ -2457,6 +2462,7 @@ mod tests {
         let cell = http_cell(&addr);
         let home = hcore::fsutil::tempdir().expect("home");
         let lapsed = Acquired {
+            memory_only: false,
             material: Material {
                 expires_at: Some(1),
                 ..material(&[("token", "T")])
@@ -2469,6 +2475,7 @@ mod tests {
             from_disk: true,
             env_derived: false,
             kept: None,
+            derived_from: Vec::new().into(),
         };
         cell.claim("r1", home.path())
             .expect("claim")
@@ -2587,6 +2594,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("build {uri}: {e:#}"));
             let cell = set.credential_cells().next().expect("a credential cell");
             let acquired = Acquired {
+                memory_only: false,
                 material: (*material).clone(),
                 source: "exec(sh)".into(),
                 source_index: 0,
@@ -2596,6 +2604,7 @@ mod tests {
                 from_disk: false,
                 kept: None,
                 env_derived: false,
+                derived_from: Vec::new().into(),
             };
             cell.claim("r1", home.path())
                 .expect("claim")

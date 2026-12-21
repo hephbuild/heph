@@ -967,15 +967,19 @@ impl Engine {
             .stage(Boundary::ResolveCredentials, addr)?;
         // Acquired before the sandbox exists, as a build's are; presented
         // inside it by `run_in_sandbox`. An invocation takes no admission (no
-        // cpu, no `sandbox` slot), so there is no queue for the material to
-        // lapse in.
+        // cpu, no `sandbox` slot), so nothing waits between acquiring and
+        // checking: what the check finds is material its source handed back
+        // lapsed, or that lapsed while a later credential was acquired. Its
+        // failure is the invocation's credentials stage, the top of what the
+        // caller prints.
         //
         // Before the scratch slots, as a build's are: a credential's producer
         // may need the very slot this invocation declares, and acquiring it
         // while holding the slot would wait on itself.
-        let credentials = self
-            .acquire_credentials(rs, addr, credentials)
-            .await
+        let (credentials, ()) = self
+            .acquire_usable(rs, addr, credentials, || async { anyhow::Ok(()) })
+            .await?
+            .map_err(|e| anyhow::Error::new(*e))
             .stage(Boundary::Credentials, addr)?;
         let (scratch, _scratch_guards) = self
             .acquire_scratch(rs, addr, &resolved_scratch, false)

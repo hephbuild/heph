@@ -12,7 +12,7 @@ use crossterm::style::Stylize;
 
 use crate::engine::error::{CancelledError, FrozenCheckError, TargetFailure};
 use crate::engine::request_state::FailFastStopped;
-use crate::hmemoizer::{chain_frames, downcast_chain_ref};
+use crate::hmemoizer::downcast_chain_ref;
 use crate::htaddr::Addr;
 use crate::tui::color::stderr_color_enabled as color_enabled;
 use crate::tui::failure_report::{
@@ -1032,6 +1032,13 @@ pub fn render_anyhow(e: &anyhow::Error, session: &SessionSlot) -> bool {
     }
 }
 
+/// The bytes [`render_anyhow`] would write for `e` before any workspace is
+/// known, colour explicit: pure, so the exact text the user sees is
+/// assertable without capturing stderr.
+pub fn render_error_to_string(e: &anyhow::Error, color: bool) -> Option<String> {
+    render_anyhow_in(e, color, &WorkspaceRel::default())
+}
+
 /// A bare frozen-check failure's record: its target, its diff, and the
 /// header saying the generated output differs.
 fn frozen_record(fc: &FrozenCheckError) -> hcore::failure::FailureRecord {
@@ -1126,20 +1133,82 @@ pub(crate) fn render_anyhow_in(
         }
         return Some(out);
     }
-    let frames = chain_frames(e);
-    let top = frames.first()?;
-    // heph's message: workspace paths relative, controls shown escaped,
-    // never obeyed (D2).
-    let redact = Redact::default();
-    let mut out = format!("error: {}\n", message(top, &redact, rel));
-    let rest = frames.get(1..).unwrap_or(&[]);
-    if !rest.is_empty() {
-        out.push_str(&format!(
-            "╰─▶ {}\n",
-            message(&rest.join(": "), &redact, rel)
-        ));
+    render_chain(e, &ctx)
+}
+
+/// `e`'s cause chain, for an error no record carries: `error: <top>`, then
+/// each cause under it on a row of its own, `├─▶` and the last `╰─▶`, a
+/// cause's further lines under its first; then the log tail of a failed run
+/// whose tail the chain holds in memory (a credential producer's), framed
+/// as a box frames it; then `help: <hint>` for each hint, the diagnostic's
+/// own first, then the chain's
+/// ([`chain_hints`](crate::engine::chain_hints), what a record's box shows
+/// as its hints). `None` when every frame is empty.
+///
+/// The frames are the walker's ([`hcore::hmemoizer::frames`]): a shared
+/// memoizer error is its own frames, not one joined line. An empty frame
+/// (data riding the chain) is left out, and so are the frames whose words
+/// are said elsewhere or by nobody: hints, which are the `help:` rows,
+/// refresh events, and a driver call's plumbing. A stage frame stays: it
+/// names the target whose step failed, which nothing else here does. Each
+/// is heph's message: workspace paths relative, controls shown escaped,
+/// never obeyed (D2).
+fn render_chain(e: &anyhow::Error, ctx: &RenderCtx) -> Option<String> {
+    use hplugin::diagnostic::{DriverCall, HintFrame, RefreshEventsFrame};
+    let frames: Vec<String> = hcore::hmemoizer::frames(e)
+        .into_iter()
+        .filter(|f| {
+            f.downcast_ref::<HintFrame>().is_none()
+                && f.downcast_ref::<RefreshEventsFrame>().is_none()
+                && f.downcast_ref::<DriverCall>().is_none()
+        })
+        .map(|f| f.error().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (top, rest) = frames.split_first()?;
+    let text = |s: &str| message(s, &ctx.redact, &ctx.rel).into_owned();
+    let mut out = format!("error: {}\n", text(top));
+    for (i, frame) in rest.iter().enumerate() {
+        let (first, more) = if i + 1 == rest.len() {
+            ("╰─▶ ", "    ")
+        } else {
+            ("├─▶ ", "│   ")
+        };
+        push_lines(&mut out, first, more, &text(frame));
+    }
+    // A failed run's log tail held in memory (a credential producer's: its
+    // outputs are material, so nothing of it reached the disk), scrubbed by
+    // the fill: framed as a box frames it, since no record carries it here.
+    if let Some(log) = hcore::hmemoizer::find::<crate::engine::failure_slot::FailureSlot>(e)
+        .and_then(|s| {
+            s.log
+                .as_ref()
+                .and_then(hplugin::error::FailureLog::memory_tail)
+                .map(|t| (t, s.log_lines))
+        })
+    {
+        crate::tui::failure_report::render_memory_tail(&mut out, &log.0.text, log.1, ctx);
+    }
+    let own = hplugin::diagnostic::find_diagnostic(e).map(|d| d.hints.as_slice());
+    let chain = crate::engine::chain_hints(e);
+    for h in own.unwrap_or_default().iter().chain(&chain) {
+        push_lines(&mut out, "help: ", "      ", &hint_text(h, ctx));
     }
     Some(out)
+}
+
+/// `text`'s first line after `first`, each further line after `more`, each
+/// ending in a newline.
+fn push_lines(out: &mut String, first: &str, more: &str, text: &str) {
+    let mut lines = text.lines();
+    out.push_str(first);
+    out.push_str(lines.next().unwrap_or_default());
+    out.push('\n');
+    for l in lines {
+        out.push_str(more);
+        out.push_str(l);
+        out.push('\n');
+    }
 }
 
 #[cfg(test)]
@@ -1287,7 +1356,7 @@ mod tests {
     }
 
     /// The CLI's own renderers write every frame whole, as `chain_message`
-    /// does: a cause its wrapper already embeds is written again after it,
+    /// does: a cause its wrapper already embeds is written again under it,
     /// since no renderer cuts a frame against its source's text.
     #[test]
     fn a_cause_its_wrapper_embeds_is_rendered_whole() {
@@ -1296,7 +1365,9 @@ mod tests {
         let out = render_anyhow_to_string(&e, false).expect("rendered");
         assert_eq!(
             out,
-            "error: open remote object k\n╰─▶ Generic GCS error: token refused: token refused\n"
+            "error: open remote object k\n\
+             ├─▶ Generic GCS error: token refused\n\
+             ╰─▶ token refused\n"
         );
 
         let a = crate::htaddr::parse_addr("//p:a").unwrap();
@@ -1308,6 +1379,213 @@ mod tests {
         assert_eq!(
             hplugin::diagnostic::cause_frames(&e).join(": "),
             "Generic GCS error: token refused: token refused"
+        );
+    }
+
+    /// An invocation whose credential comes from a producer target, whose
+    /// own credential lapsed while the producer waited to start: each frame
+    /// on a row of its own, the producer's failure reached through the
+    /// memoizer that shared it, and the lapse's advice as `help:`, not glued
+    /// to the sentence.
+    #[test]
+    fn a_lapse_behind_a_producer_source_renders_one_frame_per_row_with_its_help() {
+        use crate::engine::credential::{AcquireFailed, CredentialLapsed, LapseCause};
+        use std::time::Duration;
+        let addr = |s: &str| crate::htaddr::parse_addr(s).expect("addr");
+        let lapsed = CredentialLapsed {
+            credential: addr("//auth:cloud"),
+            consumer: addr("//tools:_kubeconfig"),
+            source_index: 1,
+            source: "exec(cli)".to_owned(),
+            source_hint: Some("local CLI session".to_owned()),
+            left: Some(Duration::from_secs(300)),
+            waited: Duration::from_secs(360),
+            cause: LapseCause::OutlivedByWait { rounds: 3 },
+            // No sign-in shortens a wait: offered no command even so.
+            sign_in: true,
+        };
+        // The producer's run reaches the consumer's acquisition through a
+        // memoizer: shared, behind the adapter the walker descends into.
+        let e = crate::hmemoizer::nest(anyhow::Error::new(lapsed)).context(AcquireFailed {
+            addr: addr("//tools:kubeconfig"),
+            source: "target(//tools:_kubeconfig)".to_owned(),
+            sign_in: false,
+            remember: false,
+        });
+        let e = hplugin::diagnostic::with_stage(
+            e,
+            hplugin::diagnostic::Boundary::Credentials,
+            &addr("//tools:kubectl"),
+        );
+        assert_eq!(
+            render_anyhow_to_string(&e, false).as_deref(),
+            Some(
+                "error: credentials for //tools:kubectl\n\
+                 ├─▶ credential //tools:kubeconfig via target(//tools:_kubeconfig)\n\
+                 ╰─▶ credential //auth:cloud lapsed while the run waited to start, 3 times in a \
+                 row: its material had 5m00s left when acquired, and the run waited 6m00s\n\
+                 help: give the material a longer lifetime (`ttl`, or what its source reports), \
+                 or build fewer targets at once\n"
+            )
+        );
+    }
+
+    /// The reported run: a producer's own credential whose source has a
+    /// sign-in handed back material that had already expired. The failure
+    /// offers `heph auth login` for that credential first, then says why it
+    /// is the fix; a source with no sign-in is offered no command, and the
+    /// lapse's whole advice.
+    #[test]
+    fn a_lapse_whose_source_signs_in_offers_heph_auth_login() {
+        use crate::engine::credential::{AcquireFailed, CredentialLapsed, LapseCause};
+        use std::time::Duration;
+        let addr = |s: &str| crate::htaddr::parse_addr(s).expect("addr");
+        let render = |sign_in: bool| {
+            let lapsed = CredentialLapsed {
+                credential: addr("//auth:cloud"),
+                consumer: addr("//tools:_kubeconfig"),
+                source_index: 1,
+                source: "exec(cli)".to_owned(),
+                source_hint: Some("local CLI session".to_owned()),
+                left: None,
+                waited: Duration::ZERO,
+                cause: LapseCause::LapsedWhenGot,
+                sign_in,
+            };
+            let e = crate::hmemoizer::nest(anyhow::Error::new(lapsed)).context(AcquireFailed {
+                addr: addr("//tools:kubeconfig"),
+                source: "target(//tools:_kubeconfig)".to_owned(),
+                sign_in: false,
+                remember: false,
+            });
+            let e = hplugin::diagnostic::with_stage(
+                e,
+                hplugin::diagnostic::Boundary::Credentials,
+                &addr("//tools:kubectl"),
+            );
+            render_anyhow_to_string(&e, false).expect("rendered")
+        };
+        let failure = "error: credentials for //tools:kubectl\n\
+             ├─▶ credential //tools:kubeconfig via target(//tools:_kubeconfig)\n\
+             ╰─▶ credential //auth:cloud: source 2 (\"local CLI session\") handed back \
+             material that had already expired\n";
+        assert_eq!(
+            render(true),
+            format!(
+                "{failure}help: run `heph auth login //auth:cloud`\n\
+                 help: that renews the source's session: a run is handed no material this close \
+                 to its expiry, and the source hands back the same until it is renewed\n"
+            )
+        );
+        assert_eq!(
+            render(false),
+            format!(
+                "{failure}help: a run is handed no material this close to its expiry, and a \
+                 source that serves cached material until it expires hands back the same when \
+                 run again: renew the source's own session, or have it renew material that is \
+                 near its expiry\n"
+            )
+        );
+    }
+
+    /// An invocation whose credential's producer target failed: the chain
+    /// names the producer's run and how it ended, then the producer's log
+    /// tail the slot holds in memory (its outputs are material), framed as a
+    /// box frames it.
+    #[test]
+    fn a_failed_producer_source_renders_its_run_and_its_log_tail() {
+        use crate::engine::credential::AcquireFailed;
+        use crate::engine::failure_slot::FailureSlot;
+        use hplugin::error::{FailureLog, LogTail, ProcessFailed};
+        let addr = |s: &str| crate::htaddr::parse_addr(s).expect("addr");
+        let producer = addr("//tools:_clusterconf");
+        let slot = FailureSlot {
+            log: Some(FailureLog::in_memory(
+                LogTail {
+                    text: "fetching cluster config\nerror: the session expired, sign in again\n"
+                        .to_owned(),
+                    start_line: 1,
+                },
+                false,
+            )),
+            material: true,
+            ..FailureSlot::default()
+        };
+        let run = anyhow::Error::new(ProcessFailed::new(
+            "exit status: 1",
+            Some(hcore::process::Exit::Code(1)),
+        ))
+        .context(slot);
+        let run =
+            hplugin::diagnostic::with_stage(run, hplugin::diagnostic::Boundary::Run, &producer);
+        let e = crate::hmemoizer::nest(run).context(AcquireFailed {
+            addr: addr("//tools:clusterconf"),
+            source: "target(//tools:_clusterconf)".to_owned(),
+            sign_in: false,
+            remember: false,
+        });
+        let e = hplugin::diagnostic::with_stage(
+            e,
+            hplugin::diagnostic::Boundary::Credentials,
+            &addr("//tools:deploy"),
+        );
+        assert_eq!(
+            render_anyhow_to_string(&e, false).as_deref(),
+            Some(
+                "error: credentials for //tools:deploy\n\
+                 ├─▶ credential //tools:clusterconf via target(//tools:_clusterconf)\n\
+                 ├─▶ run //tools:_clusterconf\n\
+                 ╰─▶ process exited with status: exit status: 1\n  \
+                 \u{20} ╭─[log · 2 lines]\n  \
+                 1 │ fetching cluster config\n  \
+                 2 │ error: the session expired, sign in again\n  \
+                 \u{20} ╰────\n"
+            )
+        );
+    }
+
+    /// A cause of several lines goes on under its own glyph's column; a
+    /// hint frame is said as `help:` rather than as a cause, and an empty
+    /// frame is not a row.
+    #[test]
+    fn a_chain_keeps_each_frame_on_its_rows_and_its_hints_apart() {
+        use hcore::diagnostic::{Hint, HintKind};
+        let e = anyhow::anyhow!("root cause")
+            .context(hplugin::diagnostic::HintFrame(vec![Hint::new(
+                HintKind::Other,
+                "try again\nwith feeling",
+            )]))
+            .context("two\nlines")
+            .context("")
+            .context("top");
+        assert_eq!(
+            render_anyhow_to_string(&e, false).as_deref(),
+            Some(
+                "error: top\n\
+                 ├─▶ two\n\
+                 │   lines\n\
+                 ╰─▶ root cause\n\
+                 help: try again\n      with feeling\n"
+            )
+        );
+    }
+
+    /// A sign-in a credential needs is said on this path too, as the
+    /// record's box says it: the command, as `help:`.
+    #[test]
+    fn a_sign_in_error_outside_a_record_offers_its_command() {
+        let e = anyhow::Error::new(crate::engine::credential::AuthRequiredError {
+            addr: crate::htaddr::parse_addr("//auth:t").expect("addr"),
+            source: "exec(cli)".to_owned(),
+            login: vec![],
+            remember: false,
+        });
+        assert_eq!(
+            render_anyhow_to_string(&e, false).as_deref(),
+            Some(
+                "error: credential //auth:t needs a sign-in (exec(cli))\n\
+                 help: run `heph auth login //auth:t`\n"
+            )
         );
     }
 

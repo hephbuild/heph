@@ -74,6 +74,7 @@ fn def() -> CredentialDef {
         }],
         present: None,
         ttl: None,
+        persist: true,
     }
 }
 
@@ -86,6 +87,7 @@ fn now_secs() -> u64 {
 
 fn acquired(material: Material) -> Acquired {
     Acquired {
+        memory_only: false,
         material,
         source: "exec(test)".to_string(),
         source_index: 0,
@@ -95,6 +97,7 @@ fn acquired(material: Material) -> Acquired {
         from_disk: false,
         env_derived: false,
         kept: None,
+        derived_from: Vec::new().into(),
     }
 }
 

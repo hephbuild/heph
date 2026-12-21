@@ -93,6 +93,7 @@ fn cred(name: &str, present: Presentation) -> ResolvedCredential {
             }],
             present: Some(present),
             ttl: None,
+            persist: true,
         },
         deferred: vec![],
     }
@@ -152,13 +153,14 @@ fn token(value: &str, expiring: bool) -> Material {
 }
 
 fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
-    HeldCredentials {
-        held: creds
+    HeldCredentials::for_tests(
+        creds
             .into_iter()
             .map(|(rc, material)| {
                 (
                     rc,
                     Acquired {
+                        memory_only: false,
                         material,
                         source: "env(X)".to_string(),
                         source_index: 0,
@@ -168,11 +170,12 @@ fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
                         from_disk: false,
                         env_derived: false,
                         kept: None,
+                        derived_from: Vec::new().into(),
                     },
                 )
             })
             .collect(),
-    }
+    )
 }
 
 /// `sandbox` as a directory no other run reuses.

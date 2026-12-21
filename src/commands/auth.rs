@@ -26,7 +26,7 @@ use crate::commands::bootstrap;
 use crate::commands::progress_app::{
     DashboardArgs, request_state, run_with_progress, run_with_progress_out,
 };
-use crate::engine::credential::{Chain, parse_for_fetch, source_login};
+use crate::engine::credential::{StoreLookup, parse_for_fetch, source_login};
 use crate::engine::credential_presenter::PresenterPluginMissing;
 use crate::engine::{Engine, get_cwp};
 use crate::tui::session::SessionSlot;
@@ -397,12 +397,12 @@ async fn row_for(
             source: step.label.clone(),
             // Best-effort: the disk tier is keyed on the chosen source *and the
             // identity that acquired it*, and status deliberately acquires
-            // nothing — so a credential whose source needs its own credentials
-            // reports no expiry rather than a guessed one.
-            expires_at: def
-                .sources
-                .get(step.index)
-                .and_then(|s| cached_expiry(engine, addr, s)),
+            // nothing — so a credential whose key depends on what acquiring
+            // another one yields reports no expiry rather than a guessed one.
+            expires_at: match def.sources.get(step.index) {
+                Some(s) => cached_expiry(engine, rs, addr, def, s).await,
+                None => None,
+            },
             login: Vec::new(),
             needs_plugin: None,
         },
@@ -437,28 +437,43 @@ async fn row_for(
 }
 
 /// The expiry of a cached entry for this credential + source, when one exists.
-fn cached_expiry(
+async fn cached_expiry(
     engine: &Arc<Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
     addr: &Addr,
-    source: &hbuiltins::plugincredential::SourceDecl,
+    def: &CredentialDef,
+    source: &SourceDecl,
 ) -> Option<String> {
-    rfc3339(cached_hit(engine, addr, source)?.material.expires_at?)
+    match cached_hit(engine, rs, addr, def, source).await {
+        StoreLookup::Hit(hit) => rfc3339(hit.material.expires_at?),
+        StoreLookup::Nothing | StoreLookup::DependsOn { .. } => None,
+    }
 }
 
-/// The usable cached entry for this credential + source, when one exists.
-/// Best-effort like [`cached_expiry`]: keyed as a root acquire of `source`.
-fn cached_hit(
+/// The store entry a run acquiring `addr` through `source` would be handed,
+/// or why status and explain cannot tell ([`Engine::stored_hit`]): the key
+/// of a source naming other credentials folds in theirs, computed from
+/// their declarations without acquiring them. Best-effort: a key that
+/// cannot be computed holds nothing as far as status and explain can tell. A
+/// `persist = False` credential holds nothing there: a run neither writes
+/// nor reads its entry.
+async fn cached_hit(
     engine: &Arc<Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
     addr: &Addr,
-    source: &hbuiltins::plugincredential::SourceDecl,
-) -> Option<crate::engine::credential_store::Hit> {
-    let store = crate::engine::CredentialStore::new(&engine.home);
-    let key = crate::engine::credential_store::resolution_key(
-        &addr.format(),
-        &serde_json::to_string(&source.kind).unwrap_or_default(),
-        &[],
-    );
-    store.get(&key, std::time::SystemTime::now())
+    def: &CredentialDef,
+    source: &SourceDecl,
+) -> StoreLookup {
+    if !def.persist {
+        return StoreLookup::Nothing;
+    }
+    match engine.stored_hit(rs, addr, source).await {
+        Ok(found) => found,
+        Err(err) => {
+            tracing::debug!(%addr, source = %source.label(), error = %format!("{err:#}"), "no store key for the chosen source");
+            StoreLookup::Nothing
+        }
+    }
 }
 
 /// Unix seconds as RFC 3339, `None` past what a timestamp holds.
@@ -485,7 +500,9 @@ pub struct ExplainView {
     /// source that acquired it (R-D13). A prediction from the function a
     /// run's timer uses, not a guarantee. Always present since `explain`
     /// reports why there is no prediction: mode `not_predicted`, reason
-    /// `nothing_held` (`explain` acquires nothing) or `render_failed` (the
+    /// `nothing_held` (`explain` acquires nothing), `depends_on_parent` (the
+    /// store holds material for it, but whether a run would use it depends
+    /// on what acquiring `parents` yields) or `render_failed` (the
     /// presentation cannot be rendered without a build). A heph that
     /// predates `not_predicted` left the object out instead.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -509,10 +526,15 @@ pub struct ExplainRefresh {
     /// ahead of), `no_qualifying_file` (no presented file carries the
     /// material; an environment variable is never rewritten) or
     /// `short_lifetime` (rewrites are paced by the 15 s floor); on
-    /// `not_predicted`, `nothing_held` or `render_failed`. A newer heph may
-    /// add one.
+    /// `not_predicted`, `nothing_held`, `depends_on_parent` or
+    /// `render_failed`. A newer heph may add one.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<PlanReasonView>,
+    /// On `depends_on_parent`: the credentials the store key depends on,
+    /// which `explain` does not acquire (or the target the source names,
+    /// which it does not read or run), as addresses, in declaration order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parents: Vec<String>,
     /// On `no_expiry`, when the source names a JWT for the expiry: why the
     /// JWT gave none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -529,7 +551,8 @@ pub struct ExplainRefresh {
     #[serde(skip_serializing_if = "Option::is_none")]
     point: Option<String>,
     /// What the prediction was made from: material this `process` holds, or
-    /// the credential `store`'s entry; `nothing` on `nothing_held`.
+    /// the credential `store`'s entry; `nothing` on `nothing_held` and
+    /// `depends_on_parent`.
     from: HeldIn,
     /// On `render_failed`: why, for the text form's wording.
     #[serde(skip)]
@@ -564,6 +587,9 @@ pub enum PlanReasonView {
     NoQualifyingFile,
     ShortLifetime,
     NothingHeld,
+    /// The store holds material for the credential, but its key depends on
+    /// [`ExplainRefresh::parents`], which `explain` does not acquire.
+    DependsOnParent,
     RenderFailed,
 }
 
@@ -588,7 +614,8 @@ pub enum NoJwtExpView {
 pub enum HeldIn {
     Process,
     Store,
-    /// Nothing holds the material: `not_predicted` with `nothing_held`.
+    /// No material the prediction was made from: `not_predicted` with
+    /// `nothing_held` or `depends_on_parent`.
     Nothing,
 }
 
@@ -642,6 +669,7 @@ fn explain_prediction(
             PlanReason::NoQualifyingFile => PlanReasonView::NoQualifyingFile,
             PlanReason::ShortLifetime => PlanReasonView::ShortLifetime,
         }),
+        parents: Vec::new(),
         no_jwt_exp: no_jwt_exp.map(Into::into),
         no_jwt_exp_why: no_jwt_exp,
         lead_secs: plan.lead.map(|l| l.as_secs()),
@@ -679,6 +707,7 @@ fn not_predicted(
     ExplainRefresh {
         mode: RefreshModeView::NotPredicted,
         reason: Some(reason),
+        parents: Vec::new(),
         no_jwt_exp: None,
         no_jwt_exp_why: None,
         lead_secs: None,
@@ -688,27 +717,41 @@ fn not_predicted(
     }
 }
 
+/// `not_predicted{depends_on_parent}`: the store holds material for the
+/// credential, but its key depends on `parents`.
+fn depends_on_parent(parents: &[Addr]) -> ExplainRefresh {
+    ExplainRefresh {
+        parents: parents.iter().map(Addr::format).collect(),
+        ..not_predicted(PlanReasonView::DependsOnParent, HeldIn::Nothing, None)
+    }
+}
+
 /// [`ExplainView::refresh`] and [`ExplainView::expiry`]: from the material
 /// this process holds, else the store's entry for the chosen source.
-/// `not_predicted` when nothing holds the material (`nothing_held`), or the
-/// presentation cannot be rendered for the prediction (`render_failed`, the
-/// held material's expiry still reported).
-fn explain_refresh(
+/// `not_predicted` when nothing holds the material (`nothing_held`), when
+/// the store holds some whose key depends on a credential `explain` does not
+/// acquire (`depends_on_parent`), or when the presentation cannot be
+/// rendered for the prediction (`render_failed`, the held material's expiry
+/// still reported).
+async fn explain_refresh(
     engine: &Arc<Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
     addr: &Addr,
     def: &CredentialDef,
     steps: &[ExplainStep],
 ) -> (ExplainRefresh, Option<ExplainExpiry>) {
-    let held = match engine.held_credential(addr) {
-        Some(a) => Some((a.material, a.acquired_at, a.source_index, HeldIn::Process)),
-        None => steps
-            .iter()
-            .find(|s| s.chosen)
-            .and_then(|s| Some((s.index, def.sources.get(s.index)?)))
-            .and_then(|(index, source)| {
-                let hit = cached_hit(engine, addr, source)?;
-                Some((hit.material, hit.acquired_at, index, HeldIn::Store))
-            }),
+    let chosen = steps
+        .iter()
+        .find(|s| s.chosen)
+        .and_then(|s| Some((s.index, def.sources.get(s.index)?)));
+    let held = match (engine.held_credential(addr), chosen) {
+        (Some(a), _) => Some((a.material, a.acquired_at, a.source_index, HeldIn::Process)),
+        (None, Some((index, source))) => match cached_hit(engine, rs, addr, def, source).await {
+            StoreLookup::Hit(hit) => Some((hit.material, hit.acquired_at, index, HeldIn::Store)),
+            StoreLookup::DependsOn { parents } => return (depends_on_parent(&parents), None),
+            StoreLookup::Nothing => None,
+        },
+        (None, None) => None,
     };
     let Some((material, acquired_at, index, from)) = held else {
         return (
@@ -750,6 +793,12 @@ fn render_explain_refresh(refresh: &ExplainRefresh, expiry: Option<&ExplainExpir
                  nothing; a run or `heph auth login` does)"
                     .to_owned()
             }
+            Some(PlanReasonView::DependsOnParent) => format!(
+                "  refresh: not predicted: the key depends on {}, which `explain` does not \
+                 acquire (the credential store holds material for this credential, but whether \
+                 a run would use it is known only by acquiring)",
+                refresh.parents.join(", ")
+            ),
             _ => format!(
                 "  refresh: not predicted: {}",
                 refresh
@@ -992,7 +1041,7 @@ async fn explain_body(
     let def = parse_for_fetch(&spec)?;
     let steps = explain_steps(&engine, &rs, &addr, &def).await?;
     let caches = explain_caches(&engine, &addr);
-    let prediction = explain_refresh(&engine, &addr, &def, &steps);
+    let prediction = explain_refresh(&engine, &rs, &addr, &def, &steps).await;
 
     if json.enabled() {
         // `--json` reports the walk and exits 0 either way: whether a source
@@ -1255,7 +1304,9 @@ async fn login_body(
         // The chosen source's probe only asks whether its tool is *there*, so
         // an expired session behind a tool that is installed reads as fine. If
         // it has a sign-in to offer, find out the way a build would — by
-        // acquiring — and sign in when that fails. `--force` signs in
+        // acquiring, and judging the material as a run does — and sign in
+        // when that fails or hands back material no run would be handed (a
+        // CLI serving its cached token, expired, exits 0). `--force` signs in
         // regardless, and forgets what the old session minted so the next
         // build does not keep serving it.
         if let Some(step) = chosen.and_then(|i| walk.get(i))
@@ -1267,16 +1318,23 @@ async fn login_body(
             if force {
                 engine.forget_credential(addr)?;
                 due.push(step.index);
-            } else if let Err(e) = engine.acquire_credential(&rs, addr, &Chain::root()).await {
-                tui::paused!(ctx, {
-                    writeln!(
-                        std::io::stdout(),
-                        "{addr}: {} does not work here: {e:#}",
-                        step.label
-                    )
-                })
-                .context("writing the sign-in notice")?;
-                due.push(step.index);
+            } else {
+                let fails = match engine.acquire_credential_usable(&rs, addr, def).await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(lapsed)) => Some(lapsed.to_string()),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                if let Some(why) = fails {
+                    tui::paused!(ctx, {
+                        writeln!(
+                            std::io::stdout(),
+                            "{addr}: {} does not work here: {why}",
+                            step.label
+                        )
+                    })
+                    .context("writing the sign-in notice")?;
+                    due.push(step.index);
+                }
             }
         }
         for src in due.iter().filter_map(|&i| def.sources.get(i)) {
@@ -1656,6 +1714,16 @@ mod tests {
         credentials: Vec<(&str, Vec<Value>)>,
         present: &Value,
     ) -> anyhow::Result<Arc<Engine>> {
+        presenting_engine_with(root, credentials, present, None)
+    }
+
+    /// [`presenting_engine`], each credential declaring `ttl` when given.
+    fn presenting_engine_with(
+        root: &std::path::Path,
+        credentials: Vec<(&str, Vec<Value>)>,
+        present: &Value,
+        ttl: Option<&str>,
+    ) -> anyhow::Result<Arc<Engine>> {
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root)
@@ -1669,7 +1737,9 @@ mod tests {
                     ("sources".to_string(), Value::List(sources)),
                     ("present".to_string(), present.clone()),
                 ]
-                .into(),
+                .into_iter()
+                .chain(ttl.map(|ttl| ("ttl".to_string(), s(ttl))))
+                .collect(),
                 ..Default::default()
             })
             .collect();
@@ -1989,6 +2059,7 @@ mod tests {
             refresh: Some(ExplainRefresh {
                 mode: RefreshModeView::Snapshot,
                 reason: Some(PlanReasonView::NoExpiry),
+                parents: vec!["//auth:parent".to_owned()],
                 no_jwt_exp: Some(NoJwtExpView::NotAJwt),
                 no_jwt_exp_why: None,
                 lead_secs: Some(360),
@@ -2043,6 +2114,46 @@ mod tests {
         let expired = installed_exec_source("echo 'session expired' >&2; exit 1", &marker);
         run_login(credential_engine(root.path(), vec![expired])?).await?;
         assert!(marker.exists(), "the chosen source's sign-in ran");
+        Ok(())
+    }
+
+    /// The other half of that bug: a source can exit 0 and hand back material
+    /// that has already expired (seen from gcloud's `config-helper`, cause
+    /// unknown). A run fails on that material (`CredentialLapsed`), so login must
+    /// count it as "does not work here" and sign in, and the material the
+    /// source hands back after the sign-in is what is served next, not the
+    /// expired one.
+    #[tokio::test]
+    async fn login_signs_in_when_the_chosen_source_hands_back_expired_material()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let marker = root.path().join("signed-in");
+        // `"1"` is a unix timestamp in 1970; after the sign-in, one in 2100.
+        let run = format!(
+            r#"if [ -e '{m}' ]; then e=4102444800; else e=1; fi; printf '{{"t":"tok","e":"%s"}}' "$e""#,
+            m = marker.display()
+        );
+        let mut src = match installed_exec_source(&run, &marker) {
+            Value::Map(m) => m,
+            other => panic!("a source is a map, got {other:?}"),
+        };
+        src.insert("expires".to_string(), s("e"));
+        let engine = credential_engine(root.path(), vec![Value::Map(src)])?;
+        run_login(Arc::clone(&engine)).await?;
+        assert!(marker.exists(), "the chosen source's sign-in ran");
+
+        let acquired = engine
+            .acquire_credential(
+                &engine.new_state(),
+                &token(),
+                &crate::engine::credential::Chain::root(),
+            )
+            .await?;
+        assert_eq!(
+            acquired.material.expires_at,
+            Some(4_102_444_800),
+            "after the sign-in, the source's fresh material is served"
+        );
         Ok(())
     }
 
@@ -2540,7 +2651,7 @@ mod tests {
         let spec = Arc::clone(engine).get_spec(rs.clone(), &token()).await?;
         let def = parse_for_fetch(&spec)?;
         let steps = explain_steps(engine, &rs, &token(), &def).await?;
-        let prediction = explain_refresh(engine, &token(), &def, &steps);
+        let prediction = explain_refresh(engine, &rs, &token(), &def, &steps).await;
         let view = explain_view(&token(), steps, Vec::new(), prediction);
         let mut out = Vec::new();
         json_args::<ExplainView>(true)
@@ -2549,30 +2660,58 @@ mod tests {
         Ok(serde_json::from_slice(&out)?)
     }
 
-    /// Material in the credential store for `//auth:token`'s first source,
-    /// living an hour from `acquired_at`, its expiry filled in by a `ttl`.
-    fn store_ttl_material(engine: &Engine, acquired_at: u64) -> anyhow::Result<()> {
-        let def_source = hbuiltins::plugincredential::SourceDecl::parse(&env_source("PATH"))?;
-        let key = crate::engine::credential_store::resolution_key(
-            &token().format(),
-            &serde_json::to_string(&def_source.kind)?,
-            &[],
-        );
-        let material = hplugin::credential::Material {
-            fields: [("token".to_owned(), "t1".to_owned())].into(),
-            expires_at: Some(acquired_at + 3600),
-            expiry_note: Some(hplugin::credential::ExpiryNote::Ttl),
-            ..Default::default()
-        };
-        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(acquired_at);
-        crate::engine::CredentialStore::new(&engine.home).put(
-            &key,
-            &token().format(),
-            "env",
-            &material,
-            at,
-        )?;
-        Ok(())
+    /// An `exec` source the probe chooses, yielding `{"token": "t1"}`: under
+    /// a credential with a `ttl`, what it yields is stored.
+    fn stored_exec_source() -> Value {
+        Value::Map(
+            [
+                ("kind".to_string(), s("exec")),
+                (
+                    "run".to_string(),
+                    Value::List(vec![s("sh"), s("-c"), s(r#"printf '{"token":"t1"}'"#)]),
+                ),
+                (
+                    "fields".to_string(),
+                    Value::Map([("token".to_string(), s("token"))].into()),
+                ),
+            ]
+            .into(),
+        )
+    }
+
+    /// `//auth:token` from [`stored_exec_source`], living an hour, presented
+    /// through `present`.
+    fn stored_engine(root: &std::path::Path, present: &Value) -> anyhow::Result<Arc<Engine>> {
+        presenting_engine_with(
+            root,
+            vec![("//auth:token", vec![stored_exec_source()])],
+            present,
+            Some("1h"),
+        )
+    }
+
+    /// What a run in another process leaves: `//auth:token` acquired by a
+    /// second engine `make` builds on the same workspace, its material filed
+    /// in the store by acquisition itself. Its expiry and when it was
+    /// acquired, in unix seconds.
+    async fn acquired_elsewhere(
+        make: impl FnOnce() -> anyhow::Result<Arc<Engine>>,
+    ) -> anyhow::Result<(u64, u64)> {
+        let other = make()?;
+        let rs = other.new_state();
+        let got = other
+            .acquire_credential(&rs, &token(), &crate::engine::credential::Chain::root())
+            .await?;
+        anyhow::ensure!(!got.from_disk, "a first acquisition runs the source");
+        let expires_at = got
+            .material
+            .expires_at
+            .context("the ttl gives it an expiry")?;
+        let acquired_at = got
+            .acquired_at
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        Ok((expires_at, acquired_at))
     }
 
     /// R-D13: `explain --json` carries the refresh prediction and the expiry
@@ -2582,11 +2721,6 @@ mod tests {
     /// refresh is `not_predicted{nothing_held}` and the expiry absent.
     #[tokio::test]
     async fn auth_explain_json_has_refresh_and_expiry() -> anyhow::Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        let expires = rfc3339(now + 3600).expect("rfc3339");
-
         let root = tempfile::tempdir()?;
         let files = Value::Map(
             [(
@@ -2595,11 +2729,8 @@ mod tests {
             )]
             .into(),
         );
-        let engine = presenting_engine(
-            root.path(),
-            vec![("//auth:token", vec![env_source("PATH")])],
-            &files,
-        )?;
+        let make = || stored_engine(root.path(), &files);
+        let engine = make()?;
         let doc = explain_json(&engine).await?;
         assert_eq!(
             doc["refresh"],
@@ -2612,7 +2743,9 @@ mod tests {
         );
         assert!(doc.get("expiry").is_none(), "{doc}");
 
-        store_ttl_material(&engine, now)?;
+        // Material a run left in the store.
+        let (expires_at, _) = acquired_elsewhere(make).await?;
+        let expires = rfc3339(expires_at).expect("rfc3339");
         let doc = explain_json(&engine).await?;
         // An hour's life: the 60s skew margin plus the 5 min lead cap.
         let lead = 360;
@@ -2621,7 +2754,7 @@ mod tests {
             serde_json::json!({
                 "mode": "file_rewrite",
                 "lead_secs": lead,
-                "point": rfc3339(now + 3600 - lead).expect("rfc3339"),
+                "point": rfc3339(expires_at - lead).expect("rfc3339"),
                 "from": "store",
             }),
             "{doc}"
@@ -2633,8 +2766,17 @@ mod tests {
         );
 
         let root = tempfile::tempdir()?;
-        let engine = credential_engine(root.path(), vec![env_source("PATH")])?;
-        store_ttl_material(&engine, now)?;
+        let env = Value::Map(
+            [(
+                "env".to_string(),
+                Value::Map([("TOKEN".to_string(), s("${token}"))].into()),
+            )]
+            .into(),
+        );
+        let make = || stored_engine(root.path(), &env);
+        let engine = make()?;
+        let (expires_at, _) = acquired_elsewhere(make).await?;
+        let expires = rfc3339(expires_at).expect("rfc3339");
         let doc = explain_json(&engine).await?;
         assert_eq!(
             doc["refresh"],
@@ -2657,6 +2799,7 @@ mod tests {
         ExplainRefresh {
             mode,
             reason: None,
+            parents: Vec::new(),
             no_jwt_exp: None,
             no_jwt_exp_why: None,
             lead_secs: None,
@@ -2756,6 +2899,13 @@ mod tests {
                 None,
             ),
             render_explain_refresh(
+                &depends_on_parent(&[
+                    hmodel::htaddr::parse_addr("//auth:parent").expect("addr"),
+                    hmodel::htaddr::parse_addr("//auth:other").expect("addr"),
+                ]),
+                None,
+            ),
+            render_explain_refresh(
                 &not_predicted(
                     PlanReasonView::RenderFailed,
                     HeldIn::Process,
@@ -2787,6 +2937,9 @@ mod tests {
              \x20 expires 2026-12-11T10:00:00+00:00 (from the declared ttl)\n\
              \x20 refresh: not predicted: nothing holds the material yet (`explain` acquires \
              nothing; a run or `heph auth login` does)\n\
+             \x20 refresh: not predicted: the key depends on //auth:parent, //auth:other, which \
+             `explain` does not acquire (the credential store holds material for this \
+             credential, but whether a run would use it is known only by acquiring)\n\
              \x20 refresh: not predicted: the presentation names a deferred value\n"
         );
     }

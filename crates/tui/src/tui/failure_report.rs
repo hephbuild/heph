@@ -1286,16 +1286,53 @@ impl<'a> BoxWriter<'a> {
     /// The tail `text`, whose first line is line `start` of the log, as
     /// [`tail_rows`] decides, in a `log · N lines` frame.
     fn tail(&mut self, addr: &str, text: &str, start: usize, streamed: bool, readable: bool) {
-        let text = self.ctx.redact.apply_log(text);
-        let rows = tail_rows(addr, &text, start, streamed, readable, self.ctx.log_lines);
-        let total = log_line_count(&text, start);
-        let label = format!(
-            "log · {} {}",
-            hcore::units::thousands(total),
-            if total == 1 { "line" } else { "lines" }
+        push_tail(
+            &mut self.out,
+            self.ctx,
+            addr,
+            text,
+            start,
+            streamed,
+            readable,
         );
-        render_log_box(&mut self.out, &rows, &label, self.ctx.width, self.ctx.color);
     }
+}
+
+/// The tail `text` of `addr`'s log, whose first line is line `start` of the
+/// log, framed as a box frames it ([`tail_rows`], [`render_log_box`]).
+fn push_tail(
+    out: &mut String,
+    ctx: &RenderCtx,
+    addr: &str,
+    text: &str,
+    start: usize,
+    streamed: bool,
+    readable: bool,
+) {
+    let text = ctx.redact.apply_log(text);
+    let rows = tail_rows(addr, &text, start, streamed, readable, ctx.log_lines);
+    let total = log_line_count(&text, start);
+    let label = format!(
+        "log · {} {}",
+        hcore::units::thousands(total),
+        if total == 1 { "line" } else { "lines" }
+    );
+    render_log_box(out, &rows, &label, ctx.width, ctx.color);
+}
+
+/// A log tail held in memory, with no file behind it (a run whose outputs
+/// are credential material, already scrubbed), framed exactly as a box
+/// frames a record's [`LogRef::memory_tail`]: for a renderer that draws a
+/// failure no record carries. `lines` is the log's line count as the slot
+/// counted it (0 when it kept no file). Nothing when `tail` is empty.
+pub fn render_memory_tail(out: &mut String, tail: &str, lines: u64, ctx: &RenderCtx) {
+    if tail.is_empty() {
+        return;
+    }
+    let counted = usize::try_from(lines).unwrap_or(usize::MAX);
+    let start = counted.saturating_sub(tail.lines().count()) + 1;
+    // No file `heph log` could open: the tail is shown, never a pointer.
+    push_tail(out, ctx, "", tail, start, false, false);
 }
 
 /// A frame's gutter: line numbers this wide, or none.
