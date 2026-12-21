@@ -30,3 +30,23 @@ Toolchain location:
 Standard library:
 
     devenv shell 'echo $RUST_SRC_PATH'
+
+# Contributing
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+# License
+
+heph is source-available under the [PolyForm Shield License 1.0.0](LICENSE.md).
+In short:
+
+- You can use, modify and share it for free, at work included, for any purpose
+  except providing a product that competes with heph.
+- Offering a competing product built on heph, such as a repackaged or rebranded
+  fork, needs a commercial license, even if the product is free. To ask for one,
+  contact [@raphaelvigee](https://github.com/raphaelvigee).
+- It comes as is, without any warranty or liability.
+
+This summary is not the license; [LICENSE.md](LICENSE.md) is.
+[NOTICE.md](NOTICE.md) has the copyright notice and lists the third-party code
+under other licenses.
