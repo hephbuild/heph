@@ -19,6 +19,7 @@
 //! for reading what a dep materialized into the sandbox.
 
 use anyhow::Context as _;
+use hcore::template::{FieldPolicy, Foreign, RuntimeRead, check_field_kinds};
 use hdriver_support::driver_managed::{ManagedRunInput, ManagedRunRequest};
 use hplugin::driver::TargetAddr;
 use std::path::{Path, PathBuf};
@@ -77,64 +78,113 @@ pub fn managed_drivers(
     ]
 }
 
-/// Refuse, at parse, a `${…}` in a registry reference that nothing would
-/// substitute, for a driver whose `ref` takes only `${read://…}`.
-///
-/// The host resolves a `${read://pkg:name}` before the driver runs; anything
-/// else would reach the registry as part of the reference, or fail at run with
-/// a reference-parse error naming neither the field nor what it accepts. A `$$`
-/// is refused as well: no image reference contains a `$`.
-pub(crate) fn check_ref_reads(driver: &str, raw: &str) -> anyhow::Result<()> {
-    check_reads(driver, "ref", raw).map(|_| ())
-}
+/// What a registry reference or a tag takes (`ref` of `oci_pull`,
+/// `oci_exists`, `oci_tag`; `tags`; `oci_load`'s `tag`): `${read://…}` and
+/// text. The host resolves the read before the driver runs; any other `${…}`
+/// would reach the registry as part of the reference, so it is refused as a
+/// typo, and a runtime read is refused because the field selects.
+pub(crate) const REF_KINDS: FieldPolicy<'static> = FieldPolicy {
+    runtime_read: RuntimeRead::Refuse(REF_SELECTS),
+    foreign: Foreign::Refuse { own: &[] },
+};
 
-/// [`check_ref_reads`] for any field of `driver` that takes only
-/// `${read://…}`, named `field` in the error. `true` when `raw` holds one,
-/// so its value is known only at run.
-pub(crate) fn check_reads(driver: &str, field: &str, raw: &str) -> anyhow::Result<bool> {
-    use hcore::template::Piece;
-    let mut reads = false;
-    for piece in hcore::template::parse(raw).with_context(|| format!("parse `{field}`"))? {
-        let bad = match piece {
-            Piece::Text(_) => continue,
-            Piece::Escape => "$$",
-            Piece::Ref(r) => {
-                if hcore::template::claims(r.kind, r.arg, &[hcore::template::READ_KIND]) {
-                    reads = true;
-                    continue;
-                }
-                refuse_runtime_read(driver, field, &r)?;
-                r.raw
-            }
-        };
-        anyhow::bail!(
-            "`{field}` holds `{bad}`, which is not something {driver} substitutes: use \
-             `${{read://pkg:name}}` for a target's output"
-        );
+/// Why a registry reference refuses `${runtime_read://…}`: a clause
+/// completing "kept out of the cache key, and …".
+pub(crate) const REF_SELECTS: &str = "a reference selects what the registry reads or writes, so a \
+                                      hit would serve the result for one reference to a run \
+                                      naming another";
+
+/// What a label field takes (an image's env values and labels; a
+/// `docker_build`'s cache refs): both reads, and its text is free, so `$$`,
+/// `${HOME}` and an unterminated `${` stay the text they were before the field
+/// was deferrable, byte for byte.
+pub(crate) const LABEL_KINDS: FieldPolicy<'static> = FieldPolicy {
+    runtime_read: RuntimeRead::Allow,
+    foreign: Foreign::Text,
+};
+
+/// What a value field that is not a label takes: [`LABEL_KINDS`] without
+/// `${runtime_read://…}`, refused for `why` (a clause completing "kept out of
+/// the cache key, and …").
+pub(crate) const fn selector_kinds(why: &'static str) -> FieldPolicy<'static> {
+    FieldPolicy {
+        runtime_read: RuntimeRead::Refuse(why),
+        foreign: Foreign::Text,
     }
-    Ok(reads)
 }
 
-/// Refuse a `${runtime_read://…}` in `field`, naming it.
-///
-/// An image reference or a tag selects what is read or written in a registry,
-/// and a runtime read is kept out of the cache key: a hit would serve the
-/// result for one reference to a run naming another. A runtime read is a
-/// label, never a selector.
-pub(crate) fn refuse_runtime_read(
-    driver: &str,
+/// [`check_field_kinds`] over every entry of a list field, each named by its
+/// index.
+pub(crate) fn check_list<'a>(
     field: &str,
-    r: &hcore::template::Ref<'_>,
+    values: impl IntoIterator<Item = &'a hplugin::driver::Deferred<String>>,
+    policy: &FieldPolicy<'_>,
 ) -> anyhow::Result<()> {
-    if hcore::template::claims(r.kind, r.arg, &[hcore::template::RUNTIME_READ_KIND]) {
-        anyhow::bail!(
-            "`{field}` holds `{}`: {driver} refuses `${{runtime_read://…}}`, which is kept out \
-             of the cache key, because `{field}` selects what the registry reads or writes. A \
-             runtime read is a label, never a selector: use `${{read://pkg:name}}`",
-            r.raw
-        );
+    for (i, v) in values.into_iter().enumerate() {
+        check_field_kinds(&format_args!("{field}[{i}]"), v.raw(), policy)?;
     }
     Ok(())
+}
+
+/// [`check_field_kinds`] over every value of a map field, each named by its
+/// key. Keys take no reference: the shared decoder refuses one there.
+pub(crate) fn check_map<'a>(
+    field: &str,
+    values: impl IntoIterator<Item = (&'a String, &'a hplugin::driver::Deferred<String>)>,
+    policy: &FieldPolicy<'_>,
+) -> anyhow::Result<()> {
+    for (k, v) in values {
+        check_field_kinds(&format_args!("{field}.{k}"), v.raw(), policy)?;
+    }
+    Ok(())
+}
+
+/// Resolve every value of a deferred map at run, keys kept.
+pub(crate) fn resolve_map(
+    req: &hplugin::driver::RunRequest<'_, '_>,
+    field: &str,
+    map: &std::collections::BTreeMap<String, hplugin::driver::Deferred<String>>,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    map.iter()
+        .map(|(k, v)| {
+            let value = req
+                .resolve(v)
+                .with_context(|| format!("resolve `{field}.{k}`"))?;
+            Ok((k.clone(), value.into_owned()))
+        })
+        .collect()
+}
+
+/// Resolve every entry of a deferred list at run, in order.
+pub(crate) fn resolve_list(
+    req: &hplugin::driver::RunRequest<'_, '_>,
+    field: &str,
+    list: &[hplugin::driver::Deferred<String>],
+) -> anyhow::Result<Vec<String>> {
+    list.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let value = req
+                .resolve(v)
+                .with_context(|| format!("resolve `{field}[{i}]`"))?;
+            Ok(value.into_owned())
+        })
+        .collect()
+}
+
+/// Resolve an optional deferred value at run.
+pub(crate) fn resolve_opt(
+    req: &hplugin::driver::RunRequest<'_, '_>,
+    field: &str,
+    value: Option<&hplugin::driver::Deferred<String>>,
+) -> anyhow::Result<Option<String>> {
+    value
+        .map(|v| {
+            req.resolve(v)
+                .map(std::borrow::Cow::into_owned)
+                .with_context(|| format!("resolve `{field}`"))
+        })
+        .transpose()
 }
 
 /// The output file holding the reference a registry driver resolved, in the

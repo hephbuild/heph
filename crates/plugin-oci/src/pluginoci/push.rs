@@ -111,26 +111,15 @@ const IMAGE_HASHOUT: &str = "image_hashout";
 /// tag, or fail at run with a reference-parse error naming neither the field nor
 /// the variables it accepts.
 fn check_ref_template(raw: &str) -> anyhow::Result<()> {
-    for piece in hcore::template::parse(raw).context("parse `ref`")? {
-        let hcore::template::Piece::Ref(r) = piece else {
-            continue;
-        };
-        super::refuse_runtime_read("oci_push", "ref", &r)?;
-        let known = match r.kind {
-            None => r.arg == IMAGE_HASHOUT,
-            // Resolved by the host before the driver runs. Only `read`: a
-            // `${src://…}` is a sandbox path, which is never an image reference.
-            kind => hcore::template::claims(kind, r.arg, &[hcore::template::READ_KIND]),
-        };
-        anyhow::ensure!(
-            known,
-            "`ref` holds `{}`, which is not something oci_push substitutes: use \
-             `${{{IMAGE_HASHOUT}}}` for the image's hashout, or `${{read://pkg:name}}` for a \
-             target's output",
-            r.raw
-        );
-    }
-    Ok(())
+    // `${read://…}` is resolved by the host before the driver runs;
+    // `${image_hashout}` by the driver.
+    const PUSH_REF_KINDS: hcore::template::FieldPolicy<'static> = hcore::template::FieldPolicy {
+        foreign: hcore::template::Foreign::Refuse {
+            own: &[IMAGE_HASHOUT],
+        },
+        ..super::REF_KINDS
+    };
+    hcore::template::check_field_kinds(&"ref", raw, &PUSH_REF_KINDS).map(|_| ())
 }
 
 /// How many pieces of `s` are this driver's own: `${image_hashout}` and `$$`.
@@ -525,7 +514,7 @@ mod tests {
         ] {
             let err = check_ref_template(bad).expect_err(bad);
             assert!(
-                format!("{err:#}").contains("not something oci_push substitutes"),
+                format!("{err:#}").contains("`ref` holds `"),
                 "{bad:?}: {err:#}"
             );
         }
@@ -653,7 +642,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{bad} must be refused"));
             let msg = format!("{err:#}");
             assert!(
-                msg.contains("refuses `${runtime_read://…}`")
+                msg.contains("`${runtime_read://…}` is kept out of the cache key")
                     && msg.contains("a label, never a selector"),
                 "{bad}: {msg}"
             );

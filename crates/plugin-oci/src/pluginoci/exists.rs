@@ -122,7 +122,8 @@ impl ManagedDriver for Driver {
         let addr = &req.target_spec.addr;
         let spec =
             OciExistsSpec::from(&req.target_spec.config).context("parse oci_exists config")?;
-        super::check_ref_reads("oci_exists", spec.reference.raw())?;
+        hcore::template::check_field_kinds(&"ref", spec.reference.raw(), &super::REF_KINDS)
+            .with_context(|| addr.format())?;
         super::auth::check_exclusive(&spec.credentials, spec.ambient_credentials)?;
         let inputs = hdriver_support::credential::inputs(&spec.credentials, &addr.package)?;
 
@@ -318,11 +319,10 @@ mod tests {
             "reg.io/app:${image_hashout}",
             "reg.io/app:${env:TAG}",
             "${src://infra:x}/app:1",
-            "reg.io/a$$b:1",
         ] {
             let err = parse(&[("ref", s(bad))]).await.err().expect(bad);
             assert!(
-                format!("{err:#}").contains("not something oci_exists substitutes"),
+                format!("{err:#}").contains("`ref` holds `"),
                 "{bad:?}: {err:#}"
             );
         }

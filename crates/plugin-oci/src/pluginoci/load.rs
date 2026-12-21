@@ -71,8 +71,8 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::Spec;
 use std::collections::BTreeMap;
@@ -117,8 +117,13 @@ struct OciLoadSpec {
     /// Naming the tag too says which image was loaded *last*, not which one is
     /// which, so do that only when a human has to type it. Either way the full
     /// ref is the target's output, so a script reads it rather than guessing.
+    ///
+    /// Deferrable: `${read://pkg:name}` is the contents of that target's single
+    /// output (`"app:${read://app:version}"`). A literal is split and checked
+    /// at parse; one with a reference, once it is resolved, at run. Not
+    /// `${runtime_read://…}`: the ref selects what the daemon's tag points at.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
-    tag: Option<String>,
+    tag: Option<Deferred<String>>,
     /// Which instance to load out of a **multi-platform** archive, as `os/arch`
     /// (e.g. `linux/amd64`). Defaults to Linux on the host's architecture.
     ///
@@ -138,19 +143,10 @@ struct OciLoadSpec {
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(into = "OciLoadDefWire", try_from = "OciLoadDefWire")]
 struct OciLoadDef {
-    /// The tag half of the ref. `None` derives one from the input hash at run
-    /// time, which is the only part of the ref `parse` cannot settle.
-    tag: Option<String>,
-    /// The repository half of the ref: what `tag` named, or — when it named
-    /// nothing — a name derived from the **image** target's address, where
-    /// `//cmd/server:img` becomes `cmd_server_img`.
-    ///
-    /// The image target's, not this load target's: the repository names what
-    /// you are about to run, and nobody names their load target after the image
-    /// it loads. Resolved at parse so a name that cannot be made into a legal
-    /// repository is a BUILD-file error, not a surprise from the daemon.
-    repo: String,
+    /// The ref the image is tagged with, as far as `parse` could settle it.
+    r#ref: LoadRef,
     /// The `os/arch` instance taken out of the archive — always concrete, never
     /// "whatever the host is": a multi-arch archive has no `darwin` instance to
     /// match on macOS.
@@ -158,6 +154,117 @@ struct OciLoadDef {
     /// Workspace-relative path of the output file holding the ref the image was
     /// tagged with. Derived from the target name; not settable.
     ref_out: String,
+}
+
+/// The ref an `oci_load` tags its image with: split at parse, or — for a
+/// computed `tag` — only at run, once it has a value. One or the other, never
+/// a half-split ref beside an unresolved one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LoadRef {
+    /// A literal `tag`, or none: split by `parse`.
+    Literal {
+        /// The repository half of the ref: what `tag` named, or — when it
+        /// named nothing — a name derived from the **image** target's address,
+        /// where `//cmd/server:img` becomes `cmd_server_img`.
+        ///
+        /// The image target's, not this load target's: the repository names
+        /// what you are about to run, and nobody names their load target after
+        /// the image it loads. Resolved at parse so a name that cannot be made
+        /// into a legal repository is a BUILD-file error, not a surprise from
+        /// the daemon.
+        repo: String,
+        /// The tag half of the ref. `None` derives one from the input hash at
+        /// run time, which is the only part of the ref `parse` cannot settle.
+        tag: Option<String>,
+    },
+    /// A `tag` holding a `${read://…}`, unresolved: split into repository and
+    /// tag at run, the way `parse` splits a literal.
+    Read(Deferred<String>),
+}
+
+/// The serialized shape of [`OciLoadDef`]: the flat fields the def had before
+/// `tag` was deferrable, so a literal's JSON is byte-identical to what it was,
+/// plus `tag_read` for a computed `tag`, beside an empty `repo` and no `tag`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OciLoadDefWire {
+    tag: Option<String>,
+    repo: String,
+    platform: String,
+    ref_out: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag_read: Option<Deferred<String>>,
+}
+
+impl From<OciLoadDef> for OciLoadDefWire {
+    fn from(def: OciLoadDef) -> Self {
+        let (repo, tag, tag_read) = match def.r#ref {
+            LoadRef::Literal { repo, tag } => (repo, tag, None),
+            LoadRef::Read(raw) => (String::new(), None, Some(raw)),
+        };
+        Self {
+            tag,
+            repo,
+            platform: def.platform,
+            ref_out: def.ref_out,
+            tag_read,
+        }
+    }
+}
+
+impl TryFrom<OciLoadDefWire> for OciLoadDef {
+    type Error = anyhow::Error;
+
+    fn try_from(wire: OciLoadDefWire) -> anyhow::Result<Self> {
+        let r#ref = match wire.tag_read {
+            None => LoadRef::Literal {
+                repo: wire.repo,
+                tag: wire.tag,
+            },
+            Some(raw) => {
+                // `parse` writes one or the other; a def holding both was not
+                // made by it, and which half to believe is anybody's guess.
+                anyhow::ensure!(
+                    wire.repo.is_empty() && wire.tag.is_none(),
+                    "oci_load def holds both a computed `tag` {:?} and a literal ref \
+                     (repo {:?}, tag {:?})",
+                    raw.raw(),
+                    wire.repo,
+                    wire.tag
+                );
+                LoadRef::Read(raw)
+            }
+        };
+        Ok(Self {
+            r#ref,
+            platform: wire.platform,
+            ref_out: wire.ref_out,
+        })
+    }
+}
+
+impl OciLoadDef {
+    /// The repository and, if one was named, the tag: as `parse` split them,
+    /// or for a computed `tag`, its resolved value split the same way.
+    fn ref_halves(
+        &self,
+        req: &hplugin::driver::RunRequest<'_, '_>,
+    ) -> anyhow::Result<(String, Option<String>)> {
+        match &self.r#ref {
+            LoadRef::Literal { repo, tag } => Ok((repo.clone(), tag.clone())),
+            LoadRef::Read(raw) => {
+                let value = req.resolve(raw).context("resolve `tag`")?;
+                let resolved = || format!("`tag` {:?} resolved to {value:?}", raw.raw());
+                // `split_ref`'s own refusal tells a literal to drop the field;
+                // a computed one has nothing to drop.
+                anyhow::ensure!(
+                    !value.is_empty(),
+                    "{}, which names no repository",
+                    resolved()
+                );
+                split_ref(&value).with_context(resolved)
+            }
+        }
+    }
 }
 
 /// v2: the skopeo path pins the loaded instance instead of following the host's
@@ -173,11 +280,22 @@ const OCI_LOAD_FORMAT_VERSION: u32 = 6;
 
 impl Hash for OciLoadDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // The flat order the def had before `tag` was deferrable, so a literal
+        // hashes as it did; a computed `tag` hashes as an empty literal, then
+        // its text.
+        let (repo, tag, read) = match &self.r#ref {
+            LoadRef::Literal { repo, tag } => (repo.as_str(), tag.as_deref(), None),
+            LoadRef::Read(raw) => ("", None, Some(raw)),
+        };
         OCI_LOAD_FORMAT_VERSION.hash(state);
-        self.tag.hash(state);
-        self.repo.hash(state);
+        tag.hash(state);
+        repo.hash(state);
         self.platform.hash(state);
         self.ref_out.hash(state);
+        if let Some(raw) = read {
+            "tag_read".hash(state);
+            raw.hash(state);
+        }
     }
 }
 
@@ -506,15 +624,29 @@ impl ManagedDriver for Driver {
         // reached only when it named no repository at all — which is what makes
         // its "name the repository yourself" advice something the user can act
         // on, rather than a way out that fails identically.
-        let (repo, tag) = match &spec.tag {
-            Some(r) => split_ref(r)?,
-            None => (docker_repo(&image_ref.r#ref)?, None),
+        //
+        // A `tag` holding a `${read://…}` names its repository too, or not,
+        // only once it has a value, so both halves wait for the run.
+        let r#ref = match spec.tag {
+            Some(r)
+                if hcore::template::check_field_kinds(&"tag", r.raw(), &super::REF_KINDS)
+                    .with_context(|| addr.format())? =>
+            {
+                LoadRef::Read(r)
+            }
+            Some(r) => {
+                let (repo, tag) = split_ref(r.raw())?;
+                LoadRef::Literal { repo, tag }
+            }
+            None => LoadRef::Literal {
+                repo: docker_repo(&image_ref.r#ref)?,
+                tag: None,
+            },
         };
 
         let ref_out = ws_path(addr.package.as_str(), &format!("{}.ref", addr.name));
         let def = OciLoadDef {
-            tag,
-            repo,
+            r#ref,
             platform,
             ref_out: ref_out.clone(),
         };
@@ -587,8 +719,9 @@ impl ManagedDriver for Driver {
         // `parse` settled the repository and, if the BUILD file gave one, the
         // tag. A derived tag can only be filled in here: `hashin` is the engine's
         // answer, computed after `parse` has run.
-        let tag = def.tag.as_deref().unwrap_or(req.request.hashin);
-        let image = format!("{}:{}", def.repo, tag);
+        let (repo, tag) = def.ref_halves(&req.request)?;
+        let tag = tag.as_deref().unwrap_or(req.request.hashin);
+        let image = format!("{repo}:{tag}");
 
         let docker = connect_daemon()?;
         // The run is uncached, so a rerun lands here with the image usually
@@ -615,7 +748,7 @@ impl ManagedDriver for Driver {
                 &layout,
                 &manifest,
                 &manifest_digest,
-                &def.repo,
+                &repo,
                 tag,
             )
             .await?;
@@ -649,6 +782,14 @@ mod tests {
     use hmodel::htaddr::parse_addr;
     use hplugin::provider::TargetSpec;
     use std::collections::HashMap;
+
+    /// The repository and tag `parse` split a literal `tag` (or none) into.
+    fn literal(resp: &ParseResponse) -> (&str, Option<&str>) {
+        match &resp.target_def.def::<OciLoadDef>().r#ref {
+            LoadRef::Literal { repo, tag } => (repo, tag.as_deref()),
+            LoadRef::Read(raw) => panic!("a computed tag {:?}, not a literal", raw.raw()),
+        }
+    }
 
     fn parse_req(addr: &str, config: HashMap<String, Value>) -> ParseRequest {
         ParseRequest {
@@ -837,7 +978,7 @@ mod tests {
             ]),
         )
         .await;
-        assert_eq!(resp.target_def.def::<OciLoadDef>().repo, "my-app");
+        assert_eq!(literal(&resp).0, "my-app");
     }
 
     /// `tag` is optional now: one is derived, so an `oci_load` without it is a
@@ -849,12 +990,11 @@ mod tests {
             cfg(&[("image", Value::String(":img".to_string()))]),
         )
         .await;
-        let def = resp.target_def.def::<OciLoadDef>();
         assert_eq!(
-            def.repo, "app_img",
+            literal(&resp),
+            ("app_img", None),
             "the repo follows the image, not the load"
         );
-        assert!(def.tag.is_none());
     }
 
     /// A `tag` with no tag in it names the *repository* and leaves the tag
@@ -871,9 +1011,9 @@ mod tests {
                 ]),
             )
             .await;
-            let def = resp.target_def.def::<OciLoadDef>();
-            assert_eq!(def.repo, r, "the repository is carried through as written");
-            assert!(def.tag.is_none(), "{r} names no tag, so it stays derived");
+            let (repo, tag) = literal(&resp);
+            assert_eq!(repo, r, "the repository is carried through as written");
+            assert!(tag.is_none(), "{r} names no tag, so it stays derived");
         }
     }
 
@@ -942,8 +1082,8 @@ mod tests {
             cfg(&[("image", Value::String("//svc/web:img".to_string()))]),
         )
         .await;
-        assert_eq!(a.target_def.def::<OciLoadDef>().repo, "svc_api_img");
-        assert_eq!(b.target_def.def::<OciLoadDef>().repo, "svc_web_img");
+        assert_eq!(literal(&a).0, "svc_api_img");
+        assert_eq!(literal(&b).0, "svc_web_img");
     }
 
     /// The ref the image was tagged with is the target's output. Without it the
@@ -1009,5 +1149,166 @@ mod tests {
             .err()
             .expect("an explicit group must fail");
         assert!(format!("{err:#}").contains("digest"), "got: {err:#}");
+    }
+
+    /// A literal `tag`, each shape of it, hashes as it did when it was a plain
+    /// string: pinned at the commit before it became deferrable, so an
+    /// upgrade moves no load's key. Its serialized def is pinned too: that is
+    /// what crosses to a cdylib and what an older host deserializes.
+    #[tokio::test]
+    async fn a_literal_tag_keeps_its_def_hash() {
+        let mut got = Vec::new();
+        let mut json = Vec::new();
+        for tag in [None, Some("app"), Some("localhost:5000/app:dev")] {
+            let mut pairs = vec![
+                ("image", Value::String(":img".to_string())),
+                ("platform", Value::String("linux/amd64".to_string())),
+            ];
+            if let Some(t) = tag {
+                pairs.push(("tag", Value::String(t.to_string())));
+            }
+            let resp = parse("//app:load", cfg(&pairs)).await;
+            json.push(
+                serde_json::to_string(resp.target_def.def::<OciLoadDef>()).expect("serialize"),
+            );
+            got.push(String::from_utf8(resp.target_def.hash).expect("utf-8 hash"));
+        }
+        assert_eq!(got, LITERAL_TAG_DEF_HASHES);
+        assert_eq!(json, LITERAL_TAG_DEF_JSON);
+    }
+
+    /// A def crosses to a cdylib as JSON: each shape comes back as itself, and
+    /// a def holding both a computed `tag` and a literal ref, which `parse`
+    /// never writes, is refused rather than run with one half guessed.
+    #[tokio::test]
+    async fn a_load_def_round_trips_and_refuses_both_refs() {
+        for json in LITERAL_TAG_DEF_JSON {
+            let def: OciLoadDef = serde_json::from_str(json).expect("literal");
+            assert!(matches!(def.r#ref, LoadRef::Literal { .. }), "{json}");
+            assert_eq!(serde_json::to_string(&def).expect("serialize"), json);
+        }
+        let read = r#"{"tag":null,"repo":"","platform":"linux/amd64","ref_out":"app/load.ref","tag_read":"${read://app:ref}"}"#;
+        let resp = parse(
+            "//app:load",
+            cfg(&[
+                ("image", Value::String(":img".to_string())),
+                ("platform", Value::String("linux/amd64".to_string())),
+                ("tag", Value::String("${read://app:ref}".to_string())),
+            ]),
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_string(resp.target_def.def::<OciLoadDef>()).expect("serialize"),
+            read
+        );
+        let def: OciLoadDef = serde_json::from_str(read).expect("computed");
+        assert_eq!(def.r#ref, LoadRef::Read(Deferred::new("${read://app:ref}")));
+
+        for both in [
+            r#"{"tag":null,"repo":"app","platform":"linux/amd64","ref_out":"app/load.ref","tag_read":"${read://app:ref}"}"#,
+            r#"{"tag":"dev","repo":"","platform":"linux/amd64","ref_out":"app/load.ref","tag_read":"${read://app:ref}"}"#,
+        ] {
+            let err = serde_json::from_str::<OciLoadDef>(both).err().expect(both);
+            assert!(
+                err.to_string()
+                    .contains("holds both a computed `tag` \"${read://app:ref}\" and a literal"),
+                "{err}"
+            );
+        }
+    }
+
+    /// Serialized at ecd5bf38b, before the def modelled a computed `tag` as a
+    /// variant of its own.
+    const LITERAL_TAG_DEF_JSON: [&str; 3] = [
+        r#"{"tag":null,"repo":"app_img","platform":"linux/amd64","ref_out":"app/load.ref"}"#,
+        r#"{"tag":null,"repo":"app","platform":"linux/amd64","ref_out":"app/load.ref"}"#,
+        r#"{"tag":"dev","repo":"localhost:5000/app","platform":"linux/amd64","ref_out":"app/load.ref"}"#,
+    ];
+
+    /// Computed at 5e7708d51, before `tag` was deferrable.
+    const LITERAL_TAG_DEF_HASHES: [&str; 3] =
+        ["3306093629ebdffd", "bf76492ddb880dfb", "bb018cf0083179d6"];
+
+    async fn parse_tag(tag: &str) -> anyhow::Result<ParseResponse> {
+        Driver::new()
+            .parse(
+                parse_req(
+                    "//app:load",
+                    cfg(&[
+                        ("image", Value::String(":img".to_string())),
+                        ("tag", Value::String(tag.to_string())),
+                    ]),
+                ),
+                &StdCancellationToken::new(),
+            )
+            .await
+    }
+
+    /// `tag` takes `${read://…}`, beside text, and its text moves the def
+    /// hash; a runtime read or any other `${…}` is refused, naming the field.
+    #[tokio::test]
+    async fn tag_takes_reads_and_refuses_anything_else() {
+        let a = parse_tag("app:${read://app:v}").await.expect("a read");
+        let b = parse_tag("app:${read://app:w}").await.expect("another");
+        assert_ne!(a.target_def.hash, b.target_def.hash);
+
+        let err = format!(
+            "{:#}",
+            parse_tag("app:${runtime_read://app:v}")
+                .await
+                .err()
+                .expect("refused")
+        );
+        assert!(
+            err.contains("`tag` holds `${runtime_read://app:v}`")
+                && err.contains("a label, never a selector"),
+            "{err}"
+        );
+        for bad in ["${src://app:v}", "${resource:cpu}"] {
+            let err = format!(
+                "{:#}",
+                parse_tag(&format!("app:{bad}"))
+                    .await
+                    .err()
+                    .expect("refused")
+            );
+            assert!(err.contains(&format!("`tag` holds `{bad}`")), "{err}");
+        }
+    }
+
+    /// At run a computed `tag` is split as a literal one is at parse: a
+    /// repository alone keeps the derived tag, and a value that cannot be a
+    /// ref fails naming the field's text.
+    #[tokio::test]
+    async fn a_read_tag_is_resolved_and_split_at_run() {
+        let resp = parse_tag("${read://app:ref}").await.expect("parse");
+        let target = resp.target_def;
+        let def = target.def_de::<OciLoadDef>();
+        let id = "r".to_string();
+        let halves = |value: &str| {
+            let mut req = hplugin::driver::RunRequest::new(&id, &target, std::path::PathBuf::new());
+            req.deferred = std::collections::BTreeMap::from([(
+                "${read://app:ref}".to_string(),
+                hplugin::driver::DeferredValue::Ready(value.to_string()),
+            )]);
+            def.ref_halves(&req)
+        };
+        assert_eq!(
+            halves("localhost:5000/app:dev").expect("ref"),
+            ("localhost:5000/app".to_string(), Some("dev".to_string()))
+        );
+        assert_eq!(halves("app").expect("repo"), ("app".to_string(), None));
+        let err = format!("{:#}", halves("app@sha256:00").expect_err("digest"));
+        assert!(
+            err.contains(r#"`tag` "${read://app:ref}" resolved to "app@sha256:00""#),
+            "{err}"
+        );
+        // Empty: nothing to drop, so not the literal's "drop it" advice.
+        let err = format!("{:#}", halves("").expect_err("empty"));
+        assert!(
+            err.contains(r#"`tag` "${read://app:ref}" resolved to "", which names no repository"#)
+                && !err.contains("drop it"),
+            "{err}"
+        );
     }
 }

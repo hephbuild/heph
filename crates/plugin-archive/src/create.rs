@@ -26,8 +26,8 @@ use hdriver_support::driver_managed::{
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::{FromSpecValue as _, Spec, TargetSpecCache};
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,8 +74,21 @@ struct CreateSpec {
     strip_prefix: Option<String>,
     /// Leading directory prepended to every entry (after `strip_prefix`), e.g.
     /// `tool-1.0`.
+    ///
+    /// Deferrable: `${read://pkg:name}` (the contents of that target's single
+    /// output, substituted at run), alone or inside text, as in
+    /// `tool-${read://release:version}`. The def hash covers the reference as
+    /// written and the producer's content reaches the key through its edge,
+    /// so the archive stays a function of what its key covers. The resolved
+    /// value is held at run to what a literal is held to at parse (relative,
+    /// no empty, `.` or `..` component). Refused at parse: `${runtime_read:}`
+    /// (kept out of the key, so a hit would serve an archive whose entries
+    /// name another value), `${src:}` (a machine-specific sandbox path),
+    /// `${resource:}` and `${endpoint:}` (an archive must not depend on the
+    /// run), and any other `${…}`, which nothing would substitute. A `$$` is
+    /// text, with a reference beside it or not.
     #[spec(ty = ParamType::String)]
-    prefix: Option<String>,
+    prefix: Option<Deferred<String>>,
     /// Cache the archive locally and remotely (default). It is a pure function
     /// of the deps' bytes and the options above. `cache = False` disables both
     /// tiers; the dict form (`cache = {"remote": False}`) keeps it local-only.
@@ -91,15 +104,57 @@ struct CreateDef {
     format: Format,
     /// Package-relative output file.
     out: String,
-    layout: Layout,
+    /// `prefix` held unresolved: a `${read:…}` is substituted at run, by the
+    /// host. Serialized as the plain string either way (`Deferred` is
+    /// transparent), so a literal's def is what it was before `prefix` was
+    /// deferrable.
+    layout: Layout<Deferred<String>>,
 }
 
 /// Where a staged file lands in the archive. See the module docs.
+///
+/// `P` is the prefix as the def holds it (`Deferred<String>`) or as the run
+/// packs with it (`String`, the default): only the resolved form names an
+/// entry, so a reference cannot reach an archive unsubstituted.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct Layout {
+struct Layout<P = String> {
     strip_prefix: Option<String>,
-    prefix: Option<String>,
+    prefix: Option<P>,
 }
+
+impl Layout<Deferred<String>> {
+    /// The layout the run packs with: `prefix` resolved by `resolve`, and
+    /// held to what parse holds a literal to — a producer's bytes were never
+    /// seen at parse.
+    fn resolve(
+        self,
+        resolve: impl FnOnce(&Deferred<String>) -> anyhow::Result<String>,
+    ) -> anyhow::Result<Layout> {
+        let prefix = match self.prefix {
+            None => None,
+            Some(raw) => {
+                let v = resolve(&raw).context("resolving `prefix`")?;
+                check_rel(&v)
+                    .with_context(|| format!("`prefix` {:?} resolved to {v:?}", raw.raw()))?;
+                Some(v)
+            }
+        };
+        Ok(Layout {
+            strip_prefix: self.strip_prefix,
+            prefix,
+        })
+    }
+}
+
+/// What `prefix` takes: `${read://…}` and text. A runtime read is refused
+/// (the prefix is in every entry's name, and an archive's bytes are a function
+/// of what its key covers), and so is any `${…}` nothing substitutes.
+const PREFIX_KINDS: hcore::template::FieldPolicy<'static> = hcore::template::FieldPolicy {
+    runtime_read: hcore::template::RuntimeRead::Refuse(
+        "the prefix names every entry, so a cached archive would be served for another value",
+    ),
+    foreign: hcore::template::Foreign::Refuse { own: &[] },
+};
 
 impl Layout {
     /// The entry name of the file staged at workspace-relative `ws_rel`.
@@ -197,12 +252,16 @@ impl ManagedDriver for Driver {
         let spec = CreateSpec::from(&req.target_spec.config).context("parse create config")?;
         let (out, format) = out_and_format(&addr.name, spec.out, spec.format).with_context(at)?;
         check_rel(&out).with_context(|| format!("{}: `out`", at()))?;
-        for (opt, v) in [
-            ("strip_prefix", &spec.strip_prefix),
-            ("prefix", &spec.prefix),
-        ] {
-            if let Some(v) = v {
-                check_rel(v).with_context(|| format!("{}: `{opt}`", at()))?;
+        if let Some(v) = &spec.strip_prefix {
+            check_rel(v).with_context(|| format!("{}: `strip_prefix`", at()))?;
+        }
+        if let Some(v) = &spec.prefix {
+            // A computed prefix is checked at run, once it exists
+            // (`Layout::resolve` checks every prefix).
+            if !hcore::template::check_field_kinds(&"prefix", v.raw(), &PREFIX_KINDS)
+                .with_context(at)?
+            {
+                check_rel(v.raw()).with_context(|| format!("{}: `prefix`", at()))?;
             }
         }
         if spec.deps.is_empty() {
@@ -243,7 +302,13 @@ impl ManagedDriver for Driver {
         h.update(b"\0");
         h.update(out.as_bytes());
         h.update(b"\0");
-        for opt in [&layout.strip_prefix, &layout.prefix] {
+        // The prefix's *unresolved* text: a `${read:}` producer's bytes reach
+        // `hashin` through the edge the host appends, and a literal hashes
+        // exactly as it did before `prefix` was deferrable.
+        for opt in [
+            layout.strip_prefix.as_deref(),
+            layout.prefix.as_ref().map(Deferred::raw),
+        ] {
             match opt {
                 None => h.update(&[0]),
                 Some(v) => {
@@ -321,14 +386,21 @@ impl ManagedDriver for Driver {
             .with_context(|| format!("{addr}: `deps`"))?;
         let dest = req.sandbox_pkg_dir.join(&def.out);
         let format = def.format;
+        // A literal prefix resolves to its own text; a `${read:…}` one to the
+        // producer's bytes.
+        let layout = def
+            .layout
+            .resolve(|p| Ok(req.request.resolve(p)?.into_owned()))
+            .with_context(|| addr.clone())?;
+        let out_rel = def.out;
 
         // Reading, compressing and writing is blocking work; off the async
         // workers. The token is polled between entries and on every read, so
         // a cancelled run stops within one chunk.
         let token = ctoken.clone_arc();
         hcore::blocking::run(move || -> anyhow::Result<()> {
-            let members = members(&lists, &def.layout)?;
-            let file = create_out(&dest, &def.out, &members)?;
+            let members = members(&lists, &layout)?;
+            let file = create_out(&dest, &out_rel, &members)?;
             let mut out = harchive::write(
                 std::io::BufWriter::new(file),
                 format,
@@ -951,5 +1023,195 @@ mod tests {
         let second = dir.path().join("ws2/pkg/out/a");
         assert!(msg.contains(&first.display().to_string()), "{msg}");
         assert!(msg.contains(&second.display().to_string()), "{msg}");
+    }
+
+    const VERSION: &str = "tool-${read://release:version}";
+
+    fn with_prefix(prefix: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("deps", list(&[":a"])),
+            ("format", s("tar")),
+            ("strip_prefix", s("pkg/out")),
+            ("prefix", s(prefix)),
+        ]
+    }
+
+    /// Retyping `prefix` to `Deferred<String>` must not move a literal's key:
+    /// every `archive.create` target would rebuild on upgrade, and a mixed
+    /// fleet would double-populate a shared remote. Pinned to the digest the
+    /// code before the retype computed; update only with a deliberate
+    /// `CREATE_FORMAT_VERSION` bump.
+    #[tokio::test]
+    async fn a_literal_prefix_keeps_its_def_hash_and_def() {
+        let def = parse("//pkg:t", &with_prefix("tool-1.0")).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&def.hash), "28fee38708dc8d26");
+    }
+
+    /// A `${read:}` reference parses and is held unresolved; the def hash
+    /// covers the reference text (the producer's bytes reach the key through
+    /// the edge the host appends).
+    #[tokio::test]
+    async fn a_read_reference_in_prefix_is_held_unresolved() {
+        assert!(Driver.schema().accepts_deferred, "else the host refuses it");
+        let mut hashes = BTreeSet::new();
+        for p in [
+            VERSION,
+            "${read://release:version}",
+            "tool-${read://release:version|txt}/x",
+            // `$$` is text beside a reference, as everywhere.
+            "a$$b-${read://release:version}",
+        ] {
+            let def = parse("//pkg:t", &with_prefix(p))
+                .await
+                .unwrap_or_else(|e| panic!("{p}: {e:#}"));
+            hashes.insert(def.hash);
+        }
+        assert_eq!(hashes.len(), 4, "the reference text is in the key");
+    }
+
+    /// Every kind but `${read:}` is refused where the author wrote it, naming
+    /// `prefix` and the target.
+    #[tokio::test]
+    async fn other_references_in_prefix_are_refused_at_parse() {
+        for (p, want) in [
+            (
+                "tool-${runtime_read://release:version}",
+                "kept out of the cache key",
+            ),
+            ("${src://release:version}", "sandbox"),
+            ("tool-${resource:cpu}", "allotment"),
+            (
+                "${FOO}-${read://release:version}",
+                "which nothing substitutes",
+            ),
+            (
+                "tool-${reads://release:version}",
+                "which nothing substitutes",
+            ),
+        ] {
+            let Err(e) = parse("//pkg:t", &with_prefix(p)).await else {
+                panic!("{p} must be refused")
+            };
+            let msg = format!("{e:#}");
+            assert!(msg.contains(want), "{p}: {msg}");
+            assert!(msg.contains("`prefix`"), "{p}: names the field: {msg}");
+            assert!(msg.contains("//pkg:t"), "{p}: names the target: {msg}");
+        }
+    }
+
+    /// Run `def` over one staged file, `ws/pkg/out/a`, with `deferred` as the
+    /// host's resolved values, and unpack what it wrote: the entry paths.
+    async fn run_and_list(
+        def: &TargetDef,
+        deferred: &[(&str, &str)],
+    ) -> anyhow::Result<Vec<String>> {
+        use hdriver_support::driver_managed::ManagedRunInput;
+        let dir = hcore::fsutil::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let pkg_dir = ws.join("pkg");
+        std::fs::create_dir_all(pkg_dir.join("out")).unwrap();
+        let file = pkg_dir.join("out/a");
+        std::fs::write(&file, "a").unwrap();
+        let list_path = dir.path().join("deps.list");
+        std::fs::write(&list_path, format!("{}\n", file.display())).unwrap();
+
+        let id = "test".to_string();
+        let mut request = hplugin::driver::RunRequest::new(&id, def, dir.path());
+        request.deferred = deferred
+            .iter()
+            .map(|(k, v)| {
+                (
+                    (*k).to_string(),
+                    hplugin::driver::DeferredValue::Ready((*v).to_string()),
+                )
+            })
+            .collect();
+        let input = ManagedRunInput {
+            input: hplugin::driver::RunInput {
+                artifact: hplugin::driver::inputartifact::InputArtifact {
+                    r#type: hplugin::driver::inputartifact::Type::Dep,
+                    origin_id: DEPS_ORIGIN.to_string(),
+                    // Never read: the files come through the list file.
+                    content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
+                },
+                origin_id: DEPS_ORIGIN.to_string(),
+                source_addr: parse_addr("//pkg:a").unwrap(),
+                filters: vec![],
+                annotations: Default::default(),
+            },
+            list_path: Some(list_path),
+            unpack_root: ws.clone(),
+        };
+        Driver
+            .run(
+                ManagedRunRequest {
+                    request,
+                    sandbox_dir: dir.path().to_path_buf(),
+                    sandbox_ws_dir: ws.clone(),
+                    sandbox_pkg_dir: pkg_dir.clone(),
+                    inputs: vec![input],
+                },
+                &StdCancellationToken::new(),
+            )
+            .await?;
+
+        let unpacked = dir.path().join("unpacked");
+        harchive::unpack(
+            &pkg_dir.join(&def_of(def).out),
+            Format::Tar,
+            harchive::UnpackOptions::default(),
+            &unpacked,
+            &|| false,
+        )?;
+        let mut entries = Vec::new();
+        let mut todo = vec![unpacked.clone()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d)? {
+                let p = e?.path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else {
+                    let rel = p.strip_prefix(&unpacked)?.to_string_lossy().into_owned();
+                    entries.push(rel);
+                }
+            }
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    /// The run packs under the value the host resolved, and a literal under
+    /// its own text.
+    #[tokio::test]
+    async fn the_run_substitutes_the_resolved_prefix() {
+        let def = parse("//pkg:t", &with_prefix(VERSION)).await.unwrap();
+        let got = run_and_list(&def, &[(VERSION, "tool-1.2.3")])
+            .await
+            .unwrap();
+        assert_eq!(got, ["tool-1.2.3/a"]);
+
+        let literal = parse("//pkg:t", &with_prefix("tool-1.0")).await.unwrap();
+        assert_eq!(run_and_list(&literal, &[]).await.unwrap(), ["tool-1.0/a"]);
+    }
+
+    /// A resolved value gets the checks a literal gets at parse: the
+    /// producer's bytes were never seen there.
+    #[tokio::test]
+    async fn a_resolved_prefix_gets_the_literal_checks() {
+        let def = parse("//pkg:t", &with_prefix(VERSION)).await.unwrap();
+        for (resolved, want) in [
+            ("../up", "`..`"),
+            ("/abs", "relative"),
+            ("", "must not be empty"),
+            ("a//b", "components"),
+        ] {
+            let Err(e) = run_and_list(&def, &[(VERSION, resolved)]).await else {
+                panic!("{resolved:?} must be refused")
+            };
+            let msg = format!("{e:#}");
+            assert!(msg.contains(want), "{resolved:?}: {msg}");
+            assert!(msg.contains("resolved to"), "{resolved:?}: {msg}");
+            assert!(msg.contains("//pkg:t"), "{resolved:?}: {msg}");
+        }
     }
 }

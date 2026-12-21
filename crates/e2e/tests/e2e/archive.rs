@@ -24,8 +24,21 @@ pub(crate) fn archive_plugin(builder: htestkit::WorkspaceBuilder) -> htestkit::W
 
 /// A workspace with BUILD files, `bash` and the `archive` plugin.
 fn workspace() -> anyhow::Result<htestkit::Workspace> {
+    workspace_from(htestkit::WorkspaceBuilder::new()?)
+}
+
+/// A second engine over `ws`'s directory and cache, as the next `heph`
+/// invocation sees it: the spec a target resolves to is memoized per engine,
+/// so a changed BUILD file needs one.
+fn reopen(ws: htestkit::Workspace) -> anyhow::Result<htestkit::Workspace> {
+    let htestkit::Workspace { dir, engine } = ws;
+    drop(engine);
+    workspace_from(htestkit::WorkspaceBuilder::from_dir(dir))
+}
+
+fn workspace_from(builder: htestkit::WorkspaceBuilder) -> anyhow::Result<htestkit::Workspace> {
     archive_plugin(
-        htestkit::WorkspaceBuilder::new()?
+        builder
             .with_provider(|init| {
                 Box::new(pluginbuildfile::Provider::new(
                     init.root.to_path_buf(),
@@ -348,6 +361,48 @@ target(
     assert!(!runs[0].0.is_empty());
     assert_eq!(runs[0].0, runs[1].0, "archive bytes differ");
     assert_eq!(runs[0].1, runs[1].1, "output hashes differ");
+    Ok(())
+}
+
+/// `prefix` takes a `${read://…}`: the host appends the edge, builds the
+/// producer and substitutes its contents, so the entries are named after
+/// what the producer wrote, and the archive's key moves with the producer.
+#[tokio::test]
+async fn create_takes_its_prefix_from_a_producer() -> anyhow::Result<()> {
+    // One workspace and one cache: the second run sees the producer's new
+    // value only if the archive's key moved with it.
+    let mut ws = workspace()?;
+    for (i, version) in ["1.2.3", "2.0.0"].into_iter().enumerate() {
+        if i > 0 {
+            ws = reopen(ws)?;
+        }
+        ws.write_build_file(
+            "p",
+            &format!(
+                r#"{PRODUCERS}
+target(name = "version", driver = "bash", run = 'printf {version} > "$OUT"', out = "version.txt")
+target(
+    name = "pack",
+    driver = "archive.create",
+    deps = [":a"],
+    strip_prefix = "p/out",
+    prefix = "tool-${{read://p:version}}",
+    out = "pack.tar",
+)
+target(name = "unpacked", driver = "archive.extract", src = ":pack")
+"#
+            ),
+        );
+        let result = ws.run("//p:unpacked").await?;
+        assert_eq!(
+            files(&result),
+            vec![(
+                format!("p/unpacked/tool-{version}/a.txt"),
+                "aye".to_string(),
+                false
+            )],
+        );
+    }
     Ok(())
 }
 

@@ -154,7 +154,7 @@ fn checked_tags(tags: Vec<Deferred<String>>) -> anyhow::Result<Vec<Deferred<Stri
     let mut seen = std::collections::HashSet::with_capacity(tags.len());
     let mut out = Vec::with_capacity(tags.len());
     for tag in tags {
-        if !super::check_reads("oci_tag", "tags", tag.raw())? {
+        if !hcore::template::check_field_kinds(&"tags", tag.raw(), &super::REF_KINDS)? {
             check_tag(tag.raw())?;
         }
         if seen.insert(tag.raw().to_string()) {
@@ -229,8 +229,9 @@ impl ManagedDriver for Driver {
     ) -> anyhow::Result<ParseResponse> {
         let addr = &req.target_spec.addr;
         let spec = OciTagSpec::from(&req.target_spec.config).context("parse oci_tag config")?;
-        super::check_ref_reads("oci_tag", spec.reference.raw())?;
-        let tags = checked_tags(spec.tags)?;
+        hcore::template::check_field_kinds(&"ref", spec.reference.raw(), &super::REF_KINDS)
+            .with_context(|| addr.format())?;
+        let tags = checked_tags(spec.tags).with_context(|| addr.format())?;
         super::auth::check_exclusive(&spec.credentials, spec.ambient_credentials)?;
         let inputs = hdriver_support::credential::inputs(&spec.credentials, &addr.package)?;
 
@@ -470,14 +471,19 @@ mod tests {
         .err()
         .expect("a bad literal is refused");
         assert!(format!("{err:#}").contains("not a valid tag"), "{err:#}");
-        for bad in ["${image_hashout}", "v$$1", "${resource:cpu}"] {
+        // `$$` is text, held to the tag grammar like any literal.
+        let err = parse(&[("ref", s("reg.io/app:1")), ("tags", list(&["v$$1"]))])
+            .await
+            .err()
+            .expect("`$` is no tag character");
+        assert!(format!("{err:#}").contains("not a valid tag"), "{err:#}");
+        for bad in ["${image_hashout}", "${resource:cpu}"] {
             let err = parse(&[("ref", s("reg.io/app:1")), ("tags", list(&[bad]))])
                 .await
                 .err()
                 .unwrap_or_else(|| panic!("{bad:?} must be refused"));
             assert!(
-                format!("{err:#}").contains("`tags` holds `")
-                    && format!("{err:#}").contains("not something oci_tag substitutes"),
+                format!("{err:#}").contains("`tags` holds `"),
                 "{bad:?}: {err:#}"
             );
         }
@@ -544,7 +550,7 @@ mod tests {
         .err()
         .expect("refused");
         assert!(
-            format!("{err:#}").contains("not something oci_tag substitutes"),
+            format!("{err:#}").contains("which nothing substitutes"),
             "{err:#}"
         );
     }
