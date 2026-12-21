@@ -527,15 +527,20 @@ fn cache_value(c: TargetSpecCache) -> Value {
         local,
         remote,
         history,
+        max_age_local,
     } = c;
-    Value::Map(
-        [
-            ("enabled".to_string(), Value::Bool(local)),
-            ("remote".to_string(), Value::Bool(remote)),
-            ("history".to_string(), Value::Int(i64::from(history))),
-        ]
-        .into(),
-    )
+    let mut map: std::collections::HashMap<String, Value> = [
+        ("enabled".to_string(), Value::Bool(local)),
+        ("remote".to_string(), Value::Bool(remote)),
+        ("history".to_string(), Value::Int(i64::from(history))),
+    ]
+    .into();
+    // Exact as declared: a parsed max age is whole seconds, which the duration
+    // grammar reads back. `remote` is already false beside it.
+    if let Some(age) = max_age_local {
+        map.insert("max_age_local".to_string(), Value::String(age.to_string()));
+    }
+    Value::Map(map)
 }
 
 /// The release JSON's `cache` when the call passes none: local only (see
@@ -1464,6 +1469,12 @@ mod tests {
             local,
             remote,
             history,
+            max_age_local: None,
+        };
+        let hour = hplugin::driver::MaxAgeLocal::from_millis(3_600_000).unwrap();
+        let aged = TargetSpecCache {
+            max_age_local: Some(hour),
+            ..tsc(true, false, 1)
         };
         let map = |pairs: &[(&str, Value)]| {
             Value::Map(
@@ -1499,6 +1510,12 @@ mod tests {
                 tsc(false, false, 1),
                 Some(tsc(false, false, 1)),
                 "False: off",
+            ),
+            (
+                Some(map(&[("max_age_local", s("1h"))])),
+                aged,
+                Some(aged),
+                "max_age_local: forwarded, remote off",
             ),
         ];
         for (passed, release, rest, why) in rows {

@@ -265,6 +265,46 @@ pub enum Existence {
     Queued(PendingWrite),
 }
 
+/// What [`LocalCache::read_stamped`] reads: an entry's bytes and its write
+/// time, from one write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StampedEntry {
+    pub bytes: Vec<u8>,
+    /// Unix milliseconds; `None` when the entry has no write time.
+    pub written_at: Option<i64>,
+}
+
+/// [`LocalCache::read_stamped`]'s default: the bytes through `reader`, and no
+/// write time.
+pub(crate) fn read_unstamped<C: LocalCache + ?Sized>(
+    cache: &C,
+    addr: &Addr,
+    hashin: &str,
+    name: &str,
+) -> anyhow::Result<Option<StampedEntry>> {
+    let sized = match cache.reader(addr, hashin, name) {
+        Ok(s) => s,
+        Err(e) if e.is::<NotFoundError>() => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {name} for {addr} {hashin}")),
+    };
+    let bytes = match sized.bytes {
+        Some(bytes) => bytes.to_vec(),
+        None => {
+            let mut buf = Vec::with_capacity(usize::try_from(sized.size).unwrap_or(0));
+            sized
+                .reader
+                .take(sized.size)
+                .read_to_end(&mut buf)
+                .with_context(|| format!("read {name} for {addr} {hashin}"))?;
+            buf
+        }
+    };
+    Ok(Some(StampedEntry {
+        bytes,
+        written_at: None,
+    }))
+}
+
 /// A cache-entry writer. The entry becomes durable only on [`commit`](Self::commit);
 /// dropping without commit discards everything written. This is what keeps a
 /// mid-stream failure or an abandoned attempt from ever surfacing as (or
@@ -280,6 +320,56 @@ pub trait LocalCache: Send + Sync {
     fn reader(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<SizedReader>;
     fn writer(&self, addr: &Addr, hashin: &str, name: &str)
     -> anyhow::Result<Box<dyn EntryWriter>>;
+    /// [`writer`](Self::writer), recording `written_at` (unix milliseconds) as
+    /// the entry's write time instead of the clock's now, or no write time at
+    /// all for `None`. [`writer`](Self::writer) stamps now: this is for an
+    /// entry whose content is older than its write — a copy keeps its
+    /// source's age (the in_place fixpoint), a remote fill has none (D27).
+    ///
+    /// The default is [`writer`](Self::writer), right for a backend that
+    /// records no write time at all. A decorator forwards it.
+    fn writer_at(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        _written_at: Option<i64>,
+    ) -> anyhow::Result<Box<dyn EntryWriter>> {
+        self.writer(addr, hashin, name)
+    }
+    /// [`writer_at`](Self::writer_at) with no write time, for an entry this
+    /// heph did not build — a manifest mirrored from a remote cache — which
+    /// a `max_age_local` target treats as expired (D27).
+    fn mirror_writer(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+    ) -> anyhow::Result<Box<dyn EntryWriter>> {
+        self.writer_at(addr, hashin, name, None)
+    }
+    /// The entry's bytes and when this heph wrote it (unix milliseconds),
+    /// read together from the durable tier once any queued write of it has
+    /// landed: one read, so the pair always comes from one write. What
+    /// `max_age_local` judges a manifest by (D27). `Ok(None)` when absent; a
+    /// `written_at` of `None` when the entry has no write time (an older heph
+    /// or a remote fill wrote it).
+    ///
+    /// Meant for manifest-sized entries: the bytes are read whole. A memory
+    /// tier never answers it — its copy may be of another write than the
+    /// durable tier's stamp.
+    ///
+    /// The default reads [`reader`](Self::reader) with no write time — expired,
+    /// the safe direction for a backend that records none. A decorator
+    /// forwards it to the layer that holds manifests.
+    fn read_stamped(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<StampedEntry>> {
+        read_unstamped(self, addr, hashin, name)
+    }
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool>;
     /// [`exists`](Self::exists), minus the wait on the backend's write-behind
     /// queue — it reports the queue instead of blocking on it, so it is safe to
@@ -452,6 +542,14 @@ pub(crate) const MANIFEST_CURRENT: &str = MANIFEST_V3;
 
 /// Every manifest name a revision can have, newest first: the read order.
 pub(crate) const MANIFESTS: [&str; 3] = [MANIFEST_V3, MANIFEST_V2, MANIFEST_V1];
+
+/// What [`Engine::probe_manifest_blocking`] needs to age an entry: the
+/// target's `max_age_local`, and the root request's start it is measured to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MaxAgeProbe {
+    pub max_age: hplugin::driver::MaxAgeLocal,
+    pub request_start_ms: i64,
+}
 
 /// The durable cache's sqlite database under a heph `home`.
 pub(crate) fn cache_db_path(home: &std::path::Path) -> std::path::PathBuf {
@@ -1155,6 +1253,30 @@ impl Engine {
         Ok(None)
     }
 
+    /// [`read_newest_manifest`](Self::read_newest_manifest) through
+    /// [`LocalCache::read_stamped`]: the manifest and its `written_at`, read
+    /// together from the durable tier, so the write time judged is the one of
+    /// the bytes served — never a memory tier's copy of an older write paired
+    /// with a newer write's stamp.
+    fn read_newest_manifest_stamped(
+        cache: &Arc<dyn LocalCache>,
+        addr: &Addr,
+        hashin: &str,
+    ) -> anyhow::Result<Option<(&'static str, Manifest, Option<i64>)>> {
+        for name in MANIFESTS {
+            let Some(entry) = cache
+                .read_stamped(addr, hashin, name)
+                .with_context(|| format!("read {name} for {addr} {hashin}"))?
+            else {
+                continue;
+            };
+            let manifest = decode_manifest(name, &entry.bytes)
+                .with_context(|| format!("deserialize manifest for {addr} {hashin}"))?;
+            return Ok(Some((name, manifest, entry.written_at)));
+        }
+        Ok(None)
+    }
+
     /// Every manifest `(addr, hashin)` has, newest first. GC needs all of them:
     /// each names blobs the others do not.
     pub(crate) fn read_all_manifests(
@@ -1206,6 +1328,11 @@ impl Engine {
     /// `dst_key`. Returns `false` (no-op) when the keys are equal or the source
     /// manifest is absent. Used by the in_place fixpoint path to register the
     /// just-written entry under the key a subsequent run will compute.
+    ///
+    /// The duplicate keeps the source's `written_at` (none if it has none):
+    /// it is the same content, so `max_age_local` ages it from when that
+    /// content was written, not from the copy (D27). Source manifest and stamp
+    /// are read together ([`LocalCache::read_stamped`]).
     pub(crate) fn duplicate_cache_revision(
         &self,
         addr: &Addr,
@@ -1215,12 +1342,12 @@ impl Engine {
         if src_key == dst_key {
             return Ok(false);
         }
-        let Some((manifest_name, manifest)) =
-            Self::read_newest_manifest(&self.local_cache, addr, src_key)?
+        let Some((manifest_name, manifest, written_at)) =
+            Self::read_newest_manifest_stamped(&self.local_cache, addr, src_key)?
         else {
             return Ok(false);
         };
-        self.duplicate_cache_entry(addr, src_key, dst_key, manifest_name, &manifest)?;
+        self.duplicate_cache_entry(addr, src_key, dst_key, manifest_name, &manifest, written_at)?;
         Ok(true)
     }
 
@@ -1247,6 +1374,9 @@ impl Engine {
     /// only v3 blobs (an older heph's names are its own), so each blob of a v1
     /// or v2 source is copied to its [`v3_blob_name`](Self::v3_blob_name), and
     /// the duplicate records that name.
+    ///
+    /// The duplicate manifest is written with `written_at`, the source's write
+    /// time, so the copy is as old as its content.
     fn duplicate_cache_entry(
         &self,
         addr: &Addr,
@@ -1254,6 +1384,7 @@ impl Engine {
         dst_key: &str,
         manifest_name: &str,
         manifest: &Manifest,
+        written_at: Option<i64>,
     ) -> anyhow::Result<()> {
         let mut dup_artifacts = Vec::with_capacity(manifest.artifacts.len());
         for artifact in &manifest.artifacts {
@@ -1315,7 +1446,7 @@ impl Engine {
         };
         let mut manifest_writer = self
             .local_cache
-            .writer(addr, dst_key, MANIFEST_CURRENT)
+            .writer_at(addr, dst_key, MANIFEST_CURRENT, written_at)
             .with_context(|| format!("open manifest writer for {addr} {dst_key}"))?;
         borsh::to_writer(&mut manifest_writer, &dup_manifest)
             .with_context(|| format!("write manifest for {addr} {dst_key}"))?;
@@ -1348,23 +1479,59 @@ impl Engine {
         hcore::blocking::run(move || Self::read_manifest_from(&local_cache, &addr, &hashin)).await
     }
 
-    /// [`read_manifest_blocking`](Self::read_manifest_blocking), plus whether
-    /// every host path the manifest declares still exists, in the same
-    /// blocking job (I4): the read that decides a local hit. An empty list
-    /// costs nothing past the read.
+    /// [`read_manifest_blocking`](Self::read_manifest_blocking), plus why the
+    /// entry may not be served, in the same blocking job (I4): the read that
+    /// decides a local hit. A host path it declares is gone; or, for a target
+    /// with `max_age`, the manifest's `written_at` is too old for it (D27). An
+    /// empty host-path list and no max age cost nothing past the read.
+    ///
+    /// A target with `max_age` reads its manifest and `written_at` together
+    /// from the durable tier ([`LocalCache::read_stamped`]), skipping the
+    /// memory tier: one durable read per probe, so the age judged is the one
+    /// of the manifest served. Every other target keeps the memory tier.
     pub(crate) async fn probe_manifest_blocking(
         &self,
         addr: &Addr,
         hashin: &str,
-    ) -> anyhow::Result<Option<(Manifest, crate::engine::host_paths::Liveness)>> {
+        max_age: Option<MaxAgeProbe>,
+    ) -> anyhow::Result<Option<(Manifest, Option<crate::engine::result::StaleReason>)>> {
+        use crate::engine::host_paths::Liveness;
+        use crate::engine::result::StaleReason;
         let (local_cache, addr, hashin) =
             (self.local_cache.clone(), addr.clone(), hashin.to_string());
+        let clock = self.wall_clock.clone();
         hcore::blocking::run(move || {
-            let Some(manifest) = Self::read_manifest_from(&local_cache, &addr, &hashin)? else {
+            let read = match max_age {
+                Some(_) => Self::read_newest_manifest_stamped(&local_cache, &addr, &hashin)?
+                    .map(|(_, manifest, written_at)| (manifest, written_at)),
+                None => Self::read_manifest_from(&local_cache, &addr, &hashin)?
+                    .map(|manifest| (manifest, None)),
+            };
+            let Some((manifest, written_at)) = read else {
                 return Ok(None);
             };
-            let live = crate::engine::host_paths::liveness(&addr, &manifest.host_paths)?;
-            Ok(Some((manifest, live)))
+            if let Liveness::Stale { path } =
+                crate::engine::host_paths::liveness(&addr, &manifest.host_paths)?
+            {
+                return Ok(Some((manifest, Some(StaleReason::HostPathGone { path }))));
+            }
+            if let Some(MaxAgeProbe {
+                max_age,
+                request_start_ms,
+            }) = max_age
+                && let Err(expired) = crate::engine::max_age_local::check(
+                    written_at,
+                    request_start_ms,
+                    clock.now_ms(),
+                    max_age,
+                )
+            {
+                return Ok(Some((
+                    manifest,
+                    Some(StaleReason::MaxAgeLocal { expired, max_age }),
+                )));
+            }
+            Ok(Some((manifest, None)))
         })
         .await
     }
@@ -2934,6 +3101,126 @@ mod tests {
         );
         assert_eq!(primary_bytes, extra_bytes);
         assert!(!primary_bytes.is_empty());
+    }
+
+    fn hour_max_age() -> hplugin::driver::MaxAgeLocal {
+        hplugin::driver::MaxAgeLocal::from_millis(3_600_000).expect("non-zero")
+    }
+
+    fn max_age_probe(engine: &Engine) -> MaxAgeProbe {
+        MaxAgeProbe {
+            max_age: hour_max_age(),
+            request_start_ms: engine.wall_clock.now_ms(),
+        }
+    }
+
+    /// A max-age probe judges the manifest it serves by that manifest's own
+    /// `written_at`. The memory tier holds a manifest written two hours ago;
+    /// another process has since written a newer one, which the memory tier
+    /// never saw. Pairing the memory tier's manifest with sqlite's newer stamp
+    /// would serve the old content as fresh. The probe reads both from sqlite
+    /// in one read, so it serves the newer manifest, judged by its own stamp.
+    #[tokio::test]
+    async fn a_max_age_probe_reads_the_manifest_and_its_written_at_together() {
+        let (engine, _dir) = test_engine();
+        let ctoken = StdCancellationToken::new();
+        let addr = test_addr();
+        engine
+            .cache_locally(&ctoken, &addr, "H", vec![raw_artifact("a", b"old")], false)
+            .await
+            .expect("cache_locally");
+        // The read fills the memory tier with the old manifest.
+        let old = engine
+            .read_manifest(&addr, "H")
+            .expect("read")
+            .expect("present");
+
+        engine.advance_wall_clock(std::time::Duration::from_secs(2 * 3600));
+
+        // Another process, on the same database, writes a newer manifest.
+        let other = crate::engine::local_cache_sqlite::LocalCacheSQLite::with_pipe_limit(
+            cache_db_path(&engine.home),
+            1 << 20,
+            1,
+        )
+        .expect("open the database as another process")
+        .with_clock(engine.wall_clock.clone());
+        let newer = Manifest {
+            created_at_nanos: old.created_at_nanos + 1,
+            ..old.clone()
+        };
+        let mut w = other.writer(&addr, "H", MANIFEST_CURRENT).expect("writer");
+        borsh::to_writer(&mut w, &newer).expect("encode");
+        w.commit().expect("commit");
+        // Waits out the other process's queued write.
+        assert!(other.exists(&addr, "H", MANIFEST_CURRENT).expect("exists"));
+
+        // The setup holds: the memory tier still serves the old manifest.
+        assert_eq!(
+            engine
+                .read_manifest(&addr, "H")
+                .expect("read")
+                .expect("present")
+                .created_at_nanos,
+            old.created_at_nanos,
+            "the memory tier holds the older write"
+        );
+
+        let (served, stale) = engine
+            .probe_manifest_blocking(&addr, "H", Some(max_age_probe(&engine)))
+            .await
+            .expect("probe")
+            .expect("present");
+        assert_eq!(
+            served.created_at_nanos, newer.created_at_nanos,
+            "the probe serves the manifest whose stamp it judged"
+        );
+        assert!(stale.is_none(), "the newer write is fresh: {stale:?}");
+    }
+
+    /// The in_place fixpoint copy keeps its source's `written_at`: an entry
+    /// written two hours ago and copied now is two hours old under its new
+    /// key too, not restarted by the copy.
+    #[tokio::test]
+    async fn a_fixpoint_copy_keeps_its_sources_written_at() {
+        let (engine, _dir) = test_engine();
+        let ctoken = StdCancellationToken::new();
+        let addr = test_addr();
+        engine
+            .cache_locally(
+                &ctoken,
+                &addr,
+                "PRIMARYHASH",
+                vec![raw_artifact("a", b"hello fixpoint")],
+                false,
+            )
+            .await
+            .expect("cache_locally");
+
+        engine.advance_wall_clock(std::time::Duration::from_secs(2 * 3600));
+        assert!(
+            engine
+                .duplicate_cache_revision(&addr, "PRIMARYHASH", "FIXPOINTKEY")
+                .expect("duplicate")
+        );
+
+        for key in ["PRIMARYHASH", "FIXPOINTKEY"] {
+            let (_, stale) = engine
+                .probe_manifest_blocking(&addr, key, Some(max_age_probe(&engine)))
+                .await
+                .expect("probe")
+                .expect("present");
+            assert!(
+                matches!(
+                    stale,
+                    Some(crate::engine::result::StaleReason::MaxAgeLocal {
+                        expired: crate::engine::max_age_local::Expired::TooOld { .. },
+                        ..
+                    })
+                ),
+                "{key} is two hours old: {stale:?}"
+            );
+        }
     }
 
     /// A duplicate copies the source's `Log` blob only when it is present: a

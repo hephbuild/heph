@@ -14,7 +14,9 @@
 //! Add another `on_*` hook here, not another struct, if a test needs to watch
 //! a different call.
 
-use crate::engine::local_cache::{EntryWriter, Existence, LocalCache, SizedReader, TargetStream};
+use crate::engine::local_cache::{
+    EntryWriter, Existence, LocalCache, SizedReader, StampedEntry, TargetStream,
+};
 use hmodel::htaddr::Addr;
 use std::io;
 use std::path::PathBuf;
@@ -127,6 +129,27 @@ impl ForwardingCache {
         self.on_writer_done = Some(Arc::new(f));
         self
     }
+
+    /// `inner`, wrapped to fire `on_writer_done` if one is set.
+    fn on_done(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        inner: Box<dyn EntryWriter>,
+    ) -> Box<dyn EntryWriter> {
+        match &self.on_writer_done {
+            Some(done) => {
+                let done = Arc::clone(done);
+                let (addr, hashin, name) = (addr.clone(), hashin.to_string(), name.to_string());
+                Box::new(DoneWriter {
+                    inner: Some(inner),
+                    done: Some(Box::new(move || done(&addr, &hashin, &name))),
+                })
+            }
+            None => inner,
+        }
+    }
 }
 
 /// Forwards writes; fires the `on_writer_done` hook exactly once, when the write
@@ -190,17 +213,29 @@ impl LocalCache for ForwardingCache {
     ) -> anyhow::Result<Box<dyn EntryWriter>> {
         (self.on_writer)(addr, hashin, name);
         let inner = self.inner.writer(addr, hashin, name)?;
-        Ok(match &self.on_writer_done {
-            Some(done) => {
-                let done = Arc::clone(done);
-                let (addr, hashin, name) = (addr.clone(), hashin.to_string(), name.to_string());
-                Box::new(DoneWriter {
-                    inner: Some(inner),
-                    done: Some(Box::new(move || done(&addr, &hashin, &name))),
-                })
-            }
-            None => inner,
-        })
+        Ok(self.on_done(addr, hashin, name, inner))
+    }
+
+    fn writer_at(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        written_at: Option<i64>,
+    ) -> anyhow::Result<Box<dyn EntryWriter>> {
+        (self.on_writer)(addr, hashin, name);
+        let inner = self.inner.writer_at(addr, hashin, name, written_at)?;
+        Ok(self.on_done(addr, hashin, name, inner))
+    }
+
+    fn read_stamped(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<StampedEntry>> {
+        (self.on_reader)(addr, hashin, name);
+        self.inner.read_stamped(addr, hashin, name)
     }
 
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool> {

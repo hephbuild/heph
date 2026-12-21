@@ -535,12 +535,14 @@ pub enum BuildEventKind {
         addr: String,
         outcome: CacheOutcomeKind,
         /// Why the outcome is what it is, when that is not the obvious
-        /// "nothing was cached". Today only a [`Miss`](CacheOutcomeKind::Miss)
-        /// on a local entry whose declared host path is gone carries one
-        /// ("stale: host path … is gone"). A reason, not a kind: a reader
-        /// that predates it still counts the miss. Prose for a human: match
-        /// on [`stale_host_path`](Self::CacheOutcome::stale_host_path), not
-        /// on this text.
+        /// "nothing was cached". Today a [`Miss`](CacheOutcomeKind::Miss) on
+        /// a local entry that was stale carries one: its declared host path
+        /// is gone ("stale: host path … is gone"), or it is older than its
+        /// target's `max_age_local` ("expired: max_age_local … exceeded").
+        /// A reason, not a kind: a reader that predates it still counts the
+        /// miss. Prose for a human: match on
+        /// [`stale_host_path`](Self::CacheOutcome::stale_host_path), not on
+        /// this text; an expiry has no typed field yet.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         /// On a [`Miss`](CacheOutcomeKind::Miss) because the local entry was

@@ -46,7 +46,8 @@
 //! ephemeral tmp store, not this one.
 
 use crate::engine::local_cache::{
-    EntryWriter, Existence, LocalCache, NotFoundError, SizedReader, TargetStream, is_manifest_name,
+    EntryWriter, Existence, LocalCache, NotFoundError, SizedReader, StampedEntry, TargetStream,
+    is_manifest_name, read_unstamped,
 };
 use crate::engine::local_cache_fs::LocalCacheFS;
 use crate::engine::local_cache_sqlite::{LocalCacheSQLite, SqliteCacheWriter};
@@ -176,6 +177,33 @@ impl LocalCache for LocalCacheSpill {
                 .with_context(|| format!("drop stale primary blob for {addr} {name}"))?;
         }
         Ok(true)
+    }
+
+    /// A manifest, the only entry a write time is read for, goes to the
+    /// primary with `written_at`; any other blob is written as
+    /// [`writer`](Self::writer) would.
+    fn writer_at(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        written_at: Option<i64>,
+    ) -> Result<Box<dyn EntryWriter>> {
+        if Self::is_manifest(name) {
+            return Ok(self
+                .primary
+                .entry_writer_at(addr, hashin, name, written_at)?);
+        }
+        self.writer(addr, hashin, name)
+    }
+
+    /// A manifest from the primary, where every manifest and its write time
+    /// live; any other blob with no write time.
+    fn read_stamped(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<StampedEntry>> {
+        if Self::is_manifest(name) {
+            return self.primary.read_stamped(addr, hashin, name);
+        }
+        read_unstamped(self, addr, hashin, name)
     }
 
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
