@@ -4457,6 +4457,18 @@ impl Engine {
                     if *mine == v {
                         continue;
                     }
+                    // Which of the source's two settings put it there, from
+                    // the declaration: `pass_env` when its `env` does not
+                    // set it.
+                    if source.passes_env(&k) {
+                        anyhow::bail!(
+                            "credential {} presents `{k}`, but this source's `pass_env` passes it \
+                             from the host. One would shadow the other — drop it from the \
+                             source's `pass_env`, or change the variable on the credential's \
+                             presentation",
+                            mount.addr
+                        );
+                    }
                     anyhow::bail!(
                         "credential {} presents `{k}`, but this source's `env` already sets it. \
                          One would shadow the other — drop it from the source's `env`, or change \

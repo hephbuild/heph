@@ -1078,6 +1078,16 @@ impl SourceDecl {
         Some(pass_env_digest(&passed_env(pass_env, env, host)))
     }
 
+    /// Whether `name` reaches its command through `pass_env`: named there and
+    /// not set by its own `env`, which wins a name. So a conflict on `name`
+    /// can say which of the two put it in the command's environment.
+    pub fn passes_env(&self, name: &str) -> bool {
+        let SourceKind::Exec { pass_env, env, .. } = &self.kind else {
+            return false;
+        };
+        !env.contains_key(name) && pass_env.iter().any(|n| n == name)
+    }
+
     /// Its command's argv with `${workspace}` rendered, when that changes it:
     /// `None` for a source whose `run` is passed as written (no `tools`, or
     /// no token). See [`render_exec_run`].
@@ -2503,6 +2513,174 @@ mod tests {
             );
             assert!(err.contains(wants), "{ns:?} {kind}: {err}");
         }
+    }
+
+    /// `fields` lands each variable in the field it is mapped to, and with a
+    /// declared kind must name every field the kind requires: the error
+    /// names the one it misses.
+    #[test]
+    fn env_field_pairs_map_variables_and_name_a_missing_required_field() {
+        let kinds = test_kinds();
+        let basic = || Declared::find(Some("basic"), &kinds).expect("known");
+        let fields = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(f, v)| ((*f).to_string(), (*v).to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let both = fields(&[("username", "CI_LOGIN"), ("password", "CI_SECRET")]);
+        assert_eq!(
+            env_field_pairs(&[], &both, basic()).expect("covers basic"),
+            [
+                ("CI_SECRET".to_string(), "password".to_string()),
+                ("CI_LOGIN".to_string(), "username".to_string()),
+            ]
+        );
+        let err = format!(
+            "{:#}",
+            env_field_pairs(&[], &fields(&[("username", "CI_LOGIN")]), basic())
+                .expect_err("no password")
+        );
+        assert!(err.contains("names no password"), "{err}");
+        // Undeclared, any field goes.
+        assert_eq!(
+            env_field_pairs(&[], &fields(&[("anything", "X")]), None).expect("undeclared"),
+            [("X".to_string(), "anything".to_string())]
+        );
+    }
+
+    /// An `env` source takes its variables as `names` or as `fields`: both,
+    /// or neither, is refused; a literal or an empty variable in `fields` is
+    /// not a variable.
+    #[test]
+    fn an_env_source_takes_names_or_fields_never_both() {
+        let env = |extra: &[(&str, Value)]| {
+            let mut m = vec![("kind", s("env"))];
+            m.extend(extra.iter().cloned());
+            SourceDecl::parse(&map(&m))
+        };
+        let fields = map(&[("username", s("CI_LOGIN"))]);
+        let err = format!(
+            "{:#}",
+            env(&[("names", list(&["A"])), ("fields", fields.clone())]).expect_err("both")
+        );
+        assert!(err.contains("not both"), "{err}");
+        let err = format!("{:#}", env(&[]).expect_err("neither"));
+        assert!(err.contains("needs `names`, or `fields`"), "{err}");
+
+        let d = env(&[("fields", fields)]).expect("fields alone");
+        let SourceKind::Env { names, fields, .. } = &d.kind else {
+            panic!("expected env")
+        };
+        assert!(names.is_empty());
+        assert_eq!(fields.get("username").map(String::as_str), Some("CI_LOGIN"));
+
+        for (bad, wants) in [
+            (map(&[("username", s(""))]), "not a variable name"),
+            (map(&[("username", s("A=B"))]), "not a variable name"),
+            (
+                map(&[("username", map(&[(LITERAL_KEY, s("me"))]))]),
+                "is a literal",
+            ),
+            (map(&[]), "at least one variable"),
+        ] {
+            let err = format!("{:#}", env(&[("fields", bad)]).expect_err("refused"));
+            assert!(err.contains(wants), "{err}");
+        }
+    }
+
+    fn exec_passing(pass_env: &[&str]) -> anyhow::Result<SourceDecl> {
+        SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", list(&["cloud"])),
+            ("pass_env", list(pass_env)),
+        ]))
+    }
+
+    /// `pass_env` takes exact variable names, sorted; a pattern, an empty
+    /// name, a duplicate and `PATH` are refused.
+    #[test]
+    fn pass_env_takes_sorted_exact_names() {
+        let d = exec_passing(&["TOOL_CONFIG_DIR", "CLOUD_PROFILE", "_X1"]).expect("names");
+        let SourceKind::Exec { pass_env, .. } = &d.kind else {
+            panic!("expected exec")
+        };
+        assert_eq!(pass_env, &["CLOUD_PROFILE", "TOOL_CONFIG_DIR", "_X1"]);
+
+        for (names, wants) in [
+            (&["CLOUD_*"][..], "not a variable name"),
+            (&["1ABC"][..], "not a variable name"),
+            (&[""][..], "not a variable name"),
+            (&["A-B"][..], "not a variable name"),
+            (
+                &["CLOUD_PROFILE", "CLOUD_PROFILE"][..],
+                "`CLOUD_PROFILE` twice",
+            ),
+            (&["PATH"][..], "may not pass `PATH`"),
+        ] {
+            let err = format!("{:#}", exec_passing(names).expect_err("refused"));
+            assert!(err.contains(wants), "{names:?}: {err}");
+        }
+    }
+
+    /// `pass_env_digest`: `None` without `pass_env`; set and unset differ, as
+    /// two values do; a name the source's `env` sets is `env`'s, so its host
+    /// value moves nothing.
+    #[test]
+    fn pass_env_digest_holds_set_and_unset_values_env_does_not_override() {
+        let host = |pairs: &'static [(&'static str, &'static str)]| {
+            move |n: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        assert_eq!(
+            exec_passing(&[])
+                .expect("parse")
+                .pass_env_digest(host(&[("CLOUD_PROFILE", "a")])),
+            None
+        );
+        let d = exec_passing(&["CLOUD_PROFILE"]).expect("parse");
+        let a = d.pass_env_digest(host(&[("CLOUD_PROFILE", "a")]));
+        let b = d.pass_env_digest(host(&[("CLOUD_PROFILE", "b")]));
+        let unset = d.pass_env_digest(host(&[]));
+        assert!(a.is_some() && unset.is_some());
+        assert_ne!(a, b);
+        assert_ne!(a, unset);
+        assert_eq!(
+            a,
+            d.pass_env_digest(host(&[("CLOUD_PROFILE", "a"), ("OTHER", "x")]))
+        );
+
+        let overridden = SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", list(&["cloud"])),
+            ("pass_env", list(&["CLOUD_PROFILE", "TOOL_CONFIG_DIR"])),
+            ("env", map(&[("CLOUD_PROFILE", s("fixed"))])),
+        ]))
+        .expect("parse");
+        assert_eq!(
+            overridden.pass_env_digest(host(&[("CLOUD_PROFILE", "a")])),
+            overridden.pass_env_digest(host(&[("CLOUD_PROFILE", "b")])),
+            "`env` wins CLOUD_PROFILE: its host value is not passed"
+        );
+        assert!(!overridden.passes_env("CLOUD_PROFILE"));
+        assert!(overridden.passes_env("TOOL_CONFIG_DIR"));
+        assert!(!overridden.passes_env("OTHER"));
+    }
+
+    /// An empty `pass_env` keeps the key a source without it always had.
+    #[test]
+    fn an_empty_pass_env_keeps_the_resolution_key() {
+        let plain = SourceDecl::parse(&map(&[("kind", s("exec")), ("run", list(&["cloud"]))]))
+            .expect("parse");
+        let empty = exec_passing(&[]).expect("parse");
+        assert_eq!(
+            serde_json::to_string(&plain).expect("ser"),
+            serde_json::to_string(&empty).expect("ser")
+        );
     }
 
     /// D4: a source with no declared kind is typed from its fields as

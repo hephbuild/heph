@@ -879,7 +879,7 @@ fn as_netrc_tokens(param: &str, tmpl: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use crate::plugincredential::present::Presentation;
-    use crate::plugincredential::source::SourceDecl;
+    use crate::plugincredential::source::{SourceDecl, SourceKind};
 
     /// One case: the function name, its positionals, and its named arguments.
     type Case = (&'static str, Vec<Value>, Vec<(&'static str, Value)>);
@@ -1017,6 +1017,58 @@ mod tests {
     }
     fn list(vs: &[&str]) -> Value {
         Value::List(vs.iter().map(|v| s(v)).collect())
+    }
+
+    /// `heph.auth.env` takes `names` or `fields`: both, or neither, is
+    /// refused at the call; `fields` alone parses as the source it maps.
+    /// `heph.auth.exec`'s `pass_env` reaches the source sorted.
+    #[test]
+    fn env_takes_names_or_fields_and_exec_takes_pass_env() {
+        let fields = map(vec![
+            ("username", s("CI_LOGIN")),
+            ("password", s("CI_SECRET")),
+        ]);
+        let err = format!(
+            "{:#}",
+            call("env", vec![list(&["A"])], &[("fields", fields.clone())]).expect_err("both")
+        );
+        assert!(err.contains("not both"), "{err}");
+        let err = format!("{:#}", call("env", vec![], &[]).expect_err("neither"));
+        assert!(err.contains("`names` is required, or `fields`"), "{err}");
+
+        let v =
+            call("env", vec![], &[("fields", fields), ("kind", s("basic"))]).expect("fields alone");
+        let d = SourceDecl::parse(&v).expect("parses");
+        let SourceKind::Env { names, fields, .. } = &d.kind else {
+            panic!("expected env")
+        };
+        assert!(names.is_empty());
+        assert_eq!(fields.len(), 2);
+
+        let v = call(
+            "exec",
+            vec![list(&["cloud"])],
+            &[("pass_env", list(&["TOOL_CONFIG_DIR", "CLOUD_PROFILE"]))],
+        )
+        .expect("exec");
+        let d = SourceDecl::parse(&v).expect("parses");
+        let SourceKind::Exec { pass_env, .. } = &d.kind else {
+            panic!("expected exec")
+        };
+        assert_eq!(pass_env, &["CLOUD_PROFILE", "TOOL_CONFIG_DIR"]);
+        let err = format!(
+            "{:#}",
+            SourceDecl::parse(
+                &call(
+                    "exec",
+                    vec![list(&["cloud"])],
+                    &[("pass_env", list(&["PATH"]))]
+                )
+                .expect("the function passes it on")
+            )
+            .expect_err("PATH refused")
+        );
+        assert!(err.contains("may not pass `PATH`"), "{err}");
     }
 
     /// The claim worth being able to check: a preset returns a dict the author

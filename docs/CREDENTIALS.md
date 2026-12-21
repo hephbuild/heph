@@ -245,6 +245,28 @@ so two checkouts sharing one heph home never share material. `env` is the
 command's environment only and is never presented to the consumer: a
 consumer's `AWS_CONFIG_FILE` is the config heph generates for it.
 
+`exec`'s `pass_env` hands its command host variables by name, as they are set
+where heph runs: `pass_env = ["CLOUD_PROFILE"]` lets a vendor CLI pick up the
+login that variable selects, without the declaration fixing its value. The
+command sees, from lowest to highest: the acquire allowlist, its tools'
+transitive `env`, `pass_env`, then `env`. So `env` wins a name both set, and
+the host's value for that name is not passed. A variable that is unset, or set
+to an empty string, is not passed. A credential the source names
+(`credentials`) may not present a variable `pass_env` passes; the error names
+`pass_env`. `pass_env` takes exact names (`[A-Za-z_][A-Za-z0-9_]*`), never
+patterns, so the declaration says every variable the command can read, as the
+sign-in's `pass_env` does. Duplicates are refused, and so is `PATH`, for the
+reason `env` refuses it. The names are part of the declaration. The values are
+part of the resolution key, never a target's: heph folds a digest of each
+passed name with its value, or with a mark for unset, into the key, keyed with
+the heph home's secret as an environment digest is. Material acquired under one
+value is therefore never served under another, and an unset variable keys
+apart from any set value. Unlike material read from environment values, this
+material is stored: the values select it, they are not it, so switching back
+to a value reuses the entry stored for it. `heph auth status` and `heph auth
+explain` compute the key from the current environment, so they find the entry
+for the values set now. A source with no `pass_env` keys exactly as before.
+
 `exec`'s `timeout` (a duration, default `5m`) bounds its command: still running
 then, it is stopped and the source fails with "`<program>` timed out after
 <timeout>", a failure and not a cancellation, so the chain's error and its
@@ -471,7 +493,7 @@ yields:
 
 | Kind | Fields |
 |---|---|
-| `env` | one per variable, named in lower case: `env(["GH_TOKEN"])` yields `gh_token`; with a declared `kind`, see below |
+| `env` | one per variable, named in lower case: `env(["GH_TOKEN"])` yields `gh_token`; with a declared `kind`, see below. With `fields` instead of names, the keys of `fields`: `env(fields = {"username": "CI_LOGIN", "password": "CI_SECRET"})` yields `username` and `password` |
 | `file`, `exec`, `http`, `socket` | the keys of `fields`; with no field map naming a JSON path and no `expires`, the raw text as `value`, or as the declared `kind`'s field |
 | `oidc` | `id_token` |
 | `passthrough`, *an address* | not known until it is acquired |
@@ -522,7 +544,14 @@ parsed:
   `token`, and `kind = "basic"` with `fields = {"username":
   heph.auth.literal("AWS")}` makes the output the `password`;
 - an `env` source with one variable puts it in the kind's field:
-  `env(["GITHUB_TOKEN"], kind = "bearer")` yields `token`;
+  `env(["GITHUB_TOKEN"], kind = "bearer")` yields `token`. For variables not
+  named after the fields, `fields` maps each material field to the variable it
+  is read from, and must name every field the kind holds:
+  `env(fields = {"username": "CI_LOGIN", "password": "CI_SECRET"}, kind =
+  "basic")`. `fields` replaces the list of names: a source with both, or with
+  neither, is refused. A literal is refused in an `env` source's `fields`,
+  since a fixed value is not read from the environment. As with names, the
+  probe skips the source unless every variable `fields` names is set;
 - a JSON field map must name each field the kind holds, spelled as the kind
   spells it (`access_key_id`, not `AccessKeyId`);
 - a field that belongs to another kind, `kind = "files"`, and a kind whose
@@ -1827,6 +1856,13 @@ command reads are not keyed: a committed `tools/aws/config` that changes keeps
 the cached material, as an edited `~/.aws/config` always has. That is an
 accepted exemption. To recover, run `heph auth login --force <addr>`, which
 forgets the cached material, or wait for it to expire.
+
+The values an `exec` source's `pass_env` passes are keyed too, as a digest
+keyed with the home's secret: an entry acquired under `CLOUD_PROFILE=dev` is
+never served under `CLOUD_PROFILE=prod`, and setting it back to `dev` reuses
+the `dev` entry. That material is stored, unlike material derived from the
+environment (below): the variables select which login the command uses, and
+the key holds which values selected it.
 
 A producer source's material is keyed by the declaration that names the
 producer `P` and by `P`'s *definition* hash, as an `exec` source's is by its
