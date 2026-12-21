@@ -250,8 +250,9 @@ async fn export_data_is_byte_identical_across_homes() -> anyhow::Result<()> {
 }
 
 /// I4: every generated input naming a lib names the group it reads. A compile
-/// and a lint read `export` of a non-std lib and `a` of std; a link reads `a`
-/// of everything.
+/// reads `export` of a non-std lib and `a` of std; a link reads `a` of
+/// everything; a lint reads `a` of std, and of a non-std lib its facts, which
+/// hold its types.
 #[tokio::test]
 async fn every_generated_lib_ref_names_its_group() -> anyhow::Result<()> {
     require_go!();

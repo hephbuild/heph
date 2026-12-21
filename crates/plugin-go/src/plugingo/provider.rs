@@ -7058,10 +7058,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The external test package is `P_test`, sees P's test variant (the test
-    /// lib, unlike `build_xtest_lib`), as `go vet` does, so it sees what an
-    /// `export_test.go` exports, and reads P's facts from P's test unit. An
-    /// import that itself imports P (pkga) keeps its plain lib and facts.
+    /// The external test package is `P_test`, sees P's test variant (unlike
+    /// `build_xtest_lib`), as `go vet` does, so it sees what an
+    /// `export_test.go` exports: it reads P's types and facts from P's test
+    /// unit. An import that itself imports P (pkga) keeps its plain unit's.
     #[tokio::test]
     async fn test_lint_analyze_xtest_unit_spec() {
         require_go!();
@@ -7080,26 +7080,24 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(src_basenames(spec), ["pkgb_xtest_test.go"]);
         let deps = all_deps(spec);
         assert!(
-            deps.iter().any(|d| d.contains("pkgb:build_test_lib@")),
-            "P is the test lib: {deps:?}"
-        );
-        assert!(
-            !deps.iter().any(|d| d.contains("pkgb:build_lib@")),
-            "P's plain lib is not imported beside it: {deps:?}"
-        );
-        assert!(
             deps.iter()
                 .any(|d| d.contains("pkgb:_lint-analyze-test@") && d.ends_with("|facts")),
-            "P's facts come from its test unit: {deps:?}"
+            "P's types and facts come from its test unit: {deps:?}"
         );
         assert!(
-            deps.iter().any(|d| d.contains("pkga:build_lib@")),
-            "an import of P keeps its plain lib: {deps:?}"
+            !deps.iter().any(|d| d.contains("pkgb:_lint-analyze@")),
+            "P's plain unit is not imported beside it: {deps:?}"
         );
         assert!(
             deps.iter()
                 .any(|d| d.contains("pkga:_lint-analyze@") && d.ends_with("|facts")),
-            "an imported first-party package's facts: {deps:?}"
+            "an import of P keeps its plain unit's types and facts: {deps:?}"
+        );
+        assert!(
+            !deps
+                .iter()
+                .any(|d| d.contains("pkgb:build_") || d.contains("pkga:build_")),
+            "neither is compiled for the lint: {deps:?}"
         );
 
         // Without in-package tests, P's test variant is its plain package.
@@ -7112,18 +7110,14 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .unwrap();
         let deps = all_deps(&resp.target_spec);
         assert!(
-            deps.iter().any(|d| d.contains("pkgb:build_lib@")),
-            "P is the plain lib: {deps:?}"
-        );
-        assert!(
             deps.iter()
                 .any(|d| d.contains("pkgb:_lint-analyze@") && d.ends_with("|facts")),
-            "P's facts come from its plain unit: {deps:?}"
+            "P's types and facts come from its plain unit: {deps:?}"
         );
     }
 
     /// A test-only package has no plain unit: its test units are the lint, and
-    /// its external test package reads P from the test lib and the test unit.
+    /// its external test package reads P's types and facts from the test unit.
     #[tokio::test]
     async fn test_lint_units_of_a_test_only_package() {
         require_go!();
@@ -7143,13 +7137,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .unwrap();
         let deps = all_deps(&xtest.target_spec);
         assert!(
-            deps.iter().any(|d| d.contains("pkg:build_test_lib@")),
-            "P is the test lib: {deps:?}"
-        );
-        assert!(
             deps.iter()
                 .any(|d| d.contains("pkg:_lint-analyze-test@") && d.ends_with("|facts")),
-            "P's facts come from its test unit: {deps:?}"
+            "P's types and facts come from its test unit: {deps:?}"
         );
     }
 

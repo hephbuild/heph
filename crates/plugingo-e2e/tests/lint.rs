@@ -786,13 +786,8 @@ async fn lint_reports_a_deprecated_std_function_through_std_facts() -> anyhow::R
     Ok(())
 }
 
-/// D12: a printf wrapper in a third-party module. `errors.Errorf` forwards its
-/// format to `fmt.Sprintf`, which `printf` records as a fact on the module's
-/// `_lint-facts`; the caller's `%d` fed a string is then a finding, as in
-/// golangci-lint.
-#[tokio::test]
-async fn lint_reports_a_third_party_printf_wrapper_through_its_facts() -> anyhow::Result<()> {
-    require_go!();
+/// The `with_dep` module (`cmd` imports `lib`), requiring github.com/pkg/errors.
+fn workspace_with_pkg_errors() -> anyhow::Result<htestkit::Workspace> {
     let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
     ws.write_file(
         "go.mod",
@@ -803,6 +798,44 @@ async fn lint_reports_a_third_party_printf_wrapper_through_its_facts() -> anyhow
         "github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=\n\
          github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=\n",
     );
+    Ok(ws)
+}
+
+/// Linting a package compiles none of its first- or third-party imports: an
+/// import's facts file has its types. Only the standard library's archives are
+/// built.
+#[tokio::test]
+async fn lint_compiles_only_the_standard_library() -> anyhow::Result<()> {
+    require_go!();
+    let ws = workspace_with_pkg_errors()?;
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"github.com/pkg/errors\"\n\n\
+         func Greet(name string) string {\n\treturn errors.New(name).Error()\n}\n",
+    );
+
+    let outcomes = cache_outcomes(&ws, "//cmd:_lint-analyze@v=host").await?;
+    let ran = |what: &str| outcomes.iter().any(|(a, _)| a.contains(what));
+    assert!(
+        ran("//lib:_lint-analyze@") && ran("github.com/pkg/errors") && ran(":_lint-facts@"),
+        "both imports are analyzed: {outcomes:#?}"
+    );
+    let compiled: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.contains(":build_") && !a.starts_with("//@heph/go/std/"))
+        .collect();
+    assert!(compiled.is_empty(), "compiled for a lint: {compiled:#?}");
+    Ok(())
+}
+
+/// D12: a printf wrapper in a third-party module. `errors.Errorf` forwards its
+/// format to `fmt.Sprintf`, which `printf` records as a fact on the module's
+/// `_lint-facts`; the caller's `%d` fed a string is then a finding, as in
+/// golangci-lint.
+#[tokio::test]
+async fn lint_reports_a_third_party_printf_wrapper_through_its_facts() -> anyhow::Result<()> {
+    require_go!();
+    let ws = workspace_with_pkg_errors()?;
     ws.write_file(
         "lib/lib.go",
         "package lib\n\nimport \"github.com/pkg/errors\"\n\n\

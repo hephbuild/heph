@@ -674,21 +674,15 @@ pub(super) fn unit_imports(
     let mut import_map: BTreeMap<String, String> = BTreeMap::new();
     let mut package_vetx: BTreeMap<String, String> = BTreeMap::new();
     for ip in import_paths {
-        let lib_group = crate::plugingo::addr_util::import_path_to_dep_group(ip);
-        let archive = single_staged_path(req, deps, &lib_group)
-            .with_context(|| format!("locate staged archive for lib {ip}"))?;
-        package_file.insert(ip.clone(), archive);
         import_map.insert(ip.clone(), ip.clone());
 
-        // Facts are optional: an import with no facts group (`unsafe`, or a
-        // test lib of a config-less module, see `ProviderInner::lint_facts_addr`)
-        // gets none. unitchecker (x/tools ≥ v0.50) reads an import's types from its
-        // vetx file too, so heph-govet stands in a types-only, no-facts vetx file
-        // for each such import, built from its archive above (see
-        // tools/heph-govet/vetx.go). Analyzers degrade to intra-package for that
-        // one dependency only.
+        // unitchecker (x/tools ≥ v0.50) reads an import's types from its facts
+        // (vetx) file, so an import with a facts group has no archive (see
+        // `unit_deps`).
         let facts_group = import_path_to_facts_group(ip);
-        if let Ok(facts) = single_staged_path(req, deps, &facts_group) {
+        if deps.origins(&facts_group).next().is_some() {
+            let facts = single_staged_path(req, deps, &facts_group)
+                .with_context(|| format!("locate the staged analysis facts of import {ip}"))?;
             // unitchecker gob-decodes whatever this points at, so a wrong file
             // surfaces as a cryptic "decoding facts: unexpected EOF". The dep
             // selects `|facts`, so the only staged file is the facts one — assert
@@ -702,7 +696,19 @@ pub(super) fn unit_imports(
                 .into());
             }
             package_vetx.insert(ip.clone(), facts);
+            continue;
         }
+
+        // The rest read an archive: a standard import, whose facts come from
+        // the std facts directory below, and a test lib of a config-less module,
+        // which has no facts (see `ProviderInner::lint_facts_addr`). For that one
+        // heph-govet builds a types-only, no-facts vetx file from the archive
+        // (tools/heph-govet/vetx.go), and analyzers degrade to intra-package for
+        // that one dependency only.
+        let lib_group = import_path_to_dep_group(ip);
+        let archive = single_staged_path(req, deps, &lib_group)
+            .with_context(|| format!("locate staged archive for lib {ip}"))?;
+        package_file.insert(ip.clone(), archive);
     }
     for ip in std_facts_imports {
         let facts = staged_std_facts_path(&req.sandbox_ws_dir, ip);
@@ -1612,6 +1618,7 @@ use crate::plugingo::pkg_analysis::GoModule;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
+use std::collections::BTreeSet;
 
 /// Parameters for [`build_lint_spec`].
 pub struct LintParams<'a> {
@@ -1628,12 +1635,11 @@ pub struct LintParams<'a> {
     pub module: Option<&'a GoModule>,
     /// golangci-lint's `run.go` for the module.
     pub run_go: Option<&'a str>,
-    /// `(import_path, build_lib archive addr)` — `lib_*` dep groups + cfg
-    /// PackageFile entries (type info for every transitive dependency).
+    /// `(import_path, build_lib archive addr)` of every import; the archive is
+    /// a dep only of one with no facts target of its own (see `unit_deps`).
     pub transitive_libs: &'a [(String, Addr)],
-    /// `(import_path, lint addr)` — `facts_*` dep groups; the deps whose facts
-    /// feed interprocedural analysis. Subset of `transitive_libs` (e.g. omit
-    /// stdlib until it is linted too).
+    /// `(import_path, facts target addr)` — `facts_*` dep groups; the deps whose
+    /// types and facts feed the analysis. Subset of `transitive_libs`.
     pub facts_libs: &'a [(String, Addr)],
     /// Compile sources (`.go`) → the default (`""`) dep group.
     pub src_addrs: &'a [String],
@@ -1711,9 +1717,14 @@ pub fn build_lint_spec(p: LintParams) -> TargetSpec {
 }
 
 /// The dep groups every analysis unit (`go.lint` and `go.lint_facts`)
-/// shares: one `lib_*` archive group per transitive lib, one `facts_*` group
-/// per lib with facts, and the heph-govet tool. The unit's own sources and
-/// anything else are the caller's.
+/// shares: one group per lib, `facts_*` for one with a facts target of its own
+/// and `lib_*` (its archive) for any other, the std facts, and the heph-govet
+/// tool. The unit's own sources and anything else are the caller's.
+///
+/// A facts file carries its package's types, so a lib with one is not compiled
+/// for the analysis. A standard import has both: its facts are in the one std
+/// facts directory, and heph-govet serves its archive to the linters that
+/// type-check through go/importer (tools/heph-govet/stdexport.go).
 pub(super) fn unit_deps(
     transitive_libs: &[(String, Addr)],
     facts_libs: &[(String, Addr)],
@@ -1721,9 +1732,15 @@ pub(super) fn unit_deps(
 ) -> BTreeMap<String, Value> {
     let str_one = |a: &Addr| Value::List(vec![Value::String(a.format())]);
 
+    let own_facts: BTreeSet<&str> = facts_libs
+        .iter()
+        .filter(|(_, facts)| !is_std_facts_addr(facts))
+        .map(|(import_path, _)| import_path.as_str())
+        .collect();
     // Type information only, as a compile reads it (go-early-export I4).
     let mut deps: BTreeMap<String, Value> = transitive_libs
         .iter()
+        .filter(|(import_path, _)| !own_facts.contains(import_path.as_str()))
         .map(|(import_path, dep_addr)| {
             (
                 import_path_to_dep_group(import_path),
@@ -2030,24 +2047,16 @@ mod tests {
     fn a_wrong_facts_file_names_the_import_and_its_producer() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ip = "example.com/dep";
-        let (lib, facts) = (import_path_to_dep_group(ip), import_path_to_facts_group(ip));
+        let facts = import_path_to_facts_group(ip);
         let archive = dir.path().join("dep.a");
         std::fs::write(&archive, "").expect("write archive");
-        let inputs = vec![
-            staged_from(
-                dir.path(),
-                &dep_origin(&lib, 0),
-                "//dep:build_lib",
-                &archive,
-            ),
-            staged_from(
-                dir.path(),
-                &dep_origin(&facts, 0),
-                "//dep:_lint-facts",
-                &archive,
-            ),
-        ];
-        let err = unit_imports_error(dir.path(), &[&lib, &facts], inputs, &[ip], &[]);
+        let inputs = vec![staged_from(
+            dir.path(),
+            &dep_origin(&facts, 0),
+            "//dep:_lint-facts",
+            &archive,
+        )];
+        let err = unit_imports_error(dir.path(), &[&facts], inputs, &[ip], &[]);
         assert_eq!(
             err.to_string(),
             format!(
@@ -2293,10 +2302,10 @@ mod tests {
         assert!(deps_map(&s).contains_key("lib_fmt"));
     }
 
-    // A dep that is itself linted contributes a facts_* group; a dep that is not
-    // (e.g. stdlib) contributes only its lib_* archive — facts are optional.
+    // A dep with a facts target of its own contributes that and not its archive,
+    // so linting its importer does not compile it.
     #[test]
-    fn facts_group_only_for_facts_libs() {
+    fn a_lib_with_facts_contributes_no_archive() {
         let archive = lib("example.com/dep", "build_lib");
         let factsdep = (
             "example.com/dep".to_string(),
@@ -2307,8 +2316,25 @@ mod tests {
             std::slice::from_ref(&factsdep),
         );
         let m = deps_map(&s);
-        assert!(m.contains_key("lib_example_com_dep"), "archive group");
+        assert!(!m.contains_key("lib_example_com_dep"), "archive group");
         assert!(m.contains_key("facts_example_com_dep"), "facts group");
+    }
+
+    // A standard import keeps its archive beside the shared std facts: some
+    // linters type-check it through go/importer, which reads only archives.
+    #[test]
+    fn a_std_lib_contributes_its_archive_and_the_std_facts() {
+        let archive = lib("fmt", "build_lib");
+        let facts = (
+            "fmt".to_string(),
+            super::super::driver_lint_std_facts::std_facts_addr(Default::default()),
+        );
+        let m = deps_map(&spec(
+            std::slice::from_ref(&archive),
+            std::slice::from_ref(&facts),
+        ));
+        assert!(m.contains_key("lib_fmt"), "archive group");
+        assert!(m.contains_key(STD_FACTS_GROUP), "std facts group");
     }
 
     /// A facts dep must select the analyze target's `facts` output group. Staging the

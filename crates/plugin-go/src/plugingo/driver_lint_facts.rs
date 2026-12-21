@@ -666,6 +666,11 @@ mod tests {
             matches!(deps.get("facts_example_com_dep"), Some(Value::List(l))
             if matches!(&l[0], Value::String(a) if a.ends_with(":_lint-facts|facts")))
         );
+        assert!(
+            !deps.contains_key("lib_example_com_dep"),
+            "its facts file has its types"
+        );
+        assert!(deps.contains_key("lib_io") && deps.contains_key("lib_os"));
         assert!(!deps.contains_key("facts_io"), "no per-package std facts");
         assert!(matches!(
             deps.get(crate::plugingo::driver_lint_std_facts::STD_FACTS_GROUP),
