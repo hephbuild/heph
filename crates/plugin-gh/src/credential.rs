@@ -417,7 +417,7 @@ pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
     let tools = declare::req_strings(args, F, "tools")?;
     let bin = opt_string(args, F, "bin")?.unwrap_or_else(|| "gh".to_string());
     let host = opt_string(args, F, "hostname")?;
-    let pass_env = declare::opt_pass_env(args, F, &CLI_TOKEN_PASS_ENV)?;
+    let pass_env = declare::opt_pass_env(args, F)?;
     let argv = |verb: &str| {
         [bin.as_str(), "auth", verb]
             .into_iter()
@@ -640,6 +640,16 @@ mod function_tests {
         )
     }
 
+    /// `heph.gh.cli_token` called as the host calls it: through its
+    /// signature, which fills in `pass_env`'s default.
+    fn call_cli_token(named: &[(&str, Value)]) -> anyhow::Result<Value> {
+        let def = functions("gh")
+            .into_iter()
+            .find(|d| d.name == "cli_token")
+            .expect("heph.gh.cli_token");
+        hplugin::credential::declare::testing::call(&def, named)
+    }
+
     /// G8: the plugin's declaration registers `gh.actions` as a CI detector
     /// (`GITHUB_ACTIONS=true`) and as an identity-token provider, both named
     /// as every component is, and the provider's function is one this plugin
@@ -725,7 +735,7 @@ mod function_tests {
 
     #[test]
     fn cli_token_runs_gh_auth_token_from_its_tools() {
-        let got = cli_token(&args(&[("tools", s("//tools:gh"))])).expect("call");
+        let got = call_cli_token(&[("tools", s("//tools:gh"))]).expect("call");
         assert_eq!(
             got,
             map(&[
@@ -745,24 +755,24 @@ mod function_tests {
         );
         // One target or a list of one: the same declaration.
         let listed =
-            cli_token(&args(&[("tools", Value::List(vec![s("//tools:gh")]))])).expect("call");
+            call_cli_token(&[("tools", Value::List(vec![s("//tools:gh")]))]).expect("call");
         assert_eq!(listed, got);
         // A list keeps its order.
-        let two = cli_token(&args(&[(
+        let two = call_cli_token(&[(
             "tools",
             Value::List(vec![s("//tools:gh"), s("//tools:wrap")]),
-        )]))
+        )])
         .expect("call");
         let Value::Map(two) = two else { panic!("map") };
         assert_eq!(
             two.get("tools"),
             Some(&Value::List(vec![s("//tools:gh"), s("//tools:wrap")]))
         );
-        let ghe = cli_token(&args(&[
+        let ghe = call_cli_token(&[
             ("tools", s("//tools:gh")),
             ("bin", s("gh2")),
             ("hostname", s("ghe.example")),
-        ]))
+        ])
         .expect("call");
         let Value::Map(m) = ghe else { panic!("map") };
         assert_eq!(
@@ -780,7 +790,7 @@ mod function_tests {
             format!("{missing:#}").contains("heph.gh.cli_token: `tools` is required"),
             "{missing:#}"
         );
-        let empty = cli_token(&args(&[("tools", Value::List(vec![]))])).expect_err("empty");
+        let empty = call_cli_token(&[("tools", Value::List(vec![]))]).expect_err("empty");
         assert!(
             format!("{empty:#}").contains("heph.gh.cli_token: `tools` must not be empty"),
             "{empty:#}"
@@ -796,7 +806,7 @@ mod function_tests {
         let pass = |v: Option<Value>| {
             let mut a = vec![("tools", s("//tools:gh"))];
             a.extend(v.map(|v| ("pass_env", v)));
-            cli_token(&args(&a))
+            call_cli_token(&a)
         };
         let get = |v: Value| {
             let Value::Map(m) = v else { panic!("map") };
@@ -896,12 +906,17 @@ mod function_tests {
         let defs = functions("gh");
         for (name, a) in cases {
             let d = defs.iter().find(|d| d.name == name).expect("defined");
+            // Through the signature, as the host calls it: defaults filled in.
+            let (positional, named) = d
+                .signature
+                .validate_args(name, a.positional, a.named)
+                .expect("args");
             let v = futures_lite_block_on(d.func.call(
                 &FnCallContext {
                     pkg: "p",
                     root: std::path::Path::new("/ws"),
                 },
-                a,
+                FnArgs { positional, named },
             ))
             .expect("call")
             .into_value_only()

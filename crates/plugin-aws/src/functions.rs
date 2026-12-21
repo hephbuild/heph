@@ -283,7 +283,7 @@ fn sso_profile(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let ttl = opt_string(args, &func, "ttl")?;
     let login = opt_argvs(args, &func, "login")?;
     let env = opt_str_map(args, &func, "env")?;
-    let pass_env = opt_pass_env(args, &func, &SSO_PROFILE_PASS_ENV)?;
+    let pass_env = opt_pass_env(args, &func)?;
     let mut source = ExecSource::new([
         bin.as_str(),
         "configure",
@@ -420,7 +420,7 @@ fn ecr_login(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let tools = req_strings(args, &func, "tools")?;
     let bin = req_string(args, &func, "bin")?;
     let ttl = opt_string(args, &func, "ttl")?;
-    let pass_env = opt_pass_env(args, &func, &ECR_LOGIN_PASS_ENV)?;
+    let pass_env = opt_pass_env(args, &func)?;
     let mut run = vec![bin, "ecr".to_string(), "get-login-password".to_string()];
     if let Some(registry) = opt_string(args, &func, "registry")? {
         let region = ecr_region(&registry).ok_or_else(|| {

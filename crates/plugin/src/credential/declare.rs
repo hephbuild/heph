@@ -354,9 +354,13 @@ pub fn opt_str_map(
 }
 
 /// The `pass_env` parameter of a vendor function declaring an `exec`
-/// source: one name or a list of them, `default` when not written. A
-/// plugin's default is the variables that select which login or
-/// configuration its CLI reads, never one that holds a secret.
+/// source: one name or a list of them, `default` when not written. This is
+/// the one place a function's default is stated: the signature fills it in
+/// for an absent argument, and [`opt_pass_env`] reads what was filled. The
+/// type admits no `None`, so `pass_env = None` is refused at the call
+/// rather than read as "none" or "the default". A plugin's default is the
+/// variables that select which login or configuration its CLI reads, never
+/// one that holds a secret.
 pub fn pass_env_param(default: &[&str]) -> Param {
     Param::optional(
         "pass_env",
@@ -371,14 +375,22 @@ pub fn pass_env_param(default: &[&str]) -> Param {
 }
 
 /// A `pass_env` argument ([`pass_env_param`]) as the names the source
-/// passes, sorted: `default` when absent or `None`; a written list replaces
-/// it, and `[]` passes none. Each name is checked as `heph.auth.exec`'s
-/// parser checks it ([`validate_pass_env`]), so a bad one is reported where
-/// it was written.
-pub fn opt_pass_env(args: &FnArgs, func: &str, default: &[&str]) -> anyhow::Result<Vec<String>> {
+/// passes, sorted: the signature's default when not written; a written list
+/// replaces it, and `[]` passes none. Each name is checked as
+/// `heph.auth.exec`'s parser checks it ([`validate_pass_env`]), so a bad one
+/// is reported where it was written.
+///
+/// It keeps no default of its own: `args` must have been checked against a
+/// signature declaring [`pass_env_param`], which always fills the argument
+/// in. A missing (or `None`) value is a function wired without that
+/// parameter, reported as such rather than read as an empty list.
+pub fn opt_pass_env(args: &FnArgs, func: &str) -> anyhow::Result<Vec<String>> {
     use anyhow::Context as _;
     let names = match args.named.get("pass_env") {
-        None | Some(Value::Null()) => default.iter().map(|n| (*n).to_string()).collect(),
+        None | Some(Value::Null()) => anyhow::bail!(
+            "{func}: internal error: `pass_env` was not filled from the signature \
+             (the function must declare it with `pass_env_param`)"
+        ),
         Some(v) => {
             Vec::<String>::from_spec_value(v).with_context(|| format!("{func}: `pass_env`"))?
         }
@@ -645,5 +657,50 @@ mod tests {
         // Every other function's `present` and return type name the host's
         // type, which crosses to the host by name.
         assert!(presentation_ty().has_named());
+    }
+
+    /// `pass_env`'s default is stated once, in the signature: a call through
+    /// it that leaves `pass_env` out gets that default, a written list
+    /// replaces it, `[]` passes none and `None` is refused at the call. A
+    /// body reading arguments that no such signature filled in fails loudly
+    /// instead of passing nothing.
+    #[test]
+    fn pass_env_takes_the_signature_default_and_a_written_list_replaces_it() {
+        fn body(_: &str, args: &FnArgs) -> anyhow::Result<Value> {
+            let names = opt_pass_env(args, "heph.test.f")?;
+            Ok(Value::List(names.into_iter().map(Value::String).collect()))
+        }
+        let def = pure_fn(
+            "test",
+            "f",
+            vec![pass_env_param(&["B_CONFIG", "A_CONFIG"])],
+            ParamType::list(ParamType::String),
+            "",
+            body,
+        );
+        let call = |named: &[(&str, Value)]| testing::call(&def, named);
+        let list = |names: &[&str]| Value::List(names.iter().map(|n| s(n)).collect());
+
+        assert_eq!(call(&[]).unwrap(), list(&["A_CONFIG", "B_CONFIG"]));
+        assert_eq!(
+            call(&[("pass_env", list(&["C_CONFIG"]))]).unwrap(),
+            list(&["C_CONFIG"])
+        );
+        assert_eq!(
+            call(&[("pass_env", s("C_CONFIG"))]).unwrap(),
+            list(&["C_CONFIG"])
+        );
+        assert_eq!(call(&[("pass_env", list(&[]))]).unwrap(), list(&[]));
+        let none = call(&[("pass_env", Value::Null())]).unwrap_err();
+        assert!(
+            format!("{none:#}").contains("argument `pass_env` expected"),
+            "{none:#}"
+        );
+
+        let unfilled = body("test", &FnArgs::default()).unwrap_err();
+        assert!(
+            format!("{unfilled:#}").contains("`pass_env` was not filled from the signature"),
+            "{unfilled:#}"
+        );
     }
 }

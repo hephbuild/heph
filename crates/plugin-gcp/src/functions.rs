@@ -324,7 +324,7 @@ fn access_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let ttl = opt_string(args, &func, "ttl")?;
     let login = opt_argvs(args, &func, "login")?;
     let env = opt_str_map(args, &func, "env")?;
-    let pass_env = opt_pass_env(args, &func, &PASS_ENV)?;
+    let pass_env = opt_pass_env(args, &func)?;
     let (mut source, default_ttl) = if config_helper {
         let source = ExecSource::new([
             bin.as_str(),
