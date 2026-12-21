@@ -7,7 +7,7 @@ pub mod completions;
 mod config_schema;
 mod coreutils;
 pub mod gc;
-pub mod plugins;
+pub mod plugin;
 mod probe_native;
 mod resolve_plugins;
 pub(crate) mod scratch;
@@ -155,15 +155,13 @@ pub enum ToolCommands {
     /// Example: `heph tool resolve-plugins --force`
     #[command(name = "resolve-plugins")]
     ResolvePlugins(resolve_plugins::Args),
-    /// List the loaded plugins and their components, by full name
+    /// List, pack, add and check plugins
     ///
-    /// Prints every registered plugin (builtins and the `plugins:` entries)
-    /// with where it came from, then each provider, driver, function and exec
-    /// runner it contributes, under the name a BUILD file uses: a driver as
-    /// `driver = "<plugin>.<local>"`, a function as `heph.<plugin>.<fn>`.
+    /// `list` shows the loaded plugins; `pack`, `add` and `check` publish,
+    /// install and verify a plugin's manifest. See docs/PLUGINS.md.
     ///
-    /// Example: `heph tool plugins --json`
-    Plugins(plugins::Args),
+    /// Example: `heph tool plugin list --json`
+    Plugin(plugin::PluginArgs),
     /// Print a built plugin library's ABI version and component kinds as
     /// JSON (release tooling: `tools/pluginmanifest`).
     #[command(name = "probe-native", hide = true)]
@@ -213,7 +211,7 @@ impl ToolCommands {
             ToolCommands::ResolvePlugins(args) => {
                 resolve_plugins::execute(args, sink, session, global)
             }
-            ToolCommands::Plugins(args) => plugins::execute(args, sink, session, global),
+            ToolCommands::Plugin(args) => args.execute(sink, session, global),
             ToolCommands::ProbeNative(args) => probe_native::execute(args),
             ToolCommands::Telemetry(args) => args.execute(),
         }

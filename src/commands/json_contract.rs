@@ -484,8 +484,10 @@ mod tests {
             "WhyRow" => Derived(tool::codegen::why::WhyRow::__OUTPUT_SHAPE),
             "WhyLine" => Derived(tool::codegen::why::WhyLine::__OUTPUT_SHAPE),
             "Released" => Derived(tool::codegen::gitignore::Released::__OUTPUT_SHAPE),
-            "CacheBackendRow" => Derived(tool::plugins::CacheBackendRow::__OUTPUT_SHAPE),
-            "HttpsHostRow" => Derived(tool::plugins::HttpsHostRow::__OUTPUT_SHAPE),
+            "CacheBackendRow" => Derived(tool::plugin::list::CacheBackendRow::__OUTPUT_SHAPE),
+            "HttpsHostRow" => Derived(tool::plugin::list::HttpsHostRow::__OUTPUT_SHAPE),
+            "HostRow" => Derived(tool::plugin::list::HostRow::__OUTPUT_SHAPE),
+            "AssetRow" => Derived(tool::plugin::list::AssetRow::__OUTPUT_SHAPE),
             // `impl Serialize for StatusItem`: an unresolved package has no
             // path, addr or output, but a package and an error.
             "StatusItem" => Hand(&[
