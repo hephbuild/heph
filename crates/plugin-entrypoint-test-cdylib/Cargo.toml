@@ -19,6 +19,10 @@ hplugin = { package = "plugin", path = "../plugin" }
 hcore = { package = "core", path = "../core" }
 hdriver-support = { package = "driver-support", path = "../driver-support" }
 plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
+# The `assets` driver runs a tool from its asset through the cdylib's own
+# `execrunner`, as a shipped cdylib spawns.
+hexecrunner = { package = "execrunner", path = "../execrunner" }
+hproc = { package = "proc", path = "../proc" }
 stabby = "72.1.16"
 anyhow = "1.0.104"
 async-trait = "0.1"
