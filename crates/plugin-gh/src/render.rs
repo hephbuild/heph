@@ -182,7 +182,7 @@ fn one_line(msg: &str, max: usize) -> String {
     truncate_chars(first.trim(), max)
 }
 
-fn addr_cell(addr: &str) -> String {
+pub(crate) fn addr_cell(addr: &str) -> String {
     truncate_chars(addr, MAX_ADDR_CHARS)
 }
 
@@ -199,18 +199,23 @@ fn fmt_count(n: usize) -> String {
     hcore::units::thousands(n)
 }
 
-/// A 20-cell progress bar. Unicode blocks rather than an image: a badge would be
-/// an external HTTP dependency inside a build report.
-fn progress_bar(done: usize, total: usize) -> String {
-    const CELLS: usize = 20;
+/// Cells in the build's progress bar.
+const PROGRESS_CELLS: usize = 20;
+/// Cells in the upload backlog's bar: half the build's, so it reads as
+/// secondary.
+const UPLOAD_CELLS: usize = 10;
+
+/// A progress bar of `cells` cells. Unicode blocks rather than an image: a
+/// badge would be an external HTTP dependency inside a build report.
+fn progress_bar(done: usize, total: usize, cells: usize) -> String {
     if total == 0 {
-        return "░".repeat(CELLS);
+        return "░".repeat(cells);
     }
-    let filled = (done.saturating_mul(CELLS))
+    let filled = (done.saturating_mul(cells))
         .saturating_div(total)
-        .min(CELLS);
-    let mut s = String::with_capacity(CELLS * 3);
-    for i in 0..CELLS {
+        .min(cells);
+    let mut s = String::with_capacity(cells.saturating_mul(3));
+    for i in 0..cells {
         s.push(if i < filled { '█' } else { '░' });
     }
     s
@@ -300,7 +305,18 @@ pub(crate) fn render_live(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> Stri
         push_live_failures(&mut b, t, &c);
     }
 
+    // The general tracking first: the counts and, while the build runs, the
+    // bar under them. What lets a reader dig in (scratch contention, waits,
+    // what is running) comes after.
     b.push(&counts_line(t, &c));
+
+    // The comment's last write renders the closed tally. The bar, the
+    // freshness clock, uploads, waits and what is running describe work in
+    // progress and are stale the moment the build ends, failed or not.
+    let open = !t.is_closed();
+    if open {
+        push_progress(&mut b, t, ctx);
+    }
 
     if t.fail_fast() && c.roots_total > 0 {
         b.push(
@@ -308,59 +324,47 @@ pub(crate) fn render_live(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> Stri
              remaining targets were not attempted.\n",
         );
     }
+
+    if open {
+        push_lock_waits(&mut b, t, ctx);
+        push_admission_waits(&mut b, t, ctx);
+        push_running_longest(&mut b, t, ctx);
+    }
     push_scratch(&mut b, t);
 
-    // The comment's last write renders the closed tally. Everything below
-    // describes work in progress — the bar, busy workers, the freshness clock,
-    // uploads, waits, what is running — and is stale the moment the build ends,
-    // failed or not.
-    if t.is_closed() {
-        return b.finish();
-    }
-    push_progress(&mut b, t, ctx);
-    push_lock_waits(&mut b, t, ctx);
-    push_admission_waits(&mut b, t, ctx);
-    push_running_longest(&mut b, t, ctx);
-
-    if c.roots_total > 0 {
+    // Not under `--fail-fast`: the warning above says it stopped.
+    if open && c.roots_total > 0 && !t.fail_fast() {
         b.push("\n_Build continues — remaining targets still running._\n");
     }
 
     b.finish()
 }
 
-/// The progress bar, busy workers, the freshness clock and background uploads.
+/// The progress bar, the freshness clock and the upload backlog.
 fn push_progress(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
     let (done, total, _) = t.progress();
-    let workers = if t.max_workers() > 0 {
-        format!(
-            " · {}/{} workers busy",
-            fmt_count(t.active_foreground().min(t.max_workers())),
-            fmt_count(t.max_workers())
-        )
-    } else {
-        String::new()
-    };
     let pct = if total > 0 {
         done.saturating_mul(100).saturating_div(total)
     } else {
         0
     };
     b.push(&format!(
-        "`{}` {}%{} · updated {}\n",
-        progress_bar(done, total),
+        "`{}` {}% · updated {}\n",
+        progress_bar(done, total, PROGRESS_CELLS),
         pct,
-        workers,
         fmt_clock(ctx.now_ms),
     ));
 
-    if t.background_ops() > 0 {
-        // One aggregate row, never per-target: `RemoteCacheWriteStart` fires
-        // before the upload semaphore is acquired, so at 20k targets this is
-        // ~20k entries with 16 actually uploading.
+    // A backlog of remote cache uploads gets its own, smaller bar: one
+    // aggregate line, never per-target rows (see `Tally::uploads`). Its total
+    // is the uploads queued so far, so it can move back as more are queued.
+    let (uploaded, queued) = t.uploads();
+    if uploaded < queued {
         b.push(&format!(
-            "↑ {} cache uploads in flight (background)\n",
-            fmt_count(t.background_ops())
+            "<sub>↑ cache uploads `{}` {} / {}</sub>\n",
+            progress_bar(uploaded, queued, UPLOAD_CELLS),
+            fmt_count(uploaded),
+            fmt_count(queued),
         ));
     }
 }
@@ -549,14 +553,27 @@ fn push_scratch(b: &mut Budgeted, t: &Tally) {
     if waits.is_empty() {
         return;
     }
-    b.push("\n### Scratch contention\n\n");
-    b.push("| cache | targets waiting | total wait |\n|---|--:|--:|\n");
+    // Collapsed: something to dig into, not to read at first glance. The
+    // summary carries the totals over every cache, the rows only the worst.
+    let total_ms = waits
+        .iter()
+        .fold(0u64, |acc, (_, _, ms)| acc.saturating_add(*ms));
+    b.push(&format!(
+        "\n<details><summary>Scratch contention ({} cache{}, {} waited)</summary>\n\n\
+         | cache | targets waiting | total wait |\n|---|--:|--:|\n",
+        fmt_count(waits.len()),
+        if waits.len() == 1 { "" } else { "s" },
+        fmt_duration(total_ms),
+    ));
     for (scratch, waiters, total_ms) in waits.into_iter().take(SCRATCH_ROWS) {
         b.push(&format!(
             "| `{scratch}` | {waiters} | {} |\n",
             fmt_duration(total_ms)
         ));
     }
+    // A table ends only at a blank line: without it the next line renders as
+    // one more row.
+    b.push("\n</details>\n");
 }
 
 fn push_lock_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
@@ -589,7 +606,7 @@ fn push_lock_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
 }
 
 /// Targets waiting for their resources to fit, as the TUI's `⧗` rows:
-/// `⧗ //a:b waits for cpu 4 (2 free, 41s)`. The engine announces only
+/// ``⧗ `//a:b` waits for cpu 4 (2 free, 41s)``. The engine announces only
 /// waits past its notice threshold, so every open one is shown (up to the cap).
 fn push_admission_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
     let (waits, total) = t.admission_waits(LIVE_LOCK_ROWS);
@@ -602,7 +619,7 @@ fn push_admission_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
         if total == 1 { "" } else { "s" }
     ));
     for w in &waits {
-        let row = format!("- ⧗ {}\n", w.text(ctx.now_ms));
+        let row = format!("- ⧗ {}\n", w.markdown(ctx.now_ms));
         if !b.push(&row) {
             break;
         }
@@ -1338,11 +1355,35 @@ mod tests {
             ));
         }
         let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
-        assert!(md.contains("↑ 5,000 cache uploads in flight"), "{md}");
         assert!(
-            !md.contains("remote cache write |"),
-            "never per-target rows: {md}"
+            md.contains("<sub>↑ cache uploads `░░░░░░░░░░` 0 / 5,000</sub>\n"),
+            "{md}"
         );
+        assert!(!md.contains("pkg:t"), "never per-target rows: {md}");
+
+        for i in 0..1_250 {
+            t.apply(&ev(
+                1,
+                BuildEventKind::RemoteCacheWriteEnd {
+                    addr: format!("//pkg:t{i}"),
+                    error: None,
+                },
+            ));
+        }
+        let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
+        assert!(md.contains("`██░░░░░░░░` 1,250 / 5,000</sub>"), "{md}");
+
+        for i in 1_250..5_000 {
+            t.apply(&ev(
+                2,
+                BuildEventKind::RemoteCacheWriteEnd {
+                    addr: format!("//pkg:t{i}"),
+                    error: None,
+                },
+            ));
+        }
+        let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
+        assert!(!md.contains("cache uploads"), "no backlog, no bar: {md}");
     }
 
     #[test]
@@ -1379,7 +1420,7 @@ mod tests {
         let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
         assert!(md.contains("1 target waiting for resources"), "{md}");
         assert!(
-            md.contains("- ⧗ //a:b waits for cpu 4 (2 free, 41s)\n"),
+            md.contains("- ⧗ `//a:b` waits for cpu 4 (2 free, 41s)\n"),
             "{md}"
         );
         t.apply(&ev(
@@ -1411,7 +1452,7 @@ mod tests {
         ));
         let md = render_live(&t, &ctx("heph run //...", 600_000), COMMENT_LIMIT);
         assert!(
-            md.contains("- ⧗ //a:b waits for cpu 4 (2 free, 41s)\n"),
+            md.contains("- ⧗ `//a:b` waits for cpu 4 (2 free, 41s)\n"),
             "{md}"
         );
         t.apply(&ev(
@@ -1475,11 +1516,16 @@ mod tests {
         ));
         let md = render_live(&t, &ctx("heph run //...", 9_000), COMMENT_LIMIT);
         assert!(md.contains("Stopped at the first failure"), "{md}");
+        assert!(
+            !md.contains("Build continues"),
+            "it stopped; it must not also say it continues: {md}"
+        );
 
         // And absent by default, so a keep-going build is not mislabelled.
         let plain = build(20_000, 1, 0);
         let md = render_live(&plain, &ctx("heph run //...", 9_000), COMMENT_LIMIT);
         assert!(!md.contains("Stopped at the first failure"), "{md}");
+        assert!(md.contains("Build continues"), "{md}");
     }
 
     /// A tally with `n` root failures, root `i` carrying `tail(i)` as its log.
@@ -1610,20 +1656,25 @@ mod tests {
     fn a_closed_build_drops_everything_that_describes_work_in_progress() {
         // The comment's last write renders the live view of a closed tally. A
         // failure used to keep "still running" in it forever, and the progress
-        // bar, busy workers, the freshness clock and the running rows stayed
-        // whether the build failed or not.
+        // bar, the freshness clock, the upload backlog and the running rows
+        // stayed whether the build failed or not.
         let in_progress = [
             "still running",
             "Build continues",
             "% · ",
-            "workers busy",
             "updated ",
-            "cache uploads in flight",
+            "cache uploads",
             "Running longest",
             "slow:running",
         ];
         for failing in [0, 1] {
             let mut t = build(100, failing, 0);
+            t.apply(&ev(
+                0,
+                BuildEventKind::RemoteCacheWriteStart {
+                    addr: "//up:loading".into(),
+                },
+            ));
             t.apply(&ev(
                 0,
                 BuildEventKind::ExecuteStart {
@@ -1639,7 +1690,8 @@ mod tests {
                 },
             ));
             let open = render_live(&t, &ctx("heph run //...", 600_000), LIVE_SECTION_BUDGET);
-            assert!(open.contains("workers busy"), "{open}");
+            assert!(open.contains("updated "), "{open}");
+            assert!(open.contains("cache uploads"), "{open}");
             assert!(open.contains("slow:running"), "{open}");
             t.set_closed();
             let md = render_live(&t, &ctx("heph run //...", 600_000), LIVE_SECTION_BUDGET);
@@ -1716,10 +1768,62 @@ mod tests {
                 units: Default::default(),
             },
         ));
+        for i in 0..6_998 {
+            t.apply(&ev(
+                3,
+                BuildEventKind::RemoteCacheWriteStart {
+                    addr: format!("//up:t{i}"),
+                },
+            ));
+        }
+        for i in 0..1_203 {
+            t.apply(&ev(
+                4,
+                BuildEventKind::RemoteCacheWriteEnd {
+                    addr: format!("//up:t{i}"),
+                    error: None,
+                },
+            ));
+        }
+        t.apply(&ev(
+            5,
+            BuildEventKind::ScratchLockWaitStart {
+                addr: "//mgmt/fuse:node_modules".into(),
+                scratch: "//mgmt/fuse/txlinker:_node_modules_npm_cache".into(),
+                access: "exclusive".into(),
+                holder_pid: None,
+            },
+        ));
+        t.apply(&ev(
+            894_005,
+            BuildEventKind::ScratchLockWaitEnd {
+                addr: "//mgmt/fuse:node_modules".into(),
+                scratch: "//mgmt/fuse/txlinker:_node_modules_npm_cache".into(),
+            },
+        ));
+        t.apply(&ev(
+            341_000,
+            BuildEventKind::AdmissionWaitStart {
+                addr: "//mgmt/go/@heph/go/thirdparty/github.com/spf13/pflag@v1.0.10:_golist".into(),
+                pool: "cpu".into(),
+                need: 1_000_000,
+                free: 0,
+                ahead: 6,
+                removals_pending: None,
+                yielding_to: None,
+            },
+        ));
         println!("\n===== LIVE, healthy =====\n");
         println!(
             "{}",
-            render_live(&t, &ctx("run //...", 374_000), COMMENT_LIMIT)
+            render_live(
+                &t,
+                &ctx(
+                    "heph run -e `label(format-check) || label(lint-check) || label(test)`",
+                    374_000
+                ),
+                COMMENT_LIMIT
+            )
         );
 
         let t2 = build(20_000, 2, 4_117);
@@ -1766,6 +1870,67 @@ mod tests {
             out.contains("Scratch contention") && out.contains("| `//build:gocache` | 1 |"),
             "the contention table must render: {out}",
         );
+        assert_tables_closed(&out);
+    }
+
+    /// Every markdown table is followed by a blank line. A table ends only at
+    /// one, so whatever line comes next otherwise renders as an extra row.
+    fn assert_tables_closed(md: &str) {
+        let lines: Vec<&str> = md.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let next = lines.get(i.saturating_add(1)).copied().unwrap_or("");
+            assert!(
+                !line.starts_with('|') || next.is_empty() || next.starts_with('|'),
+                "the line after a table row would render as a row: {next:?}\n{md}",
+            );
+        }
+    }
+
+    /// The general tracking reads first: the progress bar sits right under
+    /// the counts, and scratch contention, something to dig into, comes after
+    /// it, collapsed. No line after its table renders as a row of it.
+    #[test]
+    fn scratch_contention_is_collapsed_below_the_progress_bar() {
+        let mut t = build(2, 0, 0);
+        t.apply(&ev(
+            0,
+            BuildEventKind::ScratchLockWaitStart {
+                addr: "//a:z".into(),
+                scratch: "//build:gocache".into(),
+                access: "exclusive".into(),
+                holder_pid: None,
+            },
+        ));
+        t.apply(&ev(
+            9_000,
+            BuildEventKind::ScratchLockWaitEnd {
+                addr: "//a:z".into(),
+                scratch: "//build:gocache".into(),
+            },
+        ));
+
+        let out = render_live(&t, &ctx("Build", 60_000), 100_000);
+        assert!(out.contains("| `//build:gocache` | 1 |"), "{out}");
+        assert!(
+            out.contains("<details><summary>Scratch contention (1 cache, 9s waited)</summary>"),
+            "collapsed, with its totals: {out}"
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        let counts = lines
+            .iter()
+            .position(|l| l.contains("done ·"))
+            .expect("counts");
+        let next = lines.get(counts.saturating_add(1)).copied().unwrap_or("");
+        assert!(
+            next.contains("% · updated "),
+            "the bar is right under the counts: {out}"
+        );
+        let scratch = lines
+            .iter()
+            .position(|l| l.contains("Scratch contention"))
+            .expect("scratch");
+        assert!(counts.saturating_add(1) < scratch, "{out}");
+        assert_tables_closed(&out);
     }
 
     /// A run with no contention says nothing about scratch at all.
@@ -1986,5 +2151,435 @@ mod tests {
             md.contains(&format!("| cache | **{expected}** · 1 misses |")),
             "{md}"
         );
+    }
+
+    /// Every combination the comment and the job summary can show, through
+    /// the real renderers, each after a `=====SCENARIO: <title>` line.
+    ///
+    /// `cargo test -p plugin-gh gallery -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints output for human review; asserts nothing"]
+    fn gallery() {
+        const HEADING: &str = "heph run -e `label(lint-check) || label(test)`";
+
+        fn result_end(t: &mut Tally, at: u64, addr: &str, error: Option<&str>, log: Option<&str>) {
+            t.apply(&ev(
+                at,
+                BuildEventKind::ResultEnd {
+                    failure: None,
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
+                    left_behind: None,
+                    cancelled: false,
+                    timed_out: None,
+                    addr: hcore::events::test_support::addr(addr),
+                    error: error.map(Into::into),
+                    upstream_of: None,
+                    exit_status: error.map(|_| "exit status: 1".into()),
+                    exit_code: None,
+                    log_tail: log.map(|text| hcore::events::LogTailData {
+                        text: text.into(),
+                        start_line: 1,
+                        streamed: false,
+                    }),
+                },
+            ));
+        }
+        fn exec_start(t: &mut Tally, at: u64, addr: &str, driver: &str) {
+            t.apply(&ev(
+                at,
+                BuildEventKind::ExecuteStart {
+                    output_groups: Vec::new(),
+                    log_not_streamed: false,
+                    addr: addr.into(),
+                    driver: driver.into(),
+                    cache: true,
+                    declared: None,
+                    reserved: None,
+                    queued_ms: None,
+                    admitted: None,
+                },
+            ));
+        }
+        /// A matched target that missed the cache and built in `ms`.
+        fn built(t: &mut Tally, i: usize, at: u64, ms: u64, driver: &str) {
+            let addr = format!("//pkg{}:t{i}", i % 50);
+            t.apply(&ev(at, outcome(addr.as_str(), CacheOutcomeKind::Miss)));
+            exec_start(t, at, &addr, driver);
+            t.apply(&ev(
+                at.saturating_add(ms),
+                BuildEventKind::ExecuteEnd {
+                    addr: addr.clone(),
+                    error: None,
+                },
+            ));
+            result_end(t, at.saturating_add(ms), &addr, None, None);
+        }
+        /// A matched target served from cache.
+        fn cached(t: &mut Tally, i: usize, kind: CacheOutcomeKind) {
+            let addr = format!("//pkg{}:t{i}", i % 50);
+            t.apply(&ev(1_000, outcome(addr.as_str(), kind)));
+            result_end(t, 1_000, &addr, None, None);
+        }
+        fn uploads(t: &mut Tally, queued: usize, done: usize) {
+            for i in 0..queued {
+                t.apply(&ev(
+                    5_000,
+                    BuildEventKind::RemoteCacheWriteStart {
+                        addr: format!("//up:t{i}"),
+                    },
+                ));
+            }
+            for i in 0..done {
+                t.apply(&ev(
+                    6_000,
+                    BuildEventKind::RemoteCacheWriteEnd {
+                        addr: format!("//up:t{i}"),
+                        error: None,
+                    },
+                ));
+            }
+        }
+        fn cpu_wait(t: &mut Tally, at: u64, addr: &str) {
+            t.apply(&ev(
+                at,
+                BuildEventKind::AdmissionWaitStart {
+                    addr: addr.into(),
+                    pool: "cpu".into(),
+                    need: 1_000_000,
+                    free: 0,
+                    ahead: 6,
+                    removals_pending: None,
+                    yielding_to: None,
+                },
+            ));
+        }
+        fn scratch_wait(t: &mut Tally, scratch: &str, addr: &str, ms: u64) {
+            t.apply(&ev(
+                0,
+                BuildEventKind::ScratchLockWaitStart {
+                    addr: addr.into(),
+                    scratch: scratch.into(),
+                    access: "exclusive".into(),
+                    holder_pid: None,
+                },
+            ));
+            t.apply(&ev(
+                ms,
+                BuildEventKind::ScratchLockWaitEnd {
+                    addr: addr.into(),
+                    scratch: scratch.into(),
+                },
+            ));
+        }
+        fn scratch_prepared(t: &mut Tally, scratch: &str, outcome: &str, path_mismatch: bool) {
+            t.apply(&ev(
+                0,
+                BuildEventKind::ScratchPrepareEnd {
+                    addr: "//web:bundle".into(),
+                    scratch: scratch.into(),
+                    outcome: outcome.into(),
+                    bytes: 10,
+                    path_mismatch,
+                    error: None,
+                },
+            ));
+        }
+        fn config(t: &mut Tally, fail_fast: bool, scratch_disabled: bool) {
+            t.apply(&ev(
+                0,
+                BuildEventKind::RequestConfig {
+                    max_workers: 16,
+                    fail_fast,
+                    scratch_disabled,
+                    resources: Default::default(),
+                    units: Default::default(),
+                },
+            ));
+        }
+        const GO_FAIL: &str = "--- FAIL: TestCreateUser (0.03s)\n    user_test.go:88: want status 201, got 500\n    user_test.go:91: body: {\"error\":\"nil pointer\"}\nFAIL\nFAIL\tgithub.com/acme/api/users\t0.412s";
+        const LINT_FAIL: &str = "src/app.tsx\n  12:3  error  'foo' is defined but never used  @typescript-eslint/no-unused-vars\n\n✖ 1 problem (1 error, 0 warnings)";
+
+        let mut out: Vec<(&str, String)> = Vec::new();
+
+        // A build in progress, nothing wrong.
+        let mut t = build(1_291, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..1_038 {
+            if i % 3 == 0 {
+                built(&mut t, i, 2_000, 900, "exec");
+            } else {
+                cached(&mut t, i, CacheOutcomeKind::RemoteHit);
+            }
+        }
+        out.push((
+            "Live comment · running, nothing else going on",
+            render_live(&t, &ctx(HEADING, 600_000), COMMENT_LIMIT),
+        ));
+
+        uploads(&mut t, 6_998, 1_203);
+        for (i, a) in [
+            "//go/thirdparty/k8s.io/apimachinery@v0.36.1/pkg/runtime:_golist",
+            "//go/thirdparty/github.com/spf13/pflag@v1.0.10:_golist",
+            "//go/thirdparty/github.com/google/uuid@v1.6.0:_golist",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cpu_wait(&mut t, 560_000 + i as u64 * 4_000, a);
+        }
+        exec_start(&mut t, 470_000, "//web:node_modules", "exec");
+        exec_start(&mut t, 540_000, "//services/api:image", "oci.image");
+        out.push((
+            "Live comment · running, uploads backing up, targets waiting for cpu, slow targets",
+            render_live(&t, &ctx(HEADING, 600_000), COMMENT_LIMIT),
+        ));
+
+        scratch_wait(&mut t, "//web:npm_cache", "//web:node_modules", 894_000);
+        scratch_wait(&mut t, "//go:gocache", "//go/cmd/api:bin", 41_000);
+        scratch_wait(&mut t, "//go:gocache", "//go/cmd/worker:bin", 12_000);
+        out.push((
+            "Live comment · same, plus scratch contention",
+            render_live(&t, &ctx(HEADING, 900_000), COMMENT_LIMIT),
+        ));
+
+        // Scratch caches in trouble.
+        let mut t = build(400, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..120 {
+            cached(&mut t, i, CacheOutcomeKind::LocalHit);
+        }
+        scratch_prepared(&mut t, "//go:gocache", "pulled", true);
+        scratch_prepared(&mut t, "//web:npm_cache", "dropped_over_max", false);
+        scratch_wait(&mut t, "//web:npm_cache", "//web:node_modules", 61_000);
+        out.push((
+            "Live comment · a scratch cache restored at the wrong path, another dropped over its max_size",
+            render_live(&t, &ctx(HEADING, 200_000), COMMENT_LIMIT),
+        ));
+
+        let mut t = build(400, 0, 0);
+        config(&mut t, false, true);
+        for i in 0..120 {
+            built(&mut t, i, 2_000, 900, "exec");
+        }
+        out.push((
+            "Live comment · run with --no-scratch",
+            render_live(&t, &ctx(HEADING, 200_000), COMMENT_LIMIT),
+        ));
+
+        // Another heph process holds a result lock.
+        let mut t = build(400, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..200 {
+            cached(&mut t, i, CacheOutcomeKind::LocalHit);
+        }
+        t.apply(&ev(
+            40_000,
+            BuildEventKind::ResultLockWaitStart {
+                addr: "//go/cmd/api:bin".into(),
+                holder_pid: Some(4412),
+                in_use_by_readers: false,
+            },
+        ));
+        out.push((
+            "Live comment · stuck on a lock another heph process holds",
+            render_live(&t, &ctx(HEADING, 600_000), COMMENT_LIMIT),
+        ));
+
+        // Failures while the build keeps going.
+        let mut t = build(1_291, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..700 {
+            cached(&mut t, i, CacheOutcomeKind::RemoteHit);
+        }
+        result_end(
+            &mut t,
+            90_000,
+            "//services/api:test",
+            Some("target failed"),
+            Some(GO_FAIL),
+        );
+        exec_start(&mut t, 100_000, "//web:bundle", "exec");
+        uploads(&mut t, 300, 120);
+        out.push((
+            "Live comment · one failure, the build continues",
+            render_live(&t, &ctx(HEADING, 182_000), COMMENT_LIMIT),
+        ));
+
+        let mut t = build(20_000, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..8_000 {
+            cached(&mut t, i, CacheOutcomeKind::RemoteHit);
+        }
+        result_end(
+            &mut t,
+            30_000,
+            "//base:proto",
+            Some("target failed"),
+            Some("proto/api.proto:41:3: \"UserId\" is not defined."),
+        );
+        result_end(
+            &mut t,
+            40_000,
+            "//web:lint",
+            Some("target failed"),
+            Some(LINT_FAIL),
+        );
+        for i in 0..4_117 {
+            let pkg = ["//services/api", "//web", "//go/pkg"][i % 3];
+            t.apply(&ev(
+                50_000,
+                BuildEventKind::ResultEnd {
+                    failure: None,
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
+                    left_behind: None,
+                    cancelled: false,
+                    timed_out: None,
+                    addr: hcore::events::test_support::addr(&format!("{pkg}:t{i}")),
+                    error: Some("dependency failed".into()),
+                    upstream_of: Some("//base:proto".into()),
+                    exit_status: None,
+                    exit_code: None,
+                    log_tail: None,
+                },
+            ));
+        }
+        out.push((
+            "Live comment · two failures, thousands of targets blocked behind them",
+            render_live(&t, &ctx(HEADING, 422_000), COMMENT_LIMIT),
+        ));
+
+        let mut t = build(1_291, 0, 0);
+        config(&mut t, true, false);
+        for i in 0..300 {
+            cached(&mut t, i, CacheOutcomeKind::LocalHit);
+        }
+        result_end(
+            &mut t,
+            20_000,
+            "//services/api:test",
+            Some("target failed"),
+            Some(GO_FAIL),
+        );
+        out.push((
+            "Live comment · stopped at the first failure (--fail-fast)",
+            render_live(&t, &ctx(HEADING, 25_000), COMMENT_LIMIT),
+        ));
+
+        // The comment's last write, once the build is over.
+        let mut t = build(1_291, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..1_291 {
+            if i % 4 == 0 {
+                built(&mut t, i, 2_000, 1_200, "exec");
+            } else {
+                cached(&mut t, i, CacheOutcomeKind::RemoteHit);
+            }
+        }
+        scratch_wait(&mut t, "//go:gocache", "//go/cmd/api:bin", 41_000);
+        t.set_closed();
+        out.push((
+            "Live comment, last write · passed",
+            render_live(&t, &ctx(HEADING, 1_412_000), COMMENT_LIMIT),
+        ));
+
+        let mut t = build(1_291, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..1_200 {
+            cached(&mut t, i, CacheOutcomeKind::RemoteHit);
+        }
+        result_end(
+            &mut t,
+            90_000,
+            "//services/api:test",
+            Some("target failed"),
+            Some(GO_FAIL),
+        );
+        t.set_closed();
+        out.push((
+            "Live comment, last write · failed",
+            render_live(&t, &ctx(HEADING, 1_412_000), COMMENT_LIMIT),
+        ));
+
+        // The job summary, written once at the end.
+        let mut t = build(1_291, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..1_291 {
+            cached(
+                &mut t,
+                i,
+                if i % 5 == 0 {
+                    CacheOutcomeKind::LocalHit
+                } else {
+                    CacheOutcomeKind::RemoteHit
+                },
+            );
+        }
+        t.set_closed();
+        out.push((
+            "Job summary · everything cached",
+            render_final(&t, &ctx(HEADING, 41_000), SUMMARY_BUDGET),
+        ));
+
+        let mut t = build(1_291, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..1_291 {
+            if i % 4 == 0 {
+                let ms = 1_000 + (i as u64 * 7_919) % 240_000;
+                let driver = if i % 8 == 0 { "go.test" } else { "exec" };
+                built(&mut t, i, 2_000, ms, driver);
+            } else {
+                cached(&mut t, i, CacheOutcomeKind::RemoteHit);
+            }
+        }
+        scratch_wait(&mut t, "//go:gocache", "//go/cmd/api:bin", 41_000);
+        t.set_closed();
+        out.push((
+            "Job summary · passed, some targets built",
+            render_final(&t, &ctx(HEADING, 724_000), SUMMARY_BUDGET),
+        ));
+
+        let mut t = build(400, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..400 {
+            built(&mut t, i, 2_000, 1_500, "exec");
+        }
+        t.set_closed();
+        out.push((
+            "Job summary · no cache hits at all",
+            render_final(&t, &ctx(HEADING, 2_841_000), SUMMARY_BUDGET),
+        ));
+
+        let mut t = build(1_291, 0, 0);
+        config(&mut t, false, false);
+        for i in 0..1_100 {
+            cached(&mut t, i, CacheOutcomeKind::RemoteHit);
+        }
+        result_end(
+            &mut t,
+            30_000,
+            "//base:proto",
+            Some("target failed"),
+            Some("proto/api.proto:41:3: \"UserId\" is not defined."),
+        );
+        result_end(
+            &mut t,
+            90_000,
+            "//services/api:test",
+            Some("target failed"),
+            Some(GO_FAIL),
+        );
+        t.set_closed();
+        out.push((
+            "Job summary · failed",
+            render_final(&t, &ctx(HEADING, 468_000), SUMMARY_BUDGET),
+        ));
+
+        for (title, md) in out {
+            println!("=====SCENARIO: {title}\n{md}");
+        }
     }
 }

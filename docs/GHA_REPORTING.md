@@ -103,10 +103,11 @@ silent drop.
 ### 4.1 Healthy, 20k targets
 
 ```markdown
-## ⏳ heph run //... · 6m12s
+## ⏳ heph run `//...` · 6m12s
 
 **8,412 / 20,140** done · 7,901 cached · **0 failed**
-`████████░░░░░░░░░░░░` 42% · 64/64 workers busy · updated 14:02:11Z
+`████████░░░░░░░░░░░░` 42% · updated 14:02:11Z
+<sub>↑ cache uploads `█░░░░░░░░░` 1,203 / 6,998</sub>
 
 <details><summary>Running longest (6 of 218 over 30s)</summary>
 
@@ -125,8 +126,12 @@ silent drop.
 Notes at scale:
 
 - `6 of 218 over 30s` — the count is the honest signal; the rows are the sample. Never list 218.
-- `64/64 workers busy` distinguishes *slow* from *wedged*, and is free (`MaxWorkers` + the
-  in-flight count).
+- No busy-worker count. It was here to tell *slow* from *wedged*, and in practice it did not:
+  the wait rows and `updated …Z` say that, and a full pool reads the same either way.
+- The upload bar shows only while remote cache uploads are pending. Its total is the uploads
+  queued so far, so it can step back as more targets finish. Uploads are counted from their own
+  Start/End events, never from a target's live record: an upload outlives its target's
+  `ResultEnd`. At most 16 upload at once; the rest of the backlog is queued.
 - `updated …Z` is load-bearing: without it a ⏳ comment is indistinguishable from a comment whose
   runner was OOM-killed 20 minutes ago.
 - The threshold is `slowAfterSecs`, default **30** (today's hardcoded 10s lists half a cold build).
@@ -134,10 +139,10 @@ Notes at scale:
 ### 4.2 Stuck
 
 ```markdown
-## ⏳ heph run //... · 14m40s — **no progress for 8m**
+## ⏳ heph run `//...` · 14m40s — **no progress for 8m**
 
 **8,412 / 20,140** done · 7,901 cached · 0 failed
-`████████░░░░░░░░░░░░` 42% · **0/64 workers busy** · updated 14:09:37Z
+`████████░░░░░░░░░░░░` 42% · updated 14:09:37Z
 
 > [!WARNING]
 > 3 targets waiting on the result lock — another heph process holds it.
@@ -154,7 +159,7 @@ the difference between waiting and hitting cancel.
 ### 4.3 First failure — flushed out-of-band, comment reposted so it notifies
 
 ````markdown
-## ❌ heph run //... · **1 failed** · still running (2m14s)
+## ❌ heph run `//...` · **1 failed** · still running (2m14s)
 
 > [!CAUTION]
 > **`//services/api:test` failed** — exit 1, after 34s.
@@ -169,7 +174,7 @@ FAIL
 Reproduce: `heph run //services/api:test`
 
 ---
-8,412 / 20,140 done · 7,901 cached · 64/64 workers busy · updated 14:02:14Z
+8,412 / 20,140 done · 7,901 cached · updated 14:02:14Z
 _Build continues — `--fail-fast` is off, remaining targets still running._
 ````
 
@@ -180,7 +185,7 @@ _Build continues — `--fail-fast` is off, remaining targets still running._
 One broken leaf can block ~20k targets. Rendering per-target rows is not an option.
 
 ````markdown
-## ❌ heph run //... · **2 failed** (+4,117 blocked) · still running (7m02s)
+## ❌ heph run `//...` · **2 failed** (+4,117 blocked) · still running (7m02s)
 
 > [!CAUTION]
 > **2 root failures.** 4,117 targets blocked downstream.
@@ -199,7 +204,7 @@ Reproduce: `heph run //base:proto`
 **8 targets blocked** — `//web` (8)
 
 ---
-11,204 / 20,140 done · 7,901 cached · 61/64 workers busy · updated 14:07:02Z
+11,204 / 20,140 done · 7,901 cached · updated 14:07:02Z
 ````
 
 Rules:
@@ -256,7 +261,7 @@ Report the mode, don't set it.
 ### 5.1 Success, all cached
 
 ```markdown
-## ✅ heph run //... — 41s · 20,140/20,140 targets, nothing executed
+## ✅ heph run `//...` — 41s · 20,140/20,140 targets, nothing executed
 
 20,140 hits (19,988 local, 152 remote) · 100.0% hit rate · 1.2 GiB pulled
 ```
@@ -264,7 +269,7 @@ Report the mode, don't set it.
 ### 5.2 Success, real work, 20k targets
 
 ````markdown
-## ✅ heph run //... — 12m04s
+## ✅ heph run `//...` — 12m04s
 
 | | |
 | --- | --- |
@@ -326,7 +331,7 @@ exists at the package level.
 ### 5.3 Failure
 
 ````markdown
-## ❌ heph run //... — 2 of 20,140 targets failed in 7m48s
+## ❌ heph run `//...` — 2 of 20,140 targets failed in 7m48s
 
 > [!CAUTION]
 > **2 root failures**, 4,117 targets blocked downstream. 15,921 ok.
@@ -385,7 +390,7 @@ Today no heph surface can answer "why did I miss", because `LocalCacheMiss { add
 addr. With §7's `MissReason`:
 
 ```markdown
-## ✅ heph run //... — 47m21s · **0 of 20,140 targets hit cache**
+## ✅ heph run `//...` — 47m21s · **0 of 20,140 targets hit cache**
 
 > [!WARNING]
 > **19,984 misses were `definition changed`** — a BUILD file or tool version in the dependency

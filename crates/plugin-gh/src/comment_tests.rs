@@ -864,7 +864,8 @@ fn hook_commenting_to(c: CommentClient) -> GhaHook {
     GhaHook {
         inner: Arc::new(Inner {
             tally: Mutex::new(Tally::default()),
-            title: "heph run //...".to_string(),
+            title: "heph run `//...`".to_string(),
+            command: "heph run //...".to_string(),
             summary_path: None,
             comment: Some(c),
             stop: AtomicBool::new(false),
