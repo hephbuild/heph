@@ -155,12 +155,8 @@ pub struct StatusArgs {
     pub matcher: Option<String>,
     /// List derived credentials too
     ///
-    /// A derived credential is one a source of which names another
-    /// credential: `credentials = [...]` on the source, or a target source
-    /// naming a credential or a target that uses one. Without `--all`, only
-    /// the others (root credentials) are listed, and a line under the table
-    /// counts the rest; a credential named by its address is always listed.
-    /// The exit status counts every credential, listed or not.
+    /// Without it, only root credentials (no source names another credential)
+    /// are listed; one named by its address always is.
     #[arg(long)]
     pub all: bool,
     #[command(flatten)]
@@ -188,11 +184,8 @@ pub struct LoginArgs {
     pub addr: Option<String>,
     /// With no address, sign in to stale derived credentials too
     ///
-    /// A derived credential is one a source of which names another
-    /// credential, as `heph auth status` lists them. Without `--all`, only
-    /// root credentials are checked: signing in to a root usually repairs
-    /// what is derived from it. With it, root credentials are signed in to
-    /// first.
+    /// Without it, only root credentials are checked, as `heph auth status`
+    /// lists them; with it, root credentials are signed in to first.
     #[arg(long, conflicts_with = "addr")]
     pub all: bool,
     /// Sign in again even where the session still works, forgetting what heph cached for the credential
