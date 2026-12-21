@@ -463,7 +463,7 @@ The backend takes two options from the cache's entry, and refuses any other:
 Both outrank the environment (`AWS_ENDPOINT_URL`, `AWS_REGION`), since the
 repository's config is the more specific statement of where its cache lives.
 
-### S3-compatible stores: R2, MinIO
+### S3-compatible stores
 
 <!-- tested (an s3:// cache with an http endpoint and a region, through the dlopened plugin): crates/bin-e2e/tests/cache_backend.rs::a_dlopened_backend_round_trips -->
 ```yaml
@@ -489,20 +489,23 @@ signs with them through a `credential:` (see
 
 ### The `https://` hosts are claimed
 
-With the plugin configured, a cache written over `https://` on S3's or R2's
-own host is refused when the engine starts (a plain HTTP cache would reach
-it unsigned), and the error gives the `s3://` form:
+With the plugin configured, a cache written over `https://` on AWS's S3 host
+is refused when the engine starts (a plain HTTP cache would reach it
+unsigned), and the error gives the `s3://` form:
 
 | Written as | Write it as |
 |---|---|
 | `https://s3.<region>.amazonaws.com/<bucket>/<path>`, `https://s3-<region>.amazonaws.com/<bucket>/<path>`, `https://s3-fips.<region>.amazonaws.com/<bucket>/<path>` (path style) | `s3://<bucket>/<path>` |
 | `https://<bucket>.s3.<region>.amazonaws.com/<path>`, `https://<bucket>.s3-<region>.amazonaws.com/<path>` (virtual-hosted) | `s3://<bucket>/<path>` |
 | an S3 host with no bucket in the path (`https://s3.amazonaws.com/`) | refused, with `s3://<bucket>/<path>` as the shape to use |
-| `https://<account>.r2.cloudflarestorage.com/<bucket>/<path>` | `s3://<bucket>/<path>` with `endpoint: https://<account>.r2.cloudflarestorage.com` |
 
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
 
-Only S3's hosts are claimed. Any other `amazonaws.com` host, such as an API
+Only AWS's S3 hosts are claimed. The backend knows the S3 protocol, not who
+serves it: no other S3-compatible store's host is recognised, so such a
+store is written as `s3://<bucket>/<path>` with its `endpoint` (see
+[S3-compatible stores](#s3-compatible-stores)); over `https://` it
+is a plain HTTP cache. Any other `amazonaws.com` host, such as an API
 Gateway (`*.execute-api.<region>.amazonaws.com`) or a load balancer
 (`*.elb.amazonaws.com`) serving a cache, is another AWS service and stays a
 plain HTTP cache, even a load balancer whose name starts with `s3-`.

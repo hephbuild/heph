@@ -11,9 +11,11 @@
 //! - the cache's options, `endpoint` and `region` ([`OPTIONS`]), from
 //!   `.hephconfig`, which outrank all three, and the `http://` endpoint opt-in
 //!   to plaintext; any other option is refused;
-//! - the `https://` hosts of S3 (path style and virtual-hosted) and of
-//!   Cloudflare R2 ([`https_hosts`]), which the host refuses as a plain HTTP
-//!   cache and rewrites onto `s3://`;
+//! - the `https://` hosts of AWS's S3 (path style and virtual-hosted,
+//!   [`https_hosts`]), which the host refuses as a plain HTTP cache and
+//!   rewrites onto `s3://`. Any other S3-compatible store is reached as
+//!   `s3://` with an `endpoint`: this backend knows the protocol, not who
+//!   serves it;
 //! - the cache's credential: with one, its `aws` material, asked of the host
 //!   ([`BackendContext::material`]) on each request, is the only identity the
 //!   store signs with; without one, requests go out unsigned. No key, token,
@@ -85,53 +87,43 @@ pub const S3_ENV_PREFIX: &str = "HEPH_S3_";
 /// The component's local name: it is the aws plugin's `aws.s3`.
 pub const S3_BACKEND: &str = "s3";
 
-/// The cache option naming a service to talk to instead of AWS (an
-/// S3-compatible store: R2, MinIO).
+/// The cache option naming a service to talk to instead of AWS (any
+/// S3-compatible store).
 pub const ENDPOINT: &str = "endpoint";
 /// The cache option naming the region requests are signed for.
 pub const REGION: &str = "region";
 /// Every cache option this backend takes.
 pub const OPTIONS: &[&str] = &[ENDPOINT, REGION];
 
-/// The `https://` hosts S3's store answers on, each written on `s3://`:
-/// - AWS, path style (`s3[.-]<region>.amazonaws.com/<bucket>/…`, and
-///   `s3-fips.…`) and virtual-hosted
-///   (`<bucket>.s3[.-]<region>.amazonaws.com/…`). Only these are claimed:
-///   any other `amazonaws.com` host (an API gateway, a load balancer, even
-///   one named `s3-…`) is another service, and stays a plain HTTP cache;
-/// - Cloudflare R2 (`<account>.r2.cloudflarestorage.com/<bucket>/…`), which
-///   needs the account host as the cache's `endpoint`.
+/// The `https://` hosts AWS's S3 answers on, each written on `s3://`: path
+/// style (`s3[.-]<region>.amazonaws.com/<bucket>/…`, and `s3-fips.…`) and
+/// virtual-hosted (`<bucket>.s3[.-]<region>.amazonaws.com/…`). Only these are
+/// claimed: any other `amazonaws.com` host (an API gateway, a load balancer,
+/// even one named `s3-…`) is another service, and stays a plain HTTP cache.
+/// No other S3-compatible store's host is claimed: such a store is written as
+/// `s3://<bucket>/…` with an `endpoint`.
 pub fn https_hosts() -> Vec<HttpsHost> {
-    let rewrite = |host: &str, uri: &str, endpoint: bool| HostRewrite {
+    let rewrite = |host: &str, uri: &str| HostRewrite {
         host: host.to_owned(),
         uri: uri.to_owned(),
-        options: endpoint
-            .then(|| (ENDPOINT.to_owned(), "https://{host}".to_owned()))
-            .into_iter()
-            .collect(),
+        options: Default::default(),
     };
-    vec![
-        HttpsHost {
-            suffix: "amazonaws.com".to_owned(),
-            // Virtual-hosted first: a bucket named `s3` would match the path
-            // style's `s3.**` too, and lose its name to the path.
-            rewrites: vec![
-                rewrite("{bucket}.s3.**", "s3://{bucket}/{path}", false),
-                rewrite("{bucket}.s3-**", "s3://{bucket}/{path}", false),
-                rewrite("s3.**", "s3://{first}/{rest}", false),
-                rewrite("s3-fips.**", "s3://{first}/{rest}", false),
-                // The legacy dash-region host is one label
-                // (`s3-us-west-2.amazonaws.com`): `*` stops at it, so a
-                // load balancer named `s3-…` (`s3-x-1.<region>.elb.…`) is
-                // not taken for it.
-                rewrite("s3-*.amazonaws.com", "s3://{first}/{rest}", false),
-            ],
-        },
-        HttpsHost {
-            suffix: "r2.cloudflarestorage.com".to_owned(),
-            rewrites: vec![rewrite("**", "s3://{first}/{rest}", true)],
-        },
-    ]
+    vec![HttpsHost {
+        suffix: "amazonaws.com".to_owned(),
+        // Virtual-hosted first: a bucket named `s3` would match the path
+        // style's `s3.**` too, and lose its name to the path.
+        rewrites: vec![
+            rewrite("{bucket}.s3.**", "s3://{bucket}/{path}"),
+            rewrite("{bucket}.s3-**", "s3://{bucket}/{path}"),
+            rewrite("s3.**", "s3://{first}/{rest}"),
+            rewrite("s3-fips.**", "s3://{first}/{rest}"),
+            // The legacy dash-region host is one label
+            // (`s3-us-west-2.amazonaws.com`): `*` stops at it, so a load
+            // balancer named `s3-…` (`s3-x-1.<region>.elb.…`) is not taken
+            // for it.
+            rewrite("s3-*.amazonaws.com", "s3://{first}/{rest}"),
+        ],
+    }]
 }
 
 /// S3 error codes meaning the request's credentials are no good, which S3

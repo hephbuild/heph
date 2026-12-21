@@ -64,92 +64,72 @@ fn the_backend_declares_s3_and_aws_material() {
     assert_eq!(decl.kind_label, "s3");
 }
 
-/// The https hosts of S3 and R2 are claimed and written on `s3://`, R2's with
-/// its account host as the `endpoint` (what the host's refusal names).
+/// AWS's S3 https hosts are claimed and written on `s3://`, with no option:
+/// the bucket and path are all the rewrite needs.
 #[test]
 fn its_https_hosts_rewrite_onto_s3() {
     let decl = S3Backend.declaration();
-    // (host, path, rewrite, endpoint)
-    let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+    // (host, path, rewrite)
+    let cases: &[(&str, &str, Option<&str>)] = &[
         (
             "some-bucket.s3.us-east-1.amazonaws.com",
             "/prefix",
             Some("s3://some-bucket/prefix"),
-            None,
         ),
         (
             "my.dotted.bucket.s3-eu-west-1.amazonaws.com",
             "/a/b",
             Some("s3://my.dotted.bucket/a/b"),
-            None,
         ),
         (
             "s3.eu-west-1.amazonaws.com",
             "/bucket/prefix/",
             Some("s3://bucket/prefix"),
-            None,
         ),
-        ("bucket.s3.amazonaws.com", "", Some("s3://bucket"), None),
+        ("bucket.s3.amazonaws.com", "", Some("s3://bucket")),
         // A bucket whose name starts with `s3` is still the virtual-hosted
         // bucket, not the path style's first segment.
         (
             "s3cache.s3.us-east-1.amazonaws.com",
             "/prefix/x",
             Some("s3://s3cache/prefix/x"),
-            None,
         ),
         (
             "s3cache.s3-eu-west-1.amazonaws.com",
             "/x",
             Some("s3://s3cache/x"),
-            None,
         ),
         (
             "s3-eu-west-1.amazonaws.com",
             "/bucket/x",
             Some("s3://bucket/x"),
-            None,
         ),
         (
             "s3-external-1.amazonaws.com",
             "/bucket/x",
             Some("s3://bucket/x"),
-            None,
         ),
         (
             "s3-fips.dualstack.us-east-1.amazonaws.com",
             "/bucket/x",
             Some("s3://bucket/x"),
-            None,
         ),
         (
             "s3.dualstack.eu-west-1.amazonaws.com",
             "/bucket/x",
             Some("s3://bucket/x"),
-            None,
         ),
         // A fully qualified host (trailing dot) is the same host.
-        (
-            "s3cache.s3.amazonaws.com.",
-            "/x",
-            Some("s3://s3cache/x"),
-            None,
-        ),
+        ("s3cache.s3.amazonaws.com.", "/x", Some("s3://s3cache/x")),
         // An S3 host with no bucket in the path: nothing to rewrite onto,
         // still claimed.
-        ("s3.amazonaws.com", "/", None, None),
-        (
-            "acct.r2.cloudflarestorage.com",
-            "/bucket/repo",
-            Some("s3://bucket/repo"),
-            Some("https://acct.r2.cloudflarestorage.com"),
-        ),
+        ("s3.amazonaws.com", "/", None),
     ];
-    for (host, path, rewrite, endpoint) in cases {
+    for (host, path, rewrite) in cases {
         let claim = decl.claim_https(host, path).expect(host);
         assert_eq!(claim.scheme, "s3", "{host}");
         assert_eq!(claim.rewrite.as_deref(), *rewrite, "{host}{path}");
-        assert_eq!(claim.options.get(ENDPOINT).map(String::as_str), *endpoint);
+        assert!(claim.options.is_empty(), "{host}");
     }
     assert_eq!(decl.claim_https("notamazonaws.com", "/b"), None);
     assert_eq!(decl.claim_https("example.com", "/b"), None);
@@ -252,14 +232,11 @@ fn s3_scheme_wires_retry_config_not_object_store_default() {
 #[test]
 fn s3_endpoint_and_region_reach_the_built_store() {
     let debug = store_debug(&OpenRequest {
-        options: opts(
-            Some("https://accountid.r2.cloudflarestorage.com"),
-            Some("auto"),
-        ),
+        options: opts(Some("https://objects.example.invalid"), Some("auto")),
         ..request(&[])
     });
     assert!(
-        debug.contains("https://accountid.r2.cloudflarestorage.com/some-bucket"),
+        debug.contains("https://objects.example.invalid/some-bucket"),
         "custom endpoint never reached the S3 client's request URL"
     );
     assert!(
@@ -272,9 +249,10 @@ fn s3_endpoint_and_region_reach_the_built_store() {
     );
 }
 
-/// A plaintext endpoint (a local MinIO, a test double) is otherwise refused by
-/// object_store's `allow_http` guard on the first request — writing `http://`
-/// in the config is the opt-in, so nothing else has to be set.
+/// A plaintext endpoint (a store on the local network, a test double) is
+/// otherwise refused by object_store's `allow_http` guard on the first
+/// request — writing `http://` in the config is the opt-in, so nothing else
+/// has to be set.
 #[test]
 fn s3_http_endpoint_opts_into_plaintext() {
     let debug = store_debug(&OpenRequest {
@@ -297,7 +275,7 @@ fn s3_http_endpoint_opts_into_plaintext() {
 #[test]
 fn s3_https_endpoint_leaves_plaintext_blocked() {
     let debug = store_debug(&OpenRequest {
-        options: opts(Some("https://accountid.r2.cloudflarestorage.com"), None),
+        options: opts(Some("https://objects.example.invalid"), None),
         ..request(&[])
     });
     assert!(
@@ -310,7 +288,7 @@ fn s3_https_endpoint_leaves_plaintext_blocked() {
 
 /// The whole point of the namespace: one `HEPH_S3_*` variable takes the
 /// environment, it does not merge into it. Merging per-key is what leaks a
-/// stale `AWS_SESSION_TOKEN` into a static R2 key pair.
+/// stale `AWS_SESSION_TOKEN` into a static key pair meant for another store.
 #[test]
 fn one_scoped_var_replaces_the_whole_ambient_environment() {
     let split = SchemeEnv::split::<AmazonS3ConfigKey>(
@@ -551,14 +529,18 @@ fn with_cache_prefix(prefix: &str, vars: &[(&str, &str)]) -> OpenRequest {
 fn each_cache_reads_its_own_namespace() {
     let shell = [
         ("AWS_ENDPOINT_URL", "https://ambient.invalid"),
-        ("HEPH_CACHE_R2_ENDPOINT_URL", "https://r2.invalid"),
-        ("HEPH_CACHE_R2_REGION", "auto"),
+        ("HEPH_CACHE_SHARED_ENDPOINT_URL", "https://shared.invalid"),
+        ("HEPH_CACHE_SHARED_REGION", "auto"),
         ("HEPH_CACHE_CORP_ENDPOINT_URL", "https://corp.invalid"),
         ("HEPH_CACHE_CORP_REGION", "eu-corp-1"),
     ];
     for (prefix, want, other) in [
-        ("HEPH_CACHE_R2_", "https://r2.invalid", "corp.invalid"),
-        ("HEPH_CACHE_CORP_", "https://corp.invalid", "r2.invalid"),
+        (
+            "HEPH_CACHE_SHARED_",
+            "https://shared.invalid",
+            "corp.invalid",
+        ),
+        ("HEPH_CACHE_CORP_", "https://corp.invalid", "shared.invalid"),
     ] {
         let debug = store_debug(&with_cache_prefix(prefix, &shell));
         assert!(
@@ -580,13 +562,13 @@ fn each_cache_reads_its_own_namespace() {
 #[test]
 fn the_most_specific_namespace_takes_the_store_alone() {
     let debug = store_debug(&with_cache_prefix(
-        "HEPH_CACHE_R2_",
+        "HEPH_CACHE_SHARED_",
         &[
             ("AWS_ENDPOINT_URL", "https://ambient.invalid"),
             ("AWS_REGION", "eu-ambient-1"),
             ("HEPH_S3_ENDPOINT_URL", "https://kind.invalid"),
             ("HEPH_S3_REGION", "eu-kind-1"),
-            ("HEPH_CACHE_R2_ENDPOINT_URL", "https://cache.invalid"),
+            ("HEPH_CACHE_SHARED_ENDPOINT_URL", "https://cache.invalid"),
         ],
     ));
     assert!(debug.contains("https://cache.invalid/some-bucket"));
@@ -611,7 +593,10 @@ fn a_cache_without_its_own_namespace_falls_back_to_the_kind() {
             ("AWS_ENDPOINT_URL", "https://ambient.invalid"),
             ("HEPH_S3_ENDPOINT_URL", "https://kind.invalid"),
             ("HEPH_S3_REGION", "eu-kind-1"),
-            ("HEPH_CACHE_R2_ENDPOINT_URL", "https://othercache.invalid"),
+            (
+                "HEPH_CACHE_SHARED_ENDPOINT_URL",
+                "https://othercache.invalid",
+            ),
         ],
     ));
     assert!(debug.contains("https://kind.invalid/some-bucket"));
@@ -624,12 +609,15 @@ fn a_cache_without_its_own_namespace_falls_back_to_the_kind() {
 /// per-cache one is caught the same way.
 #[test]
 fn an_unknown_setting_in_a_cache_namespace_is_rejected() {
-    let req = with_cache_prefix("HEPH_CACHE_R2_", &[("HEPH_CACHE_R2_ACCES_KEY_ID", "typo")]);
+    let req = with_cache_prefix(
+        "HEPH_CACHE_SHARED_",
+        &[("HEPH_CACHE_SHARED_ACCES_KEY_ID", "typo")],
+    );
     let err = build(&req, None)
         .err()
         .expect("a typo in the cache namespace must not be ignored");
     assert!(
-        format!("{err:#}").contains("HEPH_CACHE_R2_ACCES_KEY_ID"),
+        format!("{err:#}").contains("HEPH_CACHE_SHARED_ACCES_KEY_ID"),
         "{err:#}"
     );
 }

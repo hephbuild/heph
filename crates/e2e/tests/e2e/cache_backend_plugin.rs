@@ -405,13 +405,12 @@ fn engine_with_cloud_plugins(root: &Path, uri: &str) -> Engine {
 /// as. Core names none of these hosts; the plugins declare them.
 #[tokio::test]
 async fn a_cloud_store_host_behind_https_is_refused_by_its_plugin() {
-    /// (uri, component, scheme, rewrite, options)
+    /// (uri, component, scheme, rewrite)
     type Case = (
         &'static str,
         &'static str,
         &'static str,
         Option<&'static str>,
-        &'static [(&'static str, &'static str)],
     );
     let cases: &[Case] = &[
         (
@@ -419,55 +418,42 @@ async fn a_cloud_store_host_behind_https_is_refused_by_its_plugin() {
             "aws.s3",
             "s3",
             Some("s3://some-bucket/prefix"),
-            &[],
         ),
         (
             "https://my.dotted.bucket.s3-eu-west-1.amazonaws.com/a/b",
             "aws.s3",
             "s3",
             Some("s3://my.dotted.bucket/a/b"),
-            &[],
         ),
         (
             "https://s3.eu-west-1.amazonaws.com/bucket/prefix/",
             "aws.s3",
             "s3",
             Some("s3://bucket/prefix"),
-            &[],
         ),
         // An S3 host with no bucket: nothing to rewrite onto, still refused.
-        ("https://s3.amazonaws.com/", "aws.s3", "s3", None, &[]),
-        (
-            "https://acct.r2.cloudflarestorage.com/bucket/repo",
-            "aws.s3",
-            "s3",
-            Some("s3://bucket/repo"),
-            &[("endpoint", "https://acct.r2.cloudflarestorage.com")],
-        ),
+        ("https://s3.amazonaws.com/", "aws.s3", "s3", None),
         (
             "https://acct.blob.core.windows.net/container/repo",
             "azure",
             "az",
             Some("az://container@acct.blob.core.windows.net/repo"),
-            &[],
         ),
         (
             "https://acct.dfs.core.windows.net/fs",
             "azure",
             "az",
             Some("az://fs@acct.dfs.core.windows.net"),
-            &[],
         ),
         (
             "https://acct.dfs.fabric.microsoft.com/ws/repo",
             "azure",
             "az",
             Some("az://ws@acct.dfs.fabric.microsoft.com/repo"),
-            &[],
         ),
     ];
     let root = tempfile::tempdir().expect("root");
-    for (uri, component, scheme, rewrite, options) in cases {
+    for (uri, component, scheme, rewrite) in cases {
         let e = engine_with_cloud_plugins(root.path(), uri);
         let err = e
             .finish_remote_caches(heph::engine::MissingBackend::Fail)
@@ -480,11 +466,7 @@ async fn a_cloud_store_host_behind_https_is_refused_by_its_plugin() {
         assert_eq!(typed.component, *component, "{uri}");
         assert_eq!(typed.scheme, *scheme, "{uri}");
         assert_eq!(typed.rewrite.as_deref(), *rewrite, "{uri}");
-        let want: BTreeMap<String, String> = options
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        assert_eq!(typed.options, want, "{uri}");
+        assert!(typed.options.is_empty(), "{uri}");
         let msg = format!("{err:#}");
         assert!(msg.contains("configure remote cache `shared`"), "{msg}");
         if let Some(rewrite) = rewrite {

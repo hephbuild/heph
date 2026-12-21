@@ -1586,7 +1586,7 @@ signs it:
 
 | `uri` scheme | Plugin | Page |
 |---|---|---|
-| `s3://`, `s3a://` (S3, R2, MinIO, any S3-compatible store) | `aws` | [Remote cache](plugins/aws.md#remote-cache) |
+| `s3://`, `s3a://` (S3, or any S3-compatible store through `endpoint`) | `aws` | [Remote cache](plugins/aws.md#remote-cache) |
 | `gs://` | `gcp` | [Remote cache](plugins/gcp.md#remote-cache) |
 | `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | `azure` | [Remote cache](plugins/azure.md#remote-cache) |
 

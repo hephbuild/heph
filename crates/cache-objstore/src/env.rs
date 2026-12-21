@@ -50,7 +50,7 @@ impl std::error::Error for SigningSetting {}
 ///
 /// That is deliberate, because a credential set is atomic. Merging per key
 /// would let an `AWS_SESSION_TOKEN` left over from an SSO login ride along with
-/// a `HEPH_S3_ACCESS_KEY_ID` / `HEPH_S3_SECRET_ACCESS_KEY` pair meant for R2,
+/// a `HEPH_S3_ACCESS_KEY_ID` / `HEPH_S3_SECRET_ACCESS_KEY` pair meant for another store,
 /// signing every request with a token that key never issued — a 403 with no
 /// trace of its cause in either the config or the variables the user set. So
 /// naming one setting in a namespace means naming all of them there, which is
