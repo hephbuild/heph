@@ -1046,8 +1046,12 @@ impl std::error::Error for AcquireFailed {}
 /// dependency, so the consumer that never ran is not headed by the
 /// producer's exit (`✗ //app:use · exit status 1`).
 ///
-/// Says nothing (an empty frame is no row): the `AcquireFailed` frame above
-/// it already names the producer, and the run's own `run //p:t` frame under it.
+/// Says nothing (an empty frame is no row). With the producer the culprit,
+/// its record's message also leaves out every frame above this one (the
+/// `AcquireFailed` frame, `credential K via target(<producer>)`): that is the
+/// way its consumer reached it, which the record's path already says
+/// (`reached by: //app:use → K → <producer>`), as a failing dependency's
+/// box says nothing of the frames above its run.
 #[derive(Debug, Clone)]
 pub struct ProducerRunFailed {
     pub producer: Addr,

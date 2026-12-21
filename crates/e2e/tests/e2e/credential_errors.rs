@@ -1064,16 +1064,22 @@ target(name = "tool", driver = "bash", entrypoint = True, credentials = ["//auth
 }
 
 /// A credential's producer that failed shows its log tail in its box,
-/// scrubbed of the material the producer held, and the box names the
-/// credential the producer ran for.
+/// scrubbed of the material the producer held, and ends it as every box
+/// with a log does, with a `log:` row: in the box printed as it failed and
+/// in the report alike. Its log never reached the disk, so the row says
+/// none was kept and why, rather than offering a `heph log` that finds
+/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_producer_shows_its_log_in_its_box() -> anyhow::Result<()> {
     let ws = failing_producer_workspace();
     let run = not_built(&ws).await;
     for (what, text) in [("the CI boxes", &run.boxes), ("the report", &run.report)] {
-        assert!(text.contains("via target(//auth:mint)"), "{what}:\n{text}");
         assert!(text.contains(PRODUCER_SAYS), "{what}:\n{text}");
         assert!(text.contains("held [redacted]"), "{what}:\n{text}");
+        assert!(
+            text.ends_with("    ╰────\n  log: none kept (credential material)\n"),
+            "{what}: the log row ends the box, right under the tail:\n{text}"
+        );
     }
     assert_no_secret_for(&ws, &run, &["//app:use", "//auth:mint"])
 }
@@ -1082,6 +1088,11 @@ async fn a_failing_producer_shows_its_log_in_its_box() -> anyhow::Result<()> {
 /// a failing dependency is: its box is headed by the producer and its own
 /// exit, and the consumer, which never ran, is skipped naming it. Never
 /// `✗ //app:use · exit status 1`, which says the consumer's command exited 1.
+///
+/// The box reads as a failing dependency's: the header, then `reached by:`
+/// and `took down:`. No `credential //auth:c via target(//auth:mint)` line
+/// between them: that is how the consumer reached the producer, which
+/// `reached by:` already says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_producer_is_the_culprit_not_its_consumer() -> anyhow::Result<()> {
     let ws = failing_producer_workspace();
@@ -1092,9 +1103,14 @@ async fn a_failing_producer_is_the_culprit_not_its_consumer() -> anyhow::Result<
             "{what}: the consumer never ran, so it heads no box:\n{text}"
         );
         assert!(
-            text.contains("✗ //auth:mint · exit status 1"),
-            "{what}: the producer heads the box with its own exit:\n{text}"
+            text.contains(
+                "✗ //auth:mint · exit status 1\n\
+                 \x20 reached by: //app:use → //auth:c → //auth:mint\n\
+                 \x20 took down: //app:use\n"
+            ),
+            "{what}: the producer heads the box with its own exit, as a dependency does:\n{text}"
         );
+        assert!(!text.contains("via target("), "{what}:\n{text}");
         assert!(text.contains(PRODUCER_SAYS), "{what}:\n{text}");
     }
     assert_eq!(run.box_count(), 1, "{}", run.boxes);
@@ -1106,6 +1122,9 @@ async fn a_failing_producer_is_the_culprit_not_its_consumer() -> anyhow::Result<
     let producer = run.entry("//auth:mint");
     assert_eq!(producer["outcome"], "failed", "{producer}");
     assert_eq!(producer["exit_code"], 1, "{producer}");
+    // Its error is its exit, as a failing dependency's is.
+    assert_eq!(producer["error"], "exit status 1", "{producer}");
+    assert_eq!(producer["error_is_end"], true, "{producer}");
     assert_no_secret_for(&ws, &run, &["//app:use", "//auth:mint"])
 }
 

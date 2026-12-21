@@ -173,8 +173,9 @@ is the
 command that prints the log without naming where it lives, printed whenever
 heph can open a log for the target — on disk or not, a remote hit's log it
 would fetch included — and `log: none kept` when it cannot, followed by why
-when heph knows (`log: none kept (its outputs are credential material, so no
-log reaches the disk)`). A log whose slot is gone reads `log cleared (a later
+when heph knows (`log: none kept (credential material)`: a target whose
+outputs are material keeps no log on disk, in the box printed as it failed
+and in the report alike). A log whose slot is gone reads `log cleared (a later
 run, gc or clean removed it); re-run to regenerate`. An interactive run
 prints the failure report instead: one block per root failure, naming no path
 into heph's home, each ending with the same answer as `full log: heph log

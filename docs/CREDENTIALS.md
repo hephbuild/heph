@@ -751,6 +751,9 @@ Two constraints the form carries:
   `✗ //auth:_producer · exit status 1`, and each consumer, which never ran, is
   skipped naming it (`--json` `outcome: "skipped"`, `root` the producer). Never
   `✗ //app:use · exit status 1`, which would say the consumer's command exited.
+  The box reads as a dependency's: no `credential K via target(…)` line (its
+  `reached by:` names the credential), and `log: none kept (credential
+  material)` where a dependency's names `heph log`.
   A producer that fails before its process ends (its own credential lapsing,
   its approval refused) leaves its consumer the culprit.
 

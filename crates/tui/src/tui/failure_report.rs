@@ -182,12 +182,13 @@ const LOG_CLEARED: &str = "log cleared (a later run, gc or clean removed it); re
 
 /// Why no log was kept, when the record says (PV-2): a run whose outputs are
 /// credential material keeps its log in memory only, and its tail is all the
-/// box has.
+/// box has. Said as the `sandbox:` row says the same fact:
+/// `(credential material)`.
 fn none_kept_why(rec: &FailureRecord) -> Option<&'static str> {
     rec.log
         .as_ref()
         .filter(|l| l.path.is_none() && l.memory_tail.is_some())
-        .map(|_| "its outputs are credential material, so no log reaches the disk")
+        .map(|_| "credential material")
 }
 
 /// How the run ended, for the header: its timeout, its exit, or a
