@@ -2173,7 +2173,25 @@ sends its requests unsigned. heph reads no ambient identity for it: no
 Application Default Credentials or metadata server, no `~/.aws` profile, web
 identity or instance role, no `az login` or managed identity, and no
 `GOOGLE_*`, `AWS_*` or `AZURE_*` variable that would sign. A public bucket
-still reads. A private one refuses the first request, and the cache is off
+still reads, so a cache that only reads (`write: false`) needs no credential.
+
+**A cloud cache that writes needs a credential.** A cache on a plugin's
+scheme with `write: true` (the default) and no `credential:` would send its
+uploads unsigned, and the store would refuse the first one. It is refused
+when the caches are built instead, before any target runs, like a cache whose
+plugin is missing (below):
+
+```
+remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig, or set `write: false` on the cache to only read from it
+```
+<!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_writing_plugin_cache_is_refused_at_startup, crates/e2e/tests/e2e/cache_backend_plugin.rs::an_unsigned_writing_cache_is_refused_before_any_target_runs -->
+
+Only a plugin backend that takes a credential is refused this way. A cache on
+core's own `https://` backend with no `credential:` may write: a self-hosted
+HTTP cache can take anonymous uploads.
+<!-- tested: crates/engine/src/engine/remote_cache.rs::what_an_unsigned_write_refusal_leaves_alone -->
+
+A private bucket refuses an unsigned cache's first read, and the cache is off
 for the rest of the run with a warning that ends:
 
 ```
@@ -2213,6 +2231,7 @@ plugins:
 caches:
   shared:
     uri: s3://bucket/prefix
+    credential: //auth:cache
 ```
 
 **Options are the plugin's.** A cache's `endpoint` and `region` keys are
@@ -2260,12 +2279,18 @@ an engine refuses to start (`heph validate` included). `heph validate --json`
 reports the refusal typed: one problem with `check` `config`, about
 `.hephconfig`, whose `add_cache_plugin` hint is the remedy (`docs/JSON_OUTPUT.md`).
 Every other command's `--json` prints nothing for it. This leniency covers a
-missing plugin only: a cache URI that does not parse, or a cloud host over
-`https://` (above), stops every one of them. The warning:
+missing plugin and a cloud cache that writes with no `credential:` (above)
+only: a cache URI that does not parse, or a cloud host over `https://`
+(above), stops every one of them. The warnings:
 
 ```
 remote cache `shared` (s3://) skipped: no configured plugin provides s3://
+remote cache `shared` skipped: it has `write: true` but no `credential:`
 ```
+
+`heph validate` refuses a cloud cache that writes with no `credential:` as
+any other strict command does: it fails, printing the refusal, and its
+`--json` carries no typed problem for it.
 
 **The plugin opens its store at the cache's first use.** Startup only maps
 each cache to its plugin. The backend reads the cache's URI, `endpoint`,
@@ -2515,8 +2540,10 @@ build, so it always reports `not_bootstrapped`.
 A `gs://`, `s3://` or Azure cache used to sign with whatever identity the
 machine had: a gcloud or `az` login, an `~/.aws` profile, the identity a CI
 login action left in the job, an instance role. It now signs only with its
-`credential:`. Without one its requests go out unsigned, and a private
-bucket turns the cache off with the `has no credential:` warning above.
+`credential:`. Without one, a cache that writes (the default) is refused when
+the command starts, and a read-only one sends its requests unsigned, which a
+private bucket answers by turning the cache off with the `has no
+credential:` warning above.
 
 The smallest change keeps that identity. Declare a credential whose one
 source asks the cloud's CLI for a token, the way the old backend asked the

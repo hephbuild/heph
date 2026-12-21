@@ -889,14 +889,26 @@ fn signal_after_the_tool_exits_cancels_the_uploads() -> anyhow::Result<()> {
         let remote = StallingRemote::start()?;
         let ws = Workspace::new()?;
         // `s3://` is served by the `aws` cdylib's backend, so the workspace
-        // configures it, as a real one must.
+        // configures it, as a real one must; a cache that writes names a
+        // credential, as it must.
         ws.config(&format!(
             "{}{}caches:\n  stall:\n    uri: s3://bucket/p\n    endpoint: http://127.0.0.1:{}\n    \
-             region: us-east-1\n    read: false\n    write: true\n",
+             region: us-east-1\n    read: false\n    write: true\n    credential: //auth:cache\n",
             common::BASE_CONFIG,
             dist.plugin_entry(ws.root(), "aws")?,
             remote.port
         ))?;
+        ws.write(
+            "auth/BUILD",
+            r#"
+target(name = "cache", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "printf '{\"access_key_id\":\"AKIDSTALL\",\"secret_access_key\":\"s\"}'"],
+           fields = {"access_key_id": "access_key_id", "secret_access_key": "secret_access_key"},
+       )],
+       present = {"env": {"K": "${access_key_id}"}})
+"#,
+        )?;
         ws.write(
             "app/BUILD",
             r#"

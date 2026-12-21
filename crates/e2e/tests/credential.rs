@@ -7185,9 +7185,10 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
 // Backend environment namespaces (stage 5, D23)
 // ---------------------------------------------------------------------------
 
-/// An engine over `root` with one read-write cache, `uri` at `endpoint`, and
+/// An engine over `root` with one read-only cache, `uri` at `endpoint`, and
 /// the `aws` plugin's backends when `aws`. Its caches are finished, as a
-/// command does when it starts.
+/// command does when it starts. Read-only: a plugin cache that writes needs a
+/// credential, and this one names none.
 fn engine_with_cache(
     root: &std::path::Path,
     uri: String,
@@ -7199,7 +7200,7 @@ fn engine_with_cache(
             name: "shared".to_owned(),
             uri,
             read: true,
-            write: true,
+            write: false,
             concurrency: 4,
             endpoint,
             region: None,

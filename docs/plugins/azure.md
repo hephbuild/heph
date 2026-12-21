@@ -227,6 +227,7 @@ a prefix in it:
 caches:
   shared:
     uri: az://heph-cache@acmecache.blob.core.windows.net/main
+    credential: //auth:cache    # a cache that writes needs one (below)
 ```
 
 `acmecache.dfs.core.windows.net` (ADLS Gen2) works the same. `az://<container>/<prefix>`
@@ -275,9 +276,17 @@ identity. Such a variable in the environment is ignored.
 <!-- tested: crates/plugin-azure/src/tests.rs::an_uncredentialed_cache_sends_unsigned_requests_ignoring_ambient_credentials -->
 
 A cache with no `credential:` sends its requests unsigned. A container with
-public read access still reads; give that cache `write: false`, since an
-unsigned upload is refused like any other request. A private container
-refuses the first lookup, and the cache is off for the rest of the run:
+public read access still reads; give that cache `write: false`. One that
+writes (the default) with no `credential:` is refused when the command
+starts, before any target runs:
+
+```
+remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig, or set `write: false` on the cache to only read from it
+```
+<!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
+
+A private container refuses a read-only cache's first lookup, and the cache
+is off for the rest of the run:
 
 ```
 remote cache "shared": authentication failed (…); builds continue without it for the rest of this run. The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig
@@ -453,6 +462,11 @@ command sees and how to read the warning when it still fails are in
   and an unknown argument named in the error: `workload` takes `client_id`
   and `tenant_id` only.
   <!-- tested: crates/plugin-azure/src/functions/tests.rs::bad_arguments_are_refused_naming_the_function -->
+- `` remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: … ``:
+  a cache that writes must name a credential. Give it one, as in
+  [Who signs: a credential](#who-signs-a-credential), or `write: false` to
+  only read from a public container.
+  <!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_writing_plugin_cache_is_refused_at_startup -->
 - `` remote cache "shared": authentication failed (…); … The cache has no `credential:`, so its requests are unsigned: … ``:
   the container is private and the cache names no credential, so its
   requests went out unsigned. An `az login`, an account key, a SAS and a

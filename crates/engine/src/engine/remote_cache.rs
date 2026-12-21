@@ -541,19 +541,97 @@ pub(crate) fn auth_warning(
         Unsigned::Https => msg.push_str(UNSIGNED_HTTPS_HINT),
         Unsigned::Plugin { accepts } => {
             msg.push_str(UNSIGNED_PLUGIN_HINT);
-            for (i, kind) in accepts.iter().enumerate() {
-                if i > 0 {
-                    msg.push_str(" or ");
-                }
-                msg.push('`');
-                msg.push_str(kind);
-                msg.push('`');
-            }
-            msg.push_str(" material as `credential:` under the cache in .hephconfig");
+            push_credential_remedy(&mut msg, accepts);
         }
     }
     msg
 }
+
+/// How to sign a plugin cache's requests: name a credential yielding one of
+/// `accepts`, the material kinds its backend takes, in its order.
+fn push_credential_remedy(msg: &mut String, accepts: &[String]) {
+    msg.push_str("name an `auth.credential` target with ");
+    for (i, kind) in accepts.iter().enumerate() {
+        if i > 0 {
+            msg.push_str(" or ");
+        }
+        msg.push('`');
+        msg.push_str(kind);
+        msg.push('`');
+    }
+    msg.push_str(" material as `credential:` under the cache in .hephconfig");
+}
+
+/// A cache with `write: true` and no `credential:`, served by a plugin
+/// backend that takes one ([`Unsigned::Plugin`]): its uploads would go out
+/// unsigned ([`OpenRequest::credentialed`]), the store would refuse the first,
+/// and the cache would be off for the rest of every run. Refused when the
+/// caches are built instead, before any target runs: fatal, or the cache left
+/// out with a warning, as [`MissingBackend`] says.
+///
+/// Core's own `https://` backend is not refused: a self-hosted HTTP cache may
+/// take anonymous writes.
+///
+/// [`OpenRequest::credentialed`]: hplugin::cache_backend::OpenRequest::credentialed
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsignedWriteCache {
+    /// The cache's name in `caches:`.
+    pub cache: String,
+    /// The material kinds its backend takes from a credential, in its order
+    /// of preference.
+    pub accepts: Vec<String>,
+}
+
+impl UnsignedWriteCache {
+    /// The refusal for `def`, served by a plugin backend taking `accepts`.
+    pub(crate) fn of(def: &RemoteCacheDef, accepts: &[String]) -> Option<Self> {
+        if !def.write {
+            return None;
+        }
+        match Unsigned::of(def, Some(accepts)) {
+            Unsigned::Plugin { accepts } => Some(Self {
+                cache: def.name.clone(),
+                accepts,
+            }),
+            Unsigned::No | Unsigned::Https => None,
+        }
+    }
+
+    /// What is wrong, without the remedy.
+    pub fn headline(&self) -> String {
+        format!(
+            "remote cache `{}` has `write: true` but no `credential:`, so its uploads would go \
+             out unsigned",
+            self.cache
+        )
+    }
+
+    /// The two ways out: a credential, or a cache that only reads.
+    fn remedy(&self) -> String {
+        let mut msg = String::from("to sign them, ");
+        push_credential_remedy(&mut msg, &self.accepts);
+        msg.push_str(", or set `write: false` on the cache to only read from it");
+        msg
+    }
+
+    /// The short warning for a cache a lenient command leaves out: the
+    /// remedy is the fatal message's, which the commands that need the cache
+    /// print.
+    pub(crate) fn skipped(&self) -> String {
+        format!(
+            "remote cache `{}` skipped: it has `write: true` but no `credential:`",
+            self.cache
+        )
+    }
+}
+
+impl std::fmt::Display for UnsignedWriteCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.headline(), self.remedy())
+    }
+}
+
+impl std::error::Error for UnsignedWriteCache {}
 
 /// Whether a cache's requests go out unsigned, and so what the end of its
 /// [`auth_warning`] says about signing them. Worked out once, when the cache
@@ -609,7 +687,7 @@ const UNSIGNED_HTTPS_HINT: &str = " The cache has no `credential:`, so its reque
 /// The start of [`auth_warning`]'s end for a plugin cache sent unsigned;
 /// the kinds the backend accepts follow.
 const UNSIGNED_PLUGIN_HINT: &str = " The cache has no `credential:`, so its requests are \
-    unsigned: to sign them, name an `auth.credential` target with ";
+    unsigned: to sign them, ";
 
 /// Longest error text a warning carries, in chars. A response body the
 /// reason parser does not recognize (a proxy's HTML page) can be kilobytes.
@@ -1320,6 +1398,9 @@ impl RemoteCacheSet {
     ///    cache's first operation;
     /// 3. otherwise [`MissingCacheBackend`]: fatal, or the cache left out with
     ///    a warning, as `missing` says.
+    ///
+    /// A plugin cache that writes unsigned ([`UnsignedWriteCache`]) is refused
+    /// the same way.
     pub(crate) fn build(
         defs: &[RemoteCacheDef],
         home: PathBuf,
@@ -1357,6 +1438,15 @@ impl RemoteCacheSet {
             });
             match plugin {
                 Some((_, Some(registered))) => {
+                    if let Some(err) = UnsignedWriteCache::of(def, &registered.decl.accepts) {
+                        match missing {
+                            MissingBackend::Fail => return Err(err.into()),
+                            MissingBackend::Skip => {
+                                warn!(cache = %def.name, "{}", err.skipped());
+                                continue;
+                            }
+                        }
+                    }
                     // One cell, read by the backend through its context and
                     // settled by the engine, against what the backend accepts.
                     let credential =
@@ -6000,6 +6090,11 @@ mod tests {
     /// A registry with one plugin, `alpha`, declaring `schemes` through a
     /// backend that cannot open.
     fn registry_of(schemes: &[&str]) -> CacheBackendRegistry {
+        registry_accepting(schemes, &[])
+    }
+
+    /// [`registry_of`], its backend taking `accepts` from a credential.
+    fn registry_accepting(schemes: &[&str], accepts: &[&str]) -> CacheBackendRegistry {
         use crate::engine::cache_backend_registry::tests::DeclOnly;
         let mut reg = CacheBackendRegistry::default();
         let prepared = reg
@@ -6008,7 +6103,7 @@ mod tests {
                 vec![Arc::new(DeclOnly {
                     name: "store",
                     schemes: schemes.iter().map(|s| (*s).to_owned()).collect(),
-                    accepts: Vec::new(),
+                    accepts: accepts.iter().map(|s| (*s).to_owned()).collect(),
                 })],
                 |local| Ok(format!("alpha.{local}")),
             )
@@ -6060,6 +6155,94 @@ mod tests {
         .expect("skipped");
         let names: Vec<&str> = set.caches.iter().map(|c| c.def.name.as_str()).collect();
         assert_eq!(names, ["local"]);
+    }
+
+    /// A cache that writes with no `credential:`, on a plugin backend that
+    /// signs with one, would send its uploads unsigned and lose the cache at
+    /// the first one: refused when the caches are built, naming the cache,
+    /// the kinds the backend takes, and both ways out.
+    #[test]
+    fn an_unsigned_writing_plugin_cache_is_refused_at_startup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = RemoteCacheSet::build(
+            &[def("ci", "blob://bucket/x", true, true)],
+            dir.path().to_path_buf(),
+            false,
+            &registry_accepting(&["blob"], &["kv", "bearer"]),
+            &[],
+            MissingBackend::Fail,
+        )
+        .err()
+        .expect("an unsigned writing cache is refused");
+        assert_eq!(
+            err.downcast_ref::<UnsignedWriteCache>(),
+            Some(&UnsignedWriteCache {
+                cache: "ci".into(),
+                accepts: vec!["kv".into(), "bearer".into()],
+            }),
+            "{err:#}"
+        );
+        assert_eq!(
+            format!("{err:#}"),
+            "remote cache `ci` has `write: true` but no `credential:`, so its uploads would go \
+             out unsigned: to sign them, name an `auth.credential` target with `kv` or `bearer` \
+             material as `credential:` under the cache in .hephconfig, or set `write: false` on \
+             the cache to only read from it"
+        );
+    }
+
+    /// Lenient, the unsigned writing cache is left out like a missing
+    /// backend; the others are kept.
+    #[test]
+    fn a_lenient_build_leaves_an_unsigned_writing_cache_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let set = RemoteCacheSet::build(
+            &[
+                def("ci", "blob://bucket/x", true, true),
+                def("local", "memory:///y", true, true),
+            ],
+            dir.path().to_path_buf(),
+            false,
+            &registry_accepting(&["blob"], &["bearer"]),
+            &[],
+            MissingBackend::Skip,
+        )
+        .expect("skipped");
+        let names: Vec<&str> = set.caches.iter().map(|c| c.def.name.as_str()).collect();
+        assert_eq!(names, ["local"]);
+    }
+
+    /// Only that combination is refused: a credential named, `write: false`,
+    /// a backend that takes no credential, and core's own `https://` backend
+    /// (a self-hosted HTTP cache may take anonymous writes) all build.
+    #[test]
+    fn what_an_unsigned_write_refusal_leaves_alone() {
+        let kinds = [MaterialKindDecl::new("bearer", &["token"], &[])];
+        let signed = RemoteCacheDef {
+            credential: Some(hmodel::htaddr::parse_addr("//auth:cache").expect("addr")),
+            ..def("signed", "blob://bucket/x", true, true)
+        };
+        for (defs, accepts) in [
+            (vec![signed], &["bearer"][..]),
+            (vec![def("ro", "blob://bucket/x", true, false)], &["bearer"]),
+            (vec![def("open", "blob://bucket/x", true, true)], &[]),
+            (
+                vec![def("http", "https://cache.example.com/x", true, true)],
+                &["bearer"],
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let set = RemoteCacheSet::build(
+                &defs,
+                dir.path().to_path_buf(),
+                false,
+                &registry_accepting(&["blob"], accepts),
+                &kinds,
+                MissingBackend::Fail,
+            )
+            .unwrap_or_else(|e| panic!("{}: {e:#}", defs[0].name));
+            assert_eq!(set.caches.len(), 1, "{}", defs[0].name);
+        }
     }
 
     /// A registered plugin serves its schemes, opened on the first operation,

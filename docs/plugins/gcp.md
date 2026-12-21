@@ -744,6 +744,7 @@ The plugin serves `gs://` caches on Google Cloud Storage:
 caches:
   shared:
     uri: gs://acme-heph-cache/main     # bucket, then the prefix the cache writes under
+    credential: //auth:cache           # a cache that writes needs one (below)
 ```
 
 **No `endpoint` or `region`.** The backend takes no cache option, and refuses
@@ -773,9 +774,17 @@ environment is ignored.
 <!-- tested: crates/plugin-gcp/src/backend/tests.rs::an_uncredentialed_cache_sends_unsigned_requests_ignoring_ambient_credentials -->
 
 A cache with no `credential:` sends its requests unsigned. A public bucket
-still reads; give that cache `write: false`, since an unsigned upload is
-refused like any other request. A private bucket refuses the first lookup,
-and the cache is off for the rest of the run:
+still reads; give that cache `write: false`. One that writes (the default)
+with no `credential:` is refused when the command starts, before any target
+runs:
+
+```
+remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig, or set `write: false` on the cache to only read from it
+```
+<!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
+
+A private bucket refuses a read-only cache's first lookup, and the cache is
+off for the rest of the run:
 
 ```
 remote cache "shared": authentication failed (…); builds continue without it for the rest of this run. The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig
@@ -1014,6 +1023,11 @@ command sees and how to read the warning when it still fails are in
   provides `gs://` to `plugins:` in `.hephconfig` … ``. Add the `plugins:`
   entry from [Setup](#setup).
   <!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
+- `` remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: … ``:
+  a cache that writes must name a credential. Give it one, as in
+  [Who signs: a credential](#who-signs-a-credential), or `write: false` to
+  only read from a public bucket.
+  <!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_writing_plugin_cache_is_refused_at_startup -->
 - `` remote cache "shared": authentication failed (…); … The cache has no `credential:`, so its requests are unsigned: … ``:
   the bucket is private and the cache names no credential, so its requests
   went out unsigned. A gcloud login, Application Default Credentials,

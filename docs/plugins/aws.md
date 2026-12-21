@@ -697,6 +697,7 @@ caches:
   shared:
     uri: s3://acme-heph-cache/main     # bucket, then the prefix the cache writes under
     region: eu-west-1
+    credential: //auth:cache           # a cache that writes needs one (below)
 ```
 
 The backend takes two options from the cache's entry, and refuses any other:
@@ -718,6 +719,7 @@ caches:
     uri: s3://heph/cache
     endpoint: http://minio.internal:9000
     region: us-east-1
+    credential: //auth:cache
 ```
 
 ```yaml
@@ -726,6 +728,7 @@ caches:
     uri: s3://acme-heph-cache/main
     endpoint: https://<account-id>.r2.cloudflarestorage.com
     region: auto
+    credential: //auth:cache
 ```
 
 With an `endpoint`, requests are path-style (`<endpoint>/<bucket>/…`), which
@@ -785,9 +788,17 @@ cache either.
 <!-- tested: crates/bin-e2e/tests/cache_backend.rs::a_dlopened_backend_round_trips -->
 
 A cache with no `credential:` sends its requests unsigned. A public bucket
-still reads; give that cache `write: false`, since an unsigned upload is
-refused like any other request. A private bucket refuses the first lookup,
-and the cache is off for the rest of the run:
+still reads; give that cache `write: false`. One that writes (the default)
+with no `credential:` is refused when the command starts, before any target
+runs:
+
+```
+remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: to sign them, name an `auth.credential` target with `aws` material as `credential:` under the cache in .hephconfig, or set `write: false` on the cache to only read from it
+```
+<!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
+
+A private bucket refuses a read-only cache's first lookup, and the cache is
+off for the rest of the run:
 
 ```
 remote cache "shared": authentication failed (…); builds continue without it for the rest of this run. The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `aws` material as `credential:` under the cache in .hephconfig
@@ -1036,6 +1047,11 @@ fails are in
 - `` unknown remote cache setting `HEPH_S3_…`: `HEPH_S3_` is heph's own namespace, and `…` is not a setting this store understands ``:
   a misspelt variable.
   <!-- tested: crates/plugin-aws/src/backend/tests.rs::an_unknown_scoped_setting_is_rejected_by_name -->
+- `` remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: … ``:
+  a cache that writes must name a credential. Give it one, as in
+  [Who signs: a credential](#who-signs-a-credential), or `write: false` to
+  only read from a public bucket.
+  <!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_writing_plugin_cache_is_refused_at_startup -->
 - `` remote cache "shared": authentication failed (…); … The cache has no `credential:`, so its requests are unsigned: … ``:
   the bucket is private and the cache names no credential, so its requests
   went out unsigned. `AWS_*` keys, a profile, an SSO login, a web identity
