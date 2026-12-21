@@ -65,12 +65,19 @@ const EXPIRY_PATH: &str = "credential.token_expiry";
 /// `CLOUDSDK_CONFIG` moves the configuration directory,
 /// `CLOUDSDK_ACTIVE_CONFIG_NAME` picks a named configuration in it, and
 /// `CLOUDSDK_CORE_ACCOUNT` (the `core/account` property) picks which of its
-/// credentialed accounts mints the token. `CLOUDSDK_CORE_PROJECT` is left
-/// out: an access token belongs to an account, not a project, so it would
-/// key the stored token on a value that does not change it. No variable that
-/// holds a token or names one (`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`) is passed.
-pub const PASS_ENV: [&str; 3] = [
+/// credentialed accounts mints the token. `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`
+/// (the `auth/credential_file_override` property) names a credentials file
+/// gcloud reads in place of any login: `google-github-actions/auth` sets it
+/// to the file it writes, so on GitHub Actions the command reads that file
+/// and no `gcloud auth login --cred-file` step is needed. `config-helper`
+/// mints the token from it and reports its expiry, as it does for a login.
+/// `CLOUDSDK_CORE_PROJECT` is left out: an access token belongs to an
+/// account, not a project, so it would key the stored token on a value that
+/// does not change it. No variable that holds a token or names one
+/// (`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`) is passed.
+pub const PASS_ENV: [&str; 4] = [
     "CLOUDSDK_ACTIVE_CONFIG_NAME",
+    "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
     "CLOUDSDK_CONFIG",
     "CLOUDSDK_CORE_ACCOUNT",
 ];
@@ -297,8 +304,10 @@ fn access_token_def(plugin: &str) -> PluginFnDef {
          state in the workspace. `pass_env` names host variables handed to the command, \
          as `heph.auth.exec`'s `pass_env` does: by default the ones that choose gcloud's \
          configuration and account (`CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`, \
-         `CLOUDSDK_CORE_ACCOUNT`), so the login your shell selects is the one read, and \
-         their values key the stored token. A list replaces the default, `[]` passes \
+         `CLOUDSDK_CORE_ACCOUNT`) and the credentials file that overrides its login \
+         (`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, which `google-github-actions/auth` \
+         sets), so the login your shell selects is the one read, and their values key \
+         the stored token. A list replaces the default, `[]` passes \
          none; `env` wins a name both set. `bin` (default `gcloud`) is the CLI's file \
          name in the tools; `ttl` (default `45m` with `config_helper`, `5m` without) \
          bounds a token whose expiry is missing. It is exactly the `heph.auth.exec(...)` \

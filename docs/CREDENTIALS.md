@@ -2543,7 +2543,7 @@ credential reaches a key, so what the cache already holds is still a hit.
 
 | Cache | Source | Laptop sign-in | GitHub Actions | Kind |
 |---|---|---|---|---|
-| `gs://` | gcloud's login (`config-helper`) | `gcloud auth login` | `google-github-actions/auth`, then `gcloud auth login --cred-file` | `bearer` |
+| `gs://` | gcloud's login (`config-helper`) | `gcloud auth login` | `google-github-actions/auth` | `bearer` |
 | `s3://` | `aws configure export-credentials`; in CI, `heph.auth.env(fields = …)` | the profile `AWS_PROFILE` selects, `aws sso login` | `aws-actions/configure-aws-credentials` | `aws` |
 | Azure | `az account get-access-token` | `az login` | `azure/login` | `bearer` |
 
@@ -2564,9 +2564,10 @@ target(
 `gcloud` on heph's `PATH` (`//@heph/bin:gcloud`, heph's host-binary target)
 and, by default, passes it the variables that pick gcloud's configuration
 and account (`CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`,
-`CLOUDSDK_CORE_ACCOUNT`) as your shell sets them. The source reads gcloud's
-user login (`gcloud auth login`) in the configuration those variables select,
-and `heph auth login //auth:cache` runs that login. Its token's expiry comes
+`CLOUDSDK_CORE_ACCOUNT`) and its credentials file
+(`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`) as your shell sets them. The
+source reads gcloud's user login (`gcloud auth login`) in the configuration
+those variables select, and `heph auth login //auth:cache` runs that login. Its token's expiry comes
 from gcloud (`config-helper`), so heph fetches a new one before it ends.
 `present` is there because a credential must present something; the cache
 reads the material, not the presentation.
@@ -2574,9 +2575,10 @@ reads the material, not the presentation.
 On GitHub Actions, `google-github-actions/auth` writes a credentials file and
 sets `GOOGLE_APPLICATION_CREDENTIALS` and
 `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to it. The source above passes
-neither. `GOOGLE_APPLICATION_CREDENTIALS` is read by Application Default
-Credentials, not by gcloud's own login. One more step logs gcloud in with
-that file, under `HOME`, where the source's gcloud finds it:
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, so gcloud reads that file in place
+of a login, and no login step is needed. `GOOGLE_APPLICATION_CREDENTIALS` is
+not needed either: it is read by Application Default Credentials, not by
+gcloud's own login.
 
 ```yaml
 permissions:
@@ -2588,7 +2590,6 @@ steps:
     with:
       workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/ci/providers/github
       service_account: heph-cache@acme.iam.gserviceaccount.com
-  - run: gcloud auth login --cred-file="$GOOGLE_APPLICATION_CREDENTIALS"
   - run: heph run //app:build
 ```
 
@@ -2754,8 +2755,9 @@ source's own `env` (see [The security boundary](#the-security-boundary) and
 - A login or setting held in a variable is found only when `pass_env` names
   it, as the examples above name `AWS_PROFILE` and `AZURE_CONFIG_DIR`. Add
   any other your machines rely on. `heph.gcp.access_token` passes
-  `CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME` and
-  `CLOUDSDK_CORE_ACCOUNT` by default; its own `pass_env` replaces that list.
+  `CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`, `CLOUDSDK_CORE_ACCOUNT`
+  and `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` by default; its own
+  `pass_env` replaces that list.
   A variable that is unset where heph runs is not passed, and the CLI falls
   back to its default.
 - The values `pass_env` passes key the stored material: switching

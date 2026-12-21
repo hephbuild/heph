@@ -112,7 +112,8 @@ parsed, naming both.
 
 **`heph.gcp.access_token(tools, bin = "gcloud", ttl = None, login = None,
 env = None, config_helper = True, pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME",
-"CLOUDSDK_CONFIG", "CLOUDSDK_CORE_ACCOUNT"])`**: gcloud's own
+"CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "CLOUDSDK_CONFIG",
+"CLOUDSDK_CORE_ACCOUNT"])`**: gcloud's own
 login as a bearer token. It reads `gcloud config config-helper --format=json
 --min-expiry=15m` rather than `gcloud auth print-access-token`, which prints a
 cached token with no expiry. gcloud hands back a cached token, so a fixed age
@@ -140,7 +141,8 @@ heph.auth.exec(
     ttl     = "45m",
     login   = [["gcloud", "auth", "login"]],
     tools   = ["//tools:gcloud"],
-    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG",
+    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME",
+                "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "CLOUDSDK_CONFIG",
                 "CLOUDSDK_CORE_ACCOUNT"],
 )
 ```
@@ -170,7 +172,8 @@ heph.auth.exec(
     ttl   = "5m",
     login = [["gcloud", "auth", "login"]],
     tools = ["//tools:gcloud"],
-    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG",
+    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME",
+                "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "CLOUDSDK_CONFIG",
                 "CLOUDSDK_CORE_ACCOUNT"],
 )
 ```
@@ -198,18 +201,21 @@ keys, as above.
   `heph.auth.exec`'s `env` does. `${workspace}` in a value is the workspace
   root. `PATH` is refused.
 - **`pass_env`** hands host variables to the command by name, as
-  `heph.auth.exec`'s `pass_env` does. The default is the three that choose
-  which gcloud configuration and account the command reads:
+  `heph.auth.exec`'s `pass_env` does. The default is the four that choose
+  which gcloud configuration, account and credentials the command reads:
   `CLOUDSDK_CONFIG` (the configuration directory),
-  `CLOUDSDK_ACTIVE_CONFIG_NAME` (a named configuration in it) and
-  `CLOUDSDK_CORE_ACCOUNT` (one of its accounts). So the login your shell
-  selects is the one heph reads, and their values key the stored token: a
-  token fetched under one configuration is never served under another.
+  `CLOUDSDK_ACTIVE_CONFIG_NAME` (a named configuration in it),
+  `CLOUDSDK_CORE_ACCOUNT` (one of its accounts) and
+  `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` (a credentials file gcloud reads
+  in place of a login; `google-github-actions/auth` sets it). So the login
+  your shell selects is the one heph reads, and their values key the stored
+  token: a token fetched under one configuration is never served under
+  another.
   `CLOUDSDK_CORE_PROJECT` is left out (a token belongs to an account, not a
   project), and so is every variable that holds or names a token. A list
   replaces the default, and `pass_env = []` passes none. `env` wins a name
   both set.
-  <!-- tested: crates/e2e/tests/credential.rs::{gcp_access_token_passes_the_hosts_gcloud_config_by_default, gcp_access_token_with_an_empty_pass_env_passes_nothing} -->
+  <!-- tested: crates/e2e/tests/credential.rs::{gcp_access_token_passes_the_hosts_gcloud_config_by_default, gcp_access_token_passes_the_hosts_credential_file_override_by_default, gcp_access_token_with_an_empty_pass_env_passes_nothing} -->
 
 gcloud keeps its logins and its active account in its configuration
 directory. `CLOUDSDK_CONFIG` moves that directory, so a workspace can keep
@@ -893,10 +899,10 @@ configuration and account `CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`
 and `CLOUDSDK_CORE_ACCOUNT` select when they are set: `access_token` passes
 them by default (its `pass_env`). Their values key the stored token, so
 switching configuration fetches a fresh one. On GitHub
-Actions, after `google-github-actions/auth`, a step runs `gcloud auth login
---cred-file="$GOOGLE_APPLICATION_CREDENTIALS"`: the source passes neither
-variable the action sets, and gcloud's own login does not read
-`GOOGLE_APPLICATION_CREDENTIALS`. A laptop
+Actions, `google-github-actions/auth` is the only step needed. It sets
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to the credentials file it writes,
+the source passes that variable by default, and gcloud reads the file in
+place of a login. A laptop
 with only an ADC login, a self-hosted runner on Google Cloud, what the
 command sees and how to read the warning when it still fails are in
 [Migrating a cloud cache from ambient credentials](../CREDENTIALS.md#migrating-a-cloud-cache-from-ambient-credentials).
