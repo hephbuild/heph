@@ -2,6 +2,42 @@
 //! ambient one.
 
 use crate::client::transfer_opts;
+use hplugin::cache_backend::BackendFailure;
+
+/// How a store's settings bear on who signs its requests, for
+/// [`SchemeEnv::split_signing`].
+#[derive(Debug, Clone, Copy)]
+pub struct Signing<K> {
+    /// Whether a setting chooses who signs: a key, a token, a credential
+    /// file, an endpoint or a flag that yields a credential. Answer `true`
+    /// for any setting not known to be about something else, so one a later
+    /// store version adds is kept out until it is classified.
+    pub signs: fn(&K) -> bool,
+    /// Whether the cache names a credential.
+    pub credentialed: bool,
+}
+
+/// A setting in heph's own namespace that would choose who signs a cache
+/// naming no credential. Refused rather than ignored: it was set for heph on
+/// purpose, and only the cache's credential signs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningSetting {
+    /// The environment variable, as it was set.
+    pub variable: String,
+}
+
+impl std::fmt::Display for SigningSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}` would choose who signs this cache's requests, and heph does not read it: \
+             only the credential the cache names (`credential:`) signs them. Unset it",
+            self.variable
+        )
+    }
+}
+
+impl std::error::Error for SigningSetting {}
 
 /// The environment one store builder should see, split by whether it was aimed
 /// at heph.
@@ -24,6 +60,10 @@ use crate::client::transfer_opts;
 /// A cache's own config file settings (an S3 cache's `endpoint`/`region`)
 /// still win over all three — they are the repo's own statement of where its
 /// cache lives.
+///
+/// A store that signs is split with [`SchemeEnv::split_signing`], which lets
+/// no setting choosing who signs through from any of the three: only the
+/// cache's credential signs.
 #[derive(Debug, Default)]
 pub struct SchemeEnv {
     /// `HEPH_<KIND>_*` entries: prefix stripped, name lowercased, each already
@@ -51,6 +91,39 @@ impl SchemeEnv {
         prefixes: &[&str],
         env: impl IntoIterator<Item = (String, String)>,
     ) -> anyhow::Result<Self> {
+        Self::split_with::<K>(prefixes, env, None)
+    }
+
+    /// [`split`](Self::split) for a store that signs its requests: no setting
+    /// that chooses who signs survives, from any source. A cache is signed by
+    /// the credential it names and by nothing else, and one that names none
+    /// is sent unsigned.
+    ///
+    /// - In heph's own namespaces, such a setting was set for heph on
+    ///   purpose. On a cache that names no credential it is refused, typed
+    ///   ([`SigningSetting`], a refused credential, so the cache is off from
+    ///   its first use): signing silently without it would turn a private
+    ///   cache into a stream of refusals nobody can trace. On a credentialed
+    ///   cache it is dropped: the credential is the only identity.
+    /// - In the ambient environment it is dropped: a vendor's variables, and
+    ///   whatever file or endpoint they name, are not heph's to read.
+    ///
+    /// Every other setting (where the store is, how to reach it) keeps its
+    /// place.
+    pub fn split_signing<K: std::str::FromStr>(
+        prefixes: &[&str],
+        env: impl IntoIterator<Item = (String, String)>,
+        signing: Signing<K>,
+    ) -> anyhow::Result<Self> {
+        Self::split_with(prefixes, env, Some(signing))
+    }
+
+    fn split_with<K: std::str::FromStr>(
+        prefixes: &[&str],
+        env: impl IntoIterator<Item = (String, String)>,
+        signing: Option<Signing<K>>,
+    ) -> anyhow::Result<Self> {
+        let signs = |key: &K| signing.as_ref().is_some_and(|s| (s.signs)(key));
         // One bucket per namespace, in the order given — most specific first.
         let mut buckets: Vec<(&str, Vec<(String, String)>)> = prefixes
             .iter()
@@ -63,14 +136,29 @@ impl SchemeEnv {
                 Some((*prefix, rest.to_ascii_lowercase(), bucket))
             });
             let Some((prefix, key, bucket)) = matched else {
-                ambient.push((name, value));
+                // A store reads an ambient name lowercased.
+                if !name
+                    .to_ascii_lowercase()
+                    .parse::<K>()
+                    .is_ok_and(|k| signs(&k))
+                {
+                    ambient.push((name, value));
+                }
                 continue;
             };
-            if key.parse::<K>().is_err() {
+            let Ok(parsed) = key.parse::<K>() else {
                 anyhow::bail!(
                     "unknown remote cache setting `{name}`: `{prefix}` is heph's own \
                      namespace, and `{key}` is not a setting this store understands"
                 );
+            };
+            if signs(&parsed) {
+                if signing.as_ref().is_some_and(|s| s.credentialed) {
+                    continue;
+                }
+                return Err(BackendFailure::auth(anyhow::Error::new(SigningSetting {
+                    variable: name,
+                })));
             }
             bucket.push((key, value));
         }

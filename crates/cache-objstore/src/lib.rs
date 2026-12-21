@@ -20,8 +20,9 @@
 //! - [`SchemeEnv`]: how a store's environment is split between heph's own
 //!   namespaces and the ambient one.
 //! - What every backend plugin builds the same way: [`env_prefixes`],
-//!   [`material_error`], and [`build_auth_classified`] over the plugin's
-//!   [`classified_builder!`] newtype.
+//!   [`material_error`], a credentialed cache's signer
+//!   ([`MaterialCredential`]) and an unsigned cache's ([`NoCredential`]),
+//!   and the signing settings no cache reads ([`SchemeEnv::split_signing`]).
 //!
 //! `object_store` is re-exported so a backend builds its store against the same
 //! version; the plugin's own object_store dependency turns on its store's
@@ -42,11 +43,9 @@ pub use client::{
     INACTIVITY_TIMEOUT, NegotiatingConnector, REQUEST_TIMEOUT, config_on,
     ensure_rustls_provider_installed, retry_config, transfer_opts,
 };
-pub use env::SchemeEnv;
+pub use env::{SchemeEnv, Signing, SigningSetting};
 pub use object_store;
-pub use plugin_support::{
-    ClassifiedBuilder, MaterialCredential, build_auth_classified, env_prefixes, material_error,
-};
+pub use plugin_support::{MaterialCredential, NoCredential, env_prefixes, material_error};
 
 #[cfg(test)]
 mod tests;

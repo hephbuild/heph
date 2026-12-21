@@ -1,14 +1,14 @@
 //! What every vendor cache backend plugin does the same way when it builds its
-//! store: the environment namespaces it reads, the store built behind the kit's auth classifier, the host's
-//! refusal to hand it material turned into a store error, and a credentialed
-//! cache's signer over that material ([`MaterialCredential`]).
+//! store: the environment namespaces it reads, the host's refusal to hand it
+//! material turned into a store error, a credentialed cache's signer over
+//! that material ([`MaterialCredential`]), and an unsigned cache's
+//! ([`NoCredential`]).
 //!
 //! Written once here so the three plugins cannot drift: a backend that types a
 //! host refusal differently from the others would turn a cache off without
 //! the remedy, or retry a credential that will never work.
 
-use crate::auth::{AuthError, auth_classifying, no_transient_source};
-use anyhow::Context as _;
+use crate::auth::AuthError;
 use hplugin::cache_backend::{BackendContext, BackendFailure, FailureKind, OpenRequest};
 use hplugin::credential::Material;
 use object_store::CredentialProvider;
@@ -100,89 +100,48 @@ impl<C: std::fmt::Debug + Send + Sync + 'static> CredentialProvider for Material
     }
 }
 
-/// A vendor store builder, as [`build_auth_classified`] needs it.
-pub trait ClassifiedBuilder: Clone {
-    /// The store it builds.
-    type Store;
-    /// The credential the store signs with.
-    type Credential: std::fmt::Debug + Send + Sync + 'static;
-    /// The store's name in an error: `S3`, `GCS`, `Azure`.
-    const STORE: &'static str;
-
-    fn build_store(self) -> object_store::Result<Self::Store>;
-    /// The credential provider `store` resolved.
-    fn resolved(store: &Self::Store)
-    -> &Arc<dyn CredentialProvider<Credential = Self::Credential>>;
-    fn with_provider(
-        self,
-        provider: Arc<dyn CredentialProvider<Credential = Self::Credential>>,
-    ) -> Self;
+/// An unsigned cache's credential provider: a cache that names no credential
+/// sends every request unsigned (its store built with `skip_signature`), and
+/// this stands where the store would otherwise resolve a credential of its
+/// own from the environment, a file or an instance endpoint.
+///
+/// Never asked while the store skips signing. Asked anyway, it refuses, as a
+/// refused credential, rather than sign with anything.
+pub struct NoCredential<C> {
+    store: &'static str,
+    credential: std::marker::PhantomData<fn() -> C>,
 }
 
-/// Build `builder`'s store with the credential provider it would pick on its
-/// own, run behind [`auth_classifying`], so a credential source's refusal
-/// reaches the host as an auth failure.
-///
-/// Built twice: the first build resolves the provider, the second runs it
-/// behind the classifier. Neither build touches the network.
-pub fn build_auth_classified<B: ClassifiedBuilder>(
-    builder: B,
-    uri: &str,
-) -> anyhow::Result<B::Store> {
-    let resolved = builder
-        .clone()
-        .build_store()
-        .with_context(|| format!("build {} store for {uri}", B::STORE))?;
-    builder
-        .with_provider(auth_classifying(
-            B::resolved(&resolved),
-            no_transient_source,
-        ))
-        .build_store()
-        .with_context(|| format!("build {} store for {uri}", B::STORE))
-}
-
-/// A [`ClassifiedBuilder`] for one object_store builder: a newtype `$name`
-/// over `$builder`, whose store is `$store` and signs with `$credential`,
-/// named `$label` in errors.
-///
-/// A newtype, not an impl on the builder itself: the plugin that builds a
-/// store owns neither this trait nor object_store's builder, so the orphan
-/// rule wants a type of its own. Every object_store builder has the same
-/// `build`/`credentials`/`with_credentials` shape but no trait over it.
-#[macro_export]
-macro_rules! classified_builder {
-    ($vis:vis $name:ident($builder:ty) -> $store:ty, $credential:ty, $label:literal) => {
-        #[derive(Clone, Debug)]
-        $vis struct $name(pub $builder);
-
-        impl $crate::ClassifiedBuilder for $name {
-            type Store = $store;
-            type Credential = $credential;
-            const STORE: &'static str = $label;
-
-            fn build_store(self) -> $crate::object_store::Result<Self::Store> {
-                self.0.build()
-            }
-
-            fn resolved(
-                store: &Self::Store,
-            ) -> &::std::sync::Arc<
-                dyn $crate::object_store::CredentialProvider<Credential = Self::Credential>,
-            > {
-                store.credentials()
-            }
-
-            fn with_provider(
-                self,
-                provider: ::std::sync::Arc<
-                    dyn $crate::object_store::CredentialProvider<Credential = Self::Credential>,
-                >,
-            ) -> Self {
-                Self(self.0.with_credentials(provider))
-            }
+impl<C> NoCredential<C> {
+    /// The provider of an unsigned `store`.
+    pub fn new(store: &'static str) -> Self {
+        Self {
+            store,
+            credential: std::marker::PhantomData,
         }
-    };
+    }
+}
+
+impl<C> std::fmt::Debug for NoCredential<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoCredential")
+            .field("store", &self.store)
+            .finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: std::fmt::Debug + Send + Sync + 'static> CredentialProvider for NoCredential<C> {
+    type Credential = C;
+
+    async fn get_credential(&self) -> object_store::Result<Arc<C>> {
+        Err(object_store::Error::Generic {
+            store: self.store,
+            source: Box::new(AuthError::new(
+                "the cache names no credential, so its requests are sent unsigned".into(),
+            )),
+        })
+    }
 }
 
 #[cfg(test)]

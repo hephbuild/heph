@@ -16,27 +16,55 @@
 //!   cache and rewrites onto `s3://`;
 //! - the cache's credential: with one, its `aws` material, asked of the host
 //!   ([`BackendContext::material`]) on each request, is the only identity the
-//!   store signs with;
+//!   store signs with; without one, requests go out unsigned. No key, token,
+//!   profile or instance endpoint from the environment signs ([`signs`]): a
+//!   signing setting in heph's namespaces on a cache naming no credential is
+//!   refused ([`cache_objstore::SigningSetting`]), an ambient one ignored;
 //! - S3's credential refusals in disguise: an expired session token is a
 //!   **400**, read from its `<Code>` ([`S3_AUTH_ERROR_CODES`]).
 
 use cache_objstore::{
-    AuthError, MaterialCredential, ObjStoreBackend, SchemeEnv, build_auth_classified,
-    build_with_opts, classified_builder, ensure_rustls_provider_installed, env_prefixes,
-    retry_config,
+    AuthError, MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing,
+    build_with_opts, ensure_rustls_provider_installed, env_prefixes, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
-use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
 use object_store::{ObjectStore, ObjectStoreScheme, path::Path as ObjPath};
 use std::sync::Arc;
 use url::Url;
 
 use crate::{AWS_ACCESS_KEY_ID, AWS_KIND, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN};
 
-classified_builder!(S3Builder(AmazonS3Builder) -> AmazonS3, AwsCredential, "S3");
+/// Whether an S3 setting chooses who signs: a key, a session token, or
+/// where a credential comes from (instance metadata, a container or EKS
+/// pod endpoint, a web identity token, a role to assume). Every setting
+/// about where the bucket is and how requests look is not. A setting
+/// object_store adds later counts as one until it is classified here.
+pub fn signs(key: &AmazonS3ConfigKey) -> bool {
+    !matches!(
+        key,
+        AmazonS3ConfigKey::Region
+            | AmazonS3ConfigKey::DefaultRegion
+            | AmazonS3ConfigKey::Bucket
+            | AmazonS3ConfigKey::Endpoint
+            | AmazonS3ConfigKey::S3Endpoint
+            | AmazonS3ConfigKey::VirtualHostedStyleRequest
+            | AmazonS3ConfigKey::UnsignedPayload
+            | AmazonS3ConfigKey::Checksum
+            | AmazonS3ConfigKey::CopyIfNotExists
+            | AmazonS3ConfigKey::ConditionalPut
+            | AmazonS3ConfigKey::SkipSignature
+            | AmazonS3ConfigKey::DisableTagging
+            | AmazonS3ConfigKey::DisableBulkDelete
+            | AmazonS3ConfigKey::S3Express
+            | AmazonS3ConfigKey::RequestPayer
+            | AmazonS3ConfigKey::Client(_)
+            | AmazonS3ConfigKey::Encryption(_)
+    )
+}
 
 /// The schemes this backend serves. `s3a` is Hadoop's spelling of the same
 /// store, which object_store reads as `s3`.
@@ -173,8 +201,15 @@ pub fn build(
     // which replaces the ambient environment outright ([`SchemeEnv`]). The
     // list also carries a lifted-but-finite request timeout; see
     // [`SchemeEnv::opts`] for why it sits where it does.
-    let opts = SchemeEnv::split::<AmazonS3ConfigKey>(&prefixes, req.env.iter().cloned())?
-        .opts(url.scheme());
+    // No setting choosing who signs survives ([`signs`]): the cache's
+    // credential signs, or nothing does.
+    let signing = Signing {
+        signs,
+        credentialed: credential.is_some(),
+    };
+    let opts =
+        SchemeEnv::split_signing::<AmazonS3ConfigKey>(&prefixes, req.env.iter().cloned(), signing)?
+            .opts(url.scheme());
     let mut builder = build_with_opts!(AmazonS3Builder, uri, opts).with_retry(retry_config());
     // Applied *after* the env fold so an endpoint/region written in
     // `.hephconfig` wins over an ambient `AWS_ENDPOINT_URL` / `AWS_REGION` —
@@ -193,13 +228,19 @@ pub fn build(
     }
     // The cdylib has its own statics, so its own crypto provider.
     ensure_rustls_provider_installed();
-    let store = match credential {
+    // Either way the store is handed its credential provider, so its build
+    // resolves none of its own (instance metadata, a web identity file).
+    let builder = match credential {
         Some(ctx) => builder
-            .with_credentials(Arc::new(MaterialCredential::new(ctx, "S3", aws_credential)))
-            .build()
-            .with_context(|| format!("build S3 store for {uri}"))?,
-        None => build_auth_classified(S3Builder(builder), uri)?,
+            .with_skip_signature(false)
+            .with_credentials(Arc::new(MaterialCredential::new(ctx, "S3", aws_credential))),
+        None => builder
+            .with_skip_signature(true)
+            .with_credentials(Arc::new(NoCredential::new("S3"))),
     };
+    let store = builder
+        .build()
+        .with_context(|| format!("build S3 store for {uri}"))?;
     Ok(assemble(Box::new(store), prefix, req.concurrency))
 }
 

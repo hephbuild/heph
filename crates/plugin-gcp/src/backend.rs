@@ -7,38 +7,33 @@
 //!
 //! - **Who signs.** A cache that names a credential signs with that
 //!   credential's `bearer` material, asked of the host on each request, and
-//!   with nothing else. Otherwise the store's own resolution applies: a
-//!   service account, a bearer token, or Application Default Credentials.
+//!   with nothing else. A cache that names none sends its requests unsigned:
+//!   a public bucket still reads, a private one refuses. No service account,
+//!   bearer token, Application Default Credentials file or metadata server
+//!   is ever consulted.
 //! - **Which environment.** `HEPH_CACHE_<NAME>_*`, then `HEPH_GCS_*`, then the
-//!   ambient `GOOGLE_*` and `SERVICE_ACCOUNT` variables: the most specific
-//!   namespace that says anything configures the store alone (see
-//!   [`SchemeEnv`]). All of it is read from the environment the host hands
-//!   the backend, never from the process.
-//! - **No authentication protocol of its own.** object_store decodes
-//!   `service_account` and `authorized_user` credential files; an
-//!   `external_account` file (workload identity federation) is refused at open
-//!   with [`ExternalAccountAdc`], which points at a cache credential instead
-//!   (O3). The STS exchange is not done here.
+//!   ambient `GOOGLE_*` variables: the most specific namespace that says
+//!   anything configures the store alone (see [`SchemeEnv`]), and only where
+//!   the store is and how to reach it ([`signs`] lists what signs). A signing
+//!   setting in heph's namespaces on a cache naming no credential is refused
+//!   ([`cache_objstore::SigningSetting`]); an ambient one is ignored. All of
+//!   it is read from the environment the host hands the backend, never from
+//!   the process.
 
 use anyhow::Context;
 use async_trait::async_trait;
 use cache_objstore::{
-    MaterialCredential, NegotiatingConnector, ObjStoreBackend, SchemeEnv, build_auth_classified,
-    classified_builder, config_on, env_prefixes, retry_config,
+    MaterialCredential, NegotiatingConnector, NoCredential, ObjStoreBackend, SchemeEnv, Signing,
+    env_prefixes, retry_config,
 };
 use hplugin::cache_backend::{
-    BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, OpenRequest, Opened,
+    BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
-use object_store::gcp::{
-    GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey,
-};
+use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::path::Path as ObjPath;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
-
-classified_builder!(GcsBuilder(GoogleCloudStorageBuilder) -> GoogleCloudStorage, GcpCredential, "GCS");
 
 /// The backend component's local name: `gcp.gcs`.
 const COMPONENT: &str = "gcs";
@@ -46,17 +41,28 @@ const COMPONENT: &str = "gcs";
 /// The URI scheme it serves.
 const SCHEME: &str = "gs";
 
+/// The store's name in the errors this plugin adds, as object_store spells
+/// its own.
+const STORE: &str = "GCS";
+
 /// Env-var prefix that scopes a `gs://` cache setting to heph. The suffix is
 /// the store's own setting name, with or without its `GOOGLE_` half:
-/// `HEPH_GCS_SERVICE_ACCOUNT` for `GOOGLE_SERVICE_ACCOUNT`. See [`SchemeEnv`]
-/// for why heph's caches get namespaces of their own.
+/// `HEPH_GCS_BASE_URL` for `GOOGLE_BASE_URL`. See [`SchemeEnv`] for why
+/// heph's caches get namespaces of their own.
 pub const GCS_ENV_PREFIX: &str = "HEPH_GCS_";
 
-/// The command that renews a gcloud user login.
-const GCLOUD_LOGIN: &str = "gcloud auth application-default login";
-
-/// Where gcloud writes that login, under `$HOME`.
-const GCLOUD_ADC: &str = ".config/gcloud/application_default_credentials.json";
+/// Whether a GCS setting chooses who signs: every one but where the bucket
+/// is and how to reach it. A setting object_store adds later counts as one
+/// until it is classified here.
+pub fn signs(key: &GoogleConfigKey) -> bool {
+    !matches!(
+        key,
+        GoogleConfigKey::Bucket
+            | GoogleConfigKey::BaseUrl
+            | GoogleConfigKey::SkipSignature
+            | GoogleConfigKey::Client(_)
+    )
+}
 
 /// Every cache backend this plugin provides.
 pub fn cache_backends() -> Vec<Arc<dyn CacheBackendFactory>> {
@@ -88,93 +94,56 @@ impl CacheBackendFactory for GcsBackend {
     }
 
     async fn open(&self, ctx: Arc<dyn BackendContext>, req: OpenRequest) -> anyhow::Result<Opened> {
-        let (backend, remedy) = open_gcs(ctx, &req)?;
+        // No remedy: a credentialed cache has the host's, and an unsigned
+        // one has no credential to renew.
         Ok(Opened {
-            backend: Arc::new(backend),
-            remedy: remedy.map(str::to_owned),
+            backend: Arc::new(build(&req, ctx)?),
+            remedy: None,
         })
     }
-}
-
-/// An `external_account` credential file (workload identity federation, e.g.
-/// what `google-github-actions/auth` writes in CI) where the store would read
-/// Application Default Credentials. object_store cannot decode one, and this
-/// backend does no token exchange of its own: the cache names a credential
-/// instead, whose source does the federation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExternalAccountAdc {
-    /// The credential file.
-    pub path: PathBuf,
-}
-
-impl std::fmt::Display for ExternalAccountAdc {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} holds an external_account credential, which a gs:// cache does not \
-             support, so the cache is off from its first use: name a credential on the \
-             cache instead (`credential:` under the cache in .hephconfig), an \
-             `auth.credential` target whose source yields a `bearer` access token, \
-             the only kind a gs:// cache accepts, e.g. \
-             `heph.gcp.access_token(tools = \"//tools:gcloud\")` or \
-             `heph.auth.exec([\"gcloud\", \"auth\", \"print-access-token\"], kind = \"bearer\")` \
-             (see docs/plugins/gcp.md)",
-            self.path.display()
-        )
-    }
-}
-
-impl std::error::Error for ExternalAccountAdc {}
-
-/// The handed environment's value for `name`, last one wins as in a process
-/// environment.
-fn env_var<'e>(env: &'e [(String, String)], name: &str) -> Option<&'e str> {
-    env.iter()
-        .rev()
-        .find_map(|(k, v)| (k == name).then_some(v.as_str()))
 }
 
 /// The store for one cache, as [`GcsBackend::open`] builds it. Synchronous:
 /// nothing here touches the network, so no credential is read until the first
 /// operation.
 pub fn build(req: &OpenRequest, ctx: Arc<dyn BackendContext>) -> anyhow::Result<ObjStoreBackend> {
-    open_gcs(ctx, req).map(|(backend, _)| backend)
-}
-
-/// The store for one cache, and the command that renews its credential when
-/// that is a gcloud login. Synchronous: nothing here touches the network, so
-/// the first request surfaces a refused credential.
-fn open_gcs(
-    ctx: Arc<dyn BackendContext>,
-    req: &OpenRequest,
-) -> anyhow::Result<(ObjStoreBackend, Option<&'static str>)> {
     let uri = req.uri.as_str();
     let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
     // No cache option: `endpoint` or `region` would point the cache
     // somewhere its config does not say.
     req.take_only_options(&[])?;
     let prefixes = env_prefixes(req, GCS_ENV_PREFIX);
-    let genv = SchemeEnv::split::<GoogleConfigKey>(&prefixes, req.env.iter().cloned())?;
-    // Ambient: what object_store's own `from_env` reads, from the handed
-    // environment: the bare `SERVICE_ACCOUNT` and `GOOGLE_*`. Folding the whole
-    // environment instead would let a bare `BUCKET` or `BASE_URL` redirect the
-    // cache. Scoped: only what the namespace says, nothing ambient.
-    let builder = if genv.scoped.is_empty() {
-        ambient_builder(&genv.ambient)
+    let genv = SchemeEnv::split_signing::<GoogleConfigKey>(
+        &prefixes,
+        req.env.iter().cloned(),
+        Signing {
+            signs,
+            credentialed: req.credentialed,
+        },
+    )?;
+    // Ambient: the `GOOGLE_*` names object_store's own `from_env` reads, from
+    // the handed environment. Folding the whole environment instead would let
+    // a bare `BUCKET` or `BASE_URL` redirect the cache. Scoped: only what the
+    // namespace says, nothing ambient.
+    let settings = if genv.scoped.is_empty() {
+        genv.ambient
+            .into_iter()
+            .filter(|(key, _)| key.starts_with("GOOGLE_"))
+            .map(|(key, value)| (key.to_ascii_lowercase(), value))
+            .collect()
     } else {
         genv.scoped
-            .iter()
-            .fold(GoogleCloudStorageBuilder::new(), |builder, (key, value)| {
-                match key.parse() {
-                    Ok(k) => builder.with_config(k, value),
-                    // Unreachable: `split` already parsed every key.
-                    Err(_) => builder,
-                }
-            })
     };
+    let builder = settings.iter().fold(
+        GoogleCloudStorageBuilder::new(),
+        |builder, (key, value)| match key.parse() {
+            Ok(k) => builder.with_config(k, value),
+            Err(_) => builder,
+        },
+    );
     // HTTP/2 (falling back to HTTP/1.1) instead of object_store's
     // connection-storming HTTP/1.1-only default.
-    let mut builder = builder
+    let builder = builder
         .with_url(uri)
         .with_retry(retry_config())
         .with_http_connector(NegotiatingConnector);
@@ -182,118 +151,32 @@ fn open_gcs(
     // path, as `parse_url_opts` would take it.
     let prefix = ObjPath::from_url_path(url.path())
         .with_context(|| format!("parse object prefix from {uri}"))?;
-    let concurrency = req.concurrency.max(1);
-    if req.credentialed {
-        // The cache's credential is its only identity: no ADC, no
-        // external_account check, and no gcloud remedy (the host has its own).
-        let store = builder
+    // Either way the store is handed its credential provider, so its build
+    // resolves none of its own (it would read an ADC file under the
+    // process's `$HOME`).
+    let builder = if req.credentialed {
+        // The cache's credential is its only identity.
+        builder
+            .with_skip_signature(false)
             .with_credentials(Arc::new(MaterialCredential::new(
                 ctx,
-                "GCS",
+                STORE,
                 gcp_credential,
             )))
-            .build()
-            .with_context(|| format!("build GCS store for {uri}"))?;
-        return Ok((
-            ObjStoreBackend::new(Box::new(store), prefix, None, concurrency),
-            None,
-        ));
-    }
-    let home = env_var(&req.env, "HOME").map(|h| Path::new(h).join(GCLOUD_ADC));
-    if let Some(adc) = adc_file(&builder, home.as_deref()) {
-        if read_adc_type(&adc).as_deref() == Some("external_account") {
-            return Err(BackendFailure::auth(anyhow::Error::new(
-                ExternalAccountAdc { path: adc },
-            )));
-        }
-        // Named rather than left to object_store, which would look under the
-        // process's `$HOME` instead of the handed one.
-        builder = builder.with_config(
-            GoogleConfigKey::ApplicationCredentials,
-            adc.to_string_lossy(),
-        );
-    }
-    // With `CLOUDSDK_CONFIG` set, gcloud logs in to a file object_store never
-    // reads.
-    let remedy = match (&home, env_var(&req.env, "CLOUDSDK_CONFIG")) {
-        (Some(gcloud), None) => gcloud_login_remedy(&builder, gcloud),
-        _ => None,
+    } else {
+        builder
+            .with_skip_signature(true)
+            .with_credentials(Arc::new(NoCredential::new(STORE)))
     };
-    // A token endpoint's refusal reaches the host as an auth failure.
-    let store = build_auth_classified(GcsBuilder(builder), uri)?;
-    Ok((
-        ObjStoreBackend::new(Box::new(store), prefix, remedy, concurrency),
-        remedy,
+    let store = builder
+        .build()
+        .with_context(|| format!("build GCS store for {uri}"))?;
+    Ok(ObjStoreBackend::new(
+        Box::new(store),
+        prefix,
+        None,
+        req.concurrency.max(1),
     ))
-}
-
-/// object_store's `GoogleCloudStorageBuilder::from_env`, over `env` rather
-/// than the process environment: `SERVICE_ACCOUNT`, then every `GOOGLE_*`
-/// name that is a setting of the store.
-fn ambient_builder(env: &[(String, String)]) -> GoogleCloudStorageBuilder {
-    let mut builder = GoogleCloudStorageBuilder::new();
-    if let Some(path) = env_var(env, "SERVICE_ACCOUNT") {
-        builder = builder.with_service_account_path(path);
-    }
-    env.iter()
-        .filter(|(key, _)| key.starts_with("GOOGLE_"))
-        .fold(builder, |builder, (key, value)| {
-            match key.to_ascii_lowercase().parse() {
-                Ok(k) => builder.with_config(k, value),
-                Err(_) => builder,
-            }
-        })
-}
-
-/// The Application Default Credentials file `builder` would read, if any.
-///
-/// Mirrors object_store 0.14's `GoogleCloudStorageBuilder::build`: a service
-/// account (path or key) or a bearer token is taken before any ADC file; the
-/// ADC file is `ApplicationCredentials`, or else gcloud's file under `$HOME`
-/// when it exists.
-fn adc_file(builder: &GoogleCloudStorageBuilder, gcloud_adc: Option<&Path>) -> Option<PathBuf> {
-    let get = |key| builder.get_config_value(&key);
-    if get(GoogleConfigKey::ServiceAccount).is_some()
-        || get(GoogleConfigKey::ServiceAccountKey).is_some()
-        || get(GoogleConfigKey::BearerToken).is_some()
-    {
-        return None;
-    }
-    if let Some(path) = get(GoogleConfigKey::ApplicationCredentials) {
-        return Some(PathBuf::from(path));
-    }
-    gcloud_adc.filter(|p| p.exists()).map(Path::to_owned)
-}
-
-/// The command that renews the credential `builder` resolves, when that is a
-/// user login gcloud wrote to `gcloud_adc`: `gcloud auth application-default
-/// login`. Google refuses that login's refresh token once it expires or needs
-/// re-authentication (`invalid_grant`), and logging in again rewrites the file.
-///
-/// Mirrors object_store 0.14's `GoogleCloudStorageBuilder::build`: a service
-/// account (path or key) or a bearer token is taken before any ADC file, and
-/// the ADC file is `ApplicationCredentials` or else the gcloud path. Any other
-/// credential — a service account, a user login kept elsewhere, an unsigned
-/// store — gets no remedy, since that command does not renew it. The caller
-/// does not ask when gcloud writes elsewhere (`CLOUDSDK_CONFIG`).
-fn gcloud_login_remedy(
-    builder: &GoogleCloudStorageBuilder,
-    gcloud_adc: &Path,
-) -> Option<&'static str> {
-    if config_on(builder.get_config_value(&GoogleConfigKey::SkipSignature)) {
-        return None;
-    }
-    let adc = adc_file(builder, Some(gcloud_adc))?;
-    (adc == gcloud_adc && read_adc_type(&adc).as_deref() == Some("authorized_user"))
-        .then_some(GCLOUD_LOGIN)
-}
-
-/// The `type` field of a Google credential file, from its parsed JSON; `None`
-/// when the file is missing, is not JSON, or has no string `type`.
-fn read_adc_type(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    json.get("type")?.as_str().map(str::to_owned)
 }
 
 /// A credentialed cache's signer: the cache credential's bearer `token`.

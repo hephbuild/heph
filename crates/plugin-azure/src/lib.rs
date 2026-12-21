@@ -9,7 +9,9 @@
 //!   (whose prefix the host hands it), and the ambient `AZURE_*` variables,
 //!   all read from the environment the host hands it in the open request,
 //!   never from the process;
-//! - the remedy for a refused Azure CLI login, `az login`;
+//! - which of those settings choose who signs ([`signs`]): none of them is
+//!   read, and one in heph's namespaces on a cache naming no credential is
+//!   refused ([`cache_objstore::SigningSetting`]);
 //! - the `https://` hosts of Blob Storage, ADLS Gen2 and Fabric
 //!   ([`HTTPS_HOSTS`]), which the host refuses as a plain HTTP cache and
 //!   rewrites onto `az://<container>@<account host>/…`;
@@ -17,13 +19,14 @@
 //!
 //! A cache naming a credential signs with that credential's bearer token and
 //! nothing else: no `HEPH_*` or ambient variable supplies a credential, and the
-//! token is asked of the host, which keeps and refreshes it.
+//! token is asked of the host, which keeps and refreshes it. A cache naming
+//! none sends its requests unsigned.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
 use cache_objstore::{
-    MaterialCredential, ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts,
-    classified_builder, config_on, ensure_rustls_provider_installed, env_prefixes, retry_config,
+    MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing, build_with_opts,
+    ensure_rustls_provider_installed, env_prefixes, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
@@ -32,15 +35,13 @@ use hplugin::credential::Material;
 #[cfg(test)]
 use object_store::ObjectStore;
 use object_store::ObjectStoreScheme;
-use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
+use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzureBuilder};
 #[cfg(test)]
 use object_store::path::Path as ObjPath;
 use std::sync::Arc;
 use url::Url;
 
 pub mod functions;
-
-classified_builder!(AzureBuilder(MicrosoftAzureBuilder) -> MicrosoftAzure, AzureCredential, "Azure");
 
 /// The material kind this backend accepts, by the name auth registers it
 /// under, and its one field.
@@ -80,9 +81,6 @@ pub const AZURE_ENV_PREFIX: &str = "HEPH_AZURE_";
 
 /// The label of these caches in telemetry and diagnostics.
 pub const KIND_LABEL: &str = "azure";
-
-/// The command that renews an Azure CLI login.
-pub const AZ_LOGIN: &str = "az login";
 
 /// The store name object_store gives its Azure errors, kept on the errors
 /// this plugin adds so they read alike.
@@ -185,70 +183,64 @@ pub fn open_backend(
     // The cache's own namespace first, then every Azure cache's: the most
     // specific one that says anything takes the store.
     let prefixes = env_prefixes(req, AZURE_ENV_PREFIX);
+    // No setting choosing who signs survives ([`signs`]): the cache's
+    // credential signs, or nothing does.
+    let signing = Signing {
+        signs,
+        credentialed: req.credentialed,
+    };
     let opts =
-        SchemeEnv::split::<AzureConfigKey>(&prefixes, req.env.iter().cloned())?.opts(url.scheme());
+        SchemeEnv::split_signing::<AzureConfigKey>(&prefixes, req.env.iter().cloned(), signing)?
+            .opts(url.scheme());
     // A cdylib has its own statics, so its own TLS provider.
     ensure_rustls_provider_installed();
     let builder = build_with_opts!(MicrosoftAzureBuilder, uri, opts).with_retry(retry_config());
-    let concurrency = req.concurrency.max(1);
-    if req.credentialed {
+    // Either way the store is handed its credential provider, so its build
+    // resolves none of its own (a CLI login, a managed identity).
+    let builder = if req.credentialed {
         // The cache's credential is its only identity, and the host owns its
         // remedy.
-        let store = builder
+        builder
+            .with_skip_signature(false)
             .with_credentials(Arc::new(MaterialCredential::new(
                 ctx,
                 STORE,
                 azure_credential,
             )))
-            .build()
-            .with_context(|| format!("build Azure store for {uri}"))?;
-        return Ok(ObjStoreBackend::new(
-            Box::new(store),
-            path,
-            None,
-            concurrency,
-        ));
-    }
-    let remedy = azure_cli_login_remedy(&builder);
-    let store = build_auth_classified(AzureBuilder(builder), uri)?;
+    } else {
+        builder
+            .with_skip_signature(true)
+            .with_credentials(Arc::new(NoCredential::new(STORE)))
+    };
+    let store = builder
+        .build()
+        .with_context(|| format!("build Azure store for {uri}"))?;
     Ok(ObjStoreBackend::new(
         Box::new(store),
         path,
-        remedy,
-        concurrency,
+        None,
+        req.concurrency.max(1),
     ))
 }
 
-/// The command that renews the credential `builder` resolves, when that is the
-/// Azure CLI's login (`az account get-access-token`): `az login`.
-///
-/// Mirrors object_store 0.14's `MicrosoftAzureBuilder::build`: the emulator
-/// and an unsigned store use no login; an explicit `CredentialType` decides
-/// outright; under `auto` (`resolve_credential_auto`) the CLI is the last
-/// configured choice, after any key, token, SAS or service principal — each
-/// taken when merely present, even empty, as object_store does.
-pub fn azure_cli_login_remedy(builder: &MicrosoftAzureBuilder) -> Option<&'static str> {
-    let get = |key| builder.get_config_value(&key);
-    if config_on(get(AzureConfigKey::UseEmulator)) || config_on(get(AzureConfigKey::SkipSignature))
-    {
-        return None;
-    }
-    let cli = match get(AzureConfigKey::CredentialType).as_deref() {
-        None | Some("auto") => {
-            config_on(get(AzureConfigKey::UseAzureCli))
-                && ![
-                    AzureConfigKey::FabricSessionToken,
-                    AzureConfigKey::Token,
-                    AzureConfigKey::AccessKey,
-                    AzureConfigKey::ClientId,
-                    AzureConfigKey::SasKey,
-                ]
-                .into_iter()
-                .any(|key| get(key).is_some())
-        }
-        Some(kind) => kind == "azure_cli",
-    };
-    cli.then_some(AZ_LOGIN)
+/// Whether an Azure setting chooses who signs: a key, a SAS, a token, a
+/// service principal, a managed identity, the CLI, a Fabric session, or the
+/// credential type. Where the account and container are and how to reach
+/// them is not. A setting object_store adds later counts as one until it is
+/// classified here.
+pub fn signs(key: &AzureConfigKey) -> bool {
+    !matches!(
+        key,
+        AzureConfigKey::AccountName
+            | AzureConfigKey::UseEmulator
+            | AzureConfigKey::Endpoint
+            | AzureConfigKey::UseFabricEndpoint
+            | AzureConfigKey::SkipSignature
+            | AzureConfigKey::ContainerName
+            | AzureConfigKey::DisableTagging
+            | AzureConfigKey::EncryptionKey
+            | AzureConfigKey::Client(_)
+    )
 }
 
 /// The cache credential's bearer token as the store's credential, asked of
