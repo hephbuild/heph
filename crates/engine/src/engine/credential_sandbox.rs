@@ -202,11 +202,7 @@ impl PidDirHold {
     fn take_at(dir: PathBuf) -> anyhow::Result<Self> {
         let lock_path = dir.join(PID_LOCK);
         for _ in 0..HOLD_ATTEMPTS {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)
-                .with_context(|| format!("creating {}", dir.display()))?;
+            create_pid_dir(&dir)?;
             let lock = match open_lock(&lock_path) {
                 Ok(f) => f,
                 // Swept between the mkdir and the open.
@@ -233,6 +229,29 @@ impl PidDirHold {
             "holding {}: a sweep removed it {HOLD_ATTEMPTS} times in a row",
             dir.display()
         )
+    }
+}
+
+/// Create the pid directory `dir` (`0700`) if it is missing, and its parent,
+/// the fetch root, which no sweep removes.
+///
+/// `dir` already existing is not an error, even when a sweep renames it away
+/// right after: [`PidDirHold::take_at`] finds that out from the lock file and
+/// starts over. A recursive create cannot be used for `dir` itself: it treats
+/// `EEXIST` as success only if the path is still a directory when it looks
+/// again, so a sweep landing between its `mkdir` and that look failed the hold.
+fn create_pid_dir(dir: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("creating {}", dir.display())),
     }
 }
 
@@ -1099,6 +1118,20 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(120))
             .expect("the race finished: no deadlock");
         assert!(ok, "a sweeper or holder thread failed");
+    }
+
+    /// A pid directory that `mkdir` found taken but that a sweep renamed away
+    /// before anyone looked again does not fail the hold's create step. A
+    /// dangling symlink holds the name the way that directory did: `mkdir`
+    /// says it exists, a `stat` says it does not.
+    #[test]
+    fn a_pid_dir_swept_after_its_mkdir_does_not_fail_the_create() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let root = fetch_root(tmp.path());
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let dir = root.join(i32::MAX.to_string());
+        std::os::unix::fs::symlink(root.join(".sweep-gone"), &dir).expect("symlink");
+        create_pid_dir(&dir).expect("EEXIST is left to the lock checks");
     }
 
     #[tokio::test]
