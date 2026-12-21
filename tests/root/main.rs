@@ -44,6 +44,7 @@ mod inspect_file_cli;
 mod json_cli;
 mod json_out_cli;
 mod json_print_gate;
+mod license_notice;
 mod lint_gate;
 mod log_cmd;
 mod lsp_lifecycle;

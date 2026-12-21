@@ -41,7 +41,10 @@ const (
 	// it by this name.
 	statusContext = "CLA"
 	// phrase accepts the CLA when it is a line of its own in a PR comment.
-	phrase = "I have read and accept the heph CLA"
+	phrase = "I have read and accept the heph CLA " + version
+	// version is CLA.md's. A new one asks everybody again, so an acceptance
+	// always says which text it is of.
+	version = "1.0"
 	// maxCommits is where GitHub stops listing a PR's commits.
 	maxCommits = 250
 	perPage    = 100
@@ -184,8 +187,10 @@ var (
 	htmlComment = regexp.MustCompile(`(?s)<!--.*?(?:-->|\z)`)
 	// The template's line, ticked, at the start of a line: neither quoted nor
 	// indented into a code block.
-	tickedBox = regexp.MustCompile(`(?mi)^ {0,3}[-*+] \[x\] I have read and accept the \[heph CLA\]\(https://github\.com/hephbuild/heph/blob/master/CLA\.md\)\.?[ \t]*$`)
-	said      = regexp.MustCompile(`(?mi)^ {0,3}` + regexp.QuoteMeta(phrase) + `\.?[ \t]*$`)
+	tickedBox = regexp.MustCompile(`(?mi)^ {0,3}[-*+] \[x\] ` + regexp.QuoteMeta(
+		"I have read and accept the [heph CLA "+version+"](https://github.com/hephbuild/heph/blob/master/CLA.md), for this contribution and my later ones",
+	) + `\.?[ \t]*$`)
+	said = regexp.MustCompile(`(?mi)^ {0,3}` + regexp.QuoteMeta(phrase) + `\.?[ \t]*$`)
 )
 
 func ticksBox(body string) bool   { return tickedBox.MatchString(visible(body)) }

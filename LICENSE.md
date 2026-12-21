@@ -1,6 +1,6 @@
-# heph License 1.0.0
+# PolyForm Shield License 1.0.0
 
-<https://github.com/hephbuild/heph/blob/master/LICENSE.md>
+<https://polyformproject.org/licenses/shield/1.0.0>
 
 ## Acceptance
 
@@ -30,43 +30,9 @@ The licensor grants you a patent license for the software that covers patent cla
 
 ## Noncompete
 
-Any purpose is a permitted purpose, except for providing:
-
-1. any product that competes with the software or any product the licensor or any of its affiliates provides using the software; or
-
-2. any derived product, whether or not it competes.
-
-## Derived Products
-
-A **derived product** is a product that contains or is based on the software or any substantial part of it, or that gives others access to the functionality of the software, with or without changes.  For example, each of these is a derived product:
-
-- the software, changed or not, offered under another name or brand, or as part of a larger product;
-
-- a hosted or managed service that runs the software for others, or whose value comes in substantial part from the software; and
-
-- a product built from a substantial part of the software's code, even for a different purpose or audience.
-
-A product can be a derived product even when it is provided free of charge.  [New Products](#new-products) and [Discontinued Products](#discontinued-products) do not permit derived products.
-
-## What Is Not a Derived Product
-
-None of these, by itself, makes a product a derived product:
-
-- using the software, with or without your own changes, within your company, including to build, test, and release your own products that do not contain it;
-
-- sharing complete, unchanged copies of the software free of charge, under its own name and these terms, including as a tool in a container image or development environment;
-
-- publishing the source code of your changes, under these terms, to contribute them to the software or to share them with other users, as long as you do not present the result as a product of your own;
-
-- providing plugins, extensions, integrations, or build definitions for use with the software, even if they contain the parts of the software meant for writing them, such as its plugin development kit; and
-
-- helping others set up, configure, or use their own copies of the software, whether or not they pay you.
-
-Providing plugins, extensions, integrations, build definitions, or help as described above does not, by itself, compete with the software either.
+Any purpose is a permitted purpose, except for providing any product that competes with the software or any product the licensor or any of its affiliates provides using the software.
 
 ## Competition
-
-A product competes with the software if it serves substantially the same purpose as the software, or as a significant part of it, for any of the same kinds of users, even if it also does other things, works differently, or is not a complete substitute.  For the software, those purposes include build systems, task runners, and services for build caching or remote execution of builds.
 
 Goods and services compete even when they provide functionality through different kinds of interfaces or for different technical platforms.  Applications can compete with services, libraries with plugins, frameworks with development tools, and so on, even if they're written in different programming languages or for different computer architectures.  Goods and services compete even when provided free of charge.  If you market a product as a practical substitute for the software or another product, it definitely competes.
 

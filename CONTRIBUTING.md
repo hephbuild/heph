@@ -75,8 +75,17 @@ Run `devenv build`, then point RustRover at:
 
 ## Licensing of contributions
 
-heph is published under the [heph License 1.0.0](LICENSE.md), and commercial licenses are available separately. The CLA lets your work be part of
-both. You keep the copyright in what you contribute.
+heph is published under the [PolyForm Shield License 1.0.0](LICENSE.md), and
+commercial licenses are available separately. The [CLA](CLA.md) lets the maintainer
+include your work in both, and change heph's license later, without asking each
+contributor. You keep the copyright in what you contribute.
 
-A pull request can't be merged until its author has accepted the CLA. If you
-contribute as part of your job, check that your employer allows it.
+By opening a pull request you accept the CLA for everything in it. The "CLA" check
+records that, and a pull request isn't merged until it passes. Everyone with a commit
+in the pull request must accept:
+
+- the author ticks the box in the pull request's description;
+- anyone else comments `I have read and accept the heph CLA 1.0`.
+
+heph's maintainers don't need to do either. If you contribute as part of your job,
+check that your employer allows it.

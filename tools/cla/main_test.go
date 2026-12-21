@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-const ticked = "- [x] I have read and accept the [heph CLA](https://github.com/hephbuild/heph/blob/master/CLA.md)."
+const ticked = "- [x] I have read and accept the [heph CLA 1.0](https://github.com/hephbuild/heph/blob/master/CLA.md), for this contribution and my later ones."
 
 type obj = map[string]any
 
@@ -140,6 +140,7 @@ func TestWhatCountsAsAcceptance(t *testing.T) {
 		"quoted":                {"> " + ticked, false},
 		"reworded":              {strings.Replace(ticked, "accept", "do not accept", 1), false},
 		"with a rider":          {ticked + " Except section 2.", false},
+		"another version":       {strings.Replace(ticked, "CLA 1.0", "CLA 0.9", 1), false},
 		"another document":      {strings.Replace(ticked, "hephbuild/heph", "ann/heph", 1), false},
 		"empty":                 {"", false},
 	} {
@@ -178,6 +179,23 @@ func TestTheTemplatesBoxIsTheOneRead(t *testing.T) {
 	}
 	if !ticksBox(strings.Replace(string(b), "[ ]", "[x]", 1)) {
 		t.Error("ticking the template's box is not read as acceptance")
+	}
+}
+
+// People accept a version by number, so the number must be the document's, and
+// CONTRIBUTING.md must quote the comment that works.
+func TestTheVersionIsTheDocuments(t *testing.T) {
+	for file, want := range map[string]string{
+		"../../CLA.md":          "\nVersion " + version + "\n",
+		"../../CONTRIBUTING.md": "`" + phrase + "`",
+	} {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s does not say %q", file, want)
+		}
 	}
 }
 

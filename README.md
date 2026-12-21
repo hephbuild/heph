@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="https://github.com/hephbuild/heph/actions/workflows/heph.yml?query=branch%3Amaster"><img src="https://github.com/hephbuild/heph/actions/workflows/heph.yml/badge.svg?branch=master" alt="CI status"></a>
-  <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-heph%20License%201.0.0-2d5bff" alt="License: heph License 1.0.0"></a>
+  <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-2d5bff" alt="License: PolyForm Shield 1.0.0"></a>
 </p>
 
 **heph is a build system and task runner for repositories of any language.** You
@@ -155,18 +155,17 @@ covers the development setup and the contributor agreement.
 
 ## License
 
-heph is source-available under the [heph License 1.0.0](LICENSE.md).
+heph is source-available under the [PolyForm Shield License 1.0.0](LICENSE.md).
 In short:
 
-- You can use and modify it for free, at work included, to build and ship your own
-  products. You can also share it, contribute to it, and write and sell plugins for
-  it.
-- You need a commercial license to offer a product that competes with heph, or one
-  that contains, rebrands or hosts it, even if it doesn't compete and even if it's
-  free. If you're not sure, or want a license, contact
-  [@raphaelvigee](https://github.com/raphaelvigee).
+- You can use and modify it for free, at work included, for any purpose except
+  providing a product that competes with heph. You can also share unchanged copies
+  for free, contribute to it, and write and sell plugins for it.
+- You need a commercial license to provide a product that competes with heph, such as
+  a rebranded fork or a hosted heph, even if it's free. If you're not sure, or want a
+  license, contact [@raphaelvigee](https://github.com/raphaelvigee).
 - It comes as is, without any warranty or liability.
 
 This summary is not the license; [LICENSE.md](LICENSE.md) is.
-[NOTICE.md](NOTICE.md) has the copyright notice and lists the third-party code
-under other licenses.
+[NOTICE.md](NOTICE.md) has the copyright notice, permissions beyond the license, and
+the third-party code under other licenses.
