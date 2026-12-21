@@ -21,8 +21,8 @@ use hplugin::hook::Hook;
 use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, asset_url, credential, release};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedHook, PluginComponents};
 use plugin_sdk::stabby::{
-    CreateConfig, create_entry, make_dyn_hook, make_plugin_functions, named_managed_driver,
-    named_presenters,
+    CreateConfig, create_entry, encode_credential_decl, make_dyn_hook, make_plugin_functions,
+    named_managed_driver, named_presenters,
 };
 
 plugin_sdk::export_host_entries!();
@@ -60,7 +60,9 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
 
     // `heph.<name>.release_asset`, declaring drivers under this plugin's
     // manifest name.
-    let defs = release::functions(&cfg.name);
+    let mut defs = release::functions(&cfg.name);
+    // `heph.<name>.cli_token`, `job_token`, `actions_id_token`, `present`.
+    defs.extend(credential::functions(&cfg.name));
     let (functions, function_handle) = make_plugin_functions(&cfg.name, defs)?;
 
     let mut drivers = stabby::vec::Vec::new();
@@ -73,6 +75,9 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         function_handle: function_handle.into(),
         // `gh.git`: a credential through the git credential-helper protocol.
         presenters: named_presenters(credential::presenters()),
+        // `gh.actions`, both a CI detector (`ci:gh.actions`) and an
+        // identity-token provider.
+        credential_decl: encode_credential_decl(&credential::credential_decl())?,
         ..PluginComponents::empty()
     })
 }

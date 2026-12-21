@@ -882,6 +882,9 @@ impl BuildState {
                 note.credential.clone_from(credential);
                 note.skips.clone_from(skips);
             }
+            // A refresh-ahead step: its failures reach the user as `warn!`
+            // lines and in the target's failure report (R-I8).
+            BuildEventKind::CredentialRefresh(_) => {}
             // Folded by `dash`: the gauges are the pool's own report.
             BuildEventKind::PoolUsage { .. } => {}
             // The Outputs tab's groups; nothing draws the tab yet.

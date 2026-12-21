@@ -14,6 +14,7 @@
 //! Every type that crosses the seam is plain data (`serde` both ways), so the
 //! same calls can later be encoded across a cdylib boundary unchanged.
 
+pub mod declare;
 pub mod kit;
 pub mod source;
 
@@ -37,7 +38,19 @@ pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
 /// The one type in heph that holds a secret. It is never hashed, never packed
 /// into an artifact, never put on the event stream, never printed by `inspect`,
 /// and its `Debug` deliberately shows only field *names*. Its serde form is the
-/// credential store's disk format: it must not change.
+/// credential store's disk format, and what a presenter plugin decodes across
+/// the seam: it must not change.
+///
+/// A field is added only as `#[serde(default, skip_serializing_if = …)]`, as
+/// `env_digest` and `expiry_note` are: an entry written before it still loads,
+/// and material that leaves it unset serializes byte for byte as it did
+/// before the field existed.
+///
+/// [`ExpiryNote`] and [`NoJwtExp`] are closed enums: a variant a newer heph
+/// added does not decode in an older one. The cost was accepted, as each
+/// reader fails safe: the store drops an entry it cannot decode, a miss that
+/// acquires again, and a presenter plugin's decode fails loudly with an error
+/// naming the request.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Material {
     /// Named string values, reachable from a presentation as `${<name>}`.
@@ -48,6 +61,87 @@ pub struct Material {
     /// Absolute expiry, in Unix seconds. `None` means the source reported none
     /// and the declaration set no `ttl`.
     pub expires_at: Option<u64>,
+    /// Set by a source whose material, or the request that fetched it, was
+    /// derived from host environment values its declaration names (an `env`
+    /// source's names, a `$VAR` in an http template; D22): a digest of those
+    /// values. The `HOME` an acquire is handed and `~` expansion do not count.
+    ///
+    /// The host never persists such material to the disk tier, whatever its
+    /// expiry: on a reused machine the next job's environment is another
+    /// identity. It folds the digest into the key the material was acquired
+    /// under, so a credential acquired through it keys apart when the values
+    /// change, and strips it before the material goes anywhere else.
+    ///
+    /// Serde-defaulted and left out when unset: material from a source that
+    /// predates it reads as derived from nothing, and the disk format of every
+    /// entry the host may write is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_digest: Option<String>,
+    /// Where `expires_at` came from, when it is not simply what the source
+    /// reported, or why a source that reads one found none. `heph auth
+    /// explain` names it (R-D13). It selects nothing and reaches no hash.
+    ///
+    /// Serde-defaulted and left out when unset, like `env_digest`: an entry
+    /// written before it reads as "as reported", and every entry without one
+    /// keeps its disk form byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_note: Option<ExpiryNote>,
+}
+
+/// [`Material::expiry_note`]: what heph knows about where an expiry came
+/// from. Absent means the source reported `expires_at` as it is (or reported
+/// none and nothing filled one in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryNote {
+    /// A declared `ttl` (the source's or the credential's) filled it in.
+    Ttl,
+    /// The `exp` claim of the JWT the source's `expires = {"jwt_exp": …}`
+    /// names (R-D11).
+    JwtExp,
+    /// The source names a JWT for its expiry and the JWT gave none usable, so
+    /// the material has no expiry (R-D11).
+    NoJwtExp(NoJwtExp),
+}
+
+/// Why a JWT gave no expiry (R-D11). Carries no byte of the token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoJwtExp {
+    /// The named field is absent, or not a string.
+    NotAString,
+    /// Not three `.`-separated segments: opaque, or encrypted (JWE).
+    NotAJwt,
+    /// The payload is over the size a JWT's claims may take.
+    TooLarge,
+    /// The payload is not base64url.
+    NotBase64,
+    /// The payload is not a JSON object.
+    NotJson,
+    /// The claims have no `exp`.
+    NoExp,
+    /// `exp` is not a non-negative whole number of seconds.
+    NotAnInteger,
+    /// `exp` is not after now.
+    Past,
+    /// `exp` is too far from now to be a short-lived token's expiry.
+    TooFar,
+}
+
+impl std::fmt::Display for NoJwtExp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAString => "the field is missing or not a string",
+            Self::NotAJwt => "it is not a JWT (three dot-separated segments)",
+            Self::TooLarge => "its payload is over 16 KiB",
+            Self::NotBase64 => "its payload is not base64url",
+            Self::NotJson => "its payload is not a JSON object",
+            Self::NoExp => "its claims have no `exp`",
+            Self::NotAnInteger => "its `exp` is not a whole number of seconds",
+            Self::Past => "its `exp` has passed",
+            Self::TooFar => "its `exp` is more than a year away",
+        })
+    }
 }
 
 /// Names only. A `{material:?}` in a log line, a span field or a panic message
@@ -59,6 +153,8 @@ impl std::fmt::Debug for Material {
             .field("fields", &self.fields.keys().collect::<Vec<_>>())
             .field("files", &self.files.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
+            .field("env_derived", &self.env_digest.is_some())
+            .field("expiry_note", &self.expiry_note)
             .finish()
     }
 }
@@ -73,16 +169,25 @@ impl Material {
     /// The margin shrinks for genuinely short-lived material: a token whose total
     /// life is under a minute would otherwise be born unusable, and those are
     /// exactly the credentials a callback presentation exists to serve.
+    ///
+    /// An `expires_at` too far out for a `SystemTime` is no expiry (R-I15).
     pub fn usable_at(&self, now: SystemTime, acquired_at: SystemTime) -> bool {
-        let Some(expires_at) = self.expires_at else {
+        let Some(expiry) = self.expiry() else {
             return true;
         };
-        let expiry = UNIX_EPOCH + Duration::from_secs(expires_at);
         let lifetime = expiry.duration_since(acquired_at).unwrap_or(Duration::ZERO);
         let margin = SKEW_MARGIN.min(lifetime / 2);
         expiry
             .checked_sub(margin)
             .is_some_and(|usable_until| now < usable_until)
+    }
+
+    /// The absolute expiry as a wall time, or `None` when there is none.
+    ///
+    /// `expires_at` comes from a source, so it can be any `u64`: one past what a
+    /// `SystemTime` holds is treated as no expiry rather than a panic (R-I15).
+    pub fn expiry(&self) -> Option<SystemTime> {
+        UNIX_EPOCH.checked_add(Duration::from_secs(self.expires_at?))
     }
 
     /// Every secret string in this material, for the log redactor.
@@ -167,8 +272,9 @@ pub struct PresenterDecl {
     /// each.
     pub files: Vec<String>,
     /// A subdirectory of the presentation directory the presenter's files go
-    /// into instead (e.g. a tool whose config variable names a directory).
-    /// One of its own [`owned_names`](Self::owned_names).
+    /// into instead (e.g. a tool whose config variable names a directory),
+    /// and of the consumer's directory its [`merged_files`](Self::merged_files)
+    /// go into. One of its own [`owned_names`](Self::owned_names).
     pub subdir: Option<String>,
     /// Keys of the config sections it hands its [`merge`](CredentialPresenter::merge).
     pub config_keys: Vec<String>,
@@ -176,6 +282,14 @@ pub struct PresenterDecl {
     pub merged_files: Vec<String>,
     /// Helper shims the host writes for it, by executable name.
     pub shims: Vec<String>,
+    /// Helper shims named once per credential: each `<name>` here is
+    /// rendered as [`credential_shim`]`(name, credential)`, which the host
+    /// checks against the credential presented. For a tool that resolves a
+    /// helper by executable name from one document merged across a
+    /// consumer's credentials: the document names each credential's own
+    /// shim, so every request reaches the credential that declared it.
+    #[serde(default)]
+    pub credential_shims: Vec<String>,
     /// The material fields it reads.
     pub accepts: Vec<AcceptedField>,
     /// Whether it answers helper requests ([`CredentialPresenter::respond`]).
@@ -338,6 +452,105 @@ pub fn helper_union<'a>(
     let names = presenters.iter().map(|(c, _)| ParamType::literal(*c));
     let dicts = presenters.iter().map(|(c, f)| helper_dict_ty(c, f));
     ParamType::union(names.chain(dicts).chain([any_helper()]).collect())
+}
+
+/// What a plugin declares about credentials as a whole, beside any presenter
+/// it has: a plugin with no presenter may declare these. The host reads it
+/// once, at registration, and refuses a clash with any registered plugin's,
+/// whichever registered first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCredentialDecl {
+    /// The CI systems the plugin recognizes, each named by a source's `when =
+    /// "ci:<plugin>.<name>"` (or `ci:<plugin>`, for an empty name), the way
+    /// every plugin component is named: each name once.
+    #[serde(default)]
+    pub ci_detectors: Vec<CiDetector>,
+    /// The identity-token providers the plugin's functions mint for, each
+    /// referenced as `<plugin>.<name>` (or `<plugin>`, for an empty name) by
+    /// a source-constructing function (the auth plugin's
+    /// `oidc("<plugin>.<name>")`, for example): each reference once, and each
+    /// function one the plugin registers.
+    #[serde(default)]
+    pub id_token_providers: Vec<IdTokenProvider>,
+}
+
+impl PluginCredentialDecl {
+    /// Whether it declares nothing.
+    pub fn is_empty(&self) -> bool {
+        self.ci_detectors.is_empty() && self.id_token_providers.is_empty()
+    }
+}
+
+/// A CI system a plugin recognizes by one environment variable the system
+/// sets on every job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiDetector {
+    /// As a plugin declares it, the local name: `when =
+    /// "ci:<plugin>.<name>"` (`ci:<plugin>` when empty). As the host's
+    /// registry ([`Reservations::ci_detectors`]) lists it, that whole
+    /// `<plugin>.<name>`.
+    pub name: String,
+    /// The variable the system sets.
+    pub env: String,
+    /// The value it holds, compared with ASCII case folded; `None` accepts
+    /// any non-empty value.
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+impl CiDetector {
+    /// A detector matching any non-empty `env`.
+    pub fn new(name: &str, env: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            env: env.to_string(),
+            value: None,
+        }
+    }
+
+    /// Match only when `env` holds `value`.
+    #[must_use]
+    pub fn value(mut self, value: &str) -> Self {
+        self.value = Some(value.to_string());
+        self
+    }
+
+    /// Whether this job runs in the system, reading the host environment
+    /// through `env` (the context the caller was handed).
+    pub fn detects(&self, env: &dyn Fn(&str) -> Option<String>) -> bool {
+        env(&self.env).is_some_and(|v| match &self.value {
+            Some(want) => v.eq_ignore_ascii_case(want),
+            None => !v.is_empty(),
+        })
+    }
+}
+
+/// An identity-token provider: minted by `function`, a function of the
+/// declaring plugin, called with the source constructor's arguments. A
+/// source names it the way every plugin component is named: `<plugin>` when
+/// `name` is empty, `<plugin>.<name>` otherwise
+/// ([`component_name`](crate::function::component_name)), so
+/// `heph.auth.oidc("<plugin>.<name>", …)`. There is no default provider: a
+/// source always names one.
+///
+/// Decoding ignores fields it does not know, so a declaration an older
+/// plugin wrote (with the `available` rules a bare `oidc()` once read) still
+/// loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdTokenProvider {
+    /// The local name.
+    pub name: String,
+    /// The local name of the plugin function, `heph.<plugin>.<function>`.
+    pub function: String,
+}
+
+impl IdTokenProvider {
+    pub fn new(name: &str, function: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            function: function.to_string(),
+        }
+    }
 }
 
 /// A key a presentation claims of its presenter on a consumer: two
@@ -598,14 +811,17 @@ pub fn is_reserved_env_name(name: &str) -> bool {
 /// declared it: the union of every declaration's
 /// [`content_selectors`](PresenterDecl::content_selectors),
 /// [`env_prefixes`](PresenterDecl::env_prefixes),
-/// [`owned_names`](PresenterDecl::owned_names) and
-/// [`kinds`](PresenterDecl::kinds).
+/// [`owned_names`](PresenterDecl::owned_names),
+/// [`kinds`](PresenterDecl::kinds), and every plugin's
+/// [`ci_detectors`](PluginCredentialDecl::ci_detectors). Identity-token
+/// providers name plugin functions, so the function registry holds them
+/// ([`FunctionRegistry::id_token_provider`](crate::function::FunctionRegistry::id_token_provider)).
 ///
 /// Every check of a declaration or a render is against the whole set, so a
 /// reservation binds a presenter registered before the one that declared it
 /// as much as one registered after: the outcome does not depend on the order
 /// plugins load in.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reservations {
     /// Uppercased → as declared.
     selectors: BTreeMap<String, String>,
@@ -617,6 +833,10 @@ pub struct Reservations {
     kinds: Vec<source::MaterialKindDecl>,
     /// Kind name → the component that declared it.
     kind_owners: BTreeMap<String, String>,
+    /// Every CI detector, named `<plugin>.<local>`, sorted by name.
+    ci_detectors: Vec<CiDetector>,
+    /// CI detector name → the plugin that declared it.
+    ci_detector_owners: BTreeMap<String, String>,
 }
 
 impl Reservations {
@@ -714,9 +934,51 @@ impl Reservations {
         Ok(())
     }
 
+    /// Add what `plugin` declares as a whole. Each CI detector is registered
+    /// under [`component_name`](crate::function::component_name)`(plugin,
+    /// local)`, the way every plugin component is named, so `when =
+    /// "ci:<plugin>.<local>"`. A local name breaking
+    /// [`NAME_RULE`](crate::function::NAME_RULE), a detector with no
+    /// variable, and one name registered twice are refused. Callers add to a
+    /// copy and keep it only on success: an error leaves this half-added.
+    pub fn add_plugin(&mut self, plugin: &str, decl: &PluginCredentialDecl) -> anyhow::Result<()> {
+        use crate::function::{NAME_RULE, component_name, is_valid_name_segment};
+        for d in &decl.ci_detectors {
+            if !d.name.is_empty() && !is_valid_name_segment(&d.name) {
+                anyhow::bail!(
+                    "plugin `{plugin}` declares a CI detector with local name {:?}; a local name \
+                     must match `{NAME_RULE}` (or be empty, to be reachable as `ci:{plugin}`)",
+                    d.name
+                );
+            }
+            let name = component_name(plugin, &d.name);
+            if d.env.is_empty() {
+                anyhow::bail!("plugin `{plugin}` declares the CI detector `{name}` on no variable");
+            }
+            if let Some(owner) = self.ci_detector_owners.get(&name) {
+                anyhow::bail!(
+                    "plugin `{plugin}` declares the CI detector `{name}`, which plugin `{owner}` \
+                     already declares"
+                );
+            }
+            self.ci_detector_owners
+                .insert(name.clone(), plugin.to_string());
+            let at = self.ci_detectors.partition_point(|c| c.name < name);
+            self.ci_detectors
+                .insert(at, CiDetector { name, ..d.clone() });
+        }
+        Ok(())
+    }
+
     /// Every registered material kind, sorted by name.
     pub fn kinds(&self) -> &[source::MaterialKindDecl] {
         &self.kinds
+    }
+
+    /// Every registered CI detector, sorted by name, each [`CiDetector::name`]
+    /// the `<plugin>.<local>` that `when = "ci:<name>"` spells.
+    pub fn ci_detectors(&self) -> &[CiDetector] {
+        &self.ci_detectors
     }
 
     /// The content selector `name` is, as declared, compared with ASCII case
@@ -835,6 +1097,17 @@ fn check_case_collisions<'a>(
     Ok(())
 }
 
+/// The executable name a [`credential_shims`](PresenterDecl::credential_shims)
+/// `name` takes for `credential` (its address): `<name>-<tag>`, the tag 12
+/// hex digits of a hash of the address. Two credentials of one consumer get
+/// two names, so a document merged across them can point each entry at its
+/// own credential's shim. A function of the address alone: the presenter
+/// renders it, the host checks it, and a driver may recompute it.
+pub fn credential_shim(name: &str, credential: &str) -> String {
+    let h = xxhash_rust::xxh3::xxh3_64(credential.as_bytes());
+    format!("{name}-{:012x}", h >> 16)
+}
+
 /// Check a presenter's declaration at registration (D20, E7), against every
 /// registered presenter's reservations, its own included.
 pub fn check_declaration(
@@ -870,6 +1143,7 @@ pub fn check_declaration(
         .iter()
         .chain(&decl.merged_files)
         .chain(&decl.shims)
+        .chain(&decl.credential_shims)
         .chain(&decl.subdir)
     {
         validate_file_name(name)
@@ -892,7 +1166,15 @@ pub fn check_declaration(
         res,
         Some(component),
     )?;
-    check_case_collisions(component, decl.shims.iter().map(String::as_str), res, None)?;
+    check_case_collisions(
+        component,
+        decl.shims
+            .iter()
+            .chain(&decl.credential_shims)
+            .map(String::as_str),
+        res,
+        None,
+    )?;
     check_helper_fields(component, &decl.helper_fields)
 }
 
@@ -929,12 +1211,37 @@ fn check_helper_fields(component: &str, fields: &[HelperField]) -> anyhow::Resul
 
 /// Check what a presenter rendered against its declaration, before anything
 /// is written (D20). A templated presenter's names are checked against the
-/// reserved sets instead.
+/// reserved sets instead. No credential is known here, so a
+/// [`credential_shims`](PresenterDecl::credential_shims) shim is refused:
+/// [`check_presented`] checks a render for one credential.
 pub fn check_rendered(
     component: &str,
     decl: &PresenterDecl,
     res: &Reservations,
     rendered: &Rendered,
+) -> anyhow::Result<()> {
+    check_rendered_as(component, decl, res, rendered, None)
+}
+
+/// [`check_rendered`] for a render of `credential` (its address): a
+/// [`credential_shims`](PresenterDecl::credential_shims) shim must be the
+/// one [`credential_shim`] names for it.
+pub fn check_presented(
+    component: &str,
+    decl: &PresenterDecl,
+    res: &Reservations,
+    rendered: &Rendered,
+    credential: &str,
+) -> anyhow::Result<()> {
+    check_rendered_as(component, decl, res, rendered, Some(credential))
+}
+
+fn check_rendered_as(
+    component: &str,
+    decl: &PresenterDecl,
+    res: &Reservations,
+    rendered: &Rendered,
+    credential: Option<&str>,
 ) -> anyhow::Result<()> {
     let size: usize = rendered.files.values().map(Vec::len).sum::<usize>()
         + rendered
@@ -973,7 +1280,8 @@ pub fn check_rendered(
         Some(component),
     )?;
     for shim in &rendered.shims {
-        if !decl.shims.contains(shim) {
+        let own = |name: &String| credential.is_some_and(|c| *shim == credential_shim(name, c));
+        if !decl.shims.contains(shim) && !decl.credential_shims.iter().any(own) {
             anyhow::bail!(
                 "presenter `{component}` asked for the helper shim `{shim}`, which it does not \
                  declare"
@@ -1065,6 +1373,26 @@ pub fn declared_names(decl: &PresenterDecl) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usable_at_does_not_panic_on_a_huge_expiry() {
+        let now = SystemTime::now();
+        for expires_at in [u64::MAX, u64::MAX / 2] {
+            let m = Material {
+                expires_at: Some(expires_at),
+                ..Material::default()
+            };
+            // Too far out for a `SystemTime`: no expiry, so usable.
+            assert!(m.usable_at(now, now), "expires_at = {expires_at}");
+        }
+        // An ordinary expiry still works both ways.
+        let soon = Material {
+            expires_at: Some(10),
+            ..Material::default()
+        };
+        assert!(!soon.usable_at(now, UNIX_EPOCH));
+        assert!(soon.usable_at(UNIX_EPOCH, UNIX_EPOCH));
+    }
 
     fn decl_env(names: &[&str]) -> PresenterDecl {
         PresenterDecl {
@@ -1211,6 +1539,45 @@ mod tests {
             err_text(check_rendered("p.x", &decl, &res(), &r))
                 .contains(&RENDERED_MAX_BYTES.to_string())
         );
+    }
+
+    /// A per-credential shim is the one its name takes for the credential
+    /// presented, and no other: not the bare name, not another credential's,
+    /// not with no credential known.
+    #[test]
+    fn a_credential_shim_is_the_presented_credentials_own() {
+        let decl = PresenterDecl {
+            credential_shims: vec!["tool-helper".to_string()],
+            ..PresenterDecl::default()
+        };
+        let shim = |name: String| Rendered {
+            shims: vec![name],
+            ..Rendered::default()
+        };
+        let a = credential_shim("tool-helper", "//auth:a");
+        let b = credential_shim("tool-helper", "//auth:b");
+        assert_ne!(a, b);
+        assert!(a.starts_with("tool-helper-"), "{a}");
+        assert_eq!(a.len(), "tool-helper-".len() + 12, "{a}");
+        assert_eq!(a, credential_shim("tool-helper", "//auth:a"), "stable");
+        assert!(check_presented("p.x", &decl, &res(), &shim(a.clone()), "//auth:a").is_ok());
+        for (row, name, credential) in [
+            ("another credential's", b.clone(), Some("//auth:a")),
+            ("the bare name", "tool-helper".to_string(), Some("//auth:a")),
+            ("no credential known", a.clone(), None),
+        ] {
+            let r = match credential {
+                Some(c) => check_presented("p.x", &decl, &res(), &shim(name), c),
+                None => check_rendered("p.x", &decl, &res(), &shim(name)),
+            };
+            assert!(err_text(r).contains("does not declare"), "{row}");
+        }
+        // Its name is a file name like any shim's.
+        let bad = PresenterDecl {
+            credential_shims: vec!["a/b".to_string()],
+            ..PresenterDecl::default()
+        };
+        assert!(check_declaration("p.x", &bad, &res()).is_err());
     }
 
     #[test]
@@ -1385,6 +1752,104 @@ mod tests {
         assert_eq!(names, ["a_kind", "pair"]);
     }
 
+    fn detecting(detectors: Vec<CiDetector>) -> PluginCredentialDecl {
+        PluginCredentialDecl {
+            ci_detectors: detectors,
+            ..PluginCredentialDecl::default()
+        }
+    }
+
+    fn plugins(decls: &[(&str, &PluginCredentialDecl)]) -> anyhow::Result<Reservations> {
+        let mut r = Reservations::default();
+        for (plugin, decl) in decls {
+            r.add_plugin(plugin, decl)?;
+        }
+        Ok(r)
+    }
+
+    /// G8: a CI detector is named as every plugin component is,
+    /// `<plugin>.<local>` (`<plugin>` for no local name), so two plugins'
+    /// same local name are two detectors; one plugin naming one twice, a
+    /// local name off the naming rule and a detector on no variable are
+    /// refused. The registered ones are listed by that name. A plugin
+    /// declares them with no presenter.
+    #[test]
+    fn a_ci_detector_is_named_plugin_dot_local() {
+        let a = detecting(vec![CiDetector::new("zeta", "ZETA").value("true")]);
+        let r = plugins(&[
+            ("a", &a),
+            ("b", &detecting(vec![CiDetector::new("zeta", "OTHER")])),
+            ("c", &detecting(vec![CiDetector::new("", "C_CI")])),
+            ("d", &detecting(vec![CiDetector::new("d", "D_CI")])),
+        ])
+        .expect("one name each");
+        let names: Vec<(&str, &str)> = r
+            .ci_detectors()
+            .iter()
+            .map(|d| (d.name.as_str(), d.env.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("a.zeta", "ZETA"),
+                ("b.zeta", "OTHER"),
+                ("c", "C_CI"),
+                ("d", "D_CI")
+            ]
+        );
+        assert_eq!(r.ci_detectors()[0].value.as_deref(), Some("true"));
+
+        for twice in [
+            vec![
+                CiDetector::new("zeta", "ZETA"),
+                CiDetector::new("zeta", "Z"),
+            ],
+            // No local name and the plugin's own are one name.
+            vec![CiDetector::new("", "ZETA"), CiDetector::new("a", "Z")],
+        ] {
+            let e = err_text(plugins(&[("a", &detecting(twice))]));
+            assert!(e.contains("which plugin `a` already declares"), "{e}");
+        }
+        for (bad, want) in [
+            (CiDetector::new("a:b", "X"), "local name \"a:b\""),
+            (CiDetector::new("a.b", "X"), "local name \"a.b\""),
+            (CiDetector::new("GitHub", "X"), "local name \"GitHub\""),
+            (
+                CiDetector::new("a_ci", ""),
+                "the CI detector `x.a_ci` on no variable",
+            ),
+        ] {
+            let e = err_text(plugins(&[("x", &detecting(vec![bad.clone()]))]));
+            assert!(e.contains(want), "{bad:?}: {e}");
+        }
+    }
+
+    /// G8: a detector with a value matches it with ASCII case folded; one
+    /// without matches any non-empty value.
+    #[test]
+    fn a_ci_detector_reads_its_variable() {
+        let env = |v: Option<&'static str>| move |_: &str| v.map(str::to_string);
+        let valued = CiDetector::new("x", "X").value("true");
+        for (v, want) in [
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some("1"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(valued.detects(&env(v)), want, "valued, {v:?}");
+        }
+        let any = CiDetector::new("x", "X");
+        for (v, want) in [
+            (Some("1"), true),
+            (Some("false"), true),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(any.detects(&env(v)), want, "any, {v:?}");
+        }
+    }
+
     struct Panics;
 
     impl CredentialPresenter for Panics {
@@ -1436,6 +1901,8 @@ mod tests {
             fields: BTreeMap::from([("token".to_string(), "s3cr3t-value".to_string())]),
             files: BTreeMap::new(),
             expires_at: None,
+            env_digest: None,
+            expiry_note: None,
         };
         let text = format!("{m:?}");
         assert!(text.contains("token") && !text.contains("s3cr3t"), "{text}");
@@ -1555,5 +2022,65 @@ mod tests {
         );
         // The unresolved type is looser than any resolved one.
         assert!(helper_ty().matches(&m(&[("presenter", s("p.a")), ("x", s("y"))])));
+    }
+
+    /// FQ12: `expiry_note` keeps the disk format. Unset, material serializes
+    /// to exactly the bytes it did before the field existed; an entry
+    /// written then loads with it unset; set, it round-trips.
+    #[test]
+    fn expiry_note_unset_keeps_the_bytes_and_old_entries_load() {
+        let encode = |m: &Material| serde_json::to_string(m).expect("encode");
+        let decode = |s: &str| serde_json::from_str::<Material>(s).expect("decode");
+        let m = Material {
+            fields: BTreeMap::from([("token".to_owned(), "t".to_owned())]),
+            files: BTreeMap::from([("key".to_owned(), PathBuf::from("/s/key"))]),
+            expires_at: Some(1_900_000_000),
+            env_digest: None,
+            expiry_note: None,
+        };
+        let old = r#"{"fields":{"token":"t"},"files":{"key":"/s/key"},"expires_at":1900000000}"#;
+        assert_eq!(encode(&m), old);
+
+        let loaded = decode(old);
+        assert_eq!(loaded.expiry_note, None);
+        assert_eq!(loaded.expires_at, Some(1_900_000_000));
+
+        for note in [
+            ExpiryNote::Ttl,
+            ExpiryNote::JwtExp,
+            ExpiryNote::NoJwtExp(NoJwtExp::TooFar),
+        ] {
+            let with = Material {
+                expiry_note: Some(note),
+                ..m.clone()
+            };
+            assert_eq!(decode(&encode(&with)).expiry_note, Some(note));
+        }
+    }
+
+    /// The closed-enum cost the `Material` doc records: a note an older heph
+    /// does not know fails the decode rather than loading as something else.
+    #[test]
+    fn an_unknown_expiry_note_fails_the_decode() {
+        let entry = r#"{"fields":{},"files":{},"expires_at":1,"expiry_note":"from_the_future"}"#;
+        assert!(serde_json::from_str::<Material>(entry).is_err());
+    }
+
+    /// The declaration encodes as `{name, function}`, and one an older
+    /// plugin wrote with the `available` rules a bare `oidc()` once read
+    /// still decodes: the rules are ignored, not refused.
+    #[test]
+    fn an_id_token_provider_decodes_with_or_without_availability_rules() {
+        let json = r#"{"name":"x_ci","function":"mint"}"#;
+        let p: IdTokenProvider = serde_json::from_str(json).expect("decode");
+        assert_eq!(p, IdTokenProvider::new("x_ci", "mint"));
+        assert_eq!(serde_json::to_string(&p).expect("encode"), json);
+        let older = r#"{"name":"x_ci","function":"mint","available":[{"env":["A"],"files":[{"env":"F"}]}]}"#;
+        let p: IdTokenProvider = serde_json::from_str(older).expect("decode");
+        assert_eq!(p, IdTokenProvider::new("x_ci", "mint"));
+        let decl: PluginCredentialDecl =
+            serde_json::from_str(&format!(r#"{{"id_token_providers":[{older}]}}"#))
+                .expect("decode the plugin declaration");
+        assert_eq!(decl.id_token_providers, [p]);
     }
 }

@@ -391,6 +391,28 @@ pub trait FunctionCaller: Send + Sync {
 /// check; the LSP completes them as namespaces.
 pub const STATIC_NAMESPACES: &[&str] = &["core", "types"];
 
+/// The rule a plugin name and a component's local name follow: an identifier
+/// segment, so `<plugin>.<local>` stays unambiguous.
+pub const NAME_RULE: &str = "[a-z_][a-z0-9_]*";
+
+/// Whether `name` matches [`NAME_RULE`].
+pub fn is_valid_name_segment(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The name every plugin component is reachable under: `<plugin>` when the
+/// component reports no local name (or its plugin's own), `<plugin>.<local>`
+/// otherwise.
+pub fn component_name(plugin: &str, local: &str) -> String {
+    if local.is_empty() || local == plugin {
+        plugin.to_string()
+    } else {
+        format!("{plugin}.{local}")
+    }
+}
+
 /// Every plugin's exposed functions: plugin name → function name → handler.
 /// Built by the engine while plugins register, then sealed (see
 /// [`FunctionSlot`]). Ordered maps, so every listing is sorted by plugin, then
@@ -398,6 +420,9 @@ pub const STATIC_NAMESPACES: &[&str] = &["core", "types"];
 #[derive(Default)]
 pub struct FunctionRegistry {
     map: BTreeMap<String, BTreeMap<String, RegisteredFn>>,
+    /// Identity-token provider reference ([`component_name`]) → (plugin, the
+    /// function minting its tokens).
+    id_token_providers: BTreeMap<String, (String, String)>,
     /// The named types ([`ParamType::Named`]) the host has defined, by name.
     types: BTreeMap<String, ParamType>,
     /// The signatures as declared, of the functions whose signature names a
@@ -413,6 +438,48 @@ impl FunctionRegistry {
     /// type is held resolved against the types defined so far
     /// ([`define_type`](Self::define_type)).
     pub fn insert(&mut self, plugin: &str, defs: Vec<PluginFnDef>) -> anyhow::Result<()> {
+        self.insert_with(plugin, defs, &[])
+    }
+
+    /// [`insert`](Self::insert), plus the identity-token providers `plugin`
+    /// declares ([`PluginCredentialDecl::id_token_providers`](crate::credential::PluginCredentialDecl::id_token_providers)),
+    /// each reachable as [`component_name`]`(plugin, local)`, the way every
+    /// plugin component is named. All or nothing: a provider whose function
+    /// is not among `defs`, whose local name breaks [`NAME_RULE`], or whose
+    /// reference the plugin declares twice, is refused too.
+    pub fn insert_with(
+        &mut self,
+        plugin: &str,
+        defs: Vec<PluginFnDef>,
+        providers: &[crate::credential::IdTokenProvider],
+    ) -> anyhow::Result<()> {
+        let mut refs = Vec::with_capacity(providers.len());
+        for p in providers {
+            if !p.name.is_empty() && !is_valid_name_segment(&p.name) {
+                anyhow::bail!(
+                    "plugin {plugin:?} declares an identity-token provider with local name {:?}; \
+                     a local name must match `{NAME_RULE}` (or be empty, to be reachable as \
+                     {plugin:?})",
+                    p.name
+                );
+            }
+            let reference = component_name(plugin, &p.name);
+            if !defs.iter().any(|d| d.name == p.function) {
+                anyhow::bail!(
+                    "plugin {plugin:?} declares the identity-token provider `{reference}` as its \
+                     function {:?}, which it does not export",
+                    p.function
+                );
+            }
+            if refs.iter().any(|(r, _)| *r == reference)
+                || self.id_token_providers.contains_key(&reference)
+            {
+                anyhow::bail!(
+                    "plugin {plugin:?} declares the identity-token provider `{reference}` twice"
+                );
+            }
+            refs.push((reference, p.function.clone()));
+        }
         if defs.is_empty() {
             return Ok(());
         }
@@ -445,6 +512,10 @@ impl FunctionRegistry {
         }
         self.map.insert(plugin.to_string(), fns);
         self.declared.extend(declared);
+        for (reference, function) in refs {
+            self.id_token_providers
+                .insert(reference, (plugin.to_string(), function));
+        }
         Ok(())
     }
 
@@ -482,6 +553,25 @@ impl FunctionRegistry {
     /// Look up a single function by plugin + function name.
     pub fn get(&self, plugin: &str, func: &str) -> Option<&RegisteredFn> {
         self.map.get(plugin).and_then(|m| m.get(func))
+    }
+
+    /// The `(plugin, function)` that mints identity tokens for the provider
+    /// `reference` (`<plugin>` or `<plugin>.<local>`), if a registered plugin
+    /// declares it.
+    pub fn id_token_provider(&self, reference: &str) -> Option<(&str, &str)> {
+        self.id_token_providers
+            .get(reference)
+            .map(|(p, f)| (p.as_str(), f.as_str()))
+    }
+
+    /// Every registered identity-token provider reference, sorted.
+    pub fn id_token_providers(&self) -> impl Iterator<Item = &str> {
+        self.id_token_providers.keys().map(String::as_str)
+    }
+
+    /// Whether a plugin named `plugin` registered functions here.
+    pub fn has_plugin(&self, plugin: &str) -> bool {
+        self.map.contains_key(plugin)
     }
 
     /// Iterate `(plugin, function name, function)` over every registered
@@ -794,6 +884,65 @@ mod tests {
             .insert("gen", vec![def("other", "b")])
             .expect_err("a plugin registers its functions once");
         assert!(format!("{err:#}").contains("twice"), "{err:#}");
+    }
+
+    /// G8: an identity-token provider names one of its plugin's own
+    /// functions, once, under a local name the naming rule allows. A refused
+    /// insert leaves neither the functions nor the providers behind.
+    #[test]
+    fn an_id_token_provider_is_refused_unless_its_plugin_exports_it_once() {
+        use crate::credential::IdTokenProvider;
+        let mut reg = FunctionRegistry::default();
+        let refused = |reg: &mut FunctionRegistry, plugin: &str, ps: &[IdTokenProvider]| {
+            let err = reg
+                .insert_with(plugin, vec![def("mint", "t")], ps)
+                .expect_err("refused");
+            assert!(reg.get(plugin, "mint").is_none(), "nothing was inserted");
+            format!("{err:#}")
+        };
+        let msg = refused(&mut reg, "a", &[IdTokenProvider::new("x_ci", "other")]);
+        assert!(
+            msg.contains("provider `a.x_ci` as its function \"other\", which it does not export"),
+            "{msg}"
+        );
+        for bad in ["X", "a.b", "1x", "a-b"] {
+            let msg = refused(&mut reg, "a", &[IdTokenProvider::new(bad, "mint")]);
+            assert!(
+                msg.contains(&format!("local name {bad:?}")) && msg.contains(NAME_RULE),
+                "{bad}: {msg}"
+            );
+        }
+        let twice = [
+            IdTokenProvider::new("x_ci", "mint"),
+            IdTokenProvider::new("x_ci", "mint"),
+        ];
+        let msg = refused(&mut reg, "a", &twice);
+        assert!(msg.contains("provider `a.x_ci` twice"), "{msg}");
+        // No local name and the plugin's own name are one reference.
+        let same = [
+            IdTokenProvider::new("", "mint"),
+            IdTokenProvider::new("a", "mint"),
+        ];
+        let msg = refused(&mut reg, "a", &same);
+        assert!(msg.contains("provider `a` twice"), "{msg}");
+        assert_eq!(reg.id_token_providers().count(), 0);
+
+        reg.insert_with("a", vec![def("mint", "t")], &twice[..1])
+            .expect("insert");
+        assert_eq!(reg.id_token_provider("a.x_ci"), Some(("a", "mint")));
+        assert_eq!(reg.id_token_provider("x_ci"), None, "only by reference");
+        // Another plugin's same local name is another reference.
+        reg.insert_with("b", vec![def("mint", "t")], &twice[..1])
+            .expect("insert");
+        reg.insert_with("c", vec![def("mint", "t")], &same[..1])
+            .expect("insert");
+        assert_eq!(reg.id_token_provider("c"), Some(("c", "mint")));
+        assert_eq!(
+            reg.id_token_providers().collect::<Vec<_>>(),
+            ["a.x_ci", "b.x_ci", "c"],
+            "sorted by reference"
+        );
+        assert!(reg.has_plugin("b") && !reg.has_plugin("d"));
     }
 
     /// The registry resolves by `(plugin, fn)`, and a miss names what exists.

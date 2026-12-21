@@ -100,9 +100,13 @@ struct Flight {
     done: FlightFuture,
 }
 
-/// One cell's flights, keyed by resolution key.
+/// One cell's flights, keyed by resolution key, and a wake-up for every
+/// flight created in it ([`FlightMap::created`]).
 #[derive(Default)]
-pub(crate) struct FlightMap(parking_lot::Mutex<HashMap<String, Flight>>);
+pub(crate) struct FlightMap(
+    parking_lot::Mutex<HashMap<String, Flight>>,
+    tokio::sync::Notify,
+);
 
 /// How a waiter leaves its flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +156,21 @@ impl FlightMap {
                 done: done.clone(),
             },
         );
+        drop(map);
+        self.1.notify_waiters();
         (id, true, done)
+    }
+
+    /// Resolves after the next flight is created in this cell, on any key:
+    /// what a waiter queued for a permit to create one on its own key wakes
+    /// on, to join it instead (cq r5 3). [`Notified::enable`] it before
+    /// checking [`join`](Self::join), so a creation between the check and
+    /// the wait is not missed. Wakes every such waiter, each of which
+    /// checks its own key again.
+    ///
+    /// [`Notified::enable`]: tokio::sync::futures::Notified::enable
+    pub(crate) fn created(&self) -> tokio::sync::futures::Notified<'_> {
+        self.1.notified()
     }
 
     /// Join the flight of `kind` on `key`, if one is in the air; create
@@ -385,6 +403,15 @@ pub struct NestedNotMaterial {
     pub answer: NestedAnswer,
     #[source]
     pub source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Tests only: the running command flight's [`NestedAnswers`], set
+    /// around its source's `acquire`, so a fake source can record a nested
+    /// ask on it as the helper socket does for a real command (which a fake
+    /// has no socket for).
+    pub(crate) static FLIGHT_ANSWERS: Arc<NestedAnswers>;
 }
 
 /// The nested refreshes a command flight's own command asked for, as its

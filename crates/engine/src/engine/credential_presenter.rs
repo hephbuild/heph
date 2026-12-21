@@ -18,9 +18,9 @@ use crate::engine::credential_store::write_private_file;
 use anyhow::Context as _;
 use hcore::htvalue::signature::ParamType;
 use hplugin::credential::{
-    AcceptedField, CheckRequest, Claim, CredentialPresenter, MergeRequest, Merged, PresentRequest,
-    PresenterDecl, Rendered, Reservations, RespondRequest, check_declaration, check_merged,
-    check_rendered, guarded,
+    AcceptedField, CheckRequest, Claim, CredentialPresenter, IdTokenProvider, Material,
+    MergeRequest, Merged, PluginCredentialDecl, PresentRequest, PresenterDecl, Rendered,
+    Reservations, RespondRequest, check_declaration, check_merged, check_presented, guarded,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -116,6 +116,58 @@ pub struct PresentedCall {
     pub sections: Vec<hplugin::credential::ConfigSection>,
 }
 
+/// What of one presenter call is rewritten when its material is refreshed
+/// (R-I2): what [`RegisteredPresenter::qualify`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Qualified {
+    /// The files, by name, whose bytes depend on the material.
+    pub files: std::collections::BTreeSet<String>,
+    /// Whether its sections of the consumer's merged documents do.
+    pub sections: bool,
+    /// The environment variables, by name, whose values do: a snapshot
+    /// nothing rewrites (R-I9). Only filled when the caller asks.
+    pub env: std::collections::BTreeSet<String>,
+}
+
+impl Qualified {
+    /// Nothing the run's files hold moves with its material: nothing to
+    /// keep for a rewrite. The environment is not counted, since nothing
+    /// rewrites it.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && !self.sections
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Dummy renders [`RegisteredPresenter::qualify`] ran on this thread.
+    pub(crate) static DUMMY_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The two dummy materials qualification renders with (R-I2): the same
+/// field names, files and kind as `material`, each field value replaced by a
+/// marker distinct per field and per dummy, and two distinct expiries. Only
+/// for material that has an expiry: the caller checks that first.
+pub fn dummy_materials(material: &Material) -> [Material; 2] {
+    let dummy = |which: char, expires_at: Option<u64>| Material {
+        fields: material
+            .fields
+            .keys()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), format!("hephprobe{which}{i}")))
+            .collect(),
+        files: material.files.clone(),
+        expires_at,
+        env_digest: None,
+        expiry_note: None,
+    };
+    let at = material.expires_at;
+    [
+        dummy('a', at),
+        dummy('b', at.map(|t| t.checked_add(3600).unwrap_or(t / 2))),
+    ]
+}
+
 impl RegisteredPresenter {
     /// `<plugin>.<local>`.
     pub fn component(&self) -> &str {
@@ -139,28 +191,42 @@ impl RegisteredPresenter {
         guarded(&self.component, || self.presenter.check(req))
     }
 
-    /// Render one credential's presentation and write it: guarded `present`,
-    /// then [`check_rendered`] against `res`, then files at `0600` under
-    /// `req.dir` (or the declared `subdir`), then shims into [`SHIM_DIR`]
-    /// calling back `req.helper`. Nothing is written when the check refuses.
-    pub fn present(
-        &self,
-        res: &Reservations,
-        req: &PresentRequest,
-    ) -> anyhow::Result<PresentedCall> {
+    /// Render one credential's presentation without writing anything:
+    /// guarded `present`, then [`check_presented`] against `res` (D25, R-D3).
+    /// No IO, so a rewrite can call it under the run's file mutex, and
+    /// qualification can call it with dummy material.
+    pub fn render(&self, res: &Reservations, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let component = self.component.as_str();
         let rendered: Rendered = guarded(component, || self.presenter.present(req))?;
-        check_rendered(component, &self.decl, res, &rendered)?;
+        check_presented(component, &self.decl, res, &rendered, &req.credential)?;
+        Ok(rendered)
+    }
 
+    /// The directory this presenter's files land in under a credential's
+    /// presentation directory `dir`, and its merged files under a consumer's:
+    /// `dir` itself, or the declared `subdir`.
+    pub fn files_dir(&self, dir: &Path) -> PathBuf {
+        match &self.decl.subdir {
+            Some(sub) => dir.join(sub),
+            None => dir.to_path_buf(),
+        }
+    }
+
+    /// Write what [`render`](Self::render) returned for `req`: files at
+    /// `0600` under `req.dir` (or the declared `subdir`), then shims into
+    /// [`SHIM_DIR`] calling back `req.helper`.
+    pub fn write_rendered(
+        &self,
+        req: &PresentRequest,
+        rendered: Rendered,
+    ) -> anyhow::Result<PresentedCall> {
+        let component = self.component.as_str();
         let mut out = PresentedCall {
             env: rendered.env,
             sections: rendered.sections,
             ..PresentedCall::default()
         };
-        let files_dir = match &self.decl.subdir {
-            Some(sub) => req.dir.join(sub),
-            None => req.dir.clone(),
-        };
+        let files_dir = self.files_dir(&req.dir);
         for (name, body) in &rendered.files {
             let path = files_dir.join(name);
             write_private_file(&path, body).with_context(|| {
@@ -205,14 +271,98 @@ impl RegisteredPresenter {
         res: &Reservations,
         req: &MergeRequest,
     ) -> anyhow::Result<BTreeMap<String, String>> {
+        Ok(self.merge_and_write(res, req)?.env)
+    }
+
+    /// [`merge`](Self::merge), returning the merged files' bytes as well as
+    /// the environment: what a rewrite compares the next merge against.
+    pub fn merge_and_write(
+        &self,
+        res: &Reservations,
+        req: &MergeRequest,
+    ) -> anyhow::Result<Merged> {
         let component = self.component.as_str();
-        let merged: Merged = guarded(component, || self.presenter.merge(req))?;
-        check_merged(component, &self.decl, res, &merged)?;
+        let merged = self.merge_render(res, req)?;
         for (name, body) in &merged.files {
             write_private_file(&req.dir.join(name), body)
                 .with_context(|| format!("write `{name}`, merged by `{component}`"))?;
         }
-        Ok(merged.env)
+        Ok(merged)
+    }
+
+    /// Merge without writing: guarded `merge`, then [`check_merged`] against
+    /// `res`. No IO.
+    pub fn merge_render(&self, res: &Reservations, req: &MergeRequest) -> anyhow::Result<Merged> {
+        let component = self.component.as_str();
+        let merged: Merged = guarded(component, || self.presenter.merge(req))?;
+        check_merged(component, &self.decl, res, &merged)?;
+        Ok(merged)
+    }
+
+    /// Which of one call's outputs move with its material (R-I2): `req`
+    /// rendered again with each of `dummies` in place of its material. A
+    /// file qualifies when its bytes differ between the two, the sections
+    /// when they differ; with `env`, an environment variable when its values
+    /// differ. A dummy render that fails qualifies everything the real
+    /// render (`rendered`) produced. No IO.
+    ///
+    /// Renders nothing when there is nothing to compare: a call that
+    /// rendered no file and no section, and whose environment is not asked
+    /// for (an env-only presentation, the common case).
+    pub fn qualify(
+        &self,
+        res: &Reservations,
+        req: &PresentRequest,
+        rendered: &Rendered,
+        dummies: &[Material; 2],
+        env: bool,
+    ) -> Qualified {
+        let env = env && !rendered.env.is_empty();
+        if !env && rendered.files.is_empty() && rendered.sections.is_empty() {
+            return Qualified::default();
+        }
+        let render_with = |m: &Material| {
+            #[cfg(test)]
+            DUMMY_RENDERS.with(|n| n.set(n.get() + 1));
+            self.render(
+                res,
+                &PresentRequest {
+                    material: m.clone(),
+                    ..req.clone()
+                },
+            )
+        };
+        let [a, b] = dummies;
+        match (render_with(a), render_with(b)) {
+            (Ok(a), Ok(b)) => Qualified {
+                files: rendered
+                    .files
+                    .keys()
+                    .filter(|name| a.files.get(*name) != b.files.get(*name))
+                    .cloned()
+                    .collect(),
+                sections: !rendered.sections.is_empty() && a.sections != b.sections,
+                env: if env {
+                    rendered
+                        .env
+                        .keys()
+                        .filter(|name| a.env.get(*name) != b.env.get(*name))
+                        .cloned()
+                        .collect()
+                } else {
+                    std::collections::BTreeSet::new()
+                },
+            },
+            _ => Qualified {
+                files: rendered.files.keys().cloned().collect(),
+                sections: !rendered.sections.is_empty(),
+                env: if env {
+                    rendered.env.keys().cloned().collect()
+                } else {
+                    std::collections::BTreeSet::new()
+                },
+            },
+        }
     }
 
     /// Answer one helper request: guarded `respond`, refused up front for a
@@ -241,7 +391,19 @@ pub struct PresenterRegistry {
 #[derive(Debug)]
 pub(crate) struct PreparedPresenters {
     presenters: Vec<RegisteredPresenter>,
-    res: Reservations,
+    /// `None` for a plugin with no presenters and no plugin declaration: the
+    /// registry's stand.
+    res: Option<Reservations>,
+    /// The identity-token providers the plugin declares.
+    id_token_providers: Vec<IdTokenProvider>,
+}
+
+impl PreparedPresenters {
+    /// Every identity-token provider the plugin declares, for the function
+    /// registry, which holds them beside the functions they name.
+    pub(crate) fn id_token_providers(&self) -> &[IdTokenProvider] {
+        &self.id_token_providers
+    }
 }
 
 impl PreparedPresenters {
@@ -257,13 +419,24 @@ impl PresenterRegistry {
     /// a name taken twice (in this plugin or already registered) is refused,
     /// its reservations are added to the registry's, and every declaration —
     /// the registered ones included — is checked against the result, so the
-    /// outcome does not depend on the order plugins register in.
+    /// outcome does not depend on the order plugins register in. `decl` is
+    /// what the plugin declares as a whole, presenters or not
+    /// ([`PluginCredentialDecl`]): its CI detectors join the reservations.
     pub(crate) fn prepare(
         &self,
         plugin: &str,
         presenters: Vec<Arc<dyn CredentialPresenter>>,
+        decl: PluginCredentialDecl,
         resolve: impl Fn(&str) -> anyhow::Result<String>,
     ) -> anyhow::Result<PreparedPresenters> {
+        // Most plugins have none: nothing to name, reserve or re-check.
+        if presenters.is_empty() && decl.ci_detectors.is_empty() {
+            return Ok(PreparedPresenters {
+                presenters: Vec::new(),
+                res: None,
+                id_token_providers: decl.id_token_providers,
+            });
+        }
         let mut out: Vec<RegisteredPresenter> = Vec::with_capacity(presenters.len());
         let mut res = self.res.clone();
         for presenter in presenters {
@@ -283,14 +456,14 @@ impl PresenterRegistry {
                 decl,
             });
         }
-        if !out.is_empty() {
-            for p in out.iter().chain(self.by_name.values().map(AsRef::as_ref)) {
-                check_declaration(&p.component, &p.decl, &res)?;
-            }
+        res.add_plugin(plugin, &decl)?;
+        for p in out.iter().chain(self.by_name.values().map(AsRef::as_ref)) {
+            check_declaration(&p.component, &p.decl, &res)?;
         }
         Ok(PreparedPresenters {
             presenters: out,
-            res,
+            res: Some(res),
+            id_token_providers: decl.id_token_providers,
         })
     }
 
@@ -309,11 +482,16 @@ impl PresenterRegistry {
 
     /// Register what [`prepare`](Self::prepare) returned.
     pub(crate) fn insert(&mut self, prepared: PreparedPresenters) {
-        let PreparedPresenters { presenters, res } = prepared;
+        // The providers went to the function registry.
+        let PreparedPresenters {
+            presenters, res, ..
+        } = prepared;
         for p in presenters {
             self.by_name.insert(p.component.clone(), Arc::new(p));
         }
-        self.res = res;
+        if let Some(res) = res {
+            self.res = res;
+        }
     }
 
     /// The reservations every registered declaration makes together, which
@@ -349,9 +527,12 @@ impl PresenterRegistry {
     ) -> anyhow::Result<Self> {
         let mut r = Self::default();
         for (plugin, presenters) in plugins {
-            let prepared = r.prepare(plugin, presenters, |local| {
-                Ok(crate::engine::engine::component_name(plugin, local))
-            })?;
+            let prepared = r.prepare(
+                plugin,
+                presenters,
+                PluginCredentialDecl::default(),
+                |local| Ok(crate::engine::engine::component_name(plugin, local)),
+            )?;
             r.insert(prepared);
         }
         Ok(r)
@@ -372,17 +553,10 @@ impl crate::engine::Engine {
         self.presenters.components()
     }
 
-    /// The host step of one presenter call, as a presentation takes it:
-    /// look `component` up, render `req` through it, check what it rendered
-    /// against its declaration, and write it under `req.dir`. The callback
-    /// argv for a helper shim is `req.helper`.
-    pub fn present_through(
-        &self,
-        component: &str,
-        req: &PresentRequest,
-    ) -> anyhow::Result<PresentedCall> {
-        self.presenter(component)?
-            .present(self.presenters.reservations(), req)
+    /// What every registered presenter reserved together: each
+    /// [`render`](RegisteredPresenter::render) is checked against it.
+    pub fn presenter_reservations(&self) -> &Reservations {
+        self.presenters.reservations()
     }
 }
 
@@ -396,4 +570,198 @@ fn make_executable(path: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("chmod 0700 {}", path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hplugin::credential::CiDetector;
+    use hplugin::credential::source::MaterialKindDecl;
+
+    /// A presenter that only declares.
+    struct Declares(PresenterDecl);
+
+    impl CredentialPresenter for Declares {
+        fn name(&self) -> &str {
+            "p"
+        }
+
+        fn declaration(&self) -> PresenterDecl {
+            self.0.clone()
+        }
+
+        fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
+            Ok(Rendered::default())
+        }
+    }
+
+    fn register(
+        reg: &mut PresenterRegistry,
+        plugin: &str,
+        decl: &PresenterDecl,
+    ) -> anyhow::Result<()> {
+        let prepared = reg.prepare(
+            plugin,
+            vec![Arc::new(Declares(decl.clone()))],
+            PluginCredentialDecl::default(),
+            |local| Ok(crate::engine::engine::component_name(plugin, local)),
+        )?;
+        reg.insert(prepared);
+        Ok(())
+    }
+
+    /// A plugin's whole declaration, with no presenter.
+    fn register_plugin(
+        reg: &mut PresenterRegistry,
+        plugin: &str,
+        decl: &PluginCredentialDecl,
+    ) -> anyhow::Result<()> {
+        let prepared = reg.prepare(plugin, Vec::new(), decl.clone(), |_| {
+            anyhow::bail!("nothing to name")
+        })?;
+        reg.insert(prepared);
+        Ok(())
+    }
+
+    /// G8: a plugin with no presenter declares CI detectors and
+    /// identity-token providers. Each detector is `<plugin>.<local>`, so two
+    /// plugins' same local name register side by side in either order; a
+    /// plugin declaring one name twice is refused and leaves the registry as
+    /// it was.
+    #[test]
+    fn a_plugin_declares_ci_detectors_without_a_presenter() {
+        let a = PluginCredentialDecl {
+            ci_detectors: vec![CiDetector::new("ci_x", "X_CI")],
+            id_token_providers: vec![IdTokenProvider::new("ci_x", "mint")],
+        };
+        let b = PluginCredentialDecl {
+            ci_detectors: vec![CiDetector::new("ci_x", "OTHER_CI")],
+            ..PluginCredentialDecl::default()
+        };
+        for (first, second) in [(("a", &a), ("b", &b)), (("b", &b), ("a", &a))] {
+            let mut reg = PresenterRegistry::default();
+            register_plugin(&mut reg, first.0, first.1).expect("the first registers");
+            register_plugin(&mut reg, second.0, second.1).expect("the second registers");
+            assert_eq!(
+                reg.reservations()
+                    .ci_detectors()
+                    .iter()
+                    .map(|d| (d.name.as_str(), d.env.as_str()))
+                    .collect::<Vec<_>>(),
+                [("a.ci_x", "X_CI"), ("b.ci_x", "OTHER_CI")],
+                "{} first",
+                first.0
+            );
+            assert!(reg.components().is_empty());
+        }
+        let twice = PluginCredentialDecl {
+            ci_detectors: vec![
+                CiDetector::new("ci_x", "X_CI"),
+                CiDetector::new("ci_x", "OTHER_CI"),
+            ],
+            ..PluginCredentialDecl::default()
+        };
+        let mut reg = PresenterRegistry::default();
+        register_plugin(&mut reg, "a", &a).expect("a registers");
+        let before = reg.reservations().clone();
+        let err = register_plugin(&mut reg, "c", &twice).expect_err("twice is refused");
+        assert!(
+            format!("{err:#}").contains("`c.ci_x`, which plugin `c` already declares"),
+            "{err:#}"
+        );
+        assert_eq!(reg.reservations(), &before, "unchanged");
+
+        // The providers ride along for the function registry, presenters or
+        // not; detectors join the reservations beside a presenter's.
+        let reg = PresenterRegistry::default();
+        let prepared = reg
+            .prepare("a", Vec::new(), a.clone(), |_| anyhow::bail!("nothing"))
+            .expect("prepare");
+        assert_eq!(prepared.id_token_providers(), a.id_token_providers);
+        let prepared = reg
+            .prepare(
+                "a",
+                vec![Arc::new(Declares(PresenterDecl::default()))],
+                a.clone(),
+                |local| Ok(crate::engine::engine::component_name("a", local)),
+            )
+            .expect("prepare");
+        assert_eq!(prepared.id_token_providers(), a.id_token_providers);
+        assert_eq!(
+            prepared.res.as_ref().map(|r| r.ci_detectors().len()),
+            Some(1)
+        );
+    }
+
+    /// G4/G5: a clash is refused whichever plugin registers first, naming
+    /// both components and what they contest, and a refused prepare leaves
+    /// the registry as it was.
+    #[test]
+    fn a_clash_is_refused_in_either_registration_order() {
+        let clashes: [(&str, PresenterDecl, PresenterDecl, &str); 2] = [
+            (
+                "env prefix overlap",
+                PresenterDecl {
+                    env_prefixes: vec!["TOOL_".to_string()],
+                    ..PresenterDecl::default()
+                },
+                PresenterDecl {
+                    env_prefixes: vec!["TOOL_CONFIG_".to_string()],
+                    ..PresenterDecl::default()
+                },
+                "TOOL_",
+            ),
+            (
+                "kind clash",
+                PresenterDecl {
+                    kinds: vec![MaterialKindDecl::new("pair", &["a"], &[])],
+                    ..PresenterDecl::default()
+                },
+                PresenterDecl {
+                    kinds: vec![MaterialKindDecl::new("pair", &["b"], &[])],
+                    ..PresenterDecl::default()
+                },
+                "`pair`",
+            ),
+        ];
+        for (row, a, b, contested) in &clashes {
+            for (first, second) in [(("a", a), ("b", b)), (("b", b), ("a", a))] {
+                let mut reg = PresenterRegistry::default();
+                register(&mut reg, first.0, first.1).expect("the first registers");
+                let before = reg.reservations().clone();
+                let err =
+                    register(&mut reg, second.0, second.1).expect_err("the second is refused");
+                let msg = format!("{err:#}");
+                for want in ["`a.p`", "`b.p`", contested] {
+                    assert!(
+                        msg.contains(want),
+                        "{row}, {} first: {want} in {msg}",
+                        first.0
+                    );
+                }
+                assert_eq!(reg.components(), [format!("{}.p", first.0)], "{row}");
+                assert_eq!(reg.reservations(), &before, "{row}: unchanged");
+            }
+        }
+    }
+
+    /// A plugin with no presenters changes nothing.
+    #[test]
+    fn a_plugin_without_presenters_changes_nothing() {
+        let mut reg = PresenterRegistry::default();
+        let decl = PresenterDecl {
+            kinds: vec![MaterialKindDecl::new("pair", &["a"], &[])],
+            ..PresenterDecl::default()
+        };
+        register(&mut reg, "a", &decl).expect("register");
+        let before = reg.reservations().clone();
+        let prepared = reg
+            .prepare("b", Vec::new(), PluginCredentialDecl::default(), |_| {
+                anyhow::bail!("nothing to name")
+            })
+            .expect("nothing to check");
+        reg.insert(prepared);
+        assert_eq!(reg.reservations(), &before);
+        assert_eq!(reg.components(), ["a.p"]);
+    }
 }

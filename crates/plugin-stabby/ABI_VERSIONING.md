@@ -264,26 +264,46 @@ skipped in silence.
   `CheckRequest` in, the `Vec<Claim>` the presentation makes on a consumer
   out), synchronous. The declaration (`PresenterDecl`) carries what the
   presenter renders (`env`, `files`, `subdir`, `config_keys`,
-  `merged_files`, `shims`, `accepts`, `responds`, `reads_request`,
-  `templated`) and what its plugin declares through it: the material
+  `merged_files`, `shims`, `credential_shims`, `accepts`, `responds`,
+  `reads_request`, `templated`) and what its plugin declares through it.
+  A `credential_shims` name is written per credential as
+  `hplugin::credential::credential_shim(name, address)` (`<name>-<12 hex>`),
+  which the host checks the render against, so a document merged across
+  one consumer's credentials can point each entry at its own credential's
+  shim; a presenter with a `subdir` has its `merged_files` written there,
+  once per consumer (`oci.docker`'s `docker/config.json`). And the material
   `kinds` it knows, `content_selectors`, `env_prefixes` and `owned_names`
-  it reserves, and its claim rules (`uniform_claims`, `env_claim`); the
-  host refuses a clash with any registered declaration, whichever loaded
-  first. It also carries `helper_fields`: the settings a helper naming the
-  presenter takes, each `{"name", "ty"}` with `ty` one of `"string"`,
-  `"bool"`, `"int"`, `"strings"` or `{"one_of": [...]}` (a serde default:
-  absent is none), from which the host types a presentation's `helper`.
-  An `accepts` entry (an `AcceptedField`, also `PRESENTER_REQUIRES`'
-  answer) may carry a `hint` (a serde default, absent when unset): what the
-  declaration can set instead of yielding the field, which ends the kind
-  check's refusal. And `ParamType.kind` gains `named` (7, a `Named` of
-  `name` and `fallback`, both required): a type the host defines by name
-  once every plugin has registered (a presentation's `helper` is
-  `credential.helper`), standing for `fallback` until then; a peer that
-  predates it sees no `kind` and fails the decode. Source methods `SOURCE_YIELDS` (1,
-  synchronous, at parse), `SOURCE_PROBE` and `SOURCE_ACQUIRE` (2, 3), which
+  it reserves, and its claim rules (`uniform_claims`, `env_claim`). It
+  also carries `helper_fields`: the settings a helper naming the presenter
+  takes, each `{"name", "ty"}` with `ty` one of `"string"`, `"bool"`,
+  `"int"`, `"strings"` or `{"one_of": [...]}` (a serde default: absent is
+  none), from which the host types a presentation's `helper`. An `accepts`
+  entry (an `AcceptedField`, also `PRESENTER_REQUIRES`' answer) may carry a
+  `hint` (a serde default, absent when unset): what the declaration can set
+  instead of yielding the field, which ends the kind check's refusal. And
+  `ParamType.kind` gains `named` (7, a `Named` of `name` and `fallback`,
+  both required): a type the host defines by name once every plugin has
+  registered (a presentation's `helper` is `credential.helper`), standing
+  for `fallback` until then; a peer that predates it sees no `kind` and
+  fails the decode.
+  `PluginComponents` also gains `credential_decl`: serde-JSON of a
+  `PluginCredentialDecl`, what the plugin declares as a whole, presenters
+  or not (empty bytes for none; undecodable bytes fail the load): its
+  `ci_detectors` (`CiDetector`: name, variable, optional value) and
+  `id_token_providers` (`IdTokenProvider`: a local name, referenced as
+  `<plugin>.<name>` in `heph.auth.oidc("<plugin>.<name>", …)`, and the
+  plugin function that mints for it; an older declaration's `available`
+  rules are ignored when it decodes, since a provider is only ever named, so
+  the JSON stays readable both ways and the layout, hence the ABI version,
+  is unchanged).
+  The host refuses a clash with any registered
+  declaration, whichever loaded first. Source methods
+  `SOURCE_YIELDS` (1, synchronous, at parse; the request is
+  `[config, kinds]`, the source's config and every registered
+  `MaterialKindDecl`), `SOURCE_PROBE` and `SOURCE_ACQUIRE` (2, 3), which
   get a `StableSourceContext` the host answers: `CONTEXT_ROOT`,
-  `CONTEXT_ENV` (synchronous), `CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`
+  `CONTEXT_ENV`, `CONTEXT_KINDS` (5, the registered kinds; synchronous),
+  `CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`
   (waited on; a command runs through the host's exec runner). The host
   registers a cdylib's presenters and sources exactly as a builtin's, with
   the same declaration and render checks. A layout change to the component

@@ -32,8 +32,10 @@ pub mod cache_credential;
 pub mod codegen_lock;
 pub mod credential;
 mod credential_claims;
+mod credential_env_key;
 pub mod credential_flight;
 pub mod credential_presenter;
+pub mod credential_refresh;
 pub(crate) mod credential_sandbox;
 pub mod credential_socket;
 pub mod credential_store;
@@ -42,6 +44,7 @@ pub mod deferred;
 pub mod discovery;
 pub mod file_targets;
 pub mod file_view;
+pub mod live_credential;
 pub use file_targets::{
     Explain, ExplainReason, ExplainTarget, FileTargets, FileTargetsRefused, MAX_ROWS, PatternCount,
     Skipped,

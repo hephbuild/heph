@@ -53,9 +53,14 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// claims a presentation makes on a consumer). The `PresenterDecl` carries
 /// what a presenter renders and what its plugin reserves through it (`kinds`,
 /// `content_selectors`, `env_prefixes`, `owned_names`) and its claim rules
-/// (`uniform_claims`, `env_claim`). A source's probe and acquire get a
-/// `StableSourceContext` the host answers from (env, program lookup, a
-/// command run through the host's exec runner).
+/// (`uniform_claims`, `env_claim`). `PluginComponents.credential_decl` is
+/// serde-JSON of what the plugin declares as a whole, presenters or not
+/// (`PluginCredentialDecl`: `ci_detectors`, `id_token_providers`; empty
+/// bytes for none). `SOURCE_YIELDS` takes `[config, kinds]` (every
+/// registered `MaterialKindDecl`). A source's probe and acquire get a
+/// `StableSourceContext` the host answers from (env, the registered kinds
+/// (`CONTEXT_KINDS`, 5), program lookup, a command run through the host's
+/// exec runner).
 ///
 /// 0.24.0 (a break): attached targets. `GetResponse.meta` (2, `TargetMeta`:
 /// a target's doc, params with optional defaults, attach entries as

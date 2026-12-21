@@ -104,10 +104,11 @@ fn tool_source() -> String {
 }
 
 /// The usual fixture: the tool, and a credential whose one source runs it.
+/// Its material lives ten minutes, so [`refresh`] can lapse it.
 fn tool_workspace() -> (Workspace, Counters) {
     let ws = Workspace::new();
     let counters = write_tool(&ws, false);
-    write_credential(&ws, &tool_source(), "");
+    write_credential(&ws, &tool_source(), r#"ttl = "10m","#);
     (ws, counters)
 }
 
@@ -161,23 +162,18 @@ async fn run_on(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Resul
 }
 
 /// Re-run `//auth:t`'s first source as a helper callback's host side does
-/// once the material lapsed. The in-process material is dropped first, as a
-/// real lapse has it: a refresh answers with the cell's material while that
-/// is still usable from the same source, and runs nothing.
+/// once the material lapsed. The refresh shares the cell a run's first fetch
+/// published to (R-I13), so a usable entry there, or in the store, would be
+/// its answer: `engine`'s wall clock is first moved past the fixture's
+/// `ttl`, which lapses both, and the refresh runs the source.
 async fn refresh(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
-    engine.forget_credentials();
-    let addr = heph::htaddr::parse_addr("//auth:t")?;
-    let m = tokio::time::timeout(
-        BOUND,
-        engine.refresh_credential_source(
-            &engine.new_state(),
-            &addr,
-            0,
-            &heph::engine::credential::Chain::root(),
-        ),
+    engine.advance_wall_clock(std::time::Duration::from_secs(11 * 60));
+    let m = crate::credential_refresh::refresh_held(
+        engine,
+        "//auth:t",
+        crate::credential_refresh::never_acquired(),
     )
-    .await
-    .context("the refresh hung")??;
+    .await?;
     m.fields.get("t").cloned().context("no `t` field")
 }
 
@@ -409,9 +405,10 @@ async fn a_tool_needing_its_own_credential_is_refused_naming_the_cycle() -> anyh
     Ok(())
 }
 
-/// I10, D29: a refresh runs the command in the sandbox the first fetch
-/// kept, resolving no tool: with the tool's package gone, it still runs.
-/// An engine that kept none refuses, without resolving anything.
+/// I10, D29: once the run's material lapsed, a refresh runs the command in
+/// the sandbox the first fetch kept, resolving no tool: with the tool's
+/// package gone, it still runs. An engine that kept none refuses, without
+/// resolving anything.
 #[tokio::test]
 async fn a_refresh_runs_in_the_kept_sandbox_with_no_result_lock() -> anyhow::Result<()> {
     let (ws, c) = tool_workspace();
@@ -446,7 +443,8 @@ fn assert_refused_without_sandbox(got: anyhow::Result<String>) -> anyhow::Result
 }
 
 /// D29: a `--force` rebuild of the tool while the sandbox holds its staged
-/// content completes, and a later refresh still runs there.
+/// content completes, and a later refresh, once the run's material lapsed,
+/// still runs the command there.
 #[tokio::test]
 async fn a_forced_rebuild_of_the_tool_during_a_run_does_not_hang_and_refresh_keeps_working()
 -> anyhow::Result<()> {
@@ -476,7 +474,8 @@ async fn a_forced_rebuild_of_the_tool_during_a_run_does_not_hang_and_refresh_kee
 /// Remove every disk store entry under `home`: the material lapsed on disk,
 /// as it has when the socket refreshes (a refresh reads the store first, and
 /// an entry still usable would be its answer). The engine's cell lapses too
-/// in a real refresh: [`refresh`] drops it, a direct caller forgets it.
+/// in a real refresh: [`refresh`] lapses it on the wall clock, a direct
+/// caller forgets it.
 fn lapse_store(home: &Path) -> anyhow::Result<()> {
     for e in std::fs::read_dir(home.join("auth"))?.flatten() {
         if e.path().extension().is_some_and(|x| x == "json") {
@@ -601,17 +600,13 @@ async fn stored_material_presented_by_a_helper_prepares_the_kept_sandbox() -> an
     );
     lapse_store(&engine.home)?;
     engine.forget_credentials();
-    let m = tokio::time::timeout(
-        BOUND,
-        engine.refresh_credential_source(
-            &engine.new_state(),
-            &heph::htaddr::parse_addr("//auth:t")?,
-            0,
-            &heph::engine::credential::Chain::root(),
-        ),
+    let m = crate::credential_refresh::refresh_held(
+        &engine,
+        "//auth:t",
+        crate::credential_refresh::never_acquired(),
     )
     .await
-    .context("the refresh hung")??;
+    .context("the refresh")?;
     assert!(
         m.fields
             .get("token")
@@ -623,7 +618,8 @@ async fn stored_material_presented_by_a_helper_prepares_the_kept_sandbox() -> an
 }
 
 /// D30, D34: the request that installed the sandbox is cancelled; the
-/// sandbox stays, and a later refresh runs there.
+/// sandbox stays, and a later refresh, once the run's material lapsed,
+/// runs the command there.
 #[tokio::test]
 async fn a_cancelled_winner_does_not_remove_an_installed_sandbox() -> anyhow::Result<()> {
     let (ws, c) = tool_workspace();

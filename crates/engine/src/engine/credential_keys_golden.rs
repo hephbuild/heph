@@ -34,11 +34,29 @@ pub(super) fn map(pairs: &[(&str, Value)]) -> Value {
 
 /// `heph.auth.<name>(...)`, as a BUILD file calls it.
 pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> Value {
-    let defs = hbuiltins::plugincredential::functions::definitions();
-    let d = defs
-        .iter()
-        .find(|d| d.name == name)
-        .unwrap_or_else(|| panic!("no function heph.auth.{name}"));
+    call_fn("auth", name, positional, named)
+}
+
+/// `heph.auth.<name>(...)`, from a sealed registry holding `auth`'s functions
+/// alone. The vendor plugins' functions and presets (`heph.aws.*`,
+/// `heph.gh.*`, `oidc("gh.actions")`, …) keep their golden keys in
+/// `crates/e2e/tests/e2e/credential_vendor_keys.rs`, beside the plugins.
+fn call_fn(plugin: &str, name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> Value {
+    let slot = hplugin::function::FunctionSlot::new();
+    let mut registry = hplugin::function::FunctionRegistry::default();
+    registry
+        .insert(
+            "auth",
+            hbuiltins::plugincredential::functions::definitions(Arc::clone(&slot)),
+        )
+        .expect("auth functions");
+    let registry = Arc::new(registry);
+    slot.seal(&registry);
+    let f = registry
+        .get(plugin, name)
+        .unwrap_or_else(|| panic!("no function heph.{plugin}.{name}"))
+        .func
+        .clone();
     let args = FnArgs {
         positional,
         named: named
@@ -46,8 +64,7 @@ pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
     };
-    let f = d.func.clone();
-    futures::executor::block_on(async move {
+    let out = futures::executor::block_on(async move {
         f.call(
             &FnCallContext {
                 pkg: "auth",
@@ -57,8 +74,9 @@ pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
         )
         .await
         .and_then(FnOutcome::into_value_only)
-    })
-    .unwrap_or_else(|e| panic!("heph.auth.{name}: {e:#}"))
+    });
+    drop(registry);
+    out.unwrap_or_else(|e| panic!("heph.{plugin}.{name}: {e:#}"))
 }
 
 /// The key the store files a source's material under, for `//auth:cred` in
@@ -176,26 +194,9 @@ fn auth_source_resolution_keys_are_unchanged() {
             ),
         ),
         (
-            "oidc_github_actions",
-            call(
-                "oidc",
-                vec![],
-                &[
-                    ("provider", s("github_actions")),
-                    ("audience", s("sts.amazonaws.com")),
-                ],
-            ),
-        ),
-        (
             "oidc_generic",
-            call(
-                "oidc",
-                vec![],
-                &[("provider", s("generic")), ("audience", s("aud"))],
-            ),
+            call("oidc", vec![s("auth.generic")], &[("audience", s("aud"))]),
         ),
-        // No provider-less case: `heph.auth.oidc` detects the CI it runs
-        // under at call time, so its key depends on the host by design.
         // A delegation: the bare declaration. A producer adds its definition
         // ([`golden_key_for_a_producer_source`]).
         ("target", s("//auth:minted")),
@@ -234,39 +235,49 @@ fn golden_key_for_a_producer_source() {
 // Captured when the producer's definition joined its key.
 const GOLDEN_PRODUCER: &str = "637d8e2f1fb54ced";
 
+/// A producer whose dependency closure uses credentials folds each one's key
+/// after the chain's, as `producer-credential:<addr>:<key>` by address. It
+/// moved once, on purpose, from [`GOLDEN_PRODUCER`]'s shape (the chain's keys
+/// alone), when those credentials joined the key (D22). A producer whose
+/// closure uses none keeps [`GOLDEN_PRODUCER`].
+#[test]
+fn golden_key_for_a_producer_whose_closure_uses_credentials() {
+    let config = producer_config_key(config_of(&s("//auth:minted")), "bash", &[0xde, 0xad]);
+    let cred = hmodel::htaddr::parse_addr("//auth:g").expect("addr");
+    let key_under = |g_key: &str| {
+        crate::engine::credential_store::resolution_key(
+            "//auth:cred",
+            &config,
+            &[super::producer_credential_parent(&cred, g_key)],
+        )
+    };
+    let key = key_under("0123456789abcdef");
+    assert_eq!(
+        super::producer_credential_parent(&cred, "0123456789abcdef"),
+        "producer-credential://auth:g:0123456789abcdef"
+    );
+    assert_eq!(
+        key, GOLDEN_PRODUCER_WITH_CREDENTIAL,
+        "a producer's resolution key moved"
+    );
+    assert_ne!(
+        key,
+        crate::engine::credential_store::resolution_key("//auth:cred", &config, &[]),
+        "the closure's credentials are keyed"
+    );
+    assert_ne!(key, key_under("fedcba9876543210"), "another identity there");
+}
+
+// Captured when a producer's closure credentials joined its key.
+const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "ad9ba7f9dbfac655";
+
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
-/// bytes, and so does every kind of literal presentation.
+/// bytes, and so does every kind of literal presentation. The vendor
+/// plugins' presets are pinned beside them, in
+/// `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 #[test]
 fn golden_keys_for_every_preset_and_kind() {
     let presets: Vec<(&str, Value)> = vec![
-        ("aws_process", call("aws_process", vec![], &[])),
-        (
-            "aws_process_profile",
-            call(
-                "aws_process",
-                vec![],
-                &[("profile", s("ecr")), ("default", Value::Bool(true))],
-            ),
-        ),
-        (
-            "aws_web_identity",
-            call(
-                "aws_web_identity",
-                vec![],
-                &[("role", s("arn:aws:iam::1:role/deployer"))],
-            ),
-        ),
-        (
-            "gcp",
-            call(
-                "gcp",
-                vec![],
-                &[
-                    ("audience", s("//iam.googleapis.com/projects/1/pool")),
-                    ("impersonate", s("sa@p.iam.gserviceaccount.com")),
-                ],
-            ),
-        ),
         (
             "azure_workload",
             call(
@@ -275,9 +286,6 @@ fn golden_keys_for_every_preset_and_kind() {
                 &[("client_id", s("cid")), ("tenant_id", s("tid"))],
             ),
         ),
-        ("github", call("github", vec![], &[])),
-        ("docker", call("docker", vec![list(&["ghcr.io"])], &[])),
-        ("git", call("git", vec![list(&["github.com"])], &[])),
         ("netrc", call("netrc", vec![list(&["example.com"])], &[])),
         (
             "kubernetes_template",
@@ -303,6 +311,54 @@ fn golden_keys_for_every_preset_and_kind() {
         .map(|(n, p)| (n, with_present(exec_source(), p)))
         .collect();
     check(cases, GOLDEN_PRESETS);
+}
+
+/// D4, D8: a declared `kind` and a source `ttl` are part of the key, each
+/// pinned here, and each moves the key from the same source without it
+/// (whose own bytes [`auth_source_resolution_keys_are_unchanged`] pins).
+#[test]
+fn golden_keys_for_declared_kinds_and_source_ttls() {
+    let gh = || list(&["gh", "auth", "token"]);
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "exec_bearer",
+            call("exec", vec![gh()], &[("kind", s("bearer"))]),
+        ),
+        ("exec_ttl", call("exec", vec![gh()], &[("ttl", s("45m"))])),
+        (
+            "exec_bearer_ttl",
+            call(
+                "exec",
+                vec![gh()],
+                &[("kind", s("bearer")), ("ttl", s("45m"))],
+            ),
+        ),
+        (
+            "env_bearer",
+            call(
+                "env",
+                vec![list(&["GITHUB_TOKEN"])],
+                &[("kind", s("bearer"))],
+            ),
+        ),
+        (
+            "file_id_token_ttl",
+            call(
+                "file",
+                vec![s("~/.svc/token")],
+                &[("kind", s("id_token")), ("ttl", s("10m"))],
+            ),
+        ),
+    ];
+    let bare = [
+        key_of(&call("exec", vec![gh()], &[])),
+        key_of(&call("env", vec![list(&["GITHUB_TOKEN"])], &[])),
+        key_of(&call("file", vec![s("~/.svc/token")], &[])),
+    ];
+    for (name, source) in &cases {
+        assert!(!bare.contains(&key_of(source)), "{name} keys as undeclared");
+    }
+    check(cases, GOLDEN_DECLARED);
 }
 
 /// `heph.auth.exec(["sh"], fields = fields)`.
@@ -416,9 +472,60 @@ fn resolution_key_adversarial() {
         key_of(&exec_with(backward)),
         "fields serialize sorted"
     );
+
+    // The request kinds: the same rules, and what the key leaves out.
+    const URL: &str = "https://h/t?aud=$AUD";
+    let http = |named: &[(&str, Value)]| call("http", vec![s(URL)], named);
+    assert_ne!(
+        key_of(&http(&[("fields", map(&[("token", literal("token"))]))])),
+        key_of(&http(&[("fields", map(&[("token", s("token"))]))])),
+        "http: a literal and a path with the same text"
+    );
+    // A header map in two orders: one key, for http and socket alike.
+    let headers: Vec<(String, Value)> = (0..16)
+        .map(|i| (format!("X-H{i}"), s(&format!("v{i} $V{i}"))))
+        .collect();
+    let forward = Value::Map(headers.iter().cloned().collect());
+    let backward = Value::Map(headers.iter().rev().cloned().collect());
+    assert_eq!(
+        key_of(&http(&[("headers", forward.clone())])),
+        key_of(&http(&[("headers", backward.clone())])),
+        "http headers serialize sorted"
+    );
+    let socket = |named: &[(&str, Value)]| call("socket", vec![s("/run/s.sock")], named);
+    let request = |headers: Value| {
+        map(&[
+            ("method", s("POST")),
+            ("path", s("/t")),
+            ("headers", headers),
+            ("body", s("{}")),
+        ])
+    };
+    assert_eq!(
+        key_of(&socket(&[("request", request(forward))])),
+        key_of(&socket(&[("request", request(backward))])),
+        "socket headers serialize sorted"
+    );
+    // `probe` and `timeout` decide when and how long, not which material:
+    // neither moves the key.
+    let plain = key_of(&http(&[]));
+    assert_eq!(plain, key_of(&http(&[("probe", s("connect"))])), "probe");
+    assert_eq!(plain, key_of(&http(&[("timeout", s("5s"))])), "timeout");
+    assert_eq!(
+        key_of(&socket(&[])),
+        key_of(&socket(&[("timeout", s("5s"))])),
+        "socket timeout"
+    );
+    // The template is keyed unexpanded: a `$NAME` is not its value, and
+    // `$$` is not `$`.
+    for other in ["https://h/t?aud=/home/u", "https://h/t?aud=$$AUD"] {
+        assert_ne!(plain, key_of(&call("http", vec![s(other)], &[])), "{other}");
+    }
 }
 
-// Captured at 432ef87b4, before the presenter seam.
+// Captured at 432ef87b4, before the presenter seam. The vendor rows
+// (`oidc_github_actions`) are pinned in
+// `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 const GOLDEN_SOURCES: &[(&str, &str)] = &[
     ("env", "14b1c4850f85ad6a"),
     ("env_when", "d07e80eb2d21bebb"),
@@ -427,8 +534,16 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
     ("exec_full", "5f861db876f3ad0c"),
     ("exec_env", "810b9ced79eca5ec"),
     ("passthrough", "00ab9c5bb809bf9d"),
-    ("oidc_github_actions", "6f2347c38ce69880"),
-    ("oidc_generic", "5714be054c837ca6"),
+    // Before stage 4 this row passed `provider` by name, which the function
+    // ignores, so it keyed `github_actions` with audience `aud`
+    // (5714be054c837ca6). It now passes it positionally and keys `generic`;
+    // the reference became `auth.generic` without moving the key, since the
+    // declaration still named the builtin `generic` (8af5a27e27625a2f). It
+    // moved once more when an `oidc` source lost `provider`, which selected
+    // nothing: the material is derived from the job's environment and never
+    // persisted (D22), so no stored entry is orphaned and nothing
+    // re-acquires that would not have anyway.
+    ("oidc_generic", "9e421288a406be85"),
     ("target", "f263b37676e3ca98"),
 ];
 
@@ -436,16 +551,20 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
 // present through a helper moved once, on purpose, when a helper started
 // naming its presenter component instead of a dialect (G1): `aws_process`,
 // `aws_process_profile`, `github`, `docker`, `git`, `kubernetes_template`.
+// The vendor plugins' rows are pinned in
+// `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 const GOLDEN_PRESETS: &[(&str, &str)] = &[
-    ("aws_process", "8ac381c2e2b60abb"),
-    ("aws_process_profile", "4729cb7cf79493d5"),
-    ("aws_web_identity", "124dff42b3fee873"),
-    ("gcp", "c813711f2b2d7d12"),
     ("azure_workload", "3a2adb4a93104190"),
-    ("github", "ca541aedc018f6d4"),
-    ("docker", "2b5d7cd738bd5958"),
-    ("git", "c2ac6cd2a87ba66a"),
     ("netrc", "f1105a47eb7da1ec"),
     ("kubernetes_template", "b914030c56d3d630"),
     ("template", "7a170d1f65a9017b"),
+];
+
+// Captured when `kind` and the source `ttl` were added (stage 4, U1).
+const GOLDEN_DECLARED: &[(&str, &str)] = &[
+    ("exec_bearer", "2dfba2051ea7e82b"),
+    ("exec_ttl", "7dcf7e91f58a0faa"),
+    ("exec_bearer_ttl", "b2757d7b1b37b8e0"),
+    ("env_bearer", "0415e1e20cc03e80"),
+    ("file_id_token_ttl", "d00c55c92e44284c"),
 ];

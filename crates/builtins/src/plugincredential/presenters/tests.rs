@@ -209,21 +209,21 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
     );
     let err = render("${helper:command}", &ctx, &files).expect_err("no helper");
     assert!(err.downcast_ref::<UnknownPresentRef>().is_some(), "{err:#}");
-    let with_dialect = RenderCtx {
+    let with_helper = RenderCtx {
         helper: Some(&helper),
         ..ctx
     };
     assert_eq!(
-        render("${helper:command}", &with_dialect, &files).expect("render"),
+        render("${helper:command}", &with_helper, &files).expect("render"),
         "/usr/local/bin/heph"
     );
     assert_eq!(
-        render("${helper:args}", &with_dialect, &files).expect("render"),
+        render("${helper:args}", &with_helper, &files).expect("render"),
         r#"["__auth-helper","fixture.helper"]"#
     );
     // An unknown field names what the source did yield, rather than
     // substituting an empty string.
-    let err = render("${nope}", &with_dialect, &files).expect_err("must fail");
+    let err = render("${nope}", &with_helper, &files).expect_err("must fail");
     assert!(format!("{err:#}").contains("token"), "{err:#}");
 }
 

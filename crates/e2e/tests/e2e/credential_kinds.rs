@@ -11,9 +11,12 @@
 
 use crate::common::Workspace;
 use crate::credential_errors::assert_absent_from_outputs;
+use crate::credential_vendor_keys::{call, call_fn, list, map, s, vendor_call};
 use crate::failure_slot::files_containing;
 use crate::run_json::{JsonRun, run_json};
-use heph::engine::credential::{CannotRefresh, Chain, RefreshCannot};
+use hcore::htvalue::Value;
+use heph::engine::Engine;
+use heph::engine::credential::Chain;
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use hplugin::credential::source::{KindMismatch, Yield};
@@ -124,7 +127,7 @@ target(name = "c", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "echo > {ran}; printf '{{\"token\":\"t\"}}'"],
                       fields = {{"token": "token"}}),
                   heph.auth.env(["GITHUB_TOKEN"])],
-       present = heph.auth.git(["github.com"]))
+       present = heph.gh.git(["github.com"]))
 "#,
             ran = ran.display()
         ),
@@ -223,33 +226,34 @@ async fn a_mismatching_target_source_writes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The helper socket's refresh of a target source: refresh mode re-runs
-/// only a source component's command, so the host refuses it typed
-/// ([`RefreshCannot`], `TargetSource`) before it resolves or runs anything —
-/// nothing reaches the store, the helper or the kind check. (Before refresh
-/// mode the host re-ran the producer here, and E2 refused its yield.)
+/// The helper half of `a_target_source_reports_cannot_refresh_once` (O-R8,
+/// R-I5): a helper refresh of a target source never re-runs it, since that
+/// resolves a target under the run's lock; the helper is told so, naming
+/// the credential, and nothing is acquired or stored. (A target source's
+/// kind is checked on its first acquire; no refresh re-checks it any more,
+/// since none re-runs it, and an exec source's kind is checked at parse.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_helper_refresh_of_a_target_source_cannot_run_in_place() -> anyhow::Result<()> {
+async fn a_helper_refresh_of_a_target_source_cannot_refresh() -> anyhow::Result<()> {
     let ws = target_source_workspace();
-    let res = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        ws.engine.refresh_credential_source(
-            &ws.engine.new_state(),
-            &parse_addr(CRED)?,
-            0,
-            &Chain::root(),
-        ),
+    let Err(e) = crate::credential_refresh::refresh_held(
+        &ws.engine,
+        CRED,
+        crate::credential_refresh::never_acquired(),
     )
-    .await?;
-    let Err(e) = res else {
-        panic!("a target source must not refresh in place");
+    .await
+    else {
+        panic!("a target source must not be refreshed");
     };
-    let Some(cannot) = hcore::hmemoizer::find::<RefreshCannot>(&e) else {
-        panic!("expected a typed RefreshCannot, got {e:#}");
-    };
-    assert_eq!(
-        (cannot.credential.format(), cannot.why),
-        (CRED.to_owned(), CannotRefresh::TargetSource),
+    let msg = format!("{e:#}");
+    assert!(msg.contains(CRED), "names the credential: {msg}");
+    assert!(
+        hcore::hmemoizer::find::<heph::engine::credential::RefreshCannot>(&e)
+            .is_some_and(|c| { c.why == heph::engine::credential::CannotRefresh::TargetSource }),
+        "says why, typed: {msg}"
+    );
+    assert!(
+        hcore::hmemoizer::find::<KindMismatch>(&e).is_none(),
+        "never re-run, so never kind-checked: {msg}"
     );
     let store = ws.engine.home.join("auth");
     for secret in [FIELD_SECRET, FILE_SECRET] {
@@ -340,5 +344,357 @@ async fn kind_errors_carry_no_material() -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// `//auth:c` over a command printing a bare token, presented as `${token}`,
+/// with `kind` passed to the source as written (empty for none).
+fn raw_stdout_workspace(kind: &str) -> Workspace {
+    workspace(&format!(
+        r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf raw-tok-1"]{kind})],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#
+    ))
+}
+
+/// D4: a raw stdout declared `kind = "bearer"` is the token: the bearer
+/// presentation's check passes at parse, and the consumer is handed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declared_kind_makes_a_raw_stdout_a_bearer() -> anyhow::Result<()> {
+    let ws = raw_stdout_workspace(r#", kind = "bearer""#);
+    let out = crate::common::artifact_string(&*ws.run(USE).await?);
+    assert_eq!(out, "raw-tok-1");
+    Ok(())
+}
+
+/// D4: the same source with no declared kind is still typed from its
+/// fields: it yields `value`, which the presentation does not read, and is
+/// refused at parse, before it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undeclared_raw_stdout_is_still_refused_at_parse() -> anyhow::Result<()> {
+    let ws = raw_stdout_workspace("");
+    let (_, kind) = refused_def(&ws).await?;
+    assert_eq!((kind.index, kind.label.as_str()), (1, "exec(sh)"));
+    assert_eq!(kind.yields, Yield::Fields(["value".to_owned()].into()));
+    assert_eq!(missing(&kind), ["token"]);
+    Ok(())
+}
+
+/// An engine with the vendor presenters' plugins configured beside auth's
+/// (D7), each registered directly (no ABI round trip), gh's with its
+/// functions, since its presenter declares an identity-token provider naming
+/// one of them (G8).
+fn vendor_engine() -> anyhow::Result<htestkit::Workspace> {
+    htestkit::WorkspaceBuilder::new()?
+        .with_plugin(hplugin_aws::PLUGIN, |_| {
+            Ok(heph::engine::PluginParts::default().with_presenters(hplugin_aws::presenters()))
+        })
+        .with_plugin(hplugin_gcp::PLUGIN, |_| {
+            Ok(heph::engine::PluginParts::default().with_presenters(hplugin_gcp::presenters()))
+        })
+        .with_plugin("gh", |_| {
+            Ok(heph::engine::PluginParts::default()
+                .with_presenters(hplugin_gh::credential::presenters())
+                .with_credential_decl(hplugin_gh::credential::credential_decl())
+                .with_functions(hplugin_gh::credential::functions("gh")))
+        })
+        .with_plugin(hplugin_k8s::PLUGIN, |_| {
+            Ok(heph::engine::PluginParts::default().with_presenters(hplugin_k8s::presenters()))
+        })
+        .with_plugin("oci", |_| {
+            Ok(heph::engine::PluginParts::default()
+                .with_presenters(hplugin_oci::pluginoci::credential::presenters()))
+        })
+        .build()
+}
+
+/// What the check said about one declaration.
+#[derive(Debug)]
+enum Verdict {
+    Accepted,
+    /// Refused: the failing source's 1-based index, its label, and the
+    /// fields it lacks.
+    Refused(usize, &'static str, Vec<&'static str>),
+}
+
+/// `heph.auth.exec(["sh"], fields = {field: field, …})`.
+fn exec_fields(fields: &[&str]) -> Value {
+    let fields: Vec<(&str, Value)> = fields.iter().map(|f| (*f, s(f))).collect();
+    call("exec", vec![list(&["sh"])], &[("fields", map(&fields))])
+}
+
+/// `heph.gcp.<name>(...)`, as a BUILD file calls it.
+fn gcp(name: &str, named: &[(&str, Value)]) -> Value {
+    vendor_call(hplugin_gcp::functions::functions("gcp"), name, named)
+}
+
+/// The parse-time check of `//pkg:c` over `sources`, presented as `present`.
+fn check_kinds(engine: &Engine, sources: Vec<Value>, present: Value) -> anyhow::Result<()> {
+    let spec = hplugin::provider::TargetSpec {
+        addr: parse_addr("//pkg:c")?,
+        driver: hbuiltins::plugincredential::DRIVER_NAME.to_string(),
+        config: [
+            ("sources".to_string(), Value::List(sources)),
+            ("present".to_string(), present),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    engine.check_declared_kinds(&spec.addr, &def)
+}
+
+/// T-K, every row the parse-time check answers through a vendor plugin's
+/// presenter (the template's rows are the engine's `kind_matching`). A `s3://`
+/// cache row is the bootstrap's (stage 6), and git stands in for the
+/// `github` row's presenter: `heph.gh.present` is a template plus the git
+/// helper.
+#[tokio::test]
+async fn vendor_kind_matching() -> anyhow::Result<()> {
+    use Verdict::{Accepted, Refused};
+    let ws = vendor_engine()?;
+    let aws = || call_fn("aws", "process", vec![], &[]);
+    let git = || call_fn("gh", "git", vec![list(&["github.com"])], &[]);
+    let kubernetes = map(&[
+        ("helper", s("k8s.kubernetes")),
+        (
+            "files",
+            map(&[("kubeconfig", s("command: ${helper:command}"))]),
+        ),
+        ("env", map(&[("KUBECONFIG", s("${file:kubeconfig}"))])),
+    ]);
+    let oidc = || call("oidc", vec![s("auth.generic")], &[("audience", s("aud"))]);
+    let rows: Vec<(&str, Vec<Value>, Value, Verdict)> = vec![
+        (
+            "exec key pair to aws",
+            vec![exec_fields(&["access_key_id", "secret_access_key"])],
+            aws(),
+            Accepted,
+        ),
+        (
+            "the key pair in PascalCase",
+            vec![exec_fields(&["AccessKeyId", "SecretAccessKey"])],
+            aws(),
+            Accepted,
+        ),
+        (
+            "access_key_id only",
+            vec![exec_fields(&["access_key_id"])],
+            aws(),
+            Refused(1, "exec(sh)", vec!["secret_access_key"]),
+        ),
+        (
+            "env(GITHUB_TOKEN) to git",
+            vec![call("env", vec![list(&["GITHUB_TOKEN"])], &[])],
+            git(),
+            Refused(1, "env(GITHUB_TOKEN)", vec!["password"]),
+        ),
+        (
+            "env(GITHUB_TOKEN) to github",
+            vec![call("env", vec![list(&["GITHUB_TOKEN"])], &[])],
+            call_fn("gh", "present", vec![], &[]),
+            Refused(1, "env(GITHUB_TOKEN)", vec!["token"]),
+        ),
+        (
+            "env(PASSWORD) to git",
+            vec![call("env", vec![list(&["PASSWORD"])], &[])],
+            git(),
+            Accepted,
+        ),
+        (
+            "a raw file (value) to docker",
+            vec![call("file", vec![s("~/.svc/token")], &[])],
+            call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
+            Refused(1, "file(~/.svc/token)", vec!["username"]),
+        ),
+        (
+            "a raw file (value) to docker, under a configured username",
+            vec![call("file", vec![s("~/.svc/token")], &[])],
+            call_fn(
+                "oci",
+                "docker",
+                vec![list(&["ghcr.io"])],
+                &[("username", s("x-access-token"))],
+            ),
+            Accepted,
+        ),
+        ("oidc to kubernetes", vec![oidc()], kubernetes, Accepted),
+        (
+            "oidc to aws_process",
+            vec![oidc()],
+            aws(),
+            Refused(1, "oidc", vec!["access_key_id", "secret_access_key"]),
+        ),
+        (
+            "oidc to aws_web_identity",
+            vec![oidc()],
+            call_fn(
+                "aws",
+                "web_identity",
+                vec![],
+                &[("role", s("arn:aws:iam::1:role/deployer"))],
+            ),
+            Accepted,
+        ),
+        (
+            "username and password to docker",
+            vec![exec_fields(&["username", "password"])],
+            call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
+            Accepted,
+        ),
+        (
+            "token and password to docker",
+            vec![exec_fields(&["token", "password"])],
+            call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
+            Refused(1, "exec(sh)", vec!["username"]),
+        ),
+        (
+            "env(GITHUB_TOKEN) declared bearer, to github",
+            vec![call(
+                "env",
+                vec![list(&["GITHUB_TOKEN"])],
+                &[("kind", s("bearer"))],
+            )],
+            call_fn("gh", "present", vec![], &[]),
+            Accepted,
+        ),
+        (
+            "a raw exec declared basic with a literal username, to git",
+            vec![call(
+                "exec",
+                vec![list(&["sh"])],
+                &[
+                    ("kind", s("basic")),
+                    (
+                        "fields",
+                        map(&[("username", map(&[("literal", s("AWS"))]))]),
+                    ),
+                ],
+            )],
+            git(),
+            Accepted,
+        ),
+        (
+            "a raw exec declared bearer, to aws_process",
+            vec![call("exec", vec![list(&["sh"])], &[("kind", s("bearer"))])],
+            aws(),
+            Refused(1, "exec(sh)", vec!["access_key_id", "secret_access_key"]),
+        ),
+        (
+            "heph.gcp.access_token to heph.gcp.token_env",
+            vec![gcp("access_token", &[("tools", s("//tools:gcloud"))])],
+            gcp("token_env", &[]),
+            Accepted,
+        ),
+        (
+            "an id_token to heph.gcp.token_env",
+            vec![oidc()],
+            gcp("token_env", &[]),
+            Refused(1, "oidc", vec!["token"]),
+        ),
+        (
+            "a key pair to heph.gcp.token_env",
+            vec![exec_fields(&["access_key_id", "secret_access_key"])],
+            gcp("token_env", &[]),
+            Refused(1, "exec(sh)", vec!["token"]),
+        ),
+    ];
+    for (row, sources, present, want) in rows {
+        let got = check_kinds(&ws.engine, sources, present);
+        match (want, got) {
+            (Accepted, Ok(())) => {}
+            (Refused(index, label, missing), Err(e)) => {
+                let k = e
+                    .downcast_ref::<KindMismatch>()
+                    .unwrap_or_else(|| panic!("{row}: not a KindMismatch: {e:#}"));
+                assert_eq!((k.index, k.label.as_str()), (index, label), "{row}");
+                assert_eq!(
+                    k.missing
+                        .iter()
+                        .map(|a| a.name.as_str())
+                        .collect::<Vec<_>>(),
+                    missing,
+                    "{row}"
+                );
+                assert_eq!(k.credential, "//pkg:c", "{row}");
+                let text = e.to_string();
+                assert!(
+                    text.contains(&format!("source {index} ({label})")),
+                    "{row}: {text}"
+                );
+            }
+            (want, got) => panic!("{row}: wanted {want:?}, got {got:?}"),
+        }
+    }
+    Ok(())
+}
+
+/// The `github` row as T-K states it: the kinds the presenter accepts are
+/// named, and so is what the source yields.
+#[tokio::test]
+async fn a_kind_refusal_names_what_was_yielded_and_what_is_accepted() -> anyhow::Result<()> {
+    let ws = vendor_engine()?;
+    let e = check_kinds(
+        &ws.engine,
+        vec![call("env", vec![list(&["GITHUB_TOKEN"])], &[])],
+        call_fn("gh", "git", vec![list(&["github.com"])], &[]),
+    )
+    .expect_err("refused");
+    let k = e.downcast_ref::<KindMismatch>().expect("a KindMismatch");
+    assert_eq!(k.presenter, "gh.git");
+    // The registered kinds, in name order.
+    assert_eq!(k.accepted, ["basic", "bearer"]);
+    let text = e.to_string();
+    for want in [
+        "github_token",
+        "basic, bearer",
+        "`password` (spelled token or password or value)",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    Ok(())
+}
+
+/// A bearer token presented through `oci.docker` with no `username` is
+/// refused at parse, not when the registry answers: the presenter accepts
+/// only `basic` then, and the refusal ends with its hint naming the setting.
+/// With `username`, the same source accepts `bearer` too.
+#[tokio::test]
+async fn a_bearer_token_to_docker_needs_a_username() -> anyhow::Result<()> {
+    let ws = vendor_engine()?;
+    let token = || vec![call("env", vec![list(&["TOKEN"])], &[])];
+    let e = check_kinds(
+        &ws.engine,
+        token(),
+        call_fn("oci", "docker", vec![list(&["ghcr.io"])], &[]),
+    )
+    .expect_err("refused");
+    let k = e.downcast_ref::<KindMismatch>().expect("a KindMismatch");
+    assert_eq!(k.presenter, "oci.docker");
+    assert_eq!(k.accepted, ["basic"]);
+    let text = e.to_string();
+    for want in [
+        "yields bearer",
+        "`username`",
+        "username = \"…\"",
+        "oauth2accesstoken",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+
+    check_kinds(
+        &ws.engine,
+        token(),
+        call_fn(
+            "oci",
+            "docker",
+            vec![list(&["ghcr.io"])],
+            &[("username", s("oauth2accesstoken"))],
+        ),
+    )
+    .expect("a bearer token, under the configured username");
     Ok(())
 }

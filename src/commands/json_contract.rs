@@ -439,6 +439,13 @@ mod tests {
             "ExplainPresenter" => Derived(auth::ExplainPresenter::__OUTPUT_SHAPE),
             "ExplainCache" => Derived(auth::ExplainCache::__OUTPUT_SHAPE),
             "CacheState" => Derived(auth::CacheState::__OUTPUT_SHAPE),
+            "ExplainRefresh" => Derived(auth::ExplainRefresh::__OUTPUT_SHAPE),
+            "ExplainExpiry" => Derived(auth::ExplainExpiry::__OUTPUT_SHAPE),
+            "RefreshModeView" => Derived(auth::RefreshModeView::__OUTPUT_SHAPE),
+            "PlanReasonView" => Derived(auth::PlanReasonView::__OUTPUT_SHAPE),
+            "NoJwtExpView" => Derived(auth::NoJwtExpView::__OUTPUT_SHAPE),
+            "HeldIn" => Derived(auth::HeldIn::__OUTPUT_SHAPE),
+            "ExpiryOriginView" => Derived(auth::ExpiryOriginView::__OUTPUT_SHAPE),
             "State" => Derived(auth::State::__OUTPUT_SHAPE),
             "StateRow" => Derived(inspect::states::StateRow::__OUTPUT_SHAPE),
             "DepOrigin" => Derived(inspect::deps::DepOrigin::__OUTPUT_SHAPE),
@@ -539,6 +546,68 @@ mod tests {
             "PatternRow" => Derived(crate::engine::file_view::PatternRow::__OUTPUT_SHAPE),
             // `hcore::events`', which cannot derive `output::Shape` either:
             // its `serde` names.
+            // `run --json`'s `credential_refresh` (O-R7): `hcore::events`'
+            // refresh types, their `serde` names.
+            "CredentialRefreshEntry" => {
+                Derived(crate::commands::run_json::CredentialRefreshEntry::__OUTPUT_SHAPE)
+            }
+            "RefreshVia" => Hand(&[
+                ("", "\"env\""),
+                ("", "\"file\""),
+                ("", "\"helper\""),
+                ("", "\"unknown\""),
+            ]),
+            "RefreshFrom" => Hand(&[("", "\"source\""), ("", "\"store\""), ("", "\"unknown\"")]),
+            "RefreshOutcome" => Hand(&[
+                (".kind", "\"armed\""),
+                ("{kind=armed}.first_point", "number"),
+                ("{kind=armed}.lead_secs", "number"),
+                ("{kind=armed}.floor_secs", "number"),
+                (".kind", "\"refreshed\""),
+                (".kind", "\"still_current\""),
+                (".kind", "\"failed\""),
+                ("{kind=failed}.reason", "@RefreshFailReason"),
+                ("{kind=failed}.remedy", "[string]"),
+                (".kind", "\"busy\""),
+                (".kind", "\"cannot_refresh\""),
+                ("{kind=cannot_refresh}.reason", "@CannotRefreshReason"),
+                (".kind", "\"short_lifetime\""),
+                (".kind", "\"snapshot_only\""),
+                ("{kind=snapshot_only}.reason", "@SnapshotOnlyReason"),
+                (".kind", "\"stopped\""),
+                ("{kind=stopped}.attempts", "number"),
+                ("{kind=stopped}.refreshed", "number"),
+                ("{kind=stopped}.failed", "number"),
+                (".kind", "\"unknown\""),
+            ]),
+            "RefreshFailReason" => Hand(&[
+                (".kind", "\"source_exit\""),
+                ("{kind=source_exit}.code", "number?"),
+                (".kind", "\"store_stamp_unchanged\""),
+                (".kind", "\"cancelled\""),
+                (".kind", "\"login_required\""),
+                ("{kind=login_required}.command", "string"),
+                (".kind", "\"timed_out\""),
+                (".kind", "\"render_failed\""),
+                (".kind", "\"write_failed\""),
+                (".kind", "\"file_pinned\""),
+                (".kind", "\"declaration_changed\""),
+                (".kind", "\"other\""),
+                (".kind", "\"unknown\""),
+            ]),
+            "CannotRefreshReason" => Hand(&[
+                ("", "\"target_source\""),
+                ("", "\"no_sandbox\""),
+                ("", "\"no_source\""),
+                ("", "\"not_held\""),
+                ("", "\"unknown\""),
+            ]),
+            "SnapshotOnlyReason" => Hand(&[
+                ("", "\"file_pinned\""),
+                ("", "\"env\""),
+                ("", "\"runner_pinned\""),
+                ("", "\"unknown\""),
+            ]),
             "NotWrittenCause" => Hand(&[
                 ("", "\"signal\""),
                 ("", "\"high_exit\""),
@@ -963,6 +1032,35 @@ mod tests {
             .collect();
         let Some(Nested::Hand(hand)) = nested("NotWrittenCause") else {
             panic!("NotWrittenCause is hand-written");
+        };
+        let hand: Vec<String> = hand.iter().map(|(_, k)| (*k).to_owned()).collect();
+        assert_eq!(hand, serde);
+    }
+
+    /// `CannotRefreshReason`'s hand-written shape is what `serde` writes for
+    /// each variant: the match is exhaustive, so a new reason fails to
+    /// compile here until it is listed.
+    #[test]
+    fn cannot_refresh_reason_shape_is_serdes() {
+        use hcore::events::CannotRefreshReason as R;
+        let all = [
+            R::TargetSource,
+            R::NoSandbox,
+            R::NoSource,
+            R::NotHeld,
+            R::Unknown,
+        ];
+        for r in all {
+            match r {
+                R::TargetSource | R::NoSandbox | R::NoSource | R::NotHeld | R::Unknown => {}
+            }
+        }
+        let serde: Vec<String> = all
+            .iter()
+            .map(|r| serde_json::to_string(r).expect("serialize"))
+            .collect();
+        let Some(Nested::Hand(hand)) = nested("CannotRefreshReason") else {
+            panic!("CannotRefreshReason is hand-written");
         };
         let hand: Vec<String> = hand.iter().map(|(_, k)| (*k).to_owned()).collect();
         assert_eq!(hand, serde);

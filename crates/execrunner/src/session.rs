@@ -607,6 +607,13 @@ impl ExecRunner for SessionRunner {
         true
     }
 
+    /// The agent runs targets on the paths the driver computed, which the
+    /// launched environment reaches at the same place: the target reads the
+    /// presented files where heph renames them.
+    fn pins_presented_files(&self) -> bool {
+        false
+    }
+
     /// Kill every agent this runner started.
     ///
     /// The sessions are also behind `slots`, but teardown runs from `Drop` and

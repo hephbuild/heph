@@ -69,6 +69,8 @@ pub struct LoadedComponents {
     pub runners: Vec<std::sync::Arc<dyn hexecrunner::registry::ExecRunner>>,
     /// Credential presenters, each with the declaration it reported at load.
     pub presenters: Vec<std::sync::Arc<dyn hplugin::credential::CredentialPresenter>>,
+    /// What the plugin declares about credentials as a whole.
+    pub credential_decl: hplugin::credential::PluginCredentialDecl,
     /// Credential source kinds.
     pub sources: Vec<std::sync::Arc<dyn hplugin::credential::source::CredentialSource>>,
 }
@@ -391,6 +393,7 @@ pub fn load(
         hooks,
         runners,
         presenters,
+        credential_decl,
         sources,
         meta,
     } = comps;
@@ -440,6 +443,13 @@ pub fn load(
                 .with_context(|| format!("loading plugin {name:?}"))?;
         host_presenters.push(std::sync::Arc::new(presenter));
     }
+    let credential_decl = if credential_decl.is_empty() {
+        hplugin::credential::PluginCredentialDecl::default()
+    } else {
+        serde_json::from_slice(&credential_decl[..]).with_context(|| {
+            format!("loading plugin {name:?}: decoding its credential declaration")
+        })?
+    };
     let host_sources = sources
         .into_iter()
         .map(|ns| {
@@ -457,6 +467,7 @@ pub fn load(
         hooks: host_hooks,
         runners: host_runners,
         presenters: host_presenters,
+        credential_decl,
         sources: host_sources,
     })
 }

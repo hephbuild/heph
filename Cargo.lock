@@ -717,6 +717,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "core",
  "enclose",
@@ -733,6 +734,7 @@ dependencies = [
  "template",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "walk",
  "wax",
  "which",
@@ -1790,10 +1792,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "attach",
+ "base64 0.22.1",
  "buffa",
  "builtins",
  "core",
  "engine",
+ "execrunner",
  "flate2",
  "futures",
  "heph",
@@ -1898,6 +1902,7 @@ dependencies = [
  "async-trait",
  "attach",
  "base64 0.22.1",
+ "blake3",
  "borsh",
  "builtins",
  "chrono",
@@ -1907,10 +1912,12 @@ dependencies = [
  "driver-bridge",
  "driver-support",
  "enclose",
+ "engine",
  "execrunner",
  "fetch",
  "flate2",
  "futures",
+ "getrandom 0.4.3",
  "glob",
  "google-cloud-auth",
  "hex",
@@ -1923,13 +1930,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "plugin",
  "plugin-abi",
- "plugin-aws",
  "plugin-buildfile",
  "plugin-exec",
- "plugin-gcp",
- "plugin-gh",
- "plugin-k8s",
- "plugin-oci",
  "plugin-query",
  "plugin-stabby",
  "proc",
@@ -5275,6 +5277,7 @@ dependencies = [
  "smart-default",
  "tempfile",
  "tokio",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -5318,6 +5321,7 @@ name = "plugin-aws"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
  "model",
  "plugin",
  "serde",
@@ -5453,6 +5457,7 @@ name = "plugin-gcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
  "plugin",
  "serde",
  "serde_json",
@@ -5583,8 +5588,10 @@ name = "plugin-k8s"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
  "plugin",
  "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]

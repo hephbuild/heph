@@ -28,6 +28,7 @@
 pub mod functions;
 pub mod present;
 pub mod presenters;
+pub mod requests;
 pub mod source;
 pub mod sources;
 
@@ -339,7 +340,6 @@ mod tests {
             list(vec![
                 map(&[
                     ("kind", s("oidc")),
-                    ("provider", s("generic")),
                     ("audience", s("fixture-audience")),
                     (
                         "present",
@@ -367,7 +367,7 @@ mod tests {
         )]))
         .expect("parse");
         assert_eq!(def.sources.len(), 2);
-        assert_eq!(def.sources[0].label(), "oidc(generic)");
+        assert_eq!(def.sources[0].label(), "oidc");
         assert_eq!(def.sources[1].label(), "exec(cloud)");
         let laptop = def.presentation_for(&def.sources[1]).expect("presentation");
         assert_eq!(

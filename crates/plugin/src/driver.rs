@@ -1257,6 +1257,11 @@ pub mod targetdef {
         Src,
         /// `runner`: the exec runner the target's command runs inside, named
         /// on the target or by the driver's workspace-wide `runner:` option.
+        ///
+        /// The one origin the host reads for more than a failure's text: a
+        /// run whose presented credential files qualify for a rewrite
+        /// resolves its `Runner` inputs to tell whether the target will see
+        /// one (`docs/EXEC_RUNNERS.md`, R-E3). Still never part of a hash.
         Runner,
         /// A `${runtime_read://…}` reference in the target's config: read at
         /// run like `${read://…}`, but never hashed.
@@ -1752,7 +1757,9 @@ pub struct CredentialMount {
     ///
     /// Only the Docker credential-helper protocol needs this, because Docker
     /// resolves a helper by executable name and nothing else will find a
-    /// `docker-credential-heph` shim.
+    /// credential's `docker-credential-heph-<id>` shim. Each credential's
+    /// mount lists the directory holding its own shim, while its
+    /// `DOCKER_CONFIG` is the target's one merged config.
     pub path_prefix: Vec<std::path::PathBuf>,
     /// Every material value this target's output must be scrubbed of.
     ///

@@ -106,6 +106,11 @@ tokio-util = { version = "0.7.20", features = ["io", "io-util"] }
 tracing = "0.1"
 url = "2.5.8"
 uuid = { version = "1.29.3", features = ["v4"] }
+# Both already in the lockfile (blake3 through starlark and uucore, getrandom
+# 0.4 through uuid): the per-home key env-derived credential digests are keyed
+# with (`credential_env_key`).
+blake3 = "1.8"
+getrandom = "0.4"
 wax = "0.7"
 which = "8.0.6"
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
@@ -115,13 +120,10 @@ xattr = "1"
 tempfile = "3.27"
 
 [dev-dependencies]
+# `test-support` for the integration tests under `tests/`, so `cargo test -p
+# engine` builds them with it whatever else is selected.
+engine = { path = ".", features = ["test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
-# The vendor presenters (D7), which the credential tests register beside auth's.
-hplugin-aws = { package = "plugin-aws", path = "../plugin-aws" }
-hplugin-gcp = { package = "plugin-gcp", path = "../plugin-gcp" }
-hplugin-gh = { package = "plugin-gh", path = "../plugin-gh" }
-hplugin-k8s = { package = "plugin-k8s", path = "../plugin-k8s" }
-hplugin-oci = { package = "plugin-oci", path = "../plugin-oci" }
 tempfile = "3"
 # The paused clock (`start_paused`, `time::advance`), for tests only.
 tokio = { version = "1.54.1", features = ["test-util"] }
