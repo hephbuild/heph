@@ -86,12 +86,24 @@ concurrency:
 #           remote-cache backends
 #   devenv  the devenv exec runner (`devenv_runner`)
 # The bin_e2e entrypoint fixture is a cdylib too, but never a release asset,
-# so it is not listed.
+# so it is not listed. `devenv.nix` keeps the same list, in the same order
+# (`plugins`), for the local install and e2e scripts; a new plugin goes in
+# both, and `ci_gate`'s `cdylib_plugins_match_devenv` fails until it does.
 env:
   KACHE_MAX_SIZE: "10GiB"
   CARGO_INCREMENTAL: "0"
   NEXTEST_PROFILE: ci
-  CDYLIB_PLUGINS: go gh oci aws gcp k8s azure devenv
+  # Folded (`>-`): one plugin per line, read back as one space-separated
+  # string, which the steps word-split.
+  CDYLIB_PLUGINS: >-
+    go
+    gh
+    oci
+    aws
+    gcp
+    k8s
+    azure
+    devenv
 
 jobs:
   # Which pull requests get a build.

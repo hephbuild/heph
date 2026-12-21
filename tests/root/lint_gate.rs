@@ -135,6 +135,10 @@ fn every_workspace_member_inherits_the_workspace_lints() {
 /// contain `cargo clippy` lines, and the invariant below is that they *agree* —
 /// which cannot be checked if the two are read as one pile.
 ///
+/// `${clippyExcludes}` is filled in from `clippyExcludeNames` (see
+/// [`clippy_excludes`]), so the flags below are checked as the shell runs them
+/// rather than as an interpolation hole that would select nothing here.
+///
 /// `expect`, not `panic!`: `clippy.toml`'s `allow-panic-in-tests` only covers
 /// `#[test]` bodies, and this is a free function.
 #[track_caller]
@@ -146,7 +150,45 @@ fn devenv_script(devenv: &str, name: &str) -> String {
     let closed = format!("`scripts.{name}.exec` block is closed");
     let (_, rest) = devenv.split_once(&marker).expect(&opened);
     let (body, _) = rest.split_once("'';").expect(&closed);
-    body.to_string()
+    body.replace("${clippyExcludes}", &clippy_excludes(devenv))
+}
+
+/// The quoted names of a `<name> = [ … ];` list in `devenv.nix`, one per line,
+/// comment lines skipped.
+#[track_caller]
+fn nix_list<'a>(devenv: &'a str, name: &str) -> Vec<&'a str> {
+    let marker = format!("{name} = [");
+    let opened = format!("devenv.nix defines `{name} = [ … ];`");
+    let closed = format!("the `{name}` list is closed");
+    let (_, after) = devenv.split_once(&marker).expect(&opened);
+    let (list, _) = after.split_once("];").expect(&closed);
+    list.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.trim_matches('"'))
+        .collect()
+}
+
+/// `clippyExcludes` as Nix renders it: `--exclude <name>` for each name in
+/// `clippyExcludeNames`, joined by spaces.
+///
+/// Only after checking `clippyExcludes` is still derived that way: a list read
+/// back from the file is only what the scripts select if the scripts' hole is
+/// built from it.
+#[track_caller]
+fn clippy_excludes(devenv: &str) -> String {
+    assert!(
+        devenv.contains(
+            "clippyExcludes = lib.concatMapStringsSep \" \" (c: \"--exclude ${c}\") clippyExcludeNames;"
+        ),
+        "`clippyExcludes` is no longer derived from `clippyExcludeNames`, so the \
+         list read here is not what the feature-off passes exclude"
+    );
+    nix_list(devenv, "clippyExcludeNames")
+        .iter()
+        .map(|name| format!("--exclude {name}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The `cargo clippy` invocations inside one script body, trimmed.
@@ -326,8 +368,8 @@ fn the_feature_off_pass_excludes_every_member_that_re_enables_fuse_sandbox() {
              features on, and cargo unifies features across the selection, so \
              `fuse-sandbox` is switched back on and the pass lints the feature-\
              *on* arm while reporting that it covered the off one.\n\
-             Add `--exclude <name>` for each, or give the member's `heph` \
-             dependency `default-features = false`."
+             Add each to `clippyExcludeNames` in devenv.nix, or give the \
+             member's `heph` dependency `default-features = false`."
         );
 
         // Equality, not just containment. An *extra* exclusion is the more
@@ -430,7 +472,7 @@ fn fix_selects_the_same_code_as_lint() {
 /// `cargo fmt --check` must cover every member too.
 ///
 /// The fourth selection axis, and the last one still hand-maintained: the fmt
-/// pass takes an explicit 34-entry `-p` list (`qualityCrates` in `devenv.nix`)
+/// pass takes an explicit `-p` list (`qualityCrateNames` in `devenv.nix`)
 /// rather than `--all`. Add a member and forget the `-p`, and `lint` reports
 /// green on an unformatted crate forever — the same silent hole as a member
 /// that never gets clippy'd, one tool over.
@@ -441,18 +483,19 @@ fn the_fmt_pass_covers_every_workspace_member() {
     let members = workspace_members(&manifest);
     let devenv = std::fs::read_to_string(root.join("devenv.nix")).expect("read devenv.nix");
 
-    // Scoped to the `qualityCrates = "…"` value, not searched across the whole
-    // file: `scripts.tst.exec` also carries `-p plugin-stabby` and `-p
+    // Scoped to the `qualityCrateNames = [ … ];` list, not searched across the
+    // whole file: `scripts.tst.exec` also carries `-p plugin-stabby` and `-p
     // plugin-sdk`, so a whole-file search stays green when either is deleted
-    // from `qualityCrates` — satisfied by the `tst` line while `cargo fmt
-    // --check` quietly stops looking at the crate.
-    let (_, after) = devenv
-        .split_once("qualityCrates = \"")
-        .expect("devenv.nix defines qualityCrates");
-    let (quality_crates, _) = after
-        .split_once('"')
-        .expect("the qualityCrates string is closed");
-    let selected: Vec<&str> = quality_crates.split_whitespace().collect();
+    // from the list — satisfied by the `tst` line while `cargo fmt --check`
+    // quietly stops looking at the crate.
+    assert!(
+        devenv.contains(
+            "qualityCrates = lib.concatMapStringsSep \" \" (c: \"-p ${c}\") qualityCrateNames;"
+        ),
+        "`qualityCrates` is no longer derived from `qualityCrateNames`, so the \
+         list checked below is not what `cargo fmt` selects"
+    );
+    let selected = nix_list(&devenv, "qualityCrateNames");
 
     // The package name is the last path component for every member here; the
     // root package (`heph`) is not in `members` and is listed separately.
@@ -465,7 +508,7 @@ fn the_fmt_pass_covers_every_workspace_member() {
 
     assert!(
         missing.is_empty(),
-        "these workspace members are not in `qualityCrates`, so `cargo fmt \
+        "these workspace members are not in `qualityCrateNames`, so `cargo fmt \
          --check` never looks at them and `lint` reports green on unformatted \
          code: {missing:?}"
     );
