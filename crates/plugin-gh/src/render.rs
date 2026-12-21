@@ -305,7 +305,18 @@ pub(crate) fn render_live(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> Stri
         push_live_failures(&mut b, t, &c);
     }
 
+    // The general tracking first: the counts and, while the build runs, the
+    // bar under them. What lets a reader dig in (scratch contention, waits,
+    // what is running) comes after.
     b.push(&counts_line(t, &c));
+
+    // The comment's last write renders the closed tally. The bar, the
+    // freshness clock, uploads, waits and what is running describe work in
+    // progress and are stale the moment the build ends, failed or not.
+    let open = !t.is_closed();
+    if open {
+        push_progress(&mut b, t, ctx);
+    }
 
     if t.fail_fast() && c.roots_total > 0 {
         b.push(
@@ -313,21 +324,15 @@ pub(crate) fn render_live(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> Stri
              remaining targets were not attempted.\n",
         );
     }
+
+    if open {
+        push_lock_waits(&mut b, t, ctx);
+        push_admission_waits(&mut b, t, ctx);
+        push_running_longest(&mut b, t, ctx);
+    }
     push_scratch(&mut b, t);
 
-    // The comment's last write renders the closed tally. Everything below
-    // describes work in progress — the bar, busy workers, the freshness clock,
-    // uploads, waits, what is running — and is stale the moment the build ends,
-    // failed or not.
-    if t.is_closed() {
-        return b.finish();
-    }
-    push_progress(&mut b, t, ctx);
-    push_lock_waits(&mut b, t, ctx);
-    push_admission_waits(&mut b, t, ctx);
-    push_running_longest(&mut b, t, ctx);
-
-    if c.roots_total > 0 {
+    if open && c.roots_total > 0 {
         b.push("\n_Build continues — remaining targets still running._\n");
     }
 
@@ -547,17 +552,27 @@ fn push_scratch(b: &mut Budgeted, t: &Tally) {
     if waits.is_empty() {
         return;
     }
-    b.push("\n### Scratch contention\n\n");
-    b.push("| cache | targets waiting | total wait |\n|---|--:|--:|\n");
+    // Collapsed: something to dig into, not to read at first glance. The
+    // summary carries the totals over every cache, the rows only the worst.
+    let total_ms = waits
+        .iter()
+        .fold(0u64, |acc, (_, _, ms)| acc.saturating_add(*ms));
+    b.push(&format!(
+        "\n<details><summary>Scratch contention ({} cache{}, {} waited)</summary>\n\n\
+         | cache | targets waiting | total wait |\n|---|--:|--:|\n",
+        fmt_count(waits.len()),
+        if waits.len() == 1 { "" } else { "s" },
+        fmt_duration(total_ms),
+    ));
     for (scratch, waiters, total_ms) in waits.into_iter().take(SCRATCH_ROWS) {
         b.push(&format!(
             "| `{scratch}` | {waiters} | {} |\n",
             fmt_duration(total_ms)
         ));
     }
-    // A table ends only at a blank line: without it the line after the last
-    // row (the live comment's progress bar) renders as one more row.
-    b.push("\n");
+    // A table ends only at a blank line: without it the next line renders as
+    // one more row.
+    b.push("\n</details>\n");
 }
 
 fn push_lock_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
@@ -1865,10 +1880,11 @@ mod tests {
         }
     }
 
-    /// In the live comment the progress bar comes right after the contention
-    /// table; it must not render as a row of it.
+    /// The general tracking reads first: the progress bar sits right under
+    /// the counts, and scratch contention, something to dig into, comes after
+    /// it, collapsed. No line after its table renders as a row of it.
     #[test]
-    fn the_live_contention_table_does_not_swallow_the_progress_bar() {
+    fn scratch_contention_is_collapsed_below_the_progress_bar() {
         let mut t = build(2, 0, 0);
         t.apply(&ev(
             0,
@@ -1889,7 +1905,25 @@ mod tests {
 
         let out = render_live(&t, &ctx("Build", 60_000), 100_000);
         assert!(out.contains("| `//build:gocache` | 1 |"), "{out}");
-        assert!(out.contains("updated "), "{out}");
+        assert!(
+            out.contains("<details><summary>Scratch contention (1 cache, 9s waited)</summary>"),
+            "collapsed, with its totals: {out}"
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        let counts = lines
+            .iter()
+            .position(|l| l.contains("done ·"))
+            .expect("counts");
+        let next = lines.get(counts.saturating_add(1)).copied().unwrap_or("");
+        assert!(
+            next.contains("% · updated "),
+            "the bar is right under the counts: {out}"
+        );
+        let scratch = lines
+            .iter()
+            .position(|l| l.contains("Scratch contention"))
+            .expect("scratch");
+        assert!(counts.saturating_add(1) < scratch, "{out}");
         assert_tables_closed(&out);
     }
 
