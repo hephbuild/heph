@@ -35,14 +35,6 @@ use htestkit::WorkspaceBuilder;
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// The image every fixture points at. Built here from `FROM scratch`, so
-/// nothing is ever pulled and the suite stays off the network.
-const TEST_IMAGE: &str = "heph-e2e-oci-runner:v1";
-const OTHER_IMAGE: &str = "heph-e2e-oci-runner:v2";
-/// An image with a shell and a file that exists nowhere else, so "did this run
-/// inside?" has an unambiguous answer.
-const MARKER_IMAGE: &str = "heph-e2e-oci-runner:marker";
-
 /// A daemon that answers, not merely a `docker` on PATH.
 ///
 /// `docker version --format {{.Server.Version}}` is the direct question: the
@@ -76,55 +68,71 @@ macro_rules! skip_unless_docker {
     };
 }
 
-/// Build a trivial image under `tag`, with `marker` as a label so two tags can
-/// be given genuinely different content.
-fn build_image(tag: &str, marker: &str) -> bool {
-    let Ok(dir) = tempfile::tempdir() else {
-        return false;
-    };
-    if std::fs::write(
-        dir.path().join("Dockerfile"),
-        format!("FROM scratch\nLABEL heph.e2e={marker}\n"),
-    )
-    .is_err()
-    {
-        return false;
-    }
-    Command::new("docker")
-        .args(["build", "-t", tag, "."])
-        .current_dir(dir.path())
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// A fixture image under a tag no other test uses, untagged when the test ends
+/// — passed, failed or panicked.
+///
+/// Tests run as concurrent processes against one daemon, so a tag two tests
+/// build has two writers. The runner resolves its tag to an image id, and the
+/// consumer later runs that id. When another test's build moves the tag in
+/// between, the id the first test is about to run can be gone, and its `docker
+/// run` fails with `No such image: sha256:…`. A tag carrying the test's name and
+/// the process id has one writer.
+///
+/// Removed by tag, never by id: identical Dockerfiles build one image, so
+/// another test's tag can name the same id, and it keeps its image.
+pub(super) struct FixtureImage {
+    tag: String,
 }
 
-/// Build the marker image: a real base (the runner needs a shell to hold the
-/// container open) plus a file that only exists inside it.
-pub(super) fn build_marker_image() -> bool {
-    build_marker_image_as(MARKER_IMAGE)
+impl FixtureImage {
+    /// The marker image: a real base (the runner needs a shell to hold the
+    /// container open) plus `/etc/heph-e2e-marker`, a file that exists nowhere
+    /// else, so "did this run inside?" has an unambiguous answer. `None` when
+    /// it could not be built.
+    pub(super) fn marker(test: &str) -> Option<Self> {
+        Self::build(
+            test,
+            "FROM debian:stable-slim\nRUN echo in-the-container > /etc/heph-e2e-marker\n",
+        )
+    }
+
+    /// A trivial image from `FROM scratch`, so nothing is pulled, with `label`
+    /// as a label so two images can be given genuinely different content.
+    fn scratch(test: &str, label: &str) -> Option<Self> {
+        Self::build(test, &format!("FROM scratch\nLABEL heph.e2e={label}\n"))
+    }
+
+    fn build(test: &str, dockerfile: &str) -> Option<Self> {
+        let dir = tempfile::tempdir().ok()?;
+        std::fs::write(dir.path().join("Dockerfile"), dockerfile).ok()?;
+        // The guard exists before the build, so a build that tagged and then
+        // failed is cleaned up too.
+        let image = FixtureImage {
+            tag: format!("heph-e2e-oci-runner:{test}-{}", std::process::id()),
+        };
+        Command::new("docker")
+            .args(["build", "-t", &image.tag, "."])
+            .current_dir(dir.path())
+            .output()
+            .is_ok_and(|o| o.status.success())
+            .then_some(image)
+    }
+
+    pub(super) fn tag(&self) -> &str {
+        &self.tag
+    }
 }
 
-/// [`build_marker_image`] under `tag`. A test in another module builds its own
-/// tag: tests run as concurrent processes, and a build that moves a shared tag
-/// can leave another test's resolved image id gone by the time it runs it.
-pub(super) fn build_marker_image_as(tag: &str) -> bool {
-    let Ok(dir) = tempfile::tempdir() else {
-        return false;
-    };
-    if std::fs::write(
-        dir.path().join("Dockerfile"),
-        "FROM debian:stable-slim\nRUN echo in-the-container > /etc/heph-e2e-marker\n",
-    )
-    .is_err()
-    {
-        return false;
+impl Drop for FixtureImage {
+    fn drop(&mut self) {
+        // `-f` on a tag removes only the tag when another name holds the image,
+        // and still untags it when a container left behind uses it.
+        drop(
+            Command::new("docker")
+                .args(["rmi", "-f", &self.tag])
+                .output(),
+        );
     }
-    Command::new("docker")
-        .args(["build", "-t", tag, "."])
-        .current_dir(dir.path())
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 /// The digest docker itself reports, to compare the driver's answer against.
@@ -446,17 +454,17 @@ async fn image_target_is_refused(load: &str) -> anyhow::Result<()> {
 #[tokio::test]
 async fn the_fingerprint_is_the_image_digest() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_image(TEST_IMAGE, "one") {
+    let Some(image) = FixtureImage::scratch("fingerprint", "one") else {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
-    }
-    let Some(digest) = image_id(TEST_IMAGE) else {
+    };
+    let Some(digest) = image_id(image.tag()) else {
         eprintln!("skipping: docker did not report a digest for the fixture image");
         return Ok(());
     };
 
     let ws = workspace();
-    write_runner(&ws, TEST_IMAGE);
+    write_runner(&ws, image.tag());
     let doc = common::artifact_string(&*ws.run("//svc:runner").await?);
 
     assert!(
@@ -477,17 +485,17 @@ async fn the_fingerprint_is_the_image_digest() -> anyhow::Result<()> {
 #[tokio::test]
 async fn the_config_uses_the_digest_not_the_tag() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_image(TEST_IMAGE, "one") {
+    let Some(image) = FixtureImage::scratch("config-digest", "one") else {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
-    }
-    let Some(digest) = image_id(TEST_IMAGE) else {
+    };
+    let Some(digest) = image_id(image.tag()) else {
         eprintln!("skipping: docker did not report a digest");
         return Ok(());
     };
 
     let ws = workspace();
-    write_runner(&ws, TEST_IMAGE);
+    write_runner(&ws, image.tag());
     let doc = common::artifact_string(&*ws.run("//svc:runner").await?);
 
     let config = doc
@@ -499,7 +507,7 @@ async fn the_config_uses_the_digest_not_the_tag() -> anyhow::Result<()> {
         "the config must name the digest; got {doc}"
     );
     assert!(
-        !config.contains(TEST_IMAGE),
+        !config.contains(image.tag()),
         "the config must not name the tag — it can move under the build; got {doc}"
     );
     Ok(())
@@ -514,11 +522,14 @@ async fn the_config_uses_the_digest_not_the_tag() -> anyhow::Result<()> {
 #[tokio::test]
 async fn two_images_produce_two_fingerprints() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_image(TEST_IMAGE, "one") || !build_image(OTHER_IMAGE, "two") {
+    let (Some(one), Some(two)) = (
+        FixtureImage::scratch("two-images-one", "one"),
+        FixtureImage::scratch("two-images-two", "two"),
+    ) else {
         eprintln!("skipping: could not build the fixture images");
         return Ok(());
-    }
-    let (Some(a), Some(b)) = (image_id(TEST_IMAGE), image_id(OTHER_IMAGE)) else {
+    };
+    let (Some(a), Some(b)) = (image_id(one.tag()), image_id(two.tag())) else {
         eprintln!("skipping: docker did not report both digests");
         return Ok(());
     };
@@ -528,11 +539,11 @@ async fn two_images_produce_two_fingerprints() -> anyhow::Result<()> {
     }
 
     let ws_a = workspace();
-    write_runner(&ws_a, TEST_IMAGE);
+    write_runner(&ws_a, one.tag());
     let doc_a = common::artifact_string(&*ws_a.run("//svc:runner").await?);
 
     let ws_b = workspace();
-    write_runner(&ws_b, OTHER_IMAGE);
+    write_runner(&ws_b, two.tag());
     let doc_b = common::artifact_string(&*ws_b.run("//svc:runner").await?);
 
     assert_ne!(
@@ -551,12 +562,12 @@ async fn two_images_produce_two_fingerprints() -> anyhow::Result<()> {
 #[tokio::test]
 async fn the_container_does_not_need_the_heph_binary() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_image(TEST_IMAGE, "one") {
+    let Some(image) = FixtureImage::scratch("no-heph-binary", "one") else {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
-    }
+    };
     let ws = workspace();
-    write_runner(&ws, TEST_IMAGE);
+    write_runner(&ws, image.tag());
     let doc = common::artifact_string(&*ws.run("//svc:runner").await?);
 
     let heph = std::env::current_exe()
@@ -579,10 +590,10 @@ async fn the_container_does_not_need_the_heph_binary() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_target_runs_inside_the_container() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_marker_image() {
+    let Some(image) = FixtureImage::marker("runs-inside") else {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
-    }
+    };
 
     let ws = workspace();
     ws.write_build_file(
@@ -592,7 +603,7 @@ async fn a_target_runs_inside_the_container() -> anyhow::Result<()> {
 target(
     name = "runner",
     driver = "oci.runner",
-    image = "{MARKER_IMAGE}",
+    image = "{image}",
 )
 target(
     name = "inside",
@@ -601,7 +612,8 @@ target(
     run = "cat /etc/heph-e2e-marker > $OUT",
     out = "where.txt",
 )
-"#
+"#,
+            image = image.tag(),
         ),
     );
 
@@ -627,10 +639,10 @@ target(
 #[tokio::test]
 async fn a_declared_tool_is_on_the_path_inside_the_container() -> anyhow::Result<()> {
     skip_unless_docker!();
-    if !build_marker_image() {
+    let Some(image) = FixtureImage::marker("declared-tool") else {
         eprintln!("skipping: could not build the fixture image");
         return Ok(());
-    }
+    };
 
     let ws = workspace();
     ws.write_build_file(
@@ -640,7 +652,7 @@ async fn a_declared_tool_is_on_the_path_inside_the_container() -> anyhow::Result
 target(
     name = "runner",
     driver = "oci.runner",
-    image = "{MARKER_IMAGE}",
+    image = "{image}",
 )
 target(
     name = "tool",
@@ -656,7 +668,8 @@ target(
     run = "{{ heph-e2e-tool; command -v cat; }} > $OUT",
     out = "where.txt",
 )
-"#
+"#,
+            image = image.tag(),
         ),
     );
 

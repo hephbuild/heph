@@ -910,12 +910,10 @@ JSON""")
         eprintln!("skipping the oci row: no docker daemon is answering on this host");
         return Ok(());
     }
-    // Its own tag: the oci_runner tests build the shared one concurrently.
-    const IMAGE: &str = "heph-e2e-oci-runner:marker-refresh-ahead";
-    if !super::oci_runner::build_marker_image_as(IMAGE) {
+    let Some(image) = super::oci_runner::FixtureImage::marker("refresh-ahead") else {
         eprintln!("skipping the oci row: could not build the fixture image");
         return Ok(());
-    }
+    };
     let ws = Workspace::with_refresh_timing_and(
         timing(),
         common::Extras {
@@ -926,8 +924,9 @@ JSON""")
     ws.write_build_file(
         "xo",
         &format!(
-            r#"target(name = "runner", driver = "oci.runner", image = "{IMAGE}")
-"#
+            r#"target(name = "runner", driver = "oci.runner", image = "{image}")
+"#,
+            image = image.tag(),
         ),
     );
     // The marker exists only inside the image: a consumer that quietly ran
