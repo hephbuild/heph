@@ -2487,11 +2487,7 @@ impl Engine {
                 crate::engine::credential_store::resolution_key(&addr.format(), &config, &parents)
             }
             SourceRun::Component { .. } | SourceRun::Producer { .. } => {
-                crate::engine::credential_store::resolution_key(
-                    &addr.format(),
-                    &config,
-                    inner.keys(),
-                )
+                chain_key(addr, &config, inner.keys())
             }
         };
         Ok(Resolution {
@@ -6791,50 +6787,229 @@ pub fn source_config_key_for_tests(source: &SourceDecl, root: &Path) -> anyhow::
     source_config_key(source, root)
 }
 
+/// The store key of material a component source yields, and of a producer's
+/// whose closure uses no credential and that has no hashed input: the
+/// address, the source's configuration ([`source_config_key`]) and the keys
+/// of the chain it was acquired under, those of the credentials the source
+/// names last, in the order they were acquired. What acquisition files it
+/// under and what [`Engine::store_key_prediction`] computes, so the two
+/// cannot drift.
+fn chain_key(addr: &Addr, config: &str, chain_keys: &[String]) -> String {
+    crate::engine::credential_store::resolution_key(&addr.format(), config, chain_keys)
+}
+
+/// What [`Engine::store_key_prediction`] can tell, with nothing acquired,
+/// built or run, of the store key a run acquiring a credential through one
+/// source files its material under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreKeyPrediction {
+    /// The key. `parents` are the credentials the source names, in
+    /// declaration order: each one's key is folded in, computed as acquiring
+    /// it keys it, through the source its own chain walk chooses here.
+    ///
+    /// Exact unless one of them, or one up its chain, yields material derived
+    /// from host environment values (D22): acquiring it folds a digest of
+    /// those values into its key, which only acquiring it gives, and nothing
+    /// is then filed under this key.
+    Known { key: String, parents: Vec<Addr> },
+    /// The store is neither read nor written for it: a credential it is
+    /// derived from declares `persist = False`.
+    NotStored,
+    /// Known only by acquiring, reading or running `parents`, which
+    /// `heph auth` status and explain never do: the target the source names
+    /// (a delegation or a producer, what its material is derived under is
+    /// known once the target is read or run), or each credential the source
+    /// names whose own key is unknown here (its chosen source is a target,
+    /// none of its sources applies, its walk failed, or it closes a loop).
+    Unknown { parents: Vec<Addr> },
+}
+
+/// What [`Engine::stored_hit`] finds in the credential store.
+#[derive(Debug)]
+pub enum StoreLookup {
+    /// The entry a run acquiring the credential through the source would be
+    /// handed instead of running it.
+    Hit(crate::engine::credential_store::Hit),
+    /// Nothing a run would be handed: no usable entry under the key, and,
+    /// when the key depends on another credential, no usable entry for this
+    /// credential at all. Also a key the store is never read under
+    /// ([`StoreKeyPrediction::NotStored`]).
+    Nothing,
+    /// The store holds usable material for the credential, but not under the
+    /// key computed here, or the key could not be computed: it depends on
+    /// `parents` ([`StoreKeyPrediction`]), so whether a run would be handed
+    /// that material is known only by acquiring them.
+    DependsOn { parents: Vec<Addr> },
+}
+
 impl Engine {
     /// The store key a run's acquisition of `addr` through `source`, with
     /// nothing up the chain (a credential a target names), files its
     /// material under: for `heph auth status` and `explain`, which read the
-    /// store and run nothing.
+    /// store and acquire nothing. `None` unless the prediction is
+    /// [`StoreKeyPrediction::Known`].
+    pub async fn stored_key(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        source: &SourceDecl,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(match self.store_key_prediction(rs, addr, source).await? {
+            StoreKeyPrediction::Known { key, .. } => Some(key),
+            StoreKeyPrediction::NotStored | StoreKeyPrediction::Unknown { .. } => None,
+        })
+    }
+
+    /// [`stored_key`](Self::stored_key), saying why when it has no key.
     ///
     /// Computed by what acquisition keys with ([`source_config_key`],
-    /// `resolution_key`), so it moves when they do. `Ok(None)` when the key
-    /// is known only by acquiring:
-    /// - a source naming `credentials`: its key folds in each one's, which
-    ///   moves with what acquiring it yields (a parent's environment digest,
-    ///   D22);
-    /// - a target source, a delegation or a producer: what its material is
-    ///   derived under is known once the target is read or run.
+    /// [`chain_key`]), so it moves when they do. A credential the source
+    /// names is keyed as acquiring it keys it: its declaration read, its
+    /// chain walked (probes only, as `status` and `explain` walk the
+    /// credential itself) and the chosen source's key computed the same way,
+    /// under the keys of those named before it. Nothing is acquired.
     ///
     /// Material a source derived from host environment values (D22) is never
     /// stored, so this key finds nothing for it, as a run's store lookup
     /// does not.
-    pub fn stored_key(&self, addr: &Addr, source: &SourceDecl) -> anyhow::Result<Option<String>> {
-        if !source.credentials.is_empty() || source.target().is_some() {
-            return Ok(None);
+    pub async fn store_key_prediction(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        source: &SourceDecl,
+    ) -> anyhow::Result<StoreKeyPrediction> {
+        // A root acquisition's chain holds no keys, and has visited nothing.
+        self.predict_key_under(rs, addr, source, &[], &[]).await
+    }
+
+    /// [`store_key_prediction`](Self::store_key_prediction) of `addr`
+    /// through `source`, acquired under a chain that visited `visited` and
+    /// holds `chain_keys`, as [`resolve_source`](Self::resolve_source) keys
+    /// it.
+    #[async_recursion::async_recursion]
+    async fn predict_key_under<'a>(
+        self: &'a Arc<Self>,
+        rs: &'a Arc<RequestState>,
+        addr: &'a Addr,
+        source: &'a SourceDecl,
+        visited: &'a [Addr],
+        chain_keys: &'a [String],
+    ) -> anyhow::Result<StoreKeyPrediction> {
+        if let Some(target) = source.target() {
+            return Ok(StoreKeyPrediction::Unknown {
+                parents: vec![self.parse_credential_addr(target, addr)?],
+            });
         }
-        // A root acquisition's chain holds no keys: no parents.
-        Ok(Some(crate::engine::credential_store::resolution_key(
-            &addr.format(),
-            &source_config_key(source, &self.cfg.root)
-                .with_context(|| format!("credential {addr} via {}", source.label()))?,
-            &[],
-        )))
+        let mut visited = visited.to_vec();
+        visited.push(addr.clone());
+        let mut keys = chain_keys.to_vec();
+        let mut parents = Vec::with_capacity(source.credentials.len());
+        let mut unknown = Vec::new();
+        let mut memory_only = false;
+        for cred in &source.credentials {
+            let cred_addr = self.parse_credential_addr(cred, addr)?;
+            // Past an unknown key, those after it are acquired under a chain
+            // this cannot give either; each is still read, for `persist`.
+            match self
+                .predict_credential_key(rs, &cred_addr, &visited, &keys)
+                .await
+            {
+                Ok(StoreKeyPrediction::Known { key, .. }) => keys.push(key),
+                Ok(StoreKeyPrediction::NotStored) => memory_only = true,
+                Ok(StoreKeyPrediction::Unknown { .. }) => unknown.push(cred_addr.clone()),
+                Err(err) => {
+                    tracing::debug!(credential = %addr, parent = %cred_addr, error = %format!("{err:#}"), "no store key for a credential the source names");
+                    unknown.push(cred_addr.clone());
+                }
+            }
+            parents.push(cred_addr);
+        }
+        // What is derived from memory-only material is memory-only, whatever
+        // its key: a run reads no entry for it.
+        if memory_only {
+            return Ok(StoreKeyPrediction::NotStored);
+        }
+        if !unknown.is_empty() {
+            return Ok(StoreKeyPrediction::Unknown { parents: unknown });
+        }
+        let config = source_config_key(source, &self.cfg.root)
+            .with_context(|| format!("credential {addr} via {}", source.label()))?;
+        Ok(StoreKeyPrediction::Known {
+            key: chain_key(addr, &config, &keys),
+            parents,
+        })
+    }
+
+    /// The key acquiring credential `addr` under a chain that visited
+    /// `visited` and holds `chain_keys` is handed: its declaration read and
+    /// its chain walked as a run's acquisition does, nothing acquired.
+    async fn predict_credential_key(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        visited: &[Addr],
+        chain_keys: &[String],
+    ) -> anyhow::Result<StoreKeyPrediction> {
+        let unknown = || StoreKeyPrediction::Unknown {
+            parents: vec![addr.clone()],
+        };
+        // A run fails here with a `CredentialLoop`.
+        if visited.contains(addr) {
+            return Ok(unknown());
+        }
+        let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
+        if spec.driver != DRIVER_NAME {
+            anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
+        }
+        let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
+        if !def.persist {
+            return Ok(StoreKeyPrediction::NotStored);
+        }
+        let walk = self.walk_chain(rs, addr, &def).await?;
+        let Some(source) = walk
+            .iter()
+            .find(|s| s.skipped.is_none())
+            .and_then(|s| def.sources.get(s.index))
+        else {
+            return Ok(unknown());
+        };
+        self.predict_key_under(rs, addr, source, visited, chain_keys)
+            .await
     }
 
     /// The store entry a run acquiring `addr` through `source` would be
-    /// handed instead of running it, looked up as a run looks it up; `None`
-    /// when there is none, or its key is known only by acquiring
-    /// ([`stored_key`](Self::stored_key)).
-    pub fn stored_hit(
-        &self,
+    /// handed instead of running it, looked up under the key
+    /// [`store_key_prediction`](Self::store_key_prediction) gives, as a run
+    /// looks it up; or, when there is none there and the key depends on
+    /// another credential, whether the store holds this one's material under
+    /// some other key ([`StoreLookup::DependsOn`]). No entry is chosen by
+    /// address: one filed under another parent's key is never reported as
+    /// the one a run would be handed.
+    pub async fn stored_hit(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
         addr: &Addr,
         source: &SourceDecl,
-    ) -> anyhow::Result<Option<crate::engine::credential_store::Hit>> {
-        let Some(key) = self.stored_key(addr, source)? else {
-            return Ok(None);
+    ) -> anyhow::Result<StoreLookup> {
+        let store = self.credential_store();
+        let now = self.wall_clock.now();
+        let parents = match self.store_key_prediction(rs, addr, source).await? {
+            StoreKeyPrediction::NotStored => return Ok(StoreLookup::Nothing),
+            StoreKeyPrediction::Known { key, parents } => {
+                if let Some(hit) = StoreHit::Usable.get(&store, &key, now) {
+                    return Ok(StoreLookup::Hit(hit));
+                }
+                parents
+            }
+            StoreKeyPrediction::Unknown { parents } => parents,
         };
-        Ok(StoreHit::Usable.get(&self.credential_store(), &key, self.wall_clock.now()))
+        Ok(
+            if !parents.is_empty() && store.holds_usable(&addr.format(), now) {
+                StoreLookup::DependsOn { parents }
+            } else {
+                StoreLookup::Nothing
+            },
+        )
     }
 }
 

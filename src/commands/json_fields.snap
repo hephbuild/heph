@@ -40,7 +40,9 @@ auth explain	refresh.no_jwt_exp	"past"	free	default
 auth explain	refresh.no_jwt_exp	"too_far"	free	default
 auth explain	refresh.no_jwt_exp	"too_large"	free	default
 auth explain	refresh.no_jwt_exp	string?	free	default
+auth explain	refresh.parents	[string]	free	default
 auth explain	refresh.point	string?	free	default
+auth explain	refresh.reason	"depends_on_parent"	free	default
 auth explain	refresh.reason	"no_expiry"	free	default
 auth explain	refresh.reason	"no_qualifying_file"	free	default
 auth explain	refresh.reason	"nothing_held"	free	default

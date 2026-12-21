@@ -295,6 +295,29 @@ impl CredentialStore {
         })
     }
 
+    /// Whether any entry recorded under `addr`, under whichever key, is
+    /// usable at `now`, as [`get`](Self::get) would judge it. Removes
+    /// nothing. For `heph auth status` and `explain`, which say the store
+    /// holds a credential's material when they cannot compute the key a run
+    /// would read it under; never for choosing an entry to serve.
+    pub fn holds_usable(&self, addr: &str, now: SystemTime) -> bool {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return false;
+        };
+        entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| read_entry(&p))
+            .any(|e| {
+                e.addr == addr
+                    && e.material.expires_at.is_some()
+                    && UNIX_EPOCH
+                        .checked_add(Duration::from_secs(e.acquired_at))
+                        .is_some_and(|at| e.material.usable_at(now, at))
+            })
+    }
+
     /// Read an entry only while it is before its **own** refresh point (R-D5):
     /// what a refresher takes instead of running the source, when another
     /// process or run already refreshed. An entry past its point is a miss

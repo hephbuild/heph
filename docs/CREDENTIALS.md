@@ -902,7 +902,15 @@ only from material already held, by this process or by the credential store
 `heph auth login` has acquired the material, and for material the store
 never keeps (an `env` source's, an Actions id_token), it says "not predicted:
 nothing holds the material yet" (`--json`: `mode: not_predicted`, `reason:
-nothing_held`); a presentation it cannot render without a build is
+nothing_held`). A credential whose source names others is keyed on their
+keys: `explain` computes each from its declaration and the source its walk
+chooses, as acquiring it would, and looks the entry up under the result.
+When the store holds material for the credential but not under that key, or
+the key cannot be computed (a parent whose chosen source is a target, or a
+target source), it says the key depends on those credentials, which it does
+not acquire (`reason: depends_on_parent`, with `parents`); a parent whose
+material derives from the environment keys its children on a digest only
+acquiring it gives. A presentation it cannot render without a build is
 `not_predicted` with `render_failed`, the expiry still given. It is a
 prediction, not a guarantee: a runner that pins the file or a tool that
 reads it once is not visible to it.
