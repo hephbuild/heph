@@ -7,6 +7,7 @@
 )]
 
 use crate::common::{Workspace, run_drain};
+use heph::commands::auth::status_row;
 use heph::engine::Engine;
 use heph::engine::credential::{StoreLookup, parse_for_fetch};
 use heph::htaddr::{Addr, parse_addr};
@@ -101,6 +102,50 @@ async fn a_derived_credentials_entry_is_found_without_acquiring_its_parent() -> 
         panic!("a stale entry is not what a run would use: {found:?}");
     };
     assert_eq!(parents, &vec![parse_addr("//auth:parent")?]);
+    Ok(())
+}
+
+/// `heph auth status` of the repro: the derived credential's entry is held,
+/// with its expiry, as the control's is; once the parent's key moves, the
+/// row says the key depends on the parent instead of a bare `not checked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reads_a_derived_credentials_entry_or_says_it_depends_on_its_parent()
+-> anyhow::Result<()> {
+    let ws = workspace();
+    for addr in ["//app:use", "//app:use_control"] {
+        let out =
+            tokio::time::timeout(Duration::from_secs(60), run_drain(&ws.engine, addr)).await?;
+        assert_eq!(out.trim(), "ok", "{addr}");
+    }
+
+    let engine = ws.reopen()?;
+    for addr in [CONTROL, CHILD] {
+        let (line, json) = status_row(&engine, &parse_addr(addr)?).await?;
+        assert_eq!(json["state"], "ok", "{addr}: {json}");
+        assert_eq!(json["material"], "held", "{addr}: {json}");
+        assert!(json["expires_at"].is_string(), "{addr}: {json}");
+        assert!(json.get("parents").is_none(), "{addr}: {json}");
+        assert!(line.contains("held, expires "), "{addr}: {line}");
+    }
+
+    let other = ws.dir.path().join("secrets/other.txt");
+    ws.write_build_file("auth", &auth_build(&other.display().to_string()));
+    let engine = ws.reopen()?;
+    let (line, json) = status_row(&engine, &parse_addr(CHILD)?).await?;
+    assert_eq!(json["state"], "ok", "{json}");
+    assert_eq!(json["material"], "depends_on_parent", "{json}");
+    assert_eq!(
+        json["parents"],
+        serde_json::json!(["//auth:parent"]),
+        "{json}"
+    );
+    assert!(json.get("expires_at").is_none(), "{json}");
+    assert!(
+        line.contains(
+            "not checked: the key depends on //auth:parent, which `status` does not acquire"
+        ),
+        "{line}"
+    );
     Ok(())
 }
 

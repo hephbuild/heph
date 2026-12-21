@@ -384,6 +384,10 @@ async fn each_outcome_emits_its_typed_event() {
             (CannotRefresh::NoKeptSandbox, CannotRefreshReason::NoSandbox),
             (CannotRefresh::NoSource, CannotRefreshReason::NoSource),
             (CannotRefresh::NotHeld, CannotRefreshReason::NotHeld),
+            (
+                CannotRefresh::DuringSignIn,
+                CannotRefreshReason::DuringSignIn,
+            ),
         ]
         .into_iter()
         .map(|(c, want)| {

@@ -66,8 +66,9 @@ where
     }
 }
 
-/// [`run_with_progress_out`] for a command without output flags: `auth login`,
-/// which runs sign-in commands that talk to the user.
+/// [`run_with_progress_out`] without output flags, for tests that drive a
+/// command's body directly.
+#[cfg(test)]
 pub(crate) async fn run_with_progress<F, Fut>(
     label: impl Into<String>,
     sink: LogSink,

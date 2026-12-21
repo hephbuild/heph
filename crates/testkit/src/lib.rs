@@ -200,6 +200,9 @@ impl WorkspaceBuilder {
             keep_failed_sandboxes: self.keep_failed_sandboxes,
             remote_caches,
             remote_cache_allow_http: true,
+            // Per-user state (sign-in) under the test's own directory, never
+            // the real `~/.heph`.
+            user_home: Some(self.dir.path().join(".heph").join("user-home")),
             fuse: heph::engine::FuseConfig {
                 enabled: self
                     .fuse

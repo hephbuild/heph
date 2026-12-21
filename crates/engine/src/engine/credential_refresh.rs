@@ -841,6 +841,7 @@ fn cannot_reason(c: CannotRefresh) -> CannotRefreshReason {
         CannotRefresh::NoKeptSandbox => CannotRefreshReason::NoSandbox,
         CannotRefresh::NoSource => CannotRefreshReason::NoSource,
         CannotRefresh::NotHeld => CannotRefreshReason::NotHeld,
+        CannotRefresh::DuringSignIn => CannotRefreshReason::DuringSignIn,
     }
 }
 

@@ -16,6 +16,7 @@
 
 pub mod declare;
 pub mod kit;
+pub mod sign_in;
 pub mod source;
 
 use anyhow::Context as _;

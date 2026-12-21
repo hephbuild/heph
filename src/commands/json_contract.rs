@@ -48,11 +48,6 @@ pub const NO_JSON: &[Exempt] = &[
         reason: "a terminal UI; `heph session show --json` is the snapshot",
     },
     Exempt {
-        path: "auth login",
-        refusal: Refusal::NoFlags,
-        reason: "interactive: runs sign-in commands that talk to the user",
-    },
-    Exempt {
         path: "inspect deps",
         refusal: Refusal::OtherMode(&["inspect", "deps", "//p:t", "-i", "--json"]),
         reason: "`-i` is a terminal UI; `heph inspect deps --json` without it",
@@ -447,6 +442,17 @@ mod tests {
             "HeldIn" => Derived(auth::HeldIn::__OUTPUT_SHAPE),
             "ExpiryOriginView" => Derived(auth::ExpiryOriginView::__OUTPUT_SHAPE),
             "State" => Derived(auth::State::__OUTPUT_SHAPE),
+            "Checked" => Derived(auth::Checked::__OUTPUT_SHAPE),
+            "SignInView" => Derived(auth::SignInView::__OUTPUT_SHAPE),
+            "StatusSignInView" => Derived(auth::StatusSignInView::__OUTPUT_SHAPE),
+            "SelectionView" => Derived(auth::SelectionView::__OUTPUT_SHAPE),
+            "ChoiceFromView" => Derived(auth::ChoiceFromView::__OUTPUT_SHAPE),
+            "LoginOutcome" => Derived(auth::LoginOutcome::__OUTPUT_SHAPE),
+            "ChoiceUnavailableView" => Derived(auth::ChoiceUnavailableView::__OUTPUT_SHAPE),
+            "LoggedOutView" => Derived(auth::LoggedOutView::__OUTPUT_SHAPE),
+            "DerivedView" => Derived(auth::DerivedView::__OUTPUT_SHAPE),
+            "SignOutView" => Derived(auth::SignOutView::__OUTPUT_SHAPE),
+            "SignOutOutcome" => Derived(auth::SignOutOutcome::__OUTPUT_SHAPE),
             "StateRow" => Derived(inspect::states::StateRow::__OUTPUT_SHAPE),
             "DepOrigin" => Derived(inspect::deps::DepOrigin::__OUTPUT_SHAPE),
             "BlockedOn" => Derived(session::BlockedOn::__OUTPUT_SHAPE),
@@ -608,6 +614,7 @@ mod tests {
                 ("", "\"no_sandbox\""),
                 ("", "\"no_source\""),
                 ("", "\"not_held\""),
+                ("", "\"during_sign_in\""),
                 ("", "\"unknown\""),
             ]),
             "SnapshotOnlyReason" => Hand(&[
@@ -1069,11 +1076,17 @@ mod tests {
             R::NoSandbox,
             R::NoSource,
             R::NotHeld,
+            R::DuringSignIn,
             R::Unknown,
         ];
         for r in all {
             match r {
-                R::TargetSource | R::NoSandbox | R::NoSource | R::NotHeld | R::Unknown => {}
+                R::TargetSource
+                | R::NoSandbox
+                | R::NoSource
+                | R::NotHeld
+                | R::DuringSignIn
+                | R::Unknown => {}
             }
         }
         let serde: Vec<String> = all

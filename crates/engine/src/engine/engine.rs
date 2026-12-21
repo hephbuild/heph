@@ -336,6 +336,12 @@ pub struct Engine {
     /// Credential source kinds, by component (`<plugin>.<local>`).
     pub(crate) credential_sources:
         HashMap<String, Arc<dyn hplugin::credential::source::CredentialSource>>,
+    /// The locks on per-user sign-in states, made on first use: one
+    /// instance, so the in-process backend excludes as the file one does.
+    pub(crate) sign_in_locks: std::sync::OnceLock<crate::engine::credential_state::StateLocks>,
+    /// How many times a sign-in state's generation was read from disk: what
+    /// a test counts to prove it is read once per run.
+    pub(crate) sign_in_generation_reads: std::sync::atomic::AtomicUsize,
 
     /// Live root requests by id. Shared (`Arc`) with the fs plugin's codegen
     /// reporter, which routes an event to its request without holding the
@@ -1165,6 +1171,8 @@ impl Engine {
             hooks: vec![],
             presenters: Default::default(),
             credential_sources: HashMap::new(),
+            sign_in_locks: std::sync::OnceLock::new(),
+            sign_in_generation_reads: std::sync::atomic::AtomicUsize::new(0),
             requests: Arc::new(Mutex::new(HashMap::new())),
             request_ctokens: Mutex::new(HashMap::new()),
             exec_runners: Arc::new({

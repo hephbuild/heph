@@ -409,6 +409,7 @@ impl Harness {
         SourceRun::Component {
             kind: Arc::clone(&self.fake) as _,
             config: serde_json::Value::Null,
+            sign_in: None,
         }
     }
 
@@ -933,6 +934,7 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
         run: SourceRun::Component {
             kind: Arc::clone(&source) as _,
             config: serde_json::Value::Null,
+            sign_in: None,
         },
     });
     // The parent's command flight as `command_flight` builds it, with its
@@ -1402,6 +1404,7 @@ async fn a_nested_answer_that_is_not_material_is_not_remembered() {
         run: SourceRun::Component {
             kind: Arc::clone(&source) as _,
             config: serde_json::Value::Null,
+            sign_in: None,
         },
     });
     // Another holder of N's lock: a sign-in in another terminal.
@@ -1605,6 +1608,7 @@ async fn nested_under_every_permit(n: usize, depth2: bool) {
                 run: SourceRun::Component {
                     kind: Arc::clone(&outer) as _,
                     config: serde_json::Value::Null,
+                    sign_in: None,
                 },
             });
             let (engine, cell, parent) = (
@@ -1944,6 +1948,7 @@ mod r5_f4a {
             SourceRun::Component {
                 kind: Arc::clone(&n_src) as _,
                 config: serde_json::Value::Null,
+                sign_in: None,
             },
         );
         let n = NestedDecl {
@@ -1966,6 +1971,7 @@ mod r5_f4a {
             SourceRun::Component {
                 kind: Arc::clone(&c_src) as _,
                 config: serde_json::Value::Null,
+                sign_in: None,
             },
         );
         // Another holder of M's lock: a sign-in in another terminal.
@@ -2459,6 +2465,7 @@ async fn a_credential_commands_helper_refreshes_its_nested_credential_without_a_
                 go: go.clone(),
             }),
             config: serde_json::Value::Null,
+            sign_in: None,
         },
     });
     let refresh = {

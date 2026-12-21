@@ -572,6 +572,32 @@ pub(crate) fn resolve_run0(
     Ok(path)
 }
 
+/// The program a credential command spawns: a source's `run[0]` (acquire),
+/// a login's `argv[0]`, a sign-in command's `argv[0]`. One order for all
+/// three, so a change to it reaches every kind of command:
+///
+/// 1. With tools (`sandbox`), the tools' and only theirs ([`resolve_run0`]),
+///    under a runner too: the host PATH is never searched.
+/// 2. Else, with no runner, the host's `PATH`, which the probe also asks: a
+///    command spawned into a cleared environment would otherwise resolve
+///    against `confstr(_CS_PATH)`. A name it does not find is spawned as
+///    given, and the spawn says what is wrong.
+/// 3. Else `program` as given: the runner supplies the PATH and resolves the
+///    name itself.
+///
+/// Fails only in case 1; each caller adds its own context.
+pub(crate) fn command_program(
+    sandbox: Option<&KeptSandbox>,
+    under_runner: bool,
+    program: &str,
+) -> anyhow::Result<PathBuf> {
+    Ok(match sandbox {
+        Some(sb) => sb.resolve_run0(OsStr::new(program))?,
+        None if under_runner => PathBuf::from(program),
+        None => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
+    })
+}
+
 /// `bin` then `base`, as one `PATH`, from raw bytes: a tool path need not be
 /// UTF-8. A `bin` with a `:` cannot be one `PATH` entry, so it is refused.
 pub(crate) fn compose_path(bin: &Path, base: Option<&OsStr>) -> anyhow::Result<OsString> {
@@ -1354,6 +1380,41 @@ mod tests {
         );
         drop(sb);
         assert_eq!(hdriver_support::stage::clear_stage(&stage).0, 3);
+    }
+
+    /// The one lookup acquire, login and sign-in commands share: the tools'
+    /// (under a runner too, and never the host PATH), else the host's PATH,
+    /// else the name as given for the runner to resolve.
+    #[tokio::test]
+    async fn command_program_looks_in_tools_then_host_path_then_runner() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let sb = prepared(tmp.path()).await;
+        let in_tools = command_program(Some(&sb), false, "aws").expect("a tool");
+        assert!(in_tools.starts_with(sb.bin()), "{}", in_tools.display());
+        assert_eq!(
+            command_program(Some(&sb), true, "aws").expect("a tool under a runner"),
+            in_tools,
+            "tools win over a runner"
+        );
+        let err = command_program(Some(&sb), false, "sh").expect_err("host-only name");
+        assert!(
+            format!("{err:#}").contains("the host PATH is never searched"),
+            "{err:#}"
+        );
+
+        let host = which::which("sh").expect("sh on the host PATH");
+        assert!(host.is_absolute());
+        assert_eq!(command_program(None, false, "sh").expect("host"), host);
+        assert_eq!(
+            command_program(None, false, "heph-no-such-program").expect("spawned as given"),
+            PathBuf::from("heph-no-such-program")
+        );
+
+        assert_eq!(
+            command_program(None, true, "sh").expect("runner"),
+            PathBuf::from("sh"),
+            "under a runner the host PATH is not asked"
+        );
     }
 
     #[tokio::test]

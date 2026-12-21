@@ -19,19 +19,24 @@
 
 use crate::seam_panic;
 use anyhow::Context as _;
+use hplugin::credential::sign_in::state_bytes;
 use hplugin::credential::source::{
-    CommandOutput, CommandRequest, CredentialSource, MaterialKindDecl, SourceContext,
+    ChoiceRequest, Chosen, CommandExit, CommandOutput, CommandRequest, CredentialSource,
+    LoginContext, LoginRequest, MaterialKindDecl, SourceContext,
 };
 use hplugin::credential::{
     CheckRequest, CredentialPresenter, MergeRequest, PluginCredentialDecl, PresentRequest,
     RespondRequest, ServeRequest,
 };
 use hplugin_stabby::abi::{
-    CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND,
-    DynCredentialPresenter, DynCredentialSource, DynSourceContext, NamedPresenter, NamedSource,
-    PRESENTER_ADMIT, PRESENTER_CHECK, PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT,
-    PRESENTER_REQUIRES, PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_PROBE,
-    SOURCE_YIELDS, StableCredentialPresenter, StableCredentialSource, StableSourceContextDyn as _,
+    CONTEXT_CHOICE, CONTEXT_CHOOSE, CONTEXT_ENV, CONTEXT_KINDS, CONTEXT_RESOLVES, CONTEXT_ROOT,
+    CONTEXT_RUN_COMMAND, CONTEXT_RUN_INTERACTIVE, CONTEXT_STATE_DIR, CONTEXT_STATE_READ,
+    CONTEXT_STATE_REMOVE, CONTEXT_STATE_WRITE, DynCredentialPresenter, DynCredentialSource,
+    DynSourceContext, NamedPresenter, NamedSource, PRESENTER_ADMIT, PRESENTER_CHECK,
+    PRESENTER_DECLARATION, PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES,
+    PRESENTER_RESPOND, PRESENTER_SERVE, SOURCE_ACQUIRE, SOURCE_LOGIN, SOURCE_PROBE, SOURCE_SIGN_IN,
+    SOURCE_SIGN_IN_STATUS, SOURCE_YIELDS, StableCredentialPresenter, StableCredentialSource,
+    StableSourceContextDyn as _,
 };
 use hplugin_stabby::credential_wire::{self, ERR, OK, Reply};
 use hplugin_stabby::vtable::dynify;
@@ -176,6 +181,9 @@ struct GuestSourceContext {
     /// Asked for on the first [`kinds`](SourceContext::kinds): most sources
     /// never read them, and the list crosses the seam as JSON.
     kinds: std::sync::OnceLock<Vec<MaterialKindDecl>>,
+    /// Asked for on the first [`state_dir`](SourceContext::state_dir), as
+    /// `kinds`.
+    state_dir: std::sync::OnceLock<Option<PathBuf>>,
 }
 
 fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<T> {
@@ -204,7 +212,25 @@ impl GuestSourceContext {
             host: HostCtx(host),
             root: PathBuf::from(root),
             kinds: std::sync::OnceLock::new(),
+            state_dir: std::sync::OnceLock::new(),
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl LoginContext for GuestSourceContext {
+    async fn run_interactive(&self, req: CommandRequest) -> anyhow::Result<CommandExit> {
+        let bytes = self
+            .host
+            .0
+            .invoke(CONTEXT_RUN_INTERACTIVE, encode(&req))
+            .await;
+        host_answer(&bytes, "run_interactive")
+    }
+
+    async fn choose(&self, req: ChoiceRequest) -> anyhow::Result<Chosen> {
+        let bytes = self.host.0.invoke(CONTEXT_CHOOSE, encode(&req)).await;
+        host_answer(&bytes, "choose")
     }
 }
 
@@ -247,6 +273,49 @@ impl SourceContext for GuestSourceContext {
         let bytes = self.host.0.invoke(CONTEXT_RUN_COMMAND, encode(&req)).await;
         host_answer(&bytes, "run_command")
     }
+
+    fn state_dir(&self) -> Option<&Path> {
+        // A host that cannot answer keeps no state for this call, as one
+        // that has none does.
+        self.state_dir
+            .get_or_init(|| {
+                host_answer::<Option<String>>(
+                    &self.host.0.call(CONTEXT_STATE_DIR, SVec::new()),
+                    "state_dir",
+                )
+                .ok()
+                .flatten()
+                .map(PathBuf::from)
+            })
+            .as_deref()
+    }
+
+    async fn state_read(&self, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let bytes = self.host.0.invoke(CONTEXT_STATE_READ, encode(rel)).await;
+        host_answer::<Option<String>>(&bytes, "state_read")?
+            .map(|b64| state_bytes::decode(&b64))
+            .transpose()
+    }
+
+    async fn state_write(&self, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let req = encode(&(rel, state_bytes::encode(bytes)));
+        let reply = self.host.0.invoke(CONTEXT_STATE_WRITE, req).await;
+        host_answer(&reply, "state_write")
+    }
+
+    async fn state_remove(&self, rel: &str) -> anyhow::Result<()> {
+        let bytes = self.host.0.invoke(CONTEXT_STATE_REMOVE, encode(rel)).await;
+        host_answer(&bytes, "state_remove")
+    }
+
+    async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
+        let bytes = self
+            .host
+            .0
+            .invoke(CONTEXT_CHOICE, encode(&(id, scope)))
+            .await;
+        host_answer(&bytes, "choice")
+    }
 }
 
 impl StableCredentialSource for GuestSource {
@@ -256,6 +325,10 @@ impl StableCredentialSource for GuestSource {
             SOURCE_YIELDS => reply(
                 decode::<(serde_json::Value, Vec<MaterialKindDecl>)>(&req, "yields")
                     .and_then(|(config, kinds)| s.yields(&config, &kinds)),
+            ),
+            SOURCE_SIGN_IN => reply(
+                decode::<serde_json::Value>(&req, "sign_in")
+                    .and_then(|config| s.sign_in_decl(&config)),
             ),
             other => reply::<()>(Err(anyhow::anyhow!(
                 "source `{}` has no synchronous method {other}",
@@ -280,12 +353,28 @@ impl StableCredentialSource for GuestSource {
         let ctx = HostCtx(ctx);
         let body = async move {
             let ctx = GuestSourceContext::new(ctx.0)?;
+            if method == SOURCE_LOGIN {
+                let (config, login_req) =
+                    decode::<(serde_json::Value, LoginRequest)>(&req, "login")?;
+                let sign_in = source.sign_in().ok_or_else(|| {
+                    anyhow::anyhow!("source `{}` does not sign in itself", source.name())
+                })?;
+                return serde_json::to_vec(&sign_in.login(&ctx, &config, login_req).await?)
+                    .map_err(anyhow::Error::from);
+            }
             let config = decode::<serde_json::Value>(&req, "a source call")?;
             match method {
                 SOURCE_PROBE => serde_json::to_vec(&source.probe(&ctx, &config).await?)
                     .map_err(anyhow::Error::from),
                 SOURCE_ACQUIRE => serde_json::to_vec(&source.acquire(&ctx, &config).await?)
                     .map_err(anyhow::Error::from),
+                SOURCE_SIGN_IN_STATUS => {
+                    let sign_in = source.sign_in().ok_or_else(|| {
+                        anyhow::anyhow!("source `{}` does not sign in itself", source.name())
+                    })?;
+                    serde_json::to_vec(&sign_in.status(&ctx, &config).await?)
+                        .map_err(anyhow::Error::from)
+                }
                 other => anyhow::bail!("source `{}` has no method {other}", source.name()),
             }
         };
@@ -811,6 +900,7 @@ mod tests {
             if config["login"].as_bool() == Some(true) {
                 return Ok(Acquired::NeedsLogin {
                     argv: vec![vec!["helper".to_owned(), "login".to_owned()]],
+                    reason: None,
                 });
             }
             let prefix = ctx.env("TOKEN_PREFIX").unwrap_or_default();
@@ -982,5 +1072,316 @@ mod tests {
             futures::executor::block_on(handle.invoke(43, encode(&serde_json::Value::Null), ctx));
         let msg = reply_error(&reply);
         assert!(msg.contains("has no method 43"), "{msg}");
+    }
+
+    use hplugin::credential::source::{
+        ChoiceFrom, ChoiceSlot, HostRefusal, SessionStatus, SignIn, SignInDecl, SignInReport,
+        SignInStatus,
+    };
+
+    /// A source that signs in itself, using every login service the host
+    /// offers.
+    struct SigningSource;
+
+    #[async_trait::async_trait]
+    impl CredentialSource for SigningSource {
+        fn name(&self) -> &str {
+            "signing"
+        }
+        fn yields(&self, _: &serde_json::Value, _: &[MaterialKindDecl]) -> anyhow::Result<Yield> {
+            Ok(Yield::Fields(BTreeSet::from(["token".to_owned()])))
+        }
+        async fn probe(
+            &self,
+            _: &dyn SourceContext,
+            _: &serde_json::Value,
+        ) -> anyhow::Result<ProbeOutcome> {
+            Ok(ProbeOutcome::Applies)
+        }
+        async fn acquire(
+            &self,
+            ctx: &dyn SourceContext,
+            _: &serde_json::Value,
+        ) -> anyhow::Result<Acquired> {
+            let role = ctx.choice("role", "1").await?;
+            Ok(Acquired::NeedsLogin {
+                argv: vec![],
+                reason: Some(format!("role {role:?}")),
+            })
+        }
+        fn sign_in(&self) -> Option<&dyn SignIn> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SignIn for SigningSource {
+        fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
+            match config["state"].as_str() {
+                Some(s) => Ok(SignInDecl {
+                    state: vec![s.to_owned()],
+                    pass_env: vec!["HTTPS_PROXY".to_owned()],
+                    scopes: vec!["1".to_owned()],
+                }),
+                None => anyhow::bail!("`state` is required"),
+            }
+        }
+
+        async fn login(
+            &self,
+            ctx: &dyn LoginContext,
+            config: &serde_json::Value,
+            req: LoginRequest,
+        ) -> anyhow::Result<SignInReport> {
+            if config["panic"].as_bool() == Some(true) {
+                panic!("login blew up");
+            }
+            let dir = ctx.state_dir().map(|p| p.display().to_string());
+            ctx.state_write("tmp/t.json", b"\x00\xffsecret").await?;
+            let back = ctx.state_read("tmp/t.json").await?;
+            ctx.state_remove("tmp").await?;
+            let exit = ctx
+                .run_interactive(CommandRequest {
+                    argv: vec!["tool".into(), "login".into()],
+                    env: vec![],
+                    runner: None,
+                    timeout: Duration::from_secs(1),
+                })
+                .await?;
+            let options = config["options"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let chosen = match ctx
+                .choose(ChoiceRequest {
+                    id: "role".into(),
+                    scope: "1".into(),
+                    subject: "account 1".into(),
+                    options,
+                    hint: None,
+                })
+                .await
+            {
+                Ok(c) => c,
+                // A source that swallows the refusal fails for another
+                // reason: the host's refusal must still be what the call
+                // ends with.
+                Err(_) => anyhow::bail!("a later failure of the source's own"),
+            };
+            Ok(SignInReport {
+                subject: format!(
+                    "{dir:?} {} {exit:?} {}",
+                    back.map(|b| b.len()).unwrap_or_default(),
+                    req.rechoose
+                ),
+                selections: vec![("role".into(), chosen)],
+                session_expires: None,
+                refreshable: req.reauth,
+                token_expires: None,
+            })
+        }
+
+        async fn status(
+            &self,
+            ctx: &dyn SourceContext,
+            config: &serde_json::Value,
+        ) -> anyhow::Result<SignInStatus> {
+            let token = ctx.state_read("home/token").await?;
+            Ok(SignInStatus {
+                subject: format!("account {}", config["state"]),
+                choices: vec![ChoiceSlot {
+                    id: "role".into(),
+                    scope: "1".into(),
+                    declared: config["role"].as_str().map(str::to_owned),
+                }],
+                session: SessionStatus {
+                    subject: "the session".into(),
+                    token_expires: token.map(|t| String::from_utf8_lossy(&t).into_owned()),
+                    session_expires: None,
+                    refreshable: true,
+                },
+            })
+        }
+    }
+
+    /// `FakeHost`, signing in: state in memory, a fixed exit, and a choice
+    /// that refuses when offered `refuse`.
+    #[derive(Default)]
+    struct FakeLogin {
+        host: FakeHost,
+        files: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SourceContext for FakeLogin {
+        fn root(&self) -> &Path {
+            self.host.root()
+        }
+        fn env(&self, name: &str) -> Option<String> {
+            self.host.env(name)
+        }
+        fn kinds(&self) -> &[MaterialKindDecl] {
+            self.host.kinds()
+        }
+        async fn resolves(&self, p: &str, r: Option<&str>) -> anyhow::Result<Option<String>> {
+            self.host.resolves(p, r).await
+        }
+        async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
+            self.host.run_command(req).await
+        }
+        fn state_dir(&self) -> Option<&Path> {
+            Some(Path::new("/state/ab"))
+        }
+        async fn state_read(&self, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            self.host.record(format!("read {rel}"));
+            Ok(self.files.lock().unwrap().get(rel).cloned())
+        }
+        async fn state_write(&self, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            self.host.record(format!("write {rel}"));
+            self.files
+                .lock()
+                .unwrap()
+                .insert(rel.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+        async fn state_remove(&self, rel: &str) -> anyhow::Result<()> {
+            self.host.record(format!("remove {rel}"));
+            self.files
+                .lock()
+                .unwrap()
+                .retain(|k, _| !k.starts_with(rel));
+            Ok(())
+        }
+        async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
+            self.host.record(format!("choice {id}/{scope}"));
+            Ok(Some("Dev".into()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LoginContext for FakeLogin {
+        async fn run_interactive(&self, req: CommandRequest) -> anyhow::Result<CommandExit> {
+            self.host.record(format!("interactive {:?}", req.argv));
+            Ok(CommandExit::Code(0))
+        }
+        async fn choose(&self, req: ChoiceRequest) -> anyhow::Result<Chosen> {
+            self.host.record(format!("choose {:?}", req.options));
+            if req.options.iter().any(|o| o == "refuse") {
+                return Err(HostRefusal::Choice {
+                    reason: "refused by the host".into(),
+                }
+                .into());
+            }
+            Ok(Chosen {
+                value: req.options[0].clone(),
+                from: ChoiceFrom::Only,
+            })
+        }
+    }
+
+    fn signing() -> PluginSource {
+        PluginSource::new(
+            "test",
+            "signing".to_owned(),
+            make_dyn_source(Arc::new(SigningSource)),
+        )
+    }
+
+    #[test]
+    fn abi_sign_in_login_round_trip() {
+        let rt = rt();
+        let host = signing();
+        // `SOURCE_SIGN_IN` crosses: the decl, and a decl error as an error,
+        // never as "no sign-in".
+        let config = serde_json::json!({"state": "s1", "options": ["A"]});
+        assert_eq!(
+            host.sign_in_decl(&config).unwrap(),
+            SigningSource.sign_in_decl(&config).unwrap()
+        );
+        let err = host.sign_in_decl(&serde_json::json!({})).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("`state` is required"),
+            "{err:#}"
+        );
+        // A source without a sign-in answers `None` across the seam.
+        let plain = PluginSource::new("test", "cmd".into(), make_dyn_source(Arc::new(CmdSource)));
+        assert_eq!(plain.sign_in_decl(&config).unwrap(), None);
+
+        // `SOURCE_LOGIN` and every context id it uses cross, in order.
+        let req = LoginRequest {
+            reauth: true,
+            rechoose: true,
+        };
+        let (via_seam, direct) = (FakeLogin::default(), FakeLogin::default());
+        let sign_in = host.sign_in().expect("a plugin source can sign in");
+        let seam = rt.block_on(sign_in.login(&via_seam, &config, req)).unwrap();
+        let want = rt
+            .block_on(SigningSource.login(&direct, &config, req))
+            .unwrap();
+        assert_eq!(seam, want);
+        assert_eq!(via_seam.host.calls(), direct.host.calls());
+        assert!(seam.subject.contains("/state/ab"), "{}", seam.subject);
+        // `choice` crosses in acquire.
+        let acquired = rt.block_on(host.acquire(&via_seam, &config)).unwrap();
+        assert!(
+            matches!(acquired, Acquired::NeedsLogin { reason: Some(ref r), .. } if r == "role Some(\"Dev\")"),
+            "{acquired:?}"
+        );
+        // `SOURCE_SIGN_IN_STATUS` crosses, with the state read it makes.
+        via_seam
+            .files
+            .lock()
+            .unwrap()
+            .insert("home/token".into(), b"2026-12-17T10:55:38Z".to_vec());
+        let config = serde_json::json!({"state": "s1", "role": "Admin"});
+        let seam = rt.block_on(sign_in.status(&via_seam, &config)).unwrap();
+        let want = rt
+            .block_on(SigningSource.status(&via_seam, &config))
+            .unwrap();
+        assert_eq!(seam, want);
+        assert_eq!(
+            seam.session.token_expires.as_deref(),
+            Some("2026-12-17T10:55:38Z")
+        );
+        assert_eq!(seam.choices[0].declared.as_deref(), Some("Admin"));
+    }
+
+    #[test]
+    fn host_refusal_ends_call_typed() {
+        let rt = rt();
+        let host = signing();
+        let sign_in = host.sign_in().expect("sign-in");
+        // The host refuses `choose`; the source swallows it and fails for its
+        // own reason, but the call ends with the refusal, typed.
+        let config = serde_json::json!({"state": "s", "options": ["refuse"]});
+        let err = rt
+            .block_on(sign_in.login(&FakeLogin::default(), &config, LoginRequest::default()))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<HostRefusal>(),
+                Some(HostRefusal::Choice { .. })
+            ),
+            "{err:#}"
+        );
+        assert!(!format!("{err:#}").contains("later failure"), "{err:#}");
+
+        // A plugin error with no refusal keeps its text.
+        let err = host.sign_in_decl(&serde_json::json!({"x": 1})).unwrap_err();
+        assert!(err.downcast_ref::<HostRefusal>().is_none());
+
+        // A panic inside `login` is the call's error.
+        let err = rt
+            .block_on(sign_in.login(
+                &FakeLogin::default(),
+                &serde_json::json!({"state": "s", "panic": true}),
+                LoginRequest::default(),
+            ))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("login blew up"), "{err:#}");
     }
 }

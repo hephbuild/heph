@@ -77,7 +77,8 @@ impl KeyedFileLock {
     }
 
     /// Take the exclusive guard for `key` if no one holds it, in this process
-    /// or another; `None` without waiting otherwise.
+    /// or another; `None` without waiting otherwise. Lets a caller say it is
+    /// about to wait before it does.
     pub(crate) fn try_write(&self, key: String) -> anyhow::Result<Option<KeyedFileGuard>> {
         Ok(match self {
             Self::Fs { lock, .. } => lock.try_write(key)?.map(|g| Box::new(g) as KeyedFileGuard),

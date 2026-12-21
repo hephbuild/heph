@@ -692,7 +692,8 @@ const STALE_TEMP: Duration = Duration::from_secs(60);
 /// Put a `CACHEDIR.TAG` in the directory open at `root` (shown as `path`)
 /// unless one is there already, so borg, restic, GNU tar's
 /// `--exclude-caches` and the other tools that honour the specification leave
-/// it out of backups, on every OS.
+/// it out of backups, on every OS. The one helper for both credential roots:
+/// the store root and the sign-in state root (`credential_state`).
 ///
 /// All through `root`'s descriptor, never through a path: the caller opened
 /// it without following a link, and nothing here follows one either. An
