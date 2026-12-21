@@ -178,10 +178,23 @@ impl crate::engine::Engine {
             .unwrap_or_default();
         let init = self.plugin_init_payload(&name);
         let (parts, abi) = load_library(&init, library, options)?;
-        let kinds = super::returned_kinds(&parts)
+        let kinds: Vec<&'static str> = super::returned_kinds(&parts)
             .into_iter()
             .map(ComponentKind::key)
             .collect();
+        // A manifest needs at least one entry, and a credential declaration
+        // is no entries kind: it rides with a component.
+        if kinds.is_empty() {
+            anyhow::bail!(
+                "plugin library {} returned no component{}; a manifest needs at least one entry",
+                library.display(),
+                if parts.credential_decl.is_empty() {
+                    ""
+                } else {
+                    ", only a credential declaration"
+                }
+            );
+        }
         Ok(NativeProbe { abi, kinds })
     }
 }
