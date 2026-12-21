@@ -80,7 +80,9 @@ pub use hcore::diagnostic::{
 };
 
 /// The engine boundary a [`StageFrame`] was added at. Each keeps the text the
-/// string context it replaces had.
+/// string context it replaces had, but [`Run`](Self::Run), which names its
+/// target: under a credential's acquisition no other frame says which run
+/// failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
     /// `get spec: //p:t`: looking up a runtime input's spec while collecting
@@ -95,7 +97,7 @@ pub enum Boundary {
     Meta,
     /// `execute //p:t`: running a target, or reading its cached result.
     Execute,
-    /// `run`: the driver's run of a target.
+    /// `run //p:t`: the driver's run of a target.
     Run,
     /// `resolve scratch for //p:t`: resolving the scratch slots a run names.
     ResolveScratch,
@@ -174,7 +176,7 @@ impl fmt::Display for StageFrame {
             Boundary::Link => f.write_str("link"),
             Boundary::Meta => f.write_str("meta"),
             Boundary::Execute => write!(f, "execute {}", self.addr.format()),
-            Boundary::Run => f.write_str("run"),
+            Boundary::Run => write!(f, "run {}", self.addr.format()),
             Boundary::ResolveScratch => write!(f, "resolve scratch for {}", self.addr.format()),
             Boundary::AcquireScratch => write!(f, "acquire scratch for {}", self.addr.format()),
             Boundary::ResolveDeferred => {

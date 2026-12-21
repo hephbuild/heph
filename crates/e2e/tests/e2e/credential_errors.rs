@@ -1020,3 +1020,88 @@ async fn one_machine_in_two_netrc_credentials_is_refused() -> anyhow::Result<()>
     );
     assert_no_secret(&ws, &run)
 }
+
+/// What the failing producer `//auth:mint` writes to its stderr: the line
+/// that says what is wrong.
+const PRODUCER_SAYS: &str = "mint: the session expired, sign in again";
+
+/// `//auth:c` minted by `//auth:mint`, which prints the held credential's
+/// material, then [`PRODUCER_SAYS`], to its stderr and exits 1; `//app:use`
+/// holds `//auth:c`, and `//app:tool`, an entrypoint, does too.
+fn failing_producer_workspace() -> Workspace {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "held", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{SECRET}\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"env": {{"HELD": "${{token}}"}}}})
+target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:held"],
+       out = {{"credential": "cred.json"}},
+       run = ["echo \"held $HELD\" >&2", "echo '{PRODUCER_SAYS}' >&2", "exit 1"])
+target(name = "c", driver = "auth.credential", sources = ["//auth:mint"],
+       present = {{"env": {{"C": "${{token}}"}}}})
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"], run = "true > o.txt")
+target(name = "tool", driver = "bash", entrypoint = True, credentials = ["//auth:c"], run = "true")
+"#,
+    );
+    ws
+}
+
+/// A consumer whose credential's producer failed shows the producer's log
+/// tail in its box, scrubbed of the material the producer held, and names
+/// the producer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_producer_shows_its_log_in_the_consumers_box() -> anyhow::Result<()> {
+    let ws = failing_producer_workspace();
+    let run = failed(&ws).await;
+    for (what, text) in [("the CI boxes", &run.boxes), ("the report", &run.report)] {
+        assert!(text.contains("via target(//auth:mint)"), "{what}:\n{text}");
+        assert!(text.contains(PRODUCER_SAYS), "{what}:\n{text}");
+        assert!(text.contains("held [redacted]"), "{what}:\n{text}");
+    }
+    assert_no_secret(&ws, &run)
+}
+
+/// An invocation whose credential's producer failed: the error heph prints
+/// names the producer's run and shows its log tail, scrubbed of the material
+/// the producer held, as a failure box shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_producer_shows_its_log_under_an_invocation() -> anyhow::Result<()> {
+    use heph::engine::{InvokeOutcome, InvokeRequest};
+    let ws = failing_producer_workspace();
+    let req = InvokeRequest::new(
+        parse_addr("//app:tool")?,
+        ws.dir.path(),
+        vec![("PATH".into(), "/usr/bin:/bin".into())],
+    );
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        Arc::clone(&ws.engine).invoke(ws.engine.new_state(), req),
+    )
+    .await
+    .expect("the invocation ends");
+    let err = match outcome {
+        Ok(InvokeOutcome::Failed(e)) | Err(e) => e,
+        Ok(other) => panic!("the invocation must fail: {other:?}"),
+    };
+    let text =
+        heph::commands::errors::render_error_to_string(&err, false).expect("the error renders");
+    assert!(
+        text.contains("credential //auth:c via target(//auth:mint)"),
+        "{text}"
+    );
+    assert!(text.contains("run //auth:mint"), "names what ran: {text}");
+    assert!(text.contains(PRODUCER_SAYS), "the producer's log: {text}");
+    assert!(text.contains("held [redacted]"), "scrubbed: {text}");
+    assert!(!text.contains(SECRET), "{text}");
+    Ok(())
+}
