@@ -16,6 +16,12 @@ belongs to:
 
 The flags with no feature doc of their own are below.
 
+A command's `--help` lists its own flags under `Options:` (and `Output:` for
+the JSON flags), then the global flags every command takes, in two groups:
+`Execution options:` (`--no-tui`, `--fail-fast`, `--keep-failed-sandboxes`,
+`--auto-approve`, `-j`, `--resource`) and `Debug options:` (`--no-scratch`,
+`--pprof-cpu`, `--stall-notice`, `--diag-backtrace`).
+
 ## Exit status
 
 | Status | When |
@@ -46,11 +52,12 @@ cached revisions: a cache miss, never a wrong output. This difference between
 the platforms is accepted: heph adds no case-exact check.
 Write an address in its package's own case.
 
-## Build flags on commands that build nothing
+## Global flags on `log` and `version`
 
-The global build flags (`--fail-fast`, `-j`, `--resource`, `--auto-approve`,
-`--keep-failed-sandboxes`, `--no-scratch`, `--pprof-cpu`, `--stall-notice`,
-`--diag-backtrace`, `--no-tui`) mean nothing to `heph log` and `heph version`.
+The global flags, execution and debug options alike (`--fail-fast`, `-j`,
+`--resource`, `--auto-approve`, `--keep-failed-sandboxes`, `--no-scratch`,
+`--pprof-cpu`, `--stall-notice`, `--diag-backtrace`, `--no-tui`) mean nothing
+to `heph log` and `heph version`.
 For one release those two still accept them, before or after the command
 name, but hide them from their `--help`, ignore them (`-j 4 --resource cpu=8`
 is not even checked) and warn on stderr once per flag given, however often it
