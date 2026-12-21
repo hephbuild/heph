@@ -139,52 +139,46 @@ fn parse_stall_notice(s: &str) -> Result<std::time::Duration, String> {
     humantime::parse_duration(s).map_err(|e| format!("invalid duration {s:?}: {e}"))
 }
 
+/// The `--help` heading of the global flags that shape how a run executes.
+pub const EXECUTION_HEADING: &str = "Execution options";
+/// The `--help` heading of the global flags for diagnosing heph itself.
+pub const DEBUG_HEADING: &str = "Debug options";
+
 /// Global options shared by every subcommand. Flattened into the top-level CLI
 /// with `global = true` so the flags are accepted before or after the
 /// subcommand, then plumbed to each command's `execute`.
+///
+/// Every flag carries a `help_heading`, so a command's `--help` lists its own
+/// flags under `Options:` and these apart from them, split into
+/// [`EXECUTION_HEADING`] and [`DEBUG_HEADING`].
 #[derive(Args, Clone, Debug, Default)]
 pub struct GlobalOptions {
-    /// Run against a fresh, empty scratch cache; the stored one is untouched. Implies --force
-    ///
-    /// Checks that outputs do not depend on a warm scratch; see docs/SCRATCH.md.
-    #[arg(long = "no-scratch", global = true)]
-    pub no_scratch: bool,
-    /// Sample CPU and write a pprof profile to PATH at exit
-    ///
-    /// `kill -USR2 <pid>` writes the profile so far without stopping the run; see docs/CLI.md.
-    #[arg(long = "pprof-cpu", value_name = "PATH", global = true)]
-    pub pprof_cpu: Option<PathBuf>,
-    /// Write a diagnostic to `<home>/diag/` when a run makes no progress for this long
-    ///
-    /// `off` disables it. The text is not a stable interface; see docs/CLI.md.
-    #[arg(
-        long = "stall-notice",
-        value_name = "DURATION",
-        default_value = "60s",
-        value_parser = parse_stall_notice,
-        global = true
-    )]
-    pub stall_notice: std::time::Duration,
-    /// Also dump every thread's backtrace on `SIGQUIT`. Can deadlock the process
-    ///
-    /// Use it only when the in-flight report was not enough, on a run you can lose; see docs/CLI.md.
-    #[arg(long = "diag-backtrace", global = true)]
-    pub diag_backtrace: bool,
+    // clap orders the headings by their first flag, so the execution flags
+    // come first and the debug ones after them.
     /// Disable the interactive TUI (force CI/log-only output)
-    #[arg(long = "no-tui", global = true)]
+    #[arg(long = "no-tui", global = true, help_heading = EXECUTION_HEADING)]
     pub no_tui: bool,
     /// Fail fast: stop at the first target failure instead of running every
     /// matched target and reporting all failures at the end
-    #[arg(long = "fail-fast", visible_alias = "ff", global = true)]
+    #[arg(
+        long = "fail-fast",
+        visible_alias = "ff",
+        global = true,
+        help_heading = EXECUTION_HEADING
+    )]
     pub fail_fast: bool,
     /// Keep a failed target's sandbox on disk for inspection
     ///
     /// It stays until the target's next run; see docs/FAILURE_OUTPUTS.md.
-    #[arg(long = "keep-failed-sandboxes", global = true)]
+    #[arg(
+        long = "keep-failed-sandboxes",
+        global = true,
+        help_heading = EXECUTION_HEADING
+    )]
     pub keep_failed_sandboxes: bool,
     /// Approve every `approval`-gated target without prompting. The notice (if
     /// any) is still printed in non-TUI mode.
-    #[arg(long = "auto-approve", global = true)]
+    #[arg(long = "auto-approve", global = true, help_heading = EXECUTION_HEADING)]
     pub auto_approve: bool,
     /// CPUs the run may reserve at once (`8`, `2.5`, `50%`), not a target count
     ///
@@ -194,7 +188,8 @@ pub struct GlobalOptions {
         long = "jobs",
         value_name = "N",
         value_parser = parse_jobs,
-        global = true
+        global = true,
+        help_heading = EXECUTION_HEADING
     )]
     pub jobs: Option<String>,
     /// Set a resource pool's capacity for this run: `<name>=<n>`, in the pool's unit. Repeatable
@@ -204,9 +199,42 @@ pub struct GlobalOptions {
         long = "resource",
         value_name = "NAME=N",
         value_parser = parse_resource_override,
-        global = true
+        global = true,
+        help_heading = EXECUTION_HEADING
     )]
     pub resources: Vec<ResourceOverride>,
+    /// Run against a fresh, empty scratch cache; the stored one is untouched. Implies --force
+    ///
+    /// Checks that outputs do not depend on a warm scratch; see docs/SCRATCH.md.
+    #[arg(long = "no-scratch", global = true, help_heading = DEBUG_HEADING)]
+    pub no_scratch: bool,
+    /// Sample CPU and write a pprof profile to PATH at exit
+    ///
+    /// `kill -USR2 <pid>` writes the profile so far without stopping the run; see docs/CLI.md.
+    #[arg(
+        long = "pprof-cpu",
+        value_name = "PATH",
+        global = true,
+        help_heading = DEBUG_HEADING
+    )]
+    pub pprof_cpu: Option<PathBuf>,
+    /// Write a diagnostic to `<home>/diag/` when a run makes no progress for this long
+    ///
+    /// `off` disables it. The text is not a stable interface; see docs/CLI.md.
+    #[arg(
+        long = "stall-notice",
+        value_name = "DURATION",
+        default_value = "60s",
+        value_parser = parse_stall_notice,
+        global = true,
+        help_heading = DEBUG_HEADING
+    )]
+    pub stall_notice: std::time::Duration,
+    /// Also dump every thread's backtrace on `SIGQUIT`. Can deadlock the process
+    ///
+    /// Use it only when the in-flight report was not enough, on a run you can lose; see docs/CLI.md.
+    #[arg(long = "diag-backtrace", global = true, help_heading = DEBUG_HEADING)]
+    pub diag_backtrace: bool,
 }
 
 impl GlobalOptions {
@@ -376,8 +404,8 @@ mod tests {
             Some((
                 "version",
                 &[
-                    "--no-scratch".to_string(),
-                    "--keep-failed-sandboxes".to_string()
+                    "--keep-failed-sandboxes".to_string(),
+                    "--no-scratch".to_string()
                 ][..]
             ))
         );
@@ -402,6 +430,105 @@ mod tests {
         }
         assert!(help(&["heph", "log", "--help"]).contains("--follow"));
         assert!(help(&["heph", "run", "--help"]).contains("--fail-fast"));
+    }
+
+    /// The flags `help` lists under each heading, in order: a heading is a
+    /// line starting in column 0 and ending in `:`, a flag the first `--long`
+    /// on an indented line that starts with `-`.
+    fn help_sections(help: &str) -> Vec<(String, Vec<String>)> {
+        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+        for line in help.lines() {
+            if let Some(heading) = line.strip_suffix(':')
+                && !line.starts_with(' ')
+            {
+                sections.push((heading.to_string(), Vec::new()));
+                continue;
+            }
+            let Some((_, flags)) = sections.last_mut() else {
+                continue;
+            };
+            let trimmed = line.trim_start();
+            if trimmed.len() == line.len() || !trimmed.starts_with('-') {
+                continue;
+            }
+            if let Some(long) = trimmed
+                .split([' ', ','])
+                .find(|word| word.starts_with("--"))
+            {
+                flags.push(long.to_string());
+            }
+        }
+        sections
+    }
+
+    /// A command's `--help` lists its own flags under `Options:` and the global
+    /// ones apart, under an execution and a debug heading — at the top level
+    /// and on a subcommand, in short and long help alike.
+    #[test]
+    fn help_groups_global_flags_apart_from_the_commands_own() {
+        let cli = crate::commands::gendocs::cli_command();
+        let help = |argv: &[&str]| match cli.clone().try_get_matches_from(argv) {
+            Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => e.to_string(),
+            other => panic!("{argv:?} printed no help: {other:?}"),
+        };
+        let execution = [
+            "--no-tui",
+            "--fail-fast",
+            "--keep-failed-sandboxes",
+            "--auto-approve",
+            "--jobs",
+            "--resource",
+        ];
+        let debug = [
+            "--no-scratch",
+            "--pprof-cpu",
+            "--stall-notice",
+            "--diag-backtrace",
+        ];
+        for argv in [
+            &["heph", "--help"][..],
+            &["heph", "-h"],
+            &["heph", "run", "--help"],
+            &["heph", "run", "-h"],
+        ] {
+            let text = help(argv);
+            let sections = help_sections(&text);
+            let flags_under = |heading: &str| {
+                sections
+                    .iter()
+                    .find(|(h, _)| h == heading)
+                    .map(|(_, flags)| flags.clone())
+                    .unwrap_or_else(|| panic!("{argv:?} has no {heading:?} heading:\n{text}"))
+            };
+            assert_eq!(
+                flags_under(EXECUTION_HEADING),
+                execution,
+                "{argv:?}:\n{text}"
+            );
+            assert_eq!(flags_under(DEBUG_HEADING), debug, "{argv:?}:\n{text}");
+            let own = flags_under("Options");
+            for flag in execution.iter().chain(&debug) {
+                assert!(
+                    !own.contains(&flag.to_string()),
+                    "{argv:?}: {flag} under Options"
+                );
+            }
+            let position = |h: &str| {
+                sections
+                    .iter()
+                    .position(|(s, _)| s == h)
+                    .unwrap_or_else(|| panic!("{argv:?} has no {h:?} heading:\n{text}"))
+            };
+            assert!(
+                position(EXECUTION_HEADING) < position(DEBUG_HEADING),
+                "{text}"
+            );
+            if argv[1] == "run" {
+                assert!(own.contains(&"--raw".to_string()), "{argv:?}:\n{text}");
+                // The command's own groups come before the global ones.
+                assert!(position("Output") < position(EXECUTION_HEADING), "{text}");
+            }
+        }
     }
 
     /// What `main` puts in place of the build flags a command ignores: clap's
