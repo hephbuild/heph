@@ -869,16 +869,19 @@ the material, not the presentation. The role needs `s3:GetObject`,
 cache for a role that only reads). `//tools:aws` is built locally, never read
 from the cache this credential unlocks.
 
-For R2 or MinIO keys kept as CI secrets, the source can be `env`. Its
-fields are the variables' names lower-cased, so the variables are named
-after the `aws` fields:
+For R2 or MinIO keys kept as CI secrets, the source can be `env`, with
+`fields` mapping each `aws` field to the variable it is read from:
 
 ```python
 # //auth/BUILD
 target(
     name    = "r2",
     driver  = "auth.credential",
-    sources = [heph.auth.env(["ACCESS_KEY_ID", "SECRET_ACCESS_KEY"], kind = "aws")],
+    sources = [heph.auth.env(
+        fields = {"access_key_id": "R2_ACCESS_KEY_ID",
+                  "secret_access_key": "R2_SECRET_ACCESS_KEY"},
+        kind   = "aws",
+    )],
     present = heph.aws.process(profile = "r2"),
 )
 ```
@@ -886,12 +889,13 @@ target(
 ```yaml
 # the GitHub Actions step that runs heph
 env:
-  ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-  SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 ```
 
-`heph.auth.env(["AWS_ACCESS_KEY_ID", …])` would yield `aws_access_key_id`,
-which is not an `aws` field.
+A list of names, `heph.auth.env(["R2_ACCESS_KEY_ID", …])`, would yield
+fields named after the variables in lower case (`r2_access_key_id`), which
+are not `aws` fields.
 
 The CI source names a credential of its own, so when its session lapses it
 cannot be re-run under a target's lock: the cache sits out that one
@@ -913,14 +917,22 @@ target(
     name    = "cache",
     driver  = "auth.credential",
     sources = [
-        heph.auth.env(["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"], kind = "aws"),
+        heph.auth.env(
+            fields = {"access_key_id": "AWS_ACCESS_KEY_ID",
+                      "secret_access_key": "AWS_SECRET_ACCESS_KEY",
+                      "session_token": "AWS_SESSION_TOKEN"},
+            kind   = "aws",
+        ),
         heph.auth.exec(
             ["aws", "configure", "export-credentials", "--format", "process"],
-            fields  = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
-                       "session_token": "SessionToken"},
-            expires = "Expiration",
-            kind    = "aws",
-            login   = [["aws", "sso", "login"]],
+            fields   = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
+                        "session_token": "SessionToken"},
+            expires  = "Expiration",
+            kind     = "aws",
+            login    = [["aws", "sso", "login"]],
+            pass_env = ["AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+                        "AWS_REGION", "AWS_DEFAULT_REGION",
+                        "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"],
         ),
     ],
     present = heph.aws.process(),
@@ -936,14 +948,15 @@ caches:
     credential: //auth:cache
 ```
 
-The `exec` source finds what the CLI keeps under `HOME` and the instance
-role, but no variable: a profile chosen by `AWS_PROFILE` goes in the
-command (`"--profile", "dev"`). `aws-actions/configure-aws-credentials`
-exports `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
-`AWS_SESSION_TOKEN`, which no source sees; the step that runs heph renames
-them to `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` and `SESSION_TOKEN` for the
-`env` source. The workflow, a long-lived key pair, and how to read the
-warning when it still fails are in
+The `exec` source finds the profile `AWS_PROFILE` selects, in the files
+`AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` name, a web identity
+role, or the instance role, as the CLI would in your shell. The values it
+passes key the stored session, so switching profile fetches a fresh one.
+`aws-actions/configure-aws-credentials` exports `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, which the `env` source
+reads under the `aws` kind's field names, with no other workflow step. The
+workflow, a long-lived key pair, and how to read the warning when it still
+fails are in
 [Migrating a cloud cache from ambient credentials](../CREDENTIALS.md#migrating-a-cloud-cache-from-ambient-credentials).
 
 ## Troubleshooting

@@ -847,14 +847,24 @@ re-run in place.
 A `gs://` cache that signed with the machine's own login (Application
 Default Credentials, gcloud, the metadata server) now goes out unsigned. To
 keep signing with the login each machine already has, name a credential
-that asks gcloud for it:
+that asks gcloud for it, in the configuration your shell's variables select:
 
 ```python
 # //auth/BUILD
 target(
     name    = "cache",
     driver  = "auth.credential",
-    sources = [heph.gcp.access_token(tools = "//@heph/bin:gcloud")],
+    sources = [
+        heph.auth.exec(
+            ["gcloud", "config", "config-helper", "--format=json", "--min-expiry=15m"],
+            fields   = {"token": "credential.access_token"},
+            expires  = "credential.token_expiry",
+            kind     = "bearer",
+            ttl      = "45m",
+            login    = [["gcloud", "auth", "login"]],
+            pass_env = ["CLOUDSDK_CONFIG", "CLOUDSDK_ACTIVE_CONFIG_NAME"],
+        ),
+    ],
     present = heph.gcp.token_env(),
 )
 ```
@@ -867,11 +877,16 @@ caches:
     credential: //auth:cache
 ```
 
-`//@heph/bin:gcloud` is the `gcloud` on heph's `PATH`. On a laptop the
-source reads `gcloud auth login`. On GitHub Actions, after
-`google-github-actions/auth`, a step runs `gcloud auth login
---cred-file="$GOOGLE_APPLICATION_CREDENTIALS"`: the source does not see the
-variables the action sets, only what gcloud keeps under `HOME`. A laptop
+It is what [`heph.gcp.access_token`](#hephgcpaccess_token) declares, written
+out with `pass_env` (which `access_token` does not take) and without
+`tools`, so it runs the `gcloud` on heph's `PATH`. On a laptop the source
+reads `gcloud auth login`, in the configuration `CLOUDSDK_CONFIG` and
+`CLOUDSDK_ACTIVE_CONFIG_NAME` select when they are set; their values key the
+stored token, so switching configuration fetches a fresh one. On GitHub
+Actions, after `google-github-actions/auth`, a step runs `gcloud auth login
+--cred-file="$GOOGLE_APPLICATION_CREDENTIALS"`: the source passes neither
+variable the action sets, and gcloud's own login does not read
+`GOOGLE_APPLICATION_CREDENTIALS`. A laptop
 with only an ADC login, a self-hosted runner on Google Cloud, what the
 command sees and how to read the warning when it still fails are in
 [Migrating a cloud cache from ambient credentials](../CREDENTIALS.md#migrating-a-cloud-cache-from-ambient-credentials).

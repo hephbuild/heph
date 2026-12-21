@@ -393,10 +393,11 @@ target(
         heph.auth.exec(
             ["az", "account", "get-access-token", "--resource", "https://storage.azure.com/",
              "--query", "{token: accessToken, expires: to_string(expires_on)}", "--output", "json"],
-            fields  = {"token": "token"},
-            expires = "expires",
-            kind    = "bearer",
-            login   = [["az", "login"]],
+            fields   = {"token": "token"},
+            expires  = "expires",
+            kind     = "bearer",
+            login    = [["az", "login"]],
+            pass_env = ["AZURE_CONFIG_DIR"],
         ),
     ],
     present = {"env": {"AZURE_STORAGE_TOKEN": "${token}"}},
@@ -412,7 +413,9 @@ caches:
 ```
 
 The source has no `tools`, so it runs the `az` on heph's `PATH`, and reads
-the login `az` keeps under `~/.azure`. `azure/login` runs `az login` on the
+the login `az` keeps under `AZURE_CONFIG_DIR` when your shell sets it,
+`~/.azure` otherwise; the value keys the stored token, so another config
+directory fetches a fresh one. `azure/login` runs `az login` on the
 runner, so the same source works on GitHub Actions with no other step. A
 machine with a managed identity runs `az login --identity` once. An account
 key or SAS has no replacement: the cache takes `bearer` material only. What the

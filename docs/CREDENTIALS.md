@@ -2543,8 +2543,8 @@ credential reaches a key, so what the cache already holds is still a hit.
 
 | Cache | Source | Laptop sign-in | GitHub Actions | Kind |
 |---|---|---|---|---|
-| `gs://` | `heph.gcp.access_token`, gcloud's login | `gcloud auth login` | `google-github-actions/auth`, then `gcloud auth login --cred-file` | `bearer` |
-| `s3://` | `aws configure export-credentials`; in CI, `heph.auth.env` | the `[default]` profile, `aws sso login` | `aws-actions/configure-aws-credentials`, keys renamed in the step | `aws` |
+| `gs://` | gcloud's login (`config-helper`) | `gcloud auth login` | `google-github-actions/auth`, then `gcloud auth login --cred-file` | `bearer` |
+| `s3://` | `aws configure export-credentials`; in CI, `heph.auth.env(fields = …)` | the profile `AWS_PROFILE` selects, `aws sso login` | `aws-actions/configure-aws-credentials` | `aws` |
 | Azure | `az account get-access-token` | `az login` | `azure/login` | `bearer` |
 
 #### Google Cloud Storage
@@ -2554,24 +2554,39 @@ credential reaches a key, so what the cache already holds is still a hit.
 target(
     name    = "cache",
     driver  = "auth.credential",
-    sources = [heph.gcp.access_token(tools = "//@heph/bin:gcloud")],
+    sources = [
+        heph.auth.exec(
+            ["gcloud", "config", "config-helper", "--format=json", "--min-expiry=15m"],
+            fields   = {"token": "credential.access_token"},
+            expires  = "credential.token_expiry",
+            kind     = "bearer",
+            ttl      = "45m",
+            login    = [["gcloud", "auth", "login"]],
+            # The variables that pick gcloud's configuration, as your shell sets them.
+            pass_env = ["CLOUDSDK_CONFIG", "CLOUDSDK_ACTIVE_CONFIG_NAME"],
+        ),
+    ],
     present = heph.gcp.token_env(),
 )
 ```
 
-`//@heph/bin:gcloud` is the `gcloud` on heph's `PATH`, unpinned. The source
-reads gcloud's user login (`gcloud auth login`), and `heph auth login
-//auth:cache` runs that login. Its token's expiry comes from gcloud
-(`config-helper`), so heph fetches a new one before it ends; see
-[`heph.gcp.access_token`](plugins/gcp.md#hephgcpaccess_token). `present` is
-there because a credential must present something; the cache reads the
-material, not the presentation.
+This is the source
+[`heph.gcp.access_token`](plugins/gcp.md#hephgcpaccess_token) declares,
+written out with `pass_env` and without `tools`, so it runs the `gcloud` on
+heph's `PATH`. `heph.gcp.access_token` takes no `pass_env`; use it once
+gcloud's state no longer depends on a variable. The source reads gcloud's
+user login (`gcloud auth login`) in the configuration those variables select,
+and `heph auth login //auth:cache` runs that login. Its token's expiry comes
+from gcloud (`config-helper`), so heph fetches a new one before it ends.
+`present` is there because a credential must present something; the cache
+reads the material, not the presentation.
 
 On GitHub Actions, `google-github-actions/auth` writes a credentials file and
 sets `GOOGLE_APPLICATION_CREDENTIALS` and
-`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to it. The source sees neither
-variable (see "What the command sees", below). One more step logs gcloud in
-with that file, under `HOME`, where the source's gcloud finds it:
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to it. The source above passes
+neither. `GOOGLE_APPLICATION_CREDENTIALS` is read by Application Default
+Credentials, not by gcloud's own login. One more step logs gcloud in with
+that file, under `HOME`, where the source's gcloud finds it:
 
 ```yaml
 permissions:
@@ -2593,14 +2608,17 @@ remedy the old warning printed) can keep that login instead:
 ```python
 heph.auth.exec(
     ["gcloud", "auth", "application-default", "print-access-token"],
-    kind  = "bearer",
-    ttl   = "5m",
-    login = [["gcloud", "auth", "application-default", "login"]],
+    kind     = "bearer",
+    ttl      = "5m",
+    login    = [["gcloud", "auth", "application-default", "login"]],
+    pass_env = ["CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS"],
 )
 ```
 
 It prints a bare token and no expiry, so `ttl` is a guess; `5m` is the safe
 one, for the reason given under `config_helper = False` on the gcp page.
+`GOOGLE_APPLICATION_CREDENTIALS`, when your shell sets it, names the file
+Application Default Credentials read before the one the login wrote.
 
 On a self-hosted runner on Google Cloud, the instance's service account
 answers on the metadata server, with no CLI. Put this source first; on any
@@ -2621,18 +2639,26 @@ target(
     name    = "cache",
     driver  = "auth.credential",
     sources = [
-        # CI: the keys the login action exported, renamed in the step that
-        # runs heph (below). Skipped wherever the three are not set.
-        heph.auth.env(["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"], kind = "aws"),
-        # Elsewhere: whatever the host's aws CLI resolves under HOME, or
-        # the instance role.
+        # CI: the session a login action exported. Skipped unless all three
+        # variables are set.
+        heph.auth.env(
+            fields = {"access_key_id": "AWS_ACCESS_KEY_ID",
+                      "secret_access_key": "AWS_SECRET_ACCESS_KEY",
+                      "session_token": "AWS_SESSION_TOKEN"},
+            kind   = "aws",
+        ),
+        # Elsewhere: whatever the host's aws CLI resolves, in the profile and
+        # files your shell's variables select, or the instance role.
         heph.auth.exec(
             ["aws", "configure", "export-credentials", "--format", "process"],
-            fields  = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
-                       "session_token": "SessionToken"},
-            expires = "Expiration",
-            kind    = "aws",
-            login   = [["aws", "sso", "login"]],   # for an SSO profile
+            fields   = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
+                        "session_token": "SessionToken"},
+            expires  = "Expiration",
+            kind     = "aws",
+            login    = [["aws", "sso", "login"]],   # for an SSO profile
+            pass_env = ["AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+                        "AWS_REGION", "AWS_DEFAULT_REGION",
+                        "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"],
         ),
     ],
     present = heph.aws.process(),
@@ -2640,21 +2666,22 @@ target(
 ```
 
 The `exec` source asks the CLI for the session it would use itself: the
-`[default]` profile in `~/.aws` (an SSO login, a role it assumes, a key
-pair), or the EC2 instance role. Its expiry is the CLI's `Expiration`.
+profile `AWS_PROFILE` selects (`[default]` when it is unset) from the files
+`AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` name (`~/.aws` when they
+are unset), with an SSO login, a role it assumes or a key pair; a web
+identity role (`AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`, as on an EKS
+pod); or the EC2 instance role. Its expiry is the CLI's `Expiration`.
+`heph auth login //auth:cache` runs `aws sso login` in your own environment,
+so it signs in the same profile.
 
-- A profile chosen by `AWS_PROFILE` in your shell is not seen. Name it in
-  the command (`"--profile", "dev"`) or in `env = {"AWS_PROFILE": "dev"}`,
-  or use `heph.aws.sso_profile`.
-- A long-lived key pair in `~/.aws/credentials` has no session token, so
-  the CLI prints no `SessionToken` and the source fails naming the missing
-  key. Drop the `session_token` line for such a key.
+A long-lived key pair in `~/.aws/credentials` has no session token, so the
+CLI prints no `SessionToken` and the source fails naming the missing key.
+Drop the `session_token` line for such a key.
 
 `aws-actions/configure-aws-credentials` exports `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` into the job. No source
-sees them, and an `env` source would read `AWS_ACCESS_KEY_ID` as the field
-`aws_access_key_id`, which is not an `aws` field. Rename them where heph
-runs:
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` into the job. The `env`
+source reads them under the `aws` kind's field names through `fields`, so
+the workflow needs no other step:
 
 ```yaml
 permissions:
@@ -2666,14 +2693,25 @@ steps:
     with:
       role-to-assume: arn:aws:iam::111111111111:role/heph-cache
       aws-region: eu-west-1
-  - run: |
-      export ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID" \
-             SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY" \
-             SESSION_TOKEN="$AWS_SESSION_TOKEN"
-      heph run //app:build
+  - run: heph run //app:build
 ```
 
-An `env` source reports no expiry. When the action's session ends (an hour
+A job holding a long-lived key pair instead (`AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` from secrets, no `AWS_SESSION_TOKEN`) is skipped by
+that source, which needs every variable `fields` names. Add a second `env`
+source after it, without `session_token`, which the `aws` kind does not
+require:
+
+```python
+heph.auth.env(
+    fields = {"access_key_id": "AWS_ACCESS_KEY_ID",
+              "secret_access_key": "AWS_SECRET_ACCESS_KEY"},
+    kind   = "aws",
+),
+```
+
+Material an `env` source reads is not stored: it is read again on each
+run. An `env` source reports no expiry. When the action's session ends (an hour
 by default), S3 refuses the next request and the cache is off for the rest
 of that run.
 
@@ -2688,10 +2726,11 @@ target(
         heph.auth.exec(
             ["az", "account", "get-access-token", "--resource", "https://storage.azure.com/",
              "--query", "{token: accessToken, expires: to_string(expires_on)}", "--output", "json"],
-            fields  = {"token": "token"},
-            expires = "expires",
-            kind    = "bearer",
-            login   = [["az", "login"]],
+            fields   = {"token": "token"},
+            expires  = "expires",
+            kind     = "bearer",
+            login    = [["az", "login"]],
+            pass_env = ["AZURE_CONFIG_DIR"],
         ),
     ],
     present = {"env": {"AZURE_STORAGE_TOKEN": "${token}"}},
@@ -2701,8 +2740,9 @@ target(
 The command prints a Blob Storage token for the account `az` is logged in
 as, and its expiry (Azure CLI 2.54 or later; see
 [An Azure access token as a source](plugins/azure.md#an-azure-access-token-as-a-source)).
-`azure/login` runs `az login` on the runner, which keeps the session under
-`~/.azure`, so the same source works in CI with no other step. A
+`az` keeps its session under `AZURE_CONFIG_DIR` when your shell sets it,
+`~/.azure` otherwise. `azure/login` runs `az login` on the runner, so the
+same source works in CI with no other step. A
 self-hosted machine with a managed identity runs `az login --identity` once.
 
 #### What the command sees
@@ -2713,23 +2753,33 @@ so: `exec(aws) from host PATH`. Add `tools` later to pin the CLI (see
 [`exec` with `tools`](#exec-with-tools)).
 
 Its environment is not heph's. It gets `PATH`, `HOME`, `TMPDIR`, `LANG`,
-`LC_ALL` and `TERM`, then the source's own `env` (see
-[The security boundary](#the-security-boundary)). So:
+`LC_ALL` and `TERM`, then the host variables its `pass_env` names, then the
+source's own `env` (see [The security boundary](#the-security-boundary) and
+[The chain](#the-chain)). So:
 
 - A login kept under `HOME` is found: `~/.config/gcloud`, `~/.aws`,
   `~/.azure`.
-- A login or setting held in a variable is not: `AWS_PROFILE`,
-  `AWS_ACCESS_KEY_ID`, `CLOUDSDK_CONFIG`, `CLOUDSDK_CORE_ACCOUNT`,
-  `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_CONFIG_DIR`. Name a fixed value
-  in the source's `env` (`${workspace}` is the workspace root), as in
-  `env = {"CLOUDSDK_CONFIG": "${workspace}/.gcloud"}`. An `env` value cannot
-  copy a host variable. A secret a CI job holds in a variable is read with
-  an `env` source instead, as the S3 example does.
+- A login or setting held in a variable is found only when `pass_env` names
+  it, as the examples above name `AWS_PROFILE`, `CLOUDSDK_CONFIG` and
+  `AZURE_CONFIG_DIR`. Add any other your machines rely on, such as
+  `CLOUDSDK_CORE_ACCOUNT`. A variable that is unset where heph runs is not
+  passed, and the CLI falls back to its default.
+- The values `pass_env` passes key the stored material: switching
+  `AWS_PROFILE` from `dev` to `prod` fetches fresh material for `prod`
+  rather than serving `dev`'s, and switching back reuses `dev`'s entry. No
+  target's cache key moves with them.
+- To fix a value whatever the shell says, set it in the source's `env`
+  instead (`${workspace}` is the workspace root), as in
+  `env = {"CLOUDSDK_CONFIG": "${workspace}/.gcloud"}`; `env` wins a name
+  both set.
+- A secret a CI job holds in a variable is read with an `env` source, as the
+  S3 example does, not passed to a command: material an `env` source reads
+  is never stored.
 
 A source with no `tools`, `runner` or `credentials` is run again in place
 when its material lapses during a run, so a token's hour does not bound a
-long build. One with `tools`, like the gcp example, is too once this process
-has run it; see "Lapsed material is refreshed in place", above.
+long build, as all three examples are; see "Lapsed material is refreshed in
+place", above.
 
 A job with no login at all, such as a pull request from a fork, cannot
 acquire the credential. Its cache is off for that run and the build goes on
