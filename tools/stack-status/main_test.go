@@ -45,6 +45,9 @@ func stack(t *testing.T) *fakeGitHub {
 			"required_status_checks": []any{
 				map[string]any{"context": "Test linux/amd64", "integration_id": 15368},
 				map[string]any{"context": "Lint darwin/arm64", "integration_id": 15368},
+				// Not a job of run 7: tools/cla posts it on each layer itself,
+				// so it is neither mirrored nor a reason to mirror nothing.
+				map[string]any{"context": "CLA", "integration_id": 15368},
 			},
 		}},
 	}
