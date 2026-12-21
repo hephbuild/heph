@@ -174,16 +174,25 @@ pub enum EntryKind {
     Functions,
     Hooks,
     Runners,
+    /// Credential presenters.
+    Presenters,
+    /// Credential source kinds.
+    Sources,
+    /// Remote cache backends.
+    CacheBackends,
 }
 
 impl EntryKind {
     /// Every kind, in kind order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Providers,
         Self::Drivers,
         Self::Functions,
         Self::Hooks,
         Self::Runners,
+        Self::Presenters,
+        Self::Sources,
+        Self::CacheBackends,
     ];
 
     /// The `entries` key.
@@ -194,6 +203,9 @@ impl EntryKind {
             Self::Functions => "functions",
             Self::Hooks => "hooks",
             Self::Runners => "runners",
+            Self::Presenters => "presenters",
+            Self::Sources => "sources",
+            Self::CacheBackends => "cache_backends",
         }
     }
 
