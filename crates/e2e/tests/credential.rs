@@ -3786,6 +3786,12 @@ async fn a_producer_flights_own_execute_passes_the_assertion() -> anyhow::Result
 /// A credential `name` whose exec source counts its runs in `counter`,
 /// yields `token`, lives `ttl`, needs `creds` (quoted addresses) and is
 /// presented as `var`.
+///
+/// A credential these tests let lapse lives 6s, no less. The engine rounds
+/// its expiry down to the whole second and holds back half the lifetime as
+/// margin, so 6s is usable for 2.5–3s after it is acquired: room for a slow
+/// runner to start the command that presents it. At 2s that was 0.5–1s, and
+/// a darwin runner saw a session lapse before the role's command read it.
 fn counted_exec(
     name: &str,
     counter: &std::path::Path,
@@ -3828,8 +3834,8 @@ async fn a_nested_refresh_starts_the_inner_refresh_when_both_lapsed() -> anyhow:
     let (sess, role_runs) = (ws.dir.path().join("sess"), ws.dir.path().join("role"));
     ws.write_build_file(
         "auth",
-        &(counted_exec("sess", &sess, "s", "2s", "", "S")
-            + &counted_exec("role", &role_runs, "r", "2s", r#""//auth:sess""#, "R")),
+        &(counted_exec("sess", &sess, "s", "6s", "", "S")
+            + &counted_exec("role", &role_runs, "r", "6s", r#""//auth:sess""#, "R")),
     );
     let role = addr("//auth:role");
     let root = heph::engine::credential::Chain::root();
@@ -3838,7 +3844,11 @@ async fn a_nested_refresh_starts_the_inner_refresh_when_both_lapsed() -> anyhow:
             .engine
             .acquire_credential(&ws.engine.new_state(), &role, &root)
             .await?;
-        anyhow::ensure!((acquisitions(&sess), acquisitions(&role_runs)) == (1, 1));
+        anyhow::ensure!(
+            (acquisitions(&sess), acquisitions(&role_runs)) == (1, 1),
+            "one run of each, got {:?}",
+            (acquisitions(&sess), acquisitions(&role_runs))
+        );
         until_lapsed(&first).await;
         let walks = ws.engine.credential_walks_for_test();
         let m = ws
@@ -3873,12 +3883,12 @@ async fn a_nested_refresh_never_walks() -> anyhow::Result<()> {
         &(format!(
             r#"
 target(name = "p", driver = "bash", cache = False, out = {{"credential": "cred.json"}},
-       run = ["echo x >> '{p}'; printf '{{\"token\":\"n\",\"expires_in\":2}}' > cred.json"])
+       run = ["echo x >> '{p}'; printf '{{\"token\":\"n\",\"expires_in\":6}}' > cred.json"])
 target(name = "n", driver = "auth.credential", sources = ["//auth:p"],
        present = {{"env": {{"N": "${{token}}"}}}})
 "#,
             p = p_runs.display()
-        ) + &counted_exec("role", &role_runs, "r", "2s", r#""//auth:n""#, "R")),
+        ) + &counted_exec("role", &role_runs, "r", "6s", r#""//auth:n""#, "R")),
     );
     let role = addr("//auth:role");
     let root = heph::engine::credential::Chain::root();
@@ -3887,7 +3897,11 @@ target(name = "n", driver = "auth.credential", sources = ["//auth:p"],
             .engine
             .acquire_credential(&ws.engine.new_state(), &role, &root)
             .await?;
-        anyhow::ensure!((acquisitions(&p_runs), acquisitions(&role_runs)) == (1, 1));
+        anyhow::ensure!(
+            (acquisitions(&p_runs), acquisitions(&role_runs)) == (1, 1),
+            "one run of each, got {:?}",
+            (acquisitions(&p_runs), acquisitions(&role_runs))
+        );
         until_lapsed(&first).await;
         let walks = ws.engine.credential_walks_for_test();
         let err = ws
@@ -4104,7 +4118,7 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
     Ok(())
 }
 
-/// T35 row (a). A role C (2s) on a session N (10s). C lapses first. Its
+/// T35 row (a). A role C (6s) on a session N (16s). C lapses first. Its
 /// refresh's flight waits for C's cross-process lock, which a second lock on
 /// the same directory holds until N has lapsed too. Under the lock the
 /// flight finds N lapsed and ends `InputsLapsed`; the refresh goes round,
@@ -4118,8 +4132,8 @@ async fn a_refresh_whose_nested_input_lapses_never_walks() -> anyhow::Result<()>
     let (n_runs, c_runs) = (ws.dir.path().join("n"), ws.dir.path().join("c"));
     ws.write_build_file(
         "auth",
-        &(counted_exec("n", &n_runs, "s", "10s", "", "N")
-            + &counted_exec("c", &c_runs, "r", "2s", r#""//auth:n""#, "R")),
+        &(counted_exec("n", &n_runs, "s", "16s", "", "N")
+            + &counted_exec("c", &c_runs, "r", "6s", r#""//auth:n""#, "R")),
     );
     let (c, n) = (addr("//auth:c"), addr("//auth:n"));
     let root = Chain::root();
@@ -4417,7 +4431,7 @@ async fn a_nested_credential_that_lapses_while_the_flight_waits_is_fetched_again
     use heph::engine::credential_flight::Phase;
     let ws = sandbox_pool_ws(8)?;
     let (n_runs, c_runs) = (ws.dir.path().join("n"), ws.dir.path().join("c"));
-    ws.write_build_file("auth", &nested_counting(&n_runs, &c_runs, "2s"));
+    ws.write_build_file("auth", &nested_counting(&n_runs, &c_runs, "6s"));
     let (c, n) = (addr("//auth:c"), addr("//auth:n"));
     deadline(&ws, async {
         // N under the root chain is the N C's source holds.
