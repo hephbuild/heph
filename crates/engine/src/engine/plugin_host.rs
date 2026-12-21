@@ -262,6 +262,12 @@ pub(crate) fn returned_kinds(parts: &PluginParts) -> BTreeSet<ComponentKind> {
         (ComponentKind::Functions, !parts.functions.is_empty()),
         (ComponentKind::Hooks, !parts.hooks.is_empty()),
         (ComponentKind::Runners, !parts.runners.is_empty()),
+        (ComponentKind::Presenters, !parts.presenters.is_empty()),
+        (ComponentKind::Sources, !parts.sources.is_empty()),
+        (
+            ComponentKind::CacheBackends,
+            !parts.cache_backends.is_empty(),
+        ),
     ]
     .into_iter()
     .filter_map(|(kind, has)| has.then_some(kind))
@@ -269,7 +275,8 @@ pub(crate) fn returned_kinds(parts: &PluginParts) -> BTreeSet<ComponentKind> {
 }
 
 /// Concatenates `from` into `into`: kinds are disjoint across a plugin's
-/// hosts, so at most one host returns the provider.
+/// hosts, so at most one host returns the provider. Credential declarations
+/// concatenate too; the registry refuses a name declared twice.
 fn merge(into: &mut PluginParts, from: PluginParts) {
     let PluginParts {
         provider,
@@ -277,6 +284,10 @@ fn merge(into: &mut PluginParts, from: PluginParts) {
         functions,
         hooks,
         runners,
+        presenters,
+        credential_decl,
+        sources,
+        cache_backends,
         hosts,
     } = from;
     if provider.is_some() {
@@ -286,6 +297,15 @@ fn merge(into: &mut PluginParts, from: PluginParts) {
     into.functions.extend(functions);
     into.hooks.extend(hooks);
     into.runners.extend(runners);
+    into.presenters.extend(presenters);
+    into.credential_decl
+        .ci_detectors
+        .extend(credential_decl.ci_detectors);
+    into.credential_decl
+        .id_token_providers
+        .extend(credential_decl.id_token_providers);
+    into.sources.extend(sources);
+    into.cache_backends.extend(cache_backends);
     into.hosts.extend(hosts);
 }
 
@@ -484,6 +504,15 @@ fn instantiate_hosts(
             );
         }
         let returned = returned_kinds(&parts);
+        if returned.is_empty() && !parts.credential_decl.is_empty() {
+            anyhow::bail!(
+                "plugin {:?} (host {name}, manifest {}) returned only a credential declaration; \
+                 a declaration rides with a component its entries list, and the plugin returned \
+                 none",
+                m.name,
+                m.src
+            );
+        }
         let listed: BTreeSet<ComponentKind> = group.entries.iter().map(|e| e.kind).collect();
         if let Some(extra) = returned.difference(&listed).next() {
             anyhow::bail!(
