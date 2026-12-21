@@ -93,6 +93,7 @@ pub fn exec_source_ty() -> ParamType {
         ("login", ParamType::list(ParamType::list(ParamType::String))),
         ("tools", ParamType::list(ParamType::String)),
         ("env", ParamType::map(ParamType::String)),
+        ("pass_env", ParamType::list(ParamType::String)),
         ("yields", ParamType::String),
         ("ttl", ParamType::String),
         ("when", ParamType::String),
@@ -186,6 +187,20 @@ impl ExecSource {
             .collect();
         if !vars.is_empty() {
             self.out.insert("env".to_string(), Value::Map(vars));
+        }
+        self
+    }
+
+    /// Host variables handed to the command by name, as `heph.auth.exec`'s
+    /// `pass_env` takes them (checked with [`opt_pass_env`]). Nothing is
+    /// written when `names` is empty, so a source passing none keeps the
+    /// declaration (and its key) it had without.
+    pub fn pass_env(mut self, names: Vec<String>) -> Self {
+        if !names.is_empty() {
+            self.out.insert(
+                "pass_env".to_string(),
+                Value::List(names.into_iter().map(Value::String).collect()),
+            );
         }
         self
     }
@@ -336,6 +351,70 @@ pub fn opt_str_map(
         Some(v) => std::collections::BTreeMap::<String, String>::from_spec_value(v)
             .with_context(|| format!("{func}: `{name}`")),
     }
+}
+
+/// The `pass_env` parameter of a vendor function declaring an `exec`
+/// source: one name or a list of them, `default` when not written. A
+/// plugin's default is the variables that select which login or
+/// configuration its CLI reads, never one that holds a secret.
+pub fn pass_env_param(default: &[&str]) -> Param {
+    Param::optional(
+        "pass_env",
+        strs(),
+        Value::List(
+            default
+                .iter()
+                .map(|n| Value::String((*n).to_string()))
+                .collect(),
+        ),
+    )
+}
+
+/// A `pass_env` argument ([`pass_env_param`]) as the names the source
+/// passes, sorted: `default` when absent or `None`; a written list replaces
+/// it, and `[]` passes none. Each name is checked as `heph.auth.exec`'s
+/// parser checks it ([`validate_pass_env`]), so a bad one is reported where
+/// it was written.
+pub fn opt_pass_env(args: &FnArgs, func: &str, default: &[&str]) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context as _;
+    let names = match args.named.get("pass_env") {
+        None | Some(Value::Null()) => default.iter().map(|n| (*n).to_string()).collect(),
+        Some(v) => {
+            Vec::<String>::from_spec_value(v).with_context(|| format!("{func}: `pass_env`"))?
+        }
+    };
+    validate_pass_env(names).with_context(|| format!("{func}: `pass_env`"))
+}
+
+/// An `exec` source's `pass_env`, sorted: exact variable names, each once.
+/// `PATH` is refused as it is in `env`: the command already gets the host's,
+/// which is where the probe looked `run[0]` up. The one check, shared by
+/// the `auth` plugin's parser and every function declaring the field.
+pub fn validate_pass_env(mut names: Vec<String>) -> anyhow::Result<Vec<String>> {
+    for name in &names {
+        let mut bytes = name.bytes();
+        let ok = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !ok {
+            anyhow::bail!(
+                "an `exec` source's `pass_env` names {name:?}, which is not a variable name \
+                 ([A-Za-z_][A-Za-z0-9_]*): it passes exact names, not patterns"
+            );
+        }
+        if name == "PATH" {
+            anyhow::bail!(
+                "an `exec` source may not pass `PATH` through: the command already gets the \
+                 host's, which is where the probe looked `run[0]` up"
+            );
+        }
+    }
+    names.sort_unstable();
+    if let Some([twice, _]) = names.windows(2).find(|w| w.first() == w.last()) {
+        anyhow::bail!("an `exec` source's `pass_env` names `{twice}` twice");
+    }
+    Ok(names)
 }
 
 /// The first positional argument, one string or a list of them, which must

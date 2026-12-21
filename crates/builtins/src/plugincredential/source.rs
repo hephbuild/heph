@@ -16,6 +16,7 @@
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
 use hplugin::credential::CiDetector;
+use hplugin::credential::declare::validate_pass_env;
 use hplugin::credential::source::{FieldMap, FieldRef, MaterialKindDecl};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -1744,35 +1745,6 @@ fn validate_exec_env(env: &BTreeMap<String, String>) -> anyhow::Result<()> {
         check_workspace_template(value, &format!("`env` value for `{name}`"))?;
     }
     Ok(())
-}
-
-/// An `exec` source's `pass_env`, sorted: exact variable names, each once.
-/// `PATH` is refused as it is in `env`, and for the same reason.
-fn validate_pass_env(mut names: Vec<String>) -> anyhow::Result<Vec<String>> {
-    for name in &names {
-        let mut bytes = name.bytes();
-        let ok = bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !ok {
-            anyhow::bail!(
-                "an `exec` source's `pass_env` names {name:?}, which is not a variable name \
-                 ([A-Za-z_][A-Za-z0-9_]*): it passes exact names, not patterns"
-            );
-        }
-        if name == "PATH" {
-            anyhow::bail!(
-                "an `exec` source may not pass `PATH` through: the command already gets the \
-                 host's, which is where the probe looked `run[0]` up"
-            );
-        }
-    }
-    names.sort_unstable();
-    if let Some([twice, _]) = names.windows(2).find(|w| w.first() == w.last()) {
-        anyhow::bail!("an `exec` source's `pass_env` names `{twice}` twice");
-    }
-    Ok(names)
 }
 
 /// An `env` source's `fields`: material field → host variable. A literal is

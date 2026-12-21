@@ -10,8 +10,8 @@
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
-    ExecSource, common_params, exec_source_ty, login_ty, opt_argvs, opt_str_map, opt_string,
-    presentation_ty, pure_fn, req_string, req_strings, strs,
+    ExecSource, common_params, exec_source_ty, login_ty, opt_argvs, opt_pass_env, opt_str_map,
+    opt_string, pass_env_param, presentation_ty, pure_fn, req_string, req_strings, strs,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::HashMap;
@@ -59,6 +59,21 @@ const MIN_EXPIRY: &str = "--min-expiry=15m";
 /// end (an RFC 3339 timestamp): the keys client-go's gcp auth provider read.
 const TOKEN_PATH: &str = "credential.access_token";
 const EXPIRY_PATH: &str = "credential.token_expiry";
+
+/// `access_token`'s default `pass_env`: the variables that choose which
+/// gcloud configuration, and so which login, the command reads.
+/// `CLOUDSDK_CONFIG` moves the configuration directory,
+/// `CLOUDSDK_ACTIVE_CONFIG_NAME` picks a named configuration in it, and
+/// `CLOUDSDK_CORE_ACCOUNT` (the `core/account` property) picks which of its
+/// credentialed accounts mints the token. `CLOUDSDK_CORE_PROJECT` is left
+/// out: an access token belongs to an account, not a project, so it would
+/// key the stored token on a value that does not change it. No variable that
+/// holds a token or names one (`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`) is passed.
+pub const PASS_ENV: [&str; 3] = [
+    "CLOUDSDK_ACTIVE_CONFIG_NAME",
+    "CLOUDSDK_CONFIG",
+    "CLOUDSDK_CORE_ACCOUNT",
+];
 
 /// The file `token_env` writes the access token to, under the target's
 /// presentation directory.
@@ -262,6 +277,7 @@ fn access_token_def(plugin: &str) -> PluginFnDef {
             Param::optional("login", login_ty(), Value::Null()),
             Param::optional("env", ParamType::map(ParamType::String), Value::Null()),
             Param::optional("config_helper", ParamType::Bool, Value::Bool(true)),
+            pass_env_param(&PASS_ENV),
         ]),
         exec_source_ty(),
         "A source over gcloud's own login: runs `<bin> config config-helper --format=json \
@@ -278,10 +294,15 @@ fn access_token_def(plugin: &str) -> PluginFnDef {
          none; each argv[0] must name a file a tool provides). `env` sets variables for the \
          command and its login, as `heph.auth.exec`'s `env` does (`${workspace}` is the \
          workspace root): `{\"CLOUDSDK_CONFIG\": \"${workspace}/.gcloud\"}` keeps gcloud's \
-         state in the workspace. `bin` (default `gcloud`) is the CLI's file name in the \
-         tools; `ttl` (default `45m` with `config_helper`, `5m` without) bounds a token \
-         whose expiry is missing. It is exactly the `heph.auth.exec(...)` written out in \
-         docs/plugins/gcp.md.",
+         state in the workspace. `pass_env` names host variables handed to the command, \
+         as `heph.auth.exec`'s `pass_env` does: by default the ones that choose gcloud's \
+         configuration and account (`CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`, \
+         `CLOUDSDK_CORE_ACCOUNT`), so the login your shell selects is the one read, and \
+         their values key the stored token. A list replaces the default, `[]` passes \
+         none; `env` wins a name both set. `bin` (default `gcloud`) is the CLI's file \
+         name in the tools; `ttl` (default `45m` with `config_helper`, `5m` without) \
+         bounds a token whose expiry is missing. It is exactly the `heph.auth.exec(...)` \
+         written out in docs/plugins/gcp.md.",
         access_token,
     )
 }
@@ -303,6 +324,7 @@ fn access_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let ttl = opt_string(args, &func, "ttl")?;
     let login = opt_argvs(args, &func, "login")?;
     let env = opt_str_map(args, &func, "env")?;
+    let pass_env = opt_pass_env(args, &func, &PASS_ENV)?;
     let (mut source, default_ttl) = if config_helper {
         let source = ExecSource::new([
             bin.as_str(),
@@ -325,7 +347,13 @@ fn access_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
         None => source.login([bin.as_str(), "auth", "login"]),
         Some(argvs) => argvs.into_iter().fold(source, ExecSource::login),
     };
-    Ok(source.tools(tools).env(env).ttl(ttl).common(args).build())
+    Ok(source
+        .tools(tools)
+        .env(env)
+        .pass_env(pass_env)
+        .ttl(ttl)
+        .common(args)
+        .build())
 }
 
 #[cfg(test)]

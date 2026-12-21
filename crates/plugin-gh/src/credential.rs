@@ -403,12 +403,21 @@ fn apply_actions_common(out: &mut HashMap<String, Value>, args: &FnArgs, hint: O
     }
 }
 
+/// `cli_token`'s default `pass_env`: the variables that choose which login
+/// `gh auth token` prints. `GH_CONFIG_DIR` moves the directory gh keeps its
+/// logins in, and `GH_HOST` picks the server when `hostname` is not given
+/// (with it, the flag wins). The token variables (`GH_TOKEN`,
+/// `GH_ENTERPRISE_TOKEN`) hold a secret and are never passed: a token in a
+/// variable is read with `heph.auth.env`.
+pub const CLI_TOKEN_PASS_ENV: [&str; 2] = ["GH_CONFIG_DIR", "GH_HOST"];
+
 /// `heph.gh.cli_token`: `gh auth token`, run from `tools`.
 pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
     const F: &str = "heph.gh.cli_token";
     let tools = declare::req_strings(args, F, "tools")?;
     let bin = opt_string(args, F, "bin")?.unwrap_or_else(|| "gh".to_string());
     let host = opt_string(args, F, "hostname")?;
+    let pass_env = declare::opt_pass_env(args, F, &CLI_TOKEN_PASS_ENV)?;
     let argv = |verb: &str| {
         [bin.as_str(), "auth", verb]
             .into_iter()
@@ -419,6 +428,7 @@ pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
     Ok(ExecSource::new(argv("token"))
         .tools(tools)
         .login(argv("login"))
+        .pass_env(pass_env)
         .kind("bearer")
         .common(args)
         .build())
@@ -521,12 +531,17 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
                 Param::required("tools", declare::strs()),
                 Param::optional("bin", ParamType::String, s("gh")),
                 Param::optional("hostname", ParamType::String, Value::Null()),
+                declare::pass_env_param(&CLI_TOKEN_PASS_ENV),
             ]),
             exec_source_ty(),
             "A source running `gh auth token` from its `tools` (one tool target or a list \
              of them, in order, one providing `gh`; `bin` if it names it otherwise), yielding a bearer `${token}`. The token \
              reports no expiry, so it is never written to disk. `heph auth login` runs \
-             `gh auth login`. `hostname` selects a GitHub Enterprise server.",
+             `gh auth login`. `hostname` selects a GitHub Enterprise server. `pass_env` \
+             names host variables handed to the command, as `heph.auth.exec`'s `pass_env` \
+             does: by default `GH_CONFIG_DIR` and `GH_HOST`, the ones that choose which \
+             login gh reads (never `GH_TOKEN`). A list replaces the default, `[]` passes \
+             none.",
             |_, args| cli_token(args),
         ),
         pure_fn(
@@ -721,6 +736,10 @@ mod function_tests {
                     "login",
                     Value::List(vec![Value::List(vec![s("gh"), s("auth"), s("login")])])
                 ),
+                (
+                    "pass_env",
+                    Value::List(vec![s("GH_CONFIG_DIR"), s("GH_HOST")])
+                ),
                 ("yields", s("bearer")),
             ])
         );
@@ -766,6 +785,48 @@ mod function_tests {
             format!("{empty:#}").contains("heph.gh.cli_token: `tools` must not be empty"),
             "{empty:#}"
         );
+    }
+
+    /// `cli_token`'s `pass_env` defaults to the variables that choose gh's
+    /// login (never `GH_TOKEN`); a list replaces it, sorted; `[]` writes
+    /// none; a name that is not a variable, or `PATH`, is refused naming
+    /// the function.
+    #[test]
+    fn cli_token_pass_env_defaults_to_the_config_selecting_variables() {
+        let pass = |v: Option<Value>| {
+            let mut a = vec![("tools", s("//tools:gh"))];
+            a.extend(v.map(|v| ("pass_env", v)));
+            cli_token(&args(&a))
+        };
+        let get = |v: Value| {
+            let Value::Map(m) = v else { panic!("map") };
+            m.get("pass_env").cloned()
+        };
+        assert_eq!(
+            get(pass(None).expect("default")),
+            Some(Value::List(vec![s("GH_CONFIG_DIR"), s("GH_HOST")]))
+        );
+        assert_eq!(
+            get(pass(Some(Value::List(vec![
+                s("GH_HOST"),
+                s("GH_CONFIG_DIR"),
+                s("XDG_CONFIG_HOME")
+            ])))
+            .expect("explicit")),
+            Some(Value::List(vec![
+                s("GH_CONFIG_DIR"),
+                s("GH_HOST"),
+                s("XDG_CONFIG_HOME")
+            ]))
+        );
+        assert_eq!(get(pass(Some(Value::List(vec![]))).expect("none")), None);
+        for bad in ["GH-HOST", "PATH"] {
+            let err = pass(Some(Value::List(vec![s(bad)]))).expect_err(bad);
+            assert!(
+                format!("{err:#}").contains("heph.gh.cli_token: `pass_env`"),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

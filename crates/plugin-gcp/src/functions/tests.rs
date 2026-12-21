@@ -4,6 +4,7 @@
 )]
 
 use super::*;
+use anyhow::Context as _;
 use hplugin::credential::declare::testing::{assert_pure_across_environments, call, canonical};
 use serde_json::json;
 use std::collections::HashMap;
@@ -44,8 +45,65 @@ fn gcp_access_token_yields_bearer_with_the_ttl() -> anyhow::Result<()> {
             "ttl": ACCESS_TOKEN_TTL,
             "login": [["gcloud", "auth", "login"]],
             "tools": ["//tools:gcloud"],
+            "pass_env": ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_ACCOUNT"],
         })
     );
+    Ok(())
+}
+
+/// `pass_env` defaults to the variables that choose gcloud's configuration
+/// and account, so the login the shell selects is the one read (and no
+/// variable holding or naming a token). A list replaces the default rather
+/// than adding to it, sorted as `heph.auth.exec` sorts it; `[]` passes none
+/// and writes nothing, so the declaration is the one before `pass_env`
+/// existed; a name that is not a variable, `PATH` or a duplicate is refused,
+/// naming the function.
+#[test]
+fn access_token_pass_env_defaults_to_the_config_selecting_variables() -> anyhow::Result<()> {
+    let tools = ("tools", s("//tools:gcloud"));
+    let with = |pass: Value| expand("access_token", &[tools.clone(), ("pass_env", pass)]);
+    assert_eq!(
+        expand("access_token", std::slice::from_ref(&tools))?["pass_env"],
+        json!(PASS_ENV)
+    );
+    assert_eq!(
+        with(Value::List(vec![
+            s("CLOUDSDK_CORE_PROJECT"),
+            s("CLOUDSDK_CONFIG")
+        ]))?["pass_env"],
+        json!(["CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT"]),
+        "an explicit list replaces the default"
+    );
+    assert_eq!(
+        with(s("CLOUDSDK_CONFIG"))?["pass_env"],
+        json!(["CLOUDSDK_CONFIG"])
+    );
+    let none = with(Value::List(vec![]))?;
+    assert!(none.get("pass_env").is_none(), "{none}");
+    let mut before = expand("access_token", std::slice::from_ref(&tools))?;
+    before
+        .as_object_mut()
+        .and_then(|m| m.remove("pass_env"))
+        .context("the default writes pass_env")?;
+    assert_eq!(none, before, "`[]` is the declaration without pass_env");
+    for (bad, says) in [
+        ("CLOUDSDK_*", "not a variable name"),
+        ("1X", "not a variable name"),
+        ("PATH", "may not pass `PATH`"),
+    ] {
+        let err = with(Value::List(vec![s(bad)])).expect_err(bad);
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("heph.gcp.access_token") && msg.contains(says),
+            "{bad}: {msg}"
+        );
+    }
+    let twice = with(Value::List(vec![
+        s("CLOUDSDK_CONFIG"),
+        s("CLOUDSDK_CONFIG"),
+    ]))
+    .expect_err("a duplicate");
+    assert!(format!("{twice:#}").contains("twice"), "{twice:#}");
     Ok(())
 }
 
@@ -87,12 +145,14 @@ fn access_token_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result
 /// the declaration, byte for byte, that it gave before they existed, and so
 /// every existing credential's resolution key stays put. One `tools` string
 /// and a list of that one target are the same declaration. (The argv moved
-/// once, on purpose, when it gained `--min-expiry=15m`.)
+/// once, on purpose, when it gained `--min-expiry=15m`, and the declaration
+/// once more when the default `pass_env` was added.)
 #[test]
 fn access_token_without_login_env_is_byte_identical() -> anyhow::Result<()> {
     const PINNED: &str = concat!(
         r#"{"expires":"credential.token_expiry","fields":{"token":"credential.access_token"},"#,
         r#""kind":"exec","login":[["gcloud","auth","login"]],"#,
+        r#""pass_env":["CLOUDSDK_ACTIVE_CONFIG_NAME","CLOUDSDK_CONFIG","CLOUDSDK_CORE_ACCOUNT"],"#,
         r#""run":["gcloud","config","config-helper","--format=json","--min-expiry=15m"],"#,
         r#""tools":["//tools:gcloud"],"ttl":"45m","yields":"bearer"}"#,
     );
@@ -115,6 +175,7 @@ fn access_token_without_login_env_is_byte_identical() -> anyhow::Result<()> {
 fn access_token_config_helper_false_runs_print_access_token() -> anyhow::Result<()> {
     const PINNED: &str = concat!(
         r#"{"kind":"exec","login":[["gcloud","auth","login"]],"#,
+        r#""pass_env":["CLOUDSDK_ACTIVE_CONFIG_NAME","CLOUDSDK_CONFIG","CLOUDSDK_CORE_ACCOUNT"],"#,
         r#""run":["gcloud","auth","print-access-token"],"#,
         r#""tools":["//tools:gcloud"],"ttl":"5m","yields":"bearer"}"#,
     );
