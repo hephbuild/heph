@@ -561,6 +561,13 @@ fn exec_facts(e: &anyhow::Error) -> (Option<ExitData>, Option<hcore::events::Tim
     (exit, timed_out)
 }
 
+/// Whether `e` is a process that ended, by exit, signal or timeout: what
+/// [`exec_facts`] finds, and what makes a record [`FailedIn::Exec`].
+pub(crate) fn process_ended(e: &anyhow::Error) -> bool {
+    let (exit, timed_out) = exec_facts(e);
+    exit.is_some() || timed_out.is_some()
+}
+
 /// What a terminal wrapper is told of `addr`'s run the moment its process
 /// failed (D6.1c): a record holding the addr, the exit, the timeout and the
 /// diagnostic as [`compact`] will record them (it is compact's, scrubbed of

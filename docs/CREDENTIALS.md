@@ -746,6 +746,13 @@ Two constraints the form carries:
   source is required to be `cache = False`, enforced at resolution, and it is run
   through `execute` directly with its output bytes taken into the credential store
   at `0600` — `cache_locally` is never reached and no artifact for it ever exists.
+- **Its failed process is its own failure.** A producer that exits non-zero, is
+  killed or times out is reported as a failing dependency is: its box is headed
+  `✗ //auth:_producer · exit status 1`, and each consumer, which never ran, is
+  skipped naming it (`--json` `outcome: "skipped"`, `root` the producer). Never
+  `✗ //app:use · exit status 1`, which would say the consumer's command exited.
+  A producer that fails before its process ends (its own credential lapsing,
+  its approval refused) leaves its consumer the culprit.
 
 **How a target's output becomes material:** by one convention, not by
 configuration. An output group named `credential` is read as JSON and its

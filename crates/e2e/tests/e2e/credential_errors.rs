@@ -56,8 +56,8 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:held
 /// An env presentation of `${value}`.
 const ENV_VALUE: &str = r#"{"env": {"C": "${value}"}}"#;
 
-/// `heph run //app:use --json`, which must fail; its slot written.
-async fn failed(ws: &Workspace) -> JsonRun {
+/// `heph run //app:use --json`, which must not succeed; the slots written.
+async fn not_built(ws: &Workspace) -> JsonRun {
     let m = Matcher::Addr(parse_addr("//app:use").expect("addr"));
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(60),
@@ -67,6 +67,13 @@ async fn failed(ws: &Workspace) -> JsonRun {
     .expect("the run ends");
     assert!(run.res.is_err(), "//app:use must fail");
     ws.engine.failure_slots().writes_drained().await;
+    run
+}
+
+/// `heph run //app:use --json`, which must fail as `//app:use`'s own
+/// failure; its slot written.
+async fn failed(ws: &Workspace) -> JsonRun {
+    let run = not_built(ws).await;
     assert_eq!(
         run.entry("//app:use")["outcome"],
         "failed",
@@ -1056,19 +1063,50 @@ target(name = "tool", driver = "bash", entrypoint = True, credentials = ["//auth
     ws
 }
 
-/// A consumer whose credential's producer failed shows the producer's log
-/// tail in its box, scrubbed of the material the producer held, and names
-/// the producer.
+/// A credential's producer that failed shows its log tail in its box,
+/// scrubbed of the material the producer held, and the box names the
+/// credential the producer ran for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failing_producer_shows_its_log_in_the_consumers_box() -> anyhow::Result<()> {
+async fn a_failing_producer_shows_its_log_in_its_box() -> anyhow::Result<()> {
     let ws = failing_producer_workspace();
-    let run = failed(&ws).await;
+    let run = not_built(&ws).await;
     for (what, text) in [("the CI boxes", &run.boxes), ("the report", &run.report)] {
         assert!(text.contains("via target(//auth:mint)"), "{what}:\n{text}");
         assert!(text.contains(PRODUCER_SAYS), "{what}:\n{text}");
         assert!(text.contains("held [redacted]"), "{what}:\n{text}");
     }
-    assert_no_secret(&ws, &run)
+    assert_no_secret_for(&ws, &run, &["//app:use", "//auth:mint"])
+}
+
+/// A credential's producer that exits non-zero is the failure's culprit, as
+/// a failing dependency is: its box is headed by the producer and its own
+/// exit, and the consumer, which never ran, is skipped naming it. Never
+/// `✗ //app:use · exit status 1`, which says the consumer's command exited 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_producer_is_the_culprit_not_its_consumer() -> anyhow::Result<()> {
+    let ws = failing_producer_workspace();
+    let run = not_built(&ws).await;
+    for (what, text) in [("the CI boxes", &run.boxes), ("the report", &run.report)] {
+        assert!(
+            !text.contains("✗ //app:use"),
+            "{what}: the consumer never ran, so it heads no box:\n{text}"
+        );
+        assert!(
+            text.contains("✗ //auth:mint · exit status 1"),
+            "{what}: the producer heads the box with its own exit:\n{text}"
+        );
+        assert!(text.contains(PRODUCER_SAYS), "{what}:\n{text}");
+    }
+    assert_eq!(run.box_count(), 1, "{}", run.boxes);
+
+    let consumer = run.entry("//app:use");
+    assert_eq!(consumer["outcome"], "skipped", "{consumer}");
+    assert_eq!(consumer["root"], "//auth:mint", "{consumer}");
+    assert!(consumer["exit_code"].is_null(), "{consumer}");
+    let producer = run.entry("//auth:mint");
+    assert_eq!(producer["outcome"], "failed", "{producer}");
+    assert_eq!(producer["exit_code"], 1, "{producer}");
+    assert_no_secret_for(&ws, &run, &["//app:use", "//auth:mint"])
 }
 
 /// An invocation whose credential's producer failed: the error heph prints

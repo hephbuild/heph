@@ -1036,6 +1036,31 @@ impl std::fmt::Display for AcquireFailed {
 
 impl std::error::Error for AcquireFailed {}
 
+/// Context over a credential producer's own process failing: `producer`'s
+/// `execute` failed with a process that ended (it exited non-zero, was
+/// killed, timed out). Not over any other failure of its run (its own
+/// credential lapsing before its process started keeps its consumer the
+/// culprit, as the lapse diagnosis words it), nor over reading its outputs
+/// into the store afterwards, nor over anything before the run (its approval,
+/// its lock). The classifier blames the producer, as it blames a failing
+/// dependency, so the consumer that never ran is not headed by the
+/// producer's exit (`✗ //app:use · exit status 1`).
+///
+/// Says nothing (an empty frame is no row): the `AcquireFailed` frame above
+/// it already names the producer, and the run's own `run //p:t` frame under it.
+#[derive(Debug, Clone)]
+pub struct ProducerRunFailed {
+    pub producer: Addr,
+}
+
+impl std::fmt::Display for ProducerRunFailed {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for ProducerRunFailed {}
+
 /// A bounded refresh ([`WaitBound`]) left its command flight at its bound:
 /// under D33, another process held the cross-process credential lock past
 /// `W` (likely a sign-in waiting on a browser); under the cache client's
@@ -4311,9 +4336,10 @@ impl Engine {
 
         // A credential source has no live log (its output is material), and
         // is never cached, so its host paths have no entry to ride. A failed
-        // run adds no frame naming the target: the only caller's
+        // run adds no frame a renderer shows: the only caller's
         // `AcquireFailed` frame, `credential K via target(<target>)`, already
-        // does, right above it.
+        // names the target, right above it. A run whose process ended adds
+        // the silent marker that makes the target the failure's culprit.
         let crate::engine::execute::Executed {
             artifacts,
             teardown,
@@ -4321,7 +4347,15 @@ impl Engine {
             execute_guard: _execute_guard,
             credentials: held,
             ..
-        } = run?;
+        } = run.map_err(|e| {
+            if crate::engine::failure_record::process_ended(&e) {
+                e.context(ProducerRunFailed {
+                    producer: target.clone(),
+                })
+            } else {
+                e
+            }
+        })?;
 
         let material = read_producer_outputs(&artifacts, self.credential_store(), key)
             .with_context(|| format!("read credential material from {target}"));
