@@ -1275,6 +1275,44 @@ fn cdylib_plugins_lists_every_plugin_crate() {
     );
 }
 
+/// The names in `devenv.nix`'s `plugins = [ … ];` list, one quoted name per
+/// line, comment lines skipped.
+fn devenv_plugins(devenv: &str) -> Vec<&str> {
+    let (_, after) = devenv
+        .split_once("\n  plugins = [")
+        .expect("devenv.nix defines a `plugins = [ … ];` list");
+    let (list, _) = after
+        .split_once("];")
+        .expect("devenv.nix's `plugins` list is closed");
+    list.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.trim_matches('"'))
+        .collect()
+}
+
+/// `devenv.nix`'s `plugins` and heph.yml's `CDYLIB_PLUGINS` are the same list,
+/// in the same order, and the workflow value is exactly the names joined by
+/// single spaces (what its steps word-split). The two files cannot share one
+/// list, so a plugin added to only one either ships without a local install
+/// script and e2e staging, or is staged locally and never released.
+#[test]
+fn cdylib_plugins_match_devenv() {
+    let devenv = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("devenv.nix"))
+        .expect("read devenv.nix");
+    let local = devenv_plugins(&devenv);
+    let wf = parsed();
+    let released =
+        env_of(&wf, "CDYLIB_PLUGINS").expect("heph.yml sets CDYLIB_PLUGINS at the workflow level");
+    assert_eq!(
+        released,
+        local.join(" "),
+        "`CDYLIB_PLUGINS` in .github/workflows/heph.yml and `plugins` in \
+         devenv.nix list different plugins (or a different order). A new plugin \
+         goes in both, in the same order."
+    );
+}
+
 /// Every asset family the old single `Pre-release` job published still has an
 /// upload step: the CLI in both flavours, heph-bench, each plugin cdylib in
 /// `CDYLIB_PLUGINS`, their manifests and checksums, and heph-govet — which the

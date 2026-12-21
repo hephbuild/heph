@@ -179,7 +179,9 @@ let
   # staged as `heph-<p>-plugin.<ext>`. Each gets an `install-<p>-plugin` script
   # (`installPlugin` below), and `e2e` stages every one of them. The release
   # build keeps its own copy of this list (`CDYLIB_PLUGINS` in
-  # `.github/workflows/heph.yml`); a new plugin goes in both.
+  # `.github/workflows/heph.yml`); a new plugin goes in both, in the same
+  # order. `tests/root/ci_gate.rs` (`cdylib_plugins_match_devenv`) fails until
+  # the two agree.
   plugins = [
     "go"
     # The GitHub Actions reporting hook and the release-asset functions.
