@@ -1193,6 +1193,10 @@ pub mod targetdef {
         /// group expansion reads it; it never reaches a consumer, since
         /// expansion clears it on every member it places.
         ///
+        /// In-process only: it has no plugin wire field, since only the
+        /// builtin `group` driver names deps. Encoding a named input for
+        /// the seam is refused rather than dropping the name.
+        ///
         /// Hashed and serialized **only when non-empty**, so a def that
         /// names no dep hashes and serializes byte-for-byte as before the
         /// field existed.

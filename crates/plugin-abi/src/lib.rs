@@ -39,13 +39,9 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// whole output is its config). Skew either way is safe: an older cdylib
 /// sends the bare address and never trips the host's check (expansion still
 /// refuses the `|group` for it), and an older host would fail to parse a
-/// `|group` a newer cdylib sends, which is a refusal too.
-/// The same patch adds `Input.dep_name` (8): the name a transparent group
-/// gave a dep, absent when unnamed; a group's names are its inputs' distinct
-/// names. Skew either way is safe: an older cdylib
-/// sends no name, which reads as unnamed, the only meaning it had; a newer
-/// cdylib on an older host has its names dropped, so `:G|x` stages the whole
-/// group as before (over-staging, never a wrong build).
+/// `|group` a newer cdylib sends, which is a refusal too. (`Input.dep_name`,
+/// a group dep's name, deliberately has no wire field: only the in-process
+/// `group` driver names deps, and encoding a named input is refused.)
 ///
 /// 0.26.0 (a break): remote cache backends cross the seam. `PluginComponents`
 /// gains `cache_backends` (`NamedBackend`: a `StableCacheBackend` under its local
