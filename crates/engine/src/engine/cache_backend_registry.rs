@@ -12,7 +12,7 @@
 //! with the plugin absent, the URI is a plain HTTP cache.
 
 use crate::engine::remote_cache::BACKEND_OPTION_KEYS;
-use crate::engine::{RemoteCacheDef, RemoteCacheSet};
+use crate::engine::{RemoteCacheDef, RemoteCacheSet, UnsignedWriteCache};
 use anyhow::Context;
 use hplugin::cache_backend::{BackendDecl, CacheBackendFactory, https_host};
 use hplugin::credential::source::MaterialKindDecl;
@@ -443,13 +443,14 @@ impl RemoteCacheSlot {
 
     /// Build the set over the registered backends, once: concurrent calls
     /// wait for one build. A later call returns the first's set, except that
-    /// [`MissingBackend::Fail`] still refuses a cache no backend serves, even
-    /// when a lenient build (a first use) already left it out.
+    /// [`MissingBackend::Fail`] still refuses a cache no backend serves, or
+    /// one that would write unsigned ([`UnsignedWriteCache`]), even when a
+    /// lenient build (a first use) already left it out.
     pub(crate) fn finish(&self, missing: MissingBackend) -> anyhow::Result<&Arc<RemoteCacheSet>> {
         if missing == MissingBackend::Fail
-            && let Some(err) = self.first_missing()
+            && let Some(err) = self.first_refused()
         {
-            return Err(anyhow::Error::new(err).context("configure remote caches"));
+            return Err(err.context("configure remote caches"));
         }
         if let Some(set) = self.set.get() {
             return Ok(set);
@@ -474,16 +475,22 @@ impl RemoteCacheSlot {
         self.set.get().is_some()
     }
 
-    /// The first configured cache whose scheme no registered backend
-    /// serves, as the build would find it.
-    fn first_missing(&self) -> Option<MissingCacheBackend> {
+    /// The first configured cache a lenient build leaves out, as a strict
+    /// build would refuse it: its scheme served by no registered backend
+    /// ([`MissingCacheBackend`]), or a plugin cache that would write unsigned
+    /// ([`UnsignedWriteCache`]).
+    fn first_refused(&self) -> Option<anyhow::Error> {
         self.defs.iter().find_map(|def| {
-            def.plugin_scheme()
-                .filter(|s| self.cache_backends.get(s).is_none())
-                .map(|scheme| MissingCacheBackend {
+            let scheme = def.plugin_scheme()?;
+            match self.cache_backends.get(&scheme) {
+                None => Some(anyhow::Error::new(MissingCacheBackend {
                     cache: def.name.clone(),
                     scheme,
-                })
+                })),
+                Some(registered) => {
+                    UnsignedWriteCache::of(def, &registered.decl.accepts).map(anyhow::Error::new)
+                }
+            }
         })
     }
 

@@ -746,6 +746,16 @@ Two constraints the form carries:
   source is required to be `cache = False`, enforced at resolution, and it is run
   through `execute` directly with its output bytes taken into the credential store
   at `0600` — `cache_locally` is never reached and no artifact for it ever exists.
+- **Its failed process is its own failure.** A producer that exits non-zero, is
+  killed or times out is reported as a failing dependency is: its box is headed
+  `✗ //auth:_producer · exit status 1`, and each consumer, which never ran, is
+  skipped naming it (`--json` `outcome: "skipped"`, `root` the producer). Never
+  `✗ //app:use · exit status 1`, which would say the consumer's command exited.
+  The box reads as a dependency's: no `credential K via target(…)` line (its
+  `reached by:` names the credential), and `log: none kept (credential
+  material)` where a dependency's names `heph log`.
+  A producer that fails before its process ends (its own credential lapsing,
+  its approval refused) leaves its consumer the culprit.
 
 **How a target's output becomes material:** by one convention, not by
 configuration. An output group named `credential` is read as JSON and its
@@ -2166,7 +2176,25 @@ sends its requests unsigned. heph reads no ambient identity for it: no
 Application Default Credentials or metadata server, no `~/.aws` profile, web
 identity or instance role, no `az login` or managed identity, and no
 `GOOGLE_*`, `AWS_*` or `AZURE_*` variable that would sign. A public bucket
-still reads. A private one refuses the first request, and the cache is off
+still reads, so a cache that only reads (`write: false`) needs no credential.
+
+**A cloud cache that writes needs a credential.** A cache on a plugin's
+scheme with `write: true` (the default) and no `credential:` would send its
+uploads unsigned, and the store would refuse the first one. It is refused
+when the caches are built instead, before any target runs, like a cache whose
+plugin is missing (below):
+
+```
+remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig, or set `write: false` on the cache to only read from it
+```
+<!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_writing_plugin_cache_is_refused_at_startup, crates/e2e/tests/e2e/cache_backend_plugin.rs::an_unsigned_writing_cache_is_refused_before_any_target_runs -->
+
+Only a plugin backend that takes a credential is refused this way. A cache on
+core's own `https://` backend with no `credential:` may write: a self-hosted
+HTTP cache can take anonymous uploads.
+<!-- tested: crates/engine/src/engine/remote_cache.rs::what_an_unsigned_write_refusal_leaves_alone -->
+
+A private bucket refuses an unsigned cache's first read, and the cache is off
 for the rest of the run with a warning that ends:
 
 ```
@@ -2206,6 +2234,7 @@ plugins:
 caches:
   shared:
     uri: s3://bucket/prefix
+    credential: //auth:cache
 ```
 
 **Options are the plugin's.** A cache's `endpoint` and `region` keys are
@@ -2253,12 +2282,18 @@ an engine refuses to start (`heph validate` included). `heph validate --json`
 reports the refusal typed: one problem with `check` `config`, about
 `.hephconfig`, whose `add_cache_plugin` hint is the remedy (`docs/JSON_OUTPUT.md`).
 Every other command's `--json` prints nothing for it. This leniency covers a
-missing plugin only: a cache URI that does not parse, or a cloud host over
-`https://` (above), stops every one of them. The warning:
+missing plugin and a cloud cache that writes with no `credential:` (above)
+only: a cache URI that does not parse, or a cloud host over `https://`
+(above), stops every one of them. The warnings:
 
 ```
 remote cache `shared` (s3://) skipped: no configured plugin provides s3://
+remote cache `shared` skipped: it has `write: true` but no `credential:`
 ```
+
+`heph validate` refuses a cloud cache that writes with no `credential:` as
+any other strict command does: it fails, printing the refusal, and its
+`--json` carries no typed problem for it.
 
 **The plugin opens its store at the cache's first use.** Startup only maps
 each cache to its plugin. The backend reads the cache's URI, `endpoint`,
@@ -2508,8 +2543,10 @@ build, so it always reports `not_bootstrapped`.
 A `gs://`, `s3://` or Azure cache used to sign with whatever identity the
 machine had: a gcloud or `az` login, an `~/.aws` profile, the identity a CI
 login action left in the job, an instance role. It now signs only with its
-`credential:`. Without one its requests go out unsigned, and a private
-bucket turns the cache off with the `has no credential:` warning above.
+`credential:`. Without one, a cache that writes (the default) is refused when
+the command starts, and a read-only one sends its requests unsigned, which a
+private bucket answers by turning the cache off with the `has no
+credential:` warning above.
 
 The smallest change keeps that identity. Declare a credential whose one
 source asks the cloud's CLI for a token, the way the old backend asked the
@@ -2543,7 +2580,7 @@ credential reaches a key, so what the cache already holds is still a hit.
 
 | Cache | Source | Laptop sign-in | GitHub Actions | Kind |
 |---|---|---|---|---|
-| `gs://` | gcloud's login (`config-helper`) | `gcloud auth login` | `google-github-actions/auth`, then `gcloud auth login --cred-file` | `bearer` |
+| `gs://` | gcloud's login (`config-helper`) | `gcloud auth login` | `google-github-actions/auth` | `bearer` |
 | `s3://` | `aws configure export-credentials`; in CI, `heph.auth.env(fields = …)` | the profile `AWS_PROFILE` selects, `aws sso login` | `aws-actions/configure-aws-credentials` | `aws` |
 | Azure | `az account get-access-token` | `az login` | `azure/login` | `bearer` |
 
@@ -2564,9 +2601,10 @@ target(
 `gcloud` on heph's `PATH` (`//@heph/bin:gcloud`, heph's host-binary target)
 and, by default, passes it the variables that pick gcloud's configuration
 and account (`CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`,
-`CLOUDSDK_CORE_ACCOUNT`) as your shell sets them. The source reads gcloud's
-user login (`gcloud auth login`) in the configuration those variables select,
-and `heph auth login //auth:cache` runs that login. Its token's expiry comes
+`CLOUDSDK_CORE_ACCOUNT`) and its credentials file
+(`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`) as your shell sets them. The
+source reads gcloud's user login (`gcloud auth login`) in the configuration
+those variables select, and `heph auth login //auth:cache` runs that login. Its token's expiry comes
 from gcloud (`config-helper`), so heph fetches a new one before it ends.
 `present` is there because a credential must present something; the cache
 reads the material, not the presentation.
@@ -2574,9 +2612,10 @@ reads the material, not the presentation.
 On GitHub Actions, `google-github-actions/auth` writes a credentials file and
 sets `GOOGLE_APPLICATION_CREDENTIALS` and
 `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to it. The source above passes
-neither. `GOOGLE_APPLICATION_CREDENTIALS` is read by Application Default
-Credentials, not by gcloud's own login. One more step logs gcloud in with
-that file, under `HOME`, where the source's gcloud finds it:
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, so gcloud reads that file in place
+of a login, and no login step is needed. `GOOGLE_APPLICATION_CREDENTIALS` is
+not needed either: it is read by Application Default Credentials, not by
+gcloud's own login.
 
 ```yaml
 permissions:
@@ -2588,7 +2627,6 @@ steps:
     with:
       workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/ci/providers/github
       service_account: heph-cache@acme.iam.gserviceaccount.com
-  - run: gcloud auth login --cred-file="$GOOGLE_APPLICATION_CREDENTIALS"
   - run: heph run //app:build
 ```
 
@@ -2754,8 +2792,9 @@ source's own `env` (see [The security boundary](#the-security-boundary) and
 - A login or setting held in a variable is found only when `pass_env` names
   it, as the examples above name `AWS_PROFILE` and `AZURE_CONFIG_DIR`. Add
   any other your machines rely on. `heph.gcp.access_token` passes
-  `CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME` and
-  `CLOUDSDK_CORE_ACCOUNT` by default; its own `pass_env` replaces that list.
+  `CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`, `CLOUDSDK_CORE_ACCOUNT`
+  and `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` by default; its own
+  `pass_env` replaces that list.
   A variable that is unset where heph runs is not passed, and the CLI falls
   back to its default.
 - The values `pass_env` passes key the stored material: switching

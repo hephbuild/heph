@@ -109,7 +109,7 @@ mod remote_cache_latency;
 mod remote_cache_objstore;
 mod remote_cache_plugin;
 pub use hplugin::provider;
-pub use remote_cache::{CacheLatency, RemoteCacheDef, RemoteCacheSet};
+pub use remote_cache::{CacheLatency, RemoteCacheDef, RemoteCacheSet, UnsignedWriteCache};
 mod deppath;
 pub mod query;
 pub mod request_state;

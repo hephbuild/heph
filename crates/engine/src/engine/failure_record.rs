@@ -13,7 +13,7 @@
 //! Nothing here reaches a hash (I1): the record is built from the error after
 //! the run, and [`Scrub`] lives on the request, never on a def.
 
-use crate::engine::credential::{ClientUnreachable, NoApplicableSourceError};
+use crate::engine::credential::{ClientUnreachable, NoApplicableSourceError, ProducerRunFailed};
 use crate::engine::failure_slot::{FailureSlot, RunStreamed};
 use hcore::diagnostic::{FILE_CAP, HINT_CAP, Hint, HintKind, bound_text, one_line};
 use hcore::failure::{
@@ -282,7 +282,7 @@ pub(crate) fn compact_as(
     // A process that ended with no diagnostic of its driver's has its end
     // said as every renderer's header says it (`exit status 3`, `killed by
     // signal 9 (SIGKILL)`, `timed out after 1s (its timeout)`), not as the
-    // chain's `process exited with status: …`. Only the engine's words are
+    // chain's `process exited with status …`. Only the engine's words are
     // replaced: a timeout, and a local child's status. A cdylib's failure
     // message is the plugin's own text (a Go test's `--- FAIL` lines), and
     // stays.
@@ -444,6 +444,16 @@ pub(crate) fn compact_as(
         if slot.log.as_ref().is_some_and(FailureLog::memory_cut) {
             rec.diagnostic.truncated = true;
         }
+        // A material run's log never reaches the disk, so `heph log` has
+        // none to read: the record says so now, for every box that reads
+        // it. Otherwise only the target's own scope asks, and a producer
+        // its consumer reached has none, so the box printed as it failed
+        // had no `log:` row while the report's did.
+        if slot.material
+            && let Some(left) = rec.left_behind.as_mut()
+        {
+            left.log_readable = Some(false);
+        }
     }
     // What failed after the exit, typed on the chain: what a streamed run
     // tells in lines of its own (U43). Scrubbed and capped below.
@@ -561,6 +571,13 @@ fn exec_facts(e: &anyhow::Error) -> (Option<ExitData>, Option<hcore::events::Tim
     (exit, timed_out)
 }
 
+/// Whether `e` is a process that ended, by exit, signal or timeout: what
+/// [`exec_facts`] finds, and what makes a record [`FailedIn::Exec`].
+pub(crate) fn process_ended(e: &anyhow::Error) -> bool {
+    let (exit, timed_out) = exec_facts(e);
+    exit.is_some() || timed_out.is_some()
+}
+
 /// What a terminal wrapper is told of `addr`'s run the moment its process
 /// failed (D6.1c): a record holding the addr, the exit, the timeout and the
 /// diagnostic as [`compact`] will record them (it is compact's, scrubbed of
@@ -611,6 +628,11 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
 /// A frame naming what failed after the exit ([`is_after_exit_frame`]) is
 /// left out: the record carries it typed (U43). So is a not-found a
 /// [`MissingDep`] on `e` already says ([`MissingDep::says`]).
+///
+/// So is every frame above a credential producer culprit's own run
+/// ([`ProducerRunFailed`] naming `culprit`): they are the way its consumer
+/// reached it (`credential K via target(<culprit>)`), which the record's
+/// path says, as the frames above a failing dependency's run say nothing.
 fn own_message(
     e: &anyhow::Error,
     culprit: Option<&Culprit>,
@@ -618,8 +640,18 @@ fn own_message(
     more: &mut u32,
     end: Option<&str>,
 ) -> OwnMessage {
-    let frames: Vec<(String, bool)> = hcore::hmemoizer::frames(e)
+    let all = hcore::hmemoizer::frames(e);
+    let culprit_target = culprit.and_then(Culprit::target);
+    let own_run = all
+        .iter()
+        .rposition(|f| {
+            f.downcast_ref::<ProducerRunFailed>()
+                .is_some_and(|p| Some(&p.producer) == culprit_target)
+        })
+        .unwrap_or(0);
+    let frames: Vec<(String, bool)> = all
         .into_iter()
+        .skip(own_run)
         .filter(|f| {
             !hplugin::diagnostic::is_internal_frame(f)
                 && !is_after_exit_frame(f)

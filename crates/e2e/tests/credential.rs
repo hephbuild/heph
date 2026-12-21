@@ -1683,22 +1683,24 @@ async fn gh_cli_token_has_no_expiry_and_stays_off_disk() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Held by every test that sets `CLOUDSDK_CONFIG`: on threads of one
+/// Held by every test that sets a `CLOUDSDK_*` variable: on threads of one
 /// process, one test's value would be another's.
 static GCLOUD_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A fake `gcloud` at `//tools:gcloud` that answers the config helper with
-/// its own `$CLOUDSDK_CONFIG` as the access token, and a credential
-/// `//auth:t` over `heph.gcp.access_token` from it, with `extra` appended to
-/// the call. `//app:a` prints the presented token.
-fn write_gcloud_echoing_its_config(ws: &Workspace, extra: &str) {
+/// its own `$<var>` as the access token, and a credential `//auth:t` over
+/// `heph.gcp.access_token` from it, with `extra` appended to the call.
+/// `//app:a` prints the presented token.
+fn write_gcloud_echoing(ws: &Workspace, var: &str, extra: &str) {
     ws.write_file(
         "tools/gcloud.sh",
-        "#!/bin/sh\n\
-         if [ \"$*\" != 'config config-helper --format=json --min-expiry=15m' ]; then\n\
-         echo \"unexpected argv: $*\" >&2; exit 3; fi\n\
-         printf '{\"credential\":{\"access_token\":\"%s\",\
-         \"token_expiry\":\"2099-01-01T00:00:00Z\"}}' \"$CLOUDSDK_CONFIG\"\n",
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$*\" != 'config config-helper --format=json --min-expiry=15m' ]; then\n\
+             echo \"unexpected argv: $*\" >&2; exit 3; fi\n\
+             printf '{{\"credential\":{{\"access_token\":\"%s\",\
+             \"token_expiry\":\"2099-01-01T00:00:00Z\"}}}}' \"${var}\"\n"
+        ),
     );
     ws.write_build_file(
         "tools",
@@ -1730,20 +1732,47 @@ async fn gcp_access_token_passes_the_hosts_gcloud_config_by_default() -> anyhow:
     let _lock = GCLOUD_CONFIG.lock().await;
     let _guard = EnvVar::set("CLOUDSDK_CONFIG", DIR);
     let ws = Workspace::new();
-    write_gcloud_echoing_its_config(&ws, "");
+    write_gcloud_echoing(&ws, "CLOUDSDK_CONFIG", "");
     assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), DIR);
     Ok(())
 }
 
-/// `pass_env = []` opts out: the host's `CLOUDSDK_CONFIG` never reaches
-/// gcloud, so the fake echoes an empty one as the token.
+/// The default `pass_env` also hands gcloud the host's
+/// `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, the credentials file
+/// `google-github-actions/auth` writes, so CI needs no `gcloud auth login
+/// --cred-file` step before heph runs.
+#[tokio::test]
+async fn gcp_access_token_passes_the_hosts_credential_file_override_by_default()
+-> anyhow::Result<()> {
+    const FILE: &str = "/heph-e2e/gha-creds.json";
+    let _lock = GCLOUD_CONFIG.lock().await;
+    let _guard = EnvVar::set("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", FILE);
+    let ws = Workspace::new();
+    write_gcloud_echoing(&ws, "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "");
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), FILE);
+    Ok(())
+}
+
+/// `pass_env = []` opts out: neither the host's `CLOUDSDK_CONFIG` nor its
+/// `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` reaches gcloud, so the fake
+/// echoes an empty one as the token.
 #[tokio::test]
 async fn gcp_access_token_with_an_empty_pass_env_passes_nothing() -> anyhow::Result<()> {
     let _lock = GCLOUD_CONFIG.lock().await;
-    let _guard = EnvVar::set("CLOUDSDK_CONFIG", "/heph-e2e/selected-gcloud-config");
-    let ws = Workspace::new();
-    write_gcloud_echoing_its_config(&ws, ", pass_env = []");
-    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), "");
+    let _config = EnvVar::set("CLOUDSDK_CONFIG", "/heph-e2e/selected-gcloud-config");
+    let _file = EnvVar::set(
+        "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+        "/heph-e2e/gha-creds.json",
+    );
+    for var in ["CLOUDSDK_CONFIG", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"] {
+        let ws = Workspace::new();
+        write_gcloud_echoing(&ws, var, ", pass_env = []");
+        assert_eq!(
+            common::artifact_string(&*ws.run("//app:a").await?),
+            "",
+            "{var}"
+        );
+    }
     Ok(())
 }
 
@@ -7156,9 +7185,10 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
 // Backend environment namespaces (stage 5, D23)
 // ---------------------------------------------------------------------------
 
-/// An engine over `root` with one read-write cache, `uri` at `endpoint`, and
+/// An engine over `root` with one read-only cache, `uri` at `endpoint`, and
 /// the `aws` plugin's backends when `aws`. Its caches are finished, as a
-/// command does when it starts.
+/// command does when it starts. Read-only: a plugin cache that writes needs a
+/// credential, and this one names none.
 fn engine_with_cache(
     root: &std::path::Path,
     uri: String,
@@ -7170,7 +7200,7 @@ fn engine_with_cache(
             name: "shared".to_owned(),
             uri,
             read: true,
-            write: true,
+            write: false,
             concurrency: 4,
             endpoint,
             region: None,

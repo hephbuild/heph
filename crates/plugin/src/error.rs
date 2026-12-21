@@ -727,8 +727,10 @@ impl std::error::Error for FileEvalFailed {}
 /// `status` is the human text (std's `ExitStatus` display, which is not a
 /// contract and must never be parsed); `exit` is the same status as data, for
 /// a caller that reads it (an entrypoint's code or signal, which heph prints
-/// and which `--json` carries). `None` when the driver did not report one — every
-/// driver before the field existed, and a failure that is not a child's exit.
+/// and which `--json` carries), and what the message is worded from. `None`
+/// when the driver did not report one — every driver before the field
+/// existed, and a failure that is not a child's exit — and then the message
+/// says `status`.
 ///
 /// `#[non_exhaustive]`: built with [`ProcessFailed::new`] outside this crate,
 /// so a later field is not a source break.
@@ -739,9 +741,21 @@ pub struct ProcessFailed {
     pub exit: Option<Exit>,
 }
 
+/// Said from `exit`, in the words `FailureRecord::process_end` uses
+/// (`exit status 3`, `killed by signal 9 (SIGKILL)`); never `status` after a
+/// `status:` prefix, since std's text already says `exit status: 1`. Without
+/// an `exit`, `status` is the driver's own text and is said once, as it is.
 impl fmt::Display for ProcessFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "process exited with status: {}", self.status)
+        match self.exit {
+            Some(Exit::Code(code)) => write!(f, "process exited with status {code}"),
+            Some(Exit::Signal(sig)) => match hcore::failure::signal_name(sig) {
+                Some(name) => write!(f, "process was killed by signal {sig} ({name})"),
+                None => write!(f, "process was killed by signal {sig}"),
+            },
+            None if self.status.is_empty() => f.write_str("process failed"),
+            None => write!(f, "process failed: {}", self.status),
+        }
     }
 }
 
@@ -1919,7 +1933,7 @@ mod tests {
         assert_eq!(process_exit(&err), Some(Exit::Code(3)));
         assert_eq!(
             hcore::hmemoizer::chain_message(&err),
-            "go compile failed: process exited with status: exit status: 3"
+            "go compile failed: process exited with status 3"
         );
         let log = std::fs::read_to_string(&log_path).expect("read log");
         assert_eq!(log, "earlier step\non-stdout\non-stderr\n");
@@ -2083,7 +2097,7 @@ mod tests {
         )
         .context("go compile failed");
         let outer = with_failure_artifacts(inner, vec![raw("other.txt", "y")]).context("run");
-        let want = "run: go compile failed: process exited with status: exit status: 1";
+        let want = "run: go compile failed: process exited with status 1";
         assert_eq!(hcore::hmemoizer::chain_message(&outer), want);
 
         let arc = std::sync::Arc::new(outer);
@@ -2135,7 +2149,7 @@ mod tests {
         let inner = with_failure_write_back(failed, vec![raw("a.go", "inner"), raw("b.go", "b")])
             .context("go fmt failed");
         let outer = with_failure_write_back(inner, vec![raw("a.go", "outer")]).context("run");
-        let want = "run: go fmt failed: process exited with status: exit status: 1";
+        let want = "run: go fmt failed: process exited with status 1";
         assert_eq!(hcore::hmemoizer::chain_message(&outer), want);
 
         let arc = std::sync::Arc::new(outer);
@@ -2168,7 +2182,44 @@ mod tests {
         assert!(failure_write_back(&untouched).is_none());
     }
 
-    /// E5: the status is data next to an unchanged message.
+    /// The message says how the process ended once, from the typed exit, not
+    /// by prefixing std's `ExitStatus` text (which already reads `exit
+    /// status: 1`, so the old message said it twice). Worded as
+    /// `FailureRecord::process_end` words it.
+    #[test]
+    fn process_failed_says_the_status_once() {
+        for (status, exit, want) in [
+            (
+                "exit status: 1",
+                Some(Exit::Code(1)),
+                "process exited with status 1",
+            ),
+            (
+                "signal: 15",
+                Some(Exit::Signal(15)),
+                "process was killed by signal 15 (SIGTERM)",
+            ),
+            (
+                "signal: 99",
+                Some(Exit::Signal(99)),
+                "process was killed by signal 99",
+            ),
+            // No typed exit: the driver's text, said once.
+            (
+                "stopped (not terminated) by signal: 19",
+                None,
+                "process failed: stopped (not terminated) by signal: 19",
+            ),
+            ("", None, "process failed"),
+        ] {
+            let msg = ProcessFailed::new(status, exit).to_string();
+            assert_eq!(msg, want);
+            assert!(!msg.contains("exit status: exit status"), "{msg}");
+            assert!(!msg.contains("status: signal:"), "{msg}");
+        }
+    }
+
+    /// E5: the status is data next to the message.
     #[test]
     fn process_failed_exit_is_structured() {
         for (status, exit) in [
@@ -2177,11 +2228,6 @@ mod tests {
             ("exit status: 1", None),
         ] {
             let pf = ProcessFailed::new(status, exit);
-            // Byte-identical to the message before the field existed.
-            assert_eq!(
-                pf.to_string(),
-                format!("process exited with status: {status}")
-            );
             let wrapped = anyhow::Error::new(pf)
                 .context("driver run")
                 .context("execute //pkg:a");
@@ -2189,14 +2235,14 @@ mod tests {
         }
 
         let remote = anyhow::Error::new(RemoteProcessFailed::new(
-            "running //p:t: process exited with status: exit status: 3".to_string(),
+            "running //p:t: process exited with status 3".to_string(),
             Exit::Code(3),
         ))
         .context("driver run");
         assert_eq!(process_exit(&remote), Some(Exit::Code(3)));
         assert_eq!(
             format!("{:#}", remote),
-            "driver run: running //p:t: process exited with status: exit status: 3",
+            "driver run: running //p:t: process exited with status 3",
             "the remote failure renders as its message, nothing added"
         );
         assert_eq!(process_exit(&anyhow::anyhow!("boom")), None);

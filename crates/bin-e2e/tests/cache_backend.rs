@@ -104,9 +104,21 @@ impl FakeS3 {
     fn caches(&self, extra: &str) -> String {
         format!(
             "caches:\n  remote:\n    uri: s3://{BUCKET}/heph\n    endpoint: http://127.0.0.1:{}\n    \
-             region: us-east-1\n    read: true\n    write: true\n{extra}",
+             region: us-east-1\n    read: true\n{extra}",
             self.port
         )
+    }
+
+    /// A cache that reads and writes, signed with [`Shared::workspace`]'s
+    /// `//auth:cache`: a cache that writes needs a credential.
+    fn signed(&self) -> String {
+        self.caches("    write: true\n    credential: //auth:cache\n")
+    }
+
+    /// A cache that only reads, naming no credential: its requests go out
+    /// unsigned.
+    fn read_only(&self) -> String {
+        self.caches("    write: false\n")
     }
 
     fn requests(&self) -> Vec<String> {
@@ -466,13 +478,27 @@ impl Shared {
 
     /// A workspace with the `aws` plugin, `caches` and the fixture's targets:
     /// `big` (a 12 MiB output), `empty` (a 0-byte output),
-    /// and `check`, never cached, which verifies both.
+    /// and `check`, never cached, which verifies both; and `//auth:cache`, a
+    /// credential yielding a key pair whose id is [`KEY_ID`].
     fn workspace(&self, dist: &Dist, caches: &str) -> anyhow::Result<Workspace> {
         let ws = Workspace::new()?;
         ws.config(&format!(
             "{BASE_CONFIG}{}{caches}",
             dist.plugin_entry(self.path(), "aws")?
         ))?;
+        ws.write(
+            "auth/BUILD",
+            &format!(
+                r#"
+target(name = "cache", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "printf '{{\"access_key_id\":\"{KEY_ID}\",\"secret_access_key\":\"s\"}}'"],
+           fields = {{"access_key_id": "access_key_id", "secret_access_key": "secret_access_key"}},
+       )],
+       present = {{"env": {{"K": "${{access_key_id}}"}}}})
+"#
+            ),
+        )?;
         ws.write(
             "p/BUILD",
             &format!(
@@ -494,7 +520,8 @@ target(name = "check", driver = "bash", cache = False, out = [],
 }
 
 /// An ambient AWS identity in the command's environment. The plugin ignores
-/// it: a cache that names no credential sends unsigned requests, which
+/// it: a cache that names no credential sends unsigned requests, and one that
+/// names one signs with its credential alone, which
 /// `a_dlopened_backend_round_trips` checks.
 fn with_ambient_keys(mut cmd: std::process::Command) -> std::process::Command {
     cmd.env("AWS_ACCESS_KEY_ID", "AKIDAMBIENTBINE2E")
@@ -532,9 +559,9 @@ fn temps(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Populate the fake from one workspace: `check` builds `big` and `empty`,
-/// whose outputs are uploaded.
+/// whose outputs are uploaded, signed.
 fn populate(shared: &Shared, dist: &Dist, s3: &FakeS3) -> anyhow::Result<()> {
-    let ws = shared.workspace(dist, &s3.caches(""))?;
+    let ws = shared.workspace(dist, &s3.signed())?;
     let out = run(&ws, dist, &["run", "//p:check"])?;
     assert!(out.status.success(), "{}\n{}", describe(&out), s3.report());
     assert_eq!((shared.built("big"), shared.built("empty")), (1, 1));
@@ -565,17 +592,21 @@ fn a_dlopened_backend_round_trips() -> anyhow::Result<()> {
             "the big blob is not stored whole\n{}",
             s3_report(&st)
         );
-        // The cache names no credential: its requests are unsigned, though
-        // the environment carries an AWS identity.
+        // The writing cache signs with its credential, never with the AWS
+        // identity the environment carries.
         assert!(
-            st.authorizations.iter().all(String::is_empty),
-            "an uncredentialed cache signed: {:?}",
+            st.authorizations
+                .iter()
+                .all(|a| a.contains(&format!("Credential={KEY_ID}/"))),
+            "a credentialed cache signed with another key: {:?}",
             st.authorizations
         );
     }
+    let signed = s3.state().authorizations.len();
 
-    // Exists: the latency probe is a HEAD.
-    let ws = shared.workspace(&dist, &s3.caches(""))?;
+    // Exists: the latency probe is a HEAD. The reading cache names no
+    // credential (a cache that only reads needs none).
+    let ws = shared.workspace(&dist, &s3.read_only())?;
     let out = run(&ws, &dist, &["tool", "cache", "measure-latency"])?;
     assert!(out.status.success(), "{}\n{}", describe(&out), s3.report());
     assert!(
@@ -599,12 +630,22 @@ fn a_dlopened_backend_round_trips() -> anyhow::Result<()> {
         "no listing\n{}",
         s3.report()
     );
+    // The cache names no credential: its requests are unsigned, though the
+    // environment carries an AWS identity.
+    {
+        let st = s3.state();
+        let unsigned = st.authorizations.get(signed..).unwrap_or_default();
+        assert!(
+            !unsigned.is_empty() && unsigned.iter().all(String::is_empty),
+            "an uncredentialed cache signed: {unsigned:?}"
+        );
+    }
 
     // Cancel mid-transfer: the big blob's download stalls after its first
     // bytes have landed in the temp; a Ctrl-C then ends the run, and the temp
     // goes with it.
     s3.set_mode(Mode::Stall);
-    let ws = shared.workspace(&dist, &s3.caches(""))?;
+    let ws = shared.workspace(&dist, &s3.read_only())?;
     let child = with_ambient_keys(ws.cmd(&dist, &["run", "//p:check"]))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -653,7 +694,7 @@ fn inactivity_bound_survives_the_seam() -> anyhow::Result<()> {
     populate(&shared, &dist, &s3)?;
 
     s3.set_mode(Mode::Stall);
-    let ws = shared.workspace(&dist, &s3.caches(""))?;
+    let ws = shared.workspace(&dist, &s3.read_only())?;
     let started = Instant::now();
     let out = run(&ws, &dist, &["run", "//p:check"])?;
     let took = started.elapsed();
@@ -700,20 +741,7 @@ fn an_auth_failure_crosses_typed_and_disables_with_the_remedy() -> anyhow::Resul
     let s3 = FakeS3::start();
     s3.set_mode(Mode::Deny);
     let shared = Shared::new()?;
-    let ws = shared.workspace(&dist, &s3.caches("    credential: //auth:cache\n"))?;
-    ws.write(
-        "auth/BUILD",
-        &format!(
-            r#"
-target(name = "cache", driver = "auth.credential",
-       sources = [heph.auth.exec(
-           ["sh", "-c", "printf '{{\"access_key_id\":\"{KEY_ID}\",\"secret_access_key\":\"s\"}}'"],
-           fields = {{"access_key_id": "access_key_id", "secret_access_key": "secret_access_key"}},
-       )],
-       present = {{"env": {{"K": "${{access_key_id}}"}}}})
-"#
-        ),
-    )?;
+    let ws = shared.workspace(&dist, &s3.signed())?;
     let out = ws.run(&dist, &["run", "//p:empty"])?;
     assert!(out.status.success(), "{}\n{}", describe(&out), s3.report());
     assert_eq!(shared.built("empty"), 1, "{}", describe(&out));
@@ -796,7 +824,9 @@ fn a_missing_backend_plugin_does_not_block_commands_that_use_no_cache() -> anyho
 /// `plugins:` and is refused, naming the scheme, without it. It passes only if
 /// the `dlopen`ed cdylib exports its backend and the host registers the
 /// scheme it declares; opening the store waits for the first remote call, so
-/// no credential or network is needed.
+/// no credential or network is needed for a cache that only reads. The same
+/// cache writing with no `credential:` is refused, which it is only if the
+/// material kinds the backend takes crossed the seam too.
 #[test]
 fn each_cloud_plugin_serves_its_scheme_to_a_strict_command() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -806,7 +836,9 @@ fn each_cloud_plugin_serves_its_scheme_to_a_strict_command() -> anyhow::Result<(
         ("azure", "az://container/heph".to_owned()),
     ] {
         let scheme = uri.split_once("://").map_or("", |(s, _)| s);
-        let caches = format!("caches:\n  remote:\n    uri: {uri}\n    read: true\n");
+        // Read-only: a cache that writes needs a credential (below).
+        let caches =
+            format!("caches:\n  remote:\n    uri: {uri}\n    read: true\n    write: false\n");
 
         let ws = Workspace::new()?;
         ws.write(
@@ -814,14 +846,31 @@ fn each_cloud_plugin_serves_its_scheme_to_a_strict_command() -> anyhow::Result<(
             r#"target(name = "t", driver = "bash", out = "t", run = ": > $OUT")"#,
         )?;
 
-        ws.config(&format!(
-            "{BASE_CONFIG}{}{caches}",
-            dist.plugin_entry(ws.root(), plugin)?
-        ))?;
+        let entry = dist.plugin_entry(ws.root(), plugin)?;
+        ws.config(&format!("{BASE_CONFIG}{entry}{caches}"))?;
         let out = run(&ws, &dist, &["validate"])?;
         assert!(
             out.status.success(),
             "{plugin}: validate with the plugin\n{}",
+            describe(&out)
+        );
+
+        // The kinds the backend takes cross the seam: the same cache writing
+        // with no `credential:` is refused, naming them.
+        ws.config(&format!(
+            "{BASE_CONFIG}{entry}caches:\n  remote:\n    uri: {uri}\n    read: true\n"
+        ))?;
+        let out = run(&ws, &dist, &["validate"])?;
+        assert!(
+            !out.status.success(),
+            "{plugin}: an unsigned writing cache\n{}",
+            describe(&out)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("has `write: true` but no `credential:`")
+                && stderr.contains("material as `credential:`"),
+            "{plugin}: the refusal is not the unsigned write's\n{}",
             describe(&out)
         );
 

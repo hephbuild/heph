@@ -45,15 +45,21 @@ fn gcp_access_token_yields_bearer_with_the_ttl() -> anyhow::Result<()> {
             "ttl": ACCESS_TOKEN_TTL,
             "login": [["gcloud", "auth", "login"]],
             "tools": ["//tools:gcloud"],
-            "pass_env": ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_ACCOUNT"],
+            "pass_env": [
+                "CLOUDSDK_ACTIVE_CONFIG_NAME",
+                "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+                "CLOUDSDK_CONFIG",
+                "CLOUDSDK_CORE_ACCOUNT",
+            ],
         })
     );
     Ok(())
 }
 
-/// `pass_env` defaults to the variables that choose gcloud's configuration
-/// and account, so the login the shell selects is the one read (and no
-/// variable holding or naming a token). A list replaces the default rather
+/// `pass_env` defaults to the variables that choose gcloud's configuration,
+/// account and credentials file, so the login the shell selects (or the
+/// file `google-github-actions/auth` names) is the one read, and no
+/// variable holding or naming a token. A list replaces the default rather
 /// than adding to it, sorted as `heph.auth.exec` sorts it; `[]` passes none
 /// and writes nothing, so the declaration is the one before `pass_env`
 /// existed; a name that is not a variable, `PATH` or a duplicate is refused,
@@ -146,13 +152,15 @@ fn access_token_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result
 /// every existing credential's resolution key stays put. One `tools` string
 /// and a list of that one target are the same declaration. (The argv moved
 /// once, on purpose, when it gained `--min-expiry=15m`, and the declaration
-/// once more when the default `pass_env` was added.)
+/// once more when the default `pass_env` was added, and again when that
+/// default gained `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`.)
 #[test]
 fn access_token_without_login_env_is_byte_identical() -> anyhow::Result<()> {
     const PINNED: &str = concat!(
         r#"{"expires":"credential.token_expiry","fields":{"token":"credential.access_token"},"#,
         r#""kind":"exec","login":[["gcloud","auth","login"]],"#,
-        r#""pass_env":["CLOUDSDK_ACTIVE_CONFIG_NAME","CLOUDSDK_CONFIG","CLOUDSDK_CORE_ACCOUNT"],"#,
+        r#""pass_env":["CLOUDSDK_ACTIVE_CONFIG_NAME","CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE","#,
+        r#""CLOUDSDK_CONFIG","CLOUDSDK_CORE_ACCOUNT"],"#,
         r#""run":["gcloud","config","config-helper","--format=json","--min-expiry=15m"],"#,
         r#""tools":["//tools:gcloud"],"ttl":"45m","yields":"bearer"}"#,
     );
@@ -175,7 +183,8 @@ fn access_token_without_login_env_is_byte_identical() -> anyhow::Result<()> {
 fn access_token_config_helper_false_runs_print_access_token() -> anyhow::Result<()> {
     const PINNED: &str = concat!(
         r#"{"kind":"exec","login":[["gcloud","auth","login"]],"#,
-        r#""pass_env":["CLOUDSDK_ACTIVE_CONFIG_NAME","CLOUDSDK_CONFIG","CLOUDSDK_CORE_ACCOUNT"],"#,
+        r#""pass_env":["CLOUDSDK_ACTIVE_CONFIG_NAME","CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE","#,
+        r#""CLOUDSDK_CONFIG","CLOUDSDK_CORE_ACCOUNT"],"#,
         r#""run":["gcloud","auth","print-access-token"],"#,
         r#""tools":["//tools:gcloud"],"ttl":"5m","yields":"bearer"}"#,
     );

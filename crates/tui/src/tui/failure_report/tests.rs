@@ -739,10 +739,7 @@ fn none_kept_says_why_for_credential_material() {
             },
         );
         assert!(
-            b.ends_with(
-                "  log: none kept (its outputs are credential material, so no log reaches \
-                 the disk)\n"
-            ),
+            b.ends_with("  log: none kept (credential material)\n"),
             "{mode:?}: {b}"
         );
     }
@@ -1809,10 +1806,7 @@ fn line_box_rows_tail_full_log_fixes_then_log_last() {
     }
     assert_eq!(
         render_box(&tail_only, &c),
-        format!(
-            "{bare}  log: none kept (its outputs are credential material, so no log reaches \
-             the disk)\n"
-        )
+        format!("{bare}  log: none kept (credential material)\n")
     );
 }
 

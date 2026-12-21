@@ -1535,7 +1535,7 @@ mod tests {
                 "error: credentials for //tools:deploy\n\
                  ├─▶ credential //tools:clusterconf via target(//tools:_clusterconf)\n\
                  ├─▶ run //tools:_clusterconf\n\
-                 ╰─▶ process exited with status: exit status: 1\n  \
+                 ╰─▶ process exited with status 1\n  \
                  \u{20} ╭─[log · 2 lines]\n  \
                  1 │ fetching cluster config\n  \
                  2 │ error: the session expired, sign in again\n  \

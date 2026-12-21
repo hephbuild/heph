@@ -692,16 +692,21 @@ const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
     // default `pass_env` (the CLOUDSDK_* variables selecting gcloud's
     // configuration), which is part of the declaration: a4364d6e0d4a33e2,
     // 2c376af1dd5b8b60 and abeafbaf59364f76 before. Again unreleased.
-    ("gcp_token_env", "5779105594536ac9"),
-    ("gcp_token_env_adc_on", "5779105594536ac9"),
-    ("gcp_token_env_adc_by_hand", "5779105594536ac9"),
+    //
+    // All six moved once more when that default gained
+    // `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, the file
+    // `google-github-actions/auth` writes: 5779105594536ac9,
+    // f48be85c0a6c0d40 and 278bb4b79fef5dcc before. Again unreleased.
+    ("gcp_token_env", "53132269df4f7804"),
+    ("gcp_token_env_adc_on", "53132269df4f7804"),
+    ("gcp_token_env_adc_by_hand", "53132269df4f7804"),
     // Captured when `heph.gcp.token_env` was added (stage 4, U6), as its
     // default: the opt-out is byte for byte the presentation it was.
-    ("gcp_token_env_adc_off", "f48be85c0a6c0d40"),
-    ("gcp_token_env_adc_off_by_hand", "f48be85c0a6c0d40"),
+    ("gcp_token_env_adc_off", "a5be64d75de43a33"),
+    ("gcp_token_env_adc_off_by_hand", "a5be64d75de43a33"),
     // Captured when the `config_helper = False` opt-out was added, presenting
     // what was then `token_env()`'s default and is now `adc = False`.
-    ("gcp_token_env_print_access_token", "278bb4b79fef5dcc"),
+    ("gcp_token_env_print_access_token", "6c83362f4321d003"),
 ];
 
 // Captured at 432ef87b4, before the presenter seam: the vendor row of the

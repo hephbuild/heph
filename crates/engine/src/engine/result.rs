@@ -3423,7 +3423,10 @@ fn without_stops(e: anyhow::Error) -> anyhow::Error {
 ///   does not have ([`PresentDefect`](crate::engine::credential::PresentDefect))
 ///   counts as such a frame: its declaration's defect, not its consumer's;
 ///   so does the credential whose source closes a credential loop
-///   ([`CredentialLoop`](crate::engine::credential::CredentialLoop));
+///   ([`CredentialLoop`](crate::engine::credential::CredentialLoop)), and
+///   a credential's producer target whose run failed
+///   ([`ProducerRunFailed`](crate::engine::credential::ProducerRunFailed)):
+///   its exit is its own, as a failing dependency's is, never its consumer's;
 /// - else the error is `addr`'s own (or its file's, for a requested target
 ///   in a source file that did not evaluate).
 ///
@@ -3480,6 +3483,9 @@ fn chain_blame(e: &anyhow::Error) -> ChainBlame<'_> {
         }
         if let Some(l) = f.downcast_ref::<crate::engine::credential::CredentialLoop>() {
             out.frame = Some(&l.closing);
+        }
+        if let Some(p) = f.downcast_ref::<crate::engine::credential::ProducerRunFailed>() {
+            out.frame = Some(&p.producer);
         }
     }
     out
@@ -14014,7 +14020,7 @@ mod tests {
 
         let e = hplugin::error::with_failure_artifacts(
             anyhow::Error::new(hplugin::error::RemoteProcessFailed::new(
-                "image build failed: process exited with status: exit status: 1".into(),
+                "image build failed: process exited with status 1".into(),
                 hplugin::error::Exit::Code(1),
             )),
             vec![hplugin::error::log_file_artifact(&log_path).expect("utf-8 path")],

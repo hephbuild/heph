@@ -16,10 +16,12 @@ use std::sync::{Arc, Mutex};
 /// Objects by key, shared by every engine of a test: the remote.
 type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
-/// A backend kind serving `blob://` from memory, counting its opens.
+/// A backend kind serving `blob://` from memory, counting its opens, taking
+/// `accepts` from a credential.
 struct BlobFactory {
     objects: Objects,
     opened: Arc<Mutex<Vec<String>>>,
+    accepts: Vec<String>,
 }
 
 #[async_trait::async_trait]
@@ -32,6 +34,7 @@ impl CacheBackendFactory for BlobFactory {
         BackendDecl {
             schemes: vec!["blob".into()],
             kind_label: "blob".into(),
+            accepts: self.accepts.clone(),
             ..Default::default()
         }
     }
@@ -107,12 +110,17 @@ const URI: &str = "blob://bucket/heph";
 /// An engine over `root` with one read-write cache at [`URI`]. Nothing is
 /// registered yet: the cache's plugin comes after `Engine::new`.
 fn engine_with_blob_cache(root: &Path) -> Engine {
+    engine_with_blob_cache_writing(root, true)
+}
+
+/// [`engine_with_blob_cache`], its cache writing as `write` says.
+fn engine_with_blob_cache_writing(root: &Path, write: bool) -> Engine {
     let mut e = Engine::new(Config {
         remote_caches: vec![RemoteCacheDef {
             name: "shared".into(),
             uri: URI.into(),
             read: true,
-            write: true,
+            write,
             concurrency: 10,
             endpoint: None,
             region: None,
@@ -129,10 +137,21 @@ fn engine_with_blob_cache(root: &Path) -> Engine {
 }
 
 fn register_blob(e: &mut Engine, plugin: &str, objects: &Objects) -> Arc<Mutex<Vec<String>>> {
+    register_blob_accepting(e, plugin, objects, &[])
+}
+
+/// [`register_blob`], its backend taking `accepts` from a credential.
+fn register_blob_accepting(
+    e: &mut Engine,
+    plugin: &str,
+    objects: &Objects,
+    accepts: &[&str],
+) -> Arc<Mutex<Vec<String>>> {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let factory = BlobFactory {
         objects: Arc::clone(objects),
         opened: Arc::clone(&opened),
+        accepts: accepts.iter().map(|s| (*s).to_owned()).collect(),
     };
     e.register_plugin(plugin, |_| {
         Ok(PluginParts::default().with_cache_backends(vec![Arc::new(factory)]))
@@ -227,6 +246,63 @@ async fn a_scheme_without_its_plugin_names_it_and_carries_a_typed_kind() {
     let lenient = Arc::new(lenient);
     assert!(lenient.remote_caches().is_empty());
     assert!(!run_drain(&lenient, "//pkg:t").await.trim().is_empty());
+}
+
+/// A cache with `write: true` and no `credential:`, on a backend that signs
+/// with one, would send its uploads unsigned and turn itself off at the
+/// first: the strict engine refuses it before any target runs, typed, naming
+/// the cache, the kind the backend takes, and both ways out; and nothing
+/// reaches the backend. Lenient, the cache is left out and the engine runs;
+/// a strict finish after that still refuses. Read-only, the same cache is
+/// kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsigned_writing_cache_is_refused_before_any_target_runs() {
+    let root = tempfile::tempdir().expect("root");
+    write_random_target(root.path());
+    let objects = Objects::default();
+
+    let mut strict = engine_with_blob_cache(root.path());
+    let opened = register_blob_accepting(&mut strict, "blobstore", &objects, &["bearer"]);
+    let err = strict
+        .finish_remote_caches(heph::engine::MissingBackend::Fail)
+        .expect_err("an unsigned writing cache is refused");
+    let refused = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<heph::engine::UnsignedWriteCache>())
+        .expect("typed UnsignedWriteCache");
+    assert_eq!(
+        (refused.cache.as_str(), refused.accepts.as_slice()),
+        ("shared", &["bearer".to_owned()][..])
+    );
+    let msg = format!("{err:#}");
+    for part in [
+        "remote cache `shared` has `write: true` but no `credential:`",
+        "`bearer` material as `credential:`",
+        "set `write: false`",
+    ] {
+        assert!(msg.contains(part), "{part:?} missing from: {msg}");
+    }
+    assert!(opened.lock().expect("opened").is_empty());
+
+    let mut lenient = engine_with_blob_cache(root.path());
+    register_blob_accepting(&mut lenient, "blobstore", &objects, &["bearer"]);
+    lenient
+        .finish_remote_caches(heph::engine::MissingBackend::Skip)
+        .expect("left out");
+    lenient
+        .finish_remote_caches(heph::engine::MissingBackend::Fail)
+        .expect_err("still refused once a lenient build left it out");
+    let lenient = Arc::new(lenient);
+    assert!(lenient.remote_caches().is_empty());
+    assert!(!run_drain(&lenient, "//pkg:t").await.trim().is_empty());
+    assert!(objects.lock().expect("objects").is_empty());
+
+    let mut read_only = engine_with_blob_cache_writing(root.path(), false);
+    register_blob_accepting(&mut read_only, "blobstore", &objects, &["bearer"]);
+    read_only
+        .finish_remote_caches(heph::engine::MissingBackend::Fail)
+        .expect("a read-only cache needs no credential");
+    assert!(!read_only.remote_caches().is_empty());
 }
 
 /// A workspace whose `.hephconfig` names two caches: `kept`, a `file://` one
@@ -351,6 +427,7 @@ async fn a_scheme_two_plugins_provide_is_refused_naming_both() {
     let factory = BlobFactory {
         objects,
         opened: Arc::default(),
+        accepts: Vec::new(),
     };
     let err = e
         .register_plugin("second", |_| {

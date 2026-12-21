@@ -5543,7 +5543,9 @@ mod tests {
         assert_eq!(crossed_log(&err), log_path, "{err:#}");
         let msg = hcore::hmemoizer::chain_message(&err);
         assert!(
-            msg.contains("process exited with status: signal: 15") && !msg.contains(": :"),
+            msg.contains("process was killed by signal 15 (SIGTERM)")
+                && !msg.contains(": :")
+                && !msg.contains("status: signal:"),
             "{msg}"
         );
         drop(tx);

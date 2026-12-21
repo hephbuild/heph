@@ -5341,7 +5341,7 @@ nested: { a: 1, b: [x, y] }
         let back = run_failure_from_pb(via_bytes(&wire));
         assert_eq!(
             hcore::hmemoizer::chain_message(&back),
-            "process exited with status: exit status: 1"
+            "process exited with status 1"
         );
         assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(1)));
         let names = |a: &[OutputArtifact]| -> Vec<(String, String)> {
@@ -5397,7 +5397,7 @@ nested: { a: 1, b: [x, y] }
     fn only_the_exit_frame(wire: &pb::RunFailure) {
         assert_eq!(
             wire.error.frames,
-            ["process exited with status: exit status: 1"],
+            ["process exited with status 1"],
             "the facts cross typed, never as frames"
         );
         assert!(wire.error.causes.is_empty(), "{:?}", wire.error.causes);
@@ -5642,10 +5642,7 @@ nested: { a: 1, b: [x, y] }
             Some(pb::error::Typed::Diagnostic(_))
         ));
         assert_eq!(wire.error.frames, ["running fmt: in //p:t", ""]);
-        assert_eq!(
-            wire.error.causes,
-            ["process exited with status: exit status: 2"]
-        );
+        assert_eq!(wire.error.causes, ["process exited with status 2"]);
         assert_eq!(wire.failure_out_not_kept, ["pack failed"]);
         let fixes = wire.fixes_not_written.as_option().expect("field 9");
         assert_eq!(
@@ -5683,7 +5680,7 @@ nested: { a: 1, b: [x, y] }
         // The diagnostic's causes are the exit alone: no fact is a cause row.
         assert_eq!(
             hplugin::diagnostic::diagnostic_causes(&back),
-            ["process exited with status: exit status: 2"]
+            ["process exited with status 2"]
         );
         let text = format!("{back:#}");
         for fact in ["permission denied", "pack failed"] {
@@ -7611,7 +7608,7 @@ nested: { a: 1, b: [x, y] }
         assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(3)));
         assert_eq!(
             format!("{back:#}"),
-            "process exited with status: exit status: 3: outer: unknown option `dep`: io: refused",
+            "process exited with status 3: outer: unknown option `dep`: io: refused",
             "RunFailure exit"
         );
 

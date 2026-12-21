@@ -112,7 +112,8 @@ parsed, naming both.
 
 **`heph.gcp.access_token(tools, bin = "gcloud", ttl = None, login = None,
 env = None, config_helper = True, pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME",
-"CLOUDSDK_CONFIG", "CLOUDSDK_CORE_ACCOUNT"])`**: gcloud's own
+"CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "CLOUDSDK_CONFIG",
+"CLOUDSDK_CORE_ACCOUNT"])`**: gcloud's own
 login as a bearer token. It reads `gcloud config config-helper --format=json
 --min-expiry=15m` rather than `gcloud auth print-access-token`, which prints a
 cached token with no expiry. gcloud hands back a cached token, so a fixed age
@@ -140,7 +141,8 @@ heph.auth.exec(
     ttl     = "45m",
     login   = [["gcloud", "auth", "login"]],
     tools   = ["//tools:gcloud"],
-    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG",
+    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME",
+                "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "CLOUDSDK_CONFIG",
                 "CLOUDSDK_CORE_ACCOUNT"],
 )
 ```
@@ -170,7 +172,8 @@ heph.auth.exec(
     ttl   = "5m",
     login = [["gcloud", "auth", "login"]],
     tools = ["//tools:gcloud"],
-    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG",
+    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME",
+                "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "CLOUDSDK_CONFIG",
                 "CLOUDSDK_CORE_ACCOUNT"],
 )
 ```
@@ -198,18 +201,21 @@ keys, as above.
   `heph.auth.exec`'s `env` does. `${workspace}` in a value is the workspace
   root. `PATH` is refused.
 - **`pass_env`** hands host variables to the command by name, as
-  `heph.auth.exec`'s `pass_env` does. The default is the three that choose
-  which gcloud configuration and account the command reads:
+  `heph.auth.exec`'s `pass_env` does. The default is the four that choose
+  which gcloud configuration, account and credentials the command reads:
   `CLOUDSDK_CONFIG` (the configuration directory),
-  `CLOUDSDK_ACTIVE_CONFIG_NAME` (a named configuration in it) and
-  `CLOUDSDK_CORE_ACCOUNT` (one of its accounts). So the login your shell
-  selects is the one heph reads, and their values key the stored token: a
-  token fetched under one configuration is never served under another.
+  `CLOUDSDK_ACTIVE_CONFIG_NAME` (a named configuration in it),
+  `CLOUDSDK_CORE_ACCOUNT` (one of its accounts) and
+  `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` (a credentials file gcloud reads
+  in place of a login; `google-github-actions/auth` sets it). So the login
+  your shell selects is the one heph reads, and their values key the stored
+  token: a token fetched under one configuration is never served under
+  another.
   `CLOUDSDK_CORE_PROJECT` is left out (a token belongs to an account, not a
   project), and so is every variable that holds or names a token. A list
   replaces the default, and `pass_env = []` passes none. `env` wins a name
   both set.
-  <!-- tested: crates/e2e/tests/credential.rs::{gcp_access_token_passes_the_hosts_gcloud_config_by_default, gcp_access_token_with_an_empty_pass_env_passes_nothing} -->
+  <!-- tested: crates/e2e/tests/credential.rs::{gcp_access_token_passes_the_hosts_gcloud_config_by_default, gcp_access_token_passes_the_hosts_credential_file_override_by_default, gcp_access_token_with_an_empty_pass_env_passes_nothing} -->
 
 gcloud keeps its logins and its active account in its configuration
 directory. `CLOUDSDK_CONFIG` moves that directory, so a workspace can keep
@@ -738,6 +744,7 @@ The plugin serves `gs://` caches on Google Cloud Storage:
 caches:
   shared:
     uri: gs://acme-heph-cache/main     # bucket, then the prefix the cache writes under
+    credential: //auth:cache           # a cache that writes needs one (below)
 ```
 
 **No `endpoint` or `region`.** The backend takes no cache option, and refuses
@@ -767,9 +774,17 @@ environment is ignored.
 <!-- tested: crates/plugin-gcp/src/backend/tests.rs::an_uncredentialed_cache_sends_unsigned_requests_ignoring_ambient_credentials -->
 
 A cache with no `credential:` sends its requests unsigned. A public bucket
-still reads; give that cache `write: false`, since an unsigned upload is
-refused like any other request. A private bucket refuses the first lookup,
-and the cache is off for the rest of the run:
+still reads; give that cache `write: false`. One that writes (the default)
+with no `credential:` is refused when the command starts, before any target
+runs:
+
+```
+remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig, or set `write: false` on the cache to only read from it
+```
+<!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
+
+A private bucket refuses a read-only cache's first lookup, and the cache is
+off for the rest of the run:
 
 ```
 remote cache "shared": authentication failed (…); builds continue without it for the rest of this run. The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig
@@ -893,10 +908,10 @@ configuration and account `CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`
 and `CLOUDSDK_CORE_ACCOUNT` select when they are set: `access_token` passes
 them by default (its `pass_env`). Their values key the stored token, so
 switching configuration fetches a fresh one. On GitHub
-Actions, after `google-github-actions/auth`, a step runs `gcloud auth login
---cred-file="$GOOGLE_APPLICATION_CREDENTIALS"`: the source passes neither
-variable the action sets, and gcloud's own login does not read
-`GOOGLE_APPLICATION_CREDENTIALS`. A laptop
+Actions, `google-github-actions/auth` is the only step needed. It sets
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to the credentials file it writes,
+the source passes that variable by default, and gcloud reads the file in
+place of a login. A laptop
 with only an ADC login, a self-hosted runner on Google Cloud, what the
 command sees and how to read the warning when it still fails are in
 [Migrating a cloud cache from ambient credentials](../CREDENTIALS.md#migrating-a-cloud-cache-from-ambient-credentials).
@@ -1008,6 +1023,11 @@ command sees and how to read the warning when it still fails are in
   provides `gs://` to `plugins:` in `.hephconfig` … ``. Add the `plugins:`
   entry from [Setup](#setup).
   <!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
+- `` remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: … ``:
+  a cache that writes must name a credential. Give it one, as in
+  [Who signs: a credential](#who-signs-a-credential), or `write: false` to
+  only read from a public bucket.
+  <!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_writing_plugin_cache_is_refused_at_startup -->
 - `` remote cache "shared": authentication failed (…); … The cache has no `credential:`, so its requests are unsigned: … ``:
   the bucket is private and the cache names no credential, so its requests
   went out unsigned. A gcloud login, Application Default Credentials,
