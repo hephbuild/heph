@@ -38,7 +38,7 @@
 //! [`CacheArtifact`](crate::engine::local_cache::CacheArtifact) reports no file
 //! path for it and a plugin streams instead of opening the file, and it cannot
 //! be adopted into the cache by rename. A container output that is already
-//! compressed (an OCI image of gzip layers) is stored verbatim instead, which
+//! compressed (a container image of gzip layers) is stored verbatim instead, which
 //! keeps those paths for exactly the artifacts that would gain nothing.
 
 use crate::engine::local_cache::{
@@ -1051,7 +1051,7 @@ pub(crate) mod tests {
     }
 
     /// A tar file whose single member opens with `magic` and runs to `payload`
-    /// bytes — the shape of a cached OCI layer (one big blob, little framing).
+    /// bytes — the shape of a cached image layer (one big blob, little framing).
     /// Written to `dir/c.tar`. Shared with the cache-write and result tests,
     /// which need a container the scan classifies one way or the other.
     pub(crate) fn tar_of_one(

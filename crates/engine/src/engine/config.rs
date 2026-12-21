@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn resolve_overrides_present_fields() {
         let yaml: ConfigYaml = serde_yaml::from_str(
-            "homeDir: .custom\nlock:\n  backend: mem\ntelemetry:\n  enabled: false\ncaches:\n  r:\n    uri: s3://b/p\n    write: false\n",
+            "homeDir: .custom\nlock:\n  backend: mem\ntelemetry:\n  enabled: false\ncaches:\n  r:\n    uri: objstore://b/p\n    write: false\n",
         )
         .expect("parse");
         let cfg = yaml.resolve(Path::new("/repo")).expect("resolve");
@@ -512,7 +512,7 @@ mod tests {
         assert!(!cfg.telemetry_enabled);
         assert_eq!(cfg.remote_caches.len(), 1);
         let r = &cfg.remote_caches[0];
-        assert_eq!(r.uri, "s3://b/p");
+        assert_eq!(r.uri, "objstore://b/p");
         assert!(r.read);
         assert!(!r.write);
     }
@@ -522,8 +522,8 @@ mod tests {
         let yaml: ConfigYaml = serde_yaml::from_str(concat!(
             "caches:\n",
             "  r:\n",
-            "    uri: s3://b/p\n",
-            "    endpoint: https://accountid.r2.cloudflarestorage.com\n",
+            "    uri: objstore://b/p\n",
+            "    endpoint: https://accountid.store.example\n",
             "    region: auto\n",
         ))
         .expect("parse");
@@ -531,7 +531,7 @@ mod tests {
         let r = &cfg.remote_caches[0];
         assert_eq!(
             r.endpoint.as_deref(),
-            Some("https://accountid.r2.cloudflarestorage.com")
+            Some("https://accountid.store.example")
         );
         assert_eq!(r.region.as_deref(), Some("auto"));
     }

@@ -334,21 +334,21 @@ mod tests {
         let request_id = "test".to_string();
         let hashin = String::new();
 
-        let r1 = driver
+        let first = driver
             .run(
                 make_run_request(&parsed.target_def, &request_id, tmp.path(), &hashin),
                 &ctoken(),
             )
             .await
             .unwrap();
-        let r2 = driver
+        let second = driver
             .run(
                 make_run_request(&parsed.target_def, &request_id, tmp.path(), &hashin),
                 &ctoken(),
             )
             .await
             .unwrap();
-        assert_eq!(r1.artifacts[0].hashout, r2.artifacts[0].hashout);
+        assert_eq!(first.artifacts[0].hashout, second.artifacts[0].hashout);
     }
 
     /// The def hash and the artifact's hashout, as literals: both reach cache

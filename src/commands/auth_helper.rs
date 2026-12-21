@@ -28,7 +28,7 @@ use std::path::PathBuf;
 
 /// A parsed `__auth-helper` invocation.
 pub struct Invocation {
-    /// The presenter component that answers, e.g. `oci.docker`.
+    /// The presenter component that answers, e.g. `fixture.helper`.
     pub presenter: String,
     /// `--socket`: the run's helper socket.
     pub socket: Option<PathBuf>,
@@ -146,13 +146,13 @@ mod tests {
         let inv = parsed(&[
             "heph",
             "__auth-helper",
-            "aws",
+            "fixture",
             "--socket",
             "/tmp/heph-501/cred-1-0.sock",
             "--token",
             "abc",
         ]);
-        assert_eq!(inv.presenter, "aws");
+        assert_eq!(inv.presenter, "fixture");
         assert_eq!(
             inv.socket.as_deref(),
             Some(std::path::Path::new("/tmp/heph-501/cred-1-0.sock"))
@@ -175,7 +175,7 @@ mod tests {
         let inv = parsed(&[
             "heph",
             "__auth-helper",
-            "oci.docker",
+            "fixture.helper",
             "--socket",
             "/s",
             "--token",
@@ -193,7 +193,7 @@ mod tests {
         let both = parsed(&[
             "heph",
             "__auth-helper",
-            "gh.git",
+            "fixture.helper",
             "--socket",
             "/s",
             "--token",
@@ -205,15 +205,29 @@ mod tests {
         let err = answer(&both, std::io::empty()).expect_err("both refused");
         assert!(format!("{err:#}").contains("mutually exclusive"), "{err:#}");
 
-        let pin = parsed(&["heph", "__auth-helper", "gh.git", "--pin", "/p", "get"]);
+        let pin = parsed(&[
+            "heph",
+            "__auth-helper",
+            "fixture.helper",
+            "--pin",
+            "/p",
+            "get",
+        ]);
         let err = answer(&pin, std::io::empty()).expect_err("a pin refused");
         assert!(format!("{err:#}").contains("--socket"), "{err:#}");
 
-        let neither = parsed(&["heph", "__auth-helper", "gh.git", "get"]);
+        let neither = parsed(&["heph", "__auth-helper", "fixture.helper", "get"]);
         let err = answer(&neither, std::io::empty()).expect_err("neither refused");
         assert!(format!("{err:#}").contains("missing --socket"), "{err:#}");
 
-        let no_token = parsed(&["heph", "__auth-helper", "gh.git", "--socket", "/s", "get"]);
+        let no_token = parsed(&[
+            "heph",
+            "__auth-helper",
+            "fixture.helper",
+            "--socket",
+            "/s",
+            "get",
+        ]);
         let err = answer(&no_token, std::io::empty()).expect_err("no token refused");
         assert!(format!("{err:#}").contains("--token"), "{err:#}");
     }
@@ -230,7 +244,7 @@ mod tests {
             let inv = parsed(&[
                 "heph",
                 "__auth-helper",
-                "gh.git",
+                "fixture.helper",
                 "--socket",
                 &socket.to_string_lossy(),
                 "--token",
@@ -250,7 +264,7 @@ mod tests {
         let inv = parsed(&[
             "heph",
             "__auth-helper",
-            "gh.git",
+            "fixture.helper",
             "--socket",
             &dir.path().join("gone.sock").to_string_lossy(),
             "--token",

@@ -579,13 +579,13 @@ mod tests {
             (Boundary::Admit, "admitting //a:x"),
         ] {
             assert_eq!(boundary.stage(), Stage::Run, "{boundary:?}");
-            let e = with_stage(anyhow::anyhow!("credential `gh` failed"), boundary, &a);
+            let e = with_stage(anyhow::anyhow!("credential `ci` failed"), boundary, &a);
             let e = with_stage(shared(e), Boundary::Execute, &a);
             assert_eq!(
                 format!("{e:#}"),
-                format!("execute //a:x: {text}: credential `gh` failed")
+                format!("execute //a:x: {text}: credential `ci` failed")
             );
-            assert_eq!(cause_frames(&e), ["credential `gh` failed"], "{boundary:?}");
+            assert_eq!(cause_frames(&e), ["credential `ci` failed"], "{boundary:?}");
             let frame = innermost_stage_frame(&e).expect("frame");
             assert_eq!((frame.boundary, frame.stage()), (boundary, Stage::Run));
         }

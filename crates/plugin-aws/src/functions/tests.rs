@@ -431,60 +431,69 @@ fn every_function_is_documented() {
     }
 }
 
-/// Same arguments, same declaration, with the environment, `$HOME` and the
-/// cwd changed between the calls.
+/// Same arguments, same declaration, with the environment (`AWS_*`
+/// included), `$HOME` and the cwd changed between the calls.
 #[test]
 fn convenience_functions_are_pure() {
-    assert_pure_across_environments("functions::tests::convenience_functions_are_pure", || {
-        let mut out = serde_json::Map::new();
-        for (name, args) in [
-            // With `env` too: `${workspace}` stays as written, for the host
-            // to substitute at the run, not from this process's environment.
-            (
-                "sso_profile",
-                vec![
-                    ("profile", s("main")),
-                    (
-                        "tools",
-                        Value::List(vec![s("//tools:aws"), s("//tools:sso_setup")]),
-                    ),
-                    ("login", Value::List(vec![s("sso-setup"), s("main")])),
-                    (
-                        "env",
-                        Value::Map(HashMap::from([(
-                            "AWS_CONFIG_FILE".to_string(),
-                            s("${workspace}/tools/aws/config"),
-                        )])),
-                    ),
-                ],
-            ),
-            (
-                "ecr_login",
-                vec![
-                    ("tools", s("//tools:aws")),
-                    (
-                        "registry",
-                        s("111111111111.dkr.ecr.eu-west-1.amazonaws.com"),
-                    ),
-                ],
-            ),
-            ("process", vec![("profile", s("ecr"))]),
-            ("sso_account", sso_account_args(&[])),
-            (
-                "web_identity",
-                vec![("role", s("arn:aws:iam::123:role/deployer"))],
-            ),
-        ] {
-            let v = expand(name, &args).unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            out.insert(name.to_string(), v);
-        }
-        let mut every: Vec<String> = functions("aws").into_iter().map(|d| d.name).collect();
-        every.sort();
-        let mut rendered: Vec<String> = out.keys().cloned().collect();
-        rendered.sort();
-        assert_eq!(rendered, every, "every function is rendered");
-        serde_json::Value::Object(out)
-    });
+    const BAIT: &[(&str, &str)] = &[
+        ("AWS_PROFILE", "heph-purity"),
+        ("AWS_REGION", "heph-purity-1"),
+        ("AWS_CONFIG_FILE", "/nonexistent/heph-purity-aws"),
+    ];
+    assert_pure_across_environments(
+        "functions::tests::convenience_functions_are_pure",
+        BAIT,
+        || {
+            let mut out = serde_json::Map::new();
+            for (name, args) in [
+                // With `env` too: `${workspace}` stays as written, for the host
+                // to substitute at the run, not from this process's environment.
+                (
+                    "sso_profile",
+                    vec![
+                        ("profile", s("main")),
+                        (
+                            "tools",
+                            Value::List(vec![s("//tools:aws"), s("//tools:sso_setup")]),
+                        ),
+                        ("login", Value::List(vec![s("sso-setup"), s("main")])),
+                        (
+                            "env",
+                            Value::Map(HashMap::from([(
+                                "AWS_CONFIG_FILE".to_string(),
+                                s("${workspace}/tools/aws/config"),
+                            )])),
+                        ),
+                    ],
+                ),
+                (
+                    "ecr_login",
+                    vec![
+                        ("tools", s("//tools:aws")),
+                        (
+                            "registry",
+                            s("111111111111.dkr.ecr.eu-west-1.amazonaws.com"),
+                        ),
+                    ],
+                ),
+                ("process", vec![("profile", s("ecr"))]),
+                ("sso_account", sso_account_args(&[])),
+                (
+                    "web_identity",
+                    vec![("role", s("arn:aws:iam::123:role/deployer"))],
+                ),
+            ] {
+                let v = expand(name, &args).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                out.insert(name.to_string(), v);
+            }
+            let mut every: Vec<String> = functions("aws").into_iter().map(|d| d.name).collect();
+            every.sort();
+            let mut rendered: Vec<String> = out.keys().cloned().collect();
+            rendered.sort();
+            assert_eq!(rendered, every, "every function is rendered");
+            serde_json::Value::Object(out)
+        },
+    );
 }
 
 /// A function, its arguments, and the dict it must return.

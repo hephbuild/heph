@@ -220,7 +220,7 @@ pub(crate) fn add_pass_env(
 /// display set (the `XDG_*` homes defaulted to the real `HOME`'s), the
 /// tools' `transitive` env (the kept sandbox's, as acquire's `layer_env`
 /// sets it), the declaration's `pass_env`, then the command's own `env`
-/// over all of it. Nothing else of the host's: an ambient `AWS_PROFILE`
+/// over all of it. Nothing else of the host's: an ambient `TOOL_PROFILE`
 /// never reaches it.
 pub(crate) fn login_env(
     base: Vec<(OsString, OsString)>,
@@ -613,7 +613,8 @@ impl Engine {
             ));
         };
 
-        // D-S3: no "signed in meanwhile" shortcut; this source itself is
+        // The sign-in spec's third decision: no "signed in meanwhile"
+        // shortcut; this source itself is
         // checked again, with a fresh generation read. The re-check runs this
         // source's flight, so it runs with the lock *not* held: the lock only
         // waits out a sign-in in progress and reads the generation it left,

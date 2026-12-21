@@ -43,7 +43,7 @@ const CACHE_ENV_PREFIX: &str = "HEPH_CACHE_";
 /// unreachable for it.
 ///
 /// This is what lets two caches of the same kind hold different credentials:
-/// `caches: { r2: …, corp: … }` reads `HEPH_CACHE_R2_ACCESS_KEY_ID` and
+/// `caches: { edge: …, corp: … }` reads `HEPH_CACHE_EDGE_ACCESS_KEY_ID` and
 /// `HEPH_CACHE_CORP_ACCESS_KEY_ID`. No config field selects it — the name in
 /// `caches:` already identifies the cache, and a second place to write it down
 /// is a second place for it to be wrong. A plugin backend gets it in its
@@ -364,10 +364,10 @@ mod tests {
         assert!(format!("{err:#}").contains("`plugins:`"), "{err:#}");
     }
 
-    /// GCS's own host is not one object_store recognizes behind `https://`,
-    /// and it was a plain HTTP cache in N-1 too: still served, not refused.
+    /// A cloud store's own host that object_store does not recognize behind
+    /// `https://` was a plain HTTP cache in N-1 too: still served, not refused.
     #[test]
-    fn the_gcs_host_behind_https_stays_an_http_cache() {
+    fn an_unrecognized_cloud_store_host_behind_https_stays_an_http_cache() {
         from_uri(
             "https://storage.googleapis.com/bucket/repo",
             10,
@@ -438,7 +438,7 @@ mod tests {
     /// `build-cache` would have a namespace nobody can set.
     #[test]
     fn cache_env_prefix_flattens_a_name_to_something_a_shell_can_spell() {
-        assert_eq!(cache_env_prefix("r2"), "HEPH_CACHE_R2_");
+        assert_eq!(cache_env_prefix("eu2"), "HEPH_CACHE_EU2_");
         assert_eq!(cache_env_prefix("build-cache"), "HEPH_CACHE_BUILD_CACHE_");
         assert_eq!(cache_env_prefix("eu.west"), "HEPH_CACHE_EU_WEST_");
         assert_eq!(cache_env_prefix("Café"), "HEPH_CACHE_CAF__");

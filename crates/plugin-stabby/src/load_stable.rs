@@ -622,7 +622,7 @@ enum Chunk {
 /// The chunks go out on a channel rather than being written here: the caller
 /// owns the target's stdio sinks, which are async and borrowed from the run
 /// request. Forwarding them as they arrive rather than at the end is the whole
-/// point — a `docker buildx build` or a `go build` should print while it runs,
+/// point — an image build or a `go build` should print while it runs,
 /// not in one burst after it finishes.
 ///
 /// The channel is bounded ([`RELAY_QUEUE`]): a full queue blocks this thread,

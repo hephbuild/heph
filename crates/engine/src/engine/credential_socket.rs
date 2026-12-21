@@ -1,8 +1,8 @@
 //! The credential helper's host socket (D6, D26).
 //!
-//! A tool that takes a credential *helper* (AWS `credential_process`, Docker
-//! `credHelpers`, git `credential.helper`, a kubeconfig `exec`, a GCP
-//! executable-sourced account) runs `heph __auth-helper` inside the target's
+//! A tool that takes a credential *helper* (a cloud CLI's credential process,
+//! a registry client's credential helpers, git `credential.helper`, a cluster
+//! config's `exec`, an executable-sourced service account) runs `heph __auth-helper` inside the target's
 //! sandbox every time it wants a credential. That helper holds no material and
 //! loads no engine or plugin: it forwards the calling tool's request here, to
 //! a Unix socket the run's engine frame opens for its consumer, and passes the

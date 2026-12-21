@@ -232,7 +232,7 @@ impl SpecSource {
 }
 
 /// The name of a resource pool a target reserves from (`cpu`, `memory`, or a
-/// custom pool such as `docker`): `[a-z][a-z0-9_]{0,63}`.
+/// custom pool such as `gpu`):`[a-z][a-z0-9_]{0,63}`.
 ///
 /// The one check of that syntax, shared by the BUILD-file parser
 /// ([`Resources::from_config`](crate::driver::Resources::from_config)), the

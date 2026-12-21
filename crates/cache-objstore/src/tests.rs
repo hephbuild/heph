@@ -207,7 +207,7 @@ fn auth_failure_is_recognized_through_wrappers() {
     ));
     // Behind a store error, as `AuthClassifying` reports a credential.
     let tagged = object_store::Error::Generic {
-        store: "GCS",
+        store: "STORE",
         source: Box::new(AuthError::new("invalid_rapt".into())),
     };
     let tagged = anyhow::Error::new(tagged);
@@ -217,7 +217,7 @@ fn auth_failure_is_recognized_through_wrappers() {
     // Not auth: a generic store error, a missing object, a bare io error
     // whose kind merely reads like one.
     let generic = object_store::Error::Generic {
-        store: "GCS",
+        store: "STORE",
         source: "503 Service Unavailable".into(),
     };
     let generic = anyhow::Error::new(generic);
@@ -242,7 +242,7 @@ fn a_host_skip_stays_a_skip_through_the_classifiers() {
     // The SDK's shape: the marker under a link of its own, so it survives
     // the backend boxing the error for its store.
     let from_ctx = || object_store::Error::Generic {
-        store: "S3",
+        store: "STORE",
         source: BackendFailure::skip(anyhow::anyhow!("credential lapsed"))
             .context("the host's answer to material")
             .into(),
@@ -259,7 +259,7 @@ fn a_host_skip_stays_a_skip_through_the_classifiers() {
 
     // Even a chain some store marked as a refusal stays the host's skip.
     let both = object_store::Error::Generic {
-        store: "S3",
+        store: "STORE",
         source: Box::new(AuthError::new(
             BackendFailure::skip(anyhow::anyhow!("lapsed"))
                 .context("the host's answer to material")
@@ -288,7 +288,7 @@ fn a_blob_temp_buffer_is_sized_to_the_blob_within_bounds() {
 fn stream_read_err_names_object_path_and_keeps_cause() {
     let path = ObjPath::from("repo-a/cas/deadbeef");
     let e = object_store::Error::Generic {
-        store: "S3",
+        store: "STORE",
         source: "connection reset".into(),
     };
     let msg = stream_read_err(&path, e).to_string();
@@ -300,9 +300,10 @@ fn stream_read_err_names_object_path_and_keeps_cause() {
 
 #[test]
 fn transfer_opts_sets_finite_timeout_on_networked_schemes_only() {
-    // s3/azure/http lift the total timeout above object_store's 30s default
-    // while keeping it finite. GCS uses the connector, not this path.
-    for scheme in ["s3", "az", "http", "https"] {
+    // A networked scheme (a cloud store's, http) lifts the total timeout
+    // above object_store's 30s default while keeping it finite. A store
+    // built over the connector does not take this path.
+    for scheme in ["objstore", "blob", "http", "https"] {
         let opts = transfer_opts(scheme);
         assert_eq!(
             opts.iter()
@@ -383,7 +384,7 @@ fn retry_config_widens_budget_within_token_lifetime() {
     // reset deep into a long transfer...
     assert!(r.max_retries > 10);
     assert!(r.retry_timeout > Duration::from_secs(180));
-    // ...but under the ~1h GCS bearer lifetime.
+    // ...but under the ~1h lifetime of a cloud bearer token.
     assert!(r.retry_timeout < Duration::from_secs(60 * 60));
 }
 

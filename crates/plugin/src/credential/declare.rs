@@ -2,8 +2,8 @@
 //! presentation declarations, as the plain dicts the `auth` plugin parses (D3).
 //!
 //! A first-party vendor plugin ships presenters and pure functions, and no
-//! source of its own. A function such as `heph.aws.sso_profile` or
-//! `heph.gcp.access_token` expands to an `exec` source over a tool the user
+//! source of its own. A function such as `heph.<vendor>.profile` or
+//! `heph.<vendor>.access_token` expands to an `exec` source over a tool the user
 //! declares, holding the vendor's conventions: the argv, the field map, a
 //! literal username, a ttl under the token's life. The expansion is the dict
 //! `heph.auth.exec(...)` returns for the same arguments, so it parses, keys and
@@ -478,10 +478,19 @@ pub mod testing {
     /// libtest path), is run again in a child process with a cleared and
     /// rewritten environment and another cwd, and both renders must match.
     ///
+    /// The child's environment holds `HOME`, `PATH` and `USER` pointing
+    /// nowhere, plus `bait`: the variables the plugin's own tools read (its
+    /// profile, region or config file), set to values a render would show if
+    /// a function read them. The plugin names them; this crate knows no tool.
+    ///
     /// A re-executed process rather than `set_var`: libtest runs a binary's
     /// tests as threads of one process.
     #[expect(clippy::panic, reason = "test fixture")]
-    pub fn assert_pure_across_environments(test: &str, render: impl Fn() -> serde_json::Value) {
+    pub fn assert_pure_across_environments(
+        test: &str,
+        bait: &[(&str, &str)],
+        render: impl Fn() -> serde_json::Value,
+    ) {
         let here = render().to_string();
         if std::env::var_os(CHILD).is_some() {
             println!("{LINE}{here}");
@@ -497,12 +506,7 @@ pub mod testing {
             .env("HOME", "/nonexistent/heph-purity-home")
             .env("PATH", "/nonexistent/heph-purity-path")
             .env("USER", "heph-purity")
-            .env("AWS_PROFILE", "heph-purity")
-            .env("AWS_REGION", "heph-purity-1")
-            .env("AWS_CONFIG_FILE", "/nonexistent/heph-purity-aws")
-            .env("CLOUDSDK_CORE_PROJECT", "heph-purity")
-            .env("CLOUDSDK_CONFIG", "/nonexistent/heph-purity-gcloud")
-            .env("KUBECONFIG", "/nonexistent/heph-purity-kubeconfig")
+            .envs(bait.iter().copied())
             .current_dir("/")
             .output()
             .expect("re-run the test");

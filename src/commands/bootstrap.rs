@@ -186,8 +186,8 @@ fn coreutils_shims(home_dir: &std::path::Path) -> pluginexec::CoreutilsShims {
 /// workspace-level policy reaches `Config`.
 /// The always-on builtins the binary adds beside the engine's own (`fs`,
 /// `group`, `scratch`, `auth`, `query`): each one plugin, named after itself.
-/// None takes options. The `go`, `oci`, `devenv` and `gh` plugins are not
-/// compiled in: they ship as cdylibs loaded from a `path:`/`url:` manifest
+/// None takes options. The `go` and `devenv` plugins, and every vendor's, are
+/// not compiled in: they ship as cdylibs loaded from a `path:`/`url:` manifest
 /// entry, named by that manifest.
 pub fn register_builtin_plugins(
     e: &mut engine::Engine,
@@ -884,7 +884,7 @@ fn spawn_shutdown_handler(engine: Weak<engine::Engine>, mut rx: mpsc::UnboundedR
 /// heph is forwarded, as is and unfiltered, into the receiver
 /// [`signal_relay`] returns, which `Engine::invoke` hands to the driver that
 /// spawns an entrypoint. The driver decides what the terminal already
-/// delivered (R2) — only it knows the tool's pid.
+/// delivered — only it knows the tool's pid.
 ///
 /// Two halves with two lifetimes. The channel exists from the start of the
 /// invocation, so the request can carry its receiver; the listeners are

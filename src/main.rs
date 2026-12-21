@@ -86,8 +86,8 @@ fn main() -> ExitCode {
     }
 
     // The credential helper, dispatched here for the same reason as the runner
-    // subcommands: its argv and its stdin belong to the *calling tool* — Docker
-    // appends `get`, git appends `get`/`store`/`erase`, and both write a request
+    // subcommands: its argv and its stdin belong to the *calling tool* — a container
+    // tool appends `get`, git appends `get`/`store`/`erase`, and both write a request
     // on stdin — so parsing it as flags would misread somebody else's protocol.
     // It also must not pull in logging or the TUI: it is a callback running
     // inside another tool, and anything it writes to stdout is that tool's

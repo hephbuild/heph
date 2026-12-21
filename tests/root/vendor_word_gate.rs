@@ -10,9 +10,9 @@
 //! credential test runs with the vendor plugins registered, so the coupling
 //! always holds there.
 //!
-//! What it scans: the non-test code of [`GENERIC`], with the lexer
-//! `plugin_agnostic_gate` uses (comments may use a vendor as an example; test
-//! code may name one as a fixture), except the builtin auth plugin. Six
+//! What it scans: every line of [`GENERIC`], comments, doc comments, test
+//! code and snapshots included, and its non-test code once more with the
+//! lexer `plugin_agnostic_gate` uses, to pin each allowed mention. Six
 //! checks:
 //!
 //!   - no identifier segment (`MaterialKind::Aws`, `own_netrc`, `AmazonS3`)
@@ -25,10 +25,13 @@
 //!   - no function, parameter, presenter or source the auth plugin registers
 //!     names a vendor ([`auth_surface_names_no_vendor`]), however the name is
 //!     spelled in the source;
-//!   - no line of the auth plugin's sources ([`AUTH_PLUGIN`]), its comments
-//!     and test code included, names a vendor
-//!     ([`auth_plugin_names_no_vendor_anywhere`]): it is where a vendor's
-//!     source would land first, so it does not even keep one as an example;
+//!   - no line of a [`GENERIC`] crate (`.rs` and `.snap` files; the root
+//!     package's `src/` only), its comments, test names, fixtures and
+//!     snapshots included, names a vendor
+//!     ([`generic_crates_name_no_vendor_anywhere`]): not even as an example,
+//!     since an example is where a vendor's knowledge starts to leak back in.
+//!     Only [`STANDARDS`] pass anywhere, and a word [`ALLOWED`] lets a file's
+//!     code name passes in that file's comments too;
 //!   - no dependency table or `[features]` of a [`GENERIC`] crate's
 //!     `Cargo.toml` names a vendor crate or feature
 //!     ([`generic_crates_depend_on_no_vendor`]);
@@ -197,6 +200,35 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "oidc",
         18,
         OIDC,
+    ),
+];
+
+const CLASSIFIES_NO_HOST: &str = "a cloud store's real host as the input: the test proves core \
+     classifies no host, which means something only for a host object_store's URL parser \
+     recognizes";
+
+/// Test fixtures that keep a vendor's word, for the every-line check only:
+/// `(file, word, mentions, reason)`, pinned like [`ALLOWED`] but counted over
+/// the whole file. [`ALLOWED`]'s pins count code alone, where these words
+/// do not appear, so they cannot live there.
+const ALLOWED_FIXTURES: &[(&str, &str, usize, &str)] = &[
+    (
+        "crates/engine/src/engine/remote_cache_objstore.rs",
+        "s3",
+        1,
+        CLASSIFIES_NO_HOST,
+    ),
+    (
+        "crates/engine/src/engine/remote_cache_objstore.rs",
+        "amazonaws",
+        1,
+        CLASSIFIES_NO_HOST,
+    ),
+    (
+        "crates/engine/src/engine/remote_cache_objstore.rs",
+        "googleapis",
+        1,
+        CLASSIFIES_NO_HOST,
     ),
 ];
 
@@ -465,7 +497,7 @@ fn generic_crates_name_no_vendor() {
         "the generic crates must name no vendor (docs/CREDENTIALS.md). These \
          do:\n  {}\n\nA kind, a presenter and a source are registered \
          components: ask the registry, and let wording that needs a vendor's \
-         vocabulary come from its plugin. A comment may use one as an example.",
+         vocabulary come from its plugin.",
         offenders.join("\n  ")
     );
     // The allowlists must not rot into lists of things that merely used to
@@ -614,49 +646,127 @@ fn auth_surface_names_no_vendor() {
     }
 }
 
-/// The builtin auth plugin's sources, held to "no vendor" in comments and
-/// test code too.
-const AUTH_PLUGIN: &str = "crates/builtins/src/plugincredential";
+/// The words any line of a [`GENERIC`] crate may name, comments and tests
+/// included: the standards the auth plugin implements and version control.
+/// Its code and literals are still pinned by [`ALLOWED`].
+const STANDARDS: &[&str] = &["oidc", "netrc", "git"];
 
-/// The words a line of [`AUTH_PLUGIN`] may name anywhere: the standards it
-/// implements and version control. Its code and literals are still pinned
-/// by [`ALLOWED`].
-const AUTH_STANDARDS: &[&str] = &["oidc", "netrc", "git"];
-
-/// The auth plugin is generic: a vendor is a plugin that registers a source
-/// or a presenter with it. Its comments and tests say "a CI provider" or
-/// "a plugin's source" rather than name one, so nothing there reads as a
-/// vendor it knows.
-#[test]
-fn auth_plugin_names_no_vendor_anywhere() {
-    let root = super::execrunner_gate::repo_root();
+/// Every file of [`GENERIC`] whose every line is read: a crate's `.rs`
+/// sources wherever they are (`src/`, `tests/`, `benches/`, `build.rs`) and
+/// its `.snap` snapshots; for the root package, its `src/` alone.
+fn generic_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs" || e == "snap") {
+                out.push(path);
+            }
+        }
+    }
     let mut files = Vec::new();
-    super::execrunner_gate::rust_files(&root.join(AUTH_PLUGIN), &mut files);
+    for krate in GENERIC {
+        let dir = if krate.is_empty() {
+            root.join("src")
+        } else {
+            root.join(krate)
+        };
+        walk(&dir, &mut files);
+    }
     files.sort();
+    files
+}
+
+/// Every line of `text` that names a word outside [`STANDARDS`] and the
+/// words [`ALLOWED`] and [`ALLOWED_FIXTURES`] list for `rel`, as
+/// `rel:line: names `word`: line`.
+fn lines_naming_a_vendor(rel: &str, text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        for w in named_words(line) {
+            let allowed = STANDARDS.contains(&w)
+                || ALLOWED
+                    .iter()
+                    .chain(ALLOWED_FIXTURES)
+                    .any(|(f, a, ..)| *f == rel && *a == w);
+            if !allowed {
+                out.push(format!("{rel}:{}: names `{w}`: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    out
+}
+
+/// The generic crates are generic all the way down: a vendor is a plugin
+/// that registers a source, a presenter or a backend with them. Their
+/// comments, doc comments, tests and snapshots say "a CI provider", "a cloud
+/// CLI" or `fixture.registry` rather than name one, so nothing there reads
+/// as a vendor they know. A word [`ALLOWED`] lets a file's code name, its
+/// comments may name too; a fixture [`ALLOWED_FIXTURES`] pins stays.
+#[test]
+fn generic_crates_name_no_vendor_anywhere() {
+    let root = super::execrunner_gate::repo_root();
+    let files = generic_files(&root);
     assert!(
-        files.len() > 5,
-        "found only {} files under {AUTH_PLUGIN} — the plugin moved and this \
-         check no longer covers it",
+        files.len() > 300,
+        "found only {} files in the generic crates — the layout changed and \
+         this check no longer covers them",
         files.len()
     );
     let mut offenders = Vec::new();
+    let mut fixture_words = std::collections::BTreeMap::new();
     for path in &files {
-        let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let text = std::fs::read_to_string(path).expect("read source");
-        for (i, line) in text.lines().enumerate() {
-            for w in named_words(line) {
-                if !AUTH_STANDARDS.contains(&w) {
-                    offenders.push(format!("{rel}:{}: names `{w}`: {}", i + 1, line.trim()));
-                }
-            }
+        offenders.extend(lines_naming_a_vendor(&rel, &text));
+        for (_, w, ..) in ALLOWED_FIXTURES.iter().filter(|(f, ..)| *f == rel) {
+            fixture_words.insert((rel.clone(), *w), mentions(&text, w));
         }
     }
     assert!(
         offenders.is_empty(),
-        "the auth plugin names no vendor, not even in a comment or a test \
-         fixture: a vendor is a plugin that registers with it. These do:\n  {}",
+        "the generic crates name no vendor, not even in a comment or a test \
+         fixture: a vendor is a plugin that registers with them. These do:\n  {}",
         offenders.join("\n  ")
     );
+    let pins = pin_mismatches(ALLOWED_FIXTURES, &fixture_words);
+    assert!(
+        pins.is_empty(),
+        "ALLOWED_FIXTURES pins each allowed word's mentions per file:\n  {}",
+        pins.join("\n  ")
+    );
+}
+
+/// The every-line reader: a comment, a test and a literal all count; the
+/// standards pass anywhere; an [`ALLOWED`] word passes in its own file only.
+#[test]
+fn every_line_check_reads_comments_and_honours_allowances() {
+    let text = "// an aws example\nfn t() { let netrc = \"oidc git\"; }\n\
+                #[test] fn gcp_fixture() {}\n// oci_client=error\n";
+    let got = lines_naming_a_vendor("crates/x/src/lib.rs", text);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(
+        got[0].starts_with("crates/x/src/lib.rs:1: names `aws`"),
+        "{got:?}"
+    );
+    assert!(
+        got[1].starts_with("crates/x/src/lib.rs:3: names `gcp`"),
+        "{got:?}"
+    );
+    assert!(
+        got[2].starts_with("crates/x/src/lib.rs:4: names `oci`"),
+        "{got:?}"
+    );
+    // `src/log.rs` may name `oci` in its code, so in its comments too.
+    assert!(lines_naming_a_vendor("src/log.rs", "// oci_client=error\n").is_empty());
 }
 
 /// Whether a `Cargo.toml` table header (without its brackets) is one of the

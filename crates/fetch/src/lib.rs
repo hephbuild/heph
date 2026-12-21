@@ -193,8 +193,8 @@ pub fn check_header(name: &str, value: &str) -> anyhow::Result<String> {
 /// `url` as a message may quote it: scheme, host, port and path, without the
 /// userinfo, the query or the fragment.
 ///
-/// The userinfo is credential material, and a presigned URL (S3's
-/// `X-Amz-Signature`, a CDN token, the URL a release asset redirects to)
+/// The userinfo is credential material, and a presigned URL (an object
+/// store's signature, a CDN token, the URL a release asset redirects to)
 /// carries its credential in the query, so no error or log quotes a URL any
 /// other way (I7). Text that does not parse as a
 /// URL with a host (`u:p@h/x` parses as scheme `u`) is cut at its first `?` or
@@ -562,7 +562,7 @@ mod tests {
             ("not a url?sig=s3cr3t", "not a url"),
             ("u:s3cr3t@h.example/a", "h.example/a"),
             ("//u:s3cr3t@h.example/a?q=1", "h.example/a"),
-            ("${read://gh:tool_url}", "${read://gh:tool_url}"),
+            ("${read://tools:tool_url}", "${read://tools:tool_url}"),
             ("", ""),
         ] {
             assert_eq!(redact_url(url), want, "{url}");

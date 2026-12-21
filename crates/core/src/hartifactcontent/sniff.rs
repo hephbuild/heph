@@ -2,7 +2,7 @@
 //!
 //! Every cache artifact is a tar, so the artifact blob's own first bytes are
 //! always a tar header — sniffing them answers "it's a tar" and nothing else.
-//! The signal lives one level in, in the tar's *members*: an OCI image layer, a
+//! The signal lives one level in, in the tar's *members*: a container image layer, a
 //! `.tar.gz`, a jar, a PNG. Compressing those a second time is not a wash, it is
 //! a loss — it burns CPU on the upload and again on every download, and a
 //! deflate pass over incompressible input reliably makes it slightly larger.
@@ -12,7 +12,7 @@
 //! past its data, so a 500 MB image tar with a handful of members costs a few
 //! seeks and well under a kilobyte read — no trial compression, no decode.
 //! Weighing members by size is also what makes it robust to layout: a
-//! `docker save` tar that opens with `manifest.json` and a config blob before
+//! container image export tar that opens with `manifest.json` and a config blob before
 //! the layers is still judged on where its bytes actually are.
 //!
 //! This is a *hint about the bytes*, consulted by transports that compress. It
@@ -50,7 +50,7 @@ const fn sig(offset: usize, magic: &'static [u8], label: &'static str) -> Signat
 /// Not listed, on purpose: ELF/Mach-O binaries, wasm, and PDF — all of which
 /// compress perfectly well despite often being called "binary".
 const SIGNATURES: &[Signature] = &[
-    // Stream codecs. Any `.tar.gz`/`.tgz` member and every OCI layer blob.
+    // Stream codecs. Any `.tar.gz`/`.tgz` member and every container image layer blob.
     sig(0, b"\x1f\x8b", "gzip"),
     sig(0, b"\x28\xb5\x2f\xfd", "zstd"),
     sig(0, b"\xfd7zXZ\x00", "xz"),
@@ -289,7 +289,7 @@ mod tests {
         assert!(v.precompressed);
     }
 
-    /// The `docker save` layout: small JSON first, layer blobs after. A scan
+    /// A container image export's layout: small JSON first, layer blobs after. A scan
     /// that only looked at the head of the blob would call this compressible.
     #[test]
     fn json_before_the_layers_does_not_fool_the_scan() {

@@ -1115,7 +1115,7 @@ mod tests {
     /// product-vision 3).
     #[test]
     fn undeclared_arg_hint_names_the_required_params() {
-        let m = meta(&[("count", Some("1")), ("r1", None), ("r2", None)]);
+        let m = meta(&[("count", Some("1")), ("req1", None), ("req2", None)]);
         let hint = |addr: &str, form| {
             let err = apply(spec(addr, &[]), Some(&m), schema).err().expect(addr);
             err.hints(form)
@@ -1127,7 +1127,7 @@ mod tests {
         assert!(
             hints
                 .iter()
-                .any(|h| h.ends_with(": heph run --param r1=<value> --param r2=<value> //p:t")),
+                .any(|h| h.ends_with(": heph run --param req1=<value> --param req2=<value> //p:t")),
             "{hints:?}"
         );
         assert!(!hints.iter().any(|h| h.contains("count")), "{hints:?}");
@@ -1135,22 +1135,24 @@ mod tests {
         assert!(
             hints
                 .iter()
-                .any(|h| h.ends_with(": //p:t@r1=<value>,r2=<value>")),
+                .any(|h| h.ends_with(": //p:t@req1=<value>,req2=<value>")),
             "{hints:?}"
         );
         assert!(!hints.iter().any(|h| h.contains("count")), "{hints:?}");
 
         // A required param the address binds is not asked for again.
-        let hints = hint("//p:t@nosuch=1,r2=b", BindForm::RunParam);
+        let hints = hint("//p:t@nosuch=1,req2=b", BindForm::RunParam);
         assert!(
             hints
                 .iter()
-                .any(|h| h.ends_with(": heph run --param r1=<value> //p:t@r2=b")),
+                .any(|h| h.ends_with(": heph run --param req1=<value> //p:t@req2=b")),
             "{hints:?}"
         );
-        let hints = hint("//p:t@nosuch=1,r2=b", BindForm::Address);
+        let hints = hint("//p:t@nosuch=1,req2=b", BindForm::Address);
         assert!(
-            hints.iter().any(|h| h.ends_with(": //p:t@r2=b,r1=<value>")),
+            hints
+                .iter()
+                .any(|h| h.ends_with(": //p:t@req2=b,req1=<value>")),
             "{hints:?}"
         );
 
@@ -1159,7 +1161,7 @@ mod tests {
             .expect("undeclared");
         assert!(
             matches!(&err, ParamError::UndeclaredArg { required, .. }
-                if required.iter().map(ParamName::as_str).eq(["r1", "r2"])),
+                if required.iter().map(ParamName::as_str).eq(["req1", "req2"])),
             "{err:?}"
         );
     }

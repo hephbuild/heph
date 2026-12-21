@@ -866,7 +866,7 @@ mod tests {
                 return Ok(Yield::Fields(kind.fields.iter().cloned().collect()));
             }
             match config["files"].as_bool() {
-                Some(true) => Ok(Yield::Files(BTreeSet::from(["kubeconfig".to_owned()]))),
+                Some(true) => Ok(Yield::Files(BTreeSet::from(["toolconfig".to_owned()]))),
                 Some(false) => Ok(Yield::Fields(BTreeSet::from(["token".to_owned()]))),
                 None => anyhow::bail!("`files` is required"),
             }

@@ -33,14 +33,14 @@ use tokio_util::io::StreamReader;
 pub type ReadCounter = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// Rewrites a store error before it is reported, so a backend can mark as an
-/// [`AuthError`](crate::AuthError) a refusal its store reports untyped (S3
-/// answers an expired session token with a 400).
+/// [`AuthError`](crate::AuthError) a refusal its store reports untyped (a
+/// store that answers an expired session token with a 400).
 pub type StoreErrorClassifier = fn(object_store::Error) -> object_store::Error;
 
 /// One remote object store plus the path prefix carved out of its URI. Object
 /// keys handed to [`CacheBackend`] are joined under `prefix`, so two
-/// repos can share a bucket by pointing at distinct prefixes (`s3://b/repo-a`,
-/// `s3://b/repo-b`).
+/// repos can share a bucket by pointing at distinct prefixes
+/// (`objstore://b/repo-a`, `objstore://b/repo-b`).
 pub struct ObjStoreBackend {
     store: Arc<dyn ObjectStore>,
     prefix: ObjPath,
@@ -112,7 +112,7 @@ impl ObjStoreBackend {
 const BYTES_FLUSH: u64 = 1 << 20;
 
 /// `AsyncRead` adapter that fails a transfer stalled for `timeout` — no bytes
-/// delivered within the window. The object_store GCS client is HTTP/1.1 with no
+/// delivered within the window. An object_store client on HTTP/1.1 has no
 /// keep-alive ping, so without this a dead-but-not-closed connection would hang
 /// until the (generous) per-request timeout; this bounds a stall tightly. The
 /// deadline is extended on every read that yields bytes.

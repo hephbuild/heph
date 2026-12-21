@@ -71,7 +71,7 @@ fn cdylib_runtime() -> &'static tokio::runtime::Runtime {
 
 /// Worker threads of the [`backend_runtime`]. A backend's work is network IO
 /// on object_store/reqwest, which a worker per core (the [`cdylib_runtime`]
-/// sizing) only padded with idle threads. Measured on an s3 remote hit of
+/// sizing) only padded with idle threads. Measured on an object-store remote hit of
 /// 400 blobs (darwin/arm64, interleaved): 4 workers keep the wall time of
 /// the per-core runtime and save ~2.5% CPU; 2 workers save ~4% CPU but add
 /// ~1.3% wall.
@@ -90,7 +90,7 @@ static BACKEND_RUNTIMES_BUILT: AtomicU64 = AtomicU64::new(0);
 
 /// The runtime every cache backend this cdylib opens runs on, built at the
 /// first `open` and shared by every instance after it. Separate from
-/// [`cdylib_runtime`] so a backend-only plugin (aws, gcp, azure) never pays
+/// [`cdylib_runtime`] so a backend-only plugin (a cloud object store) never pays
 /// for that one's per-core workers and wide blocking pool, and a plugin with
 /// both keeps its drivers' sizing. Each cdylib links its own tokio, so the
 /// three backend plugins cannot share one runtime between them.
@@ -1497,7 +1497,7 @@ impl StableMeta for StableManagedDriverImpl {
 // whose tokio thread-locals belong to the host's tokio, not this cdylib's, so a
 // timer or a `proc_exec` spawn there would panic — an abort across the seam. A
 // driver that probes its toolchain to build the cache key shells out from
-// `parse` (`docker_build` asks buildx for its default platform).
+// `parse` (an image build asks its builder for its default platform).
 impl StableManagedDriver for StableManagedDriverImpl {
     extern "C" fn invoke<'a>(&'a self, method: u32, req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
         let driver = Arc::clone(&self.driver);
@@ -1857,7 +1857,7 @@ fn run_out_failure(e: &anyhow::Error) -> pb::RunOutFrame {
 /// cdylib. In-process, a driver writes straight to the sinks the engine handed
 /// it; across the ABI seam there is nothing to hand it, so the bytes have to
 /// travel as stream frames and be re-attached to the target's stdio on the host
-/// side. Without it a `docker buildx build` prints its whole progress log into a
+/// side. Without it an image build prints its whole progress log into a
 /// channel nobody reads, and the user watches an idle spinner for minutes.
 struct FrameSink {
     tx: tokio_util::sync::PollSender<SVec<u8>>,
@@ -2706,7 +2706,7 @@ mod tests {
     // A managed input's content is readable from the files the host materialized
     // under unpack_root, scoped to this input's files via the list file.
     /// A guest driver reads the hashout the host sent, not an empty string:
-    /// `oci_push`'s `${image_hashout}` runs on the far side of this seam.
+    /// an image push's `${image_hashout}` runs on the far side of this seam.
     #[test]
     fn a_run_input_carries_the_hosts_hashout() {
         let wire = |hashout: Option<&str>| pb::ManagedRunInput {

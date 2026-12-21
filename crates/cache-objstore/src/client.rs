@@ -6,7 +6,7 @@ use std::time::Duration;
 
 // Liveness for a cache transfer.
 //
-// object_store's GCS/S3 client is HTTP/1.1 (its `ClientOptions` default is
+// object_store's cloud store clients are HTTP/1.1 (its `ClientOptions` default is
 // `http1_only`), so there is no HTTP/2 keep-alive ping to detect a dead or
 // trickling peer — the only liveness knob that actually applies is the
 // per-request timeout. A *disabled* timeout (a previous attempt at supporting
@@ -80,8 +80,8 @@ impl HttpConnector for NegotiatingConnector {
 /// large/slow blob exhausts the retry clock at the same moment it hits the
 /// per-request timeout, leaving zero budget for the resume retries
 /// `max_retries` promises. Keep this several multiples of `REQUEST_TIMEOUT`
-/// (a guard test enforces the margin) — still comfortably under GCS's ~1h
-/// token lifetime.
+/// (a guard test enforces the margin) — still comfortably under the ~1h
+/// lifetime of a cloud bearer token.
 pub fn retry_config() -> RetryConfig {
     RetryConfig {
         max_retries: 20,
@@ -94,8 +94,8 @@ pub fn retry_config() -> RetryConfig {
 /// `object_store::parse_url_opts`'s internal `builder_opts!` macro does: each
 /// `(key, value)` that parses as the builder's own `ConfigKey` is applied via
 /// `with_config`, everything else (most of the process environment) is
-/// silently skipped. A macro rather than a generic fn because
-/// `AmazonS3Builder`/`MicrosoftAzureBuilder`/`HttpBuilder` share no common
+/// silently skipped. A macro rather than a generic fn because object_store's
+/// builders (`HttpBuilder` and each cloud store's) share no common
 /// trait for `with_config`/`ConfigKey` — `parse_url_opts` hits the same wall
 /// and works around it the same way.
 #[macro_export]
@@ -111,9 +111,9 @@ macro_rules! build_with_opts {
     };
 }
 
-/// Extra options fed to [`parse_url_opts`] for networked schemes (s3/azure/http):
-/// a finite request timeout above object_store's 30s default. GCS does not use
-/// this path — it goes through [`NegotiatingConnector`]. Local schemes (`file`,
+/// Extra options fed to [`parse_url_opts`] for networked schemes (`http` and
+/// the cloud stores'): a finite request timeout above object_store's 30s
+/// default. A store built over [`NegotiatingConnector`] does not use this path. Local schemes (`file`,
 /// `memory`) have no HTTP client and reject client config keys, so they get
 /// nothing.
 pub fn transfer_opts(scheme: &str) -> Vec<(String, String)> {
@@ -127,7 +127,7 @@ pub fn transfer_opts(scheme: &str) -> Vec<(String, String)> {
 }
 
 /// Install the ring rustls crypto provider as the process-wide default, once.
-/// A reqwest built with `rustls-no-provider` (`google-cloud-auth`'s is) panics
+/// A reqwest built with `rustls-no-provider` (a cloud auth library's may be) panics
 /// on its first TLS handshake unless a default provider is installed. "Process"
 /// is a binary's own statics: a cache backend cdylib installs its own.
 /// Idempotent: `install_default` errors if one is already set, which we ignore.

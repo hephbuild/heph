@@ -360,7 +360,7 @@ pub struct NestedSourceChanged {
 #[error("credential {credential} source {label} did not finish within {after:?}")]
 pub struct SourceTimedOut {
     pub credential: hmodel::htaddr::Addr,
-    /// The source's label, e.g. `exec(aws)`.
+    /// The source's label, e.g. `exec(cloud)`.
     pub label: String,
     pub after: std::time::Duration,
 }

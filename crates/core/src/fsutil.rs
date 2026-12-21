@@ -9,7 +9,7 @@ use std::path::Path;
 /// guarantees no writable descriptor for the file survives anywhere, then
 /// return. Call this on any file that is about to be `exec`'d.
 ///
-/// Works around <https://github.com/rust-lang/rust/issues/114554>. `File` sets
+/// Works around rust-lang/rust#114554. `File` sets
 /// `O_CLOEXEC`, but that only closes the descriptor at `execve` — so if another
 /// thread `fork`s between our `File::create` and a later `exec` of this file,
 /// the child holds an inherited writable fd for the whole `fork`→`execve`
@@ -167,8 +167,8 @@ pub fn lock_file_exclusive(path: &Path) -> anyhow::Result<FileLock> {
 /// recursively `chmod 0777` every directory under `dir` and retry the removal
 /// once.
 ///
-/// Borrowed from the Go toolchain's `modfetch.MakeDirsReadWrite`:
-/// https://github.com/golang/go/blob/3c72dd513c30df60c0624360e98a77c4ae7ca7c8/src/cmd/go/internal/modfetch/fetch.go
+/// Borrowed from the Go toolchain's `modfetch.MakeDirsReadWrite`
+/// (`src/cmd/go/internal/modfetch/fetch.go` at golang/go@3c72dd513c30).
 pub fn remove_dir_all(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {

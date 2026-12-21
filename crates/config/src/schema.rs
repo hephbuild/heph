@@ -652,11 +652,11 @@ mod tests {
         "memCache: ~\n",
         "cache:\n  spillThresholdBytes: 104857600\n",
         "cache: {}\n",
-        "caches:\n  remote:\n    uri: s3://my-bucket/heph\n    read: true\n    write: false\n\
+        "caches:\n  remote:\n    uri: objstore://my-bucket/heph\n    read: true\n    write: false\n\
          \x20 local:\n    uri: file:///tmp/heph-cache\n",
-        "caches:\n  c:\n    uri: s3://b/p\n    concurrency: 32\n",
-        "caches:\n  remote:\n    uri: s3://my-bucket/heph\n    \
-         endpoint: https://accountid.r2.cloudflarestorage.com\n    region: auto\n",
+        "caches:\n  c:\n    uri: objstore://b/p\n    concurrency: 32\n",
+        "caches:\n  remote:\n    uri: objstore://my-bucket/heph\n    \
+         endpoint: https://accountid.store.example\n    region: auto\n",
         // Profile patches: one field of an entry, the rest inherited.
         "caches: {main: {read: false}}\n",
         "caches:\n  remote:\n    write: false\n",
@@ -689,7 +689,7 @@ mod tests {
         "resources: {memory: 4096}\n",
         "resources: {cpu: 50%, memory: 75%, sandbox: \"10%\"}\n",
         "resources: {cpu: 150%}\n",
-        "resources: {gpu: 0, docker: 2, slots: 0.5, vram: 24G}\n",
+        "resources: {gpu: 0, fpga: 2, slots: 0.5, vram: 24G}\n",
         "resources: {gpu: {unit: count, value: 2}}\n",
         "resources: {vram: {unit: bytes, value: 24G}}\n",
         "resources: {slots: {unit: cpu, value: 0.5}}\n",
@@ -701,7 +701,7 @@ mod tests {
         "resources: {gpu: {unit: ~, value: ~}}\n",
         "resources: {sandbox: 0}\n",
         "resources: {sandbox: {value: 0}}\n",
-        "resources:\n  cpu: 8\n  memory: 24G\n  docker: 2\n  slots: {unit: cpu, value: 2}\n",
+        "resources:\n  cpu: 8\n  memory: 24G\n  fpga: 2\n  slots: {unit: cpu, value: 2}\n",
         "resources:\n  cpu: 4\n  slots: 0.5\n",
         "telemetry: ~\ncache: {spillThresholdBytes: ~}\n",
         // A key with nothing after it but comments: serde_yaml reads the empty

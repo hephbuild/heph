@@ -8152,7 +8152,7 @@ impl Engine {
                         Ok(spec) => spec,
                         Err(e) => {
                             // Boxed, as in `input_def`: an edge's future holds
-                            // a pointer for this failure-only path (FQ r2 N-1).
+                            // a pointer for this failure-only path (FQ round 2 N-1).
                             return Err(Box::pin(rs.missing_dep_or(
                                 e,
                                 dep,
@@ -14014,7 +14014,7 @@ mod tests {
 
         let e = hplugin::error::with_failure_artifacts(
             anyhow::Error::new(hplugin::error::RemoteProcessFailed::new(
-                "docker buildx build failed: process exited with status: exit status: 1".into(),
+                "image build failed: process exited with status: exit status: 1".into(),
                 hplugin::error::Exit::Code(1),
             )),
             vec![hplugin::error::log_file_artifact(&log_path).expect("utf-8 path")],
@@ -14651,13 +14651,13 @@ mod tests {
             }))
         };
         let (t1, t2) = (spawn_group("a"), spawn_group("b"));
-        let (r1, r2) = tokio::time::timeout(Duration::from_secs(30), async {
+        let (a, b) = tokio::time::timeout(Duration::from_secs(30), async {
             (t1.await.expect("join a"), t2.await.expect("join b"))
         })
         .await
         .expect("the two variants must not deadlock");
-        r1.expect("group a resolves (rebuilt)");
-        r2.expect("group b resolves (rebuilt)");
+        a.expect("group a resolves (rebuilt)");
+        b.expect("group b resolves (rebuilt)");
         drop(rs);
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
@@ -16584,11 +16584,11 @@ mod tests {
         .await
         .expect("resolves must not self-deadlock on the per-addr result lock");
 
-        let r1 = j1.expect("All variant resolves");
-        let r2 = j2.expect("Exact[main] variant resolves");
-        assert_eq!(r1.artifacts.len(), 1, "All must surface the 'main' output");
+        let all = j1.expect("All variant resolves");
+        let exact = j2.expect("Exact[main] variant resolves");
+        assert_eq!(all.artifacts.len(), 1, "All must surface the 'main' output");
         assert_eq!(
-            r2.artifacts.len(),
+            exact.artifacts.len(),
             1,
             "Exact[main] must surface the 'main' output"
         );
@@ -16609,7 +16609,7 @@ mod tests {
         let exec_count = SArc::new(AtomicUsize::new(0));
         let (engine, _dir, addr) = blocking_engine(SArc::clone(&exec_count)).expect("engine");
 
-        let r1 = engine
+        let first = engine
             .clone()
             .result_addr(
                 engine.new_state(),
@@ -16619,7 +16619,7 @@ mod tests {
             )
             .await
             .expect("first request resolves");
-        let r2 = engine
+        let second = engine
             .clone()
             .result_addr(
                 engine.new_state(),
@@ -16630,8 +16630,8 @@ mod tests {
             .await
             .expect("second request resolves");
 
-        assert_eq!(r1.artifacts.len(), 1);
-        assert_eq!(r2.artifacts.len(), 1);
+        assert_eq!(first.artifacts.len(), 1);
+        assert_eq!(second.artifacts.len(), 1);
         assert_eq!(
             exec_count.load(Ordering::SeqCst),
             1,
@@ -16650,7 +16650,7 @@ mod tests {
         let (engine, _dir, addr) =
             blocking_engine_outputs(SArc::clone(&exec_count), vec![]).expect("engine");
 
-        let r1 = engine
+        let first = engine
             .clone()
             .result_addr(
                 engine.new_state(),
@@ -16660,7 +16660,7 @@ mod tests {
             )
             .await
             .expect("first run resolves");
-        let r2 = engine
+        let second = engine
             .clone()
             .result_addr(
                 engine.new_state(),
@@ -16671,8 +16671,8 @@ mod tests {
             .await
             .expect("second run resolves");
 
-        assert!(r1.artifacts.is_empty(), "target declares no outputs");
-        assert!(r2.artifacts.is_empty(), "target declares no outputs");
+        assert!(first.artifacts.is_empty(), "target declares no outputs");
+        assert!(second.artifacts.is_empty(), "target declares no outputs");
         assert_eq!(
             exec_count.load(Ordering::SeqCst),
             1,

@@ -1181,8 +1181,8 @@ struct Queue {
     /// The held 1-cpu grants, with the index of their shape.
     running: VecDeque<(usize, Reservation)>,
     halves: Vec<Reservation>,
-    /// The holder of the one `docker` slot and the head, which waits for it.
-    /// Nothing behind the head takes `docker`, so every grant leaves it room
+    /// The holder of the one `gpu` slot and the head, which waits for it.
+    /// Nothing behind the head takes `gpu`, so every grant leaves it room
     /// and it is never protected: the head stays the head.
     blocked: Option<(Reservation, Acquire)>,
 }
@@ -1192,7 +1192,7 @@ impl Queue {
     /// Without `blocked_head` the head is the oldest of those waiters.
     fn build(shapes: &[Demand], narrow: usize, blocked_head: bool) -> Self {
         let pool = ResourcePool::new(
-            [("cpu", 8 * CPU), ("docker", 1), ("memory", ROOMY)]
+            [("cpu", 8 * CPU), ("gpu", 1), ("memory", ROOMY)]
                 .map(|(pool, cap)| (name(pool), Limit::Bounded(cap))),
         );
         let now = |d: &Demand| {
@@ -1207,8 +1207,8 @@ impl Queue {
             .map(|i| (i % narrow, now(&shapes[i % narrow])))
             .collect();
         let halves = vec![now(&half), now(&half)];
-        let docker = demand(&[("cpu", 0), ("docker", 1)]);
-        let holder = blocked_head.then(|| now(&docker));
+        let gpu = demand(&[("cpu", 0), ("gpu", 1)]);
+        let holder = blocked_head.then(|| now(&gpu));
         let mut q = Self {
             shapes: shapes.to_vec(),
             half,
@@ -1219,7 +1219,7 @@ impl Queue {
             pool,
         };
         if let Some(holder) = holder {
-            let mut head = q.pool.acquire(&docker).unwrap();
+            let mut head = q.pool.acquire(&gpu).unwrap();
             assert!((&mut head).now_or_never().is_none(), "the head must wait");
             q.blocked = Some((holder, head));
         }

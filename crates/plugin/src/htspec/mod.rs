@@ -767,7 +767,7 @@ mod tests {
         assert_eq!(M::spec_param_type(), ParamType::map(ParamType::String));
     }
 
-    /// A keyed list map (`oci.image`'s `layers_by_platform`): each value takes
+    /// A keyed list map (an image's `layers_by_platform`): each value takes
     /// a string or a list, and the type, the LSP and the errors all say so;
     /// the map itself has no shorthand, since a missing key is a missing
     /// platform, not a default one.

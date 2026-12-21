@@ -360,7 +360,8 @@ pub fn path_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// `store` and `erase` are the write half of the Docker and git protocols.
+/// `store` and `erase` are the write half of the credential-helper protocols
+/// (git's among them).
 /// heph's credential store is not a place a tool may write to — the material
 /// comes from a declared chain, and accepting a write would let a tool
 /// silently substitute an identity — so they succeed and do nothing, which is

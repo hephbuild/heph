@@ -1131,8 +1131,8 @@ async fn a_stop_during_the_walk_is_not_a_skip_to_the_next_source() {
         "nothing published"
     );
 
-    let r2 = engine.new_state();
-    let got = tokio::time::timeout(NO_WAIT, engine.acquire_declared(&r2, &addr, &def, &chain))
+    let next = engine.new_state();
+    let got = tokio::time::timeout(NO_WAIT, engine.acquire_declared(&next, &addr, &def, &chain))
         .await
         .expect("the second fetch ends")
         .expect("the second fetch gets material");
@@ -1365,7 +1365,7 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
     assert_eq!(h.runs(), 2, "the refresh's own failure was remembered");
 }
 
-/// T33, D-W14 (cq r2 I-W6 a): C's command asks its helper to refresh N while
+/// T33, D-W14 (cq round 2, I-W6 a): C's command asks its helper to refresh N while
 /// another holder has N's credential lock, so the helper answers busy at `W`
 /// and the command exits 1. C's refresh-started flight ends
 /// `NestedNotMaterial { N, Busy }`, and nothing is remembered: once the lock
@@ -2595,7 +2595,7 @@ async fn a_hold_under_another_key_refreshes_its_own_resolution() {
     );
 }
 
-/// Board r5 code-quality r2: a refresher with no kept resolution (material
+/// Board r5 code-quality, round 2: a refresher with no kept resolution (material
 /// built outside a fetch) is shared by no holder. A hold that has one
 /// replaces it and refreshes through its own, rather than failing
 /// `NotHeld` through a refresher that has nothing to re-run.

@@ -5764,7 +5764,7 @@ nested: { a: 1, b: [x, y] }
     #[test]
     fn target_def_resources_round_trip() {
         let mut td = full_target_def();
-        for (pool, n) in [("cpu", "2.5"), ("memory", "4G"), ("docker", "1")] {
+        for (pool, n) in [("cpu", "2.5"), ("memory", "4G"), ("gpu", "1")] {
             td.resources
                 .insert(
                     hplugin::provider::PoolName::try_from(pool).unwrap(),

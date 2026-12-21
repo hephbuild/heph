@@ -11,7 +11,7 @@ use crate::tui::session::SessionSlot;
 // fuser is chatty at info!/warn! during mount lifecycle. Cap it at
 // error! by default so genuine failures surface but lifecycle noise
 // is silenced. object_store emits an info! ("fetching token from
-// metadata server") on every GCS token fetch — cap it at warn! so the
+// metadata server") on every cloud token fetch — cap it at warn! so the
 // noise is silenced but real credential failures surface. oci_client's
 // warn!s all report a registry quirk it has already worked around (no
 // manifest `Location` header, chunked push falling back to monolithic),

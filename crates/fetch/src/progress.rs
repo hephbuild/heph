@@ -382,8 +382,8 @@ mod tests {
     fn parallel_downloads_sum_their_bytes_and_count_the_rest() {
         let live = [
             snap("plugin go", MIB, 8 * MIB),
-            snap("plugin oci", 2 * MIB, 8 * MIB),
-            snap("plugin gh", 0, 0),
+            snap("plugin registry", 2 * MIB, 8 * MIB),
+            snap("plugin ci", 0, 0),
         ];
         // One length is unknown, so no total: a partial one would read as all.
         assert_eq!(
@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn a_pending_retry_is_on_the_line() {
-        let mut retry = snap("plugin oci", 0, 0);
+        let mut retry = snap("plugin registry", 0, 0);
         retry.note = Some("HTTP 503, retrying in 2s".to_owned());
         assert_eq!(
             status_line("⠹", &[snap("plugin go", 0, 0), retry]),

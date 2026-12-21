@@ -500,7 +500,7 @@ fn elapsed_ms() -> u64 {
 ///
 /// The full cause chain is logged separately at debug. A refusal's reason is
 /// the response body the server sent — a token endpoint's multi-line JSON, an
-/// S3 or Azure XML document — which otherwise dominates the warning; when the
+/// object store's XML error document — which otherwise dominates the warning; when the
 /// warning shows less than the whole chain it says how to see the rest.
 ///
 /// The [`BackendFailure`] marker that typed the failure is left out of the
@@ -638,10 +638,10 @@ pub(crate) fn one_line(text: &str) -> (String, bool) {
 /// tail of the innermost link (object_store reports a refused request as
 /// `…400 Bad Request: <body>`), in the shapes the supported stores answer with:
 ///
-/// - an OAuth 2.0 token endpoint (Google, Entra ID; RFC 6749 §5.2):
+/// - an OAuth 2.0 token endpoint (RFC 6749 §5.2):
 ///   `{"error": "invalid_grant", "error_description": "…"}`;
-/// - a Google API: `{"error": {"code": 403, "message": "…"}}`;
-/// - S3 and Azure Blob: `<Error><Code>…</Code><Message>…</Message></Error>`.
+/// - a JSON API error envelope: `{"error": {"code": 403, "message": "…"}}`;
+/// - an XML error document: `<Error><Code>…</Code><Message>…</Message></Error>`.
 ///
 /// `None` for anything else, and the caller falls back to the cause chain.
 fn refusal_reason(e: &anyhow::Error) -> Option<String> {
@@ -744,7 +744,7 @@ struct CacheHealth {
 struct ConfiguredCache {
     def: RemoteCacheDef,
     backend: Arc<dyn CacheBackend>,
-    /// The command that renews the backend's credential (`az login`), shown
+    /// The command that renews the backend's credential (`cloud login`), shown
     /// when it is refused. Only for a credential with a known way to renew it
     /// — a CLI login — and `None` otherwise: a remedy that is a guess sends the
     /// user the wrong way. Shared with a plugin backend, which learns it when
@@ -2297,7 +2297,7 @@ fn config_hash(defs: &[RemoteCacheDef]) -> String {
 }
 
 /// Longest a readable key segment may be before it is truncated and hashed.
-/// Object stores cap the whole key (GCS at 1024 bytes), and a segment past this
+/// Object stores cap the whole key (some at 1024 bytes), and a segment past this
 /// has stopped being readable anyway.
 const KEY_SEGMENT_MAX: usize = 96;
 
@@ -3138,10 +3138,10 @@ mod tests {
     /// service keeps the read position it earned against the old one.
     #[test]
     fn config_hash_covers_endpoint_and_region() {
-        let base = vec![def("x", "s3://bucket/p", true, true)];
+        let base = vec![def("x", "objstore://bucket/p", true, true)];
 
         let mut with_endpoint = base.clone();
-        with_endpoint[0].endpoint = Some("https://accountid.r2.cloudflarestorage.com".to_string());
+        with_endpoint[0].endpoint = Some("https://accountid.store.example".to_string());
         assert_ne!(
             config_hash(&base),
             config_hash(&with_endpoint),
@@ -3170,7 +3170,7 @@ mod tests {
     /// rather than being appended unmeasured to an order that predates it.
     #[test]
     fn config_hash_covers_credential() {
-        let base = vec![def("x", "s3://bucket/p", true, true)];
+        let base = vec![def("x", "objstore://bucket/p", true, true)];
         let unchanged = config_hash(&base);
 
         let mut with_cred = base.clone();
@@ -3194,8 +3194,8 @@ mod tests {
     fn backend_kind_maps_scheme() {
         let k = |uri: &str| def("c", uri, true, true).backend_kind();
         // A plugin's scheme is not core's: its label is the declaration's.
-        assert_eq!(k("s3://bucket/p"), "other");
-        assert_eq!(k("gs://bucket/p"), "other");
+        assert_eq!(k("objstore://bucket/p"), "other");
+        assert_eq!(k("blob://bucket/p"), "other");
         assert_eq!(k("https://example.com/cache"), "http");
         assert_eq!(k("HTTP://example.com/cache"), "http");
         assert_eq!(k("file:///tmp/c"), "file");
@@ -3629,7 +3629,7 @@ mod tests {
         let ok = |innermost: &str, want: &str| {
             assert_eq!(reason(innermost).as_deref(), Some(want), "{innermost:?}");
         };
-        // OAuth 2.0 token endpoints: Google, Entra ID. Pretty-printed bodies
+        // OAuth 2.0 token endpoints. Pretty-printed bodies
         // collapse to one line.
         ok(
             "400 Bad Request: {\n  \"error\": \"invalid_grant\",\n  \
@@ -3646,13 +3646,13 @@ mod tests {
              Invalid client secret.\\r\\nTrace ID: 1\"}",
             "invalid_client: AADSTS7000215: Invalid client secret. Trace ID: 1",
         );
-        // A Google API (GCS's own 401/403).
+        // A JSON API error envelope (a cloud store's own 401/403).
         ok(
             "403 Forbidden: {\"error\": {\"code\": 403, \"message\": \"a@b.c does not have \
              storage.objects.get access\", \"errors\": []}}",
             "a@b.c does not have storage.objects.get access",
         );
-        // S3, Azure Blob.
+        // XML error documents (object stores).
         ok(
             "400: <?xml version=\"1.0\"?><Error><Code>ExpiredToken</Code>\
              <Message>The provided token has expired.</Message></Error>",
@@ -3702,10 +3702,10 @@ mod tests {
              for the rest of this run.",
         );
         assert_eq!(
-            auth_warning("main", &e, Some("az login"), &Unsigned::No),
+            auth_warning("main", &e, Some("cloud login"), &Unsigned::No),
             "remote cache \"main\": authentication failed (open remote object k: \
              authentication failed: token file unreadable); builds continue without it \
-             for the rest of this run. To sign in again, run `az login`",
+             for the rest of this run. To sign in again, run `cloud login`",
         );
 
         // A body nothing recognizes (a proxy's HTML page) is one line, capped,
@@ -3812,12 +3812,12 @@ mod tests {
         // A signing setting refused at open, as the kit types it: the
         // variable, then the same hint.
         let refused = BackendFailure::auth(anyhow::Error::new(cache_objstore::SigningSetting {
-            variable: "HEPH_GCS_SERVICE_ACCOUNT_KEY".to_owned(),
+            variable: "HEPH_OBJSTORE_KEY_FILE".to_owned(),
         }))
-        .context("open the cache backend `gcs` of plugin \"gcp\"");
+        .context("open the cache backend `objstore` of plugin \"fixture\"");
         let msg = auth_warning("master", &refused, None, &one);
         assert!(
-            msg.contains("`HEPH_GCS_SERVICE_ACCOUNT_KEY` would choose who signs"),
+            msg.contains("`HEPH_OBJSTORE_KEY_FILE` would choose who signs"),
             "{msg}"
         );
         assert!(!msg.contains('…'), "{msg}");
@@ -6062,20 +6062,20 @@ mod tests {
         assert_eq!(names, ["local"]);
     }
 
-    /// A registered plugin serves its scheme, opened on the first operation,
-    /// `s3://` included: core no longer builds one itself, so the scheme is a
-    /// plugin's like any other.
+    /// A registered plugin serves its schemes, opened on the first operation,
+    /// an object store's included: core builds no object store itself, so the
+    /// scheme is a plugin's like any other.
     #[tokio::test]
-    async fn a_plugin_backend_serves_its_scheme_over_the_built_in_one() {
+    async fn a_plugin_backend_serves_its_schemes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let set = RemoteCacheSet::build(
             &[
                 def("custom", "blob://bucket/x", true, true),
-                def("both", "s3://bucket/y", true, true),
+                def("both", "objstore://bucket/y", true, true),
             ],
             dir.path().to_path_buf(),
             false,
-            &registry_of(&["blob", "s3"]),
+            &registry_of(&["blob", "objstore"]),
             &[],
             MissingBackend::Fail,
         )

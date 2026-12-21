@@ -621,10 +621,10 @@ mod tests {
                 specs(&[("gpu", Count, Some(Amount(1 << 32)))]),
             ),
             (
-                &["--resource", "gpu=1", "--resource", "docker=3"],
+                &["--resource", "gpu=1", "--resource", "fpga=3"],
                 specs(&[
                     ("gpu", Count, Some(Amount(1))),
-                    ("docker", Count, Some(Amount(3))),
+                    ("fpga", Count, Some(Amount(3))),
                 ]),
             ),
             (&[], Specs::new()),
@@ -790,7 +790,7 @@ mod tests {
         let mut layered = specs(&[
             ("cpu", Unit::Cpu, Some(Amount(2 * CPU))),
             ("gpu", Count, Some(Amount(0))),
-            ("docker", Count, Some(Amount(3))),
+            ("fpga", Count, Some(Amount(3))),
             ("lic", Count, None),
             ("slot", Count, None),
         ]);
@@ -800,7 +800,7 @@ mod tests {
         let want: BTreeMap<String, Option<u64>> = [
             ("cpu", Some(6 * CPU)),    // flag over env over config
             ("gpu", Some(5)),          // env over config's 0
-            ("docker", Some(3)),       // config
+            ("fpga", Some(3)),         // config
             ("lic", None),             // declared with no value: unbounded
             ("slot", Some(2)),         // the run bounds an unbounded pool
             ("memory", Some(1 << 30)), // engine default

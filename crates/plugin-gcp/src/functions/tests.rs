@@ -328,49 +328,57 @@ fn every_function_is_documented() {
 /// included), `$HOME` and the cwd changed between the calls.
 #[test]
 fn convenience_functions_are_pure() {
-    assert_pure_across_environments("functions::tests::convenience_functions_are_pure", || {
-        // With `login` and `env` too: `${workspace}` stays as written, for
-        // the host to substitute at the run, not from this process's
-        // environment.
-        let v = expand(
-            "access_token",
-            &[
-                ("tools", s("//tools:gcloud")),
-                (
-                    "login",
-                    Value::List(vec![s("gcloud"), s("auth"), s("login"), s("--no-browser")]),
-                ),
-                (
-                    "env",
-                    Value::Map(HashMap::from([(
-                        "CLOUDSDK_CONFIG".to_string(),
-                        s("${workspace}/.gcloud"),
-                    )])),
-                ),
-            ],
-        )
-        .unwrap_or_else(|e| panic!("access_token: {e:#}"));
-        let p = expand("token_env", &[]).unwrap_or_else(|e| panic!("token_env: {e:#}"));
-        let w = expand(
-            "workload_identity",
-            &[("audience", s("//a")), ("impersonate", s("sa@p.iam"))],
-        )
-        .unwrap_or_else(|e| panic!("workload_identity: {e:#}"));
-        let a = expand("token_env", &[("adc", Value::Bool(false))])
-            .unwrap_or_else(|e| panic!("token_env(adc = False): {e:#}"));
-        let every: Vec<String> = functions("gcp").into_iter().map(|d| d.name).collect();
-        assert_eq!(
-            every,
-            ["access_token", "token_env", "workload_identity"],
-            "every function is rendered"
-        );
-        json!({
-            "access_token": v,
-            "token_env": p,
-            "token_env_no_adc": a,
-            "workload_identity": w,
-        })
-    });
+    const BAIT: &[(&str, &str)] = &[
+        ("CLOUDSDK_CORE_PROJECT", "heph-purity"),
+        ("CLOUDSDK_CONFIG", "/nonexistent/heph-purity-gcloud"),
+    ];
+    assert_pure_across_environments(
+        "functions::tests::convenience_functions_are_pure",
+        BAIT,
+        || {
+            // With `login` and `env` too: `${workspace}` stays as written, for
+            // the host to substitute at the run, not from this process's
+            // environment.
+            let v = expand(
+                "access_token",
+                &[
+                    ("tools", s("//tools:gcloud")),
+                    (
+                        "login",
+                        Value::List(vec![s("gcloud"), s("auth"), s("login"), s("--no-browser")]),
+                    ),
+                    (
+                        "env",
+                        Value::Map(HashMap::from([(
+                            "CLOUDSDK_CONFIG".to_string(),
+                            s("${workspace}/.gcloud"),
+                        )])),
+                    ),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("access_token: {e:#}"));
+            let p = expand("token_env", &[]).unwrap_or_else(|e| panic!("token_env: {e:#}"));
+            let w = expand(
+                "workload_identity",
+                &[("audience", s("//a")), ("impersonate", s("sa@p.iam"))],
+            )
+            .unwrap_or_else(|e| panic!("workload_identity: {e:#}"));
+            let a = expand("token_env", &[("adc", Value::Bool(false))])
+                .unwrap_or_else(|e| panic!("token_env(adc = False): {e:#}"));
+            let every: Vec<String> = functions("gcp").into_iter().map(|d| d.name).collect();
+            assert_eq!(
+                every,
+                ["access_token", "token_env", "workload_identity"],
+                "every function is rendered"
+            );
+            json!({
+                "access_token": v,
+                "token_env": p,
+                "token_env_no_adc": a,
+                "workload_identity": w,
+            })
+        },
+    );
 }
 
 /// Moved here from `heph.auth.gcp` (G7), unchanged but for the name: the

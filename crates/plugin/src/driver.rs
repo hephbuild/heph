@@ -1755,11 +1755,11 @@ pub struct CredentialMount {
     /// declared tool of the same name wins (D20), and ahead of everything
     /// else.
     ///
-    /// Only the Docker credential-helper protocol needs this, because Docker
-    /// resolves a helper by executable name and nothing else will find a
-    /// credential's `docker-credential-heph-<id>` shim. Each credential's
-    /// mount lists the directory holding its own shim, while its
-    /// `DOCKER_CONFIG` is the target's one merged config.
+    /// Only a credential-helper protocol that resolves its helper by
+    /// executable name needs this: nothing else would find a credential's
+    /// `<tool>-credential-heph-<id>` shim. Each credential's mount lists the
+    /// directory holding its own shim, while the tool's config variable names
+    /// the target's one merged config.
     pub path_prefix: Vec<std::path::PathBuf>,
     /// Every material value this target's output must be scrubbed of.
     ///
@@ -2006,7 +2006,7 @@ impl Resources {
     /// that declares none: 0, so it reserves nothing and is admitted at once,
     /// never queueing behind a cpu request.
     pub const VIEW_CPU: &'static str = "0";
-    /// The `cpu` an IO-bound driver (`http`, OCI's pull, push, load, index,
+    /// The `cpu` an IO-bound driver (`http`, an image plugin's pull, push, load, index,
     /// image and `compress = False` layer, `go.download`) advertises for a
     /// target that declares none: 0.1 CPU, so ten downloads share one CPU instead of each taking a
     /// whole one while it waits on the network.
@@ -2718,7 +2718,7 @@ mod resources_tests {
             let f = 2f64.powi(p);
             let n = 1u64 << p;
             assert_eq!(one("memory", Value::Float(f)).unwrap(), n, "memory 2**{p}");
-            assert_eq!(one("docker", Value::Float(f)).unwrap(), n, "docker 2**{p}");
+            assert_eq!(one("gpu", Value::Float(f)).unwrap(), n, "gpu 2**{p}");
         }
         assert_eq!(
             one("cpu", Value::Float(2f64.powi(40))).unwrap(),
@@ -2729,11 +2729,11 @@ mod resources_tests {
         // written.
         let above = 2f64.powi(53) + 2.0;
         assert!(one("memory", Value::Float(above)).is_err());
-        assert!(one("docker", Value::Float(above)).is_err());
+        assert!(one("gpu", Value::Float(above)).is_err());
         assert!(one("cpu", Value::Float(2f64.powi(64))).is_err());
         // A fraction is refused outside a `cpu` unit.
         assert!(one("memory", Value::Float(1.5)).is_err());
-        assert!(one("docker", Value::Float(1.5)).is_err());
+        assert!(one("gpu", Value::Float(1.5)).is_err());
         assert_eq!(one("cpu", Value::Float(1.5)).unwrap(), 1_500_000);
         // Rounded to the step; below it refused.
         assert_eq!(one("cpu", Value::Float(0.1 + 0.2)).unwrap(), 300_000);
@@ -2789,7 +2789,7 @@ mod resources_tests {
         let d = Demand::default();
         assert_eq!(d.amount("cpu"), Resources::DEFAULT_CPU_MICROS);
         assert_eq!(d.amount("memory"), 0);
-        assert_eq!(d.amount("docker"), 0);
+        assert_eq!(d.amount("gpu"), 0);
         assert!(d.reserves("cpu"));
         assert!(!d.reserves("memory"));
     }

@@ -83,7 +83,7 @@ pub enum AuthCommands {
     /// not obvious. Prints the same structure the "no source applies" build
     /// failure does, so the diagnostic and the failure can never drift apart.
     ///
-    /// Example: `heph auth explain //auth:aws`
+    /// Example: `heph auth explain //auth:cloud`
     Explain(ExplainArgs),
     /// Run the sign-in commands of every source that is stale
     ///
@@ -99,7 +99,7 @@ pub enum AuthCommands {
     /// process's stdio attached, so a browser flow works interactively and an
     /// agent sees the URL and code on its own output.
     ///
-    /// A source that signs in itself (a plugin's, such as an SSO account)
+    /// A source that signs in itself (a plugin's, such as a cloud account)
     /// prints what it signed in to, each choice it made and where the choice
     /// came from, and where its state is. A choice it cannot ask without a
     /// terminal fails with the variable that answers it.
@@ -110,11 +110,11 @@ pub enum AuthCommands {
     ///
     /// `heph auth login --all` — derived credentials too, after the roots
     ///
-    /// `heph auth login //auth:aws` — one credential
+    /// `heph auth login //auth:cloud` — one credential
     ///
-    /// `heph auth login //auth:aws --force` — sign in again anyway
+    /// `heph auth login //auth:cloud --force` — sign in again anyway
     ///
-    /// `heph auth login //auth:aws --rechoose` — pick the role again
+    /// `heph auth login //auth:cloud --rechoose` — pick the role again
     Login(LoginArgs),
     /// Forget the named credentials, or with `--all` every credential, and sign
     /// out of the sources that sign in themselves
@@ -123,7 +123,7 @@ pub enum AuthCommands {
     /// and in `<home>/auth`, then removes the sign-in state of each of its
     /// sources that signs in itself. Every other credential is left alone,
     /// except one that signs in through the same state: a state is a session
-    /// (an SSO session behind several accounts), not a credential, so signing
+    /// (one sign-in session behind several accounts), not a credential, so signing
     /// out of it signs out every credential using it.
     ///
     /// With `--all`: clears `<home>/auth`, then removes every sign-in state
@@ -131,7 +131,7 @@ pub enum AuthCommands {
     ///
     /// Sign-in states are per user, so either form signs you out in every
     /// checkout. The vendor CLIs' own sessions are untouched — heph does not own
-    /// those, and signing you out of `aws` because you asked heph to forget a
+    /// those, and signing you out of a cloud CLI because you asked heph to forget a
     /// cache entry would be a surprise.
     ///
     /// Naming nothing is a usage error (exit 2): forgetting everything takes
@@ -139,9 +139,9 @@ pub enum AuthCommands {
     ///
     /// Examples:
     ///
-    /// `heph auth logout //auth:aws` — one credential
+    /// `heph auth logout //auth:cloud` — one credential
     ///
-    /// `heph auth logout //auth:aws //auth:gcp` — several
+    /// `heph auth logout //auth:cloud //auth:registry` — several
     ///
     /// `heph auth logout --all` — everything
     Logout(LogoutArgs),
@@ -408,7 +408,7 @@ pub struct StatusSignInView {
     /// `heph auth login <addr>` asks them. Absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unchosen: Vec<String>,
-    /// What the state's session is (e.g. an SSO session at a portal).
+    /// What the state's session is (e.g. a sign-in session at a portal).
     session: String,
     /// When the session's access token expires, RFC 3339; absent when the
     /// source cannot tell.
@@ -1664,7 +1664,7 @@ pub struct ExplainStep {
     skipped: Option<String>,
     /// What to do about the skip.
     hint: String,
-    /// The material kind it yields (`aws`, `bearer`, `id_token`, `basic`,
+    /// The material kind it yields (`keypair`, `bearer`, `id_token`, `basic`,
     /// `files`), known from its declaration. Absent when it is known only
     /// once the source acquires (`yields_at_acquire`), or when the fields it
     /// yields fit no single kind (`yields_fields` lists them).
@@ -2266,7 +2266,7 @@ async fn login_body(
     // Sign-ins this invocation already ran, so one that several credentials
     // share runs once. Without `--force` the walk below already mostly sees to
     // that — each credential is probed and acquired *after* the previous one
-    // signed in, so seven credentials on one SSO session find it fresh — but
+    // signed in, so seven credentials on one sign-in session find it fresh — but
     // `--force` signs in to every chosen source regardless, and one credential
     // can list a command on two stale sources.
     let mut signed_in: std::collections::HashSet<LoginKey> = std::collections::HashSet::new();
@@ -2289,7 +2289,7 @@ async fn login_body(
         let chosen = walk.iter().position(|s| s.skipped.is_none());
         // Sources the probe found *stale*: the ones it skipped before reaching
         // the chosen one. Running a login for a source that already works would
-        // re-open a browser for nothing — and gcloud's two independent logins
+        // re-open a browser for nothing — and a cloud CLI's two independent logins
         // are exactly why this is per-source rather than per-credential. A
         // source after the chosen one was never probed, so it is not stale.
         let mut due: Vec<usize> = walk
@@ -2959,14 +2959,14 @@ async fn say(ctx: &AppContext, json: bool, line: &str) -> anyhow::Result<()> {
 
 /// What makes two sign-ins the same one: the command, where it runs, and the
 /// variables its source sets — the same argv under another `runner`, or
-/// reading another `AWS_CONFIG_FILE`, signs in to something else.
+/// reading another `TOOL_CONFIG`, signs in to something else.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct LoginKey {
     argv: Vec<String>,
     /// The runner's address, resolved: `:runner` in two packages is two.
     runner: Option<Addr>,
     env: Vec<(String, String)>,
-    /// The tools argv[0] is looked up in, resolved: `:aws` in two packages is
+    /// The tools argv[0] is looked up in, resolved: `:cloud` in two packages is
     /// two programs, so two sign-ins.
     tools: Vec<String>,
 }
@@ -3759,7 +3759,7 @@ mod tests {
 
     /// D7 on `explain`, which reads the presenters without resolving a
     /// consumer: a presentation through an unconfigured plugin's presenter
-    /// (docker's is `oci`'s) names the `.hephconfig` entry to add, as `run`
+    /// (`fixture.helper` is `fixture`'s) names the `.hephconfig` entry to add, as `run`
     /// does, never the registry's bare "no registered plugin provides". The
     /// source applies, so only the missing plugin can fail it.
     #[tokio::test]
@@ -3768,16 +3768,16 @@ mod tests {
         let engine = presenting_engine(
             root.path(),
             vec![("//auth:token", vec![env_source("PATH")])],
-            &docker_helper(),
+            &fixture_helper(),
         )?;
         for json in [false, true] {
             let err = run_explain(Arc::clone(&engine), json)
                 .await
-                .expect_err("oci is not configured");
+                .expect_err("fixture is not configured");
             let missing = hcore::hmemoizer::find::<PresenterPluginMissing>(&err)
                 .unwrap_or_else(|| panic!("a typed PresenterPluginMissing: {err:#}"));
-            assert_eq!(missing.component, "oci.docker");
-            assert_eq!(missing.plugin, "oci");
+            assert_eq!(missing.component, "fixture.helper");
+            assert_eq!(missing.plugin, "fixture");
             let msg = format!("{err:#}");
             assert!(msg.contains("`plugins:` in `.hephconfig`"), "{msg}");
             assert!(!msg.contains("no registered plugin provides"), "{msg}");
@@ -3785,16 +3785,19 @@ mod tests {
         Ok(())
     }
 
-    /// A docker helper presentation: `oci`'s presenter, which the test
-    /// engine does not configure.
-    fn docker_helper() -> Value {
+    /// A helper presentation: `fixture`'s presenter, which the test engine
+    /// does not configure.
+    fn fixture_helper() -> Value {
         Value::Map(
             [(
                 "helper".to_string(),
                 Value::Map(
                     [
-                        ("presenter".to_string(), s("oci.docker")),
-                        ("registries".to_string(), Value::List(vec![s("ghcr.io")])),
+                        ("presenter".to_string(), s("fixture.helper")),
+                        (
+                            "registries".to_string(),
+                            Value::List(vec![s("registry.example")]),
+                        ),
                     ]
                     .into(),
                 ),
@@ -3814,7 +3817,7 @@ mod tests {
         let engine = presenting_engine(
             root.path(),
             vec![("//auth:token", vec![env_source("PATH")])],
-            &docker_helper(),
+            &fixture_helper(),
         )?;
         let rs = engine.new_state();
         let creds = credentials_matching(
@@ -3829,16 +3832,16 @@ mod tests {
         };
         let row = row_for(&engine, &rs, addr, def).await;
         assert_eq!(row.state, State::Unavailable);
-        assert_eq!(row.needs_plugin.as_deref(), Some("oci"));
+        assert_eq!(row.needs_plugin.as_deref(), Some("fixture"));
         assert_eq!(row.source, "env(PATH)");
         assert!(row.login.is_empty(), "no sign-in repairs a missing plugin");
 
         let v = serde_json::to_value(&row)?;
         assert_eq!(v["state"], "unavailable");
-        assert_eq!(v["needs_plugin"], "oci");
+        assert_eq!(v["needs_plugin"], "fixture");
         let table = render_status(std::slice::from_ref(&row), true)?;
         assert!(
-            table.contains("add the `oci` plugin to `plugins:` in `.hephconfig`"),
+            table.contains("add the `fixture` plugin to `plugins:` in `.hephconfig`"),
             "{table}"
         );
 
@@ -4034,10 +4037,10 @@ mod tests {
 
     #[test]
     fn record_keys_subset_of_fields() -> anyhow::Result<()> {
-        let mut aws = row("//auth:aws", State::NeedsSignIn, "exec(aws)");
-        aws.expires_at = Some("2026-09-08T15:41:00+00:00".to_string());
-        aws.login = vec![vec!["aws".to_string()]];
-        aws.sign_in = Some(StatusSignInView {
+        let mut cloud = row("//auth:cloud", State::NeedsSignIn, "exec(cloud)");
+        cloud.expires_at = Some("2026-09-08T15:41:00+00:00".to_string());
+        cloud.login = vec![vec!["cloud".to_string()]];
+        cloud.sign_in = Some(StatusSignInView {
             subject: "account 1".into(),
             selections: vec![SelectionView {
                 id: "role".into(),
@@ -4052,7 +4055,7 @@ mod tests {
             token_expires: Some("2026-09-08T10:41:00+00:00".into()),
             shared_with: vec!["//auth:b".into()],
         });
-        output::check_keys(&aws)?;
+        output::check_keys(&cloud)?;
         output::check_keys(&ExplainView {
             addr: "//auth:token".to_string(),
             sources: vec![ExplainStep {
@@ -4099,10 +4102,10 @@ mod tests {
             cleared: "/home/.heph/auth".into(),
             state: "/home/.heph/auth-state".into(),
             credentials: vec![LoggedOutView {
-                addr: "//auth:aws".into(),
+                addr: "//auth:cloud".into(),
                 forgotten: 2,
                 derived: vec![DerivedView {
-                    addr: "//auth:eks".into(),
+                    addr: "//auth:cluster".into(),
                     forgotten: 1,
                 }],
                 signed_out: vec![SignOutView {
@@ -4113,10 +4116,10 @@ mod tests {
             }],
         })?;
         output::check_keys(&LoginRecord {
-            addr: "//auth:aws".into(),
+            addr: "//auth:cloud".into(),
             source: "fake.account".into(),
             outcome: LoginOutcome::ChoiceUnavailable,
-            ran: vec![vec!["aws".into()]],
+            ran: vec![vec!["cloud".into()]],
             sign_in: Some(SignInView {
                 subject: "account 1".into(),
                 selections: vec![SelectionView {
@@ -4130,7 +4133,7 @@ mod tests {
                 token_expires: Some("2026-09-08T10:41:00+00:00".into()),
             }),
             choice_unavailable: Some(ChoiceUnavailableView {
-                addr: "//auth:aws".into(),
+                addr: "//auth:cloud".into(),
                 subject: "account 1".into(),
                 id: "role".into(),
                 options: vec!["dev".into()],
@@ -4464,7 +4467,7 @@ mod tests {
     }
 
     /// The other half of that bug: a source can exit 0 and hand back material
-    /// that has already expired (seen from gcloud's `config-helper`, cause
+    /// that has already expired (seen from a cloud CLI's config helper, cause
     /// unknown). A run fails on that material (`CredentialLapsed`), so login must
     /// count it as "does not work here" and sign in, and the material the
     /// source hands back after the sign-in is what is served next, not the
@@ -4598,7 +4601,7 @@ mod tests {
     }
 
     /// A sign-in runs in its source's `env`, `${workspace}` rendered: a login
-    /// reading another `AWS_CONFIG_FILE` from its command's would sign in to a
+    /// reading another `TOOL_CONFIG` from its command's would sign in to a
     /// session the command never sees.
     #[tokio::test]
     async fn a_sign_in_runs_with_its_source_env() -> anyhow::Result<()> {
@@ -4625,7 +4628,7 @@ mod tests {
         Ok(())
     }
 
-    /// `login --force` over every credential: one shared sign-in (one SSO
+    /// `login --force` over every credential: one shared sign-in (one
     /// session behind seven credentials) used to open one browser per
     /// credential. It runs once; a different command still runs.
     #[tokio::test]
@@ -4647,7 +4650,7 @@ mod tests {
                     "//auth:e",
                     vec![with_source_env(
                         counting_exec_source(working, &by_env),
-                        "AWS_CONFIG_FILE",
+                        "TOOL_CONFIG",
                         "${workspace}/a",
                     )],
                 ),
@@ -4655,7 +4658,7 @@ mod tests {
                     "//auth:f",
                     vec![with_source_env(
                         counting_exec_source(working, &by_env),
-                        "AWS_CONFIG_FILE",
+                        "TOOL_CONFIG",
                         "${workspace}/b",
                     )],
                 ),
@@ -4827,32 +4830,32 @@ mod tests {
     /// The table is what it was before it moved behind the TUI, byte for byte.
     #[test]
     fn the_status_table_renders_unchanged() -> anyhow::Result<()> {
-        let mut aws = row("//auth:aws", State::NeedsSignIn, "exec(aws)");
-        aws.login = vec![vec![
-            "aws".to_string(),
-            "sso".to_string(),
+        let mut cloud = row("//auth:cloud", State::NeedsSignIn, "exec(cloud)");
+        cloud.login = vec![vec![
+            "cloud".to_string(),
+            "auth".to_string(),
             "login".to_string(),
         ]];
-        let mut gh = row("//auth:gh", State::Ok, "env(GH_TOKEN)");
-        gh.expires_at = Some("2026-09-08T15:41:00+00:00".to_string());
-        gh.material = Some(Checked::Held);
-        let ci = row("//ci:x", State::Unavailable, "oidc(gh.actions)");
-        let rows = [aws, gh, ci];
+        let mut tok = row("//auth:tok", State::Ok, "env(CI_TOKEN)");
+        tok.expires_at = Some("2026-09-08T15:41:00+00:00".to_string());
+        tok.material = Some(Checked::Held);
+        let ci = row("//ci:x", State::Unavailable, "oidc(fixture_ci)");
+        let rows = [cloud, tok, ci];
 
         assert_eq!(
             render_status(&rows, true)?,
-            "//auth:aws  needs sign-in  exec(aws)                run: heph auth login //auth:aws\n\
-             //auth:gh   ok             env(GH_TOKEN)            held, expires 2026-09-08T15:41:00+00:00\n\
-             //ci:x      unavailable    oidc(gh.actions)         \n"
+            "//auth:cloud  needs sign-in  exec(cloud)              run: heph auth login //auth:cloud\n\
+             //auth:tok    ok             env(CI_TOKEN)            held, expires 2026-09-08T15:41:00+00:00\n\
+             //ci:x        unavailable    oidc(fixture_ci)         \n"
         );
 
         // Piped, one element per line; absent fields stay absent.
         assert_eq!(
             status_json_text(&rows, true),
             "[\n\
-             {\"addr\":\"//auth:aws\",\"state\":\"needs_sign_in\",\"source\":\"exec(aws)\",\"derived\":false,\"login\":[[\"aws\",\"sso\",\"login\"]]},\n\
-             {\"addr\":\"//auth:gh\",\"state\":\"ok\",\"source\":\"env(GH_TOKEN)\",\"derived\":false,\"expires_at\":\"2026-09-08T15:41:00+00:00\",\"material\":\"held\"},\n\
-             {\"addr\":\"//ci:x\",\"state\":\"unavailable\",\"source\":\"oidc(gh.actions)\",\"derived\":false}\n\
+             {\"addr\":\"//auth:cloud\",\"state\":\"needs_sign_in\",\"source\":\"exec(cloud)\",\"derived\":false,\"login\":[[\"cloud\",\"auth\",\"login\"]]},\n\
+             {\"addr\":\"//auth:tok\",\"state\":\"ok\",\"source\":\"env(CI_TOKEN)\",\"derived\":false,\"expires_at\":\"2026-09-08T15:41:00+00:00\",\"material\":\"held\"},\n\
+             {\"addr\":\"//ci:x\",\"state\":\"unavailable\",\"source\":\"oidc(fixture_ci)\",\"derived\":false}\n\
              ]\n"
         );
         Ok(())
@@ -5295,7 +5298,7 @@ mod tests {
             },
             ExplainStep {
                 index: 1,
-                source: "exec(gh)".to_string(),
+                source: "exec(ci)".to_string(),
                 chosen: true,
                 skipped: None,
                 hint: String::new(),
@@ -5319,7 +5322,7 @@ mod tests {
              → export TOKEN\n                            \
              yields bearer\n                            \
              presented by auth.template, which accepts bearer\n  \
-             2. exec(gh) from host PATH  applies here\n                            \
+             2. exec(ci) from host PATH  applies here\n                            \
              yields a kind known at acquire\n                            \
              presented by auth.template, which accepts any kind\n"
         );
@@ -5344,7 +5347,7 @@ mod tests {
              {\"index\":0,\"source\":\"env(TOKEN)\",\"chosen\":false,\"skipped\":\"TOKEN unset\",\"hint\":\"export TOKEN\",\
              \"yields\":\"bearer\",\"yields_fields\":[\"token\"],\"yields_at_acquire\":false,\
              \"presenters\":[{\"presenter\":\"auth.template\",\"accepts\":[\"bearer\"],\"accepts_any\":false}]},\
-             {\"index\":1,\"source\":\"exec(gh)\",\"chosen\":true,\"hint\":\"\",\
+             {\"index\":1,\"source\":\"exec(ci)\",\"chosen\":true,\"hint\":\"\",\
              \"yields_fields\":[],\"yields_at_acquire\":true,\
              \"presenters\":[{\"presenter\":\"auth.template\",\"accepts\":[],\"accepts_any\":true}]}],\
              \"caches\":[{\"name\":\"shared\",\"state\":\"not_bootstrapped\"}]}\n"
@@ -5717,7 +5720,7 @@ mod tests {
         let exec = |extra: Vec<(&str, Value)>| -> anyhow::Result<SourceDecl> {
             let mut m: std::collections::BTreeMap<String, Value> = [
                 ("kind".to_string(), s("exec")),
-                ("run".to_string(), Value::List(vec![s("aws")])),
+                ("run".to_string(), Value::List(vec![s("cli")])),
             ]
             .into();
             m.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
@@ -5725,7 +5728,7 @@ mod tests {
         };
         let host = exec(vec![])?;
         let local = exec(vec![("runner", s("local"))])?;
-        let tools = exec(vec![("tools", Value::List(vec![s("//tools:aws")]))])?;
+        let tools = exec(vec![("tools", Value::List(vec![s("//tools:cli")]))])?;
         let runner = exec(vec![("runner", s("//tools:devenv"))])?;
         let env = SourceDecl::parse(&env_source("TOKEN"))?;
         assert_eq!(ProgramFrom::of(&host), Some(ProgramFrom::HostPath));
@@ -5753,11 +5756,11 @@ mod tests {
         assert_eq!(
             render_explain(&token(), &steps)?,
             "//auth:token\n  \
-             1. exec(aws) from host PATH applies here\n                            \
+             1. exec(cli) from host PATH applies here\n                            \
              yields a kind known at acquire\n  \
-             2. exec(aws from //tools:aws) skipped: x\n                            → h\n                            \
+             2. exec(cli from //tools:cli) skipped: x\n                            → h\n                            \
              yields a kind known at acquire\n  \
-             3. exec(aws)                skipped: x\n                            → h\n                            \
+             3. exec(cli)                skipped: x\n                            → h\n                            \
              yields a kind known at acquire\n"
         );
         Ok(())
@@ -5766,16 +5769,16 @@ mod tests {
     #[test]
     fn a_status_row_serializes_the_fix_as_data_not_prose() {
         let row = Row {
-            addr: "//auth:aws".to_string(),
+            addr: "//auth:cloud".to_string(),
             derived: false,
             state: State::NeedsSignIn,
-            source: "exec(aws)".to_string(),
+            source: "exec(cloud)".to_string(),
             expires_at: None,
             material: None,
             parents: Vec::new(),
             login: vec![vec![
-                "aws".to_string(),
-                "sso".to_string(),
+                "cloud".to_string(),
+                "auth".to_string(),
                 "login".to_string(),
             ]],
             needs_plugin: None,
@@ -5785,7 +5788,7 @@ mod tests {
         };
         let v: serde_json::Value = serde_json::to_value(&row).expect("serialize");
         assert_eq!(v["state"], "needs_sign_in");
-        assert_eq!(v["login"][0][0], "aws");
+        assert_eq!(v["login"][0][0], "cloud");
         // Absent rather than null: a consumer branches on presence.
         assert!(v.get("expires_at").is_none());
     }
@@ -5793,10 +5796,10 @@ mod tests {
     #[test]
     fn an_ok_row_carries_an_absolute_expiry() {
         let row = Row {
-            addr: "//auth:aws".to_string(),
+            addr: "//auth:cloud".to_string(),
             derived: false,
             state: State::Ok,
-            source: "exec(aws)".to_string(),
+            source: "exec(cloud)".to_string(),
             expires_at: Some("2026-09-08T15:41:00+00:00".to_string()),
             material: Some(Checked::Held),
             parents: Vec::new(),
@@ -5959,9 +5962,9 @@ mod tests {
         Ok(Arc::new(engine))
     }
 
-    /// The user's shape: `kubectl` (bash) uses the credential `kubeconfig`,
-    /// whose source is the producer `_kubeconfig` (bash), which uses `gcp`,
-    /// whose gcloud-like source signs in. `login` and `logout` on either
+    /// The user's shape: `deploy` (bash) uses the credential `clusterconf`,
+    /// whose source is the producer `_clusterconf` (bash), which uses `cloud`,
+    /// whose cloud-CLI-like source signs in. `login` and `logout` on either
     /// bash target are refused, naming the credentials reached and which
     /// sign in, and saying what to run instead; on a target that uses none,
     /// saying so. Nothing is forgotten.
@@ -5971,9 +5974,9 @@ mod tests {
         let engine = consumers_engine(
             root.path(),
             vec![
-                ("//tools:kubeconfig", vec![s("//tools:_kubeconfig")]),
+                ("//tools:clusterconf", vec![s("//tools:_clusterconf")]),
                 (
-                    "//tools:gcp",
+                    "//tools:cloud",
                     vec![env_source("VALUE"), stale_exec_source("true")],
                 ),
                 ("//tools:badconfig", vec![s("//tools:_bad")]),
@@ -5982,8 +5985,8 @@ mod tests {
                 ("//tools:bad", vec![env_source("TOKEN")]),
             ],
             &[
-                ("//tools:kubectl", &["//tools:kubeconfig"]),
-                ("//tools:_kubeconfig", &["//tools:gcp"]),
+                ("//tools:deploy", &["//tools:clusterconf"]),
+                ("//tools:_clusterconf", &["//tools:cloud"]),
                 ("//tools:plain", &[]),
                 ("//tools:badctl", &["//tools:badconfig"]),
                 ("//tools:_bad", &["//tools:bad"]),
@@ -6025,11 +6028,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("a typed refusal: {e:#}"))
         }
 
-        let kubectl = "//tools:kubectl is a `bash` target, not a credential\n  \
-             it uses //tools:kubeconfig, which has no sign-in of its own\n    \
-             whose source target(//tools:_kubeconfig) uses //tools:gcp, which signs in";
-        let e = refused_login(&engine, addr("//tools:kubectl")).await;
-        assert_eq!(refusal(&e).to_string(), kubectl);
+        let deploy = "//tools:deploy is a `bash` target, not a credential\n  \
+             it uses //tools:clusterconf, which has no sign-in of its own\n    \
+             whose source target(//tools:_clusterconf) uses //tools:cloud, which signs in";
+        let e = refused_login(&engine, addr("//tools:deploy")).await;
+        assert_eq!(refusal(&e).to_string(), deploy);
         let Ok(reached) = &refusal(&e).uses else {
             panic!("resolved: {e:#}");
         };
@@ -6045,32 +6048,32 @@ mod tests {
         assert_eq!(
             typed,
             [
-                (0, None, "//tools:kubeconfig".to_owned(), false),
+                (0, None, "//tools:clusterconf".to_owned(), false),
                 (
                     1,
-                    Some("target(//tools:_kubeconfig)"),
-                    "//tools:gcp".to_owned(),
+                    Some("target(//tools:_clusterconf)"),
+                    "//tools:cloud".to_owned(),
                     true
                 ),
             ]
         );
-        assert_eq!(hints(&e), ["run `heph auth login //tools:gcp`"]);
+        assert_eq!(hints(&e), ["run `heph auth login //tools:cloud`"]);
 
-        let e = sign_out_of(&engine, &[addr("//tools:kubectl")])
+        let e = sign_out_of(&engine, &[addr("//tools:deploy")])
             .await
             .expect_err("not a credential");
-        assert_eq!(refusal(&e).to_string(), kubectl);
-        // Only gcp: logging it out drops the kubeconfig made from it.
-        assert_eq!(hints(&e), ["run `heph auth logout //tools:gcp`"]);
+        assert_eq!(refusal(&e).to_string(), deploy);
+        // Only cloud: logging it out drops the clusterconf made from it.
+        assert_eq!(hints(&e), ["run `heph auth logout //tools:cloud`"]);
 
         // The producer, named directly, as the user tried next.
-        let e = refused_login(&engine, addr("//tools:_kubeconfig")).await;
+        let e = refused_login(&engine, addr("//tools:_clusterconf")).await;
         assert_eq!(
             refusal(&e).to_string(),
-            "//tools:_kubeconfig is a `bash` target, not a credential\n  \
-             it uses //tools:gcp, which signs in"
+            "//tools:_clusterconf is a `bash` target, not a credential\n  \
+             it uses //tools:cloud, which signs in"
         );
-        assert_eq!(hints(&e), ["run `heph auth login //tools:gcp`"]);
+        assert_eq!(hints(&e), ["run `heph auth login //tools:cloud`"]);
 
         // A target that uses none says so, and offers nothing to run.
         let plain = "//tools:plain is a `bash` target, not a credential, and uses no credentials";
@@ -6171,35 +6174,35 @@ mod tests {
     }
 
     /// A producer's credentials are those of its whole dependency closure,
-    /// as its key is: `kubeconfig` is made by `_kubeconfig`, which uses no
-    /// credential itself but depends on `_token`, which uses `gcp`, which
-    /// signs in. `login` and `logout` on the consumer name `gcp`.
+    /// as its key is: `clusterconf` is made by `_clusterconf`, which uses no
+    /// credential itself but depends on `_token`, which uses `cloud`, which
+    /// signs in. `login` and `logout` on the consumer name `cloud`.
     #[tokio::test]
     async fn the_walk_follows_a_producers_dependency_closure() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
         let engine = consumers_engine_with(
             root.path(),
             vec![
-                ("//tools:kubeconfig", vec![s("//tools:_kubeconfig")]),
+                ("//tools:clusterconf", vec![s("//tools:_clusterconf")]),
                 (
-                    "//tools:gcp",
+                    "//tools:cloud",
                     vec![env_source("VALUE"), stale_exec_source("true")],
                 ),
             ],
             &[
-                ("//tools:kubectl", &["//tools:kubeconfig"]),
-                ("//tools:_kubeconfig", &[]),
-                ("//tools:_token", &["//tools:gcp"]),
+                ("//tools:deploy", &["//tools:clusterconf"]),
+                ("//tools:_clusterconf", &[]),
+                ("//tools:_token", &["//tools:cloud"]),
             ],
-            &[("//tools:_kubeconfig", &["//tools:_token"])],
+            &[("//tools:_clusterconf", &["//tools:_token"])],
         )?;
         let rs = engine.new_state();
-        let kubectl = hmodel::htaddr::parse_addr("//tools:kubectl")?;
+        let deploy = hmodel::htaddr::parse_addr("//tools:deploy")?;
         for (verb, want) in [
-            (AuthVerb::Login, "run `heph auth login //tools:gcp`"),
-            (AuthVerb::Logout, "run `heph auth logout //tools:gcp`"),
+            (AuthVerb::Login, "run `heph auth login //tools:cloud`"),
+            (AuthVerb::Logout, "run `heph auth logout //tools:cloud`"),
         ] {
-            let e = not_a_credential(&engine, &rs, &kubectl, "bash", verb).await;
+            let e = not_a_credential(&engine, &rs, &deploy, "bash", verb).await;
             let hints: Vec<String> = crate::engine::chain_hints(&e)
                 .into_iter()
                 .map(|h| h.text)
@@ -6210,7 +6213,7 @@ mod tests {
                 .map(ToString::to_string)
                 .unwrap_or_default();
             assert!(
-                refusal.contains("uses //tools:gcp, which signs in"),
+                refusal.contains("uses //tools:cloud, which signs in"),
                 "{refusal}"
             );
         }
@@ -6219,7 +6222,7 @@ mod tests {
 
     /// The walk's other shapes, each with the logout hint it gives: a chain
     /// deeper than the walk goes, a credential address that resolves to
-    /// nothing, delegation (`sources = ["//auth:gcp"]`), a producer two
+    /// nothing, delegation (`sources = ["//auth:cloud"]`), a producer two
     /// credentials share, and a target whose own definition fails. The
     /// logout hint names only the credentials the others are derived under.
     #[tokio::test]
@@ -6250,12 +6253,12 @@ mod tests {
             .collect();
         creds.push(("//chain:c9".to_owned(), vec![env_source("VALUE")]));
         creds.extend([
-            ("//auth:gcp".to_owned(), vec![env_source("VALUE")]),
+            ("//auth:cloud".to_owned(), vec![env_source("VALUE")]),
             // Its source needs a credential no provider defines.
             ("//auth:orphan".to_owned(), vec![needs("//auth:nope")]),
-            // Delegates to gcp.
-            ("//auth:kube".to_owned(), vec![s("//auth:gcp")]),
-            // Both made by one producer, which uses gcp.
+            // Delegates to cloud.
+            ("//auth:kube".to_owned(), vec![s("//auth:cloud")]),
+            // Both made by one producer, which uses cloud.
             ("//auth:k1".to_owned(), vec![s("//tools:_prod")]),
             ("//auth:k2".to_owned(), vec![s("//tools:_prod")]),
             (
@@ -6274,7 +6277,7 @@ mod tests {
                 ("//p:missing", &["//auth:orphan"]),
                 ("//p:delegated", &["//auth:kube"]),
                 ("//p:shared", &["//auth:pair"]),
-                ("//tools:_prod", &["//auth:gcp"]),
+                ("//tools:_prod", &["//auth:cloud"]),
                 ("//p:broken", &["//auth:bad"]),
             ],
         )?;
@@ -6352,12 +6355,12 @@ mod tests {
             shape(&r),
             [
                 (0, "//auth:kube".to_owned(), "credential"),
-                (1, "//auth:gcp".to_owned(), "credential"),
+                (1, "//auth:cloud".to_owned(), "credential"),
             ]
         );
         let via = r.uses.as_ref().ok().and_then(|u| u.get(1)?.via.as_deref());
-        assert_eq!(via, Some("target(//auth:gcp)"));
-        assert_eq!(hints, ["run `heph auth logout //auth:gcp`"]);
+        assert_eq!(via, Some("target(//auth:cloud)"));
+        assert_eq!(hints, ["run `heph auth logout //auth:cloud`"]);
 
         // A producer two credentials share: its credentials walked once,
         // the second time said as a repeat.
@@ -6367,14 +6370,14 @@ mod tests {
             [
                 (0, "//auth:pair".to_owned(), "credential"),
                 (1, "//auth:k1".to_owned(), "credential"),
-                (2, "//auth:gcp".to_owned(), "credential"),
+                (2, "//auth:cloud".to_owned(), "credential"),
                 (1, "//auth:k2".to_owned(), "credential"),
-                (2, "//auth:gcp".to_owned(), "repeat"),
+                (2, "//auth:cloud".to_owned(), "repeat"),
             ]
         );
         assert_eq!(r.to_string().matches(", which has no sign-in").count(), 4);
-        assert!(r.to_string().ends_with("uses //auth:gcp (above)"), "{r}");
-        assert_eq!(hints, ["run `heph auth logout //auth:gcp`"]);
+        assert!(r.to_string().ends_with("uses //auth:cloud (above)"), "{r}");
+        assert_eq!(hints, ["run `heph auth logout //auth:cloud`"]);
 
         // A target whose own definition fails: said, and nothing to run.
         let (r, hints) = refused("//p:broken").await?;

@@ -462,19 +462,19 @@ mod tests {
     fn source_outcomes_cross_typed() {
         // Skip and NeedsLogin round-trip as variants, never as text.
         let skip = ProbeOutcome::Skip {
-            reason: "AWS_PROFILE unset".into(),
+            reason: "CLOUD_PROFILE unset".into(),
             sign_in_repairs: true,
         };
         let json = serde_json::to_string(&skip).expect("ser");
         let back: ProbeOutcome = serde_json::from_str(&json).expect("de");
         assert_eq!(back, skip);
         let login = Acquired::NeedsLogin {
-            argv: vec![vec!["aws".into(), "sso".into(), "login".into()]],
+            argv: vec![vec!["cloud".into(), "login".into()]],
             reason: None,
         };
         let json = serde_json::to_string(&login).expect("ser");
         match serde_json::from_str::<Acquired>(&json).expect("de") {
-            Acquired::NeedsLogin { argv, .. } => assert_eq!(argv[0][0], "aws"),
+            Acquired::NeedsLogin { argv, .. } => assert_eq!(argv[0][0], "cloud"),
             Acquired::Material(_) => panic!("NeedsLogin arrived as material"),
         }
     }

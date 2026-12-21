@@ -979,7 +979,7 @@ mod tests {
         assert!(!rec.told_after_exit());
     }
 
-    /// A newer host's `failed_in` decodes: an older plugin-gh's event stream
+    /// A newer host's `failed_in` decodes: an older CI-report plugin's event stream
     /// must not end on it (compat F1). It reads as after the run, which
     /// keeps the box and its log row: never `exec`, which under a streamed
     /// run would hide the box (`told_streamed`). Absent is before the run.

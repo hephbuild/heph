@@ -2727,7 +2727,7 @@ mod tests {
         let config =
             std::collections::HashMap::from([("p".to_string(), Value::String("*.rs".to_string()))]);
         let hashin = String::new();
-        let (id1, id2, id3) = ("r1".to_string(), "r2".to_string(), "r3".to_string());
+        let (id1, id2, id3) = ("req1".to_string(), "req2".to_string(), "req3".to_string());
 
         let parse_res = {
             let driver = Driver::new(skip.clone(), Arc::new(CachedWalker::open(&db)));

@@ -146,7 +146,7 @@ where
 /// stderr: `✗ //t · exit status 1 · heph log //t`. Every renderer leaves
 /// that failure's box out (`FailureRecord::told_streamed`), so this line is
 /// all the run says of its process, its paths worded with `text`'s home
-/// redaction and workspace as a box words them (CQ r2); what failed after
+/// redaction and workspace as a box words them (code review, round 2); what failed after
 /// the exit gets lines of its own later (U43). What the wrapper hands back
 /// to the engine.
 pub async fn finish_run<O, E>(

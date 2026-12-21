@@ -5,8 +5,8 @@
 pub const DEV_VERSION: &str = "v0.0.0-dev";
 
 /// Width of the build-version slot CI patches into an already-compiled
-/// artifact (`scripts/patch-slot.sh`, run from the "Build" job in
-/// `.github/workflows/heph.yml`), the same mechanism [`FLAVOUR_SLOT_LEN`]
+/// artifact (`scripts/patch-slot.sh`, run from the CI workflow's "Build"
+/// job), the same mechanism [`FLAVOUR_SLOT_LEN`]
 /// documents for the release flavour.
 ///
 /// This used to be `option_env!("HEPH_BUILD_VERSION")`, a compile-time
@@ -92,8 +92,8 @@ pub fn current() -> &'static str {
 }
 
 /// Width of the release-flavour slot CI patches into an already-compiled
-/// binary (`scripts/patch-slot.sh`, run from the "Build" job in
-/// `.github/workflows/heph.yml`) so `heph version` and self-upgrade
+/// binary (`scripts/patch-slot.sh`, run from the CI workflow's "Build"
+/// job) so `heph version` and self-upgrade
 /// (`hselfupdate`) can tell std and debug flavours apart without a second
 /// compile — both flavours of a release share one compile (see the
 /// strip-after-build note on `[profile.release]` in the root `Cargo.toml`), so

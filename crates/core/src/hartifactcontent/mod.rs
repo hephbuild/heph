@@ -21,7 +21,7 @@ use std::path::PathBuf;
 /// for a cancellation token that is an atomic load per chunk, and nothing is
 /// allocated unless it fires.
 ///
-/// Public for a driver that unpacks in-process (`plugin-gh`'s `extract`),
+/// Public for a driver that unpacks in-process (a release-asset plugin's `extract`),
 /// whose decompressor would otherwise run to the end of a stream past a
 /// cancellation.
 pub struct StopRead<'a, R: ?Sized> {

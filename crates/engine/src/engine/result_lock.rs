@@ -802,8 +802,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let lock = fs(&dir);
 
-        let _r1 = lock.read(&addr("a"), "h", &ct()).await.expect("r1");
-        let _r2 = lock.read(&addr("a"), "h", &ct()).await.expect("r2");
+        let _first = lock.read(&addr("a"), "h", &ct()).await.expect("first read");
+        let _second = lock
+            .read(&addr("a"), "h", &ct())
+            .await
+            .expect("second read");
         // The optimistic gateway coexists with the plain readers.
         let _u = lock
             .upgradable_read(&addr("a"), "h", &ct())

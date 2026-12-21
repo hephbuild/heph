@@ -18,7 +18,7 @@
 //! Not a "future" one. `StableRemoteHook` serde-JSON-encodes **every** event
 //! across the plugin seam to out-of-process hooks
 //! (`crates/plugin-stabby/src/load_stable.rs`), and a plugin cdylib such as
-//! `plugin-gh-cdylib` ships as its own release artifact, pinned by manifest URL
+//! the CI-report plugin's ships as its own release artifact, pinned by manifest URL
 //! independently of which `heph` binary the user runs. **Host/plugin version
 //! skew is therefore a normal, reachable state**, and a skewed pair still loads
 //! successfully at `dlopen` — the ABI check covers the `StreamItem` envelope,
@@ -79,7 +79,7 @@
 //! before it settles — cancellation, a lock or local mirror error) and
 //! [`CacheHitRebuilt`](BuildEventKind::CacheHitRebuilt) (a hit taken back), and
 //! nothing else. [`CacheCounts`] is that fold; every surface heph ships (the
-//! TUI, the GitHub Actions report, telemetry) uses it, and a hook should too.
+//! TUI, the CI report, telemetry) uses it, and a hook should too.
 //! Local hits + remote hits + misses is the number of cacheable targets the
 //! request resolved.
 //!
@@ -461,7 +461,7 @@ pub enum BuildEventKind {
         ///
         /// Not skew-safe in the other direction: a consumer that predates
         /// it reads a duplicate end as one more failure and double-counts
-        /// the culprit. `plugin-gh` therefore ships with the host it reads
+        /// the culprit. The CI-report plugin therefore ships with the host it reads
         /// (`docs/GHA_REPORTING.md`, §7.1).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         duplicate: bool,
@@ -3635,9 +3635,9 @@ mod tests {
     fn credential_refresh_round_trips_and_old_decoders_see_unknown() {
         let failed = |reason, remedy: &[&str]| {
             BuildEventKind::CredentialRefresh(Box::new(CredentialRefreshData {
-                credential: "//auth:gcp".into(),
+                credential: "//auth:cloud".into(),
                 consumer: "//d:deploy".into(),
-                files: vec!["kubeconfig".into()],
+                files: vec!["toolconfig".into()],
                 via: RefreshVia::File,
                 old_expires_at: Some(100),
                 new_expires_at: Some(100),
@@ -3653,9 +3653,9 @@ mod tests {
         for kind in [
             failed(
                 RefreshFailReason::LoginRequired {
-                    command: "heph auth login //auth:gcp".into(),
+                    command: "heph auth login //auth:cloud".into(),
                 },
-                &["heph", "auth", "login", "//auth:gcp"],
+                &["heph", "auth", "login", "//auth:cloud"],
             ),
             failed(RefreshFailReason::TimedOut, &[]),
             BuildEventKind::CredentialRefresh(Box::new(CredentialRefreshData {

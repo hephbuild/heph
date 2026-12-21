@@ -181,9 +181,9 @@ fn login_env_is_allowlist_plus_display() {
             "HOME" => "/home/u",
             "DISPLAY" => ":0",
             "BROWSER" => "firefox",
-            "AWS_PROFILE" => "prod",
+            "TOOL_PROFILE" => "prod",
             "HTTPS_PROXY" => "http://proxy:3128",
-            "CLOUDSDK_CONFIG" => "/elsewhere",
+            "TOOL_CONFIG" => "/elsewhere",
             _ => return None,
         };
         Some(OsString::from(value))
@@ -241,15 +241,15 @@ fn login_env_is_allowlist_plus_display() {
 fn pass_env_goes_under_own_env() {
     let host = |name: &str| match name {
         "HTTPS_PROXY" => Some(OsString::from("http://p")),
-        "AWS_CA_BUNDLE" => Some(OsString::from("/host/ca.pem")),
+        "TOOL_CA_BUNDLE" => Some(OsString::from("/host/ca.pem")),
         _ => None,
     };
-    let mut own = vec![("AWS_CA_BUNDLE".to_owned(), "/mine.pem".to_owned())];
+    let mut own = vec![("TOOL_CA_BUNDLE".to_owned(), "/mine.pem".to_owned())];
     add_pass_env(
         &mut own,
         &[
             "HTTPS_PROXY".to_owned(),
-            "AWS_CA_BUNDLE".to_owned(),
+            "TOOL_CA_BUNDLE".to_owned(),
             "NO_PROXY".to_owned(),
         ],
         host,
@@ -258,7 +258,7 @@ fn pass_env_goes_under_own_env() {
         own,
         [
             ("HTTPS_PROXY".to_owned(), "http://p".to_owned()),
-            ("AWS_CA_BUNDLE".to_owned(), "/mine.pem".to_owned()),
+            ("TOOL_CA_BUNDLE".to_owned(), "/mine.pem".to_owned()),
         ]
     );
 }

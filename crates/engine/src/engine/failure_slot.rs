@@ -2848,7 +2848,7 @@ mod tests {
         }
         // Nothing is held now: lookups at new keys, each released at once,
         // grow the map to its next prune, which drops it below its
-        // high-water mark (FQ r2).
+        // high-water mark (FQ round 2).
         let len = || {
             engine
                 .failure_slots

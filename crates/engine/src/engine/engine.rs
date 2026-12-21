@@ -360,7 +360,7 @@ pub struct Engine {
     /// runner — it emits a `runner.json` naming `session` with the argv that
     /// enters its environment, and the descriptor passing, cancellation and
     /// pooling are shared. Both in-tree plugins that run targets somewhere else
-    /// (devenv, oci) work that way, which is why there is no ABI surface for a
+    /// (a dev shell, a container) work that way, which is why there is no ABI surface for a
     /// plugin-exported runner.
     ///
     /// Held behind an `Arc` so `install_exec_runner_host` can hand the resolver

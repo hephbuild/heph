@@ -3,7 +3,7 @@
 //! presentation reads.
 //!
 //! The rows here present through `auth`'s own template. The rows that present
-//! through a vendor plugin's presenter (aws, gh, oci, gcp, kubernetes) are
+//! through a vendor plugin's presenter (a cloud, a forge, a registry) are
 //! `vendor_kind_matching` in `crates/e2e/tests/e2e/credential_kinds.rs`.
 
 use super::keys_golden::{call, list, map, s};
