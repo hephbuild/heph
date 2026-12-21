@@ -5,11 +5,12 @@
 //! never substitute it themselves. Two steps:
 //!
 //! - **The address's args**, on every target, must each be a declared param,
-//!   one of the provider's address args ([`Provider::address_args`]: plugin-go's
-//!   `os`, fs's `f`), or an arg the provider lists the target with
-//!   (`TargetMeta::listed_args`), and a param's value must be a
-//!   [`ParamValue`]. A target with no params takes only its provider's args;
-//!   a BUILD target, whose provider declares none, takes no args at all.
+//!   or one of its address args (the target's own when its meta names them,
+//!   [`TargetMeta::address_args`]: plugin-go's probe's `tool`; else its
+//!   provider's, [`Provider::address_args`]: fs's `f`), and a param's value
+//!   must be a [`ParamValue`]. A target with no params takes only its
+//!   address args; a BUILD target, whose provider declares none and which
+//!   cannot name its own, takes no args at all.
 //! - **`${param:<name>}`** in the config of a target that declares params is
 //!   replaced by the bound value, or the default. Only in a field whose
 //!   [`DriverField::deferred`] says it is data; anywhere else it could choose
@@ -23,6 +24,12 @@
 //!
 //! [`DriverField::deferred`]: hplugin::driver::DriverField::deferred
 //! [`Provider::address_args`]: hplugin::provider::Provider::address_args
+//! [`TargetMeta::address_args`]: hplugin::provider::TargetMeta::address_args
+//!
+//! A provider may also refuse an arg itself ([`GetError::ArgRefused`]);
+//! [`refused_by_provider`] says it as this check would.
+//!
+//! [`GetError::ArgRefused`]: hplugin::provider::GetError::ArgRefused
 
 use hcore::diagnostic::{Diagnostic, Hint, HintKind, Stage};
 use hcore::htvalue::Value;
@@ -33,7 +40,7 @@ use hplugin::error::{BindForm, FamilyUnbound, TargetFailure};
 use hplugin::param_ref::{
     PARAM_OPEN, claimed_in, claims, mentions, nested_claim, refused_outside_deferrable,
 };
-use hplugin::provider::{TargetMeta, TargetSpec};
+use hplugin::provider::{ArgRefused, TargetMeta, TargetSpec};
 use std::fmt;
 
 /// Why a target's params refused its address or its config. Matched by type,
@@ -55,9 +62,9 @@ pub enum ParamError {
         /// the arg. A `Box<str>`, not a `String`, to keep the error within
         /// `result_large_err`'s bound.
         provider: Box<str>,
-        /// The args its provider gives it, sorted: the provider's address
-        /// args ([`Provider::address_args`]) and those the target is listed
-        /// with, less any that is also a param.
+        /// Its address args, sorted: its own when its meta names them
+        /// (`TargetMeta::address_args`), else the provider's
+        /// ([`Provider::address_args`]), less any that is also a param.
         ///
         /// [`Provider::address_args`]: hplugin::provider::Provider::address_args
         provider_args: Vec<String>,
@@ -179,8 +186,9 @@ impl fmt::Display for Names<'_> {
     }
 }
 
-/// Check `spec.addr`'s args against `meta`'s params and the `address_args`
-/// (sorted) of `provider`, the provider whose `get` answered it, and
+/// Check `spec.addr`'s args against `meta`'s params and the address args
+/// the target takes: `meta`'s own when it names them, else `address_args`
+/// (sorted) of `provider`, the provider whose `get` answered it; and
 /// substitute `${param:…}` into the config. `schema` is asked for the
 /// driver's schema only once a reference has been found.
 ///
@@ -249,14 +257,19 @@ pub(crate) fn apply(
     Ok(spec)
 }
 
-/// Every arg is a declared param with a valid value, one of the provider's
-/// `address_args` (sorted), or an arg the target is listed with.
+/// Every arg is a declared param with a valid value, or an address arg the
+/// target takes: `meta`'s own, else the provider's `address_args` (sorted).
 fn check_args(
     addr: &Addr,
     meta: Option<&TargetMeta>,
     provider: &str,
     address_args: &[Box<str>],
 ) -> Result<(), ParamError> {
+    let own = meta.and_then(|m| m.address_args.as_ref());
+    let takes = |k: &str| match own {
+        Some(own) => own.contains(k),
+        None => address_args.binary_search_by(|a| (**a).cmp(k)).is_ok(),
+    };
     for (k, v) in &addr.args {
         if let Some((name, _)) = meta.and_then(|m| m.params.get_key_value(k.as_str())) {
             ParamValue::check(v).map_err(|rule| ParamError::InvalidValue {
@@ -267,18 +280,62 @@ fn check_args(
                     rule,
                 },
             })?;
-        } else if address_args
-            .binary_search_by(|a| (**a).cmp(k.as_str()))
-            .is_err()
-            && !meta.is_some_and(|m| m.listed_args.contains(k.as_str()))
-        {
+        } else if !takes(k) {
             return Err(undeclared_arg(addr, k, meta, provider, address_args));
         }
     }
     Ok(())
 }
 
-/// The refusal of `arg`, naming everything `addr`'s target takes.
+/// The refusal `provider`'s `get` made of one of `addr`'s args
+/// ([`GetError::ArgRefused`]), as the engine's own check would have said it:
+/// what it takes, sorted, an arg that is also a param said once, as a param,
+/// and the required params `addr` leaves unbound.
+///
+/// [`GetError::ArgRefused`]: hplugin::provider::GetError::ArgRefused
+pub(crate) fn refused_by_provider(addr: &Addr, provider: &str, r: ArgRefused) -> ParamError {
+    let mut declared = r.params;
+    declared.sort_unstable();
+    declared.dedup();
+    let mut provider_args: Vec<String> = r
+        .address_args
+        .into_iter()
+        .filter(|a| declared.binary_search_by(|p| p.as_str().cmp(a)).is_err())
+        .collect();
+    provider_args.sort_unstable();
+    provider_args.dedup();
+    let mut required: Vec<ParamName> = r
+        .required
+        .into_iter()
+        .filter(|p| !addr.args.contains_key(p.as_str()))
+        .collect();
+    required.sort_unstable();
+    required.dedup();
+    ParamError::UndeclaredArg {
+        addr: addr.clone(),
+        arg: r.arg,
+        declared,
+        provider: provider.into(),
+        provider_args,
+        required,
+    }
+}
+
+/// Whether `e` says `addr` names no target: no provider has one by that
+/// name ([`TargetNotFoundError`] anywhere in the chain), or the target that
+/// answers it takes no such arg ([`refused_arg`]). What gc and the matcher
+/// walks read as "gone"; any other error is a failure to resolve, not an
+/// absence.
+///
+/// [`TargetNotFoundError`]: crate::engine::error::TargetNotFoundError
+pub(crate) fn names_no_target(addr: &Addr, e: &anyhow::Error) -> bool {
+    hcore::hmemoizer::downcast_chain_ref::<crate::engine::error::TargetNotFoundError>(e).is_some()
+        || refused_arg(addr, e).is_some()
+}
+
+/// The refusal of `arg`, naming everything `addr`'s target takes: its
+/// params, and its address args (`meta`'s own, else the provider's
+/// `address_args`) less those.
 fn undeclared_arg(
     addr: &Addr,
     arg: &str,
@@ -289,18 +346,22 @@ fn undeclared_arg(
     let declared: Vec<ParamName> = meta
         .map(|m| m.params.keys().cloned().collect())
         .unwrap_or_default();
-    let mut provider_args: Vec<String> = address_args
-        .iter()
-        .map(|a| &**a)
-        .chain(
-            meta.into_iter()
-                .flat_map(|m| m.listed_args.iter().map(|a| &**a)),
-        )
-        .filter(|a| !meta.is_some_and(|m| m.params.contains_key(*a)))
-        .map(str::to_owned)
-        .collect();
-    provider_args.sort_unstable();
-    provider_args.dedup();
+    let not_a_param = |a: &&str| !meta.is_some_and(|m| m.params.contains_key(*a));
+    // Both sorted and distinct, so the result is too.
+    let provider_args: Vec<String> = match meta.and_then(|m| m.address_args.as_ref()) {
+        Some(own) => own
+            .iter()
+            .map(|a| &**a)
+            .filter(not_a_param)
+            .map(str::to_owned)
+            .collect(),
+        None => address_args
+            .iter()
+            .map(|a| &**a)
+            .filter(not_a_param)
+            .map(str::to_owned)
+            .collect(),
+    };
     ParamError::UndeclaredArg {
         addr: addr.clone(),
         arg: arg.to_owned(),
@@ -787,9 +848,9 @@ mod tests {
         assert!(std::ptr::eq(before, run_of(&out)));
     }
 
-    /// A target with no params takes only its provider's args: any other arg
-    /// is refused, with no meta, with a meta that declares only a doc, and
-    /// with one that lists the target under a provider arg.
+    /// A target with no params takes only its address args, any other arg
+    /// is refused: its provider's with no meta and with a meta that declares
+    /// only a doc, and its own with one that names them.
     #[test]
     fn no_params_refuses_any_arg() {
         let doc_only = TargetMeta::check(&MetaDecl {
@@ -799,16 +860,16 @@ mod tests {
         .expect("valid")
         .meta
         .expect("a doc");
-        let listed = TargetMeta::check(&MetaDecl {
+        let own = TargetMeta::check(&MetaDecl {
             doc: Some("Title".to_owned()),
-            listed_args: vec!["v".to_owned()],
+            address_args: Some(vec!["f".to_owned(), "v".to_owned()]),
             ..MetaDecl::default()
         })
         .expect("valid")
         .meta
-        .expect("listed args");
+        .expect("own args");
         let provider: &[Box<str>] = &["f".into()];
-        for meta in [None, Some(&doc_only), Some(&listed)] {
+        for meta in [None, Some(&doc_only), Some(&own)] {
             let err = super::apply(spec("//p:t@goos=linux", &[]), meta, "go", provider, schema)
                 .err()
                 .expect("an arg on a target without params");
@@ -825,7 +886,7 @@ mod tests {
                     assert_eq!(&**answered_by, "go");
                     assert!(declared.is_empty(), "{declared:?}");
                     assert!(required.is_empty(), "{required:?}");
-                    let want: &[&str] = if meta.is_some_and(|m| !m.listed_args.is_empty()) {
+                    let want: &[&str] = if meta.is_some_and(|m| m.address_args.is_some()) {
                         &["f", "v"]
                     } else {
                         &["f"]
@@ -837,14 +898,11 @@ mod tests {
             super::apply(spec("//p:t@f=x", &[]), meta, "go", provider, schema)
                 .expect("the provider's own arg");
         }
-        super::apply(
-            spec("//p:t@v=x", &[]),
-            Some(&listed),
-            "go",
-            provider,
-            schema,
-        )
-        .expect("a listed arg");
+        super::apply(spec("//p:t@v=x", &[]), Some(&own), "go", provider, schema)
+            .expect("the target's own arg");
+        super::apply(spec("//p:t@v=x", &[]), None, "go", provider, schema)
+            .err()
+            .expect("not the provider's");
 
         let err = apply(spec("//p:t@x=1", &[]), None, schema)
             .err()
@@ -922,16 +980,17 @@ mod tests {
             "{err:?}"
         );
 
-        // A listed arg is the provider's own.
-        let listed = TargetMeta::check(&MetaDecl {
+        // An address arg the target names as its own is accepted beside its
+        // params.
+        let own = TargetMeta::check(&MetaDecl {
             params: vec![("port".to_owned(), Some("1".to_owned()))],
-            listed_args: vec!["v".to_owned()],
+            address_args: Some(vec!["v".to_owned()]),
             ..MetaDecl::default()
         })
         .expect("valid")
         .meta
         .expect("params");
-        apply(spec("//p:t@v=x", &[]), Some(&listed), schema).expect("a listed arg");
+        apply(spec("//p:t@v=x,port=2", &[]), Some(&own), schema).expect("an own arg");
     }
 
     /// An arg the provider declares as its own is accepted on any of its
@@ -939,20 +998,13 @@ mod tests {
     #[test]
     fn provider_address_args_accepted() {
         let provider: &[Box<str>] = &["f".into(), "v".into()];
-        let listed = TargetMeta::check(&MetaDecl {
-            params: vec![("port".to_owned(), Some("1".to_owned()))],
-            listed_args: vec!["vp".to_owned()],
-            ..MetaDecl::default()
-        })
-        .expect("valid")
-        .meta
-        .expect("params");
-        for addr in ["//p:t@f=x", "//p:t@v=x,vp=y", "//p:t@f=a,port=2"] {
-            super::apply(spec(addr, &[]), Some(&listed), "go", provider, schema).expect(addr);
+        let params = meta(&[("port", Some("1"))]);
+        for addr in ["//p:t@f=x", "//p:t@v=x,f=y", "//p:t@f=a,port=2"] {
+            super::apply(spec(addr, &[]), Some(&params), "go", provider, schema).expect(addr);
         }
         let err = super::apply(
             spec("//p:t@x=1", &[]),
-            Some(&listed),
+            Some(&params),
             "go",
             provider,
             schema,
@@ -968,14 +1020,14 @@ mod tests {
             } => {
                 assert_eq!(arg, "x");
                 assert!(declared.iter().map(ParamName::as_str).eq(["port"]));
-                assert_eq!(provider_args, &["f", "v", "vp"]);
+                assert_eq!(provider_args, &["f", "v"]);
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(
             err.to_string(),
             "//p:t@x=1: `x` is not an arg of this target; it takes only its params `port` \
-             and its provider's args `f`, `v`, `vp`"
+             and its provider's args `f`, `v`"
         );
     }
 

@@ -2336,7 +2336,7 @@ provider_state(provider = "go", root = "src", strict = True)
                     let msg = format!("{e:#}");
                     assert!(msg.contains("broken here"), "{name}: {msg}");
                 }
-                Err(NotFound) => panic!("{name}: NotFound"),
+                Err(e) => panic!("{name}: {e:?}"),
                 Ok(_) => panic!("{name}: resolved"),
             }
         }

@@ -6,7 +6,8 @@
 //!
 //! - [`Engine::gc_all`] — the `heph gc` sweep. For every `(addr, hashin)` group
 //!   in the cache: if the target no longer resolves (`get_spec` →
-//!   `TargetNotFoundError`) every revision is dropped; otherwise the target is
+//!   `TargetNotFoundError`, or a refusal of the address's own args) every
+//!   revision is dropped; otherwise the target is
 //!   trimmed to its `cache.history` newest revisions.
 //! - [`Engine::try_trim_after_write`] — the post-write trim. Non-blocking: it
 //!   trims the just-written target only if its lock is free, and never deletes
@@ -37,13 +38,11 @@
 
 use crate::engine::Engine;
 use crate::engine::cache_db_space::{CompactAction, CompactReport};
-use crate::engine::error::TargetNotFoundError;
 use crate::engine::event::BuildEventKind;
 use crate::engine::local_cache::{Existence, MANIFEST_CURRENT};
 use crate::engine::request_state::RequestState;
 use crate::engine::result_lock::TargetGuard;
 use anyhow::{Context, Result};
-use hcore::hmemoizer::downcast_chain_ref;
 use hmodel::htaddr::{Addr, parse_addr};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -898,7 +897,9 @@ impl Engine {
     /// to [`Decision::Skip`] (logged) so the sweep keeps going.
     async fn gc_decide(self: Arc<Self>, rrs: Arc<RequestState>, addr: &Addr) -> Decision {
         match Arc::clone(&self).get_spec(rrs.clone(), addr).await {
-            Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => Decision::Orphan,
+            // No target, or its target takes no such arg (`skip_unresolvable`),
+            // e.g. a variant arg a provider stopped reading.
+            Err(e) if crate::engine::params::names_no_target(addr, &e) => Decision::Orphan,
             Err(e) => {
                 tracing::warn!(%addr, error = %format!("{e:#}"), "gc: get_spec failed, skipping target");
                 Decision::Skip
@@ -2274,6 +2275,69 @@ mod tests {
         assert_eq!(stats.bytes_removed, 8);
         assert!(!present(&engine, &a, "h1"));
         assert!(!present(&engine, &a, "h2"));
+    }
+
+    /// #772: an entry whose address its target refuses (an arg it no longer
+    /// reads, e.g. a variant arg from before variants) names no target
+    /// either, so it is an orphan as one nobody knows is — not a resolution
+    /// failure kept forever. Whether the provider refused it
+    /// (`GetError::ArgRefused`) or the engine's own check against what the
+    /// target takes did.
+    #[tokio::test]
+    async fn gc_all_drops_entries_whose_args_are_refused() {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        let a = hmodel::htaddr::parse_addr("//pkg:t@goos=linux").expect("addr");
+        let by_provider = Faults {
+            refuse: vec![(
+                a.clone(),
+                hplugin::provider::ArgRefused {
+                    arg: "goos".to_owned(),
+                    address_args: vec!["v".to_owned()],
+                    params: vec![],
+                    required: vec![],
+                },
+            )],
+            ..Default::default()
+        };
+        // The static target exists under this very address; the provider
+        // takes no arg and the target declares no param, so the engine's
+        // own check refuses `goos`.
+        let by_engine = Faults {
+            address_args: Some(vec![]),
+            ..Default::default()
+        };
+        let own_target = vec![hbuiltins::pluginstatictarget::Target {
+            addr: a.format(),
+            driver: "exec".to_owned(),
+            ..Default::default()
+        }];
+        for (who, targets, faults) in [
+            ("provider", vec![], by_provider),
+            ("engine", own_target, by_engine),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut engine = {
+                let _rt = crate::engine::test_rt_enter();
+                Engine::new(Config {
+                    parallelism: None,
+                    ..Config::for_tests(dir.path())
+                })
+                .expect("engine")
+            };
+            let provider = FaultProvider::new(targets, faults).expect("provider");
+            engine
+                .register_provider(move |_| Box::new(provider))
+                .expect("register");
+            let engine = Arc::new(engine);
+            write_revision(&engine, &a, "h1", 100, &["o.tar"]);
+
+            let stats = Arc::clone(&engine)
+                .gc_all(engine.new_state())
+                .await
+                .expect("gc_all");
+            assert_eq!(stats.orphan_targets_removed, 1, "refused by the {who}");
+            assert!(!present(&engine, &a, "h1"), "refused by the {who}");
+        }
     }
 
     /// An orphan revision something is still reading survives the sweep — `heph

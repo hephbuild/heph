@@ -450,14 +450,15 @@ pub struct GetRequest {
 }
 pub struct GetResponse {
     pub target_spec: TargetSpec,
-    /// The target's `doc`/`params`/`attach`/`debug`, beside the spec so no
-    /// driver ever receives it (I1). `None` for a target that declares none
-    /// of them, which costs no allocation.
+    /// The target's `doc`/`params`/`attach`/`debug` and the address args it
+    /// takes ([`TargetMeta::address_args`]), beside the spec so no driver
+    /// ever receives it (I1). `None` for a target that declares none of
+    /// them, which costs no allocation.
     pub meta: Option<Arc<TargetMeta>>,
 }
 
 impl GetResponse {
-    /// A response with no metadata.
+    /// A response with no metadata, taking its provider's address args.
     pub fn new(target_spec: TargetSpec) -> Self {
         Self {
             target_spec,
@@ -480,14 +481,38 @@ pub struct ProbeResponse {
 }
 
 pub enum GetError {
+    /// The provider has no such target; the engine asks the next one.
     NotFound,
+    /// The provider has a target by this name, and it does not take one of
+    /// the address's args. The engine asks the next provider, as for
+    /// [`GetError::NotFound`]; when none answers, it reports the refusal
+    /// (typed, naming the target and what it takes) rather than a
+    /// not-found. Return it, rather than `NotFound`, when the name is the
+    /// provider's own and an arg is the only reason it cannot answer.
+    ArgRefused(ArgRefused),
     Other(anyhow::Error),
+}
+
+/// What [`GetError::ArgRefused`] says: the arg, and everything the target
+/// takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgRefused {
+    /// The address's arg the target does not take.
+    pub arg: String,
+    /// The address args the target takes, in any order.
+    pub address_args: Vec<String>,
+    /// The params the target declares, in any order.
+    pub params: Vec<hmodel::htaddr::ParamName>,
+    /// The params among `params` that have no default, in any order: the
+    /// ones an address must bind.
+    pub required: Vec<hmodel::htaddr::ParamName>,
 }
 
 impl std::fmt::Debug for GetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GetError::NotFound => write!(f, "GetError::NotFound"),
+            GetError::ArgRefused(r) => write!(f, "GetError::ArgRefused({r:?})"),
             GetError::Other(e) => write!(f, "GetError::Other({:#})", e),
         }
     }
@@ -610,11 +635,16 @@ pub trait Provider: Send + Sync {
     /// the provider is registered.
     ///
     /// The engine checks every address against it at `get`, for every
-    /// provider: an arg is accepted only when it is one of these, an arg the
-    /// target is listed with ([`TargetMeta::listed_args`]), or a param the
-    /// target declares. Anything else is refused, typed, naming what is
+    /// provider: an arg is accepted only when it is one of these (or of the
+    /// target's own, below) or a param the target declares. Anything else
+    /// is refused, typed, naming what is
     /// accepted. Default: none, so a provider's targets take only their
     /// params.
+    ///
+    /// It is the default for the provider's targets: one whose
+    /// [`TargetMeta::address_args`] is set takes those instead, so a
+    /// provider whose targets read different args names each target's own
+    /// rather than the union of all of them.
     fn address_args(&self) -> Vec<String> {
         Vec::new()
     }
