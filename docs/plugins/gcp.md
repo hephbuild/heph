@@ -24,7 +24,7 @@ It is not built into heph. `<version>` is a heph release, and the
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 
-`heph tool plugins` lists it once it loads, with its functions
+`heph tool plugin list` lists it once it loads, with its functions
 (`heph.gcp.access_token`, …), and `heph inspect functions` prints each one's
 documentation. The CI recipes below also call `heph.gh.actions_id_token`, which
 needs the [`gh` plugin](gh.md#setup) in `plugins:` too.
@@ -751,7 +751,7 @@ caches:
 either rather than ignoring it.
 
 **`https://storage.googleapis.com/…` stays a plain HTTP cache.** The plugin
-claims no `https://` host (`heph tool plugins` lists none under its backend,
+claims no `https://` host (`heph tool plugin list` lists none under its backend,
 and `--json` has an empty `cache_backends[].https_hosts`): a public bucket
 read over plain HTTP, unsigned,
 worked before the backend moved into the plugin and still does. A bucket that
@@ -921,7 +921,7 @@ command sees and how to read the warning when it still fails are in
 - `heph auth status` says which credentials apply here; `heph auth explain
   //auth:gcp` prints the whole chain: each source, why it was skipped, which
   won, and under each source what it yields against what its presentation
-  accepts. `heph tool plugins` shows whether `gcp` (and `gh`, for the CI
+  accepts. `heph tool plugin list` shows whether `gcp` (and `gh`, for the CI
   half) loaded.
 - The plugin is not configured: `heph.gcp.access_token: no plugin named
   "gcp"; …` and ``A plugin's functions exist once the workspace configures

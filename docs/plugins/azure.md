@@ -26,7 +26,7 @@ It is not built into heph. `<version>` is a heph release, and the
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 
-`heph tool plugins` lists it once it loads, with `heph.azure.workload` and the
+`heph tool plugin list` lists it once it loads, with `heph.azure.workload` and the
 cache schemes it serves (`--json`: `cache_backends[].schemes`), and `heph
 inspect functions` prints the function's documentation.
 
@@ -254,7 +254,7 @@ unsigned, and the error gives the `az://` form:
 
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
 
-`heph tool plugins` shows these suffixes under `azure`'s backend (`--json`:
+`heph tool plugin list` shows these suffixes under `azure`'s backend (`--json`:
 `cache_backends[].https_hosts`).
 
 Without the plugin, such a URI is a plain HTTP cache, as any `https://` one
@@ -433,13 +433,13 @@ command sees and how to read the warning when it still fails are in
 
 ## Troubleshooting
 
-- `heph tool plugins` shows whether `azure` loaded and that it serves `az://`.
+- `heph tool plugin list` shows whether `azure` loaded and that it serves `az://`.
   `heph auth explain //auth:azure` prints the chain: each source, why it was
   skipped, which won, and what it yields against what the presentation reads.
 - The plugin is not configured, for a cache:
 
   ```
-  remote cache `shared` uses the scheme `az://`, which no configured plugin provides: add the plugin that provides `az://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
+  remote cache `shared` uses the scheme `az://`, which no configured plugin provides: add the plugin that provides `az://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugin list` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
   ```
   <!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
 

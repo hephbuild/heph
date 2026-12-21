@@ -326,7 +326,7 @@ fn workspace_with_a_missing_backend(remote: &Path) -> hcore::fsutil::TempDir {
 }
 
 /// D23, D13: the engine `heph auth` and `heph query` build (and the graph
-/// `inspect`s, `heph log`, `heph tool plugins`) leaves the cache whose plugin
+/// `inspect`s, `heph log`, `heph tool plugin list`) leaves the cache whose plugin
 /// is missing out with a warning naming it, and keeps the uncredentialed one,
 /// which still serves: a second workspace, with an empty local cache, reads
 /// the first's output from it, as login's step 1 fetches its tools. The strict

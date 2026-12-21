@@ -367,7 +367,7 @@ impl PoolValue {
 /// `uri` selects the backend by scheme. The core serves `http(s)://`, plus
 /// `memory://` and `file://` for tests/local use; every other scheme is served
 /// by the plugin backend that declares it, which must be listed under
-/// `plugins:` (`heph tool plugins` lists the schemes each configured plugin
+/// `plugins:` (`heph tool plugin list` lists the schemes each configured plugin
 /// serves). Parsing never checks that: a scheme no plugin declares fails when
 /// the engine starts. `read`/`write` gate whether the cache is consulted on
 /// lookups and pushed to on writes; both default to `true`.
@@ -404,7 +404,7 @@ pub struct RemoteCacheConfig {
     pub concurrency: usize,
     /// The backend's `endpoint` option: the base URL of the service to talk
     /// to, e.g. `http://localhost:9000`. Passed to the cache's backend plugin;
-    /// see its docs (`heph tool plugins`).
+    /// see its docs (`heph tool plugin list`).
     pub endpoint: Option<String>,
     /// The backend's `region` option: the region to sign requests for.
     /// Passed to the cache's backend plugin; see its docs.
@@ -444,7 +444,7 @@ pub struct RemoteCacheConfigPatch {
     pub concurrency: Option<usize>,
     /// Passed to the cache's backend plugin as its `endpoint` option, e.g. the
     /// base URL of a compatible service on another host. See the plugin's
-    /// docs (`heph tool plugins`); core's own schemes take none.
+    /// docs (`heph tool plugin list`); core's own schemes take none.
     #[serde(default)]
     pub endpoint: Option<String>,
     /// Passed to the cache's backend plugin as its `region` option, e.g. the

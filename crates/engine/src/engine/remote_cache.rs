@@ -686,7 +686,7 @@ impl Unsigned {
 /// The end of [`auth_warning`] for an `https://` cache sent unsigned.
 const UNSIGNED_HTTPS_HINT: &str = " The cache has no `credential:`, so its requests are \
     unsigned: if its host is a cloud object store, write the URI on the scheme the store's \
-    plugin serves and add that plugin to `plugins:` (`heph tool plugins` lists the schemes \
+    plugin serves and add that plugin to `plugins:` (`heph tool plugin list` lists the schemes \
     each configured plugin serves)";
 
 /// The start of [`auth_warning`]'s end for a plugin cache sent unsigned;
@@ -4114,7 +4114,7 @@ mod tests {
                 "for the rest of this run. The cache has no `credential:`, so its requests \
                  are unsigned: if its host is a cloud object store, write the URI on the \
                  scheme the store's plugin serves and add that plugin to `plugins:` (`heph \
-                 tool plugins` lists the schemes each configured plugin serves)"
+                 tool plugin list` lists the schemes each configured plugin serves)"
             ),
             "{msg}"
         );

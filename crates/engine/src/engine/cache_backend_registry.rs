@@ -94,7 +94,7 @@ impl std::fmt::Display for CloudHostUri {
         }
         write!(
             f,
-            ", which the cache backend `{}` serves (`heph tool plugins` lists the schemes each \
+            ", which the cache backend `{}` serves (`heph tool plugin list` lists the schemes each \
              configured plugin serves; see {WHO_SERVES_A_SCHEME})",
             self.component
         )
@@ -252,7 +252,7 @@ impl MissingCacheBackend {
         format!(
             "add the plugin that provides `{scheme}://` to `plugins:` in `.hephconfig` (its \
              environment variables are read by that plugin once it is configured), or remove \
-             the cache `{cache}` from `caches:` (`heph tool plugins` lists what each configured \
+             the cache `{cache}` from `caches:` (`heph tool plugin list` lists what each configured \
              plugin provides; see {WHO_SERVES_A_SCHEME})",
             cache = self.cache,
             scheme = self.scheme,
@@ -664,7 +664,7 @@ pub(crate) mod tests {
         assert!(msg.contains("remove the cache `ci`"), "{msg}");
         assert!(
             msg.ends_with(
-                "(`heph tool plugins` lists what each configured plugin provides; see \
+                "(`heph tool plugin list` lists what each configured plugin provides; see \
                  \"Who serves a cache's scheme\" in docs/CREDENTIALS.md)"
             ),
             "{msg}"

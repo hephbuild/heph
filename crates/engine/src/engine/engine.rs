@@ -2738,7 +2738,7 @@ mod tests {
             assert_eq!(info.functions, vec!["heph.bundle.from_opts"]);
         }
 
-        /// `heph tool plugins` lists each cache backend under its full name
+        /// `heph tool plugin list` lists each cache backend under its full name
         /// with the schemes it declared, and each presenter and source.
         #[tokio::test]
         async fn plugin_info_lists_backends_presenters_and_sources() {
