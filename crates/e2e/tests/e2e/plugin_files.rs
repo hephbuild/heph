@@ -208,6 +208,7 @@ impl Fx {
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             }],
             ..Config::new(self.root.clone(), home)
         };
