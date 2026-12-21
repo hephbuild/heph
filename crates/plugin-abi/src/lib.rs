@@ -32,6 +32,16 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.27.0 (a break): `ctx.asset`. `StableFunctionRegistry` gains
+/// `asset(name, cancel_key) -> AssetTree` and `cancel_asset(cancel_key)`,
+/// after its existing method: a native plugin reads its own lazy or start-up
+/// assets in-process, the host fetching a lazy one once per engine. A new
+/// vtable method changes the type report of `CreateFn`, which takes the
+/// registry, so `get_stabbied` refuses a 0.26 plugin too. `CreateConfig.name`
+/// becomes normative (the SDK's `plugin_file` builds addresses from it); no
+/// wire field changes. `MIN_PLUGIN_ABI` rises to 0.27.0 and every plugin is
+/// rebuilt (BREAKING for third-party plugins).
+///
 /// 0.26.2 (additive, a patch): `ProviderExecutor::states_at`, the states one
 /// package declares, crosses the seam. `StableExecutor` is unchanged: a
 /// `states_under` call whose prefix is `"\0states_at\0"` followed by the
@@ -549,11 +559,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.26.2";
+pub const ABI_SEMVER: &str = "0.27.0";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
-/// minor (`^0.26.0` = `>=0.26.0, <0.27.0`). A patch is additive, so host and
+/// minor (`^0.27.0` = `>=0.27.0, <0.28.0`). A patch is additive, so host and
 /// plugin may differ in patch either way; a plugin from a later minor is a
 /// break the host cannot know and is refused.
 ///
@@ -562,11 +572,11 @@ pub const ABI_SEMVER: &str = "0.26.2";
 /// structural check passes it and nothing but this check refuses the old
 /// plugin. A test holds `ABI_SEMVER` inside `^MIN_PLUGIN_ABI`, so bumping one
 /// without the other fails.
-pub const MIN_PLUGIN_ABI: &str = "0.26.0";
+pub const MIN_PLUGIN_ABI: &str = "0.27.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.26.2";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.27.0";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with
