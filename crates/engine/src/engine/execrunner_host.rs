@@ -12,7 +12,7 @@ use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputOrigin};
 use crate::engine::expand::RunnerGroupSelection;
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{OutputMatcher, ResultOptions};
+use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
 use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
@@ -300,13 +300,11 @@ impl Engine {
         addr: &Addr,
     ) -> anyhow::Result<RunnerConfig> {
         let formatted = addr.format();
+        // A bare address selects no group, so `result_for` reads them all:
+        // the config *is* the output.
+        let runner = TargetAddr::from(addr.clone());
         let res = Arc::clone(self)
-            .result_addr(
-                Arc::clone(rs),
-                addr,
-                OutputMatcher::All,
-                &ResultOptions::default(),
-            )
+            .result_for(Arc::clone(rs), &runner, &ResultOptions::default())
             .await
             .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
         let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
