@@ -643,6 +643,40 @@ operation, and the next target that misses locally fetches it again (see
 [Remote caches](../CREDENTIALS.md#remote-caches)). The laptop source is
 re-run in place.
 
+### Migrating from ambient credentials
+
+A `gs://` cache that signed with the machine's own login (Application
+Default Credentials, gcloud, the metadata server) now goes out unsigned. To
+keep signing with the login each machine already has, name a credential
+that asks gcloud for it:
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [heph.gcp.access_token(tools = "//@heph/bin:gcloud")],
+    present = heph.gcp.token_env(),
+)
+```
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: gs://acme-heph-cache/main
+    credential: //auth:cache
+```
+
+`//@heph/bin:gcloud` is the `gcloud` on heph's `PATH`. On a laptop the
+source reads `gcloud auth login`. On GitHub Actions, after
+`google-github-actions/auth`, a step runs `gcloud auth login
+--cred-file="$GOOGLE_APPLICATION_CREDENTIALS"`: the source does not see the
+variables the action sets, only what gcloud keeps under `HOME`. A laptop
+with only an ADC login, a self-hosted runner on Google Cloud, what the
+command sees and how to read the warning when it still fails are in
+[Migrating a cloud cache from ambient credentials](../CREDENTIALS.md#migrating-a-cloud-cache-from-ambient-credentials).
+
 ## Troubleshooting
 
 - `heph auth status` says which credentials apply here; `heph auth explain

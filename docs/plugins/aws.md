@@ -670,6 +670,53 @@ operation, and the next target that misses locally fetches it again (see
 [Remote caches](../CREDENTIALS.md#remote-caches)). The SSO source is re-run in
 place.
 
+### Migrating from ambient credentials
+
+An `s3://` cache that signed with the machine's own identity (`AWS_*` keys,
+an `~/.aws` profile or SSO login, the instance role) now goes out unsigned.
+To keep signing with the identity each machine already has, name a
+credential that asks the host's `aws` CLI for it, with the keys a CI job
+exports as a first source:
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [
+        heph.auth.env(["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"], kind = "aws"),
+        heph.auth.exec(
+            ["aws", "configure", "export-credentials", "--format", "process"],
+            fields  = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
+                       "session_token": "SessionToken"},
+            expires = "Expiration",
+            kind    = "aws",
+            login   = [["aws", "sso", "login"]],
+        ),
+    ],
+    present = heph.aws.process(),
+)
+```
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: s3://acme-heph-cache/main
+    region: eu-west-1
+    credential: //auth:cache
+```
+
+The `exec` source finds what the CLI keeps under `HOME` and the instance
+role, but no variable: a profile chosen by `AWS_PROFILE` goes in the
+command (`"--profile", "dev"`). `aws-actions/configure-aws-credentials`
+exports `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_SESSION_TOKEN`, which no source sees; the step that runs heph renames
+them to `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` and `SESSION_TOKEN` for the
+`env` source. The workflow, a long-lived key pair, and how to read the
+warning when it still fails are in
+[Migrating a cloud cache from ambient credentials](../CREDENTIALS.md#migrating-a-cloud-cache-from-ambient-credentials).
+
 ## Troubleshooting
 
 - `heph auth status` says which credentials apply here; `heph auth explain

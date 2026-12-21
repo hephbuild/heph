@@ -1895,6 +1895,261 @@ cache "shared": acquired lazily, at the cache's first remote lookup`; its
 `not_bootstrapped`, `fetching`, `enabled` or `disabled`. `explain` runs no
 build, so it always reports `not_bootstrapped`.
 
+### Migrating a cloud cache from ambient credentials
+
+A `gs://`, `s3://` or Azure cache used to sign with whatever identity the
+machine had: a gcloud or `az` login, an `~/.aws` profile, the identity a CI
+login action left in the job, an instance role. It now signs only with its
+`credential:`. Without one its requests go out unsigned, and a private
+bucket turns the cache off with the `has no credential:` warning above.
+
+The smallest change keeps that identity. Declare a credential whose one
+source asks the cloud's CLI for a token, the way the old backend asked the
+environment, and name it under the cache. You take over nothing: the same
+login signs, on a laptop and in CI, and is now named in the config.
+
+Before:
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: gs://acme-heph-cache/main
+```
+
+After:
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: gs://acme-heph-cache/main
+    credential: //auth:cache
+```
+
+with `//auth:cache` one of the targets below. The cloud's plugin is already
+in `plugins:`, since it serves the scheme.
+
+Adding `credential:` changes no target's cache key: nothing about a
+credential reaches a key, so what the cache already holds is still a hit.
+
+| Cache | Source | Laptop sign-in | GitHub Actions | Kind |
+|---|---|---|---|---|
+| `gs://` | `heph.gcp.access_token`, gcloud's login | `gcloud auth login` | `google-github-actions/auth`, then `gcloud auth login --cred-file` | `bearer` |
+| `s3://` | `aws configure export-credentials`; in CI, `heph.auth.env` | the `[default]` profile, `aws sso login` | `aws-actions/configure-aws-credentials`, keys renamed in the step | `aws` |
+| Azure | `az account get-access-token` | `az login` | `azure/login` | `bearer` |
+
+#### Google Cloud Storage
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [heph.gcp.access_token(tools = "//@heph/bin:gcloud")],
+    present = heph.gcp.token_env(),
+)
+```
+
+`//@heph/bin:gcloud` is the `gcloud` on heph's `PATH`, unpinned. The source
+reads gcloud's user login (`gcloud auth login`), and `heph auth login
+//auth:cache` runs that login. Its token's expiry comes from gcloud
+(`config-helper`), so heph fetches a new one before it ends; see
+[`heph.gcp.access_token`](plugins/gcp.md#hephgcpaccess_token). `present` is
+there because a credential must present something; the cache reads the
+material, not the presentation.
+
+On GitHub Actions, `google-github-actions/auth` writes a credentials file and
+sets `GOOGLE_APPLICATION_CREDENTIALS` and
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to it. The source sees neither
+variable (see "What the command sees", below). One more step logs gcloud in
+with that file, under `HOME`, where the source's gcloud finds it:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  - uses: actions/checkout@v4
+  - uses: google-github-actions/auth@v2
+    with:
+      workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/ci/providers/github
+      service_account: heph-cache@acme.iam.gserviceaccount.com
+  - run: gcloud auth login --cred-file="$GOOGLE_APPLICATION_CREDENTIALS"
+  - run: heph run //app:build
+```
+
+A laptop that only ever ran `gcloud auth application-default login` (the
+remedy the old warning printed) can keep that login instead:
+
+```python
+heph.auth.exec(
+    ["gcloud", "auth", "application-default", "print-access-token"],
+    kind  = "bearer",
+    ttl   = "5m",
+    login = [["gcloud", "auth", "application-default", "login"]],
+)
+```
+
+It prints a bare token and no expiry, so `ttl` is a guess; `5m` is the safe
+one, for the reason given under `config_helper = False` on the gcp page.
+
+On a self-hosted runner on Google Cloud, the instance's service account
+answers on the metadata server, with no CLI. Put this source first; on any
+other machine its probe finds no host and skips it:
+
+```python
+heph.auth.http("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+    headers = {"Metadata-Flavor": "Google"},
+    fields  = {"token": "access_token"}, expires = "expires_in",
+    probe   = "connect")
+```
+
+#### Amazon S3
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [
+        # CI: the keys the login action exported, renamed in the step that
+        # runs heph (below). Skipped wherever the three are not set.
+        heph.auth.env(["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"], kind = "aws"),
+        # Elsewhere: whatever the host's aws CLI resolves under HOME, or
+        # the instance role.
+        heph.auth.exec(
+            ["aws", "configure", "export-credentials", "--format", "process"],
+            fields  = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
+                       "session_token": "SessionToken"},
+            expires = "Expiration",
+            kind    = "aws",
+            login   = [["aws", "sso", "login"]],   # for an SSO profile
+        ),
+    ],
+    present = heph.aws.process(),
+)
+```
+
+The `exec` source asks the CLI for the session it would use itself: the
+`[default]` profile in `~/.aws` (an SSO login, a role it assumes, a key
+pair), or the EC2 instance role. Its expiry is the CLI's `Expiration`.
+
+- A profile chosen by `AWS_PROFILE` in your shell is not seen. Name it in
+  the command (`"--profile", "dev"`) or in `env = {"AWS_PROFILE": "dev"}`,
+  or use `heph.aws.sso_profile`.
+- A long-lived key pair in `~/.aws/credentials` has no session token, so
+  the CLI prints no `SessionToken` and the source fails naming the missing
+  key. Drop the `session_token` line for such a key.
+
+`aws-actions/configure-aws-credentials` exports `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` into the job. No source
+sees them, and an `env` source would read `AWS_ACCESS_KEY_ID` as the field
+`aws_access_key_id`, which is not an `aws` field. Rename them where heph
+runs:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  - uses: actions/checkout@v4
+  - uses: aws-actions/configure-aws-credentials@v4
+    with:
+      role-to-assume: arn:aws:iam::111111111111:role/heph-cache
+      aws-region: eu-west-1
+  - run: |
+      export ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID" \
+             SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY" \
+             SESSION_TOKEN="$AWS_SESSION_TOKEN"
+      heph run //app:build
+```
+
+An `env` source reports no expiry. When the action's session ends (an hour
+by default), S3 refuses the next request and the cache is off for the rest
+of that run.
+
+#### Azure Blob Storage
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [
+        heph.auth.exec(
+            ["az", "account", "get-access-token", "--resource", "https://storage.azure.com/",
+             "--query", "{token: accessToken, expires: to_string(expires_on)}", "--output", "json"],
+            fields  = {"token": "token"},
+            expires = "expires",
+            kind    = "bearer",
+            login   = [["az", "login"]],
+        ),
+    ],
+    present = {"env": {"AZURE_STORAGE_TOKEN": "${token}"}},
+)
+```
+
+The command prints a Blob Storage token for the account `az` is logged in
+as, and its expiry (Azure CLI 2.54 or later; see
+[An Azure access token as a source](plugins/azure.md#an-azure-access-token-as-a-source)).
+`azure/login` runs `az login` on the runner, which keeps the session under
+`~/.azure`, so the same source works in CI with no other step. A
+self-hosted machine with a managed identity runs `az login --identity` once.
+
+#### What the command sees
+
+A source with no `tools` runs the CLI that heph's `PATH` finds, as the old
+backend used whatever was installed. `heph auth explain //auth:cache` says
+so: `exec(aws) from host PATH`. Add `tools` later to pin the CLI (see
+[`exec` with `tools`](#exec-with-tools)).
+
+Its environment is not heph's. It gets `PATH`, `HOME`, `TMPDIR`, `LANG`,
+`LC_ALL` and `TERM`, then the source's own `env` (see
+[The security boundary](#the-security-boundary)). So:
+
+- A login kept under `HOME` is found: `~/.config/gcloud`, `~/.aws`,
+  `~/.azure`.
+- A login or setting held in a variable is not: `AWS_PROFILE`,
+  `AWS_ACCESS_KEY_ID`, `CLOUDSDK_CONFIG`, `CLOUDSDK_CORE_ACCOUNT`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_CONFIG_DIR`. Name a fixed value
+  in the source's `env` (`${workspace}` is the workspace root), as in
+  `env = {"CLOUDSDK_CONFIG": "${workspace}/.gcloud"}`. An `env` value cannot
+  copy a host variable. A secret a CI job holds in a variable is read with
+  an `env` source instead, as the S3 example does.
+
+A source with no `tools`, `runner` or `credentials` is run again in place
+when its material lapses during a run, so a token's hour does not bound a
+long build. One with `tools`, like the gcp example, is too once this process
+has run it; see "Lapsed material is refreshed in place", above.
+
+A job with no login at all, such as a pull request from a fork, cannot
+acquire the credential. Its cache is off for that run and the build goes on
+without it.
+
+#### When it still fails
+
+The warning says which step failed:
+
+- `` The cache has no `credential:`, so its requests are unsigned ``: the
+  cache entry heph used has no `credential:` line. A profile can change a
+  cache entry, so check the one in use.
+- `credential //auth:cache could not be acquired (…)`: the source failed,
+  usually an expired or missing login. Run `heph auth login //auth:cache`,
+  which runs the source's `login`, or sign in with the CLI as before.
+- `credential //auth:cache does not fit the cache: …`: the source yields
+  another kind (an `id_token`, or `bearer` for an S3 cache). Use the source
+  for that cache above.
+- `` authentication failed (…) … To sign in again, run `heph auth login //auth:cache` ``:
+  the store refused the signed request. The identity lacks a role on the
+  bucket (for writes too, unless the cache has `write: false`), or its token
+  expired.
+
+`(HEPH_LOG=debug shows the full error)` at the end of a warning means the
+reason was cut to one line; `HEPH_LOG=debug` prints the whole error.
+`heph auth explain //auth:cache` prints the chain: which source applied
+here, why the others were skipped, and the caches that name the credential.
+
 ## Drivers that read a presentation in-process
 
 A driver that speaks its protocol in-process, rather than spawning a tool,

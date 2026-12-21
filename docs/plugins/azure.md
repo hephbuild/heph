@@ -370,6 +370,48 @@ it cannot be re-run under a target's lock: the cache sits out that one
 operation and the next target that misses locally fetches it again (see
 [Remote caches](../CREDENTIALS.md#remote-caches)).
 
+### Migrating from ambient credentials
+
+An Azure cache that signed with the machine's own identity (an `az login`,
+a managed identity, an account key) now goes out unsigned. To keep signing
+with the `az` login each machine already has, name a credential that asks
+the host's `az` for a storage token:
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [
+        heph.auth.exec(
+            ["az", "account", "get-access-token", "--resource", "https://storage.azure.com/",
+             "--query", "{token: accessToken, expires: to_string(expires_on)}", "--output", "json"],
+            fields  = {"token": "token"},
+            expires = "expires",
+            kind    = "bearer",
+            login   = [["az", "login"]],
+        ),
+    ],
+    present = {"env": {"AZURE_STORAGE_TOKEN": "${token}"}},
+)
+```
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: az://heph-cache@acmecache.blob.core.windows.net/main
+    credential: //auth:cache
+```
+
+The source has no `tools`, so it runs the `az` on heph's `PATH`, and reads
+the login `az` keeps under `~/.azure`. `azure/login` runs `az login` on the
+runner, so the same source works on GitHub Actions with no other step. A
+machine with a managed identity runs `az login --identity` once. An account
+key or SAS has no replacement: the cache takes `bearer` material only. What the
+command sees and how to read the warning when it still fails are in
+[Migrating a cloud cache from ambient credentials](../CREDENTIALS.md#migrating-a-cloud-cache-from-ambient-credentials).
+
 ## Troubleshooting
 
 - `heph tool plugins` shows whether `azure` loaded and that it serves `az://`.
